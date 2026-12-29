@@ -17,47 +17,32 @@
 # recipe, now a build step like every other.
 set -uo pipefail
 
-say() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_verify.sh
+. "$HERE/_verify.sh"
+# shellcheck source=golden-pins.env
+. "$HERE/golden-pins.env"
 
-# Runs over SSH with no tty, so sudo cannot prompt. Same convention as the
-# sibling install scripts.
-sudo_run() { printf '%s\n' "${CUA_SUDO_PW:-lume}" | sudo -S -p '' "$@"; }
+say() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
 
 APP="/Applications/Google Chrome.app"
 MACOS="$APP/Contents/MacOS"
-DMG_URL="https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg"
+WORK="$(mktemp -d)" || exit 1
+trap 'rm -rf "$WORK"' EXIT
 
 # --------------------------------------------------------------------------
 # 1. Install the app.
 # --------------------------------------------------------------------------
-# Idempotent: an image rebuilt on top of itself must not re-download or, worse,
-# copy a fresh Chrome over the wrapper installed in step 3 (that would silently
-# revert the rendering policy and leave `Google Chrome.real` orphaned).
-if [ ! -d "$APP" ]; then
-  say "Downloading Google Chrome"
-  if ! curl -fsSL "$DMG_URL" -o /tmp/chrome.dmg; then
-    echo "FAILED: could not download $DMG_URL" >&2
-    exit 1
-  fi
-  sudo_run hdiutil attach /tmp/chrome.dmg -nobrowse -mountpoint /tmp/chromemnt >/dev/null 2>&1
-  # No `|| true` anywhere in this block: a Space with a half-copied Chrome is
-  # worse than a build that stops and says so.
-  if ! cp -R "/tmp/chromemnt/Google Chrome.app" /Applications/; then
-    echo "FAILED: could not copy Google Chrome.app out of the DMG" >&2
-    sudo_run hdiutil detach /tmp/chromemnt >/dev/null 2>&1
-    exit 1
-  fi
-  sudo_run hdiutil detach /tmp/chromemnt >/dev/null 2>&1 || true
-  rm -f /tmp/chrome.dmg
-  say "Installed $APP"
-else
-  say "Chrome already present; leaving it alone"
-fi
-
-# Gatekeeper would otherwise put up "Google Chrome is an app downloaded from the
-# Internet. Are you sure you want to open it?" — a modal nothing in an
-# unattended Space can dismiss.
-sudo_run xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+# Always from the pinned disk image, replacing whatever is there. Step 3 wraps
+# the executable and signs the bundle again, which discards Google's signature,
+# so an app left by an earlier build can no longer be checked. install_dmg_app
+# checks the fresh copy against Google's Developer ID before quarantine is
+# removed, and so before any of that. A failed copy or check leaves no app and
+# stops the build.
+say "Installing Google Chrome $CHROME_VERSION"
+fetch_verified "$CHROME_URL" "$CHROME_SHA256" "$WORK/chrome.dmg" || exit 1
+install_dmg_app "$WORK/chrome.dmg" "$APP" "$CHROME_TEAM" "$CHROME_BUNDLE_ID" "$WORK" || exit 1
+say "Installed $APP"
 
 # --------------------------------------------------------------------------
 # 2. Rendering policy for a GPU-less guest.
@@ -85,12 +70,10 @@ defaults write com.google.Chrome HardwareAccelerationModeEnabled -bool false
 # and a "make Chrome your default browser" prompt on a desktop the user did not
 # ask for anything on.
 say "Forcing software-rendered WebGL and a silent first run"
-if [ ! -f "$MACOS/Google Chrome.real" ]; then
-  mv "$MACOS/Google Chrome" "$MACOS/Google Chrome.real" || {
-    echo "FAILED: could not move the Chrome bundle executable aside" >&2
-    exit 1
-  }
-fi
+mv "$MACOS/Google Chrome" "$MACOS/Google Chrome.real" || {
+  echo "FAILED: could not move the Chrome bundle executable aside" >&2
+  exit 1
+}
 cat > "$MACOS/Google Chrome" <<'WRAP'
 #!/bin/bash
 # The Lume guest has no GPU: route WebGL through SwiftShader. Keep first-run and
@@ -109,7 +92,8 @@ chmod +x "$MACOS/Google Chrome"
 # re-sign leaves the nested Framework and helpers carrying Google's signature, so
 # library validation of the exec chain fails and Chrome crashes on first launch
 # in a clone (it survives on the build VM, which is how this hid). The real
-# binary keeps its own signature and is exec'd fresh by the wrapper.
+# binary keeps its own signature and is exec'd fresh by the wrapper. Google's
+# signature on the whole bundle was checked in step 1.
 if ! codesign --force --deep --sign - "$APP" >/dev/null 2>&1; then
   echo "FAILED: could not re-sign $APP after wrapping; Chrome would be SIGKILLed" >&2
   exit 1

@@ -44,37 +44,54 @@ export function deviceDate(atSecs: number): string {
 }
 
 /**
- * The Devices page's data, read quietly while signed in (every
+ * The Devices page's data, read quietly while `account` is signed in (every
  * [`DEVICES_POLL_MS`]), and the approval watch: a device that asks for the
  * first time this session posts a notification and opens the sheet. No
  * other prompt: agents on autopilot never see one.
  */
-export function useDevices(bridge: DevicesBridge, signedIn: boolean, nowMs: () => number) {
+export function useDevices(bridge: DevicesBridge, account: string | null, nowMs: () => number) {
   const [input, setInput] = useState<DevicesInput | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [approving, setApproving] = useState<ApprovalPrompt | null>(null);
   const seen = useRef(new Set<string>());
-  const active = bridge.isNative && signedIn;
+  const active = bridge.isNative && Boolean(account);
+  // Reads overlap (the timer, and one after each change): one asked before the newest answer, or for an account that
+  // left, is dropped, or a revoked device would be listed again.
+  const asked = useRef(0);
+  const answered = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!active) return;
+    const mine = ++asked.current;
+    const newest = () => {
+      if (mine < answered.current) return false;
+      answered.current = mine;
+      return true;
+    };
     try {
-      setInput(await bridge.snapshot());
+      const next = await bridge.snapshot();
+      if (!newest()) return;
+      setInput(next);
       setError(null);
     } catch (e) {
-      setError(message(e));
+      if (newest()) setError(message(e));
     }
   }, [active, bridge]);
 
   useEffect(() => {
-    if (!active) {
-      setInput(null);
-      return;
-    }
+    if (!active) return;
     void refresh();
     const timer = window.setInterval(() => void refresh(), DEVICES_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [active, refresh]);
+    return () => {
+      window.clearInterval(timer);
+      // Nothing of this account's stays for the next: its devices, its open request, or a read on its way.
+      answered.current = ++asked.current;
+      seen.current.clear();
+      setInput(null);
+      setError(null);
+      setApproving(null);
+    };
+  }, [active, account, refresh]);
 
   const view = useMemo(() => (input ? devicesView(input, nowMs() / 1000) : null), [input, nowMs]);
 

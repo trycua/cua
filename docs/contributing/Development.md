@@ -14,9 +14,8 @@ next to the code you plan to change.
 | cua-driver                   | `libs/cua-driver/rust`, `libs/cua-driver/python`                                     | Rust, platform SDKs, Nix on Linux   | [`libs/cua-driver/README.md`](../../libs/cua-driver/README.md), [`libs/cua-driver/rust/README.md`](../../libs/cua-driver/rust/README.md) |
 | Python SDKs and services     | `libs/python` (incl. `cua-sandbox`), `libs/cua-bench`                                | Python 3.12, uv                     | Package `pyproject.toml` and README                                                                                          |
 | TypeScript SDKs              | `libs/typescript`                                                                    | Node.js, pnpm                       | [`libs/typescript/README.md`](../../libs/typescript/README.md) and its `package.json` scripts                                      |
-| CuaBot (deprecated)          | `libs/cuabot`                                                                        | Node.js, pnpm                       | [`libs/cuabot/README.md`](../../libs/cuabot/README.md)                                                                             |
 | Lume                         | `libs/lume`                                                                          | Swift, Xcode command-line tools     | [`libs/lume/Development.md`](../../libs/lume/Development.md)                                                                       |
-| Sandbox and container images | `libs/images`, `libs/kasm`, `libs/lumier`, `libs/qemu-docker`, `libs/xfce`, `libs/xfce-cua` | Docker plus the component toolchain | [`libs/images/README.md`](../../libs/images/README.md) or the README in the component                                        |
+| Sandbox and container images | `libs/images`, `libs/lumier`, `libs/qemu-docker` | Docker plus the component toolchain | [`libs/images/README.md`](../../libs/images/README.md) or the README in the component                                        |
 | Cross-language E2E           | `tests/e2e/cua-sdk`, `tests/e2e/local-runtimes`                                      | Rust, uv, Node.js, Go, Docker       | [`TESTING.md`](TESTING.md#cua-sdk-and-cli)                                                                                   |
 | Public documentation         | `docs/content/docs`                                                                  | Node.js, pnpm, Fumadocs             | [`docs/README.md`](../README.md)                                                                                           |
 | Examples                     | `examples`                                                                           | Depends on the example              | README next to the example                                                                                                   |
@@ -47,7 +46,7 @@ Install only the toolchains required by your component:
 | Work                        | Required tools                                                              |
 | --------------------------- | --------------------------------------------------------------------------- |
 | Python packages             | Python 3.12 and [uv](https://docs.astral.sh/uv/)                            |
-| TypeScript, CuaBot, or docs | The Node.js version required by the component and its declared pnpm version |
+| TypeScript or docs          | The Node.js version required by the component and its declared pnpm version |
 | cua SDK or cua-spacesd   | Rust (pinned in `rust-toolchain.toml`), `protoc`, and `buf` for contract checks |
 | cua-driver                  | Rust plus the target OS SDK; Nix for the reproducible Linux lanes           |
 | Lume                        | macOS, Swift, and Xcode command-line tools                                  |
@@ -58,7 +57,7 @@ The root uv workspace contains only the members declared in
 independent packages; use their own `pyproject.toml` and CI workflow.
 
 The root Node package installs repository-wide Prettier only. Run `pnpm
-install` inside `libs/typescript`, `libs/cuabot`, `apps/cua-spaces`, or `docs`
+install` inside `libs/typescript`, `apps/cua-spaces`, or `docs`
 for those components' dependencies. `libs/cua/typescript` uses npm.
 
 API keys are not required for ordinary builds and deterministic tests. Add

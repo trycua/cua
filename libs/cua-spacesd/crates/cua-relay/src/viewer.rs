@@ -29,13 +29,18 @@
 //! A request with any credential (a bearer, a ticket, a signed link) is not
 //! handled here and goes the normal way.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
+
+use crate::share_web::ip_rate_key;
 
 /// Sustained requests per second per address on the unauthenticated viewer
 /// path (page files and preflights), and the burst.
@@ -235,12 +240,71 @@ pub fn respond(kind: Kind, head: bool) -> Response {
     }
 }
 
+/// Clients (or accounts) one limiter remembers at once.
+pub(crate) const MAX_RECENT: usize = 20_000;
+
+/// A limiter's state by key, at most [`MAX_RECENT`] entries. New and recently
+/// used ones are in `current`; when that is half the limit it becomes
+/// `previous` and the old `previous` is dropped. So no request ever scans the
+/// table, and a flood of new keys only pushes out what was not used meanwhile.
+pub(crate) struct Recent<K, V> {
+    current: HashMap<K, V>,
+    previous: HashMap<K, V>,
+}
+
+impl<K, V> Default for Recent<K, V> {
+    fn default() -> Self {
+        Self {
+            current: HashMap::new(),
+            previous: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V> Recent<K, V> {
+    /// The entry of `key`, made with `new` when there is none.
+    pub(crate) fn entry(&mut self, key: K, new: impl FnOnce() -> V) -> &mut V {
+        if !self.current.contains_key(&key) {
+            let value = self.previous.remove(&key).unwrap_or_else(new);
+            return self.add(key, value);
+        }
+        self.current.get_mut(&key).expect("a current entry")
+    }
+
+    /// The entry of `key`, if there is one. Looking counts as using it.
+    fn get(&mut self, key: &str) -> Option<&mut V>
+    where
+        K: Borrow<str>,
+    {
+        if let Some((key, value)) = self.previous.remove_entry(key) {
+            return Some(self.add(key, value));
+        }
+        self.current.get_mut(key)
+    }
+
+    fn add(&mut self, key: K, value: V) -> &mut V {
+        if self.current.len() >= MAX_RECENT / 2 {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.entry(key).or_insert(value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
+
 #[derive(Default)]
 struct Inner {
-    buckets: HashMap<String, (f64, Instant)>,
-    failures: HashMap<String, (Instant, u32)>,
+    buckets: Recent<String, (f64, Instant)>,
+    /// Refused ticket calls per [`ticket_client`]: (window start, refusals).
+    failures: Recent<String, (Instant, u32)>,
     /// Device enrollment calls per account: (window start, calls).
-    device_calls: HashMap<String, (Instant, u32)>,
+    device_calls: Recent<String, (Instant, u32)>,
+    /// Pairing codes tried without a match, per account: (window start,
+    /// misses).
+    code_misses: HashMap<String, (Instant, u32)>,
 }
 
 /// The limits of the unauthenticated viewer path and of header tickets that
@@ -256,17 +320,80 @@ pub const DEVICE_CALLS_PER_WINDOW: u32 = 40;
 /// The window of [`DEVICE_CALLS_PER_WINDOW`].
 pub const DEVICE_CALL_WINDOW: Duration = Duration::from_secs(60);
 
+/// Pairing codes that match nothing, per account, before further ones are
+/// refused for the rest of [`CODE_MISS_WINDOW`].
+pub const CODE_MISSES_PER_WINDOW: u32 = 10;
+/// The window of [`CODE_MISSES_PER_WINDOW`].
+pub const CODE_MISS_WINDOW: Duration = Duration::from_secs(60);
+/// Accounts counted at once.
+const CODE_MISS_KEYS: usize = 20_000;
+
+/// The network a client address stands for: the address itself, or the /64 of
+/// an IPv6 one (a single host has a whole /64 to pick addresses from).
+pub fn client_network(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+    }
+}
+
+/// Whom refused ticket calls are counted against: the network `ip` is in, for
+/// `machine` only. One client's forged tickets for one machine cannot lock out
+/// anyone else, or the same client's other machines.
+pub fn ticket_client(ip: &str, machine: &str) -> String {
+    format!("{}|{machine}", ip_rate_key(ip))
+}
+
 impl ViewerLimits {
+    /// Counts one try of a pairing code by `account` as a miss, before it is
+    /// compared, so tries made at once cannot slip past the limit; a match
+    /// takes it back ([`Self::code_matched`]). `Err(wait)` when the account
+    /// has used up its misses. The client's address does not count: the web
+    /// app calls for everyone from a few shared addresses, and a code only
+    /// ever matches the caller's own account.
+    pub fn code_try(&self, account: &str) -> Result<(), Duration> {
+        let now = Instant::now();
+        let mut g = self.inner.lock().expect("viewer limits");
+        let misses = &mut g.code_misses;
+        let age = |at: Instant| now.saturating_duration_since(at);
+        if !misses.contains_key(account) && misses.len() >= CODE_MISS_KEYS {
+            misses.retain(|_, (at, _)| age(*at) < CODE_MISS_WINDOW);
+            // Still full of live entries: refuse rather than stop counting.
+            if misses.len() >= CODE_MISS_KEYS {
+                return Err(CODE_MISS_WINDOW);
+            }
+        }
+        let slot = misses.entry(account.to_owned()).or_insert((now, 0));
+        if age(slot.0) >= CODE_MISS_WINDOW {
+            *slot = (now, 0);
+        }
+        if slot.1 >= CODE_MISSES_PER_WINDOW {
+            return Err(CODE_MISS_WINDOW.saturating_sub(age(slot.0)));
+        }
+        slot.1 += 1;
+        Ok(())
+    }
+
+    /// Takes back the miss [`Self::code_try`] counted: the code matched.
+    pub fn code_matched(&self, account: &str) {
+        let mut g = self.inner.lock().expect("viewer limits");
+        if let Some(slot) = g.code_misses.get_mut(account) {
+            slot.1 = slot.1.saturating_sub(1);
+        }
+    }
+
     /// Counts a device enrollment call of `account`; `Err(wait)` when it made
     /// more than [`DEVICE_CALLS_PER_WINDOW`] in the window.
     pub fn device_call(&self, account: &str) -> Result<(), Duration> {
         let now = Instant::now();
         let mut g = self.inner.lock().expect("viewer limits");
-        if g.device_calls.len() > 20_000 {
-            g.device_calls
-                .retain(|_, (at, _)| now.saturating_duration_since(*at) < DEVICE_CALL_WINDOW);
-        }
-        let slot = g.device_calls.entry(account.to_owned()).or_insert((now, 0));
+        let slot = g.device_calls.entry(account.to_owned(), || (now, 0));
         if now.saturating_duration_since(slot.0) >= DEVICE_CALL_WINDOW {
             *slot = (now, 0);
         }
@@ -278,15 +405,12 @@ impl ViewerLimits {
         }
     }
 
-    /// Takes one request from `client`'s bucket.
+    /// Takes one request from the bucket of the network `client` (an address)
+    /// is in.
     pub fn take(&self, client: &str) -> Result<(), Duration> {
         let now = Instant::now();
         let mut g = self.inner.lock().expect("viewer limits");
-        if g.buckets.len() > 20_000 {
-            g.buckets
-                .retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(120));
-        }
-        let (tokens, last) = g.buckets.entry(client.to_owned()).or_insert((BURST, now));
+        let (tokens, last) = g.buckets.entry(ip_rate_key(client), || (BURST, now));
         let elapsed = now.saturating_duration_since(*last).as_secs_f64();
         *tokens = (*tokens + elapsed * RATE_PER_SEC).min(BURST);
         *last = now;
@@ -300,11 +424,11 @@ impl ViewerLimits {
         }
     }
 
-    /// How long `client`'s ticket calls are refused, when too many failed at
-    /// machines lately.
+    /// How long the ticket calls of `client` (a [`ticket_client`]) are
+    /// refused, when too many failed at machines lately.
     pub fn ticket_blocked(&self, client: &str) -> Option<Duration> {
         let now = Instant::now();
-        let g = self.inner.lock().expect("viewer limits");
+        let mut g = self.inner.lock().expect("viewer limits");
         let (at, n) = g.failures.get(client)?;
         let age = now.saturating_duration_since(*at);
         (*n >= TICKET_FAILURES && age < FAILURE_WINDOW).then(|| FAILURE_WINDOW - age)
@@ -314,11 +438,7 @@ impl ViewerLimits {
     pub fn ticket_failed(&self, client: &str) {
         let now = Instant::now();
         let mut g = self.inner.lock().expect("viewer limits");
-        if g.failures.len() > 20_000 {
-            g.failures
-                .retain(|_, (at, _)| now.saturating_duration_since(*at) < FAILURE_WINDOW);
-        }
-        let e = g.failures.entry(client.to_owned()).or_insert((now, 0));
+        let e = g.failures.entry(client.to_owned(), || (now, 0));
         if now.saturating_duration_since(e.0) >= FAILURE_WINDOW {
             *e = (now, 0);
         }
@@ -498,6 +618,49 @@ mod tests {
         assert!(l.take("5.6.7.8").is_ok(), "another address is not limited");
     }
 
+    /// A host picks any address of its IPv6 /64, so the /64 is what is limited.
+    #[test]
+    fn an_ipv6_client_cannot_leave_its_limits_by_changing_address() {
+        let l = ViewerLimits::default();
+        let refused = (0..BURST as usize + 20)
+            .filter(|i| l.take(&format!("2001:db8:1:2::{i:x}")).is_err())
+            .count();
+        assert!(refused >= 15, "{refused}");
+        assert!(l.take("2001:db8:1:3::1").is_ok(), "another network");
+
+        for i in 0..TICKET_FAILURES {
+            l.ticket_failed(&ticket_client(&format!("2001:db8:1:2::{i:x}"), "m1"));
+        }
+        let blocked = |ip: &str, id: &str| l.ticket_blocked(&ticket_client(ip, id)).is_some();
+        assert!(blocked("2001:db8:1:2:ffff::9", "m1"));
+        assert!(!blocked("2001:db8:1:2:ffff::9", "m2"), "another machine");
+        assert!(!blocked("2001:db8:1:3::9", "m1"), "another network");
+    }
+
+    #[test]
+    fn a_flood_of_new_clients_keeps_the_limits_bounded_and_in_force() {
+        let l = ViewerLimits::default();
+        for _ in 0..TICKET_FAILURES {
+            l.ticket_failed("blocked");
+        }
+        while l.device_call("busy").is_ok() {}
+        for i in 0..MAX_RECENT * 2 {
+            l.take(&format!("10.{}.{}.{}", i >> 16, (i >> 8) & 255, i & 255))
+                .unwrap();
+            l.ticket_failed(&format!("c{i}"));
+            l.device_call(&format!("a{i}")).unwrap();
+            // Whoever is over a limit and keeps calling stays over it.
+            if i % 1000 == 0 {
+                assert!(l.ticket_blocked("blocked").is_some(), "{i}");
+                assert!(l.device_call("busy").is_err(), "{i}");
+            }
+        }
+        let g = l.inner.lock().unwrap();
+        for held in [g.buckets.len(), g.failures.len(), g.device_calls.len()] {
+            assert!(held <= MAX_RECENT, "{held}");
+        }
+    }
+
     #[test]
     fn ticket_failures_block_an_address_for_the_window() {
         let l = ViewerLimits::default();
@@ -507,6 +670,45 @@ mod tests {
         }
         assert!(l.ticket_blocked("a").is_some());
         assert!(l.ticket_blocked("b").is_none());
+    }
+
+    #[test]
+    fn code_misses_block_only_their_account_and_matches_do_not_count() {
+        let l = ViewerLimits::default();
+        for _ in 0..50 {
+            l.code_try("ada").unwrap();
+            l.code_matched("ada");
+        }
+        for _ in 0..CODE_MISSES_PER_WINDOW {
+            l.code_try("ada").unwrap();
+        }
+        let wait = l.code_try("ada").unwrap_err();
+        assert!(wait > Duration::ZERO && wait <= CODE_MISS_WINDOW);
+        for _ in 0..CODE_MISSES_PER_WINDOW {
+            l.code_try("bob").unwrap();
+        }
+        assert!(l.code_try("bob").is_err());
+    }
+
+    #[test]
+    fn code_misses_are_bounded() {
+        let l = ViewerLimits::default();
+        for i in 0..CODE_MISS_KEYS {
+            l.code_try(&format!("a{i}")).unwrap();
+        }
+        assert!(l.code_try("new").is_err());
+        assert!(l.code_try("a0").is_ok(), "already counted");
+        let held = l.inner.lock().unwrap().code_misses.len();
+        assert_eq!(held, CODE_MISS_KEYS);
+    }
+
+    #[test]
+    fn a_client_network_is_an_ipv4_address_or_an_ipv6_64() {
+        let net = |s: &str| client_network(s.parse().unwrap());
+        assert_eq!(net("203.0.113.7"), "203.0.113.7");
+        assert_eq!(net("::ffff:203.0.113.7"), "203.0.113.7");
+        assert_eq!(net("2001:db8:1:2::1"), net("2001:db8:1:2:ffff::9"));
+        assert_ne!(net("2001:db8:1:2::1"), net("2001:db8:1:3::1"));
     }
 
     #[test]

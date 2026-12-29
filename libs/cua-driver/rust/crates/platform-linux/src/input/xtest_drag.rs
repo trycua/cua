@@ -229,7 +229,7 @@ pub(crate) fn send_gtk3_drag(
     let mut pool = mpx();
     let x = focus_guard::X::open()?;
     let target = drag.target_window;
-    if drag.path.len() != 2
+    if drag.path.len() < 2
         || drag.button != 1
         || !supported_server(&x)
         || !crate::x11::window_belongs_to_pid_on(&x.conn, target, pid)
@@ -237,16 +237,20 @@ pub(crate) fn send_gtk3_drag(
         bail!("unsupported or stale GTK3 drag target");
     }
     let start = drag.path[0];
-    let end = drag.path[1];
-    // Reject invalid endpoints before any arithmetic on untrusted coordinates.
-    check_point(&x, target, start.0, start.1)?;
-    check_point(&x, target, end.0, end.1)?;
-    let path = DragPath::new(&drag.path)?;
-    let steps = drag.steps.max(1);
-    let points = (0..=steps).map(|i| path.pixel(i as f64 / steps as f64));
+    let end = *drag.path.last().expect("path has at least two points");
+    // Reject invalid waypoints before any arithmetic on untrusted coordinates.
+    for &(px, py) in &drag.path {
+        check_point(&x, target, px, py)?;
+    }
+    let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let path = DragPath::through(drag.path.iter().copied().map(exact).collect(), drag.steps);
+    let points = || {
+        path.points()
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
+    };
     // Refuse a covered drop before generating even a press. Recheck while
     // moving in case the user brings a window across the path.
-    for (px, py) in points.clone().skip(1).take(steps - 1) {
+    for (px, py) in points().take(path.step_count().saturating_sub(1)) {
         check_point(&x, target, px, py)?;
     }
     let event_base = button_base(&x.conn)?;
@@ -273,7 +277,7 @@ pub(crate) fn send_gtk3_drag(
         event_base,
         pressed: false,
     };
-    let before = PointerObservation::read(lease.display.0, &x, x.focus_pair(), None, end);
+    let before = PointerObservation::read(lease.display.0, &x, None, end);
     pointer.warp(start)?;
     pointer.check(start)?;
     let cover = check_point(&x, target, start.0, start.1)?;
@@ -283,8 +287,8 @@ pub(crate) fn send_gtk3_drag(
     pointer.press()?;
     pointer.check(start)?;
     req.pause(Duration::from_millis(40));
-    let delay = Duration::from_millis(drag.duration_ms / steps as u64);
-    for point in points.skip(1) {
+    let delay = path.pause(Duration::from_millis(drag.duration_ms));
+    for point in points() {
         // TargetOccluded promises no input was sent. That is only true
         // before the press. Once held, report interruption without retry.
         check_point(&x, target, point.0, point.1).map_err(|_| {

@@ -133,8 +133,7 @@ pub fn probe_generic(host: &dyn HostEffects, service: &str, account: Option<&str
 
 /// How long to wait for a Keychain authorization dialog before giving up and
 /// transferring the session without the key.
-#[cfg(target_os = "macos")]
-const KEYCHAIN_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
+pub(crate) const KEYCHAIN_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Parse the account (`acct`) of the first generic-password item matching
 /// `service` from its attribute dump. macOS only.
@@ -142,11 +141,9 @@ const KEYCHAIN_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_se
 fn account_for_service(host: &dyn HostEffects, service: &str) -> Option<String> {
     let output = host
         .run(
-            &HostCommand::new(EffectKind::KeychainRead, "security").args([
-                "find-generic-password",
-                "-s",
-                service,
-            ]),
+            &HostCommand::new(EffectKind::KeychainRead, "security")
+                .args(["find-generic-password", "-s", service])
+                .timeout(KEYCHAIN_PROMPT_BUDGET),
         )
         .ok()?;
     if !output.success {
@@ -157,10 +154,26 @@ fn account_for_service(host: &dyn HostEffects, service: &str) -> Option<String> 
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("\"acct\"<blob>=") {
-            return Some(rest.trim().trim_matches('"').to_string());
+            return printed_text(rest.trim());
         }
     }
     None
+}
+
+/// An attribute as `security` prints it: `"text"`, `0x<hex>  "<escaped>"` for
+/// one that is not plain ASCII, or `<NULL>` for one never set (empty here).
+/// `None` when it is not text.
+#[cfg(target_os = "macos")]
+fn printed_text(printed: &str) -> Option<String> {
+    if printed == "<NULL>" {
+        return Some(String::new());
+    }
+    if let Some(rest) = printed.strip_prefix("0x") {
+        let digits = rest.split_whitespace().next().unwrap_or_default();
+        return String::from_utf8(hex::decode(digits).ok()?).ok();
+    }
+    let text = printed.strip_prefix('"').unwrap_or(printed);
+    Some(text.strip_suffix('"').unwrap_or(text).to_string())
 }
 
 #[cfg(test)]
@@ -203,5 +216,51 @@ mod tests {
         assert_eq!(item.account, "Slack Key");
         assert_eq!(item.secret, b"s3cret");
         assert!(host.calls().iter().all(|c| c.program == "security"));
+    }
+
+    /// `security` prints an account that is not plain ASCII as hex, and one
+    /// that was never set as `<NULL>`. Neither is the account's name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn accounts_that_security_does_not_print_as_text_are_understood() {
+        use crate::host::HostOutput;
+        for (printed, account) in [
+            (r#"0x4A6F73C3A9  "Jos\303\251""#, "Jos\u{e9}"),
+            ("<NULL>", ""),
+            (r#""a "quoted" name""#, r#"a "quoted" name"#),
+            (r#""0x41""#, "0x41"),
+        ] {
+            let host = FakeHost::new().with_responder(move |command| {
+                let asked = command.args.iter().position(|a| a == "-a");
+                Ok(if !command.args.iter().any(|a| a == "-w") {
+                    HostOutput::ok(format!("    \"acct\"<blob>={printed}\n"))
+                } else if asked.is_none_or(|at| command.args[at + 1] == account) {
+                    HostOutput::ok("s3cret\n")
+                } else {
+                    HostOutput::failed()
+                })
+            });
+            match probe_generic(&host, "Some App", None) {
+                KeychainRead::Read(item) => {
+                    assert_eq!(item.account, account);
+                    assert_eq!(item.secret, b"s3cret");
+                }
+                other => panic!("{printed}: {other:?}"),
+            }
+        }
+    }
+
+    /// A locked keychain asks for its password on any lookup: none may wait
+    /// for an answer for ever.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_keychain_lookup_has_a_deadline() {
+        let host = FakeHost::new();
+        probe_generic(&host, "Some Safe Storage", None);
+        let calls = host.calls_of(EffectKind::KeychainRead);
+        assert!(!calls.is_empty());
+        for call in calls {
+            assert!(call.timeout.is_some(), "{call:?}");
+        }
     }
 }

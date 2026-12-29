@@ -82,13 +82,33 @@ export interface NativeStreamResult {
   keyframeRequests: number
 }
 
+type StreamCalls = Pick<SpaceLike, "openStream" | "attachStream" | "closeStream">
+
+/** `space`'s stream calls, closing a ticket's session when nothing attaches
+ * to it (the Space would otherwise keep it open). */
+function closingUnattached(space: StreamCalls): StreamCalls {
+  return {
+    openStream: (o) => space.openStream(o),
+    closeStream: (id) => space.closeStream(id),
+    attachStream: async (ticket, frames, audio) => {
+      try {
+        return await space.attachStream(ticket, frames, audio)
+      } catch (e) {
+        await space.closeStream(ticket.mediaSessionId).catch(() => {})
+        throw e
+      }
+    },
+  }
+}
+
 /** Desktop stream through the SDK (a ticket, then the media socket's
  * encoded frames): first frame is a keyframe, and a keyframe request
  * produces another frame. */
 export async function nativeDesktopStream(
-  space: SpaceLike,
+  target: StreamCalls,
   opts: { maxFps: number; maxDimension: number; pollMs: number; maxPolls: number },
 ): Promise<NativeStreamResult> {
+  const space = closingUnattached(target)
   const counter = new FrameCounter()
   // #region docs:ts-stream
   const ticket = await space.openStream(
@@ -105,8 +125,11 @@ export async function nativeDesktopStream(
     await waitCount(() => counter.frames, 2, opts.pollMs, opts.maxPolls, "frames after a keyframe request")
   } finally {
     stats = session.stats()
-    await session.close()
-    await space.closeStream(ticket.mediaSessionId)
+    try {
+      await session.close()
+    } finally {
+      await space.closeStream(ticket.mediaSessionId)
+    }
   }
   return {
     frames: counter.frames,

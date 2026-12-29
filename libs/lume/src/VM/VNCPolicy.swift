@@ -21,12 +21,14 @@ enum VNCPolicy: String, CaseIterable, Codable, ExpressibleByArgument, Sendable {
     policy: VNCPolicy,
     displayMode: DisplayMode,
     vncPort: Int,
-    vncPassword: String?
+    vncPassword: String?,
+    vncListen: VNCListen = .loopback
   ) -> String? {
     guard policy == .disabled else { return nil }
     if displayMode == .vnc { return "--display vnc" }
     if vncPort != 0 { return "--vnc-port" }
     if vncPassword != nil { return "--vnc-password" }
+    if vncListen != .loopback { return "--vnc-listen" }
     return nil
   }
 }

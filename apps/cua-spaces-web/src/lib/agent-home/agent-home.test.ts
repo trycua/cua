@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { ThreadEntry } from "@/bridge/ops/thread";
 
+import { setStorageAccount } from "../account-storage";
 import { ABILITY_IDS, NO_GRANTS, NO_MENTIONS } from "./abilities";
 import { AGENT_HOME_IMAGE, containerHome, HOME_LABELS, joinLabel } from "./container";
 import { allowListAll, allowMachine, grantsFor, homeMentionsArg, resetGrants } from "./grants";
@@ -19,6 +20,7 @@ import { forgetHome, homeSpaceId, isHomeSpaceId, homeForRequest, rememberHome, r
 
 beforeEach(() => {
   localStorage.clear();
+  setStorageAccount("ada@example.com");
   resetGrants();
   resetHomes();
 });

@@ -9,7 +9,9 @@ real sandbox do not load the native library.
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import tempfile
 import threading
 from pathlib import Path
@@ -142,11 +144,18 @@ def _private_state_dir() -> Path:
     The Python layer keeps the user-visible sandbox records in
     ``$CUA_HOME/sandboxes``; the SDK only needs transient records to remember
     a URL, so it gets its own directory and never rewrites the user's files.
+    The directory is deleted when this process exits.
     """
     global _PRIVATE_STATE_DIR
     if _PRIVATE_STATE_DIR is None:
         _PRIVATE_STATE_DIR = Path(tempfile.mkdtemp(prefix="cua-sandbox-sdk-"))
+        atexit.register(_delete_state_dir, _PRIVATE_STATE_DIR, os.getpid())
     return _PRIVATE_STATE_DIR
+
+
+def _delete_state_dir(path: Path, pid: int) -> None:
+    if os.getpid() == pid:  # a forked child exits before its parent is done with it
+        shutil.rmtree(path, ignore_errors=True)
 
 
 async def connect_url(url: str, token: Optional[str] = None, name: Optional[str] = None) -> Any:

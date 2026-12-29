@@ -78,7 +78,8 @@ def _empty_by_class() -> dict[str, int]:
 
 def read_events(path: Path) -> list[tuple[float, dict[str, Any]]]:
     events: list[tuple[float, dict[str, Any]]] = []
-    for line in path.read_text("utf-8", errors="replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for line in path.read_text("utf-8", errors="replace").split("\n"):
         stamp, _, raw = line.partition("\t")
         try:
             events.append((float(stamp), json.loads(raw)))
@@ -234,7 +235,7 @@ def rollout_usage(codex_home: Path) -> dict[str, int] | None:
     )
     last = None
     for path in files:
-        for line in path.read_text("utf-8", errors="replace").splitlines():
+        for line in path.read_text("utf-8", errors="replace").split("\n"):
             if '"token_count"' not in line:
                 continue
             try:

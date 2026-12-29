@@ -415,17 +415,14 @@ pub(crate) fn get_atom(conn: &RustConnection, name: &str) -> Result<Atom> {
     Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
 }
 
-/// Ask the X11 window manager to set one exact top-level window frame, then
-/// read the window geometry back in the same desktop coordinate space exposed
-/// by `list_windows`. Uses EWMH rather than configuring a client directly.
-pub fn set_window_frame(
+/// Ask the X11 window manager to set one exact top-level window frame. Uses
+/// EWMH rather than configuring a client directly. `Some` says why the request
+/// may not have reached it.
+pub fn request_window_frame(
     xid: u64,
     pid: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-) -> Result<(Option<WindowInfo>, bool, Option<String>)> {
+    [x, y, width, height]: [i32; 4],
+) -> Result<Option<String>> {
     let xid = u32::try_from(xid).map_err(|_| anyhow::anyhow!("window_id is out of X11 range"))?;
     let (conn, screen_num) = RustConnection::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
@@ -446,11 +443,11 @@ pub fn set_window_frame(
             fields | source_indication,
             x as u32,
             y as u32,
-            width,
-            height,
+            width as u32,
+            height as u32,
         ]),
     );
-    let mutation_error = conn
+    Ok(conn
         .send_event(
             false,
             root,
@@ -459,35 +456,7 @@ pub fn set_window_frame(
         )
         .and_then(|_| conn.flush())
         .err()
-        .map(|error| format!("_NET_MOVERESIZE_WINDOW request failed: {error}"));
-
-    let requested = (x, y, width, height);
-    let mut observed = None;
-    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(
-        std::time::Duration::from_millis(320),
-    );
-    for _ in 0..8 {
-        observed = list_windows(Some(pid))
-            .into_iter()
-            .find(|window| window.xid == u64::from(xid));
-        if observed
-            .as_ref()
-            .is_some_and(|window| (window.x, window.y, window.width, window.height) == requested)
-        {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(
-            std::time::Duration::from_millis(40)
-                .min(deadline.saturating_duration_since(std::time::Instant::now())),
-        );
-    }
-    let confirmed = observed
-        .as_ref()
-        .is_some_and(|window| (window.x, window.y, window.width, window.height) == requested);
-    Ok((observed, confirmed, mutation_error))
+        .map(|error| format!("_NET_MOVERESIZE_WINDOW request failed: {error}")))
 }
 
 /// EWMH §4.2 requires an explicit StaticGravity when a pager-style client

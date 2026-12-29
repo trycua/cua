@@ -121,7 +121,11 @@ def test_docker_runtime_rejects_host_escape_hatches():
 
 
 async def test_ephemeral_docker_stop_deletes(sdk):
-    await DockerRuntime().stop("cua-e2e-c")
+    runtime = DockerRuntime()
+    await runtime.start(
+        Image.from_registry("registry.example/app:1", kind="container"), "cua-e2e-c"
+    )
+    await runtime.stop("cua-e2e-c")
     assert sdk.deleted == ["cua-e2e-c"]
 
 

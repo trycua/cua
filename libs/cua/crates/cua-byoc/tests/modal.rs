@@ -442,3 +442,41 @@ async fn a_sealed_modal_token_signs_in_the_helper_and_nothing_else_sees_it() {
     );
     assert!(cua_byoc::modal::profile_token(toml, Some("c")).is_none());
 }
+
+/// Modal shows a finished sandbox without its tags. Deleting one is done, not
+/// refused as somebody else's: every Modal sandbox ends within a day.
+#[tokio::test]
+async fn a_finished_modal_sandbox_can_be_deleted() {
+    let (_dir, fake, sandboxes) = world().await;
+    let clouds = sandboxes.clouds().unwrap();
+    clouds.connect(&target(), false, None).await.unwrap();
+    sandboxes.create(create("box")).await.unwrap();
+    for sb in fake.sandboxes.lock().unwrap().values_mut() {
+        *sb = json!({"id": sb["id"], "status": "stopped"});
+    }
+    sandboxes.delete("box").await.unwrap();
+    assert!(clouds.status(None).await.unwrap().resources.is_empty());
+}
+
+/// A sealed link never signs in with this device's own Modal profile, which
+/// may be another workspace's.
+#[tokio::test]
+async fn a_sealed_link_never_uses_the_devices_own_sign_in() {
+    use cua_byoc::CloudApi as _;
+    let fake = Arc::new(FakeModal::default());
+    let api = ModalApi::with(
+        fake.clone(),
+        Arc::new(FixedConfigSource(ImageConfig::default())),
+        None,
+    );
+    let sealed = cua_byoc::Connection {
+        provider: "modal".into(),
+        auth: cua_byoc::Auth::Sealed {
+            conn_id: "conn_1".into(),
+        },
+        ..Default::default()
+    };
+    let e = api.list_owned(&sealed, "me").await.unwrap_err();
+    assert!(e.to_string().contains("sealed"), "{e}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+}

@@ -16,6 +16,8 @@ How it is used:
                                    and pkg/virtualnetwork/services.go
       internal/gateway/forward.go  from pkg/services/forwarder/tcp.go, udp.go
                                    and udp_proxy.go
+      internal/gateway/port.go     from pkg/tap/switch.go
+      internal/gateway/dhcp.go     from pkg/services/dhcp/dhcp.go
 
 It also depends on gVisor (https://gvisor.dev, Apache-2.0), miekg/dns
 (BSD-3-Clause), inetaf/tcpproxy (Apache-2.0), sirupsen/logrus (MIT),

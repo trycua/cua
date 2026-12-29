@@ -5,6 +5,8 @@
   "series": "edge",
   "tag": "build-{stamp}",
   "vars": {
+    "spacesd_source": "local",
+    "spacesd_version": "latest",
     "record_ledger": "false"
   },
   "steps": [
@@ -17,8 +19,11 @@
     },
     {
       "id": "build/{arch}", "phase": "build", "per_arch": true, "requires": ["docker"],
-      "run": ["{cua}", "images", "build", "{dir}", "--platform", "linux/{arch}", "--tag", "{tag}",
-              "--outputs", "rootfs,disk", "--out", "{out}", "--build-arg", "CUA_SPACESD_SOURCE=local"],
+      "run": ["{root}/scripts/images/with-spacesd-digest.sh", "{spacesd_source}", "{spacesd_version}", "{arch}",
+              "{cua}", "images", "build", "{dir}", "--platform", "linux/{arch}", "--tag", "{tag}",
+              "--outputs", "rootfs,disk", "--out", "{out}",
+              "--build-arg", "CUA_SPACESD_SOURCE={spacesd_source}",
+              "--build-arg", "CUA_SPACESD_VERSION={spacesd_version}"],
       "produces": ["{out}/{name}/{arch}/disk.img"]
     },
     {

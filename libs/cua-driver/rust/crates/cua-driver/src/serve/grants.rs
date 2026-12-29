@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cua_driver_core::authorization::{self, GrantScope, PermissionMode};
+use cua_driver_core::restrictions::{self, GrantScope, PermissionMode};
 #[cfg(target_os = "macos")]
 use platform_macos::grant_prompt::{LocalAuthAvailability, LocalAuthOutcome};
 use serde_json::{json, Value};
@@ -66,9 +66,9 @@ impl GrantTarget {
     ) -> Result<Self, DaemonResponse> {
         let parse = || {
             Ok(Self {
-                grant: authorization::normalize_launch_grant(grant)?,
+                grant: restrictions::normalize_launch_grant(grant)?,
                 scope: crate::grant::parse_grant_scope(browsers)?,
-                ttl: ttl.map(authorization::parse_grant_ttl).transpose()?,
+                ttl: ttl.map(restrictions::parse_grant_ttl).transpose()?,
             })
         };
         parse().map_err(|error: String| DaemonResponse::err(error, 64))
@@ -171,16 +171,15 @@ pub(super) async fn revoke(sdk: &SdkAdapter, args: &Value) -> Result<Value, Stri
         }
         (true, None, None) => Ok(json!({
             "revoked": sdk.revoke_all_sessions().await,
-            "revoked_grants": authorization::revoke_all_grants(),
+            "revoked_grants": restrictions::revoke_all_grants(),
             "scope": "all",
         })),
         (false, Some(_), None) if !browsers.is_null() => {
             Err("revoke_authorization does not accept browsers with session".to_owned())
         }
-        (false, Some(session), None) => {
-            sdk.end_session(session).await?;
-            Ok(json!({"revoked": 1, "scope": "session"}))
-        }
+        (false, Some(session), None) => Ok(json!({
+            "revoked": sdk.revoke_session(session).await?, "scope": "session"
+        })),
         (false, None, Some(grant)) => {
             let browsers = match browsers {
                 Value::Null => None,
@@ -193,13 +192,13 @@ pub(super) async fn revoke(sdk: &SdkAdapter, args: &Value) -> Result<Value, Stri
                 ),
                 _ => return Err("browsers must be an array of browser names".to_owned()),
             };
-            let grant = authorization::normalize_launch_grant(grant)?;
+            let grant = restrictions::normalize_launch_grant(grant)?;
             let products = crate::grant::parse_revoke_browsers(browsers.as_deref())?;
             Ok(json!({
-                "revoked": authorization::revoke_grant(grant, products.as_ref())?,
+                "revoked": restrictions::revoke_grant(grant, products.as_ref())?,
                 "grant": grant,
                 "scope": if products.is_some() { "products" } else { "grant" },
-                "active_grants": authorization::active_grants(),
+                "active_grants": restrictions::active_grants(),
             }))
         }
         _ => Err(
@@ -407,9 +406,8 @@ impl GrantCoordinator {
             },
         }
 
-        let status =
-            authorization::grant_live_authorization(target.grant, target.scope, target.ttl)
-                .map_err(|error| DaemonResponse::err(error, 64))?;
+        let status = restrictions::grant_live_authorization(target.grant, target.scope, target.ttl)
+            .map_err(|error| DaemonResponse::err(error, 64))?;
         Ok(json!({"status": "granted", "grant": status}))
     }
 }
@@ -426,7 +424,7 @@ fn confirmation_denied(reason: &str) -> DaemonResponse {
 #[cfg(test)]
 mod grant_ipc_policy_tests {
     use super::check_grant_ipc_allowed;
-    use cua_driver_core::authorization::PermissionMode;
+    use cua_driver_core::restrictions::PermissionMode;
 
     #[test]
     fn grant_ipc_policy_gate_rejects_wrong_mode_embedded_non_host_and_non_fresh() {
@@ -455,8 +453,8 @@ mod grant_ipc_tests {
     use crate::serve::connection::Service;
     use crate::serve::listener::Client;
     use crate::serve::DaemonRequest;
-    use cua_driver_core::authorization::GrantScope;
     use cua_driver_core::browser::BrowserProduct;
+    use cua_driver_core::restrictions::GrantScope;
     use serde_json::json;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -465,7 +463,7 @@ mod grant_ipc_tests {
     struct ClearGrants;
     impl Drop for ClearGrants {
         fn drop(&mut self) {
-            let _ = cua_driver_core::authorization::revoke_all_grants();
+            let _ = cua_driver_core::restrictions::revoke_all_grants();
         }
     }
 
@@ -520,7 +518,7 @@ mod grant_ipc_tests {
     async fn grant_ipc_challenge_and_revocation_security_boundary() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
         let _clear = ClearGrants;
-        let _ = cua_driver_core::authorization::revoke_all_grants();
+        let _ = cua_driver_core::restrictions::revoke_all_grants();
 
         let (_driver, sdk, _calls) = crate::probe_sdk().await;
         let coordinator = GrantCoordinator::new();
@@ -544,7 +542,7 @@ mod grant_ipc_tests {
         )
         .await;
         assert!(!forged.ok, "{forged:?}");
-        assert!(!cua_driver_core::authorization::has_any_active_grant(
+        assert!(!cua_driver_core::restrictions::has_any_active_grant(
             "existing_profile"
         ));
 
@@ -696,11 +694,11 @@ mod grant_ipc_tests {
         .await;
         assert!(rev_chrome.ok, "{rev_chrome:?}");
         assert_eq!(rev_chrome.result.unwrap()["revoked"], 1);
-        assert!(!cua_driver_core::authorization::grant_covers_product(
+        assert!(!cua_driver_core::restrictions::grant_covers_product(
             "existing_profile",
             Some(BrowserProduct::GoogleChrome)
         ));
-        assert!(cua_driver_core::authorization::grant_covers_product(
+        assert!(cua_driver_core::restrictions::grant_covers_product(
             "existing_profile",
             Some(BrowserProduct::MicrosoftEdge)
         ));
@@ -767,7 +765,7 @@ mod grant_ipc_tests {
         let rev_val = rev_all.result.unwrap();
         assert!(rev_val["revoked"].is_u64());
         assert_eq!(rev_val["revoked_grants"], 1);
-        assert!(!cua_driver_core::authorization::has_any_active_grant(
+        assert!(!cua_driver_core::restrictions::has_any_active_grant(
             "existing_profile"
         ));
 
@@ -780,7 +778,7 @@ mod grant_ipc_tests {
     async fn macos_local_auth_approve_deny_and_tty_fallback() {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
         let _clear = ClearGrants;
-        let _ = cua_driver_core::authorization::revoke_all_grants();
+        let _ = cua_driver_core::restrictions::revoke_all_grants();
         let (_driver, sdk, _calls) = crate::probe_sdk().await;
 
         // CheckDenied -> fail closed with exit 77 on challenge instead of falling back to tty_code
@@ -796,7 +794,7 @@ mod grant_ipc_tests {
         assert!(!ch_denied.ok, "{ch_denied:?}");
         assert_eq!(ch_denied.exit_code, Some(77));
         assert!(ch_denied.result.is_none());
-        assert!(!cua_driver_core::authorization::has_any_active_grant(
+        assert!(!cua_driver_core::restrictions::has_any_active_grant(
             "existing_profile"
         ));
         drop(c);
@@ -822,7 +820,7 @@ mod grant_ipc_tests {
         .await;
         assert!(!denied.ok);
         assert_eq!(denied.exit_code, Some(77));
-        assert!(!cua_driver_core::authorization::has_any_active_grant(
+        assert!(!cua_driver_core::restrictions::has_any_active_grant(
             "existing_profile"
         ));
         drop(c);
@@ -847,10 +845,10 @@ mod grant_ipc_tests {
         )
         .await;
         assert!(ok.ok, "{ok:?}");
-        assert!(cua_driver_core::authorization::launch_grant_enabled(
+        assert!(cua_driver_core::restrictions::launch_grant_enabled(
             "existing_profile"
         ));
-        let _ = cua_driver_core::authorization::revoke_all_grants();
+        let _ = cua_driver_core::restrictions::revoke_all_grants();
         drop(c);
         let _ = h.await;
 
@@ -880,7 +878,7 @@ mod grant_ipc_tests {
         .unwrap();
         assert_eq!(fallback["status"], "challenge_required");
         assert_eq!(fallback["method"], "tty_code");
-        assert!(!cua_driver_core::authorization::has_any_active_grant(
+        assert!(!cua_driver_core::restrictions::has_any_active_grant(
             "existing_profile"
         ));
         let completed = ask(
@@ -895,7 +893,7 @@ mod grant_ipc_tests {
         )
         .await;
         assert!(completed.ok, "{completed:?}");
-        assert!(cua_driver_core::authorization::grant_covers_product(
+        assert!(cua_driver_core::restrictions::grant_covers_product(
             "existing_profile",
             Some(BrowserProduct::Brave)
         ));

@@ -4,9 +4,9 @@
 // index.html). No bundler, no dependencies.
 //
 //   node serve.mjs [port]      -> prints the page URL
-import { createReadStream, existsSync, statSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import { createServer } from "node:http"
-import { dirname, extname, join, normalize, resolve } from "node:path"
+import { dirname, extname, join, normalize, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -27,12 +27,18 @@ const types = {
   ".map": "application/json",
 }
 
+/** The file a request names; null when it names none this server offers. */
 function resolvePath(urlPath) {
-  const path = decodeURIComponent(urlPath.split("?")[0])
+  let path
+  try {
+    path = decodeURIComponent(urlPath.split("?")[0])
+  } catch {
+    return null // a malformed escape
+  }
   const mount = mounts.find(([prefix]) => path.startsWith(prefix))
   const [root, rest] = mount ? [mount[1], path.slice(mount[0].length)] : [here, path.slice(1)]
   const file = normalize(join(root, rest || "index.html"))
-  if (!file.startsWith(root)) return null // no path traversal
+  if (!file.startsWith(root + sep)) return null // no path traversal
   if (!mount && file.includes("node_modules")) return null
   return file
 }
@@ -41,7 +47,13 @@ function resolvePath(urlPath) {
 export function serve(port = 0) {
   const server = createServer((req, res) => {
     const file = resolvePath(req.url ?? "/")
-    if (!file || !existsSync(file) || !statSync(file).isFile()) {
+    let content
+    try {
+      content = file && statSync(file).isFile() ? readFileSync(file) : null
+    } catch {
+      content = null // missing or unreadable
+    }
+    if (content === null) {
       res.writeHead(404).end("not found")
       return
     }
@@ -49,7 +61,7 @@ export function serve(port = 0) {
       "content-type": types[extname(file)] ?? "application/octet-stream",
       "cache-control": "no-store",
     })
-    createReadStream(file).pipe(res)
+    res.end(content)
   })
   return new Promise((ok, fail) => {
     server.once("error", fail)
@@ -65,5 +77,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(3)
   }
   const { url } = await serve(Number(process.argv[2] ?? 8765))
-  console.log(`open ${url}?env=<CUA_ENV_URL>&token=<CUA_ENV_TOKEN>`)
+  // The token goes in the form: a URL stays in the browser's history.
+  console.log(`open ${url}?env=<CUA_ENV_URL> and enter the token in the form`)
 }

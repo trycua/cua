@@ -117,14 +117,15 @@ public final class BundledCuaKeychain: KeychainAccessChecking, @unchecked Sendab
         }
         process.environment = env
         process.standardInput = FileHandle.nullDevice
-        let out = Pipe()
-        process.standardOutput = out
+        let out = PipeDrain()
+        process.standardOutput = out.pipe
         process.standardError = FileHandle.nullDevice
         let killAfter = self.killAfter
         return await withCheckedContinuation { (done: CheckedContinuation<KeychainCheckResult, Never>) in
             process.terminationHandler = { [weak self] p in
                 self?.lock.withLock { if self?.running === p { self?.running = nil } }
-                let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                out.drain()
+                let text = out.text
                 // Stopped or killed: never an answer (least of all access).
                 done.resume(returning: p.terminationReason == .uncaughtSignal
                     ? .failed("stopped") : Self.parse(text))

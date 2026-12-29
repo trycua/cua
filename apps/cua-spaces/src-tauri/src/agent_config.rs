@@ -9,7 +9,8 @@
 //! The "AI agents" section (skills and the cua MCP server in each coding
 //! agent) lives in `agent_setup.rs` on the SDK's `cua-agent-setup`.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,40 +105,47 @@ pub fn provider_id_for_app(app: &str) -> Option<String> {
 // Commands: teleport permissions
 // ---------------------------------------------------------------------------
 
-fn read_policy_map() -> std::collections::HashMap<String, AppTeleportPolicy> {
-    std::fs::read(policy_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+type PolicyMap = HashMap<String, AppTeleportPolicy>;
+
+/// The policy file at `path`. Only a missing file is an empty policy: one
+/// that cannot be read or parsed is an error, so it is never written over.
+fn read_policy_map(path: &Path) -> Result<PolicyMap, String> {
+    let damaged = |e: String| {
+        format!(
+            "the teleport permissions file {} cannot be read; fix or delete it: {e}",
+            path.display()
+        )
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| damaged(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PolicyMap::new()),
+        Err(e) => Err(damaged(e.to_string())),
+    }
 }
 
-fn write_policy_map(
-    map: &std::collections::HashMap<String, AppTeleportPolicy>,
-) -> Result<(), String> {
-    let path = policy_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let json = serde_json::to_vec_pretty(map).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())
+/// Sets one app's rule in the policy file at `path`, keeping the others. The
+/// file is replaced in one step and is the owner's alone.
+fn save_policy(path: &Path, app: String, rule: AppTeleportPolicy) -> Result<(), String> {
+    let mut map = read_policy_map(path)?;
+    map.insert(app, rule);
+    let json = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
+    cua_daemon::write_private(path, &json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether `app_id` is allow-listed for unattended (no-biometric) teleport
 /// of sensitive items. Stored for the SDK's sender: `cua_spaces` has no
 /// skip-auth hook on `AppSessions` yet, so today the provider's own host
-/// gate still prompts (the safe direction).
+/// gate still prompts (the safe direction). A damaged policy allows nothing.
 #[allow(dead_code)]
 pub fn teleport_unattended(app_id: &str) -> bool {
-    read_policy_map()
-        .get(app_id)
-        .map(|p| p.allow_sensitive)
-        .unwrap_or(false)
+    read_policy_map(&policy_path())
+        .is_ok_and(|policy| policy.get(app_id).is_some_and(|p| p.allow_sensitive))
 }
 
 #[tauri::command]
-pub fn list_teleportable_apps() -> Vec<TeleportAppInfo> {
-    let policy = read_policy_map();
-    provider_catalog()
+pub fn list_teleportable_apps() -> Result<Vec<TeleportAppInfo>, String> {
+    let policy = read_policy_map(&policy_path())?;
+    Ok(provider_catalog()
         .into_iter()
         // Only offer apps this host can actually export.
         .filter(|p| p.supported_here)
@@ -151,7 +159,7 @@ pub fn list_teleportable_apps() -> Vec<TeleportAppInfo> {
                 allow_non_sensitive: rule.allow_non_sensitive,
             }
         })
-        .collect()
+        .collect())
 }
 
 #[tauri::command]
@@ -163,15 +171,14 @@ pub fn set_teleport_policy(
     // Changing an unattended-teleport allowance must be authorized by the device
     // owner, so it can't be silently loosened.
     crate::biometric::authorize(&format!("change unattended-teleport permissions for {app}"))?;
-    let mut map = read_policy_map();
-    map.insert(
+    save_policy(
+        &policy_path(),
         app,
         AppTeleportPolicy {
             allow_sensitive,
             allow_non_sensitive,
         },
-    );
-    write_policy_map(&map)
+    )
 }
 
 #[cfg(test)]
@@ -192,6 +199,69 @@ mod tests {
         assert_eq!(find("unity hub"), Some("unity-hub"));
         assert_eq!(find("com.unity3d.unityhub"), Some("unity-hub"));
         assert_eq!(find("unity-hub"), Some("unity-hub"));
+    }
+
+    fn rule(allow_sensitive: bool) -> AppTeleportPolicy {
+        AppTeleportPolicy {
+            allow_sensitive,
+            allow_non_sensitive: false,
+        }
+    }
+
+    #[test]
+    fn a_damaged_policy_file_is_an_error_and_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        for bytes in [
+            &b""[..],
+            b"{\"slack\": {\"allow_sensitive\": tru",
+            b"\xff\xfe",
+            b"[]",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let e = read_policy_map(&path).unwrap_err();
+            assert!(e.contains("policy.json"), "{e}");
+            assert!(save_policy(&path, "chrome".into(), rule(true)).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        // A read error that is not "missing" is no empty policy either.
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(read_policy_map(&folder).is_err());
+        assert!(save_policy(&folder, "chrome".into(), rule(true)).is_err());
+        assert!(folder.is_dir());
+    }
+
+    #[test]
+    fn saving_a_rule_keeps_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("home/policy.json");
+        assert!(read_policy_map(&path).unwrap().is_empty(), "missing");
+        save_policy(&path, "slack".into(), rule(true)).unwrap();
+        save_policy(&path, "chrome".into(), rule(false)).unwrap();
+        let map = read_policy_map(&path).unwrap();
+        assert!(map["slack"].allow_sensitive && !map["chrome"].allow_sensitive);
+        assert!(!map["slack"].allow_non_sensitive);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_policy_file_is_replaced_whole_and_private() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Replaced, not truncated: a reader of the old file still has it.
+        let mut reader = std::fs::File::open(&path).unwrap();
+        save_policy(&path, "slack".into(), rule(true)).unwrap();
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "{}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

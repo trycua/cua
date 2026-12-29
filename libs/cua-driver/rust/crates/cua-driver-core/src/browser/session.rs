@@ -12,18 +12,15 @@
 
 use super::cdp::{self, CdpConnection, CdpError, DIAL_TIMEOUT};
 use super::platform::*;
-use crate::authorization::{
-    authorize_tool_call_with_context, grant_covers_product, has_any_active_grant,
-    register_scoped_grant_change_hook, ModeBehavior, PermissionMode, RiskClass,
-    ENFORCEMENT_ADAPTERS,
-};
 #[cfg(test)]
-use crate::consent::ProtectedConsentProvider;
-use crate::consent::{ApprovalBroker, ProtectedResourceOwnershipStore};
-use crate::protocol::ToolResult;
-use crate::session::{episode_status, EpisodeStatus, HookRegistration};
-use crate::session_manifest::SessionManifest;
-use crate::tool::current_dispatch_authorization_context;
+use crate::wire::ProtectedConsentProvider;
+use crate::{
+    protocol::ToolResult,
+    restrictions::{
+        grant_covers_product, has_any_active_grant, register_scoped_grant_change_hook, Decision,
+        HookRegistration, PermissionMode, Restrictions,
+    },
+};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -143,6 +140,10 @@ fn gone(pid: i64) -> BrowserRefusal {
 pub(super) struct Caller {
     pub session: String,
     pub transport: Option<String>,
+    pub mode: PermissionMode,
+    pub restrictions: Restrictions,
+    pub approved: bool,
+    pub host: bool,
 }
 
 /// How a session may use a browser it is connected to.
@@ -170,12 +171,7 @@ type GrantHookGuard = HookRegistration;
 #[cfg(test)]
 enum GrantHookGuard {
     Global(#[allow(dead_code)] HookRegistration),
-    Local(#[allow(dead_code)] crate::authorization::TestGrantHookGuard),
-}
-
-enum ExistingProfileAuth {
-    Allowed(ExistingProfileAuthSource),
-    AskHost(PermissionMode),
+    Local(#[allow(dead_code)] crate::restrictions::TestGrantHookGuard),
 }
 
 /// One caller's connection to one browser. Dropping it closes the socket
@@ -190,7 +186,8 @@ struct BrowserSession {
     auth_source: ExistingProfileAuthSource,
     cdp: Arc<CdpConnection>,
     windows: Vec<Arc<Window>>,
-    child: Option<(Launched, ProcessFingerprint)>,
+    // Holds the browser open and closes it on eviction.
+    _child: Option<(Launched, ProcessFingerprint)>,
 }
 
 /// A native window and the browser tabs in it.
@@ -228,27 +225,19 @@ impl BrowserSession {
 
     /// A transport may outlive or precede the public session it carried.
     fn ends_with(&self, ended: &str) -> bool {
-        let live = |session: &str| {
-            let status = episode_status(session);
-            matches!(status, EpisodeStatus::Live(_) | EpisodeStatus::Ending(_))
-        };
         self.owners[0] == ended
-            || self.owners[1..].iter().any(|owner| owner == ended) && !live(&self.owners[0])
     }
 }
 
 pub struct BrowserEngine {
     pub(super) platform: Arc<dyn BrowserPlatform>,
-    broker: Arc<ApprovalBroker>,
-    owned: Arc<ProtectedResourceOwnershipStore>,
     sessions: Mutex<Vec<BrowserSession>>,
     /// Sessions that want the same browser share one connection, and so one
     /// prompt.
     dialing: tokio::sync::Mutex<()>,
-    session_end: OnceLock<HookRegistration>,
     grant_change: OnceLock<GrantHookGuard>,
     #[cfg(test)]
-    grants: Option<Arc<crate::authorization::TestGrantRegistry>>,
+    grants: Option<Arc<crate::restrictions::TestGrantRegistry>>,
 }
 
 /// What `browser_prepare` was asked for.
@@ -275,55 +264,33 @@ pub(super) enum Prepared {
 type Ready = (Prepared, Option<Arc<Window>>);
 
 impl BrowserEngine {
-    pub fn new_with_runtime_services(
-        platform: Arc<dyn BrowserPlatform>,
-        broker: Arc<ApprovalBroker>,
-        owned: Arc<ProtectedResourceOwnershipStore>,
-    ) -> Arc<Self> {
+    pub fn new(platform: Arc<dyn BrowserPlatform>) -> Arc<Self> {
         Self::new_inner(
             platform,
-            broker,
-            owned,
             #[cfg(test)]
             None,
         )
     }
-
     #[cfg(test)]
     pub(super) fn new_with_grants(
         platform: Arc<dyn BrowserPlatform>,
-        provider: Option<Arc<dyn ProtectedConsentProvider>>,
-        grants: Arc<crate::authorization::TestGrantRegistry>,
+        _provider: Option<Arc<dyn ProtectedConsentProvider>>,
+        grants: Arc<crate::restrictions::TestGrantRegistry>,
     ) -> Arc<Self> {
-        let broker = Arc::new(ApprovalBroker::new(provider));
-        Self::new_inner(platform, broker, Arc::default(), Some(grants))
+        Self::new_inner(platform, Some(grants))
     }
-
     fn new_inner(
         platform: Arc<dyn BrowserPlatform>,
-        broker: Arc<ApprovalBroker>,
-        owned: Arc<ProtectedResourceOwnershipStore>,
-        #[cfg(test)] grants: Option<Arc<crate::authorization::TestGrantRegistry>>,
+        #[cfg(test)] grants: Option<Arc<crate::restrictions::TestGrantRegistry>>,
     ) -> Arc<Self> {
         let engine = Arc::new(Self {
             platform,
-            broker,
-            owned,
             sessions: Default::default(),
             dialing: Default::default(),
-            session_end: OnceLock::new(),
             grant_change: OnceLock::new(),
             #[cfg(test)]
             grants: grants.clone(),
         });
-        let weak = Arc::downgrade(&engine);
-        let hook = crate::session::register_scoped_session_end_hook(move |session| {
-            if let Some(engine) = weak.upgrade() {
-                engine.end_session(session);
-            }
-        });
-        let _ = engine.session_end.set(hook);
-
         let weak_grants = Arc::downgrade(&engine);
         let on_grant_change = move || {
             if let Some(engine) = weak_grants.upgrade() {
@@ -392,7 +359,7 @@ impl BrowserEngine {
         drop(evicted);
     }
 
-    fn end_session(&self, ended: &str) {
+    pub(crate) fn end_session(&self, ended: &str) {
         let mut sessions = self.sessions.lock().unwrap();
         let over = |session: &mut BrowserSession| session.ends_with(ended);
         let over: Vec<_> = sessions.extract_if(.., over).collect();
@@ -401,13 +368,7 @@ impl BrowserEngine {
         }
         // Ending a browser takes a moment, so others need not wait for it.
         drop(sessions);
-        for session in over {
-            if let Some((_, process)) = &session.child {
-                for owner in &session.owners {
-                    self.owned.remove_process(owner, process);
-                }
-            }
-        }
+        drop(over);
     }
 
     /// The caller's connection to `pid`, or `None` while it is detached.
@@ -456,11 +417,6 @@ impl BrowserEngine {
     ) {
         let mut owners = vec![caller.session.clone()];
         owners.extend(caller.transport.clone().filter(|t| *t != caller.session));
-        if let Some((_, process)) = &child {
-            for owner in &owners {
-                self.owned.mark_driver_owned_process(owner, process.clone());
-            }
-        }
         self.sessions.lock().unwrap().push(BrowserSession {
             owners,
             pid,
@@ -470,7 +426,7 @@ impl BrowserEngine {
             auth_source,
             cdp,
             windows: Vec::new(),
-            child,
+            _child: child,
         });
     }
 
@@ -508,7 +464,7 @@ impl BrowserEngine {
                     auth_source,
                     cdp,
                     windows: Vec::new(),
-                    child: None,
+                    _child: None,
                 });
             } else {
                 rejected_cdp = Some(cdp);
@@ -529,6 +485,10 @@ impl BrowserEngine {
         let caller = Caller {
             session: session.to_owned(),
             transport: None,
+            mode: PermissionMode::Standard,
+            restrictions: Default::default(),
+            approved: false,
+            host: false,
         };
         let connected = self.connected(&caller, pid);
         connected.is_some_and(|(_, access)| access == EndpointAccessClass::DriverOwned)
@@ -599,7 +559,6 @@ impl BrowserEngine {
                  to a running one",
             )
         })?;
-        authorize_isolated(&profile)?;
         let installed = || {
             self.platform
                 .executables()
@@ -651,45 +610,17 @@ impl BrowserEngine {
     ) -> Refused<Ready> {
         // Step 1 (pre-process-probe): check whether any grant or host exists so
         // nonexistent PIDs keep returning the standard ungranted refusal.
-        let _ = self.authorize_existing(pid, window_id, None)?;
+        let _ = self.authorize_existing(caller, None)?;
         let process = self.cdp_process(pid).await?;
         let product = process.classification.product_kind;
         // Step 2 (post-process-probe): verify the resolved browser product is covered.
-        let auth = self.authorize_existing(pid, window_id, Some(product))?;
+        let auth_source = self.authorize_existing(caller, Some(product))?;
         self.native_window(pid, window_id).await?;
         if self.connected(caller, pid).is_some() {
             let window = self.ready_window(caller, pid, window_id).await;
             return Ok((Prepared::Attached, window));
         }
-        let url = self.endpoint(pid, &process).await?;
-        let url = url.ok_or_else(|| remote_debugging_off(&process.classification))?;
-        // A browser started with a debugging port accepts connections as they
-        // come. One whose person turned debugging on asks about each.
-        let debugged = |arg: &String| arg.starts_with("--remote-debugging-port");
-        let prompts = !process.args.iter().any(debugged) && self.shared(&url).is_none();
-        if prompts && !foreground && self.platform.prompt_activates(pid) {
-            return Err(prompt_needs_foreground(pid));
-        }
-        let auth_source = match auth {
-            ExistingProfileAuth::Allowed(source) => source,
-            ExistingProfileAuth::AskHost(mode) => {
-                let consent = self.broker.request(
-                    mode,
-                    "browser_prepare.existing_profile",
-                    RiskClass::R2,
-                    caller.session.clone(),
-                    caller.transport.clone().unwrap_or(caller.session.clone()),
-                    json!({"pid":pid, "window_id":window_id, "browser_product":product}),
-                    format!("Attach Cua Driver to {product:?} window {window_id} using its logged-in profile"),
-                );
-                self.broker.approve(&consent).await.map_err(|error| {
-                    let message =
-                        format!("existing-profile authorization was not granted: {error}");
-                    refuse(Code::BrowserConsentRequired, message)
-                })?;
-                ExistingProfileAuthSource::ApprovalHost
-            }
-        };
+        let (url, prompts) = self.existing_endpoint(pid, &process, foreground).await?;
         let limit = if prompts {
             PROMPT_TIMEOUT
         } else {
@@ -763,46 +694,62 @@ impl BrowserEngine {
         if self.owns_browser(&caller.session, pid) {
             return false;
         }
-        let context = current_dispatch_authorization_context();
-        let mut adapters = ENFORCEMENT_ADAPTERS.iter();
-        let observation = adapters.find(|adapter| adapter.id == "private_observation");
-        let asks = observation
-            .zip(context.as_ref())
-            .is_some_and(|(adapter, context)| {
-                let behavior = adapter.profile_behavior.for_mode(context.mode());
-                matches!(behavior, ModeBehavior::RequireGrant | ModeBehavior::Deny)
-            });
-        let manifest = context.as_ref().and_then(|c| c.capability_manifest());
-        asks || manifest.is_none() && self.broker.provider_id().is_some()
+        caller.host && !caller.restrictions.bounded() && caller.mode == PermissionMode::Standard
+            || caller
+                .restrictions
+                .decision("get_browser_state", &json!({"pid":pid}))
+                == Decision::Ask
     }
-
+    pub(crate) async fn needs_approval(
+        &self,
+        pid: i64,
+        window: u64,
+        foreground: bool,
+    ) -> Refused<bool> {
+        let process = self.cdp_process(pid).await?;
+        if self.grant_covers_product(
+            "existing_profile",
+            Some(process.classification.product_kind),
+        ) {
+            return Ok(false);
+        }
+        self.native_window(pid, window).await?;
+        self.existing_endpoint(pid, &process, foreground).await?;
+        Ok(true)
+    }
+    async fn existing_endpoint(
+        &self,
+        pid: i64,
+        process: &BrowserProcess,
+        foreground: bool,
+    ) -> Refused<(String, bool)> {
+        let url = self
+            .endpoint(pid, process)
+            .await?
+            .ok_or_else(|| remote_debugging_off(&process.classification))?;
+        let prompts = !process
+            .args
+            .iter()
+            .any(|arg| arg.starts_with("--remote-debugging-port"))
+            && self.shared(&url).is_none();
+        if prompts && !foreground && self.platform.prompt_activates(pid) {
+            return Err(prompt_needs_foreground(pid));
+        }
+        Ok((url, prompts))
+    }
     /// Whether policy and manifest let `get_browser_state` show this window.
     async fn may_show(&self, caller: &Caller, pid: i64, window_id: u64) -> bool {
         let tool = "get_browser_state";
         let args = json!({"pid":pid, "window_id":window_id, "session":caller.session});
-        let Some(context) = current_dispatch_authorization_context() else {
-            return crate::policy::authorize_tool_call(tool, &args).is_ok();
-        };
-        if authorize_tool_call_with_context(tool, &args, &context).is_err() {
-            return false;
-        }
-        let Some(manifest) = context.capability_manifest() else {
-            return true;
-        };
-        let mut window = json!({"kind":"window", "pid":pid, "window_id":window_id});
-        let allows = |window: &Value| {
-            let allowed = manifest.authorize_protected_resource("private_observation", window);
-            allowed.is_ok()
-        };
-        if allows(&window) {
-            return true;
-        }
-        // The manifest may name the application instead of the window.
-        let Some(process) = self.platform.process_fingerprint(pid).await else {
-            return false;
-        };
-        window["fingerprint"] = json!(process);
-        allows(&window)
+        let process = self.platform.process_fingerprint(pid).await;
+        caller.restrictions.check(
+            tool,
+            &args,
+            &crate::restrictions::Evidence {
+                process: process.as_ref(),
+                ..Default::default()
+            },
+        ) == Ok(Decision::Allow)
     }
 
     /// Whether the runtime lets this session use a person's own profile.
@@ -813,39 +760,22 @@ impl BrowserEngine {
     /// that an active grant specifically covers `p`.
     fn authorize_existing(
         &self,
-        pid: i64,
-        window_id: u64,
+        caller: &Caller,
         product: Option<BrowserProduct>,
-    ) -> Refused<ExistingProfileAuth> {
+    ) -> Refused<ExistingProfileAuthSource> {
         let refused = |message| refuse(Code::BrowserConsentRequired, message);
-        let context = current_dispatch_authorization_context();
-        let mode = match &context {
-            Some(context) => context.mode(),
-            None => crate::authorization::configured_permission_mode()
-                .map_err(|error| refused(format!("permission mode is unavailable: {error}")))?,
-        };
-        if let Some(manifest) = context.as_ref().and_then(|c| c.capability_manifest()) {
-            let call = json!({"pid":pid, "window_id":window_id,
-                "strategy":{"kind":"existing_profile"}});
-            manifest_allows(Some(manifest), &call)?;
-        } else if mode == PermissionMode::Bounded {
-            return Err(refused(
-                "bounded mode needs an approved capability manifest".to_owned(),
-            ));
-        }
+        let mode = caller.mode;
         let granted = match product {
             None => self.has_any_active_grant("existing_profile"),
             Some(product) => self.grant_covers_product("existing_profile", Some(product)),
         };
         match mode {
-            PermissionMode::Unrestricted | PermissionMode::Bounded => Ok(
-                ExistingProfileAuth::Allowed(ExistingProfileAuthSource::ModeWithoutGrant),
-            ),
-            PermissionMode::Standard if granted => Ok(ExistingProfileAuth::Allowed(
-                ExistingProfileAuthSource::LaunchGrant,
-            )),
-            PermissionMode::Standard if self.broker.provider_id().is_some() => {
-                Ok(ExistingProfileAuth::AskHost(mode))
+            PermissionMode::Unrestricted | PermissionMode::Bounded => {
+                Ok(ExistingProfileAuthSource::ModeWithoutGrant)
+            }
+            PermissionMode::Standard if granted => Ok(ExistingProfileAuthSource::LaunchGrant),
+            PermissionMode::Standard if caller.approved => {
+                Ok(ExistingProfileAuthSource::ApprovalHost)
             }
             PermissionMode::Standard => {
                 let browser_cli = product.and_then(|p| p.cli_name());
@@ -996,9 +926,20 @@ impl BrowserEngine {
             {"tool":"get_window_state", "arguments":{"pid":pid, "window_id":window_id,
                 "session":session}},
         ]);
-        let denied = self
-            .authorize_existing(pid, window_id, Some(class.product_kind))
-            .err();
+        let request =
+            json!({"pid":pid,"window_id":window_id,"strategy":{"kind":"existing_profile"}});
+        let denied = if caller.restrictions.decision("browser_prepare", &request) == Decision::Deny
+        {
+            Some(refuse(
+                Code::BrowserConsentRequired,
+                "window outside manifest",
+            ))
+        } else if caller.host {
+            None
+        } else {
+            self.authorize_existing(caller, Some(class.product_kind))
+                .err()
+        };
         let missing_grant = |denied: &BrowserRefusal| {
             let detail = denied.detail.as_ref()?;
             (detail["reason"] == "launch_grant_required").then(|| detail["permission_mode"].clone())
@@ -1096,10 +1037,9 @@ impl BrowserEngine {
         window_id: u64,
         refresh: Option<&str>,
     ) -> Refused<Arc<Window>> {
-        let context = current_dispatch_authorization_context();
-        let manifest = context.as_ref().and_then(|c| c.capability_manifest());
+        let manifest = caller.restrictions.bounded();
         // A manifest may not allow reading these pages, not even this much.
-        let bound = self.bind_window(caller, pid, window_id, refresh, manifest.is_none());
+        let bound = self.bind_window(caller, pid, window_id, refresh, !manifest);
         bound.await
     }
 
@@ -1217,11 +1157,15 @@ impl BrowserEngine {
     }
 
     /// Refuse a tab that shows a page the session's manifest does not allow.
-    pub(super) async fn authorize_origin(&self, cdp: &CdpConnection, tab: &Tab) -> Refused<()> {
-        let context = current_dispatch_authorization_context();
-        let Some(manifest) = context.as_ref().and_then(|c| c.capability_manifest()) else {
+    pub(super) async fn authorize_origin(
+        &self,
+        manifest: &Restrictions,
+        cdp: &CdpConnection,
+        tab: &Tab,
+    ) -> Refused<()> {
+        if !manifest.bounded() {
             return Ok(());
-        };
+        }
         let url = self.live_url(cdp, tab).await?;
         let allowed = manifest.authorize_browser_url(&url);
         allowed.map_err(|error| {
@@ -1582,24 +1526,6 @@ pub fn is_valid_isolated_profile_name(name: &str) -> bool {
 }
 
 /// Whether the session's manifest permits starting a browser on `profile`.
-fn authorize_isolated(profile: &IsolatedProfile) -> Refused<()> {
-    let context = current_dispatch_authorization_context();
-    let Some(context) = context.filter(|context| {
-        context.mode() == PermissionMode::Bounded || context.capability_manifest().is_some()
-    }) else {
-        return Ok(());
-    };
-    let call = json!({"allow_launch":true, "profile":profile});
-    manifest_allows(context.capability_manifest(), &call)
-}
-
-fn manifest_allows(manifest: Option<&SessionManifest>, call: &Value) -> Refused<()> {
-    manifest
-        .ok_or_else(|| "bounded mode needs an approved capability manifest".to_owned())
-        .and_then(|manifest| manifest.authorize_call("browser_prepare", call))
-        .map_err(|error| refuse(Code::BrowserConsentRequired, error))
-}
-
 impl IsolatedProfile {
     /// The profile's directory, which may not exist yet.
     fn path(&self) -> Result<PathBuf, &'static str> {

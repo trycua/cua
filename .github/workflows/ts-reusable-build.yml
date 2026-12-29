@@ -28,10 +28,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Use Node.js 24.x
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24.x"
 
@@ -49,8 +49,10 @@ jobs:
 
       - name: Install dependencies
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
-          if [ "${{ inputs.package_manager }}" = "bun" ]; then
+          if [ "$INPUT_PACKAGE_MANAGER" = "bun" ]; then
             bun install --frozen-lockfile
           else
             pnpm install --frozen-lockfile
@@ -58,8 +60,10 @@ jobs:
 
       - name: Build package
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
-          if [ "${{ inputs.package_manager }}" = "bun" ]; then
+          if [ "$INPUT_PACKAGE_MANAGER" = "bun" ]; then
             if grep -q '"build"' package.json; then
               bun run build
             fi
@@ -69,6 +73,8 @@ jobs:
 
       - name: Verify build
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
-          echo "Successfully built @trycua/${{ inputs.package_name }}"
+          echo "Successfully built @trycua/${INPUT_PACKAGE_NAME}"
           ls -la

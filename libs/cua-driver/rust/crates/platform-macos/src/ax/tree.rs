@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! AX tree walker: produces the treeMarkdown string and element cache.
+//! AX tree walker: produces the rows and the element cache.
 //!
 //! Format (matching libs/cua-driver exactly):
 //!   `INDENT- [N] AXRole "Title" [value="..." actions=[...]]`
@@ -28,8 +28,9 @@ use super::responsiveness::{
     ElementTimeoutReset, MIN_AX_MESSAGING_TIMEOUT_SECONDS,
 };
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
+use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, SiblingShares, Walk};
-use cua_driver_core::accessibility::{Frame, Node};
+use cua_driver_core::accessibility::{Frame, Node, RowNote, TreeText};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -87,8 +88,7 @@ pub struct AXNode {
     pub custom_actions: Vec<super::actions::CustomAction>,
     /// The control itself; `None` only in tests.
     pub element: Option<Ax>,
-    /// Depth in the rendered markdown tree (matches the indent level used in
-    /// `tree_markdown`). Unnamed AXScrollArea/AXGroup layout wrappers collapse
+    /// Depth in the rendered tree (matches the indent level used in its text). Unnamed AXScrollArea/AXGroup layout wrappers collapse
     /// so children share the parent's depth; named ones, and unnamed ones
     /// with a custom action, keep their own row.
     pub depth: usize,
@@ -100,7 +100,7 @@ pub struct AXNode {
     pub frame: Option<[f64; 4]>,
     /// AXValue coerced to a string for ALL CF types (CFNumber → "8",
     /// CFBoolean → "1"/"0", CFString as-is). Kept separate from `value`
-    /// (string-only) so tree_markdown and the has_content gate — both of
+    /// (string-only) so the tree text and the has_content gate — both of
     /// which read `value` — stay byte-identical; only the structured
     /// `elements` array consumes this.
     pub value_state: Option<String>,
@@ -293,6 +293,8 @@ impl AXNode {
             in_web_content: self.in_web_content,
             automation_id: self.identifier.as_deref(),
             enabled: self.enabled,
+            name: self.title.as_deref(),
+            native_help: self.help.as_deref(),
             value: self.value.as_deref(),
             description: self.description.as_deref(),
             placeholder: shown_placeholder(self),
@@ -346,7 +348,7 @@ impl AXNode {
 }
 
 pub struct TreeWalkResult {
-    pub tree_markdown: String,
+    pub text: TreeText,
     pub nodes: Vec<AXNode>,
     /// True when the walk was cut short by its node or time budget.
     pub truncated: bool,
@@ -379,7 +381,7 @@ impl TreeWalkResult {
         launch_wait_ms: u64,
     ) -> Self {
         Self {
-            tree_markdown: walk.note().unwrap_or_default(),
+            text: TreeText::default(),
             nodes: Vec::new(),
             truncated: walk.truncated(),
             walk,
@@ -442,8 +444,8 @@ pub fn walk_tree(pid: i32, window_id: Option<u32>, query: Option<&str>) -> TreeW
 /// Walk the AX tree with caller-supplied caps. See [`walk_tree`] for the
 /// common case (defaults apply). `max_elements`/`max_depth` clamp the
 /// rendered tree breadth-wise (DFS truncated when the element counter hits
-/// the cap) and depth-wise (nodes whose markdown indent would exceed the cap
-/// are omitted). Markdown and the `nodes` vec are truncated identically.
+/// the cap) and depth-wise (nodes whose indent would exceed the cap
+/// are omitted). The text and the `nodes` vec are truncated identically.
 ///
 /// These caps protect against Electron / Obsidian / large web apps
 /// that produce 10k+ element trees and blow context windows.
@@ -879,20 +881,11 @@ pub(crate) fn walk_tree_reaching(
         }
     }
 
-    let mut tree_markdown = tree.render(query);
+    let text = tree.text(query).out_of_view(rows_out_of_view);
     let walk = tree.budget.outcome();
 
-    if let Some(note) = walk.note() {
-        tree_markdown.push('\n');
-        tree_markdown.push_str(&note);
-    }
-    if rows_out_of_view > 0 {
-        tree_markdown.push('\n');
-        tree_markdown.push_str(&rows_out_of_view_note(rows_out_of_view));
-    }
-
     TreeWalkResult {
-        tree_markdown,
+        text,
         nodes: tree.nodes,
         truncated: walk.truncated(),
         walk,
@@ -1470,13 +1463,6 @@ fn has_rows(role: &str) -> bool {
     matches!(role, "AXTable" | "AXList" | "AXOutline")
 }
 
-fn rows_out_of_view_note(count: usize) -> String {
-    format!(
-        "{count} row(s) scrolled out of view are not listed. Pass query to search every row, \
-         full_output:true to list them all, or scroll."
-    )
-}
-
 /// Sequence the three phases of one node visit under a single `deadline`.
 /// If `deadline` expires after `read_attrs`, `read_row` (secondary IPCs such
 /// as `copy_action_names_checked`) and `read_children` are skipped. If it
@@ -1639,13 +1625,18 @@ unsafe fn walk_element(
             if let Some(node) = node {
                 next_parent = node.element_index.or(parent_index);
                 child_depth += 1;
-                let mut line = format_node_line(&node);
-                if read_role == "AXMenuBar" {
-                    line.push(' ');
-                    line.push_str(COLLAPSED_MENU_NOTE);
-                }
+                let menu_bar = [RowNote::ClosedMenus];
+                let row = Node {
+                    notes: if read_role == "AXMenuBar" {
+                        &menu_bar
+                    } else {
+                        &[]
+                    },
+                    ..node.text_row()
+                };
+                let row = row.text(Platform::Macos);
                 let index = node.element_index;
-                tree.push(node, depth, index, Some(line));
+                tree.push(node, depth, index, Some(row));
             } else if !is_layout_container(read_role) {
                 child_depth += 1;
             }
@@ -1724,7 +1715,7 @@ unsafe fn read_row(
     // (parens), breaking _find_calc_button which searches for "(2)".
     let title = attrs.string(NodeAttr::Title);
     // Read AXValue once with enough type information to preserve the existing
-    // string-only markdown while also exposing numeric/boolean control state.
+    // string-only text while also exposing numeric/boolean control state.
     let copied_value = attrs.stringish(NodeAttr::Value);
     let value = copied_value
         .as_ref()
@@ -1825,7 +1816,7 @@ unsafe fn read_row(
     // toolbar item in a window that is not key), not a reason to hide the row.
     // click, set_value and type_text re-read
     // AXEnabled before dispatch and refuse a disabled token target with
-    // `element_disabled` (`tools::refuse_if_disabled`). Native (non-web)
+    // `element_disabled` (`os::refuse::refuse_if_disabled`). Native (non-web)
     // actionless `AXLink` nodes skip this read so SwiftUI's `AXEnabled=false`
     // on clickable inline links is not published as disabled (#9254).
     let enabled =
@@ -1954,24 +1945,15 @@ mod web_content_role_tests {
     }
 }
 
+#[cfg(test)]
 fn format_node_line(node: &AXNode) -> String {
-    node.text_row().markdown(
-        cua_driver_contract::Platform::Macos,
-        node.title.as_deref(),
-        node.help.as_deref(),
-    )
+    node.text_row().text(Platform::Macos).to_string()
 }
-
-/// Shown on the menu bar row. A read lists the menu titles and the items of
-/// an open menu only; the items of a closed menu are never read (see
-/// `super::menu_reads`).
-pub(crate) const COLLAPSED_MENU_NOTE: &str =
-    "(menus collapsed: closed menus are not read; run an item with invoke_menu path, \
-     which lists a level's items when a segment is not found)";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::accessibility::RowText;
     use std::cell::Cell;
 
     /// Issue #4039: an unresolved scope reports how many top-level AXWindows
@@ -2048,15 +2030,6 @@ mod tests {
             "AXBrowser",
         ] {
             assert!(!has_rows(role), "{role}");
-        }
-    }
-
-    #[test]
-    fn rows_left_out_are_announced_with_the_ways_to_reach_them() {
-        let note = rows_out_of_view_note(4_980);
-        assert!(note.starts_with("4980 row(s)"), "{note}");
-        for remedy in ["query", "full_output:true", "scroll"] {
-            assert!(note.contains(remedy), "{note}");
         }
     }
 
@@ -2410,7 +2383,7 @@ mod tests {
         assert!(keeps_row("AXLink", false, true, false));
         assert!(!keeps_row("AXLink", false, false, false));
 
-        // Indexed actionless AXLink omits enabled=false from tree markdown while
+        // Indexed actionless AXLink omits enabled=false from the tree text while
         // a disabled link with AXPress still renders it.
         let inline_link = AXNode {
             element_index: Some(2),
@@ -2695,7 +2668,7 @@ mod tests {
             |_| Ok("AXWindow"),
             |_| Ok("window-row"),
             |_, row| {
-                tree.push(row, 0, Some(0), Some("- [0] AXWindow".into()));
+                tree.push(row, 0, Some(0), Some(RowText::default()));
                 Ok(true)
             },
             |_| Ok(vec!["child-1"]),
@@ -2741,7 +2714,7 @@ mod tests {
                 Ok("button-row")
             },
             |_, row| {
-                tree2.push(row, 0, Some(0), Some("- [0] AXButton".into()));
+                tree2.push(row, 0, Some(0), Some(RowText::default()));
                 Ok(true)
             },
             |_| panic!("children_of must be skipped once read_row exhausts deadline"),
@@ -3001,7 +2974,7 @@ mod tests {
                 },
                 |_| Ok("omnibox"),
                 |_, row| {
-                    tree.push(row, 0, Some(0), Some("- [0] AXTextField".into()));
+                    tree.push(row, 0, Some(0), Some(RowText::default()));
                     Ok(false)
                 },
                 |_| Ok(Vec::<&str>::new()),

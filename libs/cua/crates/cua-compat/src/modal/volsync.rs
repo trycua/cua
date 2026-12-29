@@ -20,6 +20,9 @@ use tokio::sync::Mutex;
 /// How often changes in a mount are pushed.
 const PUSH_EVERY: Duration = Duration::from_secs(3);
 
+/// How long a guest may take to list a mount.
+const LIST_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// What a file was when last in sync: size and modification time (ms).
 type Known = BTreeMap<String, (u64, i64)>;
 
@@ -42,6 +45,35 @@ pub struct VolSync {
     driver: String,
     mounts: Mutex<Vec<Mount>>,
     task: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+/// Parses `find -printf '%s\t%T@\t%P\0'`: the name comes last and ends with
+/// the one byte no name has, so a name with a tab or a line end is not taken
+/// for another file's.
+fn listing(out: &str) -> Known {
+    let mut k = Known::new();
+    for l in out.split('\0') {
+        let mut p = l.splitn(3, '\t');
+        if let (Some(size), Some(t), Some(path)) = (p.next(), p.next(), p.next())
+            && let (Ok(size), Ok(t)) = (size.parse::<u64>(), t.parse::<f64>())
+        {
+            k.insert(path.to_string(), (size, (t * 1000.0) as i64));
+        }
+    }
+    k
+}
+
+/// What was known and is not in the listing any more, when the listing is
+/// `whole`; nothing can be said from part of one.
+fn deleted(known: &Known, now: &Known, whole: bool) -> Vec<String> {
+    if !whole {
+        return Vec::new();
+    }
+    known
+        .keys()
+        .filter(|k| !now.contains_key(*k))
+        .cloned()
+        .collect()
 }
 
 /// Files under `prefix` on the host: relative path, size, modified (ms).
@@ -97,24 +129,23 @@ impl VolSync {
         }
     }
 
-    /// The guest's files under `dir`: relative path -> (size, mtime ms).
-    async fn guest_files(&self, dir: &str) -> Result<Known, String> {
-        let out = self
-            .sh(
-                "find \"$1\" -type f -printf '%P\\t%s\\t%T@\\n' 2>/dev/null || true",
+    /// The guest's files under `dir`, relative path -> (size, mtime ms), and
+    /// whether that is all of them: a file missing from a listing that failed
+    /// halfway was not deleted.
+    async fn guest_files(&self, dir: &str) -> Result<(Known, bool), String> {
+        let out = tokio::time::timeout(
+            LIST_TIMEOUT,
+            crate::guest::run_as(
+                &self.client,
+                &self.driver,
+                "root",
+                "find \"$1\" -type f -printf '%s\\t%T@\\t%P\\0' 2>/dev/null",
                 &[dir],
-            )
-            .await?;
-        let mut k = Known::new();
-        for l in out.lines() {
-            let mut p = l.split('\t');
-            if let (Some(path), Some(size), Some(t)) = (p.next(), p.next(), p.next())
-                && let (Ok(size), Ok(t)) = (size.parse::<u64>(), t.parse::<f64>())
-            {
-                k.insert(path.to_string(), (size, (t * 1000.0) as i64));
-            }
-        }
-        Ok(k)
+            ),
+        )
+        .await
+        .map_err(|_| "listing the files took too long".to_string())??;
+        Ok((listing(&out.stdout_str()), out.success()))
     }
 
     /// Copies host files (`paths`, relative to the mount's folder) into the
@@ -170,7 +201,7 @@ impl VolSync {
         self.sh("mkdir -p -- \"$1\"", &[guest]).await?;
         let paths: Vec<String> = files.into_iter().map(|f| f.0).collect();
         self.copy_in(&m, &paths).await?;
-        m.known = self.guest_files(guest).await?;
+        m.known = self.guest_files(guest).await?.0;
         if read_only {
             // A bind mount where the Space can make one; otherwise the files
             // are made read-only (code running as root can still change them,
@@ -190,7 +221,7 @@ impl VolSync {
     pub async fn push(&self) {
         let mut mounts = self.mounts.lock().await;
         for m in mounts.iter_mut().filter(|m| !m.read_only) {
-            let Ok(now) = self.guest_files(&m.guest).await else {
+            let Ok((now, whole)) = self.guest_files(&m.guest).await else {
                 continue;
             };
             for (rel, state) in &now {
@@ -211,19 +242,19 @@ impl VolSync {
                     m.known.insert(rel.clone(), *state);
                 }
             }
-            let gone: Vec<String> = m
-                .known
-                .keys()
-                .filter(|k| !now.contains_key(*k))
-                .cloned()
-                .collect();
-            for rel in gone {
-                let _ = self
+            for rel in deleted(&m.known, &now, whole) {
+                match self
                     .backend
                     .volume_delete(&self.who, &format!("{}/{rel}", m.folder))
-                    .await;
-                m.known.remove(&rel);
-                m.pulled.remove(&rel);
+                    .await
+                {
+                    Ok(()) | Err(BackendError::NotFound(_)) => {
+                        m.known.remove(&rel);
+                        m.pulled.remove(&rel);
+                    }
+                    // Still known: the next push tries again.
+                    Err(e) => tracing::warn!("compat: deleting {rel} from the volume: {e}"),
+                }
             }
         }
     }
@@ -270,7 +301,18 @@ impl VolSync {
                 let _ = self.sh("rm -f -- \"$1/$2\"", &[&m.guest, rel]).await;
             }
             m.pulled = files.into_iter().map(|(p, s, t)| (p, (s, t))).collect();
-            m.known = self.guest_files(&m.guest).await.unwrap_or_default();
+            // Only what was fetched or removed here is in sync now: any other
+            // change since the push above is still to be pushed.
+            for rel in &removed {
+                m.known.remove(rel);
+            }
+            if let Ok((now, _)) = self.guest_files(&m.guest).await {
+                for rel in fresh {
+                    if let Some(state) = now.get(&rel) {
+                        m.known.insert(rel, *state);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -294,5 +336,28 @@ impl VolSync {
             t.abort();
         }
         self.push().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_partial_listing_deletes_nothing() {
+        let known = listing("1\t1.5\ta\x002\t2.0\tsub/b\0");
+        assert_eq!(known["a"], (1, 1500));
+        // `find` stopped before it reached sub/.
+        let now = listing("1\t1.5\ta\0");
+        assert_eq!(deleted(&known, &now, true), ["sub/b"]);
+        assert!(deleted(&known, &now, false).is_empty());
+    }
+
+    #[test]
+    fn a_name_with_a_line_end_is_one_file() {
+        let k = listing("1\t1.0\tx\nother\t9\t9.0\x002\t2.0\tother\0");
+        assert_eq!(k.len(), 2);
+        assert_eq!(k["x\nother\t9\t9.0"], (1, 1000));
+        assert_eq!(k["other"], (2, 2000));
     }
 }

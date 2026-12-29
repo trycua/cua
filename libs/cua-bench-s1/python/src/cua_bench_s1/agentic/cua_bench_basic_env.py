@@ -96,6 +96,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from ..datagen.cua_bench_basic import scalar_reward
+
 #: Hard per-episode step cap for agentic rollouts on this family.
 MAX_STEPS = 20
 
@@ -264,18 +266,23 @@ class CuaBenchBasicEnv:
         # caller gets our clean truncation rather than that exception.
         env.max_steps = self.max_steps + 1
 
-        screenshot, task_cfg = await env.reset(task_id=self.task_index)
-        if self.fit_layout:
-            # Only did something on cua-bench's retired `simulated` provider
-            # (clipped window iframes); a no-op on a real desktop. See
-            # `cua_bench_s1.datagen.cua_bench_basic.fit_window_layout`.
-            from ..datagen.cua_bench_basic import fit_window_layout
-
-            pid = _first_window_pid(env.session)
-            if pid is not None:
-                await fit_window_layout(env.session, pid)
-                screenshot = await env.session.screenshot()
+        # Owned from here on: a failed setup still has a sandbox to release.
         self._env = env
+        try:
+            screenshot, task_cfg = await env.reset(task_id=self.task_index)
+            if self.fit_layout:
+                # Only did something on cua-bench's retired `simulated` provider
+                # (clipped window iframes); a no-op on a real desktop. See
+                # `cua_bench_s1.datagen.cua_bench_basic.fit_window_layout`.
+                from ..datagen.cua_bench_basic import fit_window_layout
+
+                pid = _first_window_pid(env.session)
+                if pid is not None:
+                    await fit_window_layout(env.session, pid)
+                    screenshot = await env.session.screenshot()
+        except BaseException:
+            await self.close()
+            raise
         self._task = task_cfg
         self.step_count = 0
         self.done = False
@@ -367,7 +374,7 @@ class CuaBenchBasicEnv:
         numeric."""
         if self._env is None:
             raise RuntimeError("call reset() before evaluate()")
-        return _scalar_reward(await self._env.evaluate())
+        return scalar_reward(await self._env.evaluate())
 
     async def solve(self) -> float | None:
         """Runs the env's own bundled reference solution and returns its real
@@ -402,21 +409,6 @@ def _first_window_pid(session: Any) -> str | None:
     return None
 
 
-def _scalar_reward(result: Any) -> float | None:
-    if isinstance(result, (list, tuple)):
-        vals = [v for v in result if isinstance(v, (int, float))]
-        return float(sum(vals) / len(vals)) if vals else None
-    if isinstance(result, bool):
-        return 1.0 if result else 0.0
-    if isinstance(result, (int, float)):
-        return float(result)
-    if isinstance(result, dict):
-        for k in ("reward", "score", "success"):
-            if k in result:
-                return _scalar_reward(result[k])
-    return None
-
-
 async def rollout(
     env_name: str,
     *,
@@ -430,9 +422,10 @@ async def rollout(
     """Drives one full real episode with an async `policy(observation) ->
     action` and returns the real per-episode success/failure signal.
 
-    A policy exception is caught and reported in `EpisodeResult.error` with
+    A policy or evaluator exception is caught and reported in `EpisodeResult.error` with
     `success=False`, rather than crashing a training loop mid-batch -- but it
-    is never silently swallowed.
+    is never silently swallowed. A failure to close the environment is reported
+    there too, and leaves the episode's own result as it was.
     """
     env = CuaBenchBasicEnv(
         env_name,
@@ -442,19 +435,20 @@ async def rollout(
         split=split,
         max_steps=max_steps,
     )
-    error: str | None = None
-    obs: StepResult | None = None
+    errors: list[str] = []
+    reward: float | None = None
     try:
         obs = await env.reset()
         while not obs.done:
             obs = await env.step(await policy(obs))
+        reward = obs.reward if obs.reward is not None else await env.evaluate()
     except Exception as e:  # noqa: BLE001 - reported, never hidden
-        error = f"{type(e).__name__}: {e}"
+        errors.append(f"{type(e).__name__}: {e}")
     finally:
-        reward = obs.reward if obs is not None else None
-        if error is None and obs is not None and obs.reward is None:
-            reward = await env.evaluate()
-        await env.close()
+        try:
+            await env.close()
+        except Exception as e:  # noqa: BLE001 - reported, never hidden
+            errors.append(f"{type(e).__name__}: {e}")
 
     return EpisodeResult(
         env_name=env_name,
@@ -464,7 +458,7 @@ async def rollout(
         n_steps=env.step_count,
         truncated=env.truncated,
         actions=list(env.actions),
-        error=error,
+        error="; ".join(errors) or None,
     )
 
 

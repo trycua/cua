@@ -5,7 +5,6 @@
 //! its events into a channel so writes and reads never wait on each other.
 
 use cua_spacesd_client::{ProcessEvent, SpacesdClient, pb};
-use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 
 /// What the process produced.
@@ -16,6 +15,10 @@ pub enum Out {
     /// The process ended (exit code; -1 when killed by a signal).
     Exit(#[allow(dead_code)] i32),
 }
+
+/// Most output kept while waiting for the end of one message of a guest
+/// process.
+pub const MAX_MESSAGE: usize = 64 << 20;
 
 pub struct Stdio {
     c: SpacesdClient,
@@ -128,9 +131,8 @@ impl Stdio {
         self.signal(pb::Signal::Kill).await;
     }
 
-    /// Next output, or `None` after `t`.
-    pub async fn next(&self, t: Duration) -> Option<Out> {
-        let mut rx = self.rx.lock().await;
-        tokio::time::timeout(t, rx.recv()).await.ok().flatten()
+    /// Next output; `None` once the process is gone.
+    pub async fn next(&self) -> Option<Out> {
+        self.rx.lock().await.recv().await
     }
 }

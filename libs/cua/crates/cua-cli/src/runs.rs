@@ -299,7 +299,7 @@ pub async fn run(a: RunArgs, json: bool, out: &mut dyn Write) -> Result<i32, Cua
                 eprint!("{err}");
             }
             if j["state"] != "succeeded" && j["state"] != "failed" {
-                eprintln!(
+                crate::errln!(
                     "{}: {}",
                     j["state"].as_str().unwrap_or(""),
                     j["error"].as_str().unwrap_or("")
@@ -506,6 +506,12 @@ fn fit_line(s: &str, width: Option<usize>) -> Vec<String> {
     lines
 }
 
+/// The parameters that name job `id` of `run`. Job ids count across runs, so
+/// the coordinator is told the run too and refuses a job of another one.
+pub(crate) fn job_params(run: &str, id: i64) -> Value {
+    json!({"id": id, "run": run})
+}
+
 /// `cua sb runs`.
 pub async fn runs(a: RunsArgs, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
     let target = match (&a.run, a.on.as_deref()) {
@@ -544,14 +550,14 @@ pub async fn runs(a: RunsArgs, json: bool, out: &mut dyn Write) -> Result<i32, C
     };
     if let Some(id) = a.job {
         if a.cancel {
-            let v = request(target, "cancel_job", json!({"id": id})).await?;
+            let v = request(target, "cancel_job", job_params(&run, id)).await?;
             line(
                 out,
                 format!("job {id}: {}", v["state"].as_str().unwrap_or("")),
             );
             return Ok(0);
         }
-        let j = request(target, "job", json!({"id": id})).await?;
+        let j = request(target, "job", job_params(&run, id)).await?;
         if json {
             line(out, j.to_string());
             return Ok(0);
@@ -705,5 +711,10 @@ mod tests {
         assert!(target_of(Some("direct:1.2.3.4:5")).is_err());
         assert_eq!(target_of_run("l-1234"), "local");
         assert_eq!(target_of_run("p-1234"), "pool");
+    }
+
+    #[test]
+    fn a_job_is_named_with_its_run() {
+        assert_eq!(job_params("p-1", 7), json!({"id": 7, "run": "p-1"}));
     }
 }

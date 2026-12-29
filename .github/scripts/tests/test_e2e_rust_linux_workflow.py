@@ -35,6 +35,60 @@ def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> No
     assert "pattern: rust-linux-*" in workflow
 
 
+class XServerTests(unittest.TestCase):
+    """The desktop lanes run on Xvfb, or on request on TigerVNC's Xvnc."""
+
+    SESSION = ROOT / "scripts/ci/linux/x11-session.sh"
+
+    def run_session(self, server: str, xvnc: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = {
+                "dbus-run-session": 'shift; exec "$@"',
+                "openbox": "exit 0",
+                "picom": "exit 0",
+                "sleep": "exec /bin/sleep 0.01",
+                "xvfb-run": 'shift 2; DISPLAY=:77 exec "$@"',
+                "Xtigervnc": xvnc,
+            }
+            for name, body in tools.items():
+                tool = Path(tmp) / name
+                tool.write_text(f"#!/bin/bash\n{body}\n")
+                tool.chmod(0o755)
+            command = 'echo "$DISPLAY [$1]"; exit 7'
+            return subprocess.run(
+                [self.SESSION, "env", f"PATH={tmp}:/usr/bin:/bin", "bash", "-c", command, "_", "a b"],
+                env={"PATH": f"{tmp}:/usr/bin:/bin", "HOME": tmp, "CUA_E2E_X_SERVER": server},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    def test_session_runs_the_command_on_the_selected_server(self) -> None:
+        xvnc = "echo 5 >&3; exec 3>&-; exec /bin/sleep 20"
+        for server, display in (("xvfb", ":77"), ("xvnc", ":5")):
+            with self.subTest(server=server):
+                result = self.run_session(server, xvnc)
+                self.assertEqual((result.returncode, result.stdout), (7, f"{display} [a b]\n"), result.stderr)
+
+    def test_session_fails_when_the_server_does_not_start(self) -> None:
+        result = self.run_session("xvnc", "echo no display; exit 1")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("no display", result.stderr)
+        self.assertEqual(self.run_session("xorg", "exit 1").returncode, 2)
+
+    def test_an_xvnc_run_uses_every_lane_and_never_certifies(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        for lane in ("shared", "native", "capture"):
+            job = workflow.split(f"\n  {lane}:\n", 1)[1].split("\n      - name: Upload", 1)[0]
+            self.assertIn(
+                "run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh", job
+            )
+            # Release rebuilds run main's workflow on tags older than the script.
+            self.assertIn("ref: ${{ github.workflow_sha }}\n          path: workflow-source\n", job)
+            self.assertIn("inputs.x_server == 'xvnc' && 'tigervnc-standalone-server'", job)
+        self.assertIn("inputs.x_server != 'xvnc'", workflow.split("\n  certify:\n", 1)[1])
+
+
 class VerifySkillTests(unittest.TestCase):
     def test_workflow_proof_is_isolated_and_retained(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -410,26 +464,24 @@ class VerifySkillTests(unittest.TestCase):
 
 
 def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> None:
-    """A PR must not save its own sccache entry, but a dispatch still may.
+    """Only the desktop test build may seed a cache for this exact revision."""
+    # The X server unittest lane imports this file without the pytest dependencies.
+    import yaml
 
-    `github.ref_type == 'branch'` is true on pull_request too, so it never gated
-    a PR save. The in-repo rust-cache action decides `save` itself and only drops
-    a save when `save-if` is the literal "false", so these guards must evaluate
-    false on pull_request and true otherwise. Swatinem/rust-cache honours
-    `save-if` directly and was the one site writing PR-scoped entries.
-    """
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    # Only the save guards: setup-node's `cache:` inputs are a separate decision.
-    save_guards = [line for line in workflow.splitlines() if 'save-if:' in line]
-    assert not any("ref_type == 'branch'" in line for line in save_guards)
-
-    # `needs.source.outputs.sha == github.sha` must survive: a dispatch can
-    # certify an older SHA, and that run must not seed main's scope with it.
     assert "Swatinem/rust-cache" not in workflow
-    assert len(save_guards) == 2
-    assert save_guards.count('          save-if: "false"') == 1
-    assert (
-        "save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request'"
-        " && needs.source.outputs.sha == github.sha }}"
-        in workflow
-    )
+    writers = [
+        (job_id, step.get("if"), step["with"]["save-if"])
+        for job_id, job in yaml.safe_load(workflow)["jobs"].items()
+        for step in job.get("steps", [])
+        if step.get("uses") == "./.github/actions/rust-cache"
+        and step["with"].get("save-if") != "false"
+    ]
+
+    # ref_type is also 'branch' on PRs. A dispatch may certify an older SHA.
+    assert writers == [(
+        "desktop-build",
+        "matrix.part == 'tests'",
+        "${{ github.event_name != 'pull_request' && github.event_name != 'merge_group'"
+        " && needs.source.outputs.sha == github.sha }}",
+    )]

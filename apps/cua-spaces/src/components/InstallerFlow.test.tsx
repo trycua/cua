@@ -97,6 +97,25 @@ function corners() {
 }
 
 describe("InstallerFlow", () => {
+  it("a sign-in that failed drops its code and can be tried again", async () => {
+    const auth = fakeAuth();
+    render(
+      <InstallerFlow
+        installer={createFakeInstallerBridge()}
+        host={createFakeHostBridge()}
+        auth={auth}
+        onDone={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Get started" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
+    expect(await screen.findByTestId("signin-code")).toHaveTextContent("WXYZ-1234");
+    act(() => auth.fail("access denied"));
+    expect(screen.getByRole("alert")).toHaveTextContent("access denied");
+    expect(screen.queryByTestId("signin-code")).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+  });
+
   it("puts Back bottom-left and Skip then the primary bottom-right (Setup Assistant)", async () => {
     const auth = fakeAuth();
     const { unmount } = render(

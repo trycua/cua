@@ -15,7 +15,7 @@
  * the screens draw exactly what a replay reached.
  */
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { isUnsupported } from "./adapter";
 import type { CoreClient } from "./core";
@@ -44,6 +44,7 @@ import {
   type StorageRequest,
 } from "./contracts/volume";
 import { useBridge } from "./hooks";
+import { Reads } from "./reads";
 
 /* ---- The core's answers ---------------------------------------------------------- */
 
@@ -289,11 +290,16 @@ export function useVolume(now: () => number = Date.now): VolumeHook {
   const current = useRef(state);
   current.current = state;
 
-  const load = useCallback(async () => {
-    if (!data) return;
-    const o = await data.call("volume.overview", {});
-    setInput({ requests: o.requests, grants: o.grants, mount: o.mount, sync: o.sync, home: o.home });
-  }, [data]);
+  // Reads overlap (the timer, and one after each change): an answer from before a change never shows over a later one.
+  const reads = useMemo(
+    () =>
+      new Reads<"overview">(async () => {
+        if (!data) return;
+        const o = await data.call("volume.overview", {});
+        setInput({ requests: o.requests, grants: o.grants, mount: o.mount, sync: o.sync, home: o.home });
+      }),
+    [data],
+  );
 
   const reduce = useCallback(
     (action: DriveAction) => {
@@ -309,7 +315,7 @@ export function useVolume(now: () => number = Date.now): VolumeHook {
   useEffect(() => {
     if (!data || pinned) return;
     let live = true;
-    load().then(
+    reads.fresh("overview").then(
       () => live && reduce({ type: "done" }),
       (e: unknown) => {
         if (!live) return;
@@ -317,12 +323,12 @@ export function useVolume(now: () => number = Date.now): VolumeHook {
         reduce({ type: "failed", error: message(e) });
       },
     );
-    const id = setInterval(() => void load().catch(() => {}), VOLUME_SYNC_POLL_MS);
+    const id = setInterval(() => void reads.join("overview").catch(() => {}), VOLUME_SYNC_POLL_MS);
     return () => {
       live = false;
       clearInterval(id);
     };
-  }, [data, pinned, load, reduce]);
+  }, [data, pinned, reads, reduce]);
 
   const act = (action: DriveAction) => {
     if (!data || pinned) return;
@@ -356,7 +362,7 @@ export function useVolume(now: () => number = Date.now): VolumeHook {
           await data.call("volume.resolve", { path: request.path });
           break;
       }
-      await load();
+      await reads.fresh("overview");
     };
     run().then(
       () => reduce({ type: "done" }),

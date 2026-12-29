@@ -19,7 +19,7 @@ use cua_teleport_bundle::layout::firefox::{
 };
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::{write_entry, write_new};
+use super::{tab_urls, write_entry};
 use crate::{ImportProvider, ImportRecord, Result};
 
 /// The Firefox importer.
@@ -62,7 +62,7 @@ impl ImportProvider for FirefoxImporter {
         record.create_dir_all(&profile_dir)?;
 
         let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
-        let mut tab_urls: Vec<String> = Vec::new();
+        let mut tabs: Vec<String> = Vec::new();
         let (mut cookies, mut local_storage, mut logins) = (None, None, None);
         while let Some(entry) = reader.next_entry()? {
             // Items from the Keyvault go into the profile's own stores below.
@@ -82,7 +82,7 @@ impl ImportProvider for FirefoxImporter {
                 _ => {}
             }
             if entry.rel_path == TABS_JSON {
-                tab_urls = serde_json::from_slice(&entry.bytes).unwrap_or_default();
+                tabs = tab_urls(&entry.bytes, record);
                 continue;
             }
             // Firefox keeps its own key database (key4.db); a keychain entry
@@ -90,7 +90,7 @@ impl ImportProvider for FirefoxImporter {
             let Some(within) = entry.rel_path.strip_prefix(&format!("{BUNDLE_PREFIX}/")) else {
                 continue;
             };
-            write_entry(&profile_dir.join(within), &entry, false, record)?;
+            write_entry(&profile_dir.join(within), &entry, record)?;
         }
 
         if let Some(b) = cookies {
@@ -119,25 +119,29 @@ impl ImportProvider for FirefoxImporter {
         // session only in `sessionstore-backups/recovery.jsonlz4`, so seed the
         // top-level `sessionstore.jsonlz4` from it when it wasn't captured.
         let top_ss = profile_dir.join("sessionstore.jsonlz4");
-        if !top_ss.is_file() {
+        if record.guard(&top_ss)?.is_none_or(|meta| !meta.is_file()) {
             let recovery = profile_dir.join("sessionstore-backups/recovery.jsonlz4");
-            if recovery.is_file() {
-                record.file_written(&top_ss);
-                let _ = std::fs::copy(&recovery, &top_ss);
+            if let Some(parent) = recovery.parent() {
+                record.guard(parent)?;
+            }
+            if record.guard(&recovery)?.is_some_and(|meta| meta.is_file()) {
+                let mut bytes = Vec::new();
+                crate::backups::open_regular(&recovery)?.read_to_end(&mut bytes)?;
+                record.write_file(&top_ss, 0o600, &bytes)?;
             }
         }
 
         // Onboarding-skip + proxy prefs, and make this the default profile so a
         // plain relaunch (Dock) also opens it.
-        write_new(
+        record.write_file(
             &profile_dir.join("user.js"),
+            0o600,
             ONBOARDING_USER_JS.as_bytes(),
-            record,
         )?;
-        write_new(
+        record.write_file(
             &root.join("profiles.ini"),
+            0o600,
             default_profiles_ini().as_bytes(),
-            record,
         )?;
 
         // Reopen the captured tabs deterministically as launch arguments (the
@@ -148,7 +152,7 @@ impl ImportProvider for FirefoxImporter {
             profile_dir.to_string_lossy().into_owned(),
             "--no-remote".to_string(),
         ];
-        args.extend(tab_urls.iter().cloned());
+        args.extend(tabs.iter().cloned());
 
         Ok(LaunchSpec {
             program: launch_program_for(platform),
@@ -157,7 +161,7 @@ impl ImportProvider for FirefoxImporter {
             cwd: None,
             restore_windows: vec![WindowRestore {
                 title: None,
-                urls: tab_urls,
+                urls: tabs,
             }],
         })
     }
@@ -252,5 +256,59 @@ mod tests {
             .join("cookies.sqlite")
             .is_file());
         assert_eq!(spec.program, "firefox");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_symlinked_recovery_session_store() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let plain = bundle("firefox", &[("firefox/prefs.js", 0o600, b"prefs")]);
+
+        // Case 1: recovery.jsonlz4 itself is a symlink.
+        let dest = tempfile::tempdir().unwrap();
+        let prof = dest
+            .path()
+            .join(root_for(Platform::Linux))
+            .join("Profiles")
+            .join(DEST_PROFILE);
+        let backups = prof.join("sessionstore-backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let recovery = backups.join("recovery.jsonlz4");
+        symlink(&secret, &recovery).unwrap();
+
+        let err = FirefoxImporter::new()
+            .import_to(
+                &mut Cursor::new(plain.clone()),
+                dest.path(),
+                Platform::Linux,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!prof.join("sessionstore.jsonlz4").exists());
+        assert_eq!(std::fs::read_link(&recovery).unwrap(), secret);
+        assert_eq!(std::fs::read(&secret).unwrap(), b"top-secret");
+
+        // Case 2: sessionstore-backups directory is a symlink.
+        let dest = tempfile::tempdir().unwrap();
+        let prof = dest
+            .path()
+            .join(root_for(Platform::Linux))
+            .join("Profiles")
+            .join(DEST_PROFILE);
+        std::fs::create_dir_all(&prof).unwrap();
+        let linked_dir = outside.path().join("linked-backups");
+        std::fs::create_dir_all(&linked_dir).unwrap();
+        std::fs::write(linked_dir.join("recovery.jsonlz4"), b"top-secret").unwrap();
+        symlink(&linked_dir, prof.join("sessionstore-backups")).unwrap();
+
+        let err = FirefoxImporter::new()
+            .import_to(&mut Cursor::new(plain), dest.path(), Platform::Linux)
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!prof.join("sessionstore.jsonlz4").exists());
     }
 }

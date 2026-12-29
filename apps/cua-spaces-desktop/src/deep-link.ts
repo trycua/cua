@@ -16,13 +16,15 @@ export const DEEP_LINK_SCHEME = channel.deepLinkScheme;
  */
 export function routeForDeepLink(raw: string): string | null {
   let url: URL;
+  let fromPath: string;
   try {
     url = new URL(raw.trim());
+    // Throws on a malformed percent-encoding, which `new URL` accepts.
+    fromPath = decodeURIComponent(url.pathname.replace(/^\/+/, "").split("/")[0] ?? "");
   } catch {
     return null;
   }
   if (url.protocol !== `${DEEP_LINK_SCHEME}:` || url.hostname.toLowerCase() !== "add") return null;
-  const fromPath = decodeURIComponent(url.pathname.replace(/^\/+/, "").split("/")[0] ?? "");
   const code = normalizeCode(fromPath || url.searchParams.get("code") || "");
   if (!code) return null;
   const relay = url.searchParams.get("relay")?.trim();

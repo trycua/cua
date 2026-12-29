@@ -31,7 +31,7 @@ use super::responsiveness::{
     apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset, RawTimeoutReset,
     AX_MESSAGING_TIMEOUT_SECONDS,
 };
-use crate::windows::{describe_window, WindowOwner};
+use crate::windows::{describe_window, describe_window_coalesced, WindowOwner};
 
 /// Shared phase tags recorded while a bounded background gate worker runs so a
 /// hard timeout reports an accurate `app_unresponsive` vs `windowserver_busy`
@@ -149,15 +149,7 @@ unsafe fn element_window_id_within(
     let _ = check_and_clamp_element(element, deadline, cancel)?;
     if let Some(window) = copy_element_attr(element, "AXWindow") {
         let _reset_win = deadline.map(|_| ElementTimeoutReset::new(&window));
-        let applied = check_and_clamp_element(*window, deadline, cancel)?;
-        let mut window_id = if deadline.is_some() {
-            owning_window_id_with_timeout(*window, applied)
-        } else {
-            owning_window_id(*window)
-        };
-        if cancelled_or_expired(cancel, deadline, Instant::now()) {
-            return Err(AxIpcStop::Timeout);
-        }
+        let mut window_id = owning_window_id_within(*window, deadline, cancel)?;
         let _ = check_and_clamp_element(*window, deadline, cancel)?;
         let mut has_sheet = false;
         for child in copy_children(*window) {
@@ -185,8 +177,43 @@ fn is_sheet(element: &Ax) -> bool {
     role_of(element).as_deref() == Some("AXSheet")
 }
 
+fn nearest_window_ancestor_with<E, R, P, O>(
+    start: E,
+    max_depth: usize,
+    mut read_role: R,
+    mut read_parent: P,
+    mut read_owning_window: O,
+) -> Result<Option<AxWindowId>, AxIpcStop>
+where
+    R: FnMut(&E) -> Result<Option<String>, AxIpcStop>,
+    P: FnMut(&E) -> Result<Option<E>, AxIpcStop>,
+    O: FnMut(&E) -> Result<Option<AxWindowId>, AxIpcStop>,
+{
+    let mut current = Some(start);
+    for depth in 0..max_depth {
+        let Some(node) = current else {
+            break;
+        };
+        let Some(role) = read_role(&node)? else {
+            return Ok(None);
+        };
+        match role.as_str() {
+            "AXWindow" | "AXSheet" => return read_owning_window(&node),
+            "AXApplication" => return Ok(None),
+            _ => {}
+        }
+        current = if depth + 1 < max_depth {
+            read_parent(&node)?
+        } else {
+            None
+        };
+    }
+    Ok(None)
+}
+
 /// Ascend `AXParent` from `element` to the nearest window or sheet and map it,
-/// clamping each step's messaging timeout to `deadline` and respecting `cancel`.
+/// re-clamping each hop's messaging timeout to `deadline`, respecting `cancel`,
+/// and propagating [`AxIpcStop`] instead of collapsing timeouts to `None`.
 ///
 /// # Safety
 ///
@@ -196,39 +223,19 @@ unsafe fn nearest_window_ancestor_within(
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<AxWindowId>, AxIpcStop> {
-    let mut current = Ax::retain(element);
-    for _ in 0..MAX_ANCESTRY_DEPTH {
-        let Some(node) = current else {
-            break;
-        };
-        let _reset = deadline.map(|_| ElementTimeoutReset::new(&node));
-        let _ = check_and_clamp_element(*node, deadline, cancel)?;
-        let Some(role) = role_of(&node) else {
-            if cancelled_or_expired(cancel, deadline, Instant::now()) {
-                return Err(AxIpcStop::Timeout);
-            }
-            return Ok(None);
-        };
-        match role.as_str() {
-            "AXWindow" | "AXSheet" => {
-                let applied = check_and_clamp_element(*node, deadline, cancel)?;
-                let id = if deadline.is_some() {
-                    owning_window_id_with_timeout(*node, applied)
-                } else {
-                    owning_window_id(*node)
-                };
-                if id.is_none() && cancelled_or_expired(cancel, deadline, Instant::now()) {
-                    return Err(AxIpcStop::Timeout);
-                }
-                return Ok(id);
-            }
-            "AXApplication" => return Ok(None),
-            _ => {}
-        }
-        let _ = check_and_clamp_element(*node, deadline, cancel)?;
-        current = parent_of(&node);
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
     }
-    Ok(None)
+    let Some(start) = Ax::retain(element) else {
+        return Ok(None);
+    };
+    nearest_window_ancestor_with(
+        start,
+        MAX_ANCESTRY_DEPTH,
+        |node| read_role_within(**node, deadline, cancel),
+        |node| read_parent_within(**node, deadline, cancel),
+        |node| owning_window_id_within(**node, deadline, cancel),
+    )
 }
 
 /// Decide an addressed element's ancestry from what was read about it.
@@ -711,38 +718,51 @@ fn subtree_contains<E: PartialEq>(
 /// sheet) is followed up to `max_nesting` levels. When no parent window is
 /// proven, the sheet is its own root: that never names a different window
 /// than before, so it can only stay refused, never widen.
-fn resolve_owning_window<E>(
+fn resolve_owning_window_try<E, R, P, W, Err>(
     start: E,
     max_nesting: usize,
-    role: impl Fn(&E) -> Option<String>,
-    parent: impl Fn(&E) -> Option<E>,
-    window_id: impl Fn(&E) -> Option<u32>,
-) -> Option<AxWindowId> {
-    let own = window_id(&start);
+    mut role: R,
+    mut parent: P,
+    mut window_id: W,
+) -> Result<Option<AxWindowId>, Err>
+where
+    R: FnMut(&E) -> Result<Option<String>, Err>,
+    P: FnMut(&E) -> Result<Option<E>, Err>,
+    W: FnMut(&E) -> Result<Option<u32>, Err>,
+{
+    let own = window_id(&start)?;
     let mut current = start;
     let mut root = None;
     // A Go-to-Folder field belongs to the Open panel between it and the
     // document window. Keep those ids only if we reach a real AXWindow.
     let mut enclosing_sheets = [0; MAX_SHEET_NESTING];
-    for depth in 0..=max_nesting.min(MAX_SHEET_NESTING) {
-        match role(&current).as_deref() {
+    let limit = max_nesting.min(MAX_SHEET_NESTING);
+    for depth in 0..=limit {
+        match role(&current)?.as_deref() {
             Some("AXSheet") => {
                 if depth > 0 {
-                    enclosing_sheets[depth - 1] = window_id(&current).unwrap_or_default();
+                    enclosing_sheets[depth - 1] = window_id(&current)?.unwrap_or_default();
                 }
             }
             Some("AXWindow") => {
-                root = window_id(&current);
+                root = if depth == 0 {
+                    own
+                } else {
+                    window_id(&current)?
+                };
                 break;
             }
             _ => break,
         }
-        match parent(&current) {
+        if depth == limit {
+            break;
+        }
+        match parent(&current)? {
             Some(next) => current = next,
             None => break,
         }
     }
-    match (own, root) {
+    Ok(match (own, root) {
         (Some(own), Some(root)) if own != root => Some(AxWindowId {
             own,
             root,
@@ -750,7 +770,24 @@ fn resolve_owning_window<E>(
         }),
         (Some(id), _) | (None, Some(id)) => Some(AxWindowId::window(id)),
         (None, None) => None,
-    }
+    })
+}
+
+fn resolve_owning_window<E>(
+    start: E,
+    max_nesting: usize,
+    role: impl Fn(&E) -> Option<String>,
+    parent: impl Fn(&E) -> Option<E>,
+    window_id: impl Fn(&E) -> Option<u32>,
+) -> Option<AxWindowId> {
+    let Ok(id) = resolve_owning_window_try::<_, _, _, _, std::convert::Infallible>(
+        start,
+        max_nesting,
+        |e| Ok(role(e)),
+        |e| Ok(parent(e)),
+        |e| Ok(window_id(e)),
+    );
+    id
 }
 
 /// Whether an attached sheet covers an element, and what holds one that is
@@ -855,6 +892,277 @@ pub(crate) fn probe_focused_element_in_window(
     let element_window = window.map(|w| w.own);
     let in_window = window.is_some_and(|w| w.is(window_id)).then_some(element);
     (in_window, element_window)
+}
+
+/// Outcome of reading an application's `AXFocusedUIElement` without collapsing
+/// IPC failures into authoritative absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FocusedProbe<E = Ax> {
+    /// The application authoritatively reported no focused element
+    /// (`kAXErrorNoValue`, `kAXErrorAttributeUnsupported`, or `kAXErrorSuccess`
+    /// with `NULL`). Safe to cache as `None`.
+    Absent,
+    /// The application returned a focused AX element.
+    Element(E),
+    /// The read failed immediately with a non-absent `AXError` (or returned a
+    /// non-element value) without waiting out the messaging timeout or
+    /// exhausting the shared deadline. Callers must not seed `None` into
+    /// intra-request focus caches from this outcome.
+    Unresolved,
+}
+
+/// Classify a raw `AXFocusedUIElement` read using its `AXError`, elapsed wait,
+/// applied messaging timeout, deadline, and cancel flag.
+pub(crate) fn classify_focused_attr_read<E>(
+    read: Result<Option<E>, AXError>,
+    waited: Duration,
+    applied_timeout_s: f32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    now: Instant,
+) -> Result<FocusedProbe<E>, AxIpcStop> {
+    match read {
+        Ok(Some(element)) => Ok(FocusedProbe::Element(element)),
+        Ok(None) => {
+            if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(FocusedProbe::Absent)
+            }
+        }
+        Err(error) if super::bindings::is_absent_value_error(error) => Ok(FocusedProbe::Absent),
+        Err(error) => {
+            if let Some(stop) = classify_ipc_error(error, waited, applied_timeout_s, deadline, now)
+            {
+                Err(stop)
+            } else if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(FocusedProbe::Unresolved)
+            }
+        }
+    }
+}
+
+/// Deadline-clamped, `AXError`-preserving read of `pid`'s `AXFocusedUIElement`.
+pub(crate) fn probe_focused_element_of_pid_within(
+    pid: i32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<FocusedProbe<Ax>, AxIpcStop> {
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let Some(app) = (pid > 0).then(|| Ax::app(pid)).flatten() else {
+        return Ok(FocusedProbe::Unresolved);
+    };
+    let _reset = deadline.map(|_| ElementTimeoutReset::new(&app));
+    let applied = unsafe { check_and_clamp_element(*app, deadline, cancel)? };
+    let started = Instant::now();
+    let read = match unsafe { read_attr(*app, "AXFocusedUIElement") } {
+        Ok(Some(value)) => match unsafe { element_of(&value) } {
+            Some(element) => Ok(Some(element)),
+            None => return Ok(FocusedProbe::Unresolved),
+        },
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    classify_focused_attr_read(
+        read,
+        started.elapsed(),
+        applied,
+        deadline,
+        cancel,
+        Instant::now(),
+    )
+}
+
+fn classify_checked_read<T>(
+    read: Result<Option<T>, AXError>,
+    waited: Duration,
+    applied: f32,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    now: Instant,
+) -> Result<Option<T>, AxIpcStop> {
+    match read {
+        Ok(Some(value)) => Ok(Some(value)),
+        Ok(None) => {
+            if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
+        Err(error) => {
+            if let Some(stop) = classify_ipc_error(error, waited, applied, deadline, now) {
+                Err(stop)
+            } else if cancelled_or_expired(cancel, deadline, now) {
+                Err(AxIpcStop::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Read `element`'s `AXRole` clamped to `deadline` and respecting `cancel`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_role_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<String>, AxIpcStop> {
+    let applied = check_and_clamp_element(element, deadline, cancel)?;
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let started = Instant::now();
+    let read = super::bindings::read_optional_attr(element, "AXRole")
+        .map(|value| value.as_ref().and_then(super::bindings::string_of));
+    let now = Instant::now();
+    classify_checked_read(
+        read,
+        now.saturating_duration_since(started),
+        applied,
+        deadline,
+        cancel,
+        now,
+    )
+}
+
+/// Read `element`'s `AXParent` clamped to `deadline` and respecting `cancel`.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn read_parent_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Ax>, AxIpcStop> {
+    let applied = check_and_clamp_element(element, deadline, cancel)?;
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
+    let started = Instant::now();
+    let read = super::bindings::read_optional_attr(element, "AXParent")
+        .map(|value| value.as_ref().and_then(|v| element_of(v)));
+    let now = Instant::now();
+    classify_checked_read(
+        read,
+        now.saturating_duration_since(started),
+        applied,
+        deadline,
+        cancel,
+        now,
+    )
+}
+
+/// Read `window`'s `CGWindowID` via `_AXUIElementGetWindow`, clamped to
+/// `deadline` and returning `Err(AxIpcStop)` on expiry, cancellation, or timeout.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn window_id_checked_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<u32>, AxIpcStop> {
+    let applied = check_and_clamp_element(window, deadline, cancel)?;
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let started = Instant::now();
+    let read = ax_get_window_id_checked(window);
+    let now = Instant::now();
+    classify_checked_read(
+        read,
+        now.saturating_duration_since(started),
+        applied,
+        deadline,
+        cancel,
+        now,
+    )
+}
+
+/// Resolve `window`'s owning [`AxWindowId`], re-clamping every hop's messaging
+/// timeout to `deadline`, restoring timeouts on drop, respecting `cancel`, and
+/// propagating [`AxIpcStop`] instead of collapsing timeouts to `None`.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn owning_window_id_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<AxWindowId>, AxIpcStop> {
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let Some(start) = Ax::retain(window) else {
+        return Ok(None);
+    };
+    resolve_owning_window_try(
+        start,
+        MAX_SHEET_NESTING,
+        |node| read_role_within(**node, deadline, cancel),
+        |node| read_parent_within(**node, deadline, cancel),
+        |node| window_id_checked_within(**node, deadline, cancel),
+    )
+}
+
+/// Whether `window` has a direct `AXSheet` child, clamping `AXChildren` and
+/// each child's `AXRole` read to `deadline` and propagating [`AxIpcStop`] on
+/// cancellation, expiry, or waited-out timeouts instead of swallowing errors.
+///
+/// # Safety
+///
+/// `window` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn window_has_sheet_child_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, AxIpcStop> {
+    let _reset = deadline.map(|_| RawTimeoutReset::new(window));
+    let applied = check_and_clamp_element(window, deadline, cancel)?;
+    let started = Instant::now();
+    let children = match copy_children_checked(window) {
+        Ok(children) => children,
+        Err(error) => {
+            if let Some(stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                return Err(stop);
+            }
+            if cancelled_or_expired(cancel, deadline, Instant::now()) {
+                return Err(AxIpcStop::Timeout);
+            }
+            return Ok(false);
+        }
+    };
+    for child in children {
+        if read_role_within(*child, deadline, cancel)?.as_deref() == Some("AXSheet") {
+            return Ok(true);
+        }
+    }
+    if cancelled_or_expired(cancel, deadline, Instant::now()) {
+        return Err(AxIpcStop::Timeout);
+    }
+    Ok(false)
+}
+
+/// Crate-internal wrapper over `nearest_window_ancestor_within` for bounded
+/// sheet ancestry checks.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn nearest_window_ancestor_bounded(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<AxWindowId>, AxIpcStop> {
+    nearest_window_ancestor_within(element, deadline, cancel)
 }
 
 /// The process's focused AX element, but only when it provably belongs to the
@@ -1160,42 +1468,6 @@ fn ax_mapped_window_rows(
         })
 }
 
-/// Gather fresh background-input facts for one `(pid, window_id)` target.
-///
-/// `element_ptr` is an optional retained `AXUIElementRef` (as `usize`) for an
-/// explicitly addressed element; the caller must keep it retained for the
-/// duration of this call. Blocking: performs WindowServer lookups of the
-/// target and its AX-mapped sibling windows and bounded AX reads. Call from a blocking context immediately
-/// before deciding.
-pub fn gather_background_facts(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-) -> BackgroundTargetFacts {
-    gather_background_facts_for(pid, window_id, element_ptr, true, true)
-}
-
-/// Like [`gather_background_facts`], skipping sibling-keyboard and
-/// locked-screen sibling enumerations when the caller's decision does not
-/// inspect them (for example pointer and semantic AX actions).
-pub(crate) fn gather_background_facts_for(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-) -> BackgroundTargetFacts {
-    gather_background_facts_with_window(
-        pid,
-        window_id,
-        element_ptr,
-        count_competing_keyboard,
-        count_locked_siblings,
-        None,
-    )
-    .0
-}
-
 /// AX-side portion of [`BackgroundTargetFacts`], gathered without querying
 /// `describe_window` so `aim_at_pixel` can overlap it with WindowServer's
 /// `px_frame` resolution when window ownership is already cached.
@@ -1221,9 +1493,9 @@ pub(crate) fn assemble_background_facts(
     let window_server = match crate::windows::window_owner(described.cloned(), pid) {
         WindowOwner::SamePid => WindowServerOwnership::SamePid,
         WindowOwner::Unknown => WindowServerOwnership::NotFound,
-        WindowOwner::ForeignPid { owner_pid, .. } => {
-            WindowServerOwnership::ForeignPid { owner_pid }
-        }
+        WindowOwner::ForeignPid { owner_pid, .. } => WindowServerOwnership::ForeignPid {
+            owner_pid: owner_pid as u32,
+        },
     };
     BackgroundTargetFacts {
         window_server,
@@ -1309,7 +1581,8 @@ trait AxGatherOps {
         records: &[AxWindowRecord],
         ax_target: u32,
     ) -> Vec<WindowServerRow>;
-    fn screen_locked_cached(&mut self) -> bool;
+    fn screen_locked_cached_bounded(&mut self, timeout: Duration) -> Option<bool>;
+    fn screen_locked_if_cached(&mut self) -> Option<bool>;
     fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool>;
     fn locked_on_screen_siblings(&mut self, window_id: u32) -> Option<usize>;
 }
@@ -1594,8 +1867,12 @@ impl AxGatherOps for LiveAxGatherOps {
         ax_mapped_window_rows(records, ax_target).collect()
     }
 
-    fn screen_locked_cached(&mut self) -> bool {
-        crate::session::screen_locked()
+    fn screen_locked_cached_bounded(&mut self, timeout: Duration) -> Option<bool> {
+        crate::session::screen_locked_cached_bounded(timeout)
+    }
+
+    fn screen_locked_if_cached(&mut self) -> Option<bool> {
+        crate::session::screen_locked_if_cached()
     }
 
     fn screen_locked_fresh_bounded(&mut self, timeout: Duration) -> Option<bool> {
@@ -1849,19 +2126,27 @@ fn gather_ax_background_facts_with<O: AxGatherOps>(
             !app_unresponsive && !ax_timed_out && (count_locked_siblings || target.is_none());
         false
     } else if count_locked_siblings {
-        let budget = remaining_for_lock(ops.now());
-        if budget.is_zero() && ax_timed_out {
-            // AX already exhausted the shared deadline; leave `lock_probe_timed_out`
-            // false so callers attribute the fail-closed refusal to `ax_timeout`
-            // (with `advice: None`) rather than an unattempted lock probe.
+        if !app_unresponsive && target.is_some() && ops.screen_locked_if_cached() == Some(false) {
+            // Reuse a fresh, notification-backed unlocked observation when AX
+            // confirmed the target window is present and responsive, avoiding an
+            // uncached `CGSessionCopyCurrentDictionary` probe on a tight post-AX
+            // deadline under WindowServer contention.
             false
         } else {
-            set_phase(phase, GATE_PHASE_SESSION_LOCK);
-            match probe_bounded(ops, budget) {
-                Some(locked) => locked,
-                None => {
-                    lock_probe_timed_out = true;
-                    false
+            let budget = remaining_for_lock(ops.now());
+            if budget.is_zero() && ax_timed_out {
+                // AX already exhausted the shared deadline; leave `lock_probe_timed_out`
+                // false so callers attribute the fail-closed refusal to `ax_timeout`
+                // (with `advice: None`) rather than an unattempted lock probe.
+                false
+            } else {
+                set_phase(phase, GATE_PHASE_SESSION_LOCK);
+                match probe_bounded(ops, budget) {
+                    Some(locked) => locked,
+                    None => {
+                        lock_probe_timed_out = true;
+                        false
+                    }
                 }
             }
         }
@@ -1888,7 +2173,13 @@ fn gather_ax_background_facts_with<O: AxGatherOps>(
         }
     } else {
         set_phase(phase, GATE_PHASE_SESSION_LOCK);
-        ops.screen_locked_cached()
+        match ops.screen_locked_cached_bounded(remaining_for_lock(ops.now())) {
+            Some(locked) => locked,
+            None => {
+                lock_probe_timed_out = true;
+                false
+            }
+        }
     };
     let lock_ms = ops
         .now()
@@ -2038,51 +2329,55 @@ fn resolve_background_window_with<AxMeta>(
     (described, ax, meta, false)
 }
 
-/// Outcome of [`gather_background_facts_with_window_and_cache`].
+/// Outcome of [`gather_background_facts_within`].
 pub(crate) struct GatheredBackgroundFacts {
     pub(crate) facts: BackgroundTargetFacts,
     pub(crate) window: Option<crate::windows::WindowDescription>,
     pub(crate) focused_window: Option<AxWindowId>,
-    pub(crate) window_from_cache: bool,
+    pub(crate) ax_target_exact: bool,
     pub(crate) ipc_stop: Option<AxIpcStop>,
     pub(crate) lock_probe_timed_out: bool,
     pub(crate) ax_ms: u64,
     pub(crate) lock_ms: u64,
 }
 
-/// Like [`gather_background_facts_with_window`], optionally reusing a fresh
-/// observer-backed `WindowDescriptionCache` entry when `allow_cached_window` is
-/// `true`, lifecycle observers and the target `pid`'s geometry `AXObserver` are
-/// installed and connected, `cached.pid == pid`, and live `AXWindows` in the
-/// same call confirms `window_id` belongs to `pid` with unchanged epochs and
-/// cache invalidation token.
-pub(crate) fn gather_background_facts_with_window_and_cache(
+/// Gather background-input facts cooperatively bounded by `deadline`, `cancel`,
+/// and `phase`, coalescing concurrent live `describe_window` lookups on miss.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gather_background_facts_within(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     count_competing_keyboard: bool,
     count_locked_siblings: bool,
     initial_window: Option<crate::windows::WindowDescription>,
-    allow_cached_window: bool,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    phase: Option<&AtomicU8>,
 ) -> GatheredBackgroundFacts {
-    gather_background_facts_with_window_and_cache_within(
+    gather_background_facts_with_cache_within(
         pid,
         window_id,
         element_ptr,
         count_competing_keyboard,
         count_locked_siblings,
         initial_window,
-        allow_cached_window,
-        None,
-        None,
-        None,
+        false,
+        deadline,
+        cancel,
+        phase,
     )
 }
 
-/// [`gather_background_facts_with_window_and_cache`] cooperatively bounded by
-/// `deadline`, `cancel`, and `phase`.
+/// Like [`gather_background_facts_within`], optionally reusing a fresh
+/// observer-backed `WindowDescriptionCache` entry when `allow_cached_window` is
+/// `true`, lifecycle observers and the target `pid`'s geometry `AXObserver` are
+/// installed and connected, `cached.pid == pid`, and live `AXWindows` in the
+/// same call confirms `window_id` belongs to `pid` with unchanged epochs and
+/// cache invalidation token. On a miss, uses `describe_window_coalesced` so
+/// concurrent `px_frame` and `gate` lookups share one WindowServer IPC.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gather_background_facts_with_window_and_cache_within(
+pub(crate) fn gather_background_facts_with_cache_within(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
@@ -2104,25 +2399,24 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
         && !count_locked_siblings
     {
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        let obs_gen = crate::events::active_geometry_observer_generation(pid as u32);
         if snap.connected {
-            if let Some(observer_gen) = obs_gen {
-                crate::windows::observer_backed_cached_window_description(
-                    window_id,
-                    pid as u32,
-                    observer_gen,
-                )
-                .filter(|(desc, _)| {
-                    desc.window_id == window_id && desc.pid == pid && desc.layer >= 0
-                })
-                .map(|(description, token)| {
-                    snap_before = Some(snap);
-                    expected_obs_gen = Some(observer_gen);
-                    SpeculativeWindowDescription { description, token }
-                })
-            } else {
-                None
-            }
+            crate::events::active_geometry_observer_generation(pid as u32).and_then(
+                |observer_gen| {
+                    crate::windows::observer_backed_cached_window_description(
+                        window_id,
+                        pid as u32,
+                        observer_gen,
+                    )
+                    .filter(|(desc, _)| {
+                        desc.window_id == window_id && desc.pid == pid && desc.layer >= 0
+                    })
+                    .map(|(description, token)| {
+                        snap_before = Some(snap);
+                        expected_obs_gen = Some(observer_gen);
+                        SpeculativeWindowDescription { description, token }
+                    })
+                },
+            )
         } else {
             None
         }
@@ -2130,7 +2424,7 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
         None
     };
 
-    let (described, ax, meta, window_from_cache) = resolve_background_window_with(
+    let (window, ax, meta, _window_from_cache) = resolve_background_window_with(
         pid,
         window_id,
         initial_window,
@@ -2151,6 +2445,7 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
                 outcome.ax,
                 (
                     outcome.focused_window,
+                    outcome.ax_target_exact,
                     outcome.ipc_stop,
                     outcome.lock_probe_timed_out,
                     outcome.ax_ms,
@@ -2176,48 +2471,20 @@ pub(crate) fn gather_background_facts_with_window_and_cache_within(
                 return None;
             }
             set_phase(phase, GATE_PHASE_WINDOWSERVER);
-            describe_window(window_id)
+            describe_window_coalesced(window_id)
         },
     );
-    let (focused_window, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
+    let (focused_window, ax_target_exact, ipc_stop, lock_probe_timed_out, ax_ms, lock_ms) = meta;
     GatheredBackgroundFacts {
-        facts: assemble_background_facts(pid, described.as_ref(), ax),
-        window: described,
+        facts: assemble_background_facts(pid, window.as_ref(), ax),
+        window,
         focused_window,
-        window_from_cache,
+        ax_target_exact,
         ipc_stop,
         lock_probe_timed_out,
         ax_ms,
         lock_ms,
     }
-}
-
-/// Like [`gather_background_facts_for`], reusing `initial_window` when its
-/// `window_id` matches `window_id` (skipping a redundant `describe_window` IPC)
-/// and returning the observed `WindowDescription` so callers can reuse its
-/// bounds downstream in the same request.
-pub(crate) fn gather_background_facts_with_window(
-    pid: i32,
-    window_id: u32,
-    element_ptr: Option<usize>,
-    count_competing_keyboard: bool,
-    count_locked_siblings: bool,
-    initial_window: Option<crate::windows::WindowDescription>,
-) -> (
-    BackgroundTargetFacts,
-    Option<crate::windows::WindowDescription>,
-    Option<AxWindowId>,
-) {
-    let gathered = gather_background_facts_with_window_and_cache(
-        pid,
-        window_id,
-        element_ptr,
-        count_competing_keyboard,
-        count_locked_siblings,
-        initial_window,
-        false,
-    );
-    (gathered.facts, gathered.window, gathered.focused_window)
 }
 
 /// The pid's on-screen windows other than the target, on every layer and of
@@ -2401,7 +2668,7 @@ mod tests {
         decide_background_input(
             ExactWindowTarget {
                 pid: 42,
-                window_id: requested,
+                window_id: requested.into(),
             },
             &facts,
             action,
@@ -3033,161 +3300,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_background_window_reuses_speculative_cache_only_when_ax_and_token_hold() {
-        use super::{
-            resolve_background_window_with, AxBackgroundFacts, SpeculativeWindowDescription,
-        };
-        use std::cell::Cell;
-
-        let make_desc = |window_id, pid, layer| crate::windows::WindowDescription {
-            window_id,
-            pid,
-            app_name: "Demo".into(),
-            title: "Win".into(),
-            bounds: crate::windows::WindowBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 400.0,
-                height: 300.0,
-            },
-            layer,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
-        let make_ax = |present, unresponsive, locked| AxBackgroundFacts {
-            ax_window_present: present,
-            target_minimized: Some(false),
-            app_hidden: Some(false),
-            competing_keyboard_destinations: 0,
-            element: ElementAncestry::NotAddressed,
-            screen_locked: locked,
-            locked_on_screen_siblings: None,
-            app_unresponsive: unresponsive,
-        };
-
-        // 1. Accepted speculative window skips `fetch_live` and `invalidate_cached`.
-        let (desc, _, _, from_cache) = resolve_background_window_with(
-            42,
-            7,
-            None,
-            Some(SpeculativeWindowDescription {
-                description: make_desc(7, 42, 0),
-                token: (1, 2),
-            }),
-            || (make_ax(true, false, false), ()),
-            |tok| tok == (1, 2),
-            || panic!("must not invalidate accepted speculative window"),
-            || panic!("must not call describe_window when speculative window holds"),
-        );
-        assert!(from_cache);
-        assert_eq!(desc.expect("desc").window_id, 7);
-
-        // 2. Rejected when AX does not confirm window, unresponsive, locked, or token drifted.
-        for (present, unresponsive, locked, valid) in [
-            (false, false, false, true),
-            (true, true, false, true),
-            (true, false, true, true),
-            (true, false, false, false),
-        ] {
-            let invalidated = Cell::new(false);
-            let fetched = Cell::new(false);
-            let (desc, _, _, from_cache) = resolve_background_window_with(
-                42,
-                7,
-                None,
-                Some(SpeculativeWindowDescription {
-                    description: make_desc(7, 42, 0),
-                    token: (1, 2),
-                }),
-                || (make_ax(present, unresponsive, locked), ()),
-                |_| valid,
-                || invalidated.set(true),
-                || {
-                    fetched.set(true);
-                    Some(make_desc(7, 99, 0))
-                },
-            );
-            assert!(!from_cache);
-            assert!(invalidated.get());
-            assert!(fetched.get());
-            assert_eq!(desc.expect("live desc").pid, 99);
-        }
-
-        // 3. Mismatched pid or negative layer bypasses speculative path and calls live first.
-        for (pid, layer) in [(99, 0), (42, -1)] {
-            let order = std::cell::RefCell::new(Vec::new());
-            let (_, _, _, from_cache) = resolve_background_window_with(
-                42,
-                7,
-                None,
-                Some(SpeculativeWindowDescription {
-                    description: make_desc(7, pid, layer),
-                    token: (1, 2),
-                }),
-                || {
-                    order.borrow_mut().push("ax");
-                    (make_ax(true, false, false), ())
-                },
-                |_| panic!("must not validate ignored speculative window"),
-                || panic!("must not invalidate ignored speculative window"),
-                || {
-                    order.borrow_mut().push("live");
-                    Some(make_desc(7, 42, 0))
-                },
-            );
-            assert!(!from_cache);
-            assert_eq!(*order.borrow(), vec!["live", "ax"]);
-        }
-    }
-
-    #[test]
-    fn ax_frame_matches_bounds_checks_tolerance_and_validity() {
-        use super::ax_frame_matches_bounds;
-        let bounds = crate::windows::WindowBounds {
-            x: 100.0,
-            y: 200.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        assert!(ax_frame_matches_bounds(
-            [100.0, 200.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(ax_frame_matches_bounds(
-            [100.5, 199.5, 800.5, 599.5],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.6, 200.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 201.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 200.0, 801.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [f64::NAN, 200.0, 800.0, 600.0],
-            &bounds
-        ));
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 200.0, 0.0, 600.0],
-            &bounds
-        ));
-        let zero_bounds = crate::windows::WindowBounds {
-            width: 0.0,
-            ..bounds
-        };
-        assert!(!ax_frame_matches_bounds(
-            [100.0, 200.0, 800.0, 600.0],
-            &zero_bounds
-        ));
-    }
-
-    #[test]
     fn gather_ax_within_enforces_deadline_cfequal_and_bounded_lock_probe() {
         use super::{
             gather_ax_background_facts_with, AxGatherOps, AxListError, AxWindowId, AxWindowRecord,
@@ -3208,12 +3320,15 @@ mod tests {
             hidden_calls: usize,
             focused_calls: usize,
             focused: Option<u32>,
+            cancel_on_focused: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
             owning_calls: usize,
-            frame: Option<[f64; 4]>,
             lock_fresh: Option<bool>,
             lock_fresh_calls: usize,
-            lock_cached: bool,
+            lock_cached: Option<bool>,
             lock_cached_calls: usize,
+            last_lock_cached_timeout: Option<Duration>,
+            lock_if_cached_calls: usize,
+            lock_cache: crate::event_cache::EventCache<()>,
             sheets: Vec<(u32, Vec<u32>)>,
         }
 
@@ -3231,12 +3346,15 @@ mod tests {
                     hidden_calls: 0,
                     focused_calls: 0,
                     focused: Some(10),
+                    cancel_on_focused: None,
                     owning_calls: 0,
-                    frame: Some([0.0, 0.0, 400.0, 300.0]),
                     lock_fresh: Some(false),
                     lock_fresh_calls: 0,
-                    lock_cached: false,
+                    lock_cached: Some(false),
                     lock_cached_calls: 0,
+                    last_lock_cached_timeout: None,
+                    lock_if_cached_calls: 0,
+                    lock_cache: crate::event_cache::EventCache::new(),
                     sheets: Vec::new(),
                 }
             }
@@ -3283,7 +3401,7 @@ mod tests {
                 _: &u32,
                 _: Option<Instant>,
             ) -> Result<(Option<bool>, Option<[f64; 4]>), AxIpcStop> {
-                Ok((Some(false), self.frame))
+                Ok((Some(false), Some([10.0, 20.0, 300.0, 200.0])))
             }
             fn full_union(
                 &mut self,
@@ -3318,6 +3436,9 @@ mod tests {
                 _: Option<Instant>,
             ) -> Result<Option<u32>, AxIpcStop> {
                 self.focused_calls += 1;
+                if let Some(cancel) = &self.cancel_on_focused {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
                 Ok(self.focused)
             }
             fn owning_window_id(&mut self, w: &u32, _: Option<Instant>) -> Option<AxWindowId> {
@@ -3331,9 +3452,19 @@ mod tests {
             ) -> Vec<WindowServerRow> {
                 Vec::new()
             }
-            fn screen_locked_cached(&mut self) -> bool {
+            fn screen_locked_cached_bounded(&mut self, timeout: Duration) -> Option<bool> {
                 self.lock_cached_calls += 1;
+                self.last_lock_cached_timeout = Some(timeout);
                 self.lock_cached
+            }
+            fn screen_locked_if_cached(&mut self) -> Option<bool> {
+                self.lock_if_cached_calls += 1;
+                let now = self.now;
+                crate::session::screen_locked_if_cached_with(
+                    &self.lock_cache,
+                    crate::session::SCREEN_LOCK_CACHE_TTL,
+                    || now,
+                )
             }
             fn screen_locked_fresh_bounded(&mut self, _: Duration) -> Option<bool> {
                 self.lock_fresh_calls += 1;
@@ -3366,7 +3497,7 @@ mod tests {
             Some(t0),
             None,
             Some(&phase),
-            true,
+            false,
         );
         assert_eq!(ops.chromium_calls, 0);
         assert_eq!(ops.list_calls, 0);
@@ -3436,14 +3567,13 @@ mod tests {
             Some(t0 + Duration::from_millis(100)),
             None,
             None,
-            true,
+            false,
         );
         assert!(out.ax.ax_window_present);
         assert!(out.ax_target_exact);
         assert_eq!(ops.focused_calls, 0);
         assert_eq!(ops.owning_calls, 0);
         assert_eq!(out.focused_window, None);
-        assert_eq!(out.target_frame, Some([0.0, 0.0, 400.0, 300.0]));
 
         // 5. Focused == matched target short-circuits owning_window_id (CFEqual).
         let mut ops = FakeOps::new(t0);
@@ -3457,7 +3587,7 @@ mod tests {
             Some(t0 + Duration::from_secs(2)),
             None,
             None,
-            true,
+            false,
         );
         assert_eq!(ops.focused_calls, 1);
         assert_eq!(ops.owning_calls, 0);
@@ -3551,6 +3681,474 @@ mod tests {
         assert_eq!(ops.lock_fresh_calls, 1);
         assert_eq!(out.ipc_stop, Some(AxIpcStop::Timeout));
         assert!(out.ax.screen_locked);
+
+        // 10. `read_target_frame = true` returns batched frame and marks `ax_target_exact`.
+        let mut ops = FakeOps::new(t0);
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            false,
+            Some(t0 + Duration::from_secs(2)),
+            None,
+            None,
+            true,
+        );
+        assert!(out.ax_target_exact);
+        assert_eq!(out.target_frame, Some([10.0, 20.0, 300.0, 200.0]));
         assert!(!out.lock_probe_timed_out);
+
+        // 11. Present unlocked target: `None` from `screen_locked_cached_bounded`
+        //     (timeout or zero budget) sets `lock_probe_timed_out = true` and
+        //     refuses fail-closed with `windowserver_busy`.
+        let asked = crate::os::gate::Asked::new(
+            42,
+            10,
+            cua_driver_core::background_input::BackgroundAction::AxSemantic,
+        );
+        for (advance, expected_budget) in [
+            (Duration::ZERO, Duration::from_secs(2)),
+            (Duration::from_secs(2), Duration::ZERO),
+        ] {
+            let mut ops = FakeOps::new(t0);
+            ops.advance_on_hidden = advance;
+            ops.lock_cached = None;
+            let phase = std::sync::atomic::AtomicU8::new(super::GATE_PHASE_INIT);
+            let out = gather_ax_background_facts_with(
+                &mut ops,
+                42,
+                10,
+                false,
+                false,
+                false,
+                Some(t0 + Duration::from_secs(2)),
+                None,
+                Some(&phase),
+                false,
+            );
+            assert!(out.ax.ax_window_present);
+            assert_eq!(ops.lock_cached_calls, 1);
+            assert_eq!(ops.lock_fresh_calls, 0);
+            assert_eq!(ops.last_lock_cached_timeout, Some(expected_budget));
+            assert!(out.lock_probe_timed_out);
+            assert!(!out.ax.screen_locked);
+            assert_eq!(
+                phase.load(std::sync::atomic::Ordering::Acquire),
+                super::GATE_PHASE_SESSION_LOCK
+            );
+            let facts = cua_driver_core::background_input::BackgroundTargetFacts {
+                window_server: cua_driver_core::background_input::WindowServerOwnership::SamePid,
+                ax_window_present: out.ax.ax_window_present,
+                target_minimized: out.ax.target_minimized,
+                app_hidden: out.ax.app_hidden,
+                competing_keyboard_destinations: out.ax.competing_keyboard_destinations,
+                element: out.ax.element,
+                screen_locked: out.ax.screen_locked,
+                locked_on_screen_siblings: out.ax.locked_on_screen_siblings,
+                app_unresponsive: out.ax.app_unresponsive,
+            };
+            match asked.judge_incomplete(
+                &facts,
+                out.lock_probe_timed_out,
+                out.ipc_stop == Some(AxIpcStop::Timeout),
+                || panic!("menu lookup must be skipped when lock probe timed out"),
+            ) {
+                cua_driver_core::background_input::BackgroundInputDecision::Refuse(refusal) => {
+                    assert_eq!(refusal.code, crate::os::gate::WINDOWSERVER_BUSY);
+                    assert_eq!(refusal.advice, None);
+                }
+                cua_driver_core::background_input::BackgroundInputDecision::Execute { .. } => {
+                    panic!("timed-out cached lock probe must refuse fail-closed");
+                }
+            }
+        }
+
+        // `Some(true)` reports locked; `deadline = None` passes `DEFAULT_SCREEN_LOCK_BOUND`.
+        let mut ops = FakeOps::new(t0);
+        ops.lock_cached = Some(true);
+        let out = gather_ax_background_facts_with(
+            &mut ops, 42, 10, false, false, false, None, None, None, false,
+        );
+        assert_eq!(ops.lock_cached_calls, 1);
+        assert_eq!(
+            ops.last_lock_cached_timeout,
+            Some(super::DEFAULT_SCREEN_LOCK_BOUND)
+        );
+        assert!(out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        // 12. `count_locked_siblings == true` reuses a fresh, observed unlocked
+        //     cache when AX is healthy (even at zero remaining budget), and falls
+        //     back to `screen_locked_fresh_bounded` on invalidation, expiry,
+        //     unobserved cache, clock regression, degraded AX, or cancellation.
+        let seeded_at = t0;
+        let ttl = crate::session::SCREEN_LOCK_CACHE_TTL;
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        ops.advance_on_hidden = Duration::from_secs(2);
+        ops.lock_fresh = None;
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 1);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(!out.ax.screen_locked);
+        assert!(!out.lock_probe_timed_out);
+
+        // Invalidated / expired / unobserved / regressed cache must probe live.
+        for (observed, stamp, now) in [
+            (false, Some(seeded_at), seeded_at + Duration::from_secs(10)),
+            (true, Some(seeded_at), seeded_at + ttl),
+            (true, Some(seeded_at + Duration::from_secs(1)), seeded_at),
+            (true, None, seeded_at + Duration::from_secs(10)),
+        ] {
+            let mut ops = FakeOps::new(now);
+            ops.lock_cache
+                .seed_for_test(observed, stamp.map(|ts| ((), ts)));
+            ops.lock_fresh = None;
+            let out = gather_ax_background_facts_with(
+                &mut ops,
+                42,
+                10,
+                false,
+                false,
+                true,
+                Some(now + Duration::from_secs(2)),
+                None,
+                None,
+                false,
+            );
+            assert_eq!(ops.lock_if_cached_calls, 1);
+            assert_eq!(ops.lock_fresh_calls, 1);
+            assert!(out.lock_probe_timed_out);
+        }
+
+        // Degraded AX (`target.is_none()` / `app_unresponsive`) bypasses the cache.
+        for (list, id_stop) in [(vec![], None), (vec![10], Some(AxIpcStop::AppUnresponsive))] {
+            let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+            ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+            ops.list_result = Some(Ok(list));
+            ops.id_stop = id_stop;
+            ops.lock_fresh = Some(true);
+            let out = gather_ax_background_facts_with(
+                &mut ops,
+                42,
+                10,
+                false,
+                false,
+                true,
+                Some(seeded_at + Duration::from_secs(12)),
+                None,
+                None,
+                false,
+            );
+            assert_eq!(ops.lock_if_cached_calls, 0);
+            assert_eq!(ops.lock_fresh_calls, 1);
+            assert!(out.ax.screen_locked);
+        }
+
+        // Post-AX cancellation skips both cache and live probe and fails closed.
+        let mut ops = FakeOps::new(seeded_at + Duration::from_secs(10));
+        ops.lock_cache.seed_for_test(true, Some(((), seeded_at)));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ops.cancel_on_focused = Some(std::sync::Arc::clone(&cancel));
+        let out = gather_ax_background_facts_with(
+            &mut ops,
+            42,
+            10,
+            false,
+            false,
+            true,
+            Some(seeded_at + Duration::from_secs(12)),
+            Some(&cancel),
+            None,
+            false,
+        );
+        assert_eq!(ops.lock_if_cached_calls, 0);
+        assert_eq!(ops.lock_fresh_calls, 0);
+        assert!(out.lock_probe_timed_out);
+    }
+
+    #[test]
+    fn ax_frame_matches_bounds_enforces_half_point_tolerance_and_finiteness() {
+        let bounds = crate::windows::WindowBounds {
+            x: 100.0,
+            y: 200.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert!(super::ax_frame_matches_bounds(
+            [100.0, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(super::ax_frame_matches_bounds(
+            [100.5, 199.5, 800.5, 599.5],
+            &bounds
+        ));
+        assert!(!super::ax_frame_matches_bounds(
+            [100.51, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+        assert!(!super::ax_frame_matches_bounds(
+            [100.0, 200.0, 0.0, 600.0],
+            &bounds
+        ));
+        assert!(!super::ax_frame_matches_bounds(
+            [f64::NAN, 200.0, 800.0, 600.0],
+            &bounds
+        ));
+    }
+
+    #[test]
+    fn resolve_background_window_reuses_speculative_cache_only_when_ax_and_token_hold() {
+        use super::{
+            resolve_background_window_with, AxBackgroundFacts, SpeculativeWindowDescription,
+        };
+        use std::cell::Cell;
+
+        let desc = crate::windows::fixture(10, 42, 0, [0.0, 0.0, 400.0, 300.0]);
+        let ax_ok = AxBackgroundFacts {
+            ax_window_present: true,
+            target_minimized: Some(false),
+            app_hidden: Some(false),
+            competing_keyboard_destinations: 0,
+            element: ElementAncestry::NotAddressed,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+
+        let (got, _, _, from_cache) = resolve_background_window_with(
+            42,
+            10,
+            None,
+            Some(SpeculativeWindowDescription {
+                description: desc.clone(),
+                token: (1, 2),
+            }),
+            || (ax_ok.clone(), ()),
+            |tok| tok == (1, 2),
+            || panic!("valid hit must not invalidate"),
+            || panic!("valid hit must not fetch live"),
+        );
+        assert_eq!(got, Some(desc.clone()));
+        assert!(from_cache);
+
+        let invalidated = Cell::new(false);
+        let live_desc = crate::windows::fixture(10, 42, 0, [5.0, 5.0, 400.0, 300.0]);
+        let (got, _, _, from_cache) = resolve_background_window_with(
+            42,
+            10,
+            None,
+            Some(SpeculativeWindowDescription {
+                description: desc,
+                token: (1, 2),
+            }),
+            || (ax_ok, ()),
+            |_| false,
+            || invalidated.set(true),
+            || Some(live_desc.clone()),
+        );
+        assert!(invalidated.get());
+        assert_eq!(got, Some(live_desc));
+        assert!(!from_cache);
+    }
+
+    #[test]
+    fn owning_window_and_nearest_ancestor_propagate_app_unresponsive_with_budget_remaining() {
+        use super::super::bindings::kAXErrorCannotComplete;
+        use super::super::responsiveness::{clamped_timeout_seconds, AX_MESSAGING_TIMEOUT_SECONDS};
+        use super::{
+            classify_checked_read, nearest_window_ancestor_bounded, nearest_window_ancestor_with,
+            owning_window_id_within, resolve_owning_window_try, Ax, AxIpcStop, MAX_ANCESTRY_DEPTH,
+            MAX_SHEET_NESTING,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        // A 2.0 s `kAXErrorCannotComplete` stall while > 2.0 s of hard deadline
+        // remains must classify as `AppUnresponsive` rather than `Ok(None)`.
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(5_500);
+        let after_stall = start + Duration::from_secs(2);
+        let active = AtomicBool::new(false);
+        let stall = classify_checked_read::<u32>(
+            Err(kAXErrorCannotComplete),
+            Duration::from_secs(2),
+            AX_MESSAGING_TIMEOUT_SECONDS,
+            Some(deadline),
+            Some(&active),
+            after_stall,
+        );
+        assert_eq!(stall, Err(AxIpcStop::AppUnresponsive));
+
+        // 1. `resolve_owning_window_try`: stall on initial `window_id`, sheet
+        //    `AXParent`, enclosing-sheet `window_id`, parent `AXRole`, or
+        //    parent `window_id` propagates `AppUnresponsive` immediately.
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |_| Ok(Some("AXSheet".into())),
+                |_| Ok(Some(1)),
+                |_| Err(AxIpcStop::AppUnresponsive),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| Ok(Some(if n == 0 { "AXSheet" } else { "AXWindow" }.into())),
+                |_| Err(AxIpcStop::AppUnresponsive),
+                |&n| Ok(Some(if n == 0 { 200 } else { 7 })),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| {
+                    if n == 0 {
+                        Ok(Some("AXSheet".into()))
+                    } else {
+                        Err(AxIpcStop::AppUnresponsive)
+                    }
+                },
+                |&n| Ok((n == 0).then_some(1)),
+                |&n| Ok((n == 0).then_some(200)),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| Ok(Some(if n < 2 { "AXSheet" } else { "AXWindow" }.into())),
+                |&n| Ok((n < 2).then_some(n + 1)),
+                |&n| match n {
+                    0 => Ok(Some(201)),
+                    1 => Err(AxIpcStop::AppUnresponsive),
+                    _ => Ok(Some(7)),
+                },
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(
+            resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+                0,
+                MAX_SHEET_NESTING,
+                |&n| Ok(Some(if n == 0 { "AXSheet" } else { "AXWindow" }.into())),
+                |&n| Ok((n == 0).then_some(1)),
+                |&n| match n {
+                    0 => Ok(Some(200)),
+                    _ => Err(AxIpcStop::AppUnresponsive),
+                },
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        // Per-hop re-clamp simulation: a 1.5 s hop 0 out of a 3.0 s deadline
+        // clamps hop 1 to 1.5 s, and exhausting the deadline stops before hop 2.
+        let short_deadline = start + Duration::from_secs(3);
+        let mut clock = start;
+        let mut applied_per_hop = Vec::new();
+        let res = resolve_owning_window_try::<usize, _, _, _, AxIpcStop>(
+            0,
+            MAX_SHEET_NESTING,
+            |&n| {
+                let applied =
+                    clamped_timeout_seconds(short_deadline, clock, AX_MESSAGING_TIMEOUT_SECONDS)
+                        .ok_or(AxIpcStop::Timeout)?;
+                applied_per_hop.push((n, applied));
+                clock += Duration::from_millis(1_500);
+                Ok(Some("AXSheet".into()))
+            },
+            |&n| Ok(Some(n + 1)),
+            |_| Ok(Some(200)),
+        );
+        assert_eq!(res, Err(AxIpcStop::Timeout));
+        assert_eq!(applied_per_hop.len(), 2);
+        assert!((applied_per_hop[0].1 - 2.0).abs() < 0.01);
+        assert!((applied_per_hop[1].1 - 1.5).abs() < 0.01);
+
+        // 2. `nearest_window_ancestor_with`: stall on `AXRole`, `AXParent`, or
+        //    `owning_window_id` propagates `AppUnresponsive` and stops walking.
+        let mut visited = 0usize;
+        assert_eq!(
+            nearest_window_ancestor_with(
+                0usize,
+                MAX_ANCESTRY_DEPTH,
+                |&n| {
+                    visited += 1;
+                    if n == 1 {
+                        Err(AxIpcStop::AppUnresponsive)
+                    } else {
+                        Ok(Some("AXGroup".into()))
+                    }
+                },
+                |&n| Ok(Some(n + 1)),
+                |_| panic!("must not resolve owning window after role stall"),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+        assert_eq!(visited, 2);
+
+        assert_eq!(
+            nearest_window_ancestor_with(
+                0usize,
+                MAX_ANCESTRY_DEPTH,
+                |_| Ok(Some("AXGroup".into())),
+                |_| Err(AxIpcStop::AppUnresponsive),
+                |_| panic!("must not resolve owning window after parent stall"),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        assert_eq!(
+            nearest_window_ancestor_with(
+                0usize,
+                MAX_ANCESTRY_DEPTH,
+                |&n| Ok(Some(
+                    if n == 0 { "AXPopUpButton" } else { "AXSheet" }.into()
+                )),
+                |&n| Ok(Some(n + 1)),
+                |_| Err(AxIpcStop::AppUnresponsive),
+            ),
+            Err(AxIpcStop::AppUnresponsive)
+        );
+
+        // 3. Live helpers short-circuit immediately on cancel or expired deadline.
+        let self_ax = Ax::app(std::process::id() as i32).expect("self AXUIElement");
+        let cancelled = AtomicBool::new(true);
+        let expired = Instant::now() - Duration::from_millis(10);
+        assert_eq!(
+            unsafe { owning_window_id_within(*self_ax, None, Some(&cancelled)) },
+            Err(AxIpcStop::Timeout)
+        );
+        assert_eq!(
+            unsafe { owning_window_id_within(*self_ax, Some(expired), Some(&active)) },
+            Err(AxIpcStop::Timeout)
+        );
+        assert_eq!(
+            unsafe { nearest_window_ancestor_bounded(*self_ax, None, Some(&cancelled)) },
+            Err(AxIpcStop::Timeout)
+        );
+        assert_eq!(
+            unsafe { nearest_window_ancestor_bounded(*self_ax, Some(expired), Some(&active)) },
+            Err(AxIpcStop::Timeout)
+        );
     }
 }

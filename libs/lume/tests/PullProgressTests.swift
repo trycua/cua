@@ -291,7 +291,8 @@ struct LayerDownloadTests {
         let target = dir.appendingPathComponent("layer")
 
         try await registry.downloadLayer(
-            repository: "org/img", digest: digest, mediaType: "application/octet-stream",
+            repository: "org/img", digest: digest, size: blob.count,
+            mediaType: "application/octet-stream",
             token: "", to: target, maxRetries: 2, progress: tracker, manifestId: "m1")
 
         let partial = Swift.Set(
@@ -329,7 +330,8 @@ struct LayerDownloadTests {
         await tracker.setTotal(Int64(blob.count) * 4, files: 1)
 
         try await registry.downloadLayer(
-            repository: "org/img", digest: digest, mediaType: "application/octet-stream",
+            repository: "org/img", digest: digest, size: blob.count,
+            mediaType: "application/octet-stream",
             token: "", to: dir.appendingPathComponent("layer"), maxRetries: 3,
             progress: tracker, manifestId: "m1")
 
@@ -360,7 +362,8 @@ struct LayerDownloadTests {
         registry.markDownloadStarted(digest)
         let task = Task {
             try await registry.downloadLayer(
-                repository: "org/img", digest: digest, mediaType: "application/octet-stream",
+                repository: "org/img", digest: digest, size: blob.count,
+                mediaType: "application/octet-stream",
                 token: "", to: target, maxRetries: 5, progress: tracker, manifestId: "m1")
         }
         try await Task.sleep(nanoseconds: 600_000_000)
@@ -396,7 +399,8 @@ struct LayerDownloadTests {
         registry.markDownloadStarted(digest)
         let task = Task {
             try await registry.downloadLayer(
-                repository: "org/img", digest: digest, mediaType: "application/octet-stream",
+                repository: "org/img", digest: digest, size: 12,
+                mediaType: "application/octet-stream",
                 token: "", to: dir.appendingPathComponent("layer"), maxRetries: 5,
                 progress: tracker, manifestId: "m1")
         }
@@ -422,9 +426,10 @@ struct PullCancelCleanupTests {
         let vmDir = VMDirectory(Path(dir.appendingPathComponent("cux-test")))
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnFailure(vmDir) { pulled in
                 try FileManager.default.createDirectory(
                     at: vmDir.dir.url, withIntermediateDirectories: true)
+                try pulled(vmDir)
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -443,9 +448,10 @@ struct PullCancelCleanupTests {
         let vmDir = VMDirectory(Path(dir.appendingPathComponent("cux-test")))
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnFailure(vmDir) { pulled in
                 try FileManager.default.createDirectory(
                     at: vmDir.dir.url, withIntermediateDirectories: true)
+                try pulled(vmDir)
                 withUnsafeCurrentTask { $0?.cancel() }
             }
         }
@@ -463,7 +469,8 @@ struct PullCancelCleanupTests {
             at: vmDir.dir.url, withIntermediateDirectories: true)
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnFailure(vmDir) { pulled in
+                try pulled(vmDir)
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -475,6 +482,32 @@ struct PullCancelCleanupTests {
 }
 
 // MARK: - HTTP routes
+
+/// A registry on this host that accepts connections and never answers, so a
+/// pull from it runs until it is cancelled.
+private final class SilentRegistry: Sendable {
+    private let socket: Int32
+    let address: String
+
+    init() throws {
+        socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let descriptor = socket
+        let result = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, length) == 0 && listen(descriptor, 128) == 0
+                    && getsockname(descriptor, $0, &length) == 0
+            }
+        }
+        self.address = "127.0.0.1:\(UInt16(bigEndian: address.sin_port))"
+        try #require(result)
+    }
+
+    deinit { close(socket) }
+}
 
 @MainActor
 @Suite(.serialized)
@@ -488,7 +521,7 @@ struct PullRouteTests {
         throws -> HTTPRequest
     {
         HTTPRequest(
-            method: method, path: path, headers: ["Content-Type": "application/json"],
+            method: method, path: path, headers: testAPIHeaders,
             body: try body.map { try JSONSerialization.data(withJSONObject: $0) })
     }
 
@@ -527,7 +560,7 @@ struct PullRouteTests {
         let task = await startFakePull(name: name, scratch: scratch)
         defer { task.cancel() }
 
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
         let response = try await server.handleRequest(try request("GET", "/lume/vms/\(name)"))
         #expect(response.statusCode == .ok)
         let body = try json(response)
@@ -542,7 +575,7 @@ struct PullRouteTests {
     @Test("cancel with nothing running is a 404")
     func cancelNothing() async throws {
         let name = "pull-none-\(UUID().uuidString)"
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
         let response = try await server.handleRequest(
             try request("POST", "/lume/pull/cancel", ["name": name]))
         #expect(response.statusCode == .notFound)
@@ -558,7 +591,7 @@ struct PullRouteTests {
         let scratch = try temporaryDirectory("cancel-route")
         defer { try? FileManager.default.removeItem(at: scratch) }
         let task = await startFakePull(name: name, scratch: scratch)
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
 
         let response = try await server.handleRequest(
             try request("POST", "/lume/pull/cancel", ["name": name]))
@@ -601,6 +634,108 @@ struct PullRouteTests {
         #expect(await tracker.getPullProgress(for: name) == nil)
     }
 
+    @Test("a pull without a name is known by the name of the VM it makes")
+    func defaultNameIsTheVMName() async throws {
+        let silent = try SilentRegistry()
+        let server = Server(port: 0, apiToken: testAPIToken)
+        let image = "org/pull-\(UUID().uuidString.lowercased())"
+        let vm = image.replacingOccurrences(of: "/", with: "_")
+        func start(_ tag: String) async throws -> [String: Any] {
+            try json(
+                try await server.handleRequest(
+                    try request(
+                        "POST", "/lume/pull/start",
+                        ["image": "\(image):\(tag)", "registry": silent.address])))
+        }
+        let first = try await start("a")
+        #expect(first["name"] as? String == "\(vm)_a")
+        #expect(first["message"] as? String == "Pull started")
+        #expect(try await start("a")["message"] as? String == "Pull already in progress")
+        // Another tag makes another VM, so it is another pull.
+        #expect(try await start("b")["message"] as? String == "Pull started")
+
+        for tag in ["a", "b"] {
+            for name in ["\(vm)_\(tag)", "\(vm):\(tag)"] {
+                let get = try await server.handleRequest(
+                    try request(
+                        "GET", "/lume/vms/" + name.replacingOccurrences(of: ":", with: "%3A")))
+                #expect(try json(get)["status"] as? String == "pulling", "\(name)")
+            }
+            let cancel = try await server.handleRequest(
+                try request("POST", "/lume/pull/cancel", ["name": "\(vm)_\(tag)"]))
+            #expect(cancel.statusCode == .ok)
+        }
+    }
+
+    @Test("pulls into VMs that share a name are started and cancelled apart")
+    func sameNameInTwoStorages() async throws {
+        let silent = try SilentRegistry()
+        let server = Server(port: 0, apiToken: testAPIToken)
+        let name = "pull-two-\(UUID().uuidString)"
+        let one = try temporaryDirectory("one")
+        let two = try temporaryDirectory("two")
+        defer {
+            try? FileManager.default.removeItem(at: one)
+            try? FileManager.default.removeItem(at: two)
+        }
+        for storage in [one, two] {
+            let start = try await server.handleRequest(
+                try request(
+                    "POST", "/lume/pull/start",
+                    [
+                        "image": "img:latest", "name": name, "registry": silent.address,
+                        "storage": storage.path,
+                    ]))
+            #expect(try json(start)["message"] as? String == "Pull started")
+        }
+        func cancel(_ storage: URL) async throws -> HTTPResponse.StatusCode {
+            try await server.handleRequest(
+                try request(
+                    "POST", "/lume/pull/cancel", ["name": name, "storage": storage.path])
+            ).statusCode
+        }
+        #expect(try await cancel(one) == .ok)
+        #expect(try await cancel(one) == .notFound)
+        let get = try await server.handleRequest(
+            try request("GET", "/lume/vms/\(name)?storage=\(two.path)"))
+        #expect(try json(get)["status"] as? String == "pulling")
+        #expect(try await cancel(two) == .ok)
+    }
+
+    @Test("of many starts at the same time, one pulls")
+    func concurrentStarts() async throws {
+        let silent = try SilentRegistry()
+        let server = Server(port: 0, apiToken: testAPIToken)
+        let name = "pull-many-\(UUID().uuidString)"
+        let start = try request(
+            "POST", "/lume/pull/start",
+            ["image": "img:latest", "name": name, "registry": silent.address])
+        let started = try await withThrowingTaskGroup(of: Data?.self) { group in
+            for _ in 0..<20 { group.addTask { try await server.handleRequest(start).body } }
+            var count = 0
+            for try await body in group {
+                if String(decoding: body ?? Data(), as: UTF8.self).contains("Pull started") {
+                    count += 1
+                }
+            }
+            return count
+        }
+        #expect(started == 1)
+        let cancel = try request("POST", "/lume/pull/cancel", ["name": name])
+        while try await server.handleRequest(cancel).statusCode == .ok {}
+    }
+
+    @Test("a pull that could never start is refused at once")
+    func invalidPull() async throws {
+        let server = Server(port: 0, apiToken: testAPIToken)
+        for body in [["image": "no-tag"], ["image": "img:latest", "name": "../escape"]] {
+            for path in ["/lume/pull/start", "/lume/pull"] {
+                let response = try await server.handleRequest(try request("POST", path, body))
+                #expect(response.statusCode == .badRequest)
+            }
+        }
+    }
+
     @Test("a pull that ignores the cancel makes the route time out instead of hanging")
     func cancelTimesOut() async throws {
         let name = "pull-stuck-\(UUID().uuidString)"
@@ -613,7 +748,7 @@ struct PullRouteTests {
         // A task that never ends by itself (finish comes from `release`).
         await tracker.attach(Task.detached {}, name: name, token: token)
 
-        let server = Server(port: 0)
+        let server = Server(port: 0, apiToken: testAPIToken)
         let response = try await server.handlePullCancel(
             try JSONSerialization.data(withJSONObject: ["name": name]), timeout: 0.3)
         #expect(response.statusCode == .internalServerError)

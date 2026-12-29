@@ -314,6 +314,127 @@ async fn one_automatic_pass_deletes_only_what_sweep_delete_would() {
 }
 
 #[tokio::test]
+async fn an_automatic_pass_leaves_a_running_machine_that_lost_its_record() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    let t = model::now();
+    let old = t - 2 * 3600;
+    let tags = |space: &str, expires: u64| model::tags(&owner, space, "", expires);
+    let record = |id: &str, name: &str, space: &str, state: &str| {
+        store
+            .record(Resource {
+                provider: "aws".into(),
+                id: id.into(),
+                name: name.into(),
+                resource_type: "instance".into(),
+                sandbox: format!("aws:{space}"),
+                state: state.into(),
+                created: old,
+                expires: t + 3600,
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    // No record at all; a record that never got past pending; a create
+    // known to have failed; and one whose time is over.
+    put(&w, "i-lost", tags("lost", t + 3600), old);
+    put(&w, "i-half", tags("half", t + 3600), old);
+    record("", "i-half", "half", "pending");
+    put(&w, "i-failed", tags("failed", t + 3600), old);
+    record("i-failed", "i-failed", "failed", "failed");
+    put(&w, "i-expired", tags("expired", t - 1), old);
+
+    for pass in 1..=2 {
+        let r = clouds.auto_sweep().await.unwrap();
+        let left: Vec<String> = inventory(&w).into_keys().collect();
+        assert_eq!(left, ["i-half", "i-lost"], "pass {pass}");
+        let mut untracked: Vec<&str> = r
+            .resources
+            .iter()
+            .filter(|i| i.action == cua_byoc::sweep::UNTRACKED)
+            .map(|i| i.resource.id.as_str())
+            .collect();
+        untracked.sort();
+        assert_eq!(untracked, ["i-half", "i-lost"], "pass {pass}");
+        let line = cua_byoc::autosweep::summary(&r).unwrap();
+        assert!(line.contains("2 left running"), "{line}");
+        assert!(line.contains("i-lost"), "{line}");
+    }
+    // The half-made one can now be found by its cloud id.
+    let recs = store.resources().unwrap();
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].id, "i-half");
+
+    // A person who asks for the sweep still gets both removed.
+    clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert!(inventory(&w).is_empty());
+    assert!(store.resources().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_runtime_the_cloud_lacks_is_refused_before_anything_is_made() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let mut o = create("odd");
+    o.runtime = cua_sandbox_core::placement::Runtime::Firecracker;
+    w.sandboxes.create(o).await.unwrap_err();
+    let store = Store::new(w.dir.path());
+    assert!(store.resources().unwrap().is_empty(), "no record is left");
+    assert_eq!(w.relay.register_calls(), 0, "no relay machine is left");
+    assert!(inventory(&w).is_empty());
+}
+
+#[tokio::test]
+async fn a_space_that_cannot_be_recorded_leaves_no_relay_machine() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    // Written before the first create; from here on nothing can be.
+    store.owner_id().unwrap();
+    let blocker = store
+        .path()
+        .with_file_name(format!(".state.json.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&blocker).unwrap();
+    w.sandboxes.create(create("full-disk")).await.unwrap_err();
+    assert!(inventory(&w).is_empty());
+    let access = RelayAccess::new(
+        w.relay.url.clone(),
+        Arc::new(cua_host::relay::StaticToken(TOKEN.into())),
+    );
+    assert_eq!(w.relay.register_calls(), 1);
+    assert!(access.machine_states().await.unwrap().is_empty());
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[tokio::test]
+async fn a_space_whose_record_cannot_be_saved_fails_and_keeps_its_pending_record() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    // From the cloud call on, this process cannot write the state.
+    let blocker = store
+        .path()
+        .with_file_name(format!(".state.json.{}.tmp", std::process::id()));
+    let at = blocker.clone();
+    w.fake
+        .on_boot(Arc::new(move |_, _| std::fs::create_dir_all(&at).unwrap()));
+
+    let err = w.sandboxes.create(create("full-disk")).await.unwrap_err();
+    assert!(err.to_string().contains("could not save"), "{err}");
+    let recs = store.resources().unwrap();
+    assert_eq!(recs.len(), 1);
+    assert!(recs[0].pending(), "{recs:?}");
+    assert_eq!(inventory(&w).len(), 1);
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[tokio::test]
 async fn an_unreachable_cloud_does_not_stop_the_others() {
     let dir = tempfile::tempdir().unwrap();
     let a = FakeProvider::new("aws", Tier::Vm);
@@ -448,6 +569,287 @@ async fn a_record_the_listing_does_not_show_survives_an_automatic_pass() {
         r.resources
             .iter()
             .any(|i| i.resource.id == "i-vanished" && i.action == "forgotten")
+    );
+}
+
+#[tokio::test]
+async fn a_sweep_keeps_the_unfinished_record_of_a_region_that_did_not_answer() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    // Creates that never got a cloud id, long past the grace period.
+    for (name, region, state) in [
+        ("far-pending", "eu-west-1", "pending"),
+        ("far-failed", "eu-west-1", "failed"),
+        ("near-pending", "us-west-2", "pending"),
+    ] {
+        store
+            .record(Resource {
+                provider: "aws".into(),
+                resource_type: "instance".into(),
+                name: name.into(),
+                region: region.into(),
+                sandbox: format!("aws:{name}"),
+                state: state.into(),
+                created: model::now() - 86_400,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let names = || {
+        let mut v: Vec<String> = store
+            .resources()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        v.sort();
+        v
+    };
+    w.fake.account.lock().unwrap().fail_list_region = Some("eu-west-1".into());
+    for all in [false, true] {
+        let r = clouds.sweep(Some("aws"), false, all).await.unwrap();
+        // Only the one whose region answered is known to be nothing.
+        assert_eq!(names(), ["far-failed", "far-pending"], "all: {all}");
+        let kept = r
+            .resources
+            .iter()
+            .filter(|i| i.action == "keep" && i.reason.contains("did not answer"))
+            .count();
+        assert_eq!(kept, 2, "{:?}", r.resources);
+    }
+    // Once it answers, they go.
+    w.fake.account.lock().unwrap().fail_list_region = None;
+    clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert!(names().is_empty());
+}
+
+#[tokio::test]
+async fn an_automatic_pass_does_not_look_up_each_unlisted_record() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    unseen(&w, "i-vanished", "us-west-2");
+    let described = || {
+        w.fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("describe "))
+            .count()
+    };
+    clouds.auto_sweep().await.unwrap();
+    assert_eq!(described(), 0);
+    clouds.sweep(Some("aws"), true, false).await.unwrap();
+    assert_eq!(described(), 1, "a person's sweep asks");
+}
+
+/// The link moved to another project of the same region: what was made in
+/// the old one is asked about, and deleted, there.
+#[tokio::test]
+async fn a_sweep_asks_the_project_a_machine_was_made_in() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    let mut conn = store.connection("aws").unwrap().unwrap();
+    conn.project = "new".into();
+    store.connect(conn).unwrap();
+    let t = model::now();
+    let machine = |expires: u64| Resource {
+        provider: "aws".into(),
+        id: "i-old-project".into(),
+        name: "i-old-project".into(),
+        resource_type: "instance".into(),
+        region: "us-west-2".into(),
+        project: "old".into(),
+        sandbox: "aws:s".into(),
+        state: "running".into(),
+        created: t - 86_400,
+        expires,
+        tags: model::tags(&owner, "s", "", expires),
+        ..Default::default()
+    };
+    w.fake.preexisting(machine(t + 3600));
+    store.record(machine(t + 3600)).unwrap();
+
+    let r = clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert!(inventory(&w).contains_key("i-old-project"));
+    assert_eq!(
+        store.resources().unwrap().len(),
+        1,
+        "it still runs, so it is still recorded: {:?}",
+        r.resources
+    );
+    // Once its time is over it is deleted, not only forgotten.
+    w.fake.preexisting(machine(t - 1));
+    store.record(machine(t - 1)).unwrap();
+    clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert!(inventory(&w).is_empty());
+}
+
+/// Every project has a shared network, all of one name: a sweep of
+/// everything deletes each of them.
+#[tokio::test]
+async fn a_sweep_of_everything_deletes_the_network_of_every_project() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    let mut conn = store.connection("aws").unwrap().unwrap();
+    conn.project = "new".into();
+    store.connect(conn).unwrap();
+    for project in ["old", "new"] {
+        let r = Resource {
+            provider: "aws".into(),
+            id: format!("net-{project}"),
+            name: "cua-sb-owner".into(),
+            resource_type: "network".into(),
+            project: project.into(),
+            tags: model::tags(&owner, "", "", 0),
+            state: "ready".into(),
+            created: 1,
+            ..Default::default()
+        };
+        w.fake.preexisting(r);
+    }
+    // An old machine's record is what says the old project was used.
+    let mut old = unseen(&w, "i-old", "us-west-2");
+    old.project = "old".into();
+    store.record(old).unwrap();
+    clouds.sweep(Some("aws"), false, true).await.unwrap();
+    assert!(inventory(&w).is_empty(), "{:?}", inventory(&w).keys());
+}
+
+/// The link moved to another account: what was made in the first one is
+/// "not there" for the second, and is neither forgotten nor called deleted.
+#[tokio::test]
+async fn a_machine_of_another_account_is_never_taken_for_gone() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    w.sandboxes.create(create("research")).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let first = store.connection("aws").unwrap().unwrap();
+    assert_eq!(first.account, "fake-account");
+    let mut second = first.clone();
+    second.account = "another-account".into();
+    store.connect(second).unwrap();
+    // The second account has nothing of it.
+    let first_account = std::mem::take(&mut w.fake.account.lock().unwrap().resources);
+
+    let r = clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert_eq!(store.resources().unwrap().len(), 1, "{:?}", r.resources);
+    let row = r.resources.iter().find(|i| i.action == "keep").unwrap();
+    assert!(row.reason.contains("fake-account"), "{}", row.reason);
+    let e = w.sandboxes.delete("research").await.unwrap_err();
+    assert!(e.to_string().contains("connect that account again"), "{e}");
+    assert_eq!(store.resources().unwrap().len(), 1);
+
+    // Linked to the first again, it is deleted.
+    store.connect(first).unwrap();
+    w.fake.account.lock().unwrap().resources = first_account;
+    w.sandboxes.delete("research").await.unwrap();
+    assert!(inventory(&w).is_empty() && store.resources().unwrap().is_empty());
+}
+
+/// An Azure machine's own interface and (billed) address outlive it when a
+/// create or delete ends half way: they are swept like a machine.
+#[test]
+fn the_parts_of_a_machine_that_is_gone_are_swept() {
+    use cua_byoc::sweep::{Scope, verdict};
+    let now = 1_000_000;
+    let old = now - 86_400;
+    let part = |kind: &str, name: &str| Resource {
+        provider: "azure".into(),
+        id: name.into(),
+        name: name.into(),
+        resource_type: kind.into(),
+        created: old,
+        ..Default::default()
+    };
+    let machine = |state: &str| Resource {
+        state: state.into(),
+        ..part("instance", "cua-azure-1")
+    };
+    let live = model::tags("me", "s", "c", now + 3600);
+    let over = model::tags("me", "s", "c", now - 1);
+    for (kind, name) in [("nic", "cua-azure-1-nic"), ("public_ip", "cua-azure-1-ip")] {
+        let r = part(kind, name);
+        let v =
+            |tags, records: &[Resource], scope| verdict(&r, tags, "me", records, scope, true, now);
+        for scope in [Scope::Auto, Scope::Orphans] {
+            assert!(
+                !v(&live, &[machine("running")], scope).delete,
+                "{kind} in use"
+            );
+            assert!(v(&over, &[], scope).delete, "{kind} expired");
+            assert!(
+                v(&live, &[machine("failed")], scope).delete,
+                "{kind} failed"
+            );
+        }
+        let auto = v(&live, &[], Scope::Auto);
+        assert!(!auto.delete && auto.untracked, "{auto:?}");
+        assert!(v(&live, &[], Scope::Orphans).delete);
+        // Someone else's is never touched.
+        let theirs = model::tags("other", "s", "c", now - 1);
+        assert!(!v(&theirs, &[], Scope::All).delete);
+    }
+}
+
+/// What another process does to a new Space's record while it boots.
+fn while_it_boots(w: &World, change: impl Fn(&Store, &Resource) + Send + Sync + 'static) {
+    let (home, relay) = (w.dir.path().to_path_buf(), w.relay.clone());
+    let change = Arc::new(change);
+    w.fake.on_boot(Arc::new(move |spec, _| {
+        let (home, relay, change) = (home.clone(), relay.clone(), change.clone());
+        let machine = spec.tags[model::tag::MACHINE].clone();
+        tokio::spawn(async move {
+            let store = Store::new(&home);
+            loop {
+                let made = store
+                    .resources()
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| !r.pending());
+                if let Some(r) = made {
+                    change(&store, &r);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            relay.set_online(&machine, true, "0.1.0");
+        });
+    }));
+}
+
+#[tokio::test]
+async fn a_space_that_comes_online_neither_revives_nor_overwrites_its_record() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+
+    while_it_boots(&w, |s, r| s.forget(r).unwrap());
+    let _ = w.sandboxes.create(create("deleted")).await;
+    assert!(
+        has(&w, "resource_confirmed", "user", "ok"),
+        "it came online"
+    );
+    assert!(store.resources().unwrap().is_empty(), "not brought back");
+
+    while_it_boots(&w, |s, r| {
+        assert!(s.modify(r, |x| x.expires = 4_000_000_000).unwrap());
+    });
+    w.sandboxes.create(create("extended")).await.unwrap();
+    let recs = store.resources().unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (recs[0].state.as_str(), recs[0].expires),
+        ("running", 4_000_000_000)
     );
 }
 

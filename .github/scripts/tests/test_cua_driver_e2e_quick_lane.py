@@ -217,7 +217,7 @@ class ReleasePleaseSkip(unittest.TestCase):
         self.assertEqual(skipper.RELEASE_BRANCH, f"release-please--branches--main--components--{pkg['component']}")
 
     def test_any_change_outside_the_release_files_runs(self):
-        for extra in ("libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs",
+        for extra in ("libs/cua-driver/rust/crates/platform-macos/src/os/text.rs",
                       ".github/workflows/e2e-cua-driver-release-gate.yml",
                       ".github/workflows/cd-rust-cua-driver.yml",
                       ".github/scripts/cua_driver_e2e_gate_paths.py",
@@ -572,9 +572,13 @@ class PlatformGate(unittest.TestCase):
             ("merge_group", "desktop", "all", ["quick", "linux", "windows"]),
             ("push", "full", "all", ["linux", "windows", "macos", "browsers"]),
             ("schedule", "full", "all", ["linux", "windows", "macos", "browsers"]),
+            ("workflow_dispatch", "full", "all", ["linux", "windows", "macos", "browsers"]),
         ):
             lanes = {key: {"result": "success" if key in required else "skipped"}
                      for key in ("linux", "windows", "quick", "macos", "macos-pr", "browsers")}
+            if size == "full":
+                lanes["windows"]["outputs"] = {"windows_browsers": "success"}
+                lanes["browsers"]["outputs"] = {"linux_browsers": "success"}
 
             def check():
                 env = dict(os.environ, EVENT=event, LANES_SIZE=size, PLATFORM=platform, SAME_REPO="true",
@@ -599,7 +603,7 @@ class ReleasePleaseSkipInTheWorkflow(unittest.TestCase):
             self.assertIn(f"#{PR}", out["reason"])
 
     def test_the_decide_step_runs_the_lanes_for_lookalikes(self):
-        rs = RELEASE + ["libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs"]
+        rs = RELEASE + ["libs/cua-driver/rust/crates/platform-macos/src/os/text.rs"]
         for event in EVENTS:
             pr = base_pr(event)
 

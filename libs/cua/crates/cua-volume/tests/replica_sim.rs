@@ -773,6 +773,34 @@ async fn a_machine_that_keeps_no_copy_reads_through_its_peers() {
     sim.shutdown().await;
 }
 
+/// One answer carries a few MiB at most. A larger file still reads whole on
+/// a machine that keeps no copy.
+#[tokio::test]
+async fn a_machine_that_keeps_no_copy_reads_large_files_too() {
+    let sim = Sim::new(&[("studio", 9000), ("mini", 7000), ("laptop", 2000)]).await;
+    group_ready(&sim, "studio").await;
+    let big: Vec<u8> = (0..9u32 << 20).map(|i| (i % 251) as u8).collect();
+    let studio = &sim.get("studio").backend;
+    let put = studio.put("public/big.bin", big.clone(), Condition::None);
+    let put = put.await.unwrap();
+    let laptop = &sim.get("laptop").backend;
+    for version in [None, Some(put.version.as_str())] {
+        let (bytes, meta) = laptop.get("public/big.bin", version).await.unwrap();
+        assert!(bytes == big, "{} bytes", bytes.len());
+        assert_eq!(meta.etag, put.etag);
+    }
+    let end = big.len() as u64;
+    for (offset, len, want) in [
+        (0, end, &big[..]),
+        (5, u64::MAX, &big[5..]),
+        (end, 9, &big[..0]),
+    ] {
+        let got = laptop.get_range("public/big.bin", &put.version, offset, len);
+        assert!(got.await.unwrap() == want, "{offset} {len}");
+    }
+    sim.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_restart_keeps_the_log_and_the_outbox() {
     let mut sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;
@@ -1244,7 +1272,7 @@ async fn writes_made_while_apart_by_the_machine_that_takes_over_reach_the_other(
 /// log records) and reaches the other machine whole.
 #[tokio::test]
 async fn a_batch_of_files_is_one_write_at_the_owner_and_reaches_the_other_machine() {
-    let sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
     group_ready(&sim, "studio").await;
     let items: Vec<(String, Vec<u8>)> = (0..300)
         .map(|i| {
@@ -1278,6 +1306,641 @@ async fn a_batch_of_files_is_one_write_at_the_owner_and_reaches_the_other_machin
     .await;
     for (k, v) in items.iter().step_by(37) {
         assert_eq!(&sim.get("laptop").store.get(k, None).await.unwrap().0, v);
+    }
+    sim.shutdown().await;
+}
+
+/// A disk that stops taking `m`'s writes until the guard is dropped: the
+/// store's own lock, held by someone else.
+fn stall_disk(m: &M) -> std::fs::File {
+    std::fs::create_dir_all(m.store.root()).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(m.store.root().join(".lock"))
+        .unwrap();
+    f.lock().unwrap();
+    f
+}
+
+/// Waits until a write of `m` is on its way to the (stalled) disk.
+async fn write_under_way(m: &M) {
+    let intent = m.dir.path().join("replica/intent.json");
+    eventually("the write reaches the disk", 10, || async {
+        intent.is_file()
+    })
+    .await;
+}
+
+/// A slow disk is not a dead machine: while a batch waits for the disk, the
+/// owner answers heartbeats and status, and nobody takes the volume from it.
+#[tokio::test]
+async fn an_owner_whose_disk_is_slow_keeps_answering_and_keeps_the_volume() {
+    let cfg = disk_tolerant_fast();
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], cfg.clone()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    let epoch = studio.node.status().await.epoch;
+    let disk = stall_disk(studio);
+    let items: Vec<_> = (0..20)
+        .map(|i| (format!("agents/ada/slow/f{i}"), vec![i]))
+        .collect();
+    let backend = studio.backend.clone();
+    let write = tokio::spawn(async move { backend.put_many(items).await });
+    write_under_way(studio).await;
+    // Longer than the silence that counts as a death.
+    let end = Instant::now() + cfg.timing.floor + cfg.timing.confirm + Duration::from_secs(2);
+    let mut waits = vec![];
+    while Instant::now() < end {
+        let t0 = Instant::now();
+        // The disk stays stalled meanwhile, so an answer cannot have waited
+        // for it.
+        tokio::time::timeout(Duration::from_secs(5), studio.node.status())
+            .await
+            .expect("the status waits for the disk");
+        waits.push(t0.elapsed());
+        let seen = laptop.node.status().await;
+        assert_ne!(seen.peers[0].health, "down", "a slow disk looked dead");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    waits.sort();
+    let typical = waits[waits.len() / 2];
+    assert!(
+        typical < Config::fast().timing.floor,
+        "answers took {typical:?}"
+    );
+    assert!(!write.is_finished(), "the disk was not stalled");
+    drop(disk);
+    assert_eq!(write.await.unwrap().unwrap().len(), 20);
+    eventually("the batch is on the laptop", 20, || async {
+        heads(laptop).await.len() == 20 && converged(&sim, &["studio", "laptop"]).await
+    })
+    .await;
+    for m in [studio, laptop] {
+        let s = m.node.status().await;
+        assert_eq!((s.owner.as_str(), s.epoch), ("studio", epoch));
+    }
+    sim.shutdown().await;
+}
+
+/// The laptop takes the volume while the studio's writes wait for the disk.
+/// Returns once the studio knows, its disk still stalled.
+async fn lose_the_volume_mid_write(sim: &Sim, lease: &str) {
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    write_under_way(studio).await;
+    sim.cut("studio", "laptop");
+    needs_authority(laptop, lease).await;
+    sim.heal("studio", "laptop");
+    let learned = eventually("the studio learns it lost the volume", 15, || async {
+        let s = studio.node.status().await;
+        !s.i_own && s.peers[0].connected
+    });
+    // An owner that cannot answer while it writes would hang here.
+    tokio::time::timeout(Duration::from_secs(20), learned)
+        .await
+        .expect("the status waits for the disk");
+}
+
+/// Stays with the laptop once it took over.
+fn no_handback() -> Config {
+    let mut cfg = disk_tolerant_fast();
+    cfg.handback_after = Duration::from_secs(3600);
+    cfg
+}
+
+/// The era moves while a batch is being written without the state lock: the
+/// batch goes through the new owner, and no head is left that its log does
+/// not know.
+#[tokio::test]
+async fn a_batch_the_volume_moved_away_from_goes_through_the_new_owner() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    studio
+        .backend
+        .put("agents/ada/f0", b"old".to_vec(), Condition::None)
+        .await
+        .unwrap();
+    let items: Vec<_> = (0..20)
+        .map(|i| (format!("agents/ada/f{i}"), format!("new {i}").into_bytes()))
+        .collect();
+    let disk = stall_disk(studio);
+    let (backend, batch) = (studio.backend.clone(), items.clone());
+    let write = tokio::spawn(async move { backend.put_many(batch).await });
+    lose_the_volume_mid_write(&sim, "agents/ada/.cua-lease").await;
+    drop(disk);
+    let metas = write.await.unwrap().unwrap();
+    eventually(
+        "both hold the batch as the laptop ordered it",
+        20,
+        || async {
+            let (a, b) = (
+                studio.store.list("").await.unwrap(),
+                laptop.store.list("").await.unwrap(),
+            );
+            // Versions too: a head of the studio's own would differ.
+            a == b && a.len() == 21
+        },
+    )
+    .await;
+    for ((key, bytes), meta) in items.iter().zip(&metas) {
+        let (got, head) = laptop.store.get(key, None).await.unwrap();
+        assert_eq!((&got, &head), (bytes, meta));
+    }
+    let s = studio.node.status().await;
+    assert_eq!((s.owner.as_str(), s.conflict_copies), ("laptop", 0));
+    assert!(s.pending.is_empty());
+    sim.shutdown().await;
+}
+
+/// A lease the studio was still writing when the laptop took the volume and
+/// granted the same lease must not be granted twice.
+#[tokio::test]
+async fn a_lease_is_not_granted_by_an_owner_that_lost_the_volume_while_writing_it() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    const LEASE: &str = "agents/ada/.cua-lease";
+    let disk = stall_disk(studio);
+    let backend = studio.backend.clone();
+    let write = tokio::spawn(async move {
+        backend
+            .put(LEASE, b"studio".to_vec(), Condition::IfNoneMatch)
+            .await
+    });
+    lose_the_volume_mid_write(&sim, LEASE).await;
+    drop(disk);
+    let e = write.await.unwrap().unwrap_err();
+    assert_eq!(e.tag(), "precondition_failed", "{e}");
+    eventually("both hold the laptop's lease", 20, || async {
+        converged(&sim, &["studio", "laptop"]).await
+            && laptop.store.get(LEASE, None).await.unwrap().0 == b"x"
+    })
+    .await;
+    sim.shutdown().await;
+}
+
+/// What every head of `m` holds.
+async fn contents(m: &M) -> Vec<(String, Vec<u8>)> {
+    let mut out = vec![];
+    for (k, _) in heads(m).await {
+        let bytes = m.store.get(&k, None).await.unwrap().0;
+        out.push((k, bytes));
+    }
+    out
+}
+
+/// `id` signs in to a group that so far had only the machines booted.
+async fn sign_in(sim: &mut Sim, id: &str, rank: u64, dir: tempfile::TempDir) {
+    sim.members.push(member(id, rank));
+    for m in sim.m.values() {
+        m.node.set_members(vec![member(id, rank)]).await;
+    }
+    sim.boot(id, dir).await;
+}
+
+/// The owner had its files before the second machine came, so no log tells
+/// of them. It goes to sleep while they are still being copied: the second
+/// machine must not take the volume with only some of them.
+#[tokio::test]
+async fn a_machine_still_copying_does_not_take_the_volume_from_a_sleeping_owner() {
+    let files: Vec<_> = (0..12)
+        .map(|i| (format!("agents/ada/f{i:02}.bin"), sample(200_000, i as u8)))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = cua_volume::fs::FsBackend::new(dir.path().join("data"));
+    for (k, v) in &files {
+        store.put(k, v.clone(), Condition::None).await.unwrap();
+    }
+    let mut sim = Sim::with(&[], disk_tolerant_fast()).await;
+    sign_in(&mut sim, "studio", 9000, dir).await;
+    sim.net.set_both(
+        "studio",
+        "laptop",
+        Impair {
+            bandwidth: 400_000,
+            ..Default::default()
+        },
+    );
+    sign_in(&mut sim, "laptop", 2000, tempfile::tempdir().unwrap()).await;
+    eventually("some of the files are on the laptop", 20, || async {
+        heads(sim.get("laptop")).await.len() >= 2
+    })
+    .await;
+    let s = sim.get("laptop").node.status().await;
+    assert!(!s.copy_complete && s.owner == "studio", "{s:?}");
+    assert_eq!(sim.get("studio").node.status().await.copies_now, 1);
+    sim.get("studio")
+        .node
+        .notify_power(PowerEvent::WillSleep)
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sim.cut("studio", "laptop");
+    assert!(heads(sim.get("laptop")).await.len() < files.len());
+    // It asks for the volume, for longer than an idle takeover takes, and
+    // after a restart too.
+    for round in 0..2 {
+        let end = Instant::now() + sim.cfg.idle_takeover + Duration::from_secs(1);
+        while Instant::now() < end {
+            sim.get("laptop")
+                .backend
+                .put(
+                    "agents/ada/.cua-lease",
+                    b"x".to_vec(),
+                    Condition::IfNoneMatch,
+                )
+                .await
+                .unwrap_err();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let s = sim.get("laptop").node.status().await;
+        assert_eq!((s.takeovers, s.owner.as_str()), (0, "studio"));
+        assert!(!s.copy_complete);
+        if round == 0 {
+            sim.restart("laptop").await;
+        }
+    }
+    // The owner wakes and the copy is completed. Now the laptop can.
+    sim.heal("studio", "laptop");
+    sim.get("studio")
+        .node
+        .notify_power(PowerEvent::DidWake)
+        .await;
+    group_ready(&sim, "studio").await;
+    sim.get("studio")
+        .node
+        .notify_power(PowerEvent::WillSleep)
+        .await;
+    needs_authority(sim.get("laptop"), "agents/ada/.cua-lease").await;
+    let have = contents(sim.get("laptop")).await;
+    for f in &files {
+        assert!(have.contains(f), "lost {}", f.0);
+    }
+    sim.shutdown().await;
+}
+
+/// What an older build could leave: the laptop took the volume holding only
+/// one of the studio's files, none of which any log tells of. When the studio
+/// is back, its files are compared and end up in the volume, not hidden.
+#[tokio::test]
+async fn files_no_log_tells_of_survive_a_takeover_by_a_machine_that_lacked_them() {
+    let mut cfg = disk_tolerant_fast();
+    cfg.handback_after = Duration::from_secs(3600);
+    let mut sim = Sim::with(&[("studio", 9000)], cfg).await;
+    let studio_store = sim.get("studio").store.clone();
+    sim.get("studio").node.shutdown().await;
+    let dir = std::mem::replace(
+        &mut sim.m.get_mut("studio").unwrap().dir,
+        tempfile::tempdir().unwrap(),
+    );
+    sim.m.remove("studio");
+    // Files from before replication.
+    std::fs::remove_dir_all(dir.path().join("replica")).unwrap();
+    let mut metas = vec![];
+    for (k, v) in [("a.md", "a"), ("b.md", "b"), ("c.md", "studio c")] {
+        let m = studio_store.put(k, v.into(), Condition::None).await;
+        metas.push(m.unwrap());
+    }
+    sim.boot("studio", dir).await;
+    sim.get("studio").node.shutdown().await;
+    let replica = |sim: &Sim| sim.get("studio").dir.path().join("replica");
+    let eras: cua_volume::replica::Eras =
+        serde_json::from_slice(&std::fs::read(replica(&sim).join("era.json")).unwrap()).unwrap();
+
+    // The laptop's side, as that build left it.
+    let dir = tempfile::tempdir().unwrap();
+    let store = cua_volume::fs::FsBackend::new(dir.path().join("data"));
+    let src = cua_volume::fs::ApplySource::Bytes(b"a".to_vec());
+    store.apply_put(metas[0].clone(), src).await.unwrap();
+    store
+        .put("c.md", b"laptop c".to_vec(), Condition::None)
+        .await
+        .unwrap();
+    let mut later = eras.clone();
+    assert!(later.adopt(cua_volume::replica::EraRec {
+        epoch: 2,
+        owner: "laptop".into(),
+        base: cua_volume::replica::Pos::ZERO,
+        at_ms: 0,
+    }));
+    std::fs::create_dir_all(dir.path().join("replica")).unwrap();
+    std::fs::write(
+        dir.path().join("replica/era.json"),
+        serde_json::to_vec(&later).unwrap(),
+    )
+    .unwrap();
+    sign_in(&mut sim, "laptop", 2000, dir).await;
+    sim.restart("studio").await;
+    group_ready(&sim, "laptop").await;
+    eventually("both hold every file", 20, || async {
+        contents(sim.get("studio")).await == contents(sim.get("laptop")).await
+            && heads(sim.get("laptop")).await.len() == 4
+    })
+    .await;
+    let all = contents(sim.get("laptop")).await;
+    let get = |k: &str| all.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_slice());
+    assert_eq!(get("a.md"), Some(&b"a"[..]));
+    assert_eq!(get("b.md"), Some(&b"b"[..]));
+    assert_eq!(get("c.md"), Some(&b"laptop c"[..]));
+    let copy = all
+        .iter()
+        .find(|(k, _)| k.starts_with("c (conflict from studio"));
+    assert_eq!(copy.map(|(_, v)| v.as_slice()), Some(&b"studio c"[..]));
+    sim.shutdown().await;
+}
+
+/// A machine that was away longer than the log reaches copies in full: a
+/// file deleted meanwhile does not come back as a change of its own, nor does
+/// the old version of one that changed.
+#[tokio::test]
+async fn a_full_copy_brings_back_no_deleted_or_replaced_file() {
+    let mut cfg = disk_tolerant_fast();
+    cfg.log_keep = 2;
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], cfg).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    for k in ["gone.md", "changed.md", "kept.md"] {
+        let (_, d) = studio
+            .backend
+            .put_durable(k, b"old".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        assert_eq!(d, Durability::Replicated(2));
+    }
+    sim.cut("studio", "laptop");
+    let b = &studio.backend;
+    b.delete("gone.md", Condition::None).await.unwrap();
+    for i in 0..8 {
+        b.put("changed.md", vec![b'0' + i], Condition::None)
+            .await
+            .unwrap();
+    }
+    sim.heal("studio", "laptop");
+    eventually("the laptop is whole again", 20, || async {
+        studio.node.status().await.copies_now == 2
+    })
+    .await;
+    let want = vec![
+        ("changed.md".to_string(), b"7".to_vec()),
+        ("kept.md".to_string(), b"old".to_vec()),
+    ];
+    assert_eq!(contents(studio).await, want);
+    assert_eq!(contents(laptop).await, want);
+    // The delete itself arrived, for the next machine that asks this one.
+    assert!(laptop.store.versions("gone.md").await.unwrap()[0].deleted);
+    sim.shutdown().await;
+}
+
+/// Both machines had a `notes.md` of their own before they met. The owner's
+/// stays, the other's becomes a conflict copy, and both machines show the
+/// same two files before either says there are two copies.
+#[tokio::test]
+async fn machines_that_join_with_different_files_end_up_with_the_same_ones() {
+    let mut sim = Sim::with(&[("studio", 9000)], disk_tolerant_fast()).await;
+    let put = async |m: &M, k: &str, v: &str| {
+        m.backend.put(k, v.into(), Condition::None).await.unwrap();
+    };
+    put(sim.get("studio"), "notes.md", "the studio's").await;
+    put(sim.get("studio"), "same.md", "same").await;
+    // The laptop on its own, elsewhere.
+    let alone = Sim::with(&[("laptop", 2000)], disk_tolerant_fast()).await;
+    put(alone.get("laptop"), "notes.md", "the laptop's").await;
+    put(alone.get("laptop"), "same.md", "same").await;
+    put(alone.get("laptop"), "only.md", "only here").await;
+    alone.shutdown().await;
+    let mut alone = alone;
+    let dir = alone.m.remove("laptop").unwrap().dir;
+
+    // Slow enough to look while it happens.
+    sim.net.set_both(
+        "studio",
+        "laptop",
+        Impair {
+            latency: Duration::from_millis(15),
+            ..Default::default()
+        },
+    );
+    sign_in(&mut sim, "laptop", 2000, dir).await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    eventually("each says there are two copies", 30, || async {
+        let mut both = true;
+        for m in [studio, laptop] {
+            let s = m.node.status().await;
+            let two = s.owner == "studio" && s.copies_now >= 2;
+            let peer_caught_up = s.i_own && s.peers.iter().any(|p| p.lag == 0);
+            if two || peer_caught_up {
+                assert_eq!(contents(studio).await, contents(laptop).await, "{}", m.id);
+                assert!(laptop.node.status().await.pending.is_empty());
+                assert_eq!(heads(laptop).await.len(), 4, "{}", m.id);
+            }
+            both &= two;
+        }
+        both
+    })
+    .await;
+    let all = contents(laptop).await;
+    let get = |k: &str| all.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_slice());
+    assert_eq!(get("notes.md"), Some(&b"the studio's"[..]));
+    assert_eq!(get("only.md"), Some(&b"only here"[..]));
+    assert_eq!(get("same.md"), Some(&b"same"[..]));
+    let copy = all
+        .iter()
+        .find(|(k, _)| k.starts_with("notes (conflict from laptop"));
+    assert_eq!(copy.map(|(_, v)| v.as_slice()), Some(&b"the laptop's"[..]));
+    // Versions too: neither shows one of its own.
+    assert_eq!(
+        studio.store.list("").await.unwrap(),
+        laptop.store.list("").await.unwrap()
+    );
+    sim.shutdown().await;
+}
+
+/// The owner's disk went back in time: its log ends before what the laptop
+/// holds. The laptop's extra records are no copy of the owner's next writes,
+/// and they come back into the volume.
+#[tokio::test]
+async fn records_only_the_replica_still_has_come_back_to_the_owner() {
+    let mut sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+    group_ready(&sim, "studio").await;
+    let put = async |sim: &Sim, k: &str, v: &str| {
+        let b = &sim.get("studio").backend;
+        b.put_durable(k, v.into(), Condition::None).await.unwrap().1
+    };
+    assert_eq!(put(&sim, "a.md", "a").await, Durability::Replicated(2));
+    let studio = sim.get("studio");
+    let log = studio.dir.path().join("replica/oplog.jsonl");
+    let early = std::fs::read(&log).unwrap();
+    assert_eq!(put(&sim, "b.md", "b").await, Durability::Replicated(2));
+    assert_eq!(put(&sim, "c.md", "c").await, Durability::Replicated(2));
+    sim.cut("studio", "laptop");
+    sim.get("studio").node.shutdown().await;
+    // The files of the lost records are gone with them.
+    for k in ["b.md", "c.md"] {
+        sim.get("studio").store.set_head(k, None).await.unwrap();
+    }
+    std::fs::write(&log, early).unwrap();
+    let _ = std::fs::remove_file(log.with_file_name("heads.snap"));
+    sim.restart("studio").await;
+    // It gives the position of `b.md` to another file.
+    assert_eq!(put(&sim, "d.md", "d").await, Durability::Local(1));
+    sim.heal("studio", "laptop");
+    eventually("everything is on both", 30, || async {
+        let s = sim.get("studio").node.status().await;
+        s.copies_now == 2 && s.unreplicated == 0 && s.epoch > 1
+    })
+    .await;
+    let want: Vec<(String, Vec<u8>)> = ["a", "b", "c", "d"]
+        .map(|n| (format!("{n}.md"), n.into()))
+        .to_vec();
+    assert_eq!(contents(sim.get("studio")).await, want);
+    assert_eq!(contents(sim.get("laptop")).await, want);
+    sim.shutdown().await;
+}
+
+/// The owner restarts alone with a cut or missing log and deletes a file before
+/// the laptop comes back. The delete starts a new era instead of reusing an old
+/// log position, and the returning laptop drops the deleted file instead of
+/// bringing it back.
+#[tokio::test]
+async fn an_owner_with_a_lost_log_starts_a_new_era_before_writing_and_keeps_deletes() {
+    for gone in [false, true] {
+        let mut sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+        group_ready(&sim, "studio").await;
+        for (k, v) in [("a.md", "a"), ("b.md", "b")] {
+            let d = sim
+                .get("studio")
+                .backend
+                .put_durable(k, v.into(), Condition::None)
+                .await
+                .unwrap()
+                .1;
+            assert_eq!(d, Durability::Replicated(2), "gone={gone} {k}");
+        }
+        sim.cut("studio", "laptop");
+        sim.get("studio").node.shutdown().await;
+        let log = sim.get("studio").dir.path().join("replica/oplog.jsonl");
+        let _ = std::fs::remove_file(log.with_file_name("heads.snap"));
+        if gone {
+            std::fs::remove_file(&log).unwrap();
+        } else {
+            let mut bytes = std::fs::read(&log).unwrap();
+            bytes.extend_from_slice(b"{\"pos\":{\"ep");
+            std::fs::write(&log, bytes).unwrap();
+        }
+        sim.restart("studio").await;
+        assert_eq!(
+            sim.get("studio").node.status().await.epoch,
+            1,
+            "gone={gone}"
+        );
+        sim.get("studio")
+            .backend
+            .delete("b.md", Condition::None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sim.get("studio").node.status().await.epoch,
+            2,
+            "gone={gone}"
+        );
+        sim.get("studio")
+            .backend
+            .put("c.md", b"c".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        sim.heal("studio", "laptop");
+        eventually(
+            "both converge on era 2 without the deleted file",
+            30,
+            || async {
+                let s = sim.get("studio").node.status().await;
+                let l = sim.get("laptop").node.status().await;
+                s.copies_now == 2 && s.unreplicated == 0 && s.epoch == 2 && l.epoch == 2
+            },
+        )
+        .await;
+        let want = vec![
+            ("a.md".to_string(), b"a".to_vec()),
+            ("c.md".to_string(), b"c".to_vec()),
+        ];
+        assert_eq!(contents(sim.get("studio")).await, want, "gone={gone}");
+        assert_eq!(contents(sim.get("laptop")).await, want, "gone={gone}");
+        sim.shutdown().await;
+    }
+}
+
+/// An offline put followed by a delete on a laptop that then takes over logs
+/// the delete in the new era so the returning studio converges to deleted.
+#[tokio::test]
+async fn offline_put_then_delete_before_takeover_converges_to_deleted() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    let (_, d) = studio
+        .backend
+        .put_durable("f.md", b"initial".to_vec(), Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(d, Durability::Replicated(2));
+    sim.cut("studio", "laptop");
+    eventually("the laptop sees the studio go", 10, || async {
+        laptop.node.status().await.peers[0].health != "up"
+    })
+    .await;
+    let (_, d) = laptop
+        .backend
+        .put_durable("f.md", b"offline edit".to_vec(), Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(d, Durability::Pending);
+    laptop
+        .backend
+        .delete("f.md", Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(laptop.node.status().await.pending.len(), 2);
+    assert_eq!(laptop.store.head("f.md").await.unwrap(), None);
+    needs_authority(laptop, "agents/ada/.cua-lease").await;
+    let after_takeover = laptop.node.status().await;
+    assert!(after_takeover.i_own);
+    assert_eq!(after_takeover.epoch, 2);
+    eventually("the laptop drains its outbox", 10, || async {
+        laptop.node.status().await.pending.is_empty()
+    })
+    .await;
+    sim.heal("studio", "laptop");
+    eventually("the studio catches up to era 2", 30, || async {
+        let s = studio.node.status().await;
+        let l = laptop.node.status().await;
+        l.i_own && l.copies_now == 2 && l.unreplicated == 0 && s.epoch == l.epoch
+    })
+    .await;
+    assert_eq!(studio.store.head("f.md").await.unwrap(), None);
+    assert_eq!(laptop.store.head("f.md").await.unwrap(), None);
+    assert!(converged(&sim, &["studio", "laptop"]).await);
+    sim.shutdown().await;
+}
+
+/// A machine that does not own the volume saves a large file again: the new
+/// content takes its place, as a small file's does, with no conflict copy.
+#[tokio::test]
+async fn a_big_file_saved_again_on_the_laptop_replaces_the_old_one() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
+    group_ready(&sim, "studio").await;
+    let laptop = sim.get("laptop");
+    let key = "agents/ada/big.bin";
+    for seed in [1, 2, 2] {
+        let body = sample(sim.cfg.push_max + 4096, seed);
+        laptop
+            .backend
+            .put(key, body.clone(), Condition::None)
+            .await
+            .unwrap();
+        let studio = &sim.get("studio").store;
+        assert_eq!(studio.get(key, None).await.unwrap().0, body);
+        let there = studio.list("agents/ada/").await.unwrap();
+        assert_eq!(there.len(), 1, "no conflict copy: {there:?}");
     }
     sim.shutdown().await;
 }

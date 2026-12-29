@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! `cua-driver policy`: offline permission policy validation and dry-run
-//! tool-call evaluation. Never contacts a daemon and never touches the
-//! process-global policy authority.
+//! tool-call evaluation. Never contacts a daemon and never reads the policies
+//! this process is configured with.
+
+use cua_driver_core::policy::{evaluate_policy_files, PolicyDecision, PolicyFile, RuleCounts};
 
 use super::args::{PolicyCheckArgs, PolicyCommand};
 
@@ -13,162 +15,74 @@ pub(super) fn run(command: PolicyCommand) {
     }
 }
 
+fn fail(code: i32, message: &str) -> ! {
+    eprintln!("cua-driver policy check: {message}");
+    super::exit(code)
+}
+
 fn run_check(args: PolicyCheckArgs) {
-    let user_path = args.policy_file.as_path();
-    let managed_path = args.managed.as_deref();
+    let call = args.tool.map(|tool| {
+        let raw = args.args.as_deref().unwrap_or("{}");
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) if value.is_object() => (tool, value),
+            Ok(_) => fail(64, "`--args` must be a JSON object"),
+            Err(error) => fail(64, &format!("invalid JSON in `--args`: {error}")),
+        }
+    });
+    let mut paths = vec![("user", args.policy_file)];
+    if let Some(managed) = args.managed {
+        paths.insert(0, ("managed", managed));
+    }
+    let files: Vec<PolicyFile> = paths
+        .iter()
+        .map(|(layer, path)| {
+            PolicyFile::load(layer, path)
+                .unwrap_or_else(|error| fail(1, &format!("{layer} policy: {error}")))
+        })
+        .collect();
 
-    match args.tool.as_deref() {
-        None => {
-            if args.args.is_some() {
-                eprintln!("`--args` requires `--tool <name>`.");
-                super::exit(64);
-            }
-            let mut layers = Vec::with_capacity(2);
-            if let Some(managed) = managed_path {
-                match cua_driver_core::policy::validate_policy_path(managed) {
-                    Ok(summary) => layers.push(("managed", summary)),
-                    Err(error) => {
-                        eprintln!("cua-driver policy check: managed policy: {error:#}");
-                        super::exit(1);
-                    }
-                }
-            }
-            match cua_driver_core::policy::validate_policy_path(user_path) {
-                Ok(summary) => layers.push(("user", summary)),
-                Err(error) => {
-                    eprintln!("cua-driver policy check: {error:#}");
-                    super::exit(1);
-                }
-            }
-
-            if args.json {
-                let layers_json: Vec<serde_json::Value> = layers
-                    .iter()
-                    .map(|(layer, summary)| {
-                        let mut value = serde_json::to_value(summary)
-                            .expect("PolicySummary serializes to JSON");
-                        if let Some(object) = value.as_object_mut() {
-                            object.insert(
-                                "layer".to_owned(),
-                                serde_json::Value::String((*layer).to_owned()),
-                            );
-                        }
-                        value
-                    })
-                    .collect();
-                let payload = serde_json::json!({
-                    "status": "valid",
-                    "layers": layers_json,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).expect("serialize policy check output")
-                );
-            } else if layers.len() == 1 {
-                let (_, summary) = &layers[0];
-                println!(
-                    "VALID {} policy (sha256: {})",
-                    summary.format, summary.sha256
-                );
-                if let (Some(allow_tools), Some(allow_rules), Some(deny_tools), Some(deny_rules)) = (
-                    summary.allow_tools,
-                    summary.allow_rules,
-                    summary.deny_tools,
-                    summary.deny_rules,
-                ) {
-                    println!("  allow: {allow_tools} tools, {allow_rules} rules");
-                    println!("  deny:  {deny_tools} tools, {deny_rules} rules");
-                }
-            } else {
-                println!("VALID policy layers");
-                for (layer, summary) in &layers {
-                    if let (
-                        Some(allow_tools),
-                        Some(allow_rules),
-                        Some(deny_tools),
-                        Some(deny_rules),
-                    ) = (
-                        summary.allow_tools,
-                        summary.allow_rules,
-                        summary.deny_tools,
-                        summary.deny_rules,
-                    ) {
-                        println!(
-                            "  {layer:<7} {} (sha256: {}, allow: {allow_tools} tools / {allow_rules} rules, deny: {deny_tools} tools / {deny_rules} rules)",
-                            summary.format, summary.sha256
-                        );
-                    } else {
-                        println!(
-                            "  {layer:<7} {} (sha256: {})",
-                            summary.format, summary.sha256
-                        );
-                    }
-                }
+    let Some((tool, tool_args)) = call else {
+        if args.json {
+            let report = serde_json::json!({ "status": "valid", "layers": files });
+            super::print_json(&report, true);
+        } else {
+            files.iter().for_each(print_summary);
+        }
+        return;
+    };
+    let report = evaluate_policy_files(&files, &tool, &tool_args);
+    if args.json {
+        let report = serde_json::to_value(&report).expect("a policy report serializes");
+        super::print_json(&report, true);
+    } else {
+        println!("{}", describe(&report.decision));
+        if report.layer_results.len() > 1 {
+            for layer in &report.layer_results {
+                let name = format!("{}:", layer.layer);
+                println!("  {name:<8} {}", describe(&layer.decision));
             }
         }
-        Some(tool_name) => {
-            let args_value = match args.args.as_deref() {
-                Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
-                    Ok(value) if value.is_object() => value,
-                    Ok(_) => {
-                        eprintln!("cua-driver policy check: `--args` must be a JSON object");
-                        super::exit(64);
-                    }
-                    Err(error) => {
-                        eprintln!("cua-driver policy check: invalid JSON in `--args`: {error}");
-                        super::exit(64);
-                    }
-                },
-                None => serde_json::json!({}),
-            };
+    }
+    if !report.allowed {
+        super::exit(1);
+    }
+}
 
-            let report = match cua_driver_core::policy::evaluate_policy_paths(
-                managed_path,
-                Some(user_path),
-                tool_name,
-                &args_value,
-            ) {
-                Ok(report) => report,
-                Err(error) => {
-                    eprintln!("cua-driver policy check: {error:#}");
-                    super::exit(1);
-                }
-            };
+fn print_summary(file: &PolicyFile) {
+    println!("VALID {} policy (sha256: {})", file.layer, file.sha256);
+    for (name, RuleCounts { tools, rules }) in [
+        ("allow", file.allow),
+        ("ask", file.ask),
+        ("deny", file.deny),
+    ] {
+        println!("  {:<6} {tools} tools, {rules} rules", format!("{name}:"));
+    }
+}
 
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).expect("serialize policy report")
-                );
-            } else {
-                match &report.decision {
-                    cua_driver_core::policy::PolicyDecision::Allow => println!("ALLOW"),
-                    cua_driver_core::policy::PolicyDecision::Deny(reason) => {
-                        println!("DENY: {reason}")
-                    }
-                    cua_driver_core::policy::PolicyDecision::Error(message) => {
-                        println!("ERROR: {message}")
-                    }
-                }
-                if report.layer_results.len() > 1 {
-                    for layer in &report.layer_results {
-                        let status = match &layer.decision {
-                            cua_driver_core::policy::PolicyDecision::Allow => "ALLOW".to_owned(),
-                            cua_driver_core::policy::PolicyDecision::Deny(reason) => {
-                                format!("DENY ({reason})")
-                            }
-                            cua_driver_core::policy::PolicyDecision::Error(message) => {
-                                format!("ERROR ({message})")
-                            }
-                        };
-                        println!("  {:<8} {status}", format!("{}:", layer.layer));
-                    }
-                }
-            }
-
-            if !report.allowed {
-                super::exit(1);
-            }
-        }
+fn describe(decision: &PolicyDecision) -> String {
+    match decision {
+        PolicyDecision::Allow => "ALLOW".into(),
+        PolicyDecision::Ask => "ASK".into(),
+        PolicyDecision::Deny(reason) => format!("DENY: {reason}"),
     }
 }

@@ -123,6 +123,26 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
+/// `n` bytes from the operating system's cryptographic generator (`getrandom`,
+/// `ProcessPrng` on Windows): for tokens, keys and guest entropy. An error, never
+/// a weaker source, when the system has none to give.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
+    use rand::TryRngCore as _;
+    let mut b = vec![0u8; n];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut b)
+        .map_err(|e| VmmError::other(format!("no randomness from the operating system: {e}")))?;
+    Ok(b)
+}
+
+/// `n` [`random_bytes`] as lowercase hex (`2 * n` characters).
+pub fn random_hex(n: usize) -> Result<String> {
+    Ok(random_bytes(n)?
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect())
+}
+
 /// A per-call unique ASCII suffix (`<pid>.<seq>.<nanos>`) safe for file names.
 pub(crate) fn unique_suffix() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -134,7 +154,12 @@ pub(crate) fn unique_suffix() -> String {
     format!("{pid}.{seq}.{nanos:016x}")
 }
 
-fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
+fn write_atomic_with_mode(
+    path: &Path,
+    data: &[u8],
+    private: bool,
+    sync: bool,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let mut last_err = None;
@@ -148,6 +173,8 @@ fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::R
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
+        #[cfg(not(unix))]
+        let _ = private;
         match opts.open(&tmp) {
             Ok(f) => {
                 created = Some((tmp, f));
@@ -167,7 +194,7 @@ fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::R
     })?;
     let written = (|| {
         f.write_all(data)?;
-        if private {
+        if sync {
             f.sync_all()?;
         }
         Ok(())
@@ -184,16 +211,76 @@ fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::R
     Ok(())
 }
 
+/// Makes a rename to `path` durable by syncing its directory. A file system
+/// that cannot sync a directory is no error; Windows has no such call.
+#[cfg(all(any(feature = "lume", feature = "microvm", feature = "qemu"), unix))]
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    match std::fs::File::open(dir)?.sync_all() {
+        Err(e)
+            if !matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY)
+            ) =>
+        {
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(all(
+    any(feature = "lume", feature = "microvm", feature = "qemu"),
+    not(unix)
+))]
+pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Puts file `path`'s contents and size on disk.
+#[cfg(any(feature = "microvm", feature = "qemu"))]
+pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
+    // Windows flushes only a handle that may write.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
+}
+
+/// Moves the finished file `tmp` to `path` so that it survives a power loss:
+/// its contents are on disk before the rename makes them visible, and the
+/// rename before this returns. For files too large for [`write_durable`].
+#[cfg(feature = "microvm")]
+pub(crate) fn publish_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    sync_file(tmp)?;
+    std::fs::rename(tmp, path)?;
+    sync_parent(path)
+}
+
 /// Writes `data` to `path` via a unique sibling temp file and atomic rename.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_with_mode(path, data, false)
+    write_atomic_with_mode(path, data, false, false)
+}
+
+/// [`write_atomic`] that also survives a crash or a power loss: the contents
+/// are on disk before the rename makes them visible, and the rename before
+/// this returns. `path` holds its old contents or the new ones, never an
+/// empty or cut-off file.
+#[cfg(any(feature = "lume", feature = "microvm"))]
+pub(crate) fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, false, true)?;
+    sync_parent(path)
 }
 
 /// Writes `data` to `path` readable by the owner only (`0600` on Unix):
 /// written to a unique sibling temp file created with that mode, then renamed,
 /// so the contents are never readable by others, even briefly.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_with_mode(path, data, true)
+    write_atomic_with_mode(path, data, true, true)
 }
 
 /// A shared temp `CUA_HOME` for unit tests in this crate (set once so tests
@@ -335,7 +422,7 @@ fn reserve(kind: PortKind, port: u16) -> bool {
     true
 }
 
-/// Windows: start a console helper (`qemu --version`, `taskkill`, PowerShell)
+/// Windows: start a console helper (`qemu --version`, PowerShell)
 /// without a console window. The Spaces app and the daemon have no console of
 /// their own, so Windows would otherwise open one per call (#7641).
 pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
@@ -358,6 +445,7 @@ pub fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Run a host command to completion and return stdout; errors carry stderr.
+/// A caller that gives up (a timeout, a cancelled create) ends the command.
 pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<String> {
     let program = program.as_ref();
     let out = no_window_async(&mut tokio::process::Command::new(program))
@@ -365,6 +453,7 @@ pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| {
@@ -515,17 +604,16 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether a process with this pid is alive.
+/// Whether some process has this pid now. Not whether it is the one a file
+/// recorded: that is [`crate::process::ProcId::running`].
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) via the `kill` utility keeps us free of libc bindings.
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // 0 and what is negative as a `pid_t` name process groups. The call
+        // itself, not the `kill` program: a host without one, or with no
+        // descriptor left to run it, would report every process as gone.
+        // SAFETY: signal 0 only asks; nothing is delivered.
+        libc::pid_t::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
     }
     #[cfg(windows)]
     {
@@ -592,33 +680,76 @@ pub fn pid_command(pid: u32) -> Option<String> {
     }
 }
 
-/// Send a signal (`TERM`, `KILL`, ...) to a pid. Refuses PID 0 (the caller's
-/// process group), PID 1 (init), and any value outside `i32` (which would wrap
-/// negative as `pid_t`).
-pub fn signal(pid: u32, sig: &str) {
-    if pid <= 1 || i32::try_from(pid).is_err() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        // No `kill` on Windows: a TERM or KILL ends the process (and its children).
-        let _ = sig;
-        let _ = no_window(&mut std::process::Command::new("taskkill"))
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("kill")
-        .args([&format!("-{sig}"), &pid.to_string()])
-        .stderr(Stdio::null())
-        .status();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_ends_with_the_caller_that_gave_up_on_it() {
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let args = ["-c", script.as_str()];
+        let pid = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let pid = tokio::select! {
+            r = run("/bin/sh", &args) => panic!("ended by itself: {r:?}"),
+            pid = pid => pid,
+        };
+        for _ in 0..250 {
+            if !pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the command outlived its caller");
+    }
+
+    /// A write that cannot finish keeps the old contents and leaves no
+    /// temporary file; one that can replaces them whole.
+    #[cfg(feature = "lume")]
+    #[test]
+    fn a_failed_durable_write_keeps_the_old_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = || {
+            let mut n: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            n.sort();
+            n
+        };
+        let path = dir.path().join("record.json");
+        write_durable(&path, b"old").unwrap();
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions. Root ignores the mode.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |m| std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(dir.path(), mode(0o500)).unwrap();
+            let failed = write_durable(&path, b"new");
+            std::fs::set_permissions(dir.path(), mode(0o700)).unwrap();
+            assert!(failed.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        }
+        // The rename itself fails: its target is a directory.
+        std::fs::create_dir_all(dir.path().join("taken/full")).unwrap();
+        assert!(write_durable(&dir.path().join("taken"), b"new").is_err());
+        assert_eq!(names(), ["record.json", "taken"]);
+        write_durable(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(names(), ["record.json", "taken"]);
+    }
 
     #[test]
     fn ports_handed_out_concurrently_never_repeat() {
@@ -841,6 +972,31 @@ mod tests {
         assert!(!pid_alive(pid));
     }
 
+    /// A host without a `kill` program (a minimal container) must not report
+    /// live processes as gone: their files would be cleaned up under them.
+    #[cfg(unix)]
+    #[test]
+    fn pid_alive_needs_no_program() {
+        const CHILD: &str = "CUA_TEST_PID_ALIVE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(pid_alive(std::process::id()));
+            // Process groups, not processes.
+            assert!(!pid_alive(0));
+            assert!(!pid_alive(u32::MAX));
+            return;
+        }
+        // `PATH` is the whole process's, so the check runs in one of its own.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::tests::pid_alive_needs_no_program"])
+            .env(CHILD, "1")
+            .env("PATH", "/nonexistent")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
     #[test]
     fn product_version_from_the_plist() {
         let plist = "<dict>\n\t<key>ProductName</key>\n\t<string>macOS</string>\n\t\
@@ -859,10 +1015,27 @@ mod tests {
         assert!(which("definitely-not-a-binary-cua").is_none());
     }
 
+    /// Tokens, keys and guest entropy come from the OS's generator on every
+    /// host: long reads do not repeat, use every byte value and differ.
     #[test]
-    fn signal_ignores_invalid_and_system_pids() {
-        signal(0, "KILL");
-        signal(1, "KILL");
-        signal(u32::MAX, "KILL");
+    fn random_bytes_are_unique_and_spread() {
+        let long = random_bytes(1 << 16).unwrap();
+        assert_eq!(long.len(), 1 << 16);
+        let mut counts = [0u32; 256];
+        for b in &long {
+            counts[usize::from(*b)] += 1;
+        }
+        // 256 expected of each; 16 standard deviations of 16 on either side.
+        assert!(counts.iter().all(|c| (1..512).contains(c)), "{counts:?}");
+        let blocks: std::collections::HashSet<&[u8]> = long.chunks(32).collect();
+        assert_eq!(blocks.len(), long.len() / 32, "a block repeats");
+
+        let tokens: std::collections::HashSet<String> =
+            (0..4096).map(|_| random_hex(16).unwrap()).collect();
+        assert_eq!(tokens.len(), 4096);
+        assert!(tokens.iter().all(|t| {
+            t.len() == 32 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }));
+        assert!(random_bytes(0).unwrap().is_empty());
     }
 }

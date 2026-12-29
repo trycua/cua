@@ -24,6 +24,8 @@ from cua_sandbox.runtime.qemu import (
 )
 from cua_sandbox.sandbox import _auto_runtime
 
+from ._disks import fake_qemu_img_create, qcow2
+
 sandbox_module = importlib.import_module("cua_sandbox.sandbox")
 
 
@@ -479,7 +481,9 @@ class TestBaremetalArgv:
         def run(cmd, *_a, **_k):
             if "convert" in cmd:
                 self.converted.append(cmd)
-                Path(cmd[-1]).write_bytes(b"qcow2 vars")
+                Path(cmd[-1]).write_bytes(qcow2())
+            elif "create" in cmd:
+                fake_qemu_img_create(cmd)
             elif "-daemonize" in cmd:
                 launched.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -502,7 +506,20 @@ class TestBaremetalArgv:
         )
         monkeypatch.setattr(sandbox_state, "save", lambda name, **kw: states.update({name: kw}))
         monkeypatch.setattr(sandbox_state, "load", lambda name: states.get(name))
-        monkeypatch.setattr(sandbox_state, "update", lambda name, **kw: None)
+        monkeypatch.setattr(sandbox_state, "update", lambda name, **kw: states[name].update(kw))
+        self.states = states
+
+        async def loaded(*_args):
+            return None
+
+        def spawn(cmd):
+            launched.append(cmd)
+            return SimpleNamespace(poll=lambda: None)
+
+        monkeypatch.setattr(qemu, "_spawn", spawn)
+        monkeypatch.setattr(qemu, "_wait_until_started", loaded)
+        monkeypatch.setattr(QEMUBaremetalRuntime, "_restore_snapshot", loaded)
+        monkeypatch.setattr(QEMUBaremetalRuntime, "_drop_snapshot", loaded)
 
         async def launch(
             action, system, machine, arch, *, kvm=True, suffix=".qcow2", os_type="linux", **opts
@@ -511,14 +528,18 @@ class TestBaremetalArgv:
             monkeypatch.setattr("platform.machine", lambda: machine)
             monkeypatch.setattr(compat, "_has_kvm", lambda: kvm)
             disk = tmp_path / f"disk{suffix}"
-            disk.write_bytes(b"disk")
+            disk.write_bytes(qcow2() if suffix == ".qcow2" else b"disk")
             image = Image.from_file(str(disk), os_type=os_type)
             rt = QEMUBaremetalRuntime(arch=arch)
             await rt.start(image, "vm", ephemeral=False, **opts)
             if action == "resume":
                 assert states["vm"]["arch"] == rt.arch
+                states["vm"]["status"] = "suspended"
                 await rt.resume(image, "vm")
-                assert launched[-1][launched[-1].index("-loadvm") + 1] == "cua-snapshot"
+                # Paused until its snapshot is loaded; -loadvm refuses raw pflash.
+                assert launched[-1][-1] == "-S" and "-loadvm" not in launched[-1]
+            # On macOS a forked QEMU crashes when its state is saved.
+            assert ("-daemonize" in launched[-1]) == (system == "Linux")
             return launched[-1]
 
         return launch
@@ -564,7 +585,7 @@ class TestBaremetalArgv:
         assert f"if=pflash,format=raw,unit=0,readonly=on,file={code}" in drives
         # A writable raw pflash would make savevm (suspend) fail.
         [efivars] = [d for d in drives if d.startswith("if=pflash,format=qcow2,unit=1,file=")]
-        assert efivars.endswith("disk.efivars.fd")
+        assert "/sessions/vm-" in efivars and efivars.endswith(".efivars.fd")
         assert len(self.converted) == 1
         assert "-cdrom" not in cmd
 
@@ -600,9 +621,10 @@ class TestBaremetalArgv:
 
     async def test_resume_without_varstore_names_the_missing_file(self, argv, tmp_path):
         await argv("start", "Linux", "aarch64", "aarch64")
-        (tmp_path / "disk.efivars.fd").unlink()
+        self.states["vm"]["status"] = "suspended"
+        Path(self.states["vm"]["disk_path"]).with_suffix(".efivars.fd").unlink()
         image = Image.from_file(str(tmp_path / "disk.qcow2"), os_type="linux")
-        with pytest.raises(RuntimeError, match="disk.efivars.fd is missing"):
+        with pytest.raises(RuntimeError, match="efivars.fd is missing"):
             await QEMUBaremetalRuntime(arch="aarch64").resume(image, "vm")
 
     async def test_kvm_opt_out_uses_tcg_cpu(self, argv):
@@ -627,12 +649,16 @@ class TestBaremetalArgv:
         assert self._value(cmd, "-machine") == "q35,smm=off"
         assert self._value(cmd, "-cpu") == CPU_X86
         assert self._accel(cmd) == [accel]
-        assert any(arg.endswith("disk.qcow2,format=qcow2,if=virtio") for arg in cmd)
+        [drive] = [arg for arg in cmd if arg.endswith(",format=qcow2,if=virtio")]
+        assert "/sessions/vm-" in drive  # never the disk of the caller
         assert not any("pflash" in arg or "virtio-gpu" in arg for arg in cmd)
 
-    async def test_x86_64_iso_keeps_cdrom(self, argv):
+    async def test_x86_64_iso_is_a_raw_cdrom(self, argv):
         cmd = await argv("start", "Linux", "x86_64", "x86_64", suffix=".iso")
-        assert self._value(cmd, "-cdrom").endswith("disk.iso")
+        # -cdrom would let QEMU guess the format.
+        assert "-cdrom" not in cmd
+        [cd] = [arg for arg in cmd if "media=cdrom" in arg]
+        assert "disk.iso," in cd and "format=raw" in cd and "readonly=on" in cd
         assert self._value(cmd, "-boot") == "d"
 
     @pytest.mark.parametrize(

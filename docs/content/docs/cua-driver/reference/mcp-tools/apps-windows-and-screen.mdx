@@ -51,7 +51,7 @@ List macOS apps, both currently running and installed-but-not-running, with per-
 - kind: `"desktop"` for `.app` bundles on macOS.
 - last_used: RFC3339 timestamp from the bundle's filesystem mtime, when readable.
 
-Optional fields (bundle_id, launch_path, kind, last_used) are omitted when unknown, never null.
+Fields that are unknown (bundle_id, launch_path, kind, last_used) are null.
 
 Standalone running entries include only apps with NSApplicationActivationPolicyRegular: background helpers and system UI agents are filtered out. Installed apps resolve their running/pid state against all live processes by bundle identifier, so an installed app whose process runs as an accessory (LSUIElement / menu-bar apps, e.g. Cua Driver itself) still reports its live pid. Installed apps come from scanning /Applications, /Applications/Utilities, ~/Applications, /System/Applications, and /System/Applications/Utilities.
 
@@ -179,7 +179,7 @@ Optional `creates_new_application_instance`: when true, forces a new app instanc
 
 Optional `additional_arguments`: extra argv strings appended after --args.
 
-Returns the launched app's pid, bundle_id, name, and a `windows` array (same shape as `list_windows`) so callers can skip an extra round-trip before `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the request was sent, the process is running, and a window is ready. When the focus-steal belt-and-braces demotion check ran (target pid ≠ prior frontmost), the response also includes `self_activation_suppressed: bool`; true if focus stayed with the prior frontmost, false if the launched app held focus despite the re-demote attempt.
+Returns the launched app's pid, bundle_id, name, and a `windows` array (same shape as `list_windows`) so callers can skip an extra round-trip before `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the request was sent, the process is running, and a window is ready. A note says so when the app came to the front by itself and stayed there.
 
 **macOS parameters**
 
@@ -286,7 +286,7 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Persistently activate an app and leave it in the foreground. Most input does not need this; use it only for a focus-proxy surface that must remain foreground across interactions. With window_id, success means the exact ordinary macOS window was independently verified as the frontmost process's focused window and the front window of that process on the display it sits on. `exact_window_effect.frontmost_ordinary` additionally reports whether it is first in the global WindowServer layer-0 order; another application (an always-raised utility window, another display's front window) can hold that spot without the requested window losing keyboard focus, so it is reported and not required. `exact_window_effect.unobstructed` is false when another ordinary (layer-0) window lies over part of the target, and `observed.occluding_window` names the frontmost one. It may intercept desktop pointer input at a covered point, even after a verified activation. Request acceptance alone is reported as a partial result, never as activation. This DOES steal foreground and does NOT restore the previously frontmost application.
+Persistently activate an app and leave it in the foreground. Most input does not need this; use it only for a focus-proxy surface that must remain foreground across interactions. With window_id, success means the exact ordinary macOS window was independently verified as the frontmost process's focused window and the front window of that process on the display it sits on. Another app's window can still lie over part of it. Request acceptance alone is never reported as activation. This DOES steal foreground and does NOT restore the previously frontmost application.
 
 **macOS parameters**
 
@@ -314,7 +314,7 @@ Activate `pid`'s window (or `window_id` if specified) -- bring it to the OS fore
 
 **This deliberately breaks the no-foreground contract.** It is not part of the normal input ladder. For an ordinary `background_unavailable` response, retry only the refused action with `delivery_mode:"foreground"`; the input tool performs its own activate, act, and restore sequence. Use `bring_to_front` only for a focus-proxy surface that must remain foreground across multiple calls, such as an RDP or Windows App session, or when repeated action-scoped activation prevents the remote surface from accepting input. 
 
-Implementation uses the `AttachThreadInput` trick to bypass Windows' foreground-lock when the daemon is not at UIAccess integrity. Returns structured `{previous_fg_hwnd, now_fg_hwnd}` so callers can later restore. Windows only; macOS / Linux return an error pointing at platform-native alternatives.
+Implementation uses the `AttachThreadInput` trick to bypass Windows' foreground-lock when the daemon is not at UIAccess integrity. Returns `previous_window_id` and `front_window_id` so callers can later restore. Windows only; macOS / Linux return an error pointing at platform-native alternatives.
 
 **Windows parameters**
 
@@ -410,15 +410,15 @@ Effect: read-only. Platforms: macOS, Linux, Windows.
 
 Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. Prefer element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's tokens for that window. Use `since:"latest"` for changes or `query` to narrow a large tree. Truncated results are partial.
 
-For window_id_not_found with stale_pid_alive=false refresh both IDs via list_windows. window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.
+For window_not_found or window_pid_mismatch refresh both IDs via list_windows (Open/Save panels may have another owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.
 
-For app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. Foreground input would reach the lock screen. px_frame_mismatch and px_capture_unavailable omit the image but leave AX data valid.
+For app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. Foreground input would reach the lock screen. capture_unavailable omits the image but leaves AX data valid.
 
 **macOS parameters**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="get_window_state--macos--capture_timeout_ms"></span>`capture_timeout_ms` | `integer` | `5000` | Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code "px_capture_unavailable", capture_timed_out: true). Range: 500 to 30000. |
+| <span id="get_window_state--macos--capture_timeout_ms"></span>`capture_timeout_ms` | `integer` | `5000` | Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code "capture_unavailable", capture_timed_out: true). Range: 500 to 30000. |
 | <span id="get_window_state--macos--include_screenshot"></span>`include_screenshot` | `boolean` |  | Default true. False returns the tree only. screenshot_out_file still forces capture. |
 | <span id="get_window_state--macos--max_depth"></span>`max_depth` | `integer` |  | Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true). Minimum: 1. |
 | <span id="get_window_state--macos--max_elements"></span>`max_elements` | `integer` |  | Walk limit (default 250 or saved setting, 2000 with full_output). With query, limits matching rows instead (default 2000). timeout_ms bounds the search. Minimum: 1. |
@@ -471,11 +471,20 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_window_state--capture_id"></span>`capture_id` | `string` |  | Read region in this previous screenshot of the same target, without consuming it. |
+| <span id="get_window_state--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
+| <span id="get_window_state--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
+| <span id="get_window_state--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="get_window_state--display_only"></span>`display_only` | `boolean` |  | Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions. |
 | <span id="get_window_state--full_output"></span>`full_output` | `boolean` |  | Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false. |
 | <span id="get_window_state--include_accessibility_tree"></span>`include_accessibility_tree` | `boolean` |  | Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required. |
 | <span id="get_window_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Override the screenshot long-edge limit in pixels. 0 gives native resolution. Minimum: 0. |
 | <span id="get_window_state--query"></span>`query` | `string` |  | Case-insensitive substring (a\|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count. |
+| <span id="get_window_state--region"></span>`region` | `object` |  | Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space. |
+| <span id="get_window_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_window_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_window_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
+| <span id="get_window_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_window_state--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |
 | <span id="get_window_state--screenshot_quality"></span>`screenshot_quality` | `integer` |  | JPEG quality, 1-95, with screenshot_format:"jpeg" only. Default 85. Range: 1 to 95. |
 | <span id="get_window_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
@@ -547,9 +556,18 @@ For only the screen size or the pointer position, with no screenshot, pass metad
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_desktop_state--capture_id"></span>`capture_id` | `string` |  | Read region in this previous screenshot of the same target, without consuming it. |
+| <span id="get_desktop_state--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
+| <span id="get_desktop_state--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
+| <span id="get_desktop_state--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="get_desktop_state--display_only"></span>`display_only` | `boolean` |  | Default false. Returns pixels for display without registering an action capture or changing the frame of desktop-scope x/y. The image cannot ground input actions. |
 | <span id="get_desktop_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Optional long-edge cap for the returned image, in pixels (aspect ratio preserved). Pass 0 for full-size native capture. When omitted, macOS uses the configured default (1366 unless changed via config), while Linux and Windows return the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:"desktop" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically. Minimum: 0. |
 | <span id="get_desktop_state--metadata_only"></span>`metadata_only` | `"display" \| "pointer"` |  | Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options. |
+| <span id="get_desktop_state--region"></span>`region` | `object` |  | Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space. |
+| <span id="get_desktop_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_desktop_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_desktop_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
+| <span id="get_desktop_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_desktop_state--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |
 | <span id="get_desktop_state--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | Write the screenshot (PNG, or JPEG with screenshot_format:"jpeg") here instead of base64. |
 | <span id="get_desktop_state--screenshot_quality"></span>`screenshot_quality` | `integer` |  | JPEG quality, 1-95, with screenshot_format:"jpeg" only. Default 85. Range: 1 to 95. |

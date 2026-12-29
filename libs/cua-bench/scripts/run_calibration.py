@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).parent
@@ -21,6 +22,10 @@ TASKS_DIR = SCRIPT_DIR / "tasks"
 CB = str(SCRIPT_DIR.parent / ".venv" / "bin" / "cb")
 RUNS_DIR = Path.home() / ".local" / "share" / "cua-bench" / "runs"
 OUTPUT_FILE = TASKS_DIR / "calibration_results.json"
+
+#: Unique to this process. cb names every sandbox of the runs started here
+#: "<CALIBRATION_ID>-<8 hex digits>" (cua_bench.sandboxes.NAME_PREFIX_ENV).
+CALIBRATION_ID = f"cua-calibration-{uuid.uuid4().hex[:16]}"
 
 MODELS = [
     ("claude", "anthropic/claude-opus-4-6"),
@@ -58,6 +63,7 @@ def start_run(task_path: Path, model_id: str, max_steps: int) -> str:
         ],
         capture_output=True,
         text=True,
+        env={**os.environ, "CUA_BENCH_SANDBOX_NAME_PREFIX": CALIBRATION_ID},
         cwd=str(SCRIPT_DIR.parent),
     )
     clean = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
@@ -67,30 +73,55 @@ def start_run(task_path: Path, model_id: str, max_steps: int) -> str:
     raise RuntimeError(f"No run ID in output:\n{result.stdout}\n{result.stderr}")
 
 
-def _cua_container_ids() -> set[str]:
-    result = subprocess.run(
-        ["docker", "ps", "-a", "-q", "--no-trunc", "--filter", "name=cua-"],
-        capture_output=True,
-        text=True,
-    )
-    return set(result.stdout.split())
+def calibration_container_ids() -> list[str]:
+    """Full IDs of the containers of the sandboxes this calibration started.
+
+    ``docker ps`` filters match substrings, so the name and the SDK's ownership
+    label are compared here. Anything else, cua-* or not, is someone else's.
+    """
+    try:
+        result = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "--no-trunc",
+                "--filter",
+                "label=cua.sandbox=true",
+                "--format",
+                '{{.ID}}\t{{.Names}}\t{{.Label "cua.sandbox"}}',
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:  # no docker: nothing it could have left behind
+        return []
+    if result.returncode != 0:
+        return []
+    ours = re.compile(re.escape(CALIBRATION_ID) + r"-[0-9a-f]{8}")
+    ids = []
+    for line in result.stdout.splitlines():
+        container_id, _, rest = line.partition("\t")
+        name, _, label = rest.partition("\t")
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", container_id)
+            and ours.fullmatch(name)
+            and label == "true"
+        ):
+            ids.append(container_id)
+    return sorted(ids)
 
 
-# cua-* containers that existed before this script started. They belong to
-# someone else (the user, another run, another tool) and are never removed.
-_PREEXISTING_CONTAINERS: set[str] = set()
-
-
-def kill_containers() -> None:
-    """Stop and remove lingering cua-* containers this calibration run started."""
-    ids = sorted(_cua_container_ids() - _PREEXISTING_CONTAINERS)
+def remove_lingering_containers() -> None:
+    """Remove the containers that this calibration's ended runs left behind."""
+    ids = calibration_container_ids()
     if ids:
-        subprocess.run(["docker", "stop", "--time", "10"] + ids, capture_output=True)
-        subprocess.run(["docker", "rm", "-f"] + ids, capture_output=True)
+        subprocess.run(["docker", "stop", "--time", "10", *ids], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", *ids], capture_output=True)
 
 
 def wait_for_runs(run_ids: list[str]) -> None:
-    """Block until all run IDs reach a terminal state, then kill any lingering containers."""
+    """Block until all run IDs reach a terminal state, then remove any containers they left."""
     pending = set(run_ids)
     print(f"    Waiting for {len(pending)} runs...", end="", flush=True)
     while pending:
@@ -108,6 +139,7 @@ def wait_for_runs(run_ids: list[str]) -> None:
             print(".", end="", flush=True)
             time.sleep(20)
     print(" done.")
+    remove_lingering_containers()
 
 
 def extract_score(run_id: str, task_id: str) -> float | None:
@@ -133,24 +165,23 @@ def is_server_error(run_id: str, task_id: str) -> bool:
     return "500 Internal Server Error" in text or "InternalServerError" in text
 
 
+def pass_rate(scores: list[float]) -> float | None:
+    """The share of runs that solved the task; partial credit is not a pass."""
+    return sum(s >= 1.0 for s in scores) / len(scores) if scores else None
+
+
 def print_summary(results: dict, task_ids: list[str], output: Path) -> None:
     """Print running summary table and flush results to disk."""
     print("\n=== Summary so far ===")
-    print(f"{'Task':<12} {'Claude':>10} {'OpenAI':>10}")
-    print("-" * 34)
+    print(f"{'Task':<12}" + "".join(f" {name:>10}" for name, _ in MODELS))
+    print("-" * (12 + 11 * len(MODELS)))
     for task_id in task_ids:
         row = results[task_id]
-        rates = {}
+        cells = []
         for model_name, _ in MODELS:
-            scores = row.get(model_name, [])
-            rates[model_name] = (
-                sum(1 for s in scores if s > 0) / len(scores)
-                if scores is not None and len(scores) > 0
-                else None
-            )
-        claude = f"{rates['claude']:.0%}" if rates["claude"] is not None else "pending"
-        openai = f"{rates['openai']:.0%}" if rates["openai"] is not None else "pending"
-        print(f"{task_id:<12} {claude:>10} {openai:>10}")
+            rate = pass_rate(row.get(model_name, []))
+            cells.append("pending" if rate is None else f"{rate:.0%}")
+        print(f"{task_id:<12}" + "".join(f" {cell:>10}" for cell in cells))
     output.write_text(json.dumps(results, indent=2))
     print(f"(results written to {output})\n")
 
@@ -164,8 +195,13 @@ def main() -> None:
     args = parser.parse_args()
 
     load_env()
-    _PREEXISTING_CONTAINERS.update(_cua_container_ids())
+    try:
+        calibrate(args)
+    finally:
+        remove_lingering_containers()
 
+
+def calibrate(args: argparse.Namespace) -> None:
     task_ids = [t.strip() for t in args.tasks.split(",")]
     print(f"Tasks: {task_ids}")
 
@@ -224,10 +260,7 @@ def main() -> None:
                 scores.append(score if score is not None else 0.0)
                 print(f"    [{model_name}] {run_id}: {score}")
             results[task_id][model_name] = scores
-            pass_rate = sum(1 for s in scores if s > 0) / len(scores) if scores else 0.0
-            print(
-                f"  [{model_name}] pass rate: {pass_rate:.0%} ({sum(1 for s in scores if s > 0)}/{len(scores)})"
-            )
+            print(f"  [{model_name}] pass rate: {pass_rate(scores) or 0.0:.0%} of {len(scores)}")
 
         print_summary(results, task_ids, args.output)
 

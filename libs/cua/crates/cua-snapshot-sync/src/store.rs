@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use crate::hash::Stamp;
 use crate::{Error, FileEntry, FileSpec, Manifest, Result, placeholder, valid_sha};
 
+/// The directory of the files that are in none of a manifest's own.
+pub(crate) const TOP_DIR: &str = "files";
+
 /// Where an exported manifest's file is on this host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exported {
@@ -53,26 +56,79 @@ fn private_dir(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` to `path` (owner-only), atomically.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{:08x}", rand::random::<u32>()));
-    {
-        use std::io::Write as _;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+/// A file being written next to where it goes, under a name no other writer
+/// uses: removed again unless it is moved there ([`TempFile::keep`]).
+pub(crate) struct TempFile(PathBuf);
+
+impl TempFile {
+    /// The temporary name (`<path>.<kind>-<random>`) for `path`. The file is
+    /// not made yet.
+    pub(crate) fn beside(path: &Path, kind: &str) -> TempFile {
+        TempFile(path.with_extension(format!("{kind}-{:08x}", rand::random::<u32>())))
     }
-    std::fs::rename(&tmp, path)
+
+    /// Where to write it.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Moves it to `path`, replacing what is there.
+    pub(crate) fn keep(self, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.0, path)
+        // Moved: dropping it finds nothing to remove.
+    }
 }
 
-fn valid_name(name: &str) -> Result<()> {
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// `bytes` in an owner-only temporary file beside `path`, on disk.
+fn temp_private(path: &Path, bytes: &[u8]) -> std::io::Result<TempFile> {
+    use std::io::Write as _;
+    let tmp = TempFile::beside(path, "tmp");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    let mut f = o.open(tmp.path())?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(tmp)
+}
+
+/// Writes `bytes` to `path` (owner-only), atomically.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    temp_private(path, bytes)?.keep(path)
+}
+
+/// The grant key in `p`, if a whole one is there. A file of another length is
+/// what a crash left of a key that was never used; one that cannot be read
+/// may be a good key, so that is an error.
+fn read_grant_key(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(p) {
+        Ok(k) => Ok((k.len() == 32).then_some(k)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens (making it) `path`, to be locked against other processes. The lock
+/// ends with the file, however its process ends.
+pub(crate) fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+}
+
+pub(crate) fn valid_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 63
         || !name
@@ -176,47 +232,55 @@ impl Store {
     /// The key read grants of this host are signed with (made the first
     /// time, owner-only).
     pub fn grant_key(&self) -> Result<Vec<u8>> {
+        static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let p = self.root.join("grant.key");
-        if let Ok(k) = std::fs::read(&p)
-            && k.len() == 32
-        {
+        if let Some(k) = read_grant_key(&p)? {
             return Ok(k);
         }
+        let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
         private_dir(&self.root)?;
-        let k: [u8; 32] = rand::random();
-        // Two exports at once: the first key written wins, both read it.
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&p)
-        {
-            Ok(mut f) => {
-                use std::io::Write as _;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
-                }
-                f.write_all(&k)?;
-                f.sync_all()?;
-                Ok(k.to_vec())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                for _ in 0..50 {
-                    if let Ok(k) = std::fs::read(&p)
-                        && k.len() == 32
-                    {
-                        return Ok(k);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(Error::Invalid(format!(
-                    "{} is not a grant key",
-                    p.display()
-                )))
-            }
-            Err(e) => Err(e.into()),
+        // One process at a time: two that replace a key cut short would each
+        // return their own.
+        let lock = self.root.join("grant.key.lock");
+        let one = lock_file(&lock)?;
+        one.lock()?;
+        let k = Self::make_grant_key(&p)?;
+        // Whoever locks it from here on finds a whole key and makes none, so
+        // the lock file has done its work.
+        let _ = std::fs::remove_file(&lock);
+        Ok(k)
+    }
+
+    /// Makes the key in `p` unless there is a whole one, and reads it back.
+    fn make_grant_key(p: &Path) -> Result<Vec<u8>> {
+        if let Some(k) = read_grant_key(p)? {
+            return Ok(k);
         }
+        let k: [u8; 32] = rand::random();
+        // It appears whole or not at all, and the first one wins: two
+        // processes that make it at once both read that one.
+        let tmp = temp_private(p, &k)?;
+        match std::fs::hard_link(tmp.path(), p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // An older cua makes the file first and fills it after: give
+                // it a moment. One that stays short was cut off by a crash,
+                // and no grant was ever signed with it: replace it.
+                let mut waited = 0;
+                while read_grant_key(p)?.is_none() && waited < 50 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    waited += 1;
+                }
+                if read_grant_key(p)?.is_none() {
+                    tracing::warn!("{} was cut short: making a new grant key", p.display());
+                    tmp.keep(p)?;
+                }
+            }
+            // A file system without hard links.
+            Err(_) => tmp.keep(p)?,
+        }
+        read_grant_key(p)?
+            .ok_or_else(|| Error::Invalid(format!("{} is not a grant key", p.display())))
     }
 
     /// Saves `m` (owner-only: it holds the guest token).
@@ -360,8 +424,7 @@ impl Store {
             private_dir(&p)?;
             out.insert(d.clone(), p);
         }
-        let top = dest.join("files");
-        private_dir(&top)?;
+        private_dir(&dest.join(TOP_DIR))?;
         for f in &m.files {
             if !self.has_blob(&f.sha256, f.size) {
                 return Err(Error::NotFound(format!(
@@ -369,11 +432,7 @@ impl Store {
                     f.id, f.name, m.name
                 )));
             }
-            let p = match &f.dir {
-                Some(d) => dest.join(d).join(&f.name),
-                // Files outside a directory may share a name (disk layers).
-                None => top.join(format!("{}-{}", f.id, f.name)),
-            };
+            let p = dest.join(f.place());
             let blob = self.blob_path(&f.sha256);
             let _ = std::fs::remove_file(&p);
             if f.qcow2_backing.is_some() || std::fs::hard_link(&blob, &p).is_err() {
@@ -561,6 +620,25 @@ mod tests {
         assert!(!s.has_blob(&sha, 4));
     }
 
+    /// A crash between making the key file and writing it left it short, and
+    /// no snapshot could be exported or served ever again.
+    #[test]
+    fn a_grant_key_cut_short_is_made_again() {
+        for left in [&b""[..], &b"half a key"[..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = Store::at(dir.path());
+            std::fs::write(dir.path().join("grant.key"), left).unwrap();
+            let k = s.grant_key().unwrap();
+            assert_eq!(k.len(), 32);
+            assert_eq!(s.grant_key().unwrap(), k);
+        }
+        // Not a file that can be read: an error, never a new key over it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("grant.key")).unwrap();
+        assert!(Store::at(dir.path()).grant_key().is_err());
+        assert!(dir.path().join("grant.key").is_dir());
+    }
+
     #[test]
     fn grant_key_is_stable_and_private() {
         let dir = tempfile::tempdir().unwrap();
@@ -579,5 +657,54 @@ mod tests {
         }
         assert!(s.set_name("../x", "y").is_err());
         assert!(s.digest_of("nope").is_none());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A crash between making the key file and filling it used to break
+    /// every export and every read of this host for good.
+    #[test]
+    fn a_grant_key_cut_short_by_a_crash_is_replaced() {
+        for left in [&b""[..], &b"short"[..]] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = Store::at(dir.path().join("snap"));
+            private_dir(s.root()).unwrap();
+            std::fs::write(s.root().join("grant.key"), left).unwrap();
+            let k = s.grant_key().unwrap();
+            assert_eq!(k.len(), 32);
+            assert_eq!(s.grant_key().unwrap(), k);
+            assert_eq!(names_in(s.root()), ["grant.key"]);
+        }
+    }
+
+    #[test]
+    fn grant_keys_made_at_once_are_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::at(dir.path().join("snap"));
+        let keys: Vec<Vec<u8>> = std::thread::scope(|t| {
+            let all: Vec<_> = (0..16)
+                .map(|_| t.spawn(|| s.grant_key().unwrap()))
+                .collect();
+            all.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| *k == keys[0]));
+        assert_eq!(names_in(s.root()), ["grant.key"]);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The destination is a directory: the last step, the move, fails.
+        let dst = dir.path().join("x");
+        std::fs::create_dir_all(dst.join("full")).unwrap();
+        assert!(write_private(&dst, b"secret").is_err());
+        assert_eq!(names_in(dir.path()), ["x"]);
     }
 }

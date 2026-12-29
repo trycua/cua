@@ -8,7 +8,9 @@ import {
   type ChatState,
   type ChatAction,
 } from './PlaygroundContext';
+import { useLoadChatMessages } from '../hooks/useLoadChatMessages';
 import { usePlayground } from '../hooks/usePlayground';
+import { getErrorMessage } from '../utils/errors';
 import { processMessagesForRendering } from '../utils/messageProcessing';
 import type { Chat } from '../types';
 
@@ -115,18 +117,25 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
     waitingForResponse: isGenerating,
   }));
 
-  const { adapters, state: playgroundState, dispatch: playgroundDispatch } = usePlayground();
+  const {
+    adapters,
+    state: playgroundState,
+    dispatch: playgroundDispatch,
+    agentRuns,
+  } = usePlayground();
 
   // Persist chat metadata to storage
   const persistChat = useCallback(
     async (chatToSave: Chat) => {
       try {
-        await adapters.persistence.saveChat(chatToSave);
+        await agentRuns.enqueueSave(chatToSave.id, () => adapters.persistence.saveChat(chatToSave));
+        playgroundDispatch({ type: 'SET_PERSISTENCE_ERROR', payload: null });
       } catch (error) {
         console.error('Failed to persist chat metadata:', error);
+        playgroundDispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
       }
     },
-    [adapters.persistence]
+    [adapters.persistence, agentRuns, playgroundDispatch]
   );
 
   // Reset state when chat changes (different chat selected)
@@ -135,6 +144,19 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
       dispatch({ type: 'RESET_CHAT', payload: chat });
     }
   }, [chat.id, state.id, chat]);
+
+  // Load the saved messages of a chat that was listed without them, however it came to be opened
+  const currentChatIdRef = useRef(state.id);
+  currentChatIdRef.current = state.id;
+  const { load: loadMessages } = useLoadChatMessages(
+    useCallback((message: string, chatId: string) => {
+      if (currentChatIdRef.current !== chatId) return;
+      dispatch({ type: 'SET_ERROR', payload: { message, timestamp: new Date() } });
+    }, [])
+  );
+  useEffect(() => {
+    if (agentRuns.isUnloaded(chat)) void loadMessages(chat);
+  }, [chat, agentRuns, loadMessages]);
 
   // Sync model and computer from chat prop when they become available
   useEffect(() => {
@@ -173,63 +195,50 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
     }
   }, [chat.id, chat.messages, state.id, state.messages.length]);
 
-  // Track previous values to avoid unnecessary syncs
-  const prevModelRef = useRef(state.model);
-  const prevComputerRef = useRef(state.computer);
-  const prevNameRef = useRef(state.name);
+  // What the global store has for this chat, to sync only what the user changed since
+  const syncedRef = useRef({
+    id: state.id,
+    name: state.name,
+    model: state.model,
+    computer: state.computer,
+  });
+  const unsavedRef = useRef(false);
 
   // Sync chat metadata back to global store and persist when values actually change
   useEffect(() => {
-    const modelChanged = prevModelRef.current !== state.model;
-    const computerChanged = prevComputerRef.current !== state.computer;
-    const nameChanged = prevNameRef.current !== state.name;
+    // Another chat was opened, and the state is about to be reset to it
+    if (chat.id !== state.id) return;
+    if (syncedRef.current.id !== chat.id) {
+      syncedRef.current = {
+        id: chat.id,
+        name: chat.name,
+        model: chat.model,
+        computer: chat.computer,
+      };
+      unsavedRef.current = false;
+    }
 
-    if (modelChanged || computerChanged || nameChanged) {
-      prevModelRef.current = state.model;
-      prevComputerRef.current = state.computer;
-      prevNameRef.current = state.name;
+    const { name, model, computer } = state;
+    const synced = syncedRef.current;
+    if (synced.model !== model || synced.computer !== computer || synced.name !== name) {
+      syncedRef.current = { id: state.id, name, model, computer };
+      unsavedRef.current = true;
 
       // Update global store
       playgroundDispatch({
         type: 'UPDATE_CHAT',
-        payload: {
-          id: state.id,
-          updates: {
-            name: state.name,
-            model: state.model,
-            computer: state.computer,
-            updated: new Date(),
-          },
-        },
+        payload: { id: state.id, updates: { name, model, computer, updated: new Date() } },
       });
-
-      // Persist to storage (only for existing chats with valid IDs)
-      // New chats (with temp IDs) will be persisted when first message is sent
-      const isExistingChat =
-        state.id && !Number.isNaN(Number(state.id)) && Number.isInteger(Number(state.id));
-      if (isExistingChat) {
-        // Build the chat object from current state and global chat data
-        const globalChat = playgroundState.chats.find((c) => c.id === state.id);
-        if (globalChat) {
-          persistChat({
-            ...globalChat,
-            name: state.name,
-            model: state.model,
-            computer: state.computer,
-            updated: new Date(),
-          });
-        }
-      }
     }
-  }, [
-    state.name,
-    state.model,
-    state.computer,
-    state.id,
-    playgroundDispatch,
-    playgroundState.chats,
-    persistChat,
-  ]);
+    if (!unsavedRef.current) return;
+
+    // The draft on the start page is not in the store, and is saved with its first message.
+    // A chat whose messages are still loading is saved once they are here: see `isUnloaded`.
+    const globalChat = playgroundState.chats.find((c) => c.id === state.id);
+    if (!globalChat || agentRuns.isUnloaded(globalChat)) return;
+    unsavedRef.current = false;
+    persistChat({ ...globalChat, name, model, computer, updated: new Date() });
+  }, [chat, state, agentRuns, playgroundDispatch, playgroundState.chats, persistChat]);
 
   return (
     <ChatStateContext.Provider value={state}>

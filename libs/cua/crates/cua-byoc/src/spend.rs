@@ -30,7 +30,8 @@ struct Seen {
     month: String,
     /// This home's figure last reported (cents).
     reported_cents: i64,
-    at: Instant,
+    /// When that was (`None`: this home has not reported).
+    at: Option<Instant>,
     /// The account's total as last answered.
     total: f64,
 }
@@ -72,7 +73,7 @@ impl AccountSpend for IssuerSpend {
             && let Some(s) = self.seen.lock().expect("spend").get(id)
             && s.month == month
             && s.reported_cents == cents
-            && s.at.elapsed() < DEBOUNCE
+            && s.at.is_some_and(|at| at.elapsed() < DEBOUNCE)
         {
             return Some(s.total);
         }
@@ -84,7 +85,7 @@ impl AccountSpend for IssuerSpend {
                     Seen {
                         month,
                         reported_cents: cents,
-                        at: Instant::now(),
+                        at: Some(Instant::now()),
                         total,
                     },
                 );
@@ -125,7 +126,7 @@ impl IssuerSpend {
         let e = seen.entry(id.to_string()).or_insert(Seen {
             month: month.clone(),
             reported_cents: -1,
-            at: Instant::now() - DEBOUNCE,
+            at: None,
             total,
         });
         if e.month != month {

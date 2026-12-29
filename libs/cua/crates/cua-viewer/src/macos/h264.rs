@@ -133,7 +133,11 @@ impl H264Decoder {
                 self.needs_keyframe = true;
                 return Ok(None);
             };
-            self.native = Some(NativeDecoder::new(sps, pps)?);
+            // Without a decoder every later frame is skipped, so a failure
+            // here must ask for the next keyframe too.
+            self.native = Some(
+                NativeDecoder::new(sps, pps).inspect_err(|_| self.keyframe_request_sent = false)?,
+            );
             self.needs_keyframe = false;
             self.keyframe_request_sent = false;
         }
@@ -602,6 +606,32 @@ mod tests {
         let idr = [0x65, 3, 4];
         let sample = avcc_sample(&[&sps, &pps, &idr]).unwrap();
         assert_eq!(sample, [0, 0, 0, 3, 0x65, 3, 4]);
+    }
+
+    #[test]
+    fn a_keyframe_that_opens_no_decoder_asks_for_another() {
+        let descriptor = VideoFrameDescriptor {
+            session_id: cua_media_protocol::WindowSessionId("h264-recovery".into()),
+            sequence: cua_media_protocol::FrameSequence(1),
+            geometry_epoch: cua_media_protocol::GeometryEpoch(1),
+            codec_epoch: CodecEpoch(1),
+            width_px: 64,
+            height_px: 64,
+            capture_timestamp_us: 1,
+            encode_duration_us: None,
+            codec: cua_media_protocol::VideoCodec::H264,
+            keyframe: true,
+        };
+        let mut decoder = H264Decoder::new();
+        let delta = [0, 0, 0, 1, 0x41, 1, 2];
+        assert!(decoder
+            .decode(descriptor.clone(), &delta)
+            .unwrap()
+            .is_none());
+        assert!(decoder.take_keyframe_request());
+        let bad_keyframe = [0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65, 1];
+        assert!(decoder.decode(descriptor, &bad_keyframe).is_err());
+        assert!(decoder.take_keyframe_request());
     }
 
     #[test]

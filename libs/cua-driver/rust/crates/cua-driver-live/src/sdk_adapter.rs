@@ -55,7 +55,7 @@ pub struct SdkAdapter {
     // session IDs.
     public_sessions: Arc<Mutex<PublicSessionState>>,
     runtime_prefix: String,
-    runtime_scope: String,
+    suspended: std::sync::atomic::AtomicBool,
     _session_end_hook: cua_driver_core::session::HookRegistration,
     _session_revive_hook: cua_driver_core::session::HookRegistration,
     session_lifecycle: tokio::sync::Mutex<()>,
@@ -67,12 +67,6 @@ impl SdkAdapter {
         let runtime_prefix = driver.runtime_scope_prefix().ok_or_else(|| {
             anyhow::anyhow!("SDK adapter requires a directly owned embedded runtime")
         })?;
-        let runtime_scope = runtime_prefix
-            .strip_prefix("__cua_runtime_")
-            .and_then(|value| value.strip_suffix(':'))
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("SDK adapter received an invalid runtime scope"))?
-            .to_owned();
         let public_sessions = Arc::new(Mutex::new(PublicSessionState::default()));
         let hook_sessions = public_sessions.clone();
         let hook_prefix = runtime_prefix.clone();
@@ -103,7 +97,7 @@ impl SdkAdapter {
             tools_list,
             public_sessions,
             runtime_prefix,
-            runtime_scope,
+            suspended: Default::default(),
             _session_end_hook: session_end_hook,
             _session_revive_hook: session_revive_hook,
             session_lifecycle: tokio::sync::Mutex::new(()),
@@ -175,6 +169,19 @@ impl SdkAdapter {
     }
 
     pub async fn invoke_raw(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.invoke_transport(name, arguments, None).await
+    }
+    pub(crate) async fn invoke_transport(
+        &self,
+        name: &str,
+        arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<Value, String> {
+        if self.suspended.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(
+                json!({"isError":true,"content":[{"type":"text","text":"runtime authorization suspended"}],"structuredContent":{"status":"refused","refusal":{"code":"authorization_suspended","message":"runtime authorization suspended"}}}),
+            );
+        }
         let _lifecycle = if matches!(name, "start_session" | "end_session") {
             Some(self.session_lifecycle.lock().await)
         } else {
@@ -185,7 +192,7 @@ impl SdkAdapter {
         // unnamed sessions use the transport-minted lifecycle id. Tracking
         // both shapes lets an explicit start_session revive either episode.
         let mirror_session = named_session(&arguments, "session")
-            .or_else(|| named_session(&arguments, "_session_id"))
+            .or(owner)
             .map(str::to_owned);
         let mut ending_tombstone = None;
         if let Some(session) = &mirror_session {
@@ -201,7 +208,7 @@ impl SdkAdapter {
 
         let result = match self
             .driver
-            .call_tool_from_trusted_adapter(name, arguments)
+            .call_tool_on_transport(name, arguments, owner)
             .await
         {
             Ok(result) => serde_json::from_str::<Value>(&result.raw_json)
@@ -239,13 +246,9 @@ impl SdkAdapter {
         {
             return false;
         }
-        let internal = format!("{}{session}", self.runtime_prefix);
-        let owner = format!(
-            "{}{}",
-            self.runtime_prefix,
-            transport_session.unwrap_or(session)
-        );
-        !cua_driver_core::session::recreates_on_next_call(&internal, &owner)
+        !self
+            .driver
+            .local_recreates_on_next_call(session, transport_session)
     }
 
     pub fn mark_all_sessions_ended(&self) {
@@ -256,9 +259,15 @@ impl SdkAdapter {
         }
     }
 
+    pub async fn revoke_session(&self, label: &str) -> Result<usize, String> {
+        let _lifecycle = self.session_lifecycle.lock().await;
+        self.driver.local_revoke_session(label)
+    }
+
     pub async fn revoke_all_sessions(&self) -> usize {
         let _lifecycle = self.session_lifecycle.lock().await;
-        cua_driver_core::session::suspend_runtime_scope(&self.runtime_scope);
+        self.suspended
+            .store(true, std::sync::atomic::Ordering::Release);
         let count = cua_driver_core::session::revoke_sessions_with_prefix(&self.runtime_prefix);
         self.mark_all_sessions_ended();
         count
@@ -421,6 +430,14 @@ impl ToolProvider for SdkAdapter {
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
         self.invoke_raw(name, arguments).await
     }
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: Value,
+        owner: Option<&str>,
+    ) -> Result<Value, String> {
+        self.invoke_transport(name, arguments, owner).await
+    }
 }
 
 #[cfg(test)]
@@ -524,28 +541,21 @@ mod tests {
         let _runtime_guard = crate::test_runtime_lock().lock().await;
         let sdk = SdkAdapter::load(host_driver()).await.expect("SDK adapter");
         let transport_session = "adapter-implicit-transport";
-        let implicit_args = || {
-            json!({
-                "_session_id": transport_session,
-                "_transport_session_id": transport_session,
-            })
-        };
-
         let started = sdk
-            .invoke_raw("start_session", implicit_args())
+            .invoke_transport("start_session", json!({}), Some(transport_session))
             .await
             .expect("start implicit session");
         assert_ne!(started["isError"], true);
 
         let ended = sdk
-            .invoke_raw("end_session", implicit_args())
+            .invoke_transport("end_session", json!({}), Some(transport_session))
             .await
             .expect("end implicit session");
         assert_ne!(ended["isError"], true);
         assert!(sdk.is_session_ended(transport_session, Some(transport_session)));
 
         let revived = sdk
-            .invoke_raw("start_session", implicit_args())
+            .invoke_transport("start_session", json!({}), Some(transport_session))
             .await
             .expect("revive implicit session");
         assert_ne!(revived["isError"], true);
@@ -722,7 +732,7 @@ mod tests {
             }
         }
 
-        fn register_toggle_perception(registry: &mut cua_driver_core::tool::ToolRegistry) {
+        fn register_toggle_perception(registry: &mut cua_driver_core::wire::Wire) {
             registry
                 .register_perception_tool(PerceptionClientHandle::live(Arc::new(ToggleResolver)));
         }

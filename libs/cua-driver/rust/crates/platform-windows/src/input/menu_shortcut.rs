@@ -200,7 +200,7 @@ pub(crate) fn try_post(pid: u32, hwnd: u64, keys: &[String]) -> Option<()> {
         || super::delivery::is_gtk_target_window(hwnd)
         || super::delivery::is_vcl_target_window(hwnd)
         || super::delivery::is_winui3_target_window(hwnd)
-        || super::post_message_blocked_by_uipi(hwnd).is_some()
+        || super::refuse_uipi(hwnd).is_err()
     {
         return None;
     }

@@ -258,6 +258,15 @@ impl ActionExecutionRecord {
         self.evidence.iter().any(|e| e.kind.published().is_some())
     }
 
+    /// Only evidence the public contract accepts can confirm an effect.
+    pub(crate) fn supported_effect(&self) -> ActionEffect {
+        if self.effect == ActionEffect::Confirmed && !self.has_published_evidence() {
+            ActionEffect::Unverifiable
+        } else {
+            self.effect
+        }
+    }
+
     /// Build the closed public action contract from the validated internal
     /// record. This is intentionally constructive: request data, raw
     /// transports, diagnostic detail, and non-publishable evidence never
@@ -394,11 +403,7 @@ impl ActionExecutionRecord {
         if effect == ActionEffect::Refused {
             record.refusal = legacy_refusal(structured);
         }
-        if effect == ActionEffect::Confirmed && !record.has_published_evidence() {
-            // A legacy string claiming "confirmed" without a trusted readback
-            // is not enough to preserve that stronger statement.
-            record.effect = ActionEffect::Unverifiable;
-        }
+        record.effect = record.supported_effect();
         record.validate().ok()?;
         Some(record)
     }
@@ -894,7 +899,7 @@ mod tests {
             (ActionTransport::AgentCursorOverlay, "synthetic_events"),
         ];
         for (transport, route) in cases {
-            let record = crate::os_backend::DeliveryOutcome::untargeted(transport, "").record;
+            let record = crate::os::DeliveryOutcome::untargeted(transport).record;
             assert_eq!(
                 serde_json::to_value(record.public_result().unwrap()).unwrap(),
                 projection(route),
@@ -931,7 +936,6 @@ mod tests {
                 "status": "refused",
                 "refusal": {
                     "code": "facility_unavailable",
-                    "facility": "macos_cursor_overlay",
                     "message": "macOS agent cursor overlay is unavailable",
                 }
             }),

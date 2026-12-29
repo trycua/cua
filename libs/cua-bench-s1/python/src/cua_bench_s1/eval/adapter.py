@@ -24,6 +24,9 @@ class ModelAdapter(ABC):
     error the runner swallows)."""
 
     name: str = "adapter"
+    # Only a harness check such as OracleAdapter sets this. A model under test
+    # gets tasks without `expected` and without provenance that reveals it.
+    needs_gold: bool = False
 
     @abstractmethod
     def predict(self, task: CuaTask, modality: str) -> dict[str, float]:
@@ -75,6 +78,7 @@ class OracleAdapter(ModelAdapter):
     input."""
 
     name = "oracle"
+    needs_gold = True
 
     def predict(self, task: CuaTask, modality: str) -> dict[str, float]:
         by_element: dict[str, list[str]] = {}

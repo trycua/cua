@@ -38,7 +38,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::error::{Result, VmmError};
@@ -117,7 +116,7 @@ pub fn gvproxy_bin() -> Option<PathBuf> {
         return Some(p);
     }
     let own = gvproxy_path();
-    own.is_file().then_some(own)
+    super::publish::is_pinned(&own, GVPROXY_SHA256).then_some(own)
 }
 
 fn gvproxy_path() -> PathBuf {
@@ -132,32 +131,14 @@ pub async fn ensure_gvproxy() -> Result<PathBuf> {
         return Ok(p);
     }
     let dest = gvproxy_path();
-    if let Some(dir) = dest.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let url = gvproxy_url();
-    tracing::info!(url, dest = %dest.display(), "downloading gvproxy");
-    let bytes = reqwest::get(&url)
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| VmmError::other(format!("download {url}: {e}")))?
-        .bytes()
-        .await
-        .map_err(|e| VmmError::other(format!("download {url}: {e}")))?;
-    let got = format!("{:x}", Sha256::digest(&bytes));
-    if got != GVPROXY_SHA256 {
-        return Err(VmmError::other(format!(
-            "download {url}: SHA-256 {got} does not match the pinned {GVPROXY_SHA256}"
-        )));
-    }
-    let partial = dest.with_extension("partial");
-    tokio::fs::write(&partial, &bytes).await?;
+    let staged = super::publish::Staged::file(&dest);
+    super::assets::download(&gvproxy_url(), staged.path(), GVPROXY_SHA256).await?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o755))?;
     }
-    tokio::fs::rename(&partial, &dest).await?;
+    staged.publish_async(&dest).await?;
     Ok(dest)
 }
 
@@ -252,6 +233,9 @@ pub fn vz_config(l: &VzLaunch<'_>) -> Value {
     }
     if let Some(r) = l.restore {
         v["restore"] = json!(r);
+        // The runtime resumes it, once it has recorded that the snapshot is
+        // used. (A `cua-vz` from before this resumes it by itself.)
+        v["restore_paused"] = json!(true);
     }
     v
 }
@@ -478,6 +462,7 @@ mod tests {
         );
         assert_eq!(v["forwards"], json!([{"host": 50001, "guest": 3211}]));
         assert_eq!(v["restore"], "/c/snap/vzstate");
+        assert_eq!(v["restore_paused"], true);
         let gw = vz_config(&VzLaunch {
             gvproxy: None,
             gateway: Some(Path::new("/b/cua-netgw")),

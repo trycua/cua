@@ -6,17 +6,21 @@
 //! live in memory, so nothing runs on or writes to the host. Nothing touches
 //! the real home directory, an app, the keychain or `~/.cua`.
 //!
-//! The mock has no file transfers (`TeleportService.ReceiveFiles`), so a
-//! drop is checked to fail loudly here; the bytes-and-SHA-256 path is covered
-//! by the docker lane of the shared scenario (`examples/openkoalabot-example-scenario`).
+//! The mock implements `TeleportService` file transfers into its in-memory
+//! files (SHA-256 verified, keep-both on conflict only), so drops are checked
+//! end to end here; real host-to-guest disk transfers are also covered by the
+//! docker lane of the shared scenario (`examples/openkoalabot-example-scenario`).
 
+use cua_spaces::files::{Conflict, SendFileOptions};
 use cua_spacesd_client::testing::{MockAuth, MockServer};
 use openkoalabot_example_core::presence::Presence;
 use openkoalabot_example_core::scenario::{Lane, run};
 use openkoalabot_example_core::teleport::{ships_with_cua_spaces, teleport};
 use openkoalabot_example_core::thread::{BotThread, roster};
 use openkoalabot_example_core::{Core, CoreConfig, Space, files};
+use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 const TOKEN: &str = "openkoalabots-test-token";
@@ -73,17 +77,84 @@ async fn an_agent_thread_attaches_without_starting_a_run() {
     assert!(roster(&space).await.is_err());
 }
 
+/// A dropped file reaches the mock Space with the same bytes and SHA-256,
+/// and a second drop of the same name keeps both instead of overwriting.
+#[tokio::test]
+async fn a_dropped_file_lands_verified_in_the_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let (srv, _core, space) = setup(dir.path(), &[]).await;
+    let p = dir.path().join("drop.bin");
+    let bytes = files::xorshift_bytes(200_000, 7);
+    std::fs::write(&p, &bytes).unwrap();
+    let want_sha = files::sha256_file(&p).unwrap();
+
+    let sent = files::send_verified(&space, &p, "openkoalabots")
+        .await
+        .unwrap();
+    assert!(sent.verified);
+    assert_eq!(sent.bytes, bytes.len() as u64);
+    assert_eq!(sent.sha256, want_sha);
+    assert_eq!(
+        sent.guest_path,
+        "/home/cua/Downloads/openkoalabots/drop.bin"
+    );
+    assert_eq!(
+        srv.state.file(&sent.guest_path).as_deref(),
+        Some(bytes.as_slice())
+    );
+
+    std::fs::write(&p, b"second").unwrap();
+    let renamed = files::send_verified(&space, &p, "openkoalabots")
+        .await
+        .unwrap();
+    assert!(renamed.verified);
+    assert_eq!(
+        renamed.guest_path,
+        "/home/cua/Downloads/openkoalabots/drop (1).bin"
+    );
+    assert_eq!(
+        srv.state.file(&sent.guest_path).as_deref(),
+        Some(bytes.as_slice())
+    );
+    assert_eq!(
+        srv.state.file(&renamed.guest_path).as_deref(),
+        Some(b"second".as_slice())
+    );
+}
+
 /// A drop the Space cannot receive is an error, never a "delivered".
 #[tokio::test]
 async fn a_dropped_file_the_space_cannot_receive_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let (_d, _core, space) = setup(dir.path(), &[]).await;
+    let (srv, _core, space) = setup(dir.path(), &[]).await;
+
+    let missing = dir.path().join("missing.bin");
+    assert!(
+        files::send_verified(&space, &missing, "openkoalabots")
+            .await
+            .is_err()
+    );
+
+    let existing = "/home/cua/Downloads/openkoalabots/drop.bin";
+    srv.state.put_file(existing, b"keep".to_vec());
     let p = dir.path().join("drop.bin");
-    std::fs::write(&p, files::xorshift_bytes(200_000, 7)).unwrap();
-    let e = files::send_verified(&space, &p, "openkoalabots")
+    std::fs::write(&p, b"overwrite").unwrap();
+    let e = space
+        .send_file(
+            &p,
+            SendFileOptions {
+                subdir: "openkoalabots".into(),
+                conflict: Conflict::Overwrite,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("file transfers"), "{e}");
+    assert!(e.to_string().contains("only keep both"), "{e}");
+    assert_eq!(
+        srv.state.file(existing).as_deref(),
+        Some(b"keep".as_slice())
+    );
 }
 
 /// Session teleport ships with Cua Spaces: this in-process MIT runtime has
@@ -185,12 +256,29 @@ async fn window_pip_streams_are_capability_gated() {
 }
 
 /// The whole shared scenario through this runner, on the fixture lane
-/// against the mock. Steps the mock cannot serve end the way the app would
-/// see them: the file drop fails (no file transfers), teleport skips (it
-/// ships with Cua Spaces), and `delete` still runs.
+/// against the mock. The mock stores the dropped file in memory (a script
+/// handler answers `guestSha256Command` with the SHA-256 of those stored
+/// bytes), teleport skips (it ships with Cua Spaces), and `delete` still runs.
 #[tokio::test]
 async fn the_shared_scenario_runs_against_the_mock() {
     let srv = mock(&[]).await;
+    *srv.state.script_handler.lock().unwrap() = Some(Arc::new(|state, line| {
+        let rest = line
+            .strip_prefix("(sha256sum '")
+            .or_else(|| line.strip_prefix("sha256sum '"))?;
+        let (path, _) = rest.split_once('\'')?;
+        match state.file(path) {
+            Some(bytes) => {
+                let digest = hex::encode(Sha256::digest(&bytes));
+                Some((0, format!("{digest}\n").into_bytes(), vec![]))
+            }
+            None => Some((
+                1,
+                vec![],
+                format!("sha256sum: {path}: No such file or directory\n").into_bytes(),
+            )),
+        }
+    }));
     let spec_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../openkoalabot-example-scenario");
     let spec: serde_json::Value =
@@ -221,7 +309,7 @@ async fn the_shared_scenario_runs_against_the_mock() {
         // The shared step's fake CLI cannot drive an ACP run: see
         // `an_agent_thread_attaches_without_a_model`.
         ("agent", "skip"),
-        ("file", "fail"),
+        ("file", "pass"),
         ("teleport", "skip"),
         ("presence", "skip"),
         ("delete", "pass"),
@@ -229,12 +317,15 @@ async fn the_shared_scenario_runs_against_the_mock() {
         assert_eq!(step(id).status, status, "{id}: {summary:#?}");
     }
     assert!(
-        step("file").detail.contains("file transfers"),
+        step("file").detail.contains("matched by the guest"),
         "{summary:#?}"
     );
     assert!(
         step("teleport").detail.contains("ships with Cua Spaces"),
         "{summary:#?}"
     );
-    assert!(!r.ok, "a failed step fails the run: {summary:#?}");
+    assert!(
+        r.ok,
+        "every unskipped step passes against the mock: {summary:#?}"
+    );
 }

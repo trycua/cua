@@ -62,51 +62,13 @@ impl std::fmt::Debug for SavedLogin {
     }
 }
 
-/// An IPv4 or IPv6 literal (no network types here: host effects live in
-/// `host.rs` only).
-fn is_ip_literal(h: &str) -> bool {
-    h.contains(':')
-        || (h.split('.').count() == 4
-            && h.split('.')
-                .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit())))
-}
-
 /// The registrable site of `host`: an IP address or a single-label host is
 /// its own site; otherwise [`crate::cookies::registrable_domain`].
 pub fn site_for_host(host: &str) -> String {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if is_ip_literal(&h) || !h.contains('.') {
-        return h;
-    }
-    crate::cookies::registrable_domain(&h)
+    crate::cookies::registrable_domain(host)
 }
 
-/// `scheme://host[:port]` of a URL, lowercased, without a path; `None` when
-/// the string is not an `http(s)` URL.
-pub fn origin_of(url: &str) -> Option<String> {
-    let url = url.trim();
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    // Drop userinfo (never part of an origin).
-    let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
-    if authority.is_empty() {
-        return None;
-    }
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    let authority = authority
-        .strip_suffix(default_port)
-        .unwrap_or(&authority)
-        .to_string();
-    Some(format!("{scheme}://{authority}"))
-}
+pub use cua_home::site::origin_of;
 
 /// The host part of an origin (`https://a.b:8443` -> `a.b`).
 pub fn host_of_origin(origin: &str) -> String {
@@ -349,11 +311,12 @@ struct Row {
 fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
     // Chrome holds `Login Data` open; read a private copy so a running
     // browser's lock never blocks the import and the original is untouched.
-    let tmp = tempfile_copy(db)?;
+    let tmp = crate::plain_copy::PrivateCopy::of("Login Data", db)?;
     let result = (|| -> rusqlite::Result<Vec<Row>> {
         let conn = rusqlite::Connection::open_with_flags(
             tmp.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            // Writable: SQLite must be able to roll back a copied journal.
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         let mut stmt = conn.prepare(
             "SELECT origin_url, username_value, password_value FROM logins \
@@ -369,40 +332,6 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
         rows.collect()
     })();
     result.map_err(|e| TeleportError::Provider(format!("reading Login Data failed: {e}")))
-}
-
-/// A private copy of `path` that is deleted on drop.
-struct TempCopy(PathBuf);
-
-impl TempCopy {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempCopy {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        if let Some(dir) = self.0.parent() {
-            let _ = std::fs::remove_dir(dir);
-        }
-    }
-}
-
-fn tempfile_copy(src: &Path) -> Result<TempCopy, TeleportError> {
-    let dir = std::env::temp_dir().join(format!("cua-logins-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir)
-        .map_err(|e| TeleportError::Provider(format!("temp dir for Login Data: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let dst = dir.join("Login Data");
-    crate::plain_copy::copy_named("Login Data", src, &dst).inspect_err(|_| {
-        let _ = std::fs::remove_dir(&dir);
-    })?;
-    Ok(TempCopy(dst))
 }
 
 /// Writes a Chrome-shaped `Login Data` with `rows` of (origin, username,
@@ -461,6 +390,11 @@ mod tests {
         );
         assert_eq!(origin_of("android://x@com.app/"), None);
         assert_eq!(origin_of("not a url"), None);
+        // A browser ends the host at the backslash.
+        assert_eq!(
+            origin_of(r"https://evil.example\@github.com/").as_deref(),
+            Some("https://evil.example")
+        );
         assert_eq!(site_for_host("login.example.test"), "example.test");
         assert_eq!(site_for_host("127.0.0.1"), "127.0.0.1");
         assert_eq!(site_for_host("localhost"), "localhost");

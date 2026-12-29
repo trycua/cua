@@ -113,7 +113,7 @@ capture_diagnostics() {
   if [[ -x "${INSTALLED_BIN}" ]]; then
     "${INSTALLED_BIN}" status --socket "${DAEMON_SOCKET}" \
       > "${BOOTSTRAP_DIR}/daemon-status.txt" 2>&1
-    "${INSTALLED_BIN}" permissions status --json \
+    "${INSTALLED_BIN}" permissions status --socket "${DAEMON_SOCKET}" --json \
       > "${BOOTSTRAP_DIR}/permissions-final.json" 2> "${BOOTSTRAP_DIR}/permissions-final.err"
     codesign -dvvv -r- "${LOCAL_APP}" \
       > "${BOOTSTRAP_DIR}/codesign-final.txt" 2>&1
@@ -460,18 +460,19 @@ mark_phase "daemon-start"
 # They hold the reason a daemon exits or stops answering, so keep both.
 : > "${DAEMON_LOG}"
 open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
-  --socket "${DAEMON_SOCKET}" \
   serve \
+  --socket "${DAEMON_SOCKET}" \
   --permission-mode unrestricted \
   --dangerously-bypass-approvals
 DAEMON_STARTED=1
 
 PERMISSIONS_READY=0
 for _ in {1..60}; do
-  if "${INSTALLED_BIN}" permissions status --json \
+  if "${INSTALLED_BIN}" permissions status --socket "${DAEMON_SOCKET}" --json \
       > "${BOOTSTRAP_DIR}/permissions.json" 2> "${BOOTSTRAP_DIR}/permissions.err" \
       && jq -e '
-        .accessibility == true
+        .daemon_running == true
+        and .accessibility == true
         and .screen_recording == true
         and .screen_recording_capturable == null
         and .direct_capture_status == "not_checked"
@@ -499,7 +500,7 @@ grep -Fq "${SOURCE_SHA}" "${BOOTSTRAP_DIR}/driver-config.json" \
 capture_wedged_daemon() {
   local daemon_pid
   local seen=0
-  for daemon_pid in $(pgrep -f "cua-driver-local --socket ${DAEMON_SOCKET} serve" 2>/dev/null); do
+  for daemon_pid in $(pgrep -f "cua-driver-local serve --socket ${DAEMON_SOCKET}" 2>/dev/null); do
     seen=1
     printf '%s daemon pid %s still running; sampling it\n' \
       "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${daemon_pid}"
@@ -534,8 +535,8 @@ watch_daemon() {
       capture_wedged_daemon
       "${INSTALLED_BIN}" stop --socket "${DAEMON_SOCKET}" >/dev/null 2>&1 || true
       open -n -g --stdout "${DAEMON_LOG}" --stderr "${DAEMON_LOG}" "${LOCAL_APP}" --args \
-        --socket "${DAEMON_SOCKET}" \
         serve \
+        --socket "${DAEMON_SOCKET}" \
         --permission-mode unrestricted \
         --dangerously-bypass-approvals
       for _ in {1..60}; do

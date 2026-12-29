@@ -56,6 +56,23 @@ class DriverTreeTest(unittest.TestCase):
         self.assertIn("missing header: libs/cua-driver/src/own.rs", result.stdout)
         self.assertEqual(result.stdout.count("missing header:"), 1, result.stdout)
 
+    def test_check_fails_on_a_wrong_license_id_but_not_on_adapted_code(self):
+        self.own.write_text("// SPDX-License-Identifier: MIT\n" + OWN, encoding="utf-8")
+        adapted = self.own.with_name("adapted.rs")
+        adapted.write_text(
+            "// SPDX-License-Identifier: MPL-2.0\n// This Source Code Form is subject to the terms of the Mozilla Public License\n",
+            encoding="utf-8")
+        wrong = self.own.with_name("wrong.rs")
+        wrong.write_text("// SPDX-License-Identifier: GPL-3.0-only\n// Copyright (c) 2026 Cua AI, Inc.\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=self.repo, check=True)
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("wrong license id (GPL-3.0-only, expected MIT): libs/cua-driver/src/wrong.rs", result.stdout)
+        wrong.unlink()
+        result = self.run_script("--check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("adapted.rs", result.stdout.split("left alone")[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

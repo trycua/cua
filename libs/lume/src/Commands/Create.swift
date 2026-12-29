@@ -17,18 +17,18 @@ struct Create: AsyncParsableCommand {
         completion: .list(["macOS", "linux"]))
     var os: String = "macOS"
 
-    @Option(help: "Number of CPU cores", transform: { Int($0) ?? 4 })
+    @Option(help: "Number of CPU cores", transform: { try Self.parseCPUCount($0) })
     var cpu: Int = 4
 
     @Option(
         help: "Memory size (e.g., 8, 8GB, or 8192MB). Numbers without units are treated as GB. Defaults to 8GB.",
-        transform: { try parseSize($0) }
+        transform: { try Self.parsePositiveSize($0) }
     )
     var memory: UInt64 = 8 * 1024 * 1024 * 1024
 
     @Option(
         help: "Disk size (e.g., 100, 100GB, or 102400MB). Numbers without units are treated as GB. Defaults to 100GB for macOS and 50GB for Linux.",
-        transform: { try parseSize($0) })
+        transform: { try Self.parsePositiveSize($0) })
     var diskSize: UInt64?
 
     @Option(help: "Display resolution in format WIDTHxHEIGHT. Defaults to 1024x768.")
@@ -145,6 +145,21 @@ struct Create: AsyncParsableCommand {
             vncPort: vncPort,
             networkMode: parsedNetworkMode
         )
+    }
+
+    static func parseCPUCount(_ input: String) throws -> Int {
+        guard let count = Int(input), count > 0 else {
+            throw ValidationError("Invalid CPU count '\(input)'. Expected a whole number of at least 1.")
+        }
+        return count
+    }
+
+    static func parsePositiveSize(_ input: String) throws -> UInt64 {
+        let size = try parseSize(input)
+        guard size > 0 else {
+            throw ValidationError("Invalid size '\(input)'. Expected a size greater than zero.")
+        }
+        return size
     }
 
     static func defaultDiskSize(for os: String) -> UInt64 {

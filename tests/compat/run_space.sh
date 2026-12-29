@@ -28,7 +28,10 @@ cleanup() {
 trap cleanup EXIT
 for _ in $(seq 3000); do grep -q "Clients export" "$OUT/gateway.out" 2>/dev/null && break; sleep 0.2; done
 grep -q "Clients export" "$OUT/gateway.out" || { cat "$OUT/gateway.log"; exit 1; }
-eval "$("$CUA" compat env --provider "$PROVIDER")"
+# A plain assignment, so a failure stops the run: `eval "$(...)"` hides it, and the
+# SDK would then use the caller's own provider settings.
+gw_env="$("$CUA" compat env --provider "$PROVIDER")"
+eval "$gw_env"
 
 # The first Space of a fresh daemon boots cold and can outlast an SDK's
 # default request timeout (60 s): make it here, outside the checks.
@@ -48,8 +51,8 @@ for spec in "${specs[@]}"; do
     echo "== $PROVIDER $version"
     run="$OUT/run-$PROVIDER-$version.json"
     "$venv/bin/python" "$HERE/conformance.py" >"$run" 2>"$run.err" || { tail -20 "$run.err"; status=1; continue; }
-    # Providers without real-provider fixtures assert in the suite itself.
-    [ -d "$HERE/fixtures" ] || { grep -E "^(PASS|FAIL)" "$run.err"; continue; }
+    # Suites without comparison rules (Daytona) assert in the suite itself.
+    [ -f "$HERE/rules-space.json" ] || { grep -E "^(PASS|FAIL)" "$run.err"; continue; }
     fixture="$HERE/fixtures/$PROVIDER-$version.json"
     [ -f "$fixture" ] || fixture=$(ls "$HERE"/fixtures/"$PROVIDER"-*.json | sort -V | tail -1)
     python3 "$HERE/compare.py" "$fixture" "$run" --rules "$HERE/rules-space.json" || status=1

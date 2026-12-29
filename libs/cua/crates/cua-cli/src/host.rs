@@ -3,7 +3,7 @@
 //! machines; `add` / `rm`: register or forget a Space).
 
 use crate::auth;
-use crate::util::{ProgramState, hint_line, line, program_status};
+use crate::util::{ProgramState, boxed, hint_line, line, program_status};
 use clap::Subcommand;
 use cua_host::{
     AccountTokens, DeviceAuth, Host, HostStatus, MachinePatch, RelayClient, RunnerKind,
@@ -1075,7 +1075,7 @@ impl cua_spaces::share::ShareConsent for TerminalConsent {
         if !std::io::stdin().is_terminal() {
             return Err("no terminal to confirm on; pass --yes".into());
         }
-        eprint!("{reason}? [y/N] ");
+        eprint!("{}? [y/N] ", crate::util::printable(reason));
         let mut answer = String::new();
         std::io::stdin()
             .lock()
@@ -1156,6 +1156,36 @@ fn rm_refusal(id: &str, cloud_delete: &str, local_sandbox_exists: bool) -> Optio
         return Some(rm_refused_for_cloud(id));
     }
     (id.starts_with("local:") && local_sandbox_exists).then(|| rm_refused_for_local(id))
+}
+
+/// Whether a sandbox that was looked up exists. Only "not found" means it is
+/// gone: after any other failure nobody knows, and forgetting its Space could
+/// leave it running with nothing pointing at it.
+fn still_exists<T>(looked_up: Result<T, CuaError>) -> Result<bool, CuaError> {
+    match looked_up {
+        Ok(_) => Ok(true),
+        Err(CuaError::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Cancels creates 1 to `count` with `cancel`, every one of them whatever the
+/// others answer. Returns what to say about each: a create that could not be
+/// cancelled may leave a sandbox running.
+async fn cancel_creates<F>(count: u32, cancel: impl Fn(u32) -> F) -> Vec<String>
+where
+    F: Future<Output = Result<cua_sdk::SpaceCancelOutcome, CuaError>>,
+{
+    let all = futures_util::future::join_all((1..=count).map(cancel)).await;
+    all.into_iter()
+        .zip(1..)
+        .filter_map(|(r, n)| match r {
+            Ok(o) => (o.state != "not_creating").then_some(o.message),
+            Err(e) => Some(format!(
+                "Create {n} could not be cancelled ({e}); look for its Space in `cua spaces list`."
+            )),
+        })
+        .collect()
 }
 
 fn space_json(s: &cua_sdk::SpaceInfo) -> serde_json::Value {
@@ -1268,7 +1298,7 @@ pub async fn run_spaces_sdk(
 ) -> Result<i32, CuaError> {
     let spaces = cua.spaces();
     match cmd {
-        SpacesCmd::Service(cmd) => run_service(&spaces, cmd, json, out).await?,
+        SpacesCmd::Service(cmd) => boxed(|| run_service(&spaces, cmd, json, out)).await?,
         SpacesCmd::Add {
             url,
             token,
@@ -1276,9 +1306,10 @@ pub async fn run_spaces_sdk(
             service,
             host: _,
         } => {
-            let info = spaces
-                .add_with_service(url, token.filter(|t| !t.is_empty()), name, service)
-                .await?;
+            let info = boxed(|| {
+                spaces.add_with_service(url, token.filter(|t| !t.is_empty()), name, service)
+            })
+            .await?;
             if json {
                 line(out, space_json(&info).to_string());
             } else {
@@ -1299,18 +1330,21 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Rm { space, .. } => {
-            let info = spaces.resolve(space.clone()).await?;
+            let info = boxed(|| spaces.resolve(space.clone())).await?;
             // A Space cua created owns a sandbox (billed, for a cloud one):
             // forgetting it would leave that sandbox running with nothing
             // pointing at it.
             let local_exists = match info.id.strip_prefix("local:") {
-                Some(name) => cua.sandboxes().get(name.to_string()).await.is_ok(),
+                Some(name) => {
+                    let sandboxes = cua.sandboxes();
+                    still_exists(boxed(|| sandboxes.get(name.to_string())).await)?
+                }
                 None => false,
             };
             if let Some(e) = rm_refusal(&info.id, &info.cloud_delete, local_exists) {
                 return Err(e);
             }
-            spaces.remove(space).await?;
+            boxed(|| spaces.remove(space)).await?;
             if json {
                 line(
                     out,
@@ -1332,9 +1366,7 @@ pub async fn run_spaces_sdk(
             }
             let mut done = serde_json::json!({"space": space});
             if let Some(clipboard) = clipboard {
-                spaces
-                    .set_clipboard(space.clone(), clipboard.clone())
-                    .await?;
+                boxed(|| spaces.set_clipboard(space.clone(), clipboard.clone())).await?;
                 let clipboard = clipboard.trim().to_ascii_lowercase();
                 if !json {
                     line(out, format!("Set the clipboard of {space} to {clipboard}."));
@@ -1342,7 +1374,7 @@ pub async fn run_spaces_sdk(
                 done["clipboard"] = clipboard.into();
             }
             if let Some(volume) = volume {
-                spaces.set_volume(space.clone(), volume.clone()).await?;
+                boxed(|| spaces.set_volume(space.clone(), volume.clone())).await?;
                 let volume = volume.trim().to_ascii_lowercase();
                 if !json {
                     line(
@@ -1361,7 +1393,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Rename { space, name } => {
-            let info = spaces.rename(space.clone(), name.clone()).await?;
+            let info = boxed(|| spaces.rename(space.clone(), name.clone())).await?;
             if json {
                 line(
                     out,
@@ -1374,29 +1406,29 @@ pub async fn run_spaces_sdk(
         SpacesCmd::Share {
             space, who, role, ..
         } => {
-            let who = team_who(&who).await?;
+            let who = boxed(|| team_who(&who)).await?;
             if who.starts_with("team:") && !json {
-                eprintln!(
+                crate::errln!(
                     "Adding {space} to the team… (right after a Teams checkout this can take up to a minute while the plan is set up)"
                 );
             }
-            let s = spaces.space(space).await?;
-            print_shares(&s.share(who, Some(role)).await?, json, out);
+            let s = boxed(|| spaces.space(space)).await?;
+            print_shares(&boxed(|| s.share(who, Some(role))).await?, json, out);
         }
         SpacesCmd::Unshare { space, who, all } => {
-            let s = spaces.space(space).await?;
+            let s = boxed(|| spaces.space(space)).await?;
             let who = match who {
-                Some(w) if !all => Some(team_who(&w).await?),
+                Some(w) if !all => Some(boxed(|| team_who(&w)).await?),
                 _ => None,
             };
-            print_shares(&s.unshare(who).await?, json, out);
+            print_shares(&boxed(|| s.unshare(who)).await?, json, out);
         }
         SpacesCmd::Shares { space } => {
-            let s = spaces.space(space).await?;
-            print_shares(&s.shares().await?, json, out);
+            let s = boxed(|| spaces.space(space)).await?;
+            print_shares(&boxed(|| s.shares()).await?, json, out);
         }
         SpacesCmd::RelayRegister { space } => {
-            let r = spaces.relay_register(space).await?;
+            let r = boxed(|| spaces.relay_register(space)).await?;
             if json {
                 line(
                     out,
@@ -1417,7 +1449,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::RelayUnregister { space } => {
-            let gone = spaces.relay_unregister(space.clone()).await?;
+            let gone = boxed(|| spaces.relay_unregister(space.clone())).await?;
             if json {
                 line(
                     out,
@@ -1429,15 +1461,17 @@ pub async fn run_spaces_sdk(
                 line(out, format!("{space} was not on the relay."));
             }
         }
-        SpacesCmd::Stop { space } => power_line(spaces.stop(space).await?, json, out),
-        SpacesCmd::Suspend { space } => power_line(spaces.suspend(space).await?, json, out),
+        SpacesCmd::Stop { space } => power_line(boxed(|| spaces.stop(space)).await?, json, out),
+        SpacesCmd::Suspend { space } => {
+            power_line(boxed(|| spaces.suspend(space)).await?, json, out)
+        }
         SpacesCmd::Resize {
             space,
             cpus,
             memory_mb,
             disk_gb,
         } => {
-            let r = spaces.resize(space, cpus, memory_mb, disk_gb).await?;
+            let r = boxed(|| spaces.resize(space, cpus, memory_mb, disk_gb)).await?;
             if json {
                 line(
                     out,
@@ -1449,7 +1483,7 @@ pub async fn run_spaces_sdk(
                 line(out, r.message);
             }
         }
-        SpacesCmd::Start { space } => power_line(spaces.start(space).await?, json, out),
+        SpacesCmd::Start { space } => power_line(boxed(|| spaces.start(space)).await?, json, out),
         SpacesCmd::Prewarm {
             image,
             count,
@@ -1495,7 +1529,7 @@ pub async fn run_spaces_sdk(
                         "host": pl.host, "machine": pl.machine, "count": pl.count, "ready": pl.ready})).collect::<Vec<_>>()})
             };
             if list {
-                let all = spaces.prewarms().await?;
+                let all = boxed(|| spaces.prewarms()).await?;
                 if json {
                     line(
                         out,
@@ -1509,7 +1543,7 @@ pub async fn run_spaces_sdk(
                     }
                 }
             } else if let Some(id) = remove {
-                let removed = spaces.remove_prewarm(id.clone()).await?;
+                let removed = boxed(|| spaces.remove_prewarm(id.clone())).await?;
                 if json {
                     line(out, serde_json::json!({"removed": removed}).to_string());
                 } else if removed {
@@ -1525,8 +1559,8 @@ pub async fn run_spaces_sdk(
                             .map_err(|e| CuaError::InvalidArgument(format!("--ttl {t}: {e}")))
                     })
                     .transpose()?;
-                let p = spaces
-                    .prewarm(
+                let p = boxed(|| {
+                    spaces.prewarm(
                         image.unwrap_or_default(),
                         cua_sdk::PrewarmOptions {
                             count: Some(count),
@@ -1539,7 +1573,8 @@ pub async fn run_spaces_sdk(
                             region,
                         },
                     )
-                    .await?;
+                })
+                .await?;
                 if json {
                     line(out, row(&p).to_string());
                 } else {
@@ -1566,7 +1601,7 @@ pub async fn run_spaces_sdk(
                 let current = if clear {
                     cua_sdk::TreeBudgetLimits::default()
                 } else {
-                    let now = spaces.tree_budget(space.clone()).await?.set;
+                    let now = boxed(|| spaces.tree_budget(space.clone())).await?.set;
                     cua_sdk::TreeBudgetLimits {
                         max_spaces: max_spaces.or(now.max_spaces),
                         max_vcpus: cpus.or(now.max_vcpus),
@@ -1575,9 +1610,9 @@ pub async fn run_spaces_sdk(
                         usd_total: usd_total.or(now.usd_total),
                     }
                 };
-                spaces.set_tree_budget(space, current).await?
+                boxed(|| spaces.set_tree_budget(space, current)).await?
             } else {
-                spaces.tree_budget(space).await?
+                boxed(|| spaces.tree_budget(space)).await?
             };
             if json {
                 line(
@@ -1617,7 +1652,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Orphans => {
-            let list = spaces.orphans().await?;
+            let list = boxed(|| spaces.orphans()).await?;
             if json {
                 let rows: Vec<serde_json::Value> = list
                     .iter()
@@ -1642,7 +1677,7 @@ pub async fn run_spaces_sdk(
         }
         SpacesCmd::Children { space, state } => {
             let on = state == "on";
-            spaces.set_children(space.clone(), on).await?;
+            boxed(|| spaces.set_children(space.clone(), on)).await?;
             if json {
                 line(
                     out,
@@ -1674,7 +1709,7 @@ pub async fn run_spaces_sdk(
                 ));
             }
             let policy = cua_sdk::EgressPolicy { allow, deny };
-            spaces.set_egress(space.clone(), policy.clone()).await?;
+            boxed(|| spaces.set_egress(space.clone(), policy.clone())).await?;
             if json {
                 line(
                     out,
@@ -1698,7 +1733,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Cancel { space } => {
-            let o = spaces.cancel_create(space).await?;
+            let o = boxed(|| spaces.cancel_create(space)).await?;
             if json {
                 line(
                     out,
@@ -1710,7 +1745,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Gpus { on } => {
-            let all = spaces.gpu_support(on).await?;
+            let all = boxed(|| spaces.gpu_support(on)).await?;
             if json {
                 let rows: Vec<serde_json::Value> = all
                     .iter()
@@ -1841,7 +1876,7 @@ pub async fn run_spaces_sdk(
             // Durable Spaces are kept by the coordinator of your machines,
             // which the cua daemon of Cua Spaces runs: go through it.
             let spaces = if durable && cua.mode() == cua_sdk::CuaMode::Embedded {
-                cua_daemon::client::ensure_daemon()
+                boxed(cua_daemon::client::ensure_daemon)
                     .await
                     .map_err(|e| CuaError::Internal(format!("the cua daemon: {e}")))?;
                 cua_sdk::Cua::connect(None, None)?.spaces()
@@ -1881,8 +1916,8 @@ pub async fn run_spaces_sdk(
                 let many = (show && count > 1).then(|| many.clone());
                 async move {
                     let r = match listener {
-                        Some(l) => Box::pin(spaces.create_with_progress(options, l)).await,
-                        None => Box::pin(spaces.create(options)).await,
+                        Some(l) => boxed(|| spaces.create_with_progress(options, l)).await,
+                        None => boxed(|| spaces.create(options)).await,
                     };
                     if let Some(many) = many {
                         if let Ok(Some(info)) = r.as_ref().map(|c| c.space.as_ref()) {
@@ -1906,16 +1941,20 @@ pub async fn run_spaces_sdk(
                     // Ctrl-C: stop every create and remove what it made.
                     many.stop();
                     crate::util::clear_program_status();
-                    eprintln!("\nCancelling...");
-                    let mut messages = Vec::new();
-                    for n in 1..=count {
-                        let o = spaces.cancel_create(format!("cli:{run}:{n}")).await?;
-                        if o.state != "not_creating" {
-                            messages.push(o.message);
-                        }
-                    }
-                    // The creates end with `Cancelled` once cleaned up.
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(120), all).await;
+                    crate::errln!("\nCancelling...");
+                    let mut messages = cancel_creates(count, |n| {
+                        let (spaces, id) = (spaces.clone(), format!("cli:{run}:{n}"));
+                        async move { boxed(|| spaces.cancel_create(id)).await }
+                    })
+                    .await;
+                    // The creates end with `Cancelled` once cleaned up; one
+                    // that was ready before the Ctrl-C keeps its Space.
+                    let ended =
+                        tokio::time::timeout(std::time::Duration::from_secs(120), all).await;
+                    let ready = ended.unwrap_or_default().into_iter().flatten();
+                    messages.extend(ready.filter_map(|c| c.space).map(|s| {
+                        format!("{} was ready already and is still there: {}.", s.name, s.id)
+                    }));
                     let message = if messages.is_empty() {
                         "Cancelled.".to_string()
                     } else {
@@ -1962,7 +2001,7 @@ pub async fn run_spaces_sdk(
                             program_status(ProgramState::Error, None, &e.to_string());
                         }
                         if !json {
-                            eprintln!("cua: {e}");
+                            crate::errln!("cua: {e}");
                         }
                         // `code` is the SDK error's name (`HostCapacity`),
                         // for a script that branches on it.
@@ -2012,15 +2051,17 @@ pub async fn run_spaces_sdk(
                 .flatten();
             let message = match name {
                 Some(name) => {
-                    crate::runs::request(
-                        "pool",
-                        "durable_delete",
-                        serde_json::json!({"name": name}),
-                    )
+                    boxed(|| {
+                        crate::runs::request(
+                            "pool",
+                            "durable_delete",
+                            serde_json::json!({"name": name}),
+                        )
+                    })
                     .await?;
                     format!("Deleted the durable Space {name} (it is not created again).")
                 }
-                None => spaces.delete_tree(space.clone(), keep_children).await?,
+                None => boxed(|| spaces.delete_tree(space.clone(), keep_children)).await?,
             };
             if json {
                 line(
@@ -2124,10 +2165,10 @@ async fn sign_in_for_setup(flow: cua_auth::Flow, setup: bool) -> cua_host::Resul
     let unauth = |e: cua_auth::Error| cua_host::Error::Unauthenticated(e.to_string());
     let mut pending = auth::session().begin_login(flow).await.map_err(unauth)?;
     pending.return_to = Some(cua_auth::ReturnTo::Terminal);
-    eprintln!("Sign in to cua.ai to register this computer (the session is not stored here):");
-    eprintln!("  {}", pending.url);
+    crate::errln!("Sign in to cua.ai to register this computer (the session is not stored here):");
+    crate::errln!("  {}", pending.url);
     if let Some(code) = &pending.user_code {
-        eprintln!("Enter this code if prompted: {code}");
+        crate::errln!("Enter this code if prompted: {code}");
     }
     let creds = pending.complete().await.map_err(unauth)?;
     Ok(creds.access_token)
@@ -3187,7 +3228,7 @@ pub async fn run_host_to(
                      (cua config set runtime.linux_memory_gib N to change it)."
                 ));
                 if json {
-                    eprintln!("{note}");
+                    crate::errln!("{note}");
                 } else {
                     line(out, note);
                 }
@@ -3203,13 +3244,13 @@ pub async fn run_host_to(
             {
                 let l = format!("Local Network: {}", hint.instructions);
                 if json {
-                    eprintln!("{l}");
+                    crate::errln!("{l}");
                 } else {
                     line(out, l);
                 }
             }
             if allow_any_address && s.provide_spaces {
-                eprintln!(
+                crate::errln!(
                     "warning: --allow-any-address: host calls are accepted from any address; {}.",
                     cua_host::direct::PLAINTEXT_WARNING
                 );
@@ -3231,7 +3272,7 @@ pub async fn run_host_to(
                 ];
                 for l in lines {
                     if json {
-                        eprintln!("{l}");
+                        crate::errln!("{l}");
                     } else {
                         line(out, l);
                     }
@@ -3536,7 +3577,7 @@ async fn setup_unchanged(
             ),
         ),
         Ok(_) => {}
-        Err(e) => eprintln!("warning: could not move the host service to its own name: {e}"),
+        Err(e) => crate::errln!("warning: could not move the host service to its own name: {e}"),
     }
     let started = !state.is_up(want);
     let state = if started {
@@ -3605,16 +3646,16 @@ where
     let cua = match open().await {
         Ok(cua) => cua,
         Err(e) => {
-            eprintln!("Could not turn off the Spaces this computer provides: {e}");
+            crate::errln!("Could not turn off the Spaces this computer provides: {e}");
             return;
         }
     };
     for space in provided {
         let id = space.local_space;
         match tokio::time::timeout(UNINSTALL_STOP_WAIT, cua.spaces().stop(id.clone())).await {
-            Ok(Ok(_)) => eprintln!("Turned off {id}."),
-            Ok(Err(e)) => eprintln!("Could not turn off {id}: {e}"),
-            Err(_) => eprintln!("Timed out turning off {id}."),
+            Ok(Ok(_)) => crate::errln!("Turned off {id}."),
+            Ok(Err(e)) => crate::errln!("Could not turn off {id}: {e}"),
+            Err(_) => crate::errln!("Timed out turning off {id}."),
         }
     }
 }
@@ -3730,7 +3771,7 @@ async fn pair_codes(
                 )));
             }
             if !org.has("team_machines") {
-                eprintln!(
+                crate::errln!(
                     "Note: {} has no team computers on its plan yet (buy Teams at app.cua.ai); a plan bought a moment ago is waited for.",
                     org.label()
                 );
@@ -3855,7 +3896,7 @@ async fn pair_codes(
             std::time::Duration::from_secs(3),
             |_| {
                 if !said && !json {
-                    eprintln!(
+                    crate::errln!(
                         "{} (the team's plan is on its way)",
                         cua_host::spaces_api::FINISHING_SETUP
                     );
@@ -7496,6 +7537,48 @@ mod tests {
         assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "studio");
         assert_eq!(relay.machine(&id).unwrap().name, "studio");
     }
+
+    #[test]
+    fn a_failed_look_up_is_not_a_sandbox_that_is_gone() {
+        assert!(still_exists(Ok(())).unwrap());
+        assert!(!still_exists::<()>(Err(CuaError::NotFound("studio".into()))).unwrap());
+        for e in [
+            CuaError::Timeout("docker did not answer".into()),
+            CuaError::Internal("the cua daemon went away".into()),
+            CuaError::PermissionDenied("the state folder".into()),
+        ] {
+            assert!(still_exists::<()>(Err(e)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_cancels_every_create_even_when_one_cancel_fails() {
+        let asked = std::sync::Mutex::new(vec![]);
+        let said = cancel_creates(4, |n| {
+            asked.lock().unwrap().push(n);
+            async move {
+                let done = |state: &str, message: &str| cua_sdk::SpaceCancelOutcome {
+                    id: format!("local:{n}"),
+                    state: state.into(),
+                    message: message.into(),
+                };
+                match n {
+                    1 => Err(CuaError::Internal("no answer".into())),
+                    2 => Ok(done("cancelling", "Cancelling two.")),
+                    3 => Ok(done("not_creating", "Nothing to cancel.")),
+                    _ => Ok(done("cancelling", "Cancelling four.")),
+                }
+            }
+        })
+        .await;
+        assert_eq!(*asked.lock().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(
+            said[0].contains("Create 1 could not be cancelled"),
+            "{said:?}"
+        );
+        assert_eq!(said[1..], ["Cancelling two.", "Cancelling four."]);
+    }
 }
 
 /// `cua spaces ls` inside a Space: the Space's own children (and theirs),
@@ -7758,7 +7841,7 @@ pub async fn run_service(
                 .await?
                 .service_logs(name, Some(tail))
                 .await?;
-            let _ = out.write_all(text.as_bytes());
+            crate::util::write_log(out, text.as_bytes());
         }
         ServiceCmd::Start { space, name } => {
             one(spaces.space(space).await?.start_service(name).await?, out);

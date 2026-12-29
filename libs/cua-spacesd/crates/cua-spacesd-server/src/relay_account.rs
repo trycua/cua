@@ -139,32 +139,46 @@ impl HostPolicy {
         claims: &AssertionClaims,
         relay_owner: Option<&str>,
     ) -> Result<Access, String> {
+        self.access_of(
+            &claims.acct,
+            &claims.sub,
+            claims.email.as_deref(),
+            &claims.role,
+            relay_owner,
+        )
+    }
+
+    /// [`Self::authorize`] for the account `acct` (user id `sub`) to which
+    /// the relay gave `role`.
+    pub fn access_of(
+        &self,
+        acct: &str,
+        sub: &str,
+        email: Option<&str>,
+        role: &str,
+        relay_owner: Option<&str>,
+    ) -> Result<Access, String> {
         if !self.sharing {
             return Err("this computer stopped sharing".into());
         }
         let owner = self.owner.as_deref().or(relay_owner);
-        if owner.is_some_and(|o| o == claims.acct) {
+        if owner.is_some_and(|o| o == acct) {
             return Ok(Access::Full);
         }
-        let email = claims.email.as_deref().unwrap_or("");
+        let email = email.unwrap_or("");
         let listed = |list: &[String]| {
             list.iter().any(|a| {
-                a == &claims.acct
-                    || a == &claims.sub
-                    || (!email.is_empty() && a.eq_ignore_ascii_case(email))
+                a == acct || a == sub || (!email.is_empty() && a.eq_ignore_ascii_case(email))
             })
         };
         let trusted = self.trust_relay_allowlist && owner.is_some();
-        if listed(&self.viewers) || (trusted && claims.role == "viewer") {
+        if listed(&self.viewers) || (trusted && role == "viewer") {
             return Ok(Access::ViewOnly);
         }
-        if listed(&self.allow) || (trusted && claims.role == "shared") {
+        if listed(&self.allow) || (trusted && role == "shared") {
             return Ok(Access::Full);
         }
-        Err(format!(
-            "account {} is not allowed on this computer",
-            claims.acct
-        ))
+        Err(format!("account {acct} is not allowed on this computer"))
     }
 }
 
@@ -374,6 +388,18 @@ impl ExternalAuthenticator for RelayAssertionAuth {
         Ok(policy.shares.then_some(policy.shares_gateway).flatten())
     }
 
+    fn link_still_allowed(&self, caller: &crate::auth::RelayCaller) -> Result<bool, String> {
+        let policy = self.policy()?;
+        let access = policy.access_of(
+            &caller.account,
+            &caller.user,
+            caller.email.as_deref(),
+            &caller.relay_role,
+            self.link.owner().as_deref(),
+        );
+        Ok(policy.share_desktop && access == Ok(Access::Full))
+    }
+
     fn phone_refused(&self, caller: &crate::auth::RelayCaller, path: &str) {
         if let (Some(store), Some(phone)) = (&self.phone, &caller.phone) {
             store.note_refused(
@@ -452,7 +478,9 @@ impl ExternalAuthenticator for RelayAssertionAuth {
                     account: claims.acct.clone(),
                     email: claims.email.clone(),
                     name: claims.name.clone(),
+                    user: claims.sub.clone(),
                     role: if owner { "owner" } else { "shared" }.into(),
+                    relay_role: claims.role.clone(),
                     issued_at: claims.iat,
                     teams: claims.teams.clone(),
                     space: None,
@@ -506,7 +534,9 @@ fn thread_grant(
             account: claims.acct.clone(),
             email: claims.email.clone(),
             name: claims.name.clone(),
+            user: claims.sub.clone(),
             role: role.into(),
+            relay_role: claims.role.clone(),
             issued_at: claims.iat,
             teams: claims.teams.clone(),
             space: Some(space.to_owned()),
@@ -541,6 +571,7 @@ mod tests {
             space_role: None,
             dev: None,
             dcls: None,
+            auth_time: None,
         }
     }
 

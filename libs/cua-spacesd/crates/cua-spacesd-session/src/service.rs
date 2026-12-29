@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 #[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,8 +52,8 @@ use crate::{
 const ACTION_FRAME_WAIT: Duration = Duration::from_millis(250);
 const MAX_PENDING_RUNTIME_EVENTS: usize = 256;
 const MAX_PENDING_PROVIDER_ACTIONS: usize = 64;
-const MIN_WINDOW_DIMENSION_POINTS: u32 = 64;
-const MAX_WINDOW_DIMENSION_POINTS: u32 = 8_192;
+pub(crate) const MIN_WINDOW_DIMENSION_POINTS: u32 = 64;
+pub(crate) const MAX_WINDOW_DIMENSION_POINTS: u32 = 8_192;
 const MAX_CAPTURE_FPS: u16 = 240;
 const MAX_CAPTURE_DIMENSION: u32 = 8_192;
 const MIN_CAPTURE_BITRATE_KBPS: u32 = 250;
@@ -163,6 +163,26 @@ fn platform_clipboard_set_files(paths: &[PathBuf]) -> Result<u64, String> {
     Ok(u64::try_from(generation).unwrap_or_default())
 }
 
+/// Reads one copied file. One over the limit, which may be far larger than
+/// memory, is refused without being read whole.
+#[cfg(target_os = "macos")]
+fn read_clipboard_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_CLIPBOARD_FILE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| format!("clipboard file read failed: {error}"))?;
+    if bytes.len() > MAX_CLIPBOARD_FILE_BYTES {
+        return Err(format!(
+            "clipboard file exceeds {MAX_CLIPBOARD_FILE_BYTES} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
 #[cfg(target_os = "macos")]
 fn encode_clipboard_files(paths: &[PathBuf]) -> Result<(Vec<ClipboardFile>, Vec<u8>), String> {
     if paths.len() > MAX_CLIPBOARD_FILES {
@@ -182,13 +202,7 @@ fn encode_clipboard_files(paths: &[PathBuf]) -> Result<(Vec<ClipboardFile>, Vec<
             .and_then(|name| name.to_str())
             .filter(|name| safe_clipboard_filename(name))
             .ok_or_else(|| "clipboard file has an unsafe or non-UTF-8 name".to_owned())?;
-        let bytes =
-            std::fs::read(path).map_err(|error| format!("clipboard file read failed: {error}"))?;
-        if bytes.len() > MAX_CLIPBOARD_FILE_BYTES {
-            return Err(format!(
-                "clipboard file exceeds {MAX_CLIPBOARD_FILE_BYTES} bytes"
-            ));
-        }
+        let bytes = read_clipboard_file(path)?;
         total = total
             .checked_add(bytes.len())
             .ok_or_else(|| "clipboard file size overflow".to_owned())?;
@@ -453,6 +467,10 @@ impl ServerRuntime {
         let action_completions = provider_action_mailbox.clone();
         tokio::spawn(async move {
             while let Some(job) = provider_action_rx.recv().await {
+                // Its session closed while it waited for the ones before it.
+                if job.session_closed.load(Ordering::Acquire) {
+                    continue;
+                }
                 let outcome = actions
                     .perform(&job.target, job.invocation, job.policy)
                     .await;
@@ -515,6 +533,7 @@ struct ProviderActionJob {
     target: ProviderTargetId,
     invocation: ActionInvocation,
     policy: cua_media_protocol::SessionPolicy,
+    session_closed: Arc<AtomicBool>,
 }
 
 struct ProviderActionMailbox {
@@ -590,7 +609,13 @@ impl RuntimeMailbox {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.events.len() == MAX_PENDING_RUNTIME_EVENTS {
+            // A close is always kept: it comes once per target, and without it
+            // the session would hold its capture and its window for good.
+            let closes = matches!(
+                event.as_ref(),
+                SessionEvent::Lifecycle(RuntimeLifecycleEvent::Closed { .. })
+            );
+            if state.events.len() >= MAX_PENDING_RUNTIME_EVENTS && !closes {
                 state.overflowed = true;
             } else {
                 state.events.push_back(event);
@@ -753,13 +778,18 @@ struct ActiveSession {
     capture_format: PixelFormat,
     capture_generation: Arc<std::sync::Mutex<u64>>,
     codec_epoch_offset: u64,
+    /// Set when the session closes, so its queued actions do not run.
+    closed: Arc<AtomicBool>,
 }
 
 impl ActiveSession {
-    /// Retire the capture's sink before stopping it: a lease may still
+    /// Drops the session's queued actions and stops its capture.
+    ///
+    /// The capture's sink is retired before it stops: a lease may still
     /// deliver a callback after `stop`, and it must not publish for a
     /// closed session (#5376).
-    fn stop_capture(&self) {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         {
             let mut generation = self
                 .capture_generation
@@ -1058,7 +1088,7 @@ impl Connection {
         }
         for session_id in closed {
             if let Some(session) = self.sessions.remove(&session_id) {
-                session.stop_capture();
+                session.close();
                 self.release_geometry_owner(&session.target.id, &session_id);
             }
             self.pending_action_correlations
@@ -1564,6 +1594,7 @@ impl Connection {
                 capture_format: format,
                 capture_generation,
                 codec_epoch_offset: 0,
+                closed: Arc::new(AtomicBool::new(false)),
             },
         );
         Ok(ServerMessage::SessionOpened(opened))
@@ -1581,7 +1612,7 @@ impl Connection {
             )
         })?;
         let target = session.target.id.clone();
-        session.stop_capture();
+        session.close();
         self.release_geometry_owner(&target, session_id);
         self.hub.forget_target(&target);
         self.pending_action_correlations
@@ -1908,6 +1939,7 @@ impl Connection {
         let policy = session.opened.policy;
         let capabilities = session.opened.action_capabilities.clone();
         let latest_snapshot = session.latest_snapshot;
+        let session_closed = session.closed.clone();
         let coordinate_space = self
             .hub
             .target_snapshot(&target)
@@ -1990,6 +2022,7 @@ impl Connection {
                 target: target.clone(),
                 invocation,
                 policy,
+                session_closed,
             })
             .is_err()
         {
@@ -2195,7 +2228,7 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let sessions = self.sessions.drain().collect::<Vec<_>>();
         for (session_id, session) in sessions {
-            session.stop_capture();
+            session.close();
             self.release_geometry_owner(&session.target.id, &session_id);
         }
         self.hub.unsubscribe(self.subscriber_id);
@@ -2750,6 +2783,20 @@ mod tests {
                 payload,
             }] if media_type == "application/x-apple-icns" && payload.as_ref() == [1, 2, 3, 4]
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copied_file_over_the_limit_is_not_read_whole() {
+        let name = format!("cua-clipboard-{}.img", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Sparse, and more than any machine could load.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(1 << 54).unwrap();
+        let result = encode_clipboard_files(std::slice::from_ref(&path));
+        std::fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
     }
 
     #[tokio::test]
@@ -3833,5 +3880,96 @@ mod tests {
         assert!(overflowed);
         assert!(replaced.is_empty());
         assert_eq!(items.len(), MAX_PENDING_RUNTIME_EVENTS);
+    }
+
+    async fn queue_actions(connection: &mut Connection, session_id: &WindowSessionId) {
+        for id in 0..5 {
+            connection
+                .handle(ClientMessage::Action(ActionRequest {
+                    action_id: format!("action-{id}"),
+                    session_id: session_id.clone(),
+                    tool: "type_text".into(),
+                    arguments: cua_media_protocol::Value::Object(Default::default()),
+                    basis: ActionBasis::None,
+                }))
+                .await;
+        }
+        // Let the first one start.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn actions_still_queued_when_their_session_closes_do_not_run() {
+        let provider = Arc::new(MockProvider::new());
+        provider.perform_delay_ms.store(100, Ordering::Release);
+        let mut connection = runtime(provider.clone()).connect();
+        hello(&mut connection).await;
+        let session_id = open(&mut connection, SessionPolicy::BackgroundOnly).await;
+        queue_actions(&mut connection, &session_id).await;
+        connection
+            .handle(ClientMessage::CloseSession { session_id })
+            .await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(provider.perform_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn actions_still_queued_when_the_connection_drops_do_not_run() {
+        let provider = Arc::new(MockProvider::new());
+        provider.perform_delay_ms.store(100, Ordering::Release);
+        let mut connection = runtime(provider.clone()).connect();
+        hello(&mut connection).await;
+        let session_id = open(&mut connection, SessionPolicy::BackgroundOnly).await;
+        queue_actions(&mut connection, &session_id).await;
+        drop(connection);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(provider.perform_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_window_that_closes_behind_a_full_backlog_ends_its_session() {
+        let provider = Arc::new(MockProvider::new());
+        let mut connection = runtime(provider.clone()).connect();
+        hello(&mut connection).await;
+        open(&mut connection, SessionPolicy::BackgroundOnly).await;
+        let sink = provider
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .clone();
+        for title in 0..=MAX_PENDING_RUNTIME_EVENTS {
+            sink.on_event(CaptureEvent::TitleChanged(format!("title {title}")));
+        }
+        sink.on_event(CaptureEvent::Closed);
+        // The hub delivers from its own thread: wait for the last event.
+        for _ in 0..200 {
+            let delivered = {
+                let state = connection
+                    .runtime_mailbox
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.overflowed
+                    && state.events.back().is_some_and(|event| {
+                        matches!(
+                            event.as_ref(),
+                            SessionEvent::Lifecycle(RuntimeLifecycleEvent::Closed { .. })
+                        )
+                    })
+            };
+            if delivered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let packets = connection.drain_outbound();
+        assert!(packets.iter().any(|packet| matches!(
+            packet,
+            OutboundPacket::Control(ServerMessage::Lifecycle {
+                event: WindowLifecycleEvent::Closed,
+                ..
+            })
+        )));
+        assert!(connection.sessions.is_empty());
     }
 }

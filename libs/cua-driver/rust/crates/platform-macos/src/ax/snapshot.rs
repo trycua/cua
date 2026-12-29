@@ -48,8 +48,9 @@ pub struct RetainedElement(Option<Ax>, Option<ObservedIdentity>);
 
 /// A live read for one admission. Re-read after activation or a structural
 /// notification. Neither the frame nor advertised actions identify a token.
-pub(crate) struct ClickTarget<'a> {
-    pub identity: &'a ObservedIdentity,
+#[derive(Clone)]
+pub(crate) struct ClickTarget {
+    pub identity: ObservedIdentity,
     pub frame: Option<[f64; 4]>,
     pub actions: Vec<String>,
     /// Whether `actions` came from a confirmed action-names read (including an
@@ -75,14 +76,14 @@ impl RetainedElement {
         self.checked_attributes().is_some()
     }
 
-    pub(crate) fn click_target(&self) -> Option<ClickTarget<'_>> {
+    pub(crate) fn click_target(&self) -> Option<ClickTarget> {
         let epoch = cua_driver_core::desktop_state::desktop().snapshot().epoch;
         let attrs = self.checked_attributes()?;
         let raw_actions = unsafe { copy_action_names_checked(**self.0.as_ref()?) };
         let actions_confirmed =
             super::actions::read_is_confirmed(raw_actions.as_deref().map_err(|&error| error));
         Some(ClickTarget {
-            identity: self.1.as_ref()?,
+            identity: self.1.clone()?,
             frame: unsafe { attrs.screen_rect() },
             actions: raw_actions.unwrap_or_default(),
             actions_confirmed,

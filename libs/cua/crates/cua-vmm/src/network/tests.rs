@@ -845,6 +845,33 @@ fn names_go_to_the_gateway_and_are_refused_by_the_host_firewall() {
     );
 }
 
+/// A name under a wildcard is part of it, whichever side has the wildcard.
+#[test]
+fn an_intersection_reads_wildcard_names() {
+    use NetworkPreset::{Internet, None};
+    let allowed = |child: &NetworkSettings, parent: &NetworkSettings| {
+        let both = child.intersect(parent);
+        assert!(both.validate().is_ok(), "{both:?}");
+        both.custom.split_domains().1.allow
+    };
+    let wide = custom(None, &["*.example.com"], &[]);
+    let one = custom(None, &["API.example.com."], &[]);
+    assert_eq!(allowed(&one, &wide), ["api.example.com"]);
+    assert_eq!(allowed(&wide, &one), ["api.example.com"]);
+    let under = custom(None, &["*.eu.example.com"], &[]);
+    assert_eq!(allowed(&under, &wide), ["*.eu.example.com"]);
+    // Neither the domain itself nor one that only ends alike.
+    for name in ["example.com", "badexample.com", "example.com.test.org"] {
+        let child = custom(None, &[name], &[]);
+        assert!(allowed(&child, &wide).is_empty(), "{name}");
+    }
+    // A name the parent blocks with a wildcard is not kept as allowed.
+    let blocks = custom(Internet, &[], &["*.example.com"]);
+    assert!(allowed(&one, &blocks).is_empty());
+    let other = custom(None, &["example.org"], &[]);
+    assert_eq!(allowed(&other, &blocks), ["example.org"]);
+}
+
 /// A tree on its own network: the parent at .2, two siblings at .3 and .4.
 fn tree_ctx() -> NetworkContext {
     NetworkContext {
@@ -1366,5 +1393,20 @@ fn a_host_alias_inside_another_trees_subnet_still_opens_its_localhost_ports() {
     assert!(!r.allows_port(ip("10.230.0.1"), Proto::Tcp, 3200));
     for other in ["10.230.0.2", "10.230.0.77"] {
         assert!(!r.allows_port(ip(other), Proto::Tcp, 8080), "{other}");
+    }
+}
+
+#[test]
+fn a_mistyped_exit_does_not_show_its_password() {
+    for exit in [
+        "socks5://me:s3cret@proxy",
+        "socks5://me:s3cret@proxy:0",
+        "socks5://me:s3@cret@proxy:x",
+        "socks4://me:s3cret@proxy:1080",
+        "me:s3cret@proxy:1080",
+    ] {
+        let e = EgressVia::parse(exit).unwrap_err().to_string();
+        assert!(!e.contains("s3") && !e.contains("cret"), "{e}");
+        assert!(e.contains("***@proxy"), "{e}");
     }
 }

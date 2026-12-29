@@ -978,3 +978,57 @@ async fn custom_host_tags_apply_only_to_instance_and_volume() {
         }
     }
 }
+
+/// EC2 may answer a listing in pages, the first of them empty: what is on a
+/// later one is ours too, or a sweep and a failed create would forget it.
+#[tokio::test]
+async fn a_listing_reads_every_page() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    put(&s, "i-mine", model::tags("me", "s", "c", 0));
+    let tags = model::tags("me", "", "", 0);
+    {
+        let mut a = s.lock().unwrap();
+        a.groups.insert(
+            "sg-mine".into(),
+            ("cua".into(), "vpc-mine".into(), tags.clone()),
+        );
+        let mut vpc = tags;
+        vpc.insert(model::tag::GROUP.into(), "sandbox-vpc".into());
+        a.vpcs
+            .insert("vpc-mine".into(), ("10.77.0.0/16".into(), false, vpc));
+        a.paged = true;
+    }
+    let listed = aws.list_owned(&conn(), "me").await.unwrap();
+    let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["i-mine", "sg-mine", "vpc-mine"]);
+}
+
+/// EC2 answers "not found" for a few seconds after a create: a delete then
+/// says so instead of calling a starting machine deleted.
+#[tokio::test]
+async fn a_new_instance_ec2_does_not_show_yet_is_not_gone() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let new = Resource {
+        provider: "aws".into(),
+        id: "i-new".into(),
+        resource_type: "instance".into(),
+        created: model::now(),
+        ..Default::default()
+    };
+    let e = aws.delete(&conn(), &new, "me").await.unwrap_err();
+    assert!(e.to_string().contains("does not show i-new yet"), "{e}");
+    assert!(aws.describe(&conn(), &new).await.is_err());
+    // Once it shows, it is deleted.
+    put(&s, "i-new", model::tags("me", "s", "c", 0));
+    aws.delete(&conn(), &new, "me").await.unwrap();
+    assert_eq!(s.lock().unwrap().instances["i-new"].0, "terminated");
+    // An old one EC2 does not know is gone.
+    let old = Resource {
+        id: "i-old".into(),
+        created: model::now() - 3600,
+        ..new
+    };
+    aws.delete(&conn(), &old, "me").await.unwrap();
+}

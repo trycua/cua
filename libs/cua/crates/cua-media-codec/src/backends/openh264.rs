@@ -229,6 +229,7 @@ impl VideoEncoder for OpenH264Encoder {
 
     fn encode(&mut self, frame: &VideoFrame<'_>) -> Result<Vec<AccessUnit>> {
         let started = Instant::now();
+        frame.validate()?;
         if frame.width != self.config.width || frame.height != self.config.height {
             let mut next = self.config.clone();
             next.width = frame.width;
@@ -240,18 +241,26 @@ impl VideoEncoder for OpenH264Encoder {
         let slices = match frame.data {
             FrameData::Bgra { data, stride } => {
                 convert::bgra_to_i420_into(w, h, data, stride, &mut self.scratch);
-                let cw = self.scratch.chroma_width();
-                YUVSlices::new(
-                    (&self.scratch.y, &self.scratch.u, &self.scratch.v),
-                    (w as usize, h as usize),
-                    (w as usize, cw, cw),
-                )
+                tight_slices(&self.scratch)
             }
-            FrameData::I420 { y, u, v, strides } => YUVSlices::new(
-                (y, u, v),
-                (w as usize, h as usize),
-                (strides[0], strides[1], strides[2]),
-            ),
+            FrameData::I420 { y, u, v, strides } => {
+                // `YUVSlices` takes planes of exactly `stride * rows` bytes:
+                // cut longer ones, copy those whose last row has no padding.
+                let rows = h as usize;
+                match (
+                    y.get(..strides[0] * rows),
+                    u.get(..strides[1] * (rows / 2)),
+                    v.get(..strides[2] * (rows / 2)),
+                ) {
+                    (Some(y), Some(u), Some(v)) => {
+                        YUVSlices::new((y, u, v), (w as usize, rows), strides.into())
+                    }
+                    _ => {
+                        owned = convert::i420_compact(w, h, y, u, v, strides);
+                        tight_slices(&owned)
+                    }
+                }
+            }
             FrameData::Nv12 {
                 y,
                 y_stride,
@@ -259,12 +268,7 @@ impl VideoEncoder for OpenH264Encoder {
                 uv_stride,
             } => {
                 owned = convert::nv12_to_i420(w, h, y, y_stride, uv, uv_stride);
-                let cw = owned.chroma_width();
-                YUVSlices::new(
-                    (&owned.y, &owned.u, &owned.v),
-                    (w as usize, h as usize),
-                    (w as usize, cw, cw),
-                )
+                tight_slices(&owned)
             }
             #[allow(unreachable_patterns)]
             _ => {
@@ -273,7 +277,7 @@ impl VideoEncoder for OpenH264Encoder {
                 ))
             }
         };
-        if std::mem::take(&mut self.epoch.force_keyframe) {
+        if self.epoch.force_keyframe {
             self.inner.force_intra_frame();
         }
         let ts = openh264::Timestamp::from_millis(frame.pts_us / 1000);
@@ -290,7 +294,7 @@ impl VideoEncoder for OpenH264Encoder {
             return Ok(Vec::new());
         }
         let keyframe = matches!(frame_type, FrameType::IDR);
-        Ok(vec![AccessUnit {
+        let units = vec![AccessUnit {
             data,
             codec: VideoCodec::H264,
             keyframe,
@@ -300,8 +304,19 @@ impl VideoEncoder for OpenH264Encoder {
             height: h,
             encode_duration_us: u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX),
             backend: BACKEND,
-        }])
+        }];
+        self.epoch.emitted(&units);
+        Ok(units)
     }
+}
+
+fn tight_slices(buf: &convert::I420Buffer) -> YUVSlices<'_> {
+    let (w, cw) = (buf.width as usize, buf.chroma_width());
+    YUVSlices::new(
+        (&buf.y, &buf.u, &buf.v),
+        (w, buf.height as usize),
+        (w, cw, cw),
+    )
 }
 
 /// OpenH264 decoder.

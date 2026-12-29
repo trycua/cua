@@ -10,8 +10,10 @@
 //!   reads host apps through the `cua-teleport` providers and delivers over
 //!   the daemon's already authenticated spacesd channel
 //!   (`TeleportService.ImportSession` with a TTL, and `WipeImport` on
-//!   release). It resolves a target Space name to its immutable id so a grant
-//!   binds to the id, not the name (red-team F1).
+//!   release). It resolves a target Space name to its instance id
+//!   ([`cua_spaces::instance`]) so a grant binds to that one Space, not to
+//!   its name or address (red-team F1).
+//! - [`KeyvaultRetirement`] closes what is bound to a Space that ends.
 //! - [`Keyvault`] holds the [`Broker`] and serves `$CUA_HOME/keyvault.sock`
 //!   for external first-party clients (the SDK and the CLI).
 //! - [`McpSessionBroker`] adapts the in-process broker to the
@@ -23,20 +25,24 @@
 //! Nothing here mints its own approval or ever returns raw secret values.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use crate::daemon::site_login::{SpaceDriver, fill_with_driver};
 use crate::teleport::{AppSessions, TeleportScope};
 use base64::Engine as _;
 use cua_keyvault::broker::{
-    AccessRequest, Backend, Broker, BrokerConfig, Captured, CookieFilter, DeliveryOutcome,
-    DomainInventory, ImportSpec, Inventory, LoginFill, LoginFilled, PasswordImportSpec, Readiness,
-    Selector, TeleportRequest, TeleportStage, UserPresence,
+    AccessRequest, Backend, Broker, BrokerConfig, Captured, CookieFilter, DeliveryOptions,
+    DeliveryOutcome, DomainInventory, ImportSpec, Inventory, LoginFill, LoginFilled,
+    PasswordImportSpec, Readiness, Selector, Target, TargetEnd, TeleportRequest, TeleportStage,
+    UserPresence,
 };
 use cua_keyvault::caller::{CallerIdentity, Signing};
 use cua_keyvault::model::{ItemKind, LoginRecord, PayloadEntry};
 use cua_keyvault::record::{self, CookieRecord, ExportOptions};
 use cua_keyvault::{Error as KvError, Result as KvResult};
-use cua_spaces::Spaces;
+use cua_machine_seal::PinStore;
+use cua_spaces::instance::{SpaceEnd, SpaceRetirement};
+use cua_spaces::{SpaceId, Spaces};
 use cua_spacesd_client::pb;
 use cua_teleport::bundle::{BundleReader, BundleWriter};
 use cua_teleport::{BundleSource, SendOptions, TransferScope};
@@ -87,6 +93,22 @@ pub struct DaemonBackend {
     /// Builds the providers for a capture of a named browser profile
     /// (`--profile "Profile 1"`); tests swap in hermetic ones.
     profiled: ProfiledSessions,
+    /// The sealed-delivery key of each Space a sign-in went to, by
+    /// [`pin_name`]. Opened on first use and kept, so two sign-ins never
+    /// overwrite each other's pin.
+    seal_pins: Mutex<Option<Arc<PinStore>>>,
+}
+
+/// What a Space's sealing key is pinned under. A Space in this computer's own
+/// records goes by its instance id: its name is free again once it is deleted,
+/// whichever program does that. Any other goes by its id, never by its
+/// instance id: that one ends when the relay stops listing the Space, so a
+/// relay could list it again with a key of its own and have that trusted.
+fn pin_name(space: &SpaceId, instance: Option<&str>) -> Option<String> {
+    match space {
+        SpaceId::Local { .. } => instance.map(|i| format!("local-instance:{i}")),
+        _ => Some(space.to_string()),
+    }
 }
 
 /// Providers acting on a host with one browser profile selected.
@@ -109,7 +131,21 @@ impl DaemonBackend {
                     ),
                 )
             }),
+            seal_pins: Mutex::new(None),
         }
+    }
+
+    /// The pinned keys. Without them a changed key would go unnoticed, so a
+    /// store that cannot be read refuses the sign-in.
+    fn seal_pins(&self) -> KvResult<Arc<PinStore>> {
+        let mut slot = self.seal_pins.lock().expect("seal pins");
+        if let Some(pins) = slot.as_ref() {
+            return Ok(pins.clone());
+        }
+        let path = self.spaces.home_dir().join("site-login-seal-pins");
+        let pins =
+            PinStore::open(path).map_err(|e| backend_err("read the pinned Space keys", e))?;
+        Ok(slot.insert(Arc::new(pins)).clone())
     }
 
     /// Uses `build` for the providers of a named browser profile instead of
@@ -156,21 +192,22 @@ impl DaemonBackend {
             .with_profile(profile)
     }
 
-    /// The immutable id a target name resolves to right now (sync: the
-    /// registry read needs no network). Returns the canonical Space id, which
-    /// a rename cannot forge.
-    fn immutable_id(&self, name: &str) -> KvResult<String> {
+    /// The Space a target name is right now (sync: the registry read needs
+    /// no network). Its id is still only a name or an address: what a grant
+    /// is bound to is [`Self::instance_id`].
+    fn space_id(&self, name: &str) -> KvResult<SpaceId> {
+        let parse = |id: &str| SpaceId::parse(id).map_err(|e| backend_err("read Space id", e));
         let list = self
             .spaces
             .list()
             .map_err(|e| backend_err("list Spaces", e))?;
-        // An exact canonical-id match wins (already the immutable id).
+        // An exact canonical-id match wins.
         if let Some(s) = list.iter().find(|s| s.id == name) {
-            return Ok(s.id.clone());
+            return parse(&s.id);
         }
         let mut by_name = list.iter().filter(|s| s.name == name);
         match (by_name.next(), by_name.next()) {
-            (Some(one), None) => Ok(one.id.clone()),
+            (Some(one), None) => parse(&one.id),
             (None, _) => Err(KvError::NotFound(format!("Space {name:?}"))),
             (Some(_), Some(_)) => Err(KvError::Invalid(format!(
                 "the Space name {name:?} is ambiguous; use its id"
@@ -178,29 +215,50 @@ impl DaemonBackend {
         }
     }
 
-    /// Connects to a target Space, verifying its immutable id still matches
-    /// the pin (defense in depth for F1: the broker already checks the id it
-    /// resolved at approval, and delivery re-verifies here).
-    async fn open_target(&self, name: &str) -> KvResult<cua_spaces::Space> {
-        let pinned = self.immutable_id(name)?;
-        let space = self
-            .spaces
-            .space(name)
-            .await
-            .map_err(|e| backend_err("open Space", e))?;
-        if space.id().to_string() != pinned {
-            return Err(KvError::Forbidden(format!(
-                "target {name:?} now resolves to a different Space; refusing (rebinding)"
-            )));
-        }
+    /// The Space's instance id: random, and never another Space's. There is
+    /// no fallback to its name or address.
+    fn instance_id(&self, id: &SpaceId) -> KvResult<String> {
+        self.spaces.instance_id(id).map_err(|e| match e {
+            cua_spaces::Error::NotFound(s) => KvError::NotFound(format!("Space {s:?}")),
+            e => backend_err("identify the Space", e),
+        })
+    }
+
+    /// Connects to the Space `target` was authorized for. Its name is
+    /// resolved again, before and after connecting: a Space deleted and made
+    /// again (or added again at its address) meanwhile is refused.
+    async fn open_target(&self, target: &Target) -> KvResult<cua_spaces::Space> {
+        let id = self.space_id(&target.name)?;
+        self.expect_instance(&id, target)?;
+        let space = self.connect(&id).await?;
+        self.expect_instance(&id, target)?;
         Ok(space)
+    }
+
+    fn expect_instance(&self, id: &SpaceId, target: &Target) -> KvResult<()> {
+        if self.instance_id(id)? == target.id {
+            return Ok(());
+        }
+        Err(KvError::Forbidden(format!(
+            "target {:?} now is a different Space; refusing (rebinding)",
+            target.name
+        )))
+    }
+
+    async fn connect(&self, id: &SpaceId) -> KvResult<cua_spaces::Space> {
+        self.spaces
+            .space(&id.to_string())
+            .await
+            .map_err(|e| backend_err("open Space", e))
     }
 
     /// Exports `app`'s selection into vault payload entries: `override_paths`
     /// exactly (any provider, e.g. a direct teleport's own consent-screen
     /// selection routed through [`Backend::capture`] via
-    /// [`cua_keyvault::broker::ImportSpec::paths`]) when given, else the
-    /// existing login-only default. The provider filters at the source;
+    /// [`cua_keyvault::broker::ImportSpec::paths`]) when given (an empty one
+    /// exports nothing), else the login-only default. An app that marks
+    /// nothing as its default is refused: what it offers beyond that is the
+    /// user's to pick, item by item. The provider filters at the source;
     /// values never leave sealed form.
     fn export_entries(
         &self,
@@ -221,25 +279,26 @@ impl DaemonBackend {
         let manifest = sessions
             .manifest(app, TeleportScope::Full)
             .map_err(|e| backend_err("read manifest", e))?;
-        let paths: Vec<String> = if let Some(p) = override_paths {
-            p.to_vec()
-        } else {
+        let paths: Vec<String> = match override_paths {
+            Some([]) => {
+                let scope = scope_str(TransferScope::FullProfile).to_string();
+                return Ok((scope, manifest.display_name, vec![]));
+            }
+            Some(p) => p.to_vec(),
             // The smallest teleport that still leaves an in-Space agent signed
             // in; never the whole profile by default (design 5.7).
-            let mut paths: Vec<String> = manifest
+            None => manifest
                 .login_only_selection()
                 .into_iter()
                 .map(|i| i.relative_path)
-                .collect();
-            if paths.is_empty() {
-                paths = manifest
-                    .items
-                    .iter()
-                    .map(|i| i.relative_path.clone())
-                    .collect();
-            }
-            paths
+                .collect(),
         };
+        if paths.is_empty() {
+            return Err(KvError::Invalid(format!(
+                "{} marks nothing to import by default; pick the items to import",
+                manifest.display_name
+            )));
+        }
         let approval = manifest
             .approving("vault-import", &paths, true)
             .map_err(|e| backend_err("mint approval", e))?;
@@ -478,7 +537,13 @@ fn in_sites(domain: &str, sites: &[String]) -> bool {
 #[async_trait::async_trait]
 impl Backend for DaemonBackend {
     fn resolve_target(&self, name: &str) -> KvResult<String> {
-        self.immutable_id(name)
+        self.instance_id(&self.space_id(name)?)
+    }
+
+    fn provider_id(&self, app: &str) -> String {
+        self.sessions
+            .provider_id(app)
+            .unwrap_or_else(|| app.to_string())
     }
 
     fn favicons(
@@ -751,14 +816,14 @@ impl Backend for DaemonBackend {
             // re-encrypts them under its own.
             if spec.passwords && spec.confirm_passwords {
                 // The review's choice of passwords, else those of the
-                // chosen sites.
-                let sites: Vec<String> = spec
-                    .password_domains
-                    .clone()
-                    .or_else(|| spec.domains.clone())
-                    .unwrap_or_default();
-                for l in self.site_logins_for(&spec.app, spec.profile.clone(), &sites)? {
-                    keep(&mut out, &display, &scope, record::password_record(&l)?);
+                // chosen sites. A choice of no site reads none: to the
+                // reader an empty list is every site.
+                let sites = spec.password_domains.as_ref().or(spec.domains.as_ref());
+                if sites.is_none_or(|s| !s.is_empty()) {
+                    let sites = sites.map(Vec::as_slice).unwrap_or_default();
+                    for l in self.site_logins_for(&spec.app, spec.profile.clone(), sites)? {
+                        keep(&mut out, &display, &scope, record::password_record(&l)?);
+                    }
                 }
             }
             for n in exported.records {
@@ -811,64 +876,69 @@ impl Backend for DaemonBackend {
         Ok(out)
     }
 
-    async fn fill_login(&self, target: &str, fill: &LoginFill) -> KvResult<LoginFilled> {
+    async fn fill_login(&self, target: &Target, fill: &LoginFill) -> KvResult<LoginFilled> {
         let space = self.open_target(target).await?;
-        crate::daemon::site_login::fill_with_driver(&space, fill).await
+        let driver = SpaceDriver {
+            space: &space,
+            pin: pin_name(space.id(), Some(&target.id))
+                .ok_or_else(|| KvError::Backend("the Space has no id to pin".into()))?,
+            pins: self.seal_pins()?,
+        };
+        fill_with_driver(&driver, fill).await
+    }
+
+    fn space_removed(&self, space: &str, instance: Option<&str>) {
+        let Some(name) = SpaceId::parse(space)
+            .ok()
+            .and_then(|id| pin_name(&id, instance))
+        else {
+            return;
+        };
+        let done = self
+            .seal_pins()
+            .and_then(|pins| pins.unpin(&name).map_err(|e| backend_err("unpin", e)));
+        if let Err(e) = done {
+            tracing::warn!(space, error = %e, "keyvault: a removed Space's sealing key is still pinned");
+        }
     }
 
     async fn deliver(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
         expires_ms: u64,
     ) -> KvResult<DeliveryOutcome> {
-        self.deliver_with_progress(
+        self.deliver_with_options(
             target,
             provider_id,
             scope,
             entries,
             expires_ms,
             Arc::new(|_| {}),
+            false,
+            DeliveryOptions::default(),
         )
         .await
     }
 
     /// Packs, uploads (with bytes) and imports, telling `stage` each step.
-    async fn deliver_with_progress(
-        &self,
-        target: &str,
-        provider_id: &str,
-        scope: &str,
-        entries: Vec<PayloadEntry>,
-        expires_ms: u64,
-        stage: cua_keyvault::broker::StageSink,
-    ) -> KvResult<DeliveryOutcome> {
-        self.deliver_launching(
-            target,
-            provider_id,
-            scope,
-            entries,
-            expires_ms,
-            stage,
-            false,
-        )
-        .await
-    }
-
-    /// [`Self::deliver_with_progress`], with the receiver launching the app
-    /// afterwards (`launch`) and reporting whether it did.
+    /// The receiver launches the app afterwards (`launch`) and reports
+    /// whether it did. `options` reach the upload as the user chose them: it
+    /// seals to the Space when it can, and refuses an unsealed relay
+    /// delivery the user did not accept.
     #[allow(clippy::too_many_arguments)]
-    async fn deliver_launching(
+    async fn deliver_with_options(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
         expires_ms: u64,
         stage: cua_keyvault::broker::StageSink,
         launch: bool,
+        options: DeliveryOptions,
     ) -> KvResult<DeliveryOutcome> {
         let space = self.open_target(target).await?;
         stage(TeleportStage::Packing);
@@ -914,6 +984,8 @@ impl Backend for DaemonBackend {
             &sha,
             &SendOptions {
                 launch_after: launch,
+                close_running_app: options.close_running_app,
+                relay_plaintext_ack: options.relay_plaintext_ack,
                 expires_at_ms: expires_ms,
                 // Every delivery through here was authorized by the broker.
                 broker_grant: Some("keyvault".into()),
@@ -931,11 +1003,30 @@ impl Backend for DaemonBackend {
         })
     }
 
-    async fn wipe(&self, target: &str, import_id: &str) -> KvResult<Vec<String>> {
+    async fn wipe(
+        &self,
+        target: &str,
+        target_id: Option<&str>,
+        import_id: &str,
+    ) -> KvResult<Vec<String>> {
         // A Space that no longer exists, or one that no longer knows the
         // import, holds nothing to wipe: report that as NotFound so the
         // broker can finish deleting the item (see `wipe_where`).
-        let space = self.open_target(target).await?;
+        let id = match target_id {
+            Some(instance) => self
+                .spaces
+                .space_of_instance(instance)
+                .ok_or_else(|| KvError::NotFound(format!("Space {target:?}")))?,
+            None => self.space_id(target)?,
+        };
+        let space = self.connect(&id).await?;
+        // Checked again, as `open_target` does: another Space may have taken
+        // the name or address meanwhile, and this copy is not in it.
+        if let Some(instance) = target_id
+            && self.instance_id(&id)? != instance
+        {
+            return Err(KvError::NotFound(format!("Space {target:?}")));
+        }
         let resp = space
             .spacesd()
             .map_err(|e| backend_err("spacesd channel", e))?
@@ -965,6 +1056,30 @@ impl Backend for DaemonBackend {
             caller = %pending.caller_display,
             "keyvault: a consent request is waiting for the user"
         );
+    }
+}
+
+/// Closes the Keyvault state of a Space that ends: its grants and unattended
+/// rules stop and its deliveries are closed.
+pub struct KeyvaultRetirement(pub Arc<Broker>);
+
+#[async_trait::async_trait]
+impl SpaceRetirement for KeyvaultRetirement {
+    async fn retire(&self, space: &str, instance: &str, end: SpaceEnd) {
+        let target = Target {
+            name: space.to_string(),
+            id: instance.to_string(),
+        };
+        let end = match end {
+            SpaceEnd::Deleted => TargetEnd::Deleted,
+            SpaceEnd::Forgotten => TargetEnd::Forgotten,
+            SpaceEnd::Unreachable => TargetEnd::Unreachable,
+        };
+        self.0.retire_target(target, end).await;
+    }
+
+    fn removed(&self, space: &str, instance: Option<&str>) {
+        self.0.space_removed(space, instance);
     }
 }
 
@@ -1051,6 +1166,12 @@ impl Keyvault {
         Arc::new(McpSessionBroker {
             broker: self.broker.clone(),
         })
+    }
+
+    /// What closes the Keyvault state of a Space that ends
+    /// ([`Spaces::set_space_retirement`]).
+    pub fn retirement(&self) -> Arc<dyn SpaceRetirement> {
+        Arc::new(KeyvaultRetirement(self.broker.clone()))
     }
 
     /// The MCP `request_site_login` adapter (the same unverified caller, so
@@ -1394,7 +1515,7 @@ impl SessionBroker for McpSessionBroker {
                         &caller,
                         TeleportRequest {
                             token: Some(token),
-                            items: items.clone(),
+                            items,
                             target: target.into(),
                             include_passwords: false,
                             launch: false,
@@ -1415,7 +1536,7 @@ impl SessionBroker for McpSessionBroker {
                 Ok(SessionDelivery::Delivered {
                     app: app.into(),
                     target: target.into(),
-                    items,
+                    items: outcome.items,
                     imported,
                     import_ids,
                     expires_ms: outcome.expires_ms,
@@ -1513,11 +1634,6 @@ impl SiteLoginBroker for McpSiteLoginBroker {
                                 target_id: ask.browser.target_id.clone(),
                                 tab_id: ask.browser.tab_id.clone(),
                             },
-                            // Threaded through for S1's relay plaintext
-                            // gate (cua-spaces-ext/src/daemon/site_login.rs);
-                            // not otherwise touching this file (wt/chrome-kv
-                            // owns it).
-                            relay_plaintext_ack: ask.relay_plaintext_ack,
                         },
                     )
                     .await

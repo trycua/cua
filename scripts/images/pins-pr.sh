@@ -84,7 +84,11 @@ regenerate() {
     done
 }
 
-open_pr="$(gh pr list --head "$BRANCH" --base main --state open --json number -q '.[0].number // empty' 2>/dev/null || true)"
+# --head matches the branch name in any fork, so only a PR from this repository
+# counts: an outsider's images/pins must never be edited or closed as ours. A
+# failed lookup stops the run instead of reading as "no PR".
+open_pr="$(gh pr list --head "$BRANCH" --base main --state open --limit 100 --json number,isCrossRepository \
+    -q 'map(select(.isCrossRepository | not)) | .[0].number // empty')"
 if [ "$moved" -gt 0 ] || ! git diff --quiet -- "${PINS[@]}"; then
     regenerate
 fi

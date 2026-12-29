@@ -446,27 +446,39 @@ pub async fn run(
     let mut checks = extra;
     checks.append(&mut report.checks);
     report.checks = checks;
-    // Expected builds (a guest that could not be reached fails them too).
-    cua_spacesd_client::expect::apply(&mut report, &expectations);
-    report.finalize(args.strict, started.elapsed());
-
-    let json_text = report.to_json();
-    if let Some(path) = &args.out {
-        std::fs::write(path, &json_text)
-            .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", path.display())))?;
-    }
-    if let Some(path) = &args.junit {
-        std::fs::write(path, report.to_junit())
-            .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", path.display())))?;
-    }
+    judge(&mut report, &args, &expectations, started.elapsed())?;
     let format = if json { Format::Json } else { args.format };
     let text = match format {
         Format::Human => report.to_human(),
-        Format::Json => json_text + "\n",
+        Format::Json => report.to_json() + "\n",
         Format::Junit => report.to_junit(),
     };
-    let _ = out.write_all(text.as_bytes());
+    crate::util::line(out, text.strip_suffix('\n').unwrap_or(&text));
     Ok(report.exit_code())
+}
+
+/// The verdict on `report`, for an image and a machine alike: the expected
+/// builds (one that could not be reached fails them too), `--strict`, and the
+/// files `--out` and `--junit` ask for.
+fn judge(
+    report: &mut Report,
+    args: &DoctorArgs,
+    expectations: &[cua_spacesd_client::expect::Expectation],
+    took: std::time::Duration,
+) -> Result<(), CuaError> {
+    cua_spacesd_client::expect::apply(report, expectations);
+    report.finalize(args.strict, took);
+    let save = |path: &std::path::Path, text: String| {
+        std::fs::write(path, text)
+            .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", path.display())))
+    };
+    if let Some(path) = &args.out {
+        save(path, report.to_json())?;
+    }
+    if let Some(path) = &args.junit {
+        save(path, report.to_junit())?;
+    }
+    Ok(())
 }
 
 /// `cua doctor --machine <name|this>`: the machine's own daemon runs its
@@ -478,16 +490,12 @@ async fn machine_run(
     json: bool,
     out: &mut dyn std::io::Write,
 ) -> Result<i32, CuaError> {
+    let expectations =
+        cua_spacesd_client::expect::parse_all(&args.expect).map_err(CuaError::InvalidArgument)?;
     let target = (!target_is_this(machine)).then(|| machine.trim().to_string());
     let started = Instant::now();
     let health = cua.spaces().machine_health(target).await?;
-    let mut report = Report::from_json(&health.report_json)
-        .map_err(|e| CuaError::InvalidArgument(format!("the machine's report: {e}")))?;
-    report.producer = format!(
-        "cua doctor --machine ({} on {}, Cua {})",
-        machine, health.os, health.cua_version
-    );
-    report.finalize(args.strict, started.elapsed());
+    let report = machine_report(&health, machine, args, &expectations, started.elapsed())?;
     let format = if json { Format::Json } else { args.format };
     let text = match format {
         // The report's own first line is about an image; a machine has none.
@@ -504,12 +512,26 @@ async fn machine_run(
         Format::Json => report.to_json() + "\n",
         Format::Junit => report.to_junit(),
     };
-    if let Some(path) = &args.out {
-        std::fs::write(path, report.to_json())
-            .map_err(|e| CuaError::InvalidArgument(format!("{}: {e}", path.display())))?;
-    }
-    let _ = out.write_all(text.as_bytes());
+    crate::util::line(out, text.strip_suffix('\n').unwrap_or(&text));
     Ok(report.exit_code())
+}
+
+/// What `machine` said of itself, judged as `args` ask.
+fn machine_report(
+    health: &cua_sdk::MachineHealth,
+    machine: &str,
+    args: &DoctorArgs,
+    expectations: &[cua_spacesd_client::expect::Expectation],
+    took: std::time::Duration,
+) -> Result<Report, CuaError> {
+    let mut report = Report::from_json(&health.report_json)
+        .map_err(|e| CuaError::InvalidArgument(format!("the machine's report: {e}")))?;
+    report.producer = format!(
+        "cua doctor --machine ({} on {}, Cua {})",
+        machine, health.os, health.cua_version
+    );
+    judge(&mut report, args, expectations, took)?;
+    Ok(report)
 }
 
 /// `--machine this` (or `local`, or empty): this machine.
@@ -565,7 +587,7 @@ pub async fn dispatch(
             } else {
                 parity::markdown(&result)
             };
-            let _ = out.write_all(text.as_bytes());
+            crate::util::line(out, text.strip_suffix('\n').unwrap_or(&text));
             Ok(if pass { 0 } else { 1 })
         }
         None => run(cua, cmd.args, json, out).await,
@@ -589,6 +611,45 @@ mod tests {
             };
             assert_eq!(cmd.args.needs_session(), expected, "{machine:?}");
         }
+    }
+
+    #[test]
+    fn a_machines_report_answers_to_expect_and_junit_too() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let junit = dir.path().join("report.xml");
+        let health = cua_sdk::MachineHealth {
+            cua_version: "0.0.1".into(),
+            os: "linux".into(),
+            checks: vec![],
+            report_json: Report {
+                schema_version: 1,
+                ..Report::default()
+            }
+            .to_json(),
+        };
+        let run = |more: &[&str]| {
+            let argv = ["cua", "doctor", "--machine", "studio"];
+            let cli = crate::Cli::try_parse_from(argv.iter().chain(more)).unwrap();
+            let crate::Command::Doctor(cmd) = cli.command else {
+                panic!("expected doctor");
+            };
+            let want = cua_spacesd_client::expect::parse_all(&cmd.args.expect).unwrap();
+            let took = std::time::Duration::ZERO;
+            machine_report(&health, "studio", &cmd.args, &want, took).unwrap()
+        };
+        assert_eq!(run(&[]).exit_code(), 0);
+        assert!(!junit.exists());
+        let report = run(&[
+            "--expect",
+            "cua-driver=git:abcdef1",
+            "--junit",
+            junit.to_str().unwrap(),
+        ]);
+        assert_eq!(report.exit_code(), 1, "{}", report.to_human());
+        let xml = std::fs::read_to_string(&junit).unwrap();
+        assert!(xml.contains("expect.cua-driver"), "{xml}");
     }
 
     fn finalized(strict: bool) -> Report {

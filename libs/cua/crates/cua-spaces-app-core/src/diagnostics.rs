@@ -15,6 +15,8 @@
 //! Redaction runs twice: when the sheet is built, and again on the text the
 //! person sends (their edits included).
 
+use std::net::Ipv6Addr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::about::AboutInput;
@@ -375,39 +377,17 @@ pub fn redact(text: &str) -> String {
 /// appears.
 pub fn redact_with(text: &str, names: &[String]) -> String {
     let s = hide_names(&home_paths(text), names);
+    let s = hide_userinfo(&hide_secret_values(&s));
     let mut out = String::with_capacity(s.len());
-    let mut secret_next = false;
-    for (piece, is_space) in split_keep(&s) {
-        if is_space {
-            out.push_str(piece);
-            continue;
-        }
-        let (word, next_secret) = redact_word(piece, secret_next);
-        secret_next = next_secret;
-        out.push_str(&word);
-    }
-    out
-}
-
-/// Whitespace and non-whitespace runs, in order.
-fn split_keep(s: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
     let mut start = 0;
-    let mut space = None;
     for (i, c) in s.char_indices() {
-        let w = c.is_whitespace();
-        match space {
-            Some(prev) if prev != w => {
-                out.push((&s[start..i], prev));
-                start = i;
-            }
-            _ => {}
+        if is_delimiter(&s, i, c) {
+            out.push_str(&redact_atom(&s[start..i]));
+            out.push(c);
+            start = i + c.len_utf8();
         }
-        space = Some(w);
     }
-    if start < s.len() {
-        out.push((&s[start..], space.unwrap_or(false)));
-    }
+    out.push_str(&redact_atom(&s[start..]));
     out
 }
 
@@ -482,13 +462,15 @@ fn hide_names(s: &str, names: &[String]) -> String {
 }
 
 /// `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` (any case, either
-/// slash) become `~`.
+/// slash, or doubled as JSON writes it) become `~`. A Windows name may hold
+/// spaces: it ends at the next slash when only the name can be before it.
 fn home_paths(s: &str) -> String {
     let mut out = s.to_string();
     for prefix in [
         "/Users/",
         "/home/",
         "C:\\Users\\",
+        "C:\\\\Users\\\\",
         "C:/Users/",
         "/var/home/",
     ] {
@@ -499,9 +481,14 @@ fn home_paths(s: &str) -> String {
         while let Some(off) = lower[i..].find(&p) {
             let at = i + off;
             let name_start = at + p.len();
-            let name_end = out[name_start..]
-                .find(['/', '\\', ' ', '\'', '"', ')', ':', ',', '\n'])
-                .map_or(out.len(), |e| name_start + e);
+            let rest = &out[name_start..];
+            let ends = ['/', '\\', '\'', '"', ')', ':', ',', '\n'];
+            let name_len = rest
+                .find(ends)
+                .filter(|&e| prefix.starts_with("C:") && rest[e..].starts_with(['/', '\\']))
+                .or_else(|| rest.find(|c| c == ' ' || ends.contains(&c)))
+                .unwrap_or(rest.len());
+            let name_end = name_start + name_len;
             let name = &out[name_start..name_end];
             result.push_str(&out[i..at]);
             if name.is_empty() || name.eq_ignore_ascii_case("shared") {
@@ -517,25 +504,42 @@ fn home_paths(s: &str) -> String {
     out
 }
 
-/// Keys whose value is a secret (`token=`, `password:`, `Authorization`).
+/// Last words of the keys whose value is a secret (`token=`, `clientSecret:`,
+/// `X-Api-Key`), as [`key_words`] writes them.
 const SECRET_KEYS: &[&str] = &[
     "token",
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "jwt",
     "secret",
     "password",
     "passwd",
+    "passphrase",
+    "pass",
+    "pwd",
     "api_key",
     "apikey",
-    "api-key",
+    "access_key",
+    "secret_key",
+    "private_key",
+    "auth",
     "authorization",
     "bearer",
     "credential",
-    "private_key",
+    "credentials",
     "session",
     "cookie",
+    "cookies",
     "signature",
-    "x-amz-signature",
     "sig",
 ];
+
+/// Header names whose value is the rest of the line, not one word.
+const LINE_KEYS: &[&str] = &["authorization", "cookie"];
+
+/// What a secret is replaced by.
+const REDACTED: &str = "<redacted>";
 
 /// Token prefixes of well-known credentials.
 const TOKEN_PREFIXES: &[&str] = &[
@@ -619,25 +623,259 @@ const TLDS: &[&str] = &[
     "arpa",
 ];
 
-fn is_secret_key(k: &str) -> bool {
-    let k = k
-        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-        .to_ascii_lowercase();
-    !k.is_empty()
-        && SECRET_KEYS
-            .iter()
-            .any(|s| k == *s || k.ends_with(&format!("_{s}")) || k.ends_with(&format!("-{s}")))
+/// A key as lowercase words joined by `_`: `clientSecret`, `Client-Secret`
+/// and `CLIENT_SECRET` are all `client_secret`.
+fn key_words(k: &str) -> String {
+    let b = k.as_bytes();
+    let mut out = String::with_capacity(k.len() + 4);
+    for (i, &c) in b.iter().enumerate() {
+        let starts_word = c.is_ascii_uppercase()
+            && i > 0
+            && (b[i - 1].is_ascii_lowercase()
+                || b[i - 1].is_ascii_digit()
+                || (b[i - 1].is_ascii_uppercase()
+                    && b.get(i + 1).is_some_and(u8::is_ascii_lowercase)));
+        if starts_word {
+            out.push('_');
+        }
+        out.push(if c == b'-' {
+            '_'
+        } else {
+            c.to_ascii_lowercase() as char
+        });
+    }
+    out
+}
+
+/// Whether the key `k` is, or ends in, one of `keys`.
+fn key_ends_in(k: &str, keys: &[&str]) -> bool {
+    let k = key_words(k);
+    keys.iter().any(|s| {
+        k.strip_suffix(s)
+            .is_some_and(|before| before.is_empty() || before.ends_with('_'))
+    })
+}
+
+/// Every secret named by its key (`token=x`, `"clientSecret": "x"`,
+/// `Authorization: Bearer x`, `--password x`) replaced by [`REDACTED`], in
+/// any notation: with or without quotes, spaces or JSON escapes.
+fn hide_secret_values(s: &str) -> String {
+    let b = s.as_bytes();
+    let is_key = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
+    let mut out = String::with_capacity(s.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < b.len() {
+        if !is_key(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_key(b[i]) {
+            i += 1;
+        }
+        if let Some((from, to)) = secret_value(s, start, i) {
+            out.push_str(&s[copied..from]);
+            out.push_str(REDACTED);
+            copied = to;
+            i = to;
+        }
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+/// The byte range of the secret that the key at `start..end` of `s` names.
+/// `None`: the key names none, or its value says nothing.
+fn secret_value(s: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let key = &s[start..end];
+    if !key_ends_in(key, SECRET_KEYS) {
+        return None;
+    }
+    let skip = |from: usize, what: fn(char) -> bool| {
+        from + s[from..].len() - s[from..].trim_start_matches(what).len()
+    };
+    let blank = |c: char| c == ' ' || c == '\t';
+    let quote = |c: char| matches!(c, '"' | '\'' | '`');
+
+    // The key's closing quote, then its separator.
+    let closed = skip(end, |c| c == '\\');
+    let key_quoted = s[closed..].starts_with(quote);
+    let after_key = if key_quoted { closed + 1 } else { end };
+    let sep = skip(after_key, blank);
+    let rest = &s[sep..];
+    let at = if rest.starts_with(':') && !rest.starts_with("::") && !rest.starts_with("://") {
+        skip(skip(sep + 1, |c| c == '='), char::is_whitespace)
+    } else if rest.starts_with('=') {
+        skip(skip(sep, |c| matches!(c, '=' | '>')), blank)
+    } else if sep > after_key
+        && !key_quoted
+        && (key.eq_ignore_ascii_case("bearer") || (key.starts_with("--") && !rest.starts_with('-')))
+    {
+        // `Bearer x` and `--token x`.
+        sep
+    } else {
+        return None;
+    };
+
+    let whole_line = key_ends_in(key, LINE_KEYS);
+    let line_end = at + s[at..].find(['\n', '\r']).unwrap_or(s.len() - at);
+    let open = skip(at, |c| c == '\\');
+    let opener = s[open..].chars().next()?;
+    let quoted = quote(opener);
+    let (mut from, mut to) = if quoted {
+        let from = open + 1;
+        let to = closing_quote(s, from, opener, open - at).unwrap_or(line_end.max(from));
+        (from, to)
+    } else if matches!(opener, '{' | '[') {
+        (at, closing_bracket(s, open).unwrap_or(line_end))
+    } else {
+        // `'Authorization: x' url`: the value ends where the quoted header does.
+        let header_end = s[..start]
+            .chars()
+            .next_back()
+            .filter(|&c| !key_quoted && quote(c))
+            .and_then(|q| closing_quote(s, at, q, 0));
+        let to = if whole_line {
+            line_end.min(header_end.unwrap_or(line_end))
+        } else {
+            word_end(s, at).min(header_end.unwrap_or(s.len()))
+        };
+        (at, to)
+    };
+
+    // `Authorization: Bearer x`: the scheme says something, and x is a word.
+    if whole_line {
+        let value = &s[from..to];
+        if let Some(scheme) = ["bearer", "basic"].iter().find(|w| {
+            value
+                .get(..w.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(w))
+                && value[w.len()..].starts_with(blank)
+        }) {
+            from = skip(from + scheme.len(), blank);
+            if !quoted {
+                to = to.min(word_end(s, from));
+            }
+        }
+    }
+    let value = &s[from..to];
+    if ["", REDACTED, "null", "none", "true", "false"]
+        .iter()
+        .any(|w| value.eq_ignore_ascii_case(w))
+    {
+        return None;
+    }
+    Some((from, to))
+}
+
+/// Where the quoted text from `from` closes: at a `quote` that is not
+/// escaped deeper than its opening one, which had `depth` backslashes.
+fn closing_quote(s: &str, from: usize, quote: char, depth: usize) -> Option<usize> {
+    s[from..].match_indices(quote).find_map(|(i, _)| {
+        let at = from + i;
+        let escapes = at - from - s[from..at].trim_end_matches('\\').len();
+        match depth {
+            0 => escapes.is_multiple_of(2).then_some(at),
+            _ => (escapes <= depth).then_some(at - escapes),
+        }
+    })
+}
+
+/// Just past the bracket that closes the one at `from`.
+fn closing_bracket(s: &str, from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s[from..].char_indices() {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(from + i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the unquoted value from `from` ends: at white space or the next
+/// pair of a query (`&page=`), without the punctuation around it.
+fn word_end(s: &str, from: usize) -> usize {
+    let word = s[from..].split(char::is_whitespace).next().unwrap_or("");
+    if word.starts_with(REDACTED) {
+        return from + REDACTED.len();
+    }
+    let next_pair = word.match_indices('&').find(|(i, _)| {
+        let name = &word[i + 1..];
+        let len = name
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(name.len());
+        len > 0 && name[len..].starts_with('=')
+    });
+    let word = &word[..next_pair.map_or(word.len(), |(i, _)| i)];
+    let core =
+        word.trim_end_matches(['"', '\'', ')', ']', '>', '}', ',', ';', '.', '`', ':', '\\']);
+    from + core.len()
+}
+
+/// `user:password@` before a host, with or without a scheme, replaced whole:
+/// a password may hold any punctuation. A plain `name@host` is an address
+/// ([`is_email`]) and `image:tag@sha256:...` names an image.
+fn hide_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    for (at, _) in s.match_indices('@') {
+        let host = &s[at + 1..];
+        if host.starts_with("sha256:") || host.starts_with("sha512:") {
+            continue;
+        }
+        let from = copied
+            + s[copied..at]
+                .rfind(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '`'))
+                .map_or(0, |i| {
+                    i + s[copied + i..].chars().next().map_or(1, char::len_utf8)
+                });
+        let user = s[from..at].trim_start_matches(['(', '<', '[', '{']);
+        let in_url = s[..from].ends_with("//");
+        if user.is_empty() || user == &REDACTED[1..] || !(in_url || user.contains(':')) {
+            continue;
+        }
+        out.push_str(&s[copied..at - user.len()]);
+        out.push_str(REDACTED);
+        copied = at;
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+/// Characters between two atoms: white space, quotes, brackets and what
+/// joins the pairs of a list or a query. A trailing `=` is a token's padding.
+fn is_delimiter(s: &str, at: usize, c: char) -> bool {
+    match c {
+        '=' => s[at + 1..]
+            .chars()
+            .next()
+            .is_some_and(|n| n.is_alphanumeric() || matches!(n, '/' | '[' | '<' | '"' | '\'')),
+        '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '|'
+        | '\\' | '?' | '&' | '#' => true,
+        c => c.is_whitespace(),
+    }
+}
+
+/// A credential of a well-known kind, by its prefix.
+fn has_token_prefix(w: &str) -> bool {
+    let l = w.to_ascii_lowercase();
+    TOKEN_PREFIXES.iter().any(|p| l.starts_with(p))
+        && w.len() >= 12
+        && w.chars().any(|c| c.is_ascii_digit())
 }
 
 fn looks_like_token(w: &str) -> bool {
-    let l = w.to_ascii_lowercase();
-    if TOKEN_PREFIXES.iter().any(|p| l.starts_with(p))
-        && w.len() >= 12
-        && w.chars().any(|c| c.is_ascii_digit())
-        && !w.contains('=')
-    {
+    if has_token_prefix(w) {
         return true;
     }
+    let l = w.to_ascii_lowercase();
     // Digests and ids stay: they help and are not secrets.
     if l.starts_with("sha256:") || l.starts_with("sha512:") || is_uuid(w) {
         return false;
@@ -716,117 +954,80 @@ fn is_public_ipv4(h: &str) -> bool {
     !private
 }
 
-/// `a=1&token=x`: secret values and token-like values hidden.
-fn redact_query(q: &str) -> String {
-    q.split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((k, _)) if is_secret_key(k) => format!("{k}=<redacted>"),
-            Some((k, v)) if is_email(v) || looks_like_token(v) => format!("{k}=<redacted>"),
-            _ => pair.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+/// An IPv6 address that is not this machine's or its network's own.
+fn is_public_ipv6(h: &str) -> bool {
+    let Ok(ip) = h.split('%').next().unwrap_or(h).parse::<Ipv6Addr>() else {
+        return false;
+    };
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(&v4.to_string());
+    }
+    let first = ip.segments()[0];
+    let private = ip.is_loopback()
+        || ip.is_unspecified()
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xfe00) == 0xfc00;
+    !private
 }
 
-/// One whitespace-free piece, redacted; also whether the next piece is a
-/// secret (it followed `Bearer` or `password:`).
-fn redact_word(piece: &str, secret: bool) -> (String, bool) {
-    // Keep surrounding punctuation as it is.
-    let start = piece
-        .find(|c: char| !matches!(c, '"' | '\'' | '(' | '[' | '<' | '{' | '`'))
-        .unwrap_or(piece.len());
-    let end = piece
-        .rfind(|c: char| {
-            !matches!(
-                c,
-                '"' | '\'' | ')' | ']' | '>' | '}' | ',' | ';' | '.' | '`' | ':'
-            )
-        })
-        .map_or(start, |e| {
-            e + piece[e..].chars().next().map_or(1, char::len_utf8)
-        });
-    let (lead, core, tail) = if start < end {
-        (&piece[..start], &piece[start..end], &piece[end..])
-    } else {
-        return (piece.to_string(), secret);
-    };
-    if secret {
-        // `Authorization: Bearer x`: the scheme stays, the next word goes.
-        if core.eq_ignore_ascii_case("bearer") || core.eq_ignore_ascii_case("basic") {
-            return (piece.to_string(), true);
-        }
-        return (format!("{lead}<redacted>{tail}"), false);
+/// One atom (no white space, quotes or brackets), redacted.
+fn redact_atom(atom: &str) -> String {
+    let core = atom.trim_end_matches(['.', ':']);
+    if core.is_empty() {
+        return atom.to_string();
     }
-    // `Bearer x`, `password: x`, `token x`.
-    let key_alone =
-        is_secret_key(core) && (tail.contains(':') || core.eq_ignore_ascii_case("bearer"));
-    if key_alone || core.eq_ignore_ascii_case("bearer") {
-        return (piece.to_string(), true);
-    }
-    (format!("{lead}{}{tail}", redact_core(core)), false)
+    format!("{}{}", redact_core(core), &atom[core.len()..])
 }
 
 fn redact_core(core: &str) -> String {
-    // A query string: each pair on its own (`?token=..&page=2`).
-    if let Some((before, query)) = core.split_once('?') {
-        return format!("{}?{}", redact_core(before), redact_query(query));
-    }
-    // key=value and key:value pairs.
-    for sep in ['=', ':'] {
-        if let Some((k, v)) = core.split_once(sep)
-            && !v.is_empty()
-            && !v.starts_with("//")
-            && is_secret_key(k)
-        {
-            return format!("{k}{sep}<redacted>");
-        }
-    }
     if is_email(core) {
         return "<email>".into();
     }
     if looks_like_token(core) {
-        return "<redacted>".into();
+        return REDACTED.into();
     }
-    // URLs and host[:port][/path]: hide the host, and any user:pass@.
+    // URLs and host[:port][/path]: hide the host, and any user@.
     let (scheme, rest) = match core.find("://") {
-        Some(i) => (&core[..i + 3], &core[i + 3..]),
+        Some(i) => core.split_at(i + 3),
         None => ("", core),
     };
-    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(host_end);
-    let (userinfo, hostport) = match authority.rsplit_once('@') {
-        Some((u, h)) => (Some(u), h),
-        None => (None, authority),
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (user, host) = match authority.rsplit_once('@') {
+        Some(("", h)) => ("@", h),
+        Some((_, h)) => ("<redacted>@", h),
+        None => ("", authority),
     };
-    let host = if hostport.starts_with('[') {
-        hostport
+    let host = if is_public_ipv6(host) {
+        "<ip>".to_string()
     } else {
-        hostport.rsplit_once(':').map_or(hostport, |(h, p)| {
-            if p.chars().all(|c| c.is_ascii_digit()) {
-                h
+        host.split(':')
+            .map(|part| {
+                if is_public_ipv4(part) {
+                    "<ip>"
+                } else if is_private_host(part) {
+                    "<host>"
+                } else if looks_like_token(part) {
+                    REDACTED
+                } else {
+                    part
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    // A webhook's address carries its token in the path.
+    let path = path
+        .split('/')
+        .map(|part| {
+            if has_token_prefix(part) {
+                REDACTED
             } else {
-                hostport
+                part
             }
         })
-    };
-    let port = &hostport[host.len()..];
-    let hide_host = is_private_host(host) || is_public_ipv4(host);
-    if userinfo.is_none() && !hide_host {
-        return core.to_string();
-    }
-    let host_out = if is_public_ipv4(host) {
-        "<ip>".to_string()
-    } else if hide_host {
-        "<host>".to_string()
-    } else {
-        host.to_string()
-    };
-    let user_out = if userinfo.is_some() {
-        "<redacted>@"
-    } else {
-        ""
-    };
-    format!("{scheme}{user_out}{host_out}{port}{path}")
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{scheme}{user}{host}{path}")
 }
 
 #[cfg(test)]
@@ -1186,5 +1387,165 @@ mod tests {
             mail_field(&report_mailto(&send, &[]), "subject"),
             "Spaces: create failed"
         );
+    }
+
+    /// Errors quote whole requests and configs, so a secret comes in every
+    /// notation: none of these may reach the email.
+    #[test]
+    fn hides_secrets_in_every_notation() {
+        for (raw, want) in [
+            (
+                r#"{"status":401,"token":"hunter2"}"#,
+                r#"{"status":401,"token":"<redacted>"}"#,
+            ),
+            (
+                r#"{"accessToken":"abc","user":"x"}"#,
+                r#"{"accessToken":"<redacted>","user":"x"}"#,
+            ),
+            (
+                r#"{\"clientSecret\":\"abc\",\"n\":1}"#,
+                r#"{\"clientSecret\":\"<redacted>\",\"n\":1}"#,
+            ),
+            (
+                r#""password": "two words", next"#,
+                r#""password": "<redacted>", next"#,
+            ),
+            (r#"password="a\"b c" next"#, r#"password="<redacted>" next"#),
+            ("password = hunter2 next", "password = <redacted> next"),
+            ("a=1,token=x", "a=1,token=<redacted>"),
+            ("user=me;pwd=x", "user=me;pwd=<redacted>"),
+            (
+                "secret_key=x access_key: y",
+                "secret_key=<redacted> access_key: <redacted>",
+            ),
+            ("passphrase: x", "passphrase: <redacted>"),
+            ("Authorization: Token abc", "Authorization: <redacted>"),
+            (
+                r#""Authorization": "Bearer abc" sent"#,
+                r#""Authorization": "Bearer <redacted>" sent"#,
+            ),
+            (
+                "Cookie: a=b; c=d\nnext line",
+                "Cookie: <redacted>\nnext line",
+            ),
+            ("Set-Cookie: sid=1; Path=/", "Set-Cookie: <redacted>"),
+            ("--token hunter2 failed", "--token <redacted> failed"),
+            (
+                "curl -H 'Authorization: Token a b' https://ghcr.io",
+                "curl -H 'Authorization: <redacted>' https://ghcr.io",
+            ),
+            (
+                r#"{"credentials": {"user": "a", "key": ["b"]}, "n": 1}"#,
+                r#"{"credentials": <redacted>, "n": 1}"#,
+            ),
+            (
+                "client_secret=a&b&code=1",
+                "client_secret=<redacted>&code=1",
+            ),
+            ("token=\"cut off", "token=\"<redacted>"),
+            (
+                "token=\u{e9}t\u{e9} \u{2014} ok",
+                "token=<redacted> \u{2014} ok",
+            ),
+        ] {
+            assert_eq!(redact(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn hides_hosts_addresses_and_tokens_inside_other_text() {
+        for (raw, want) in [
+            ("addr=203.0.113.9:443", "addr=<ip>:443"),
+            (
+                r#"{"host":"box.example.com","ip":"203.0.113.9"}"#,
+                r#"{"host":"<host>","ip":"<ip>"}"#,
+            ),
+            ("dial [2606:4700::1111]:443", "dial [<ip>]:443"),
+            ("from 2606:4700::1111, refused", "from <ip>, refused"),
+            ("by=maya@example.com", "by=<email>"),
+            (
+                concat!("https://ghcr.io/hook/gh", "p_abcdefghijkl0123/x"),
+                "https://ghcr.io/hook/<redacted>/x",
+            ),
+            (r"C:\\Users\\sam\\AppData", r"~\\AppData"),
+            (
+                r"open C:\Users\Maya Lee\x.log failed",
+                r"open ~\x.log failed",
+            ),
+            (r"C:\Users\sam is full", r"~ is full"),
+            (
+                "https://me:p=a,b@ghcr.io/v2",
+                "https://<redacted>@ghcr.io/v2",
+            ),
+            (
+                "proxy me:p;w@10.0.0.2:8080",
+                "proxy <redacted>@10.0.0.2:8080",
+            ),
+        ] {
+            assert_eq!(redact(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn keeps_what_only_looks_like_a_secret_or_an_address() {
+        for raw in [
+            "std::io::Error at src/main.rs:12:5",
+            "session ended after 12:30:45",
+            "the token expired; sign in again",
+            "listening on [::1]:3211 and fe80::1",
+            "tokens=12 max_tokens: 4096",
+            r#"{"code":"unauthorized","image":"ghcr.io/trycua/linux:24.04"}"#,
+        ] {
+            assert_eq!(redact(raw), raw, "{raw}");
+        }
+    }
+
+    /// Redacting twice (the sheet, then the send) changes nothing more.
+    #[test]
+    fn redacting_again_changes_nothing() {
+        for raw in [
+            r#"{"token":"hunter2","host":"box.example.com"}"#,
+            "Authorization: Bearer abc",
+            "password = x by=maya@example.com https://u:p@box.example.com/v2?sig=x",
+        ] {
+            let once = redact(raw);
+            assert_eq!(redact(&once), once, "{raw}");
+        }
+    }
+
+    /// The text is whatever failed: no order of quotes, escapes, brackets
+    /// and separators may panic.
+    #[test]
+    fn any_order_of_punctuation_is_read() {
+        let parts = [
+            "token",
+            "Authorization",
+            "Bearer",
+            "--pass",
+            "=",
+            ":",
+            "://",
+            "\"",
+            "'",
+            "\\",
+            "{",
+            "]",
+            "&a=",
+            "@",
+            "\u{e9}",
+            " ",
+            "\n",
+            "<redacted>",
+            "C:\\Users\\",
+        ];
+        for a in parts {
+            for b in parts {
+                for c in parts {
+                    for d in parts {
+                        redact(&[a, b, c, d].concat());
+                    }
+                }
+            }
+        }
     }
 }

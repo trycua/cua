@@ -293,6 +293,53 @@ impl<'a> VideoFrame<'a> {
         }
     }
 
+    /// Checks the pixel storage against the frame's size: a size above zero,
+    /// strides of at least one row, and planes long enough for every row.
+    ///
+    /// Every encoder calls this before it touches the pixels, so a short
+    /// buffer is an error and never a read past its end. Native handles
+    /// carry their own size and are only checked for a size above zero.
+    pub fn validate(&self) -> crate::Result<()> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (cw, ch) = crate::convert::chroma_dims(self.width, self.height);
+        let holds = |plane: &[u8], stride: usize, row: Option<usize>, rows: usize| {
+            row.is_some_and(|row| {
+                stride >= row
+                    && rows
+                        .checked_sub(1)
+                        .and_then(|before_last| stride.checked_mul(before_last))
+                        .and_then(|start| start.checked_add(row))
+                        .is_some_and(|end| plane.len() >= end)
+            })
+        };
+        let ok = w != 0
+            && h != 0
+            && match self.data {
+                FrameData::Bgra { data, stride } => holds(data, stride, w.checked_mul(4), h),
+                FrameData::Nv12 {
+                    y,
+                    y_stride,
+                    uv,
+                    uv_stride,
+                } => holds(y, y_stride, Some(w), h) && holds(uv, uv_stride, cw.checked_mul(2), ch),
+                FrameData::I420 { y, u, v, strides } => {
+                    holds(y, strides[0], Some(w), h)
+                        && holds(u, strides[1], Some(cw), ch)
+                        && holds(v, strides[2], Some(cw), ch)
+                }
+                #[cfg(target_os = "macos")]
+                FrameData::CvPixelBuffer(_) => true,
+                FrameData::DmaBuf(_) => true,
+            };
+        if ok {
+            Ok(())
+        } else {
+            Err(crate::CodecError::InvalidArgument(format!(
+                "the pixel buffer does not hold a {w}x{h} frame"
+            )))
+        }
+    }
+
     /// Pixel format of CPU-memory frames (`None` for native handles).
     pub fn pixel_format(&self) -> Option<PixelFormat> {
         match self.data {

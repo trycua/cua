@@ -11,13 +11,11 @@
 use crate::runtime::{DriverRuntime, RuntimeCreateError, RuntimeOptions, RuntimeSession};
 use crate::{DriverError, DriverMetadata};
 use cua_driver_core::{
-    authorization::{
+    restrictions::{load_manifest, CAPABILITY_MANIFEST_APPROVED_ENV, CAPABILITY_MANIFEST_FILE_ENV},
+    restrictions::{
         PermissionMode, DANGEROUS_BYPASS_ENV, DISABLE_UNRESTRICTED_ENV, PERMISSION_MODE_ENV,
     },
-    session_authorization::{DelegatedSessionRequest, SessionModeCeiling},
-    session_manifest::{
-        load_manifest, CAPABILITY_MANIFEST_APPROVED_ENV, CAPABILITY_MANIFEST_FILE_ENV,
-    },
+    wire::{DelegatedSessionRequest, SessionModeCeiling},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -199,7 +197,7 @@ fn validate_explicit_authorization_sources(
         || std::env::var_os(DANGEROUS_BYPASS_ENV).is_some()
     {
         let compatibility_mode =
-            cua_driver_core::authorization::configured_permission_mode().map_err(|error| {
+            cua_driver_core::restrictions::configured_permission_mode().map_err(|error| {
                 AbiFailure::new(
                     CuaDriverStatus::InvalidArgument,
                     format!(
@@ -540,13 +538,14 @@ fn build_abi_executor() -> Result<AbiExecutor, String> {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum InvokeMode {
     Regular,
     #[cfg(target_os = "windows")]
-    TrustedAdapter,
-    #[cfg(target_os = "windows")]
-    TrustedBrowserView,
+    Trusted {
+        owner: Option<String>,
+        view: bool,
+    },
 }
 
 async fn invoke_runtime_to_json(
@@ -558,19 +557,13 @@ async fn invoke_runtime_to_json(
     let shutdown_message = match mode {
         InvokeMode::Regular => "the Cua Driver SDK has been shut down",
         #[cfg(target_os = "windows")]
-        InvokeMode::TrustedAdapter | InvokeMode::TrustedBrowserView => {
-            "the owning Cua Driver runtime has been shut down"
-        }
+        InvokeMode::Trusted { .. } => "the owning Cua Driver runtime has been shut down",
     };
     let result = match mode {
         InvokeMode::Regular => runtime.invoke(&name, arguments).await,
         #[cfg(target_os = "windows")]
-        InvokeMode::TrustedAdapter => runtime.invoke_from_trusted_adapter(&name, arguments).await,
-        #[cfg(target_os = "windows")]
-        InvokeMode::TrustedBrowserView => {
-            runtime
-                .invoke_browser_view_from_trusted_adapter(arguments)
-                .await
+        InvokeMode::Trusted { owner, view } => {
+            runtime.call(&name, arguments, owner.as_deref(), view).await
         }
     }
     .ok_or_else(|| AbiFailure::new(CuaDriverStatus::Shutdown, shutdown_message))?;
@@ -946,7 +939,7 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
             .capability_manifest_path
             .as_deref()
             .map(|path| {
-                cua_driver_core::session_manifest::load_manifest(std::path::Path::new(path))
+                cua_driver_core::restrictions::load_manifest(std::path::Path::new(path))
                     .map(Arc::new)
                     .map_err(|error| {
                         AbiFailure::new(
@@ -973,7 +966,7 @@ pub unsafe extern "C" fn cua_driver_session_create_v1(
             .map_err(|error| {
                 let status = if matches!(
                     error,
-                    cua_driver_core::session_authorization::SessionAuthorizationError::RuntimeUnavailable
+                    cua_driver_core::wire::SessionAuthorizationError::RuntimeUnavailable
                 ) {
                     CuaDriverStatus::Shutdown
                 } else {
@@ -1347,7 +1340,7 @@ impl NativeAbiDriver {
 
     pub(crate) fn create_configured_with_authorization_provider(
         options: Value,
-        provider: Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>,
+        provider: Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>,
         activity_observer: Option<Arc<dyn crate::DriverActivityObserver>>,
     ) -> Result<Self, DriverError> {
         let options: AbiDriverOptions =
@@ -1402,8 +1395,8 @@ impl NativeAbiDriver {
         host_owns_permission_ux: bool,
         host_bundle_id: Option<String>,
         prepare_desktop_environment: bool,
-        register_host_tools: Option<fn(&mut cua_driver_core::tool::ToolRegistry)>,
-        authorization_host: Option<Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+        register_host_tools: Option<fn(&mut cua_driver_core::wire::Wire)>,
+        authorization_host: Option<Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
         activity_observer: Option<Arc<dyn crate::DriverActivityObserver>>,
     ) -> Result<Self, DriverError> {
         let options: AbiDriverOptions =
@@ -1432,30 +1425,25 @@ impl NativeAbiDriver {
         &self.runtime_scope_key
     }
 
-    pub(crate) fn is_known_tool(&self, name: &str) -> bool {
+    pub(crate) fn local_runtime(&self) -> Option<&DriverRuntime> {
+        // The handle belongs to self. Only Drop destroys it, and that
+        // requires exclusive access after this borrow ends.
         unsafe {
             self.raw_handle()
                 .cast::<CuaDriverHandle>()
                 .as_ref()
-                .is_some_and(|handle| handle.runtime.is_known_tool(name))
+                .map(|handle| handle.runtime.as_ref())
         }
     }
 
     pub(crate) fn set_awaiting_permissions(&self, awaiting: bool) {
-        unsafe {
-            if let Some(handle) = self.raw_handle().cast::<CuaDriverHandle>().as_ref() {
-                handle.runtime.set_awaiting_permissions(awaiting);
-            }
+        if let Some(runtime) = self.local_runtime() {
+            runtime.set_awaiting_permissions(awaiting);
         }
     }
 
     pub(crate) fn permissions_pending_result(&self) -> Option<Value> {
-        let refusal = unsafe {
-            self.raw_handle()
-                .cast::<CuaDriverHandle>()
-                .as_ref()
-                .and_then(|handle| handle.runtime.permissions_pending_refusal())
-        }?;
+        let refusal = self.local_runtime()?.permissions_pending_refusal()?;
         serde_json::to_value(refusal).ok()
     }
 
@@ -1568,25 +1556,11 @@ impl NativeAbiDriver {
         })
     }
 
-    pub(crate) async fn invoke_from_trusted_adapter(
+    pub(crate) async fn invoke_trusted(
         &self,
         name: &str,
         arguments: Value,
-    ) -> Result<Value, DriverError> {
-        self.invoke_trusted(name, arguments, false).await
-    }
-
-    pub(crate) async fn invoke_browser_view_from_trusted_adapter(
-        &self,
-        arguments: Value,
-    ) -> Result<Value, DriverError> {
-        self.invoke_trusted("browser_cdp", arguments, true).await
-    }
-
-    async fn invoke_trusted(
-        &self,
-        name: &str,
-        arguments: Value,
+        owner: Option<&str>,
         internal_browser_view: bool,
     ) -> Result<Value, DriverError> {
         let runtime = {
@@ -1607,14 +1581,10 @@ impl NativeAbiDriver {
         // ABI executor's blocking-pool threads from outliving the host.
         #[cfg(not(target_os = "windows"))]
         {
-            let result = if internal_browser_view {
-                runtime
-                    .invoke_browser_view_from_trusted_adapter(arguments)
-                    .await
-            } else {
-                runtime.invoke_from_trusted_adapter(name, arguments).await
-            }
-            .ok_or(DriverError::Shutdown)?;
+            let result = runtime
+                .call(name, arguments, owner, internal_browser_view)
+                .await
+                .ok_or(DriverError::Shutdown)?;
             serde_json::to_value(result).map_err(|error| DriverError::Protocol {
                 reason: format!("serialize {name} trusted-adapter result: {error}"),
             })
@@ -1623,10 +1593,9 @@ impl NativeAbiDriver {
         // Windows the call moves to the ABI executor's Per-Monitor V2 threads.
         #[cfg(target_os = "windows")]
         {
-            let mode = if internal_browser_view {
-                InvokeMode::TrustedBrowserView
-            } else {
-                InvokeMode::TrustedAdapter
+            let mode = InvokeMode::Trusted {
+                owner: owner.map(str::to_owned),
+                view: internal_browser_view,
             };
             self.invoke_on_executor_from_trusted_adapter(runtime, name, arguments, mode)
                 .await

@@ -4,13 +4,9 @@
 //! Moving the foreground. Adapters supply the native steps and reads. What an
 //! observed fact means, how long it must hold and who may act meanwhile is
 //! decided here.
-//!
-//! The one foreground transaction saves the focus, focuses the target and
-//! reads it back, sends the input and gives the focus back. A direct host runs
-//! it without any shared state.
 
-use super::{DesktopMode, Dispatch};
-use crate::tool::DesktopLease;
+use super::Dispatch;
+use crate::lanes::DesktopLease;
 use anyhow::{bail, Result};
 use std::time::{Duration, Instant};
 
@@ -32,7 +28,7 @@ pub fn operation_deadline(cap: Duration) -> Instant {
 }
 
 /// Registry workers already own the desktop lane. Standalone native calls
-/// claim it here. A fresh focus check inside a running transaction borrows
+/// claim it here. A fresh focus check inside a running hold borrows
 /// the outer lease and cannot release it on behalf of the caller. `wait`
 /// pauses between two attempts, or refuses once its action is over.
 pub fn hold(
@@ -48,47 +44,6 @@ pub fn hold(
             return Ok(lease);
         }
         wait()?;
-    }
-}
-
-/// Save the prior focus, focus the target and read it back, run `body`, then
-/// restore the saved focus within [`CLEANUP_CAP`]. `save` returns `None` when
-/// the target already has focus, which runs `body` with nothing to restore.
-/// Once `focus` was asked, focus may have moved even when the adapter could
-/// not confirm it, so the restore runs either way. One transaction runs at a
-/// time: a worker whose call timed out still gives focus back late, and a
-/// retry on the same window would read that window as the prior focus and
-/// lose it to the late restore. A direct host takes no lease and never reads
-/// a prior window. Its focus step gets no saved state.
-pub fn transaction<A, S, T>(
-    lease: impl FnOnce() -> Result<DesktopLease>,
-    adapter: &mut A,
-    save: impl FnOnce(&mut A) -> Result<Option<S>>,
-    focus: impl FnOnce(&mut A, Option<&S>) -> Result<()>,
-    body: impl FnOnce(Option<&DesktopLease>) -> Result<T>,
-    restore: impl FnOnce(&mut A, S, Instant) -> Result<()>,
-) -> Result<T> {
-    if DesktopMode::foreground() {
-        focus(adapter, None)?;
-        return body(None);
-    }
-    let lease = lease()?;
-    let Some(saved) = save(adapter)? else {
-        return body(Some(&lease));
-    };
-    let result = focus(adapter, Some(&saved)).and_then(|()| body(Some(&lease)));
-    let cleanup = Instant::now() + CLEANUP_CAP;
-    match (result, restore(adapter, saved, cleanup)) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) => Err(error),
-        // The body sent its input: say so, so the caller does not repeat it.
-        (Ok(_), Err(error)) => {
-            Err(error.context("the input was sent, but the prior focus could not be restored"))
-        }
-        (Err(error), Err(restore)) => {
-            let note = format!("{error}; the prior focus also could not be restored: {restore:#}");
-            Err(error.context(note))
-        }
     }
 }
 
@@ -303,104 +258,8 @@ mod tests {
         assert_eq!((moving, reads), (Err("unsettled"), SETTLE_READS));
     }
 
-    #[tokio::test]
-    async fn a_direct_host_neither_saves_nor_restores() {
-        DesktopMode::Foreground
-            .scope(async {
-                let mut focused = false;
-                let sent = transaction(
-                    || panic!("took the lane"),
-                    &mut focused,
-                    |_| -> Result<Option<()>> { panic!("read prior focus") },
-                    |focused, saved| {
-                        assert!(saved.is_none());
-                        *focused = true;
-                        Ok(())
-                    },
-                    |lease| {
-                        assert!(lease.is_none());
-                        Ok("sent")
-                    },
-                    |_, _, _| panic!("restored focus"),
-                );
-                assert!(focused);
-                assert_eq!(sent.unwrap(), "sent");
-                assert!(Dispatch::current().focus_guard().is_none());
-            })
-            .await;
-    }
-
-    /// The steps a transaction ran and what it answered.
-    fn run(saved: Option<&str>, focus: bool, body: bool, restore: bool) -> (Vec<String>, String) {
-        let mut steps = Vec::new();
-        let ran = std::cell::Cell::new(false);
-        let answer = transaction(
-            lane,
-            &mut steps,
-            |steps| {
-                steps.push("save".to_owned());
-                Ok(saved)
-            },
-            |steps, _| {
-                steps.push("focus".to_owned());
-                anyhow::ensure!(focus, "not focused");
-                Ok(())
-            },
-            |lease| {
-                assert!(lease.is_some());
-                ran.set(true);
-                anyhow::ensure!(body, "not sent");
-                Ok("sent")
-            },
-            |steps, prior, cleanup| {
-                assert!(cleanup > Instant::now());
-                steps.push(format!("restore {prior}"));
-                anyhow::ensure!(restore, "gone");
-                Ok(())
-            },
-        );
-        if ran.get() {
-            steps.push("body ran".to_owned());
-        }
-        let answer = answer.map_or_else(|error| error.to_string(), str::to_owned);
-        (steps, answer)
-    }
-
     #[test]
-    fn a_transaction_restores_whenever_focus_may_have_moved() {
-        assert_eq!(
-            run(None, true, true, true),
-            (vec!["save".into(), "body ran".into()], "sent".into())
-        );
-        let moved = |ran: bool| {
-            let mut steps = vec!["save".to_owned(), "focus".into(), "restore prior".into()];
-            steps.extend(ran.then(|| "body ran".to_owned()));
-            steps
-        };
-        let prior = Some("prior");
-        assert_eq!(run(prior, true, true, true), (moved(true), "sent".into()));
-        assert_eq!(
-            run(prior, false, true, true),
-            (moved(false), "not focused".into())
-        );
-        assert_eq!(
-            run(prior, true, true, false),
-            (
-                moved(true),
-                "the input was sent, but the prior focus could not be restored".into()
-            )
-        );
-        assert_eq!(
-            run(prior, true, false, false),
-            (
-                moved(true),
-                "not sent; the prior focus also could not be restored: gone".into()
-            )
-        );
-    }
-
-    #[test]
-    fn a_nested_transaction_borrows_the_outer_lease_and_only_the_outer_one_frees_it() {
+    fn a_nested_hold_borrows_the_outer_lease_and_only_the_outer_one_frees_it() {
         let outer = lane().unwrap();
         drop(hold(Some(&outer), || panic!("waited for its own lane")).unwrap());
         let (entered, entered_rx) = std::sync::mpsc::channel();

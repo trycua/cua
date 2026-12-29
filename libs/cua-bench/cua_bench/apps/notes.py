@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional
 
+from . import _applescript
 from .registry import App, launch
 
 if TYPE_CHECKING:
@@ -48,17 +49,13 @@ tell application "Notes"
         repeat with n in notes of f
             set noteTitle to name of n
             set noteBody to plaintext of n
-            set end of noteList to {title:noteTitle, body:noteBody, folder:folderName}
+            set end of noteList to {noteTitle, noteBody, folderName}
         end repeat
     end repeat
     return noteList
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return _parse_applescript_records(result.get("stdout", ""))
+        return await _applescript.fetch_records(self.session, script, ("title", "body", "folder"))
 
     async def get_note_by_title(self: "BoundApp", *, title: str) -> Optional[dict]:
         """Get a specific note by its title.
@@ -69,30 +66,21 @@ end tell
         Returns:
             Dict with 'title', 'body', 'folder' or None if not found.
         """
-        # Escape single quotes in title
-        escaped_title = title.replace("'", "'\\''")
         script = f"""
 tell application "Notes"
     repeat with f in folders
         set folderName to name of f
         repeat with n in notes of f
-            if name of n is "{escaped_title}" then
-                return {{title:name of n, body:plaintext of n, folder:folderName}}
+            if name of n is {_applescript.text(title)} then
+                return {{name of n, plaintext of n, folderName}}
             end if
         end repeat
     end repeat
     return missing value
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        stdout = result.get("stdout", "").strip()
-        if not stdout or stdout == "missing value":
-            return None
-        records = _parse_applescript_records(stdout)
-        return records[0] if records else None
+        note = await _applescript.fetch(self.session, script)
+        return dict(zip(("title", "body", "folder"), note, strict=True)) if note else None
 
     async def get_folders(self: "BoundApp") -> List[str]:
         """Get list of note folder names.
@@ -109,11 +97,7 @@ tell application "Notes"
     return folderNames
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return _parse_applescript_list(result.get("stdout", ""))
+        return await _applescript.fetch(self.session, script) or []
 
     async def get_notes_in_folder(self: "BoundApp", *, folder: str) -> List[dict]:
         """Get all notes in a specific folder.
@@ -124,22 +108,17 @@ end tell
         Returns:
             List of dicts with 'title' and 'body' keys.
         """
-        escaped_folder = folder.replace("'", "'\\''")
         script = f"""
 tell application "Notes"
     set noteList to {{}}
-    set targetFolder to folder "{escaped_folder}"
+    set targetFolder to folder {_applescript.text(folder)}
     repeat with n in notes of targetFolder
-        set end of noteList to {{title:name of n, body:plaintext of n}}
+        set end of noteList to {{name of n, plaintext of n}}
     end repeat
     return noteList
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return _parse_applescript_records(result.get("stdout", ""))
+        return await _applescript.fetch_records(self.session, script, ("title", "body"))
 
     async def create_note(
         self: "BoundApp",
@@ -158,97 +137,11 @@ end tell
         Returns:
             True if created successfully.
         """
-        escaped_title = title.replace('"', '\\"')
-        escaped_body = body.replace('"', '\\"')
-        escaped_folder = folder.replace('"', '\\"')
         script = f"""
 tell application "Notes"
-    tell folder "{escaped_folder}"
-        make new note with properties {{name:"{escaped_title}", body:"{escaped_body}"}}
+    tell folder {_applescript.text(folder)}
+        make new note with properties {{name:{_applescript.text(title)}, body:{_applescript.text(body)}}}
     end tell
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return result.get("return_code", 1) == 0
-
-
-def _parse_applescript_list(output: str) -> List[str]:
-    """Parse AppleScript list output like 'item1, item2, item3'."""
-    if not output.strip():
-        return []
-    # AppleScript returns comma-separated values
-    items = [item.strip() for item in output.strip().split(",")]
-    return [item for item in items if item]
-
-
-def _parse_applescript_records(output: str) -> List[dict]:
-    """Parse AppleScript record output.
-
-    AppleScript records look like: {title:"foo", body:"bar"}
-    """
-    if not output.strip():
-        return []
-
-    records = []
-    # Simple parsing - AppleScript returns records in a specific format
-    # For complex parsing, we'd need a proper parser
-    # This handles the basic case of {key:value, key:value}
-    output = output.strip()
-
-    # Handle list of records: {{...}, {...}}
-    if output.startswith("{{"):
-        # Remove outer braces
-        output = output[1:-1]
-        # Split on "}, {" to get individual records
-        parts = output.split("}, {")
-        for i, part in enumerate(parts):
-            if i == 0:
-                part = part[1:]  # Remove leading {
-            if i == len(parts) - 1:
-                part = part[:-1]  # Remove trailing }
-            record = _parse_single_record(part)
-            if record:
-                records.append(record)
-    elif output.startswith("{"):
-        # Single record
-        record = _parse_single_record(output[1:-1])
-        if record:
-            records.append(record)
-
-    return records
-
-
-def _parse_single_record(record_str: str) -> Optional[dict]:
-    """Parse a single AppleScript record string."""
-    if not record_str:
-        return None
-
-    result = {}
-    # Split on comma, but be careful of commas in values
-    parts = []
-    current = ""
-    in_quotes = False
-
-    for char in record_str:
-        if char == '"' and (not current or current[-1] != "\\"):
-            in_quotes = not in_quotes
-        elif char == "," and not in_quotes:
-            parts.append(current.strip())
-            current = ""
-            continue
-        current += char
-
-    if current.strip():
-        parts.append(current.strip())
-
-    for part in parts:
-        if ":" in part:
-            key, value = part.split(":", 1)
-            key = key.strip()
-            value = value.strip().strip('"')
-            result[key] = value
-
-    return result if result else None
+        return await _applescript.succeeds(self.session, script)

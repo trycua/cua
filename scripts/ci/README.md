@@ -231,8 +231,8 @@ cannot establish AX/UIA, capture, permission, video, fixture, or browser behavio
 The canonical runner's strict environment preflight still proves those before
 any behavioral rows.
 If `CUA_E2E_SOURCE_SHA` is set, the lightweight check fails when it differs
-from the checked-out SHA. For a hosted Linux X11 lane, enter its `xvfb-run` and
-`dbus-run-session` environment before running this check.
+from the checked-out SHA. For a hosted Linux X11 lane, run this check through
+`scripts/ci/linux/x11-session.sh`, which starts the same desktop.
 
 For desktop behavior, use a diagnostic lane only to narrow a failure. The
 complete Linux, Windows, and macOS runs at the stable exact candidate SHA
@@ -244,7 +244,8 @@ the checks independent of the action host. Filtered diagnostics and quick
 runs use one shared job and cannot issue a canonical certification.
 
 Desktop tests use `cua-driver-e2e-shared` per OS. Windows release builds read
-`cua-driver-e2e-browser`, the family seeded by the standalone browser build.
+`cua-driver-e2e-browser`. The full gate's desktop driver build on `main` and
+self-contained browser builds can seed this family. Test-only builds only read it.
 Windows native splits WPF and the cursor and menu cases from WebView2 and
 WinUI3. Each shard builds its own fixtures and the Electron sentinel.
 On same-repository PRs, the hosted Windows desktop driver build, live smoke
@@ -518,8 +519,21 @@ When CD runs standalone browsers, it builds the tests, report tool and Electron
 fixture once per OS alongside the release packages. The shards take the signed
 Windows driver and the Linux driver with both portal features from those x86_64
 builds. The one-day artifacts are scoped to the workflow run, OS and checked
-out commit SHA. A missing artifact fails the gate. Standalone runs and the
-full gate on `main` build a self-contained bundle per OS.
+out commit SHA. A missing artifact fails the gate. Standalone dispatches build
+a self-contained bundle per OS.
+
+In the full E2E gate, the Windows browser tests and desktop driver build in
+parallel. Both browser shards start once those two builds finish. They verify
+the test manifest and the default-feature release driver against the producer
+attempts and SHA-256 digests. A shard retry can use a successful build from an
+earlier attempt of the same run. Rerunning the build replaces its proof.
+Linux browsers still build a separate driver with both portal features.
+The Windows installer still builds from source.
+
+On a macOS release driver cache miss, the build looks for compiler objects
+from the last two completed scheduled Driver nightlies on `main`. The backup
+expires after two days. An unavailable backup leaves the build cold. Each
+run still builds the driver from its own checkout.
 On hosted macOS, each browser attempt writes to its own file and replays the
 log when the test exits. Browser updaters can keep writing diagnostics without
 delaying the next test or mixing output with a retry.

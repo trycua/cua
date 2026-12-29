@@ -123,7 +123,9 @@ def task_dir(workdir: str, task: Task) -> str:
 
 def check_command(cwd: str, check: str) -> str:
     """The verifier line: the task's check, in the task's directory."""
-    return f"cd {shlex.quote(cwd)} && {check}"
+    # `cd` on its own line: joined with `&&`, a check like `a || b` would run
+    # `b` elsewhere, and could pass, when the task's directory is missing.
+    return f"cd {shlex.quote(cwd)} || exit 1\n{check}"
 
 
 def parse_usage(usage_json: Optional[str]) -> dict[str, int]:
@@ -149,7 +151,7 @@ class TaskOutcome:
 
     id: str
     run_id: Optional[str]
-    status: str  # the run's status, or "missing" / "not_started"
+    status: str  # the run's status, or "missing" / "not_started" / "unreadable"
     phase: str = ""
     turn: int = 0
     stop_reason: Optional[str] = None
@@ -187,6 +189,11 @@ def build_report(meta: dict[str, Any], outcomes: Iterable[TaskOutcome]) -> dict[
         },
         "tasks": rows,
     }
+
+
+def report_ok(report: dict[str, Any]) -> bool:
+    """Whether every task's run ended well and no check failed."""
+    return report["summary"]["failed"] == 0 and all(t["status"] == "idle" for t in report["tasks"])
 
 
 def run_label(prefix: str, task: Task) -> str:
@@ -248,11 +255,7 @@ async def launch(args) -> dict[str, Any]:
     if not args.no_ensure:
         for line in await agents.ensure([args.harness]):
             print(f"  install {line}", file=sys.stderr)
-    runs = {}
-    for task in tasks:
-        run = await agents.run(args.harness, task.prompt_for(args.scripted), run_options(args, task))
-        runs[task.id] = run.run_id()
-        print(f"{task.id}: {run.run_id()}", file=sys.stderr)
+    runs: dict[str, str] = {}
     state = {
         "sandbox": args.connect or f"local:{sb.name()}",
         "image": args.image,
@@ -263,8 +266,28 @@ async def launch(args) -> dict[str, Any]:
         "scripted": bool(args.scripted),
         "runs": runs,
     }
-    Path(args.state).write_text(json.dumps(state, indent=2) + "\n")
+
+    def save() -> None:
+        Path(args.state).write_text(json.dumps(state, indent=2) + "\n")
+
+    # Saved before the first run and after each: a launch that fails part-way
+    # leaves runs working, and collect needs this file to reach them.
+    save()
+    for task in tasks:
+        run = await agents.run(args.harness, task.prompt_for(args.scripted), run_options(args, task))
+        runs[task.id] = run.run_id()
+        save()
+        print(f"{task.id}: {run.run_id()}", file=sys.stderr)
     return state
+
+
+async def _row(agents, guest, task: Task, run_id: Optional[str], workdir: str, wait_s: float) -> TaskOutcome:
+    """`_outcome`, where a task that cannot be read is one row, not the end of
+    the report for every other task."""
+    try:
+        return await _outcome(agents, guest, task, run_id, workdir, wait_s)
+    except Exception as e:  # noqa: BLE001 - reported in the row
+        return TaskOutcome(task.id, run_id, "unreadable", error=str(e) or type(e).__name__)
 
 
 async def _outcome(agents, guest, task: Task, run_id: Optional[str], workdir: str, wait_s: float) -> TaskOutcome:
@@ -316,7 +339,7 @@ async def collect(args) -> dict[str, Any]:
         if tid and tid not in runs:
             runs[tid] = info.run_id
     outcomes = [
-        await _outcome(agents, guest, t, runs.get(t.id), state["workdir"], args.wait)
+        await _row(agents, guest, t, runs.get(t.id), state["workdir"], args.wait)
         for t in tasks
     ]
     meta = {
@@ -333,7 +356,9 @@ async def collect(args) -> dict[str, Any]:
         f"{s['passed']}/{s['tasks']} passed, {s['failed']} failed, {s['pending']} pending -> {args.out}",
         file=sys.stderr,
     )
-    if args.delete:
+    if args.delete and any(o.status in ("unreadable", "unknown") for o in outcomes):
+        print("kept the sandbox: some tasks could not be read; run collect again", file=sys.stderr)
+    elif args.delete:
         await sb.delete()
     return report
 
@@ -395,7 +420,7 @@ async def main(argv: Optional[list[str]] = None) -> int:
         args.wait = args.wait or 900
     if args.cmd in ("collect", "run"):
         report = await collect(args)
-        return 0 if report["summary"]["failed"] == 0 else 1
+        return 0 if report_ok(report) else 1
     return 0
 
 

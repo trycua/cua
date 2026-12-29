@@ -55,6 +55,8 @@ jest.mock("expo-notifications", () => ({
   scheduleNotificationAsync: jest.fn(async () => "id"),
   addNotificationResponseReceivedListener: jest.fn(() => ({ remove: jest.fn() })),
   getLastNotificationResponseAsync: jest.fn(async () => null),
+  dismissAllNotificationsAsync: jest.fn(async () => {}),
+  unregisterForNotificationsAsync: jest.fn(async () => {}),
   getDevicePushTokenAsync: jest.fn(async () => {
     throw new Error("no push token on this build");
   }),

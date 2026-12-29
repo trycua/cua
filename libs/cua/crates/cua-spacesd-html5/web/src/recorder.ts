@@ -117,6 +117,20 @@ export function recorderMime(preferMp4: boolean): string | undefined {
   return options.find((type) => MediaRecorder.isTypeSupported(type));
 }
 
+/** Whether `url` is a recorder on this computer: a loopback WebSocket, as the
+ * CLI serves. The address comes from the page's link, which anyone can write,
+ * and it is sent everything on the screen. */
+export function isRecorderUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname;
+  return parsed.protocol === "ws:" && (host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host));
+}
+
 export class SkillRecorder {
   private recorder: MediaRecorder | null = null;
   private readonly chunks: Blob[] = [];
@@ -142,15 +156,21 @@ export class SkillRecorder {
     this.log.add(event, performance.now());
   }
 
-  /** Stops and uploads. Resolves when the CLI has the whole recording. */
+  /** Stops and uploads. Resolves when the whole recording went out, and
+   * rejects when the CLI went away before that. */
   async finish(): Promise<number> {
     const recorder = this.recorder;
     if (!recorder) return 0;
     this.recorder = null;
-    await new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
-      recorder.stop();
-    });
+    // One that failed is stopped already, and says so only once: what it
+    // recorded until then still counts.
+    if (recorder.state !== "inactive") {
+      await new Promise<void>((resolve) => {
+        recorder.onstop = () => resolve();
+        recorder.stop();
+      });
+    }
+    for (const track of recorder.stream.getTracks()) track.stop();
     const video = new Uint8Array(await new Blob(this.chunks).arrayBuffer());
     const payload = frameRecording(
       {
@@ -172,7 +192,12 @@ export class SkillRecorder {
         for (let at = 0; at < payload.byteLength; at += step) socket.send(payload.slice(at, at + step));
         socket.close(1000);
       };
-      socket.onclose = () => resolve();
+      // A CLI that stops reading closes without an error. What it did not
+      // take stays counted as buffered.
+      socket.onclose = () => {
+        if (socket.bufferedAmount === 0) resolve();
+        else reject(new Error("the recorder stopped before it had the whole recording"));
+      };
       socket.onerror = () => reject(new Error(`could not reach the recorder at ${this.url}`));
     });
     return payload.byteLength;

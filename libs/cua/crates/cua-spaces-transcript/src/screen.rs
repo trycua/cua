@@ -62,6 +62,17 @@ impl ScreenCell {
     }
 }
 
+/// Most columns, and most rows, a screen has.
+pub const MAX_SIDE: usize = 4096;
+/// Most cells a screen has (a 4K display full of tiny text is about half).
+/// Every cell costs memory, so a recording's header cannot ask for more.
+pub const MAX_CELLS: usize = 1 << 19;
+
+/// Whether a screen of this size can be rendered.
+pub fn size_is_supported(columns: usize, rows: usize) -> bool {
+    columns <= MAX_SIDE && rows <= MAX_SIDE && columns * rows <= MAX_CELLS
+}
+
 /// A rectangular grid of cells: what a human would have seen at one instant.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ScreenBuffer {
@@ -75,9 +86,10 @@ pub struct ScreenBuffer {
 }
 
 impl ScreenBuffer {
+    /// A blank screen. A size outside the supported range is clamped to it.
     pub fn new(columns: usize, rows: usize) -> Self {
-        let columns = columns.max(1);
-        let rows = rows.max(1);
+        let columns = columns.clamp(1, MAX_SIDE);
+        let rows = rows.clamp(1, MAX_SIDE.min(MAX_CELLS / columns));
         ScreenBuffer {
             columns,
             rows,
@@ -101,6 +113,19 @@ impl ScreenBuffer {
             return;
         }
         self.cells[row * self.columns + column] = cell;
+    }
+
+    /// Adds a combining mark to a cell in place. Copying the cell instead
+    /// makes a run of marks quadratic. The second half of a wide character
+    /// holds no text, so a mark on it belongs to the first half.
+    pub(crate) fn append(&mut self, row: usize, column: usize, mark: &str) {
+        if row < self.rows && column < self.columns {
+            let mut index = row * self.columns + column;
+            if column > 0 && self.cells[index].is_wide_continuation {
+                index -= 1;
+            }
+            self.cells[index].character.push_str(mark);
+        }
     }
 
     /// One row as text, with trailing blanks removed.
@@ -133,8 +158,12 @@ impl ScreenBuffer {
     }
 
     pub fn attributes_for_row(&self, row: usize) -> Vec<CellAttributes> {
-        (0..self.columns)
-            .map(|c| self.get(row, c).attributes)
+        if row >= self.rows {
+            return vec![CellAttributes::default(); self.columns];
+        }
+        self.cells[row * self.columns..(row + 1) * self.columns]
+            .iter()
+            .map(|cell| cell.attributes)
             .collect()
     }
 
@@ -160,22 +189,14 @@ impl ScreenBuffer {
         count: usize,
         blank: &ScreenCell,
     ) {
-        if count == 0 || top >= bottom {
+        if count == 0 || top > bottom {
             return;
         }
         let n = count.min(bottom - top + 1);
-        for row in top..=(bottom - n) {
-            let source = (row + n) * self.columns;
-            let dest = row * self.columns;
-            for column in 0..self.columns {
-                self.cells[dest + column] = self.cells[source + column].clone();
-            }
-        }
-        for row in (bottom - n + 1)..=bottom {
-            for column in 0..self.columns {
-                self.cells[row * self.columns + column] = blank.clone();
-            }
-        }
+        let region = &mut self.cells[top * self.columns..(bottom + 1) * self.columns];
+        region.rotate_left(n * self.columns);
+        let kept = region.len() - n * self.columns;
+        region[kept..].fill(blank.clone());
     }
 
     pub(crate) fn scroll_down(
@@ -185,24 +206,29 @@ impl ScreenBuffer {
         count: usize,
         blank: &ScreenCell,
     ) {
-        if count == 0 || top >= bottom {
+        if count == 0 || top > bottom {
             return;
         }
         let n = count.min(bottom - top + 1);
-        let mut row = bottom as i64;
-        while row >= (top + n) as i64 {
-            let source = (row as usize - n) * self.columns;
-            let dest = row as usize * self.columns;
-            for column in 0..self.columns {
-                self.cells[dest + column] = self.cells[source + column].clone();
-            }
-            row -= 1;
-        }
-        for row in top..=(top + n - 1) {
-            for column in 0..self.columns {
-                self.cells[row * self.columns + column] = blank.clone();
-            }
-        }
+        let region = &mut self.cells[top * self.columns..(bottom + 1) * self.columns];
+        region.rotate_right(n * self.columns);
+        region[..n * self.columns].fill(blank.clone());
+    }
+
+    /// Moves the cells of `row` from `column` on `n` places right, blanking
+    /// the gap. Cells pushed past the edge are lost.
+    pub(crate) fn insert_cells(&mut self, row: usize, column: usize, n: usize, blank: &ScreenCell) {
+        let tail = &mut self.cells[row * self.columns + column..(row + 1) * self.columns];
+        tail.rotate_right(n);
+        tail[..n].fill(blank.clone());
+    }
+
+    /// Removes `n` cells of `row` at `column`, moving the rest left.
+    pub(crate) fn delete_cells(&mut self, row: usize, column: usize, n: usize, blank: &ScreenCell) {
+        let tail = &mut self.cells[row * self.columns + column..(row + 1) * self.columns];
+        tail.rotate_left(n);
+        let kept = tail.len() - n;
+        tail[kept..].fill(blank.clone());
     }
 
     pub(crate) fn fill_all(&mut self, blank: &ScreenCell) {

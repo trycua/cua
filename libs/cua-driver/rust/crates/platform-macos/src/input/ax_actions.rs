@@ -5,6 +5,7 @@
 
 use crate::ax::bindings::*;
 use crate::events::{AxSignal, AxWait};
+use cua_driver_core::os::{Refusal, RefusalCode};
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
@@ -105,31 +106,15 @@ pub fn capture_nearest_container_selection(element_ptr: usize) -> Option<Selecti
     }
 }
 
-/// The live `AXEnabled` read said the target is disabled, so nothing was sent.
-/// Tools turn this into a structured `element_disabled` refusal.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "refusing {action}: the target reports AXEnabled=false, so the app would ignore it. \
-     Nothing was sent. Snapshot again and act once the element reports enabled"
-)]
-pub struct ElementDisabled {
-    pub action: String,
-}
-
-impl ElementDisabled {
-    pub const CODE: &'static str = "element_disabled";
-}
-
 fn ensure_ax_enabled_if(
     enabled: Option<bool>,
     action: &str,
     ignores_disabled: impl FnOnce() -> bool,
 ) -> anyhow::Result<()> {
     if enabled == Some(false) && !ignores_disabled() {
-        return Err(ElementDisabled {
-            action: action.to_owned(),
-        }
-        .into());
+        let detail =
+            format!("the target reports AXEnabled=false, so the app would ignore {action}");
+        return Err(Refusal::new(RefusalCode::ElementDisabled, detail).into());
     }
     Ok(())
 }
@@ -351,16 +336,14 @@ pub fn element_has_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
         || unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXFocused") } == Some(true)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "the addressed element did not acquire keyboard focus; no key was dispatched. Click the field \
-     by element_token first, then retry"
-)]
-pub struct KeyFocusUnconfirmed;
+fn focus_unconfirmed() -> Refusal {
+    let detail = "the element did not take the keyboard focus, so click it first";
+    Refusal::new(RefusalCode::OperationFailed, detail).reason("target_focus_unconfirmed")
+}
 
 /// Focus `target` and confirm it holds keyboard focus before `dispatch` runs.
-/// A target whose focus is not confirmed within 200ms fails with
-/// [`KeyFocusUnconfirmed`] and nothing is dispatched; `None` dispatches as is.
+/// Nothing is dispatched to a target whose focus is not confirmed within
+/// 200 ms; `None` dispatches as is.
 pub fn with_confirmed_key_focus<T>(
     pid: i32,
     target: Option<usize>,
@@ -376,7 +359,7 @@ pub fn with_confirmed_key_focus<T>(
                     Err(error) => Some(Err(error)),
                 }
             })
-            .unwrap_or_else(|| Err(KeyFocusUnconfirmed.into()))?;
+            .unwrap_or_else(|| Err(focus_unconfirmed().into()))?;
     }
     dispatch()
 }
@@ -403,15 +386,11 @@ mod tests {
     #[test]
     fn disabled_elements_are_refused_before_dispatch() {
         let error = ensure_ax_enabled(Some(false), "AXPick").unwrap_err();
-        let disabled = error
-            .downcast_ref::<ElementDisabled>()
-            .expect("a disabled target is a typed refusal");
-        assert_eq!(disabled.action, "AXPick");
-        let message = error.to_string();
-        assert!(message.contains("AXEnabled=false"));
+        let refusal = Refusal::from(error);
+        assert!(refusal.is(RefusalCode::ElementDisabled));
+        assert!(refusal.to_string().contains("AXPick"));
         // A foreground retry does not enable a disabled control.
-        assert!(!message.contains("foreground"));
-        assert!(!message.contains("bring_to_front"));
+        assert_eq!(refusal.fault().unwrap().escalation, None);
     }
 
     #[test]

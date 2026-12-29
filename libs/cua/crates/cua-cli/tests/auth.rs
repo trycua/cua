@@ -121,6 +121,21 @@ async fn device_login_then_status_and_logout() {
     assert!(o.stdout.contains("Not logged in."));
 }
 
+/// A store that cannot be read or emptied (as a locked keychain) is an error:
+/// `logout` never says "Not logged in" while a session may still be stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logout_reports_a_store_it_cannot_empty() {
+    let issuer = fake_issuer().await;
+    let mut h = Home::new();
+    h.set("CUA_OIDC_ISSUER", &issuer.url);
+    std::fs::create_dir_all(h.cua_home().join("credentials.json")).unwrap();
+    let o = h.run(&["auth", "logout"]).await;
+    assert_ne!(o.code, 0, "{o:?}");
+    assert!(!o.stdout.contains("Not logged in"), "{o:?}");
+    assert!(!o.stdout.contains("Logged out"), "{o:?}");
+    assert!(o.stderr.contains("credential store"), "{o:?}");
+}
+
 /// Stores a signed-in session (the file store) holding `access_token`.
 fn sign_in(h: &Home, access_token: &str) {
     let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();

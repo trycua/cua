@@ -90,7 +90,7 @@ impl Host<'_> {
         self.log.push(view);
         if let Some(capture) = capture {
             let image = self.capture_image(capture).await?;
-            self.log.content.push(image);
+            self.log.image(image);
         }
         Ok(())
     }

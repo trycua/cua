@@ -125,6 +125,11 @@ impl cua_cluster::node::JobExecutor for ModalExecutor {
     ) -> cua_cluster::node::ExecOutcome {
         use cua_cluster::node::{ExecEnd, ExecOutcome};
         use cua_sandbox_core::{CreateOptions, ProviderKind};
+        // Placement never sends one here; a sandbox at Modal has none of the
+        // Space's network rules and spends the owner's money, so ask again.
+        if cua_cluster::model::from_space(&job.env) {
+            return ExecOutcome::ended(ExecEnd::Error(cua_cluster::model::cloud_refused(NAME)));
+        }
         let mut out = ExecOutcome::ended(ExecEnd::Exited(0));
         let image = if job.image.trim().is_empty() {
             default_image()
@@ -200,4 +205,45 @@ pub fn factory(_dir: &Path, _max: u32) -> Result<LinkFactory, CuaError> {
     Err(CuaError::Unsupported(
         "this cua is built without the Modal provider (feature contrib-modal)".into(),
     ))
+}
+
+#[cfg(all(test, feature = "contrib-modal"))]
+mod tests {
+    use super::*;
+    use cua_cluster::model::{ENV_PARENT_NETWORK, ENV_PARENT_SPACE, ENV_RUN_SUBMITTER};
+    use cua_cluster::node::{ExecEnd, JobExecutor as _};
+
+    #[tokio::test]
+    async fn a_job_from_a_space_never_starts_a_modal_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        // No provider: a job that gets past the check fails on the sandbox.
+        let exec = ModalExecutor {
+            sandboxes: cua_sandbox_core::Sandboxes::builder()
+                .state_dir(dir.path())
+                .build(),
+        };
+        let run = async |env: &[(&str, &str)]| {
+            let job = cua_cluster::JobSpec {
+                argv: vec!["true".into()],
+                env: env
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Default::default()
+            };
+            match exec.run(&job, "cj-test-1", Default::default()).await.end {
+                ExecEnd::Error(why) => why,
+                other => panic!("{other:?}"),
+            }
+        };
+        let refused = cua_cluster::model::cloud_refused(NAME);
+        for env in [
+            [(ENV_PARENT_SPACE, "local:a")],
+            [(ENV_RUN_SUBMITTER, "pc:local:a")],
+            [(ENV_PARENT_NETWORK, "{oops")],
+        ] {
+            assert_eq!(run(&env).await, refused, "{env:?}");
+        }
+        assert_ne!(run(&[]).await, refused, "the owner's own job");
+    }
 }

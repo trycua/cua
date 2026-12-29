@@ -52,11 +52,17 @@ pub fn read_records(dir: &Path) -> Vec<OverlayRecord> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .take(64)
         .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if meta.len() > 64 * 1024 {
-                return None;
-            }
-            serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()
+            use std::io::Read as _;
+            const MAX: u64 = 64 * 1024;
+            let mut bytes = Vec::new();
+            crate::sys::open_regular(&e.path())
+                .ok()?
+                .take(MAX + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (bytes.len() as u64 <= MAX)
+                .then(|| serde_json::from_slice(&bytes).ok())
+                .flatten()
         })
         .filter(|r: &OverlayRecord| !r.name.is_empty() && !r.path.is_empty())
         .collect();
@@ -87,11 +93,11 @@ pub fn overlaid_pin(id: &str, record: &OverlayRecord) -> Check {
     .fact("overlay_sha256", &record.sha256)
 }
 
-/// sha256 (hex) of a file.
+/// sha256 (hex) of a regular file.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::sys::open_regular(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {

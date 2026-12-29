@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::node::write_synced;
 use super::wire::Pending;
 use crate::{Error, Result};
 
@@ -27,11 +28,16 @@ impl Outbox {
         let mut items = vec![];
         for e in std::fs::read_dir(&dir)? {
             let p = e?.path();
-            if p.extension().is_some_and(|x| x == "json")
-                && let Ok(b) = std::fs::read(&p)
-                && let Ok(item) = serde_json::from_slice::<Pending>(&b)
-            {
-                items.push(item);
+            if p.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            let read = std::fs::read(&p).map_err(Error::from);
+            match read.and_then(|b| Ok(serde_json::from_slice::<Pending>(&b)?)) {
+                Ok(item) => items.push(item),
+                // Its bytes are still a version in a store here.
+                Err(e) => {
+                    tracing::error!(file = %p.display(), error = %e, "replica: a change waiting for the owner cannot be read");
+                }
             }
         }
         items.sort_by(|a, b| (a.ts_ms, &a.id).cmp(&(b.ts_ms, &b.id)));
@@ -43,11 +49,7 @@ impl Outbox {
     }
 
     pub fn add(&mut self, p: Pending) -> Result<()> {
-        let f = self.file(&p.id);
-        cua_home::guard_write(&f)?;
-        let tmp = f.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&p)?)?;
-        std::fs::rename(&tmp, &f)?;
+        write_synced(&self.file(&p.id), &serde_json::to_vec(&p)?)?;
         self.items.push(p);
         Ok(())
     }
@@ -70,9 +72,10 @@ impl Outbox {
     pub fn rebase(&mut self, old: &str, new: &str) -> Result<()> {
         for i in 0..self.items.len() {
             if self.items[i].base.as_deref() == Some(old) {
-                self.items[i].base = Some(new.to_string());
-                let f = self.file(&self.items[i].id);
-                std::fs::write(&f, serde_json::to_vec(&self.items[i])?)?;
+                let mut item = self.items[i].clone();
+                item.base = Some(new.to_string());
+                write_synced(&self.file(&item.id), &serde_json::to_vec(&item)?)?;
+                self.items[i] = item;
             }
         }
         Ok(())
@@ -100,5 +103,43 @@ impl Outbox {
             .iter()
             .filter_map(|p| p.meta.as_ref().map(|m| m.size))
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wire::{Cond, Src};
+    use super::*;
+
+    /// A crash while a waiting change is rewritten must not cost the change:
+    /// its file is replaced whole, never emptied and written again.
+    #[test]
+    fn a_rebase_replaces_the_file_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Outbox::open(dir.path()).unwrap();
+        out.add(Pending {
+            id: "p1".into(),
+            key: "a".into(),
+            meta: None,
+            base: Some("v1".into()),
+            src: Src::Spool {
+                key: "a".into(),
+                version: "v2".into(),
+            },
+            cond: Cond::None,
+            machine: "studio".into(),
+            name: "studio".into(),
+            ts_ms: 1,
+            body: None,
+            overwrite: false,
+        })
+        .unwrap();
+        let before = std::fs::read(out.file("p1")).unwrap();
+        let old = dir.path().join("old");
+        std::fs::hard_link(out.file("p1"), &old).unwrap();
+        out.rebase("v1", "v3").unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), before);
+        let again = Outbox::open(dir.path()).unwrap();
+        assert_eq!(again.items()[0].base.as_deref(), Some("v3"));
     }
 }

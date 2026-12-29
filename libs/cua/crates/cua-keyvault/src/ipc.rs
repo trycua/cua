@@ -30,9 +30,10 @@ use crate::audit::{AuditEntry, Verification};
 #[cfg(any(unix, windows))]
 use crate::broker::StageSink;
 use crate::broker::{
-    AccessRequest, ApproveOptions, Broker, Decision, ImportReport, ImportSpec, InitRequest,
-    Inventory, ItemPage, LockOutcome, LoginOutcome, LoginRequest, PasswordImportSpec, PendingView,
-    RuleSpec, SiteIcon, Status, TeleportOutcome, TeleportRequest, TeleportStage, UnlockRequest,
+    AccessRequest, ApproveOptions, Broker, Decision, DeliveryOptions, ImportReport, ImportSpec,
+    InitRequest, Inventory, ItemPage, LockOutcome, LoginOutcome, LoginRequest, PasswordImportSpec,
+    PendingView, RuleSpec, SiteIcon, Status, TeleportOutcome, TeleportRequest, TeleportStage,
+    UnlockRequest, VerifyPassphraseRequest,
 };
 use crate::caller::{CallerIdentity, TrustPolicy};
 use crate::model::{Delivery, Grant, ItemPolicy, UnattendedRule, UnlockPolicy};
@@ -42,6 +43,9 @@ use crate::{Error, Result};
 pub const MAX_FRAME: usize = 1024 * 1024;
 /// Idle time before the server drops a connection.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a client may take to read one frame.
+#[cfg(any(unix, windows))]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests per connection.
 pub const MAX_REQUESTS_PER_CONNECTION: usize = 10_000;
 
@@ -55,6 +59,8 @@ pub enum Request {
     Init(InitRequest),
     /// Unlock.
     Unlock(UnlockRequest),
+    /// Check the passphrase, locked or unlocked, changing nothing.
+    VerifyPassphrase(VerifyPassphraseRequest),
     /// Lock.
     Lock,
     /// The kill switch.
@@ -182,7 +188,15 @@ pub enum Request {
         id: String,
     },
     /// Teleport items to a target.
-    Teleport(TeleportRequest),
+    Teleport {
+        /// What to deliver, and where.
+        #[serde(flatten)]
+        request: TeleportRequest,
+        /// The user's choices. Older clients never sent any: the strict
+        /// ones. An older daemon ignores them, which is as strict.
+        #[serde(default)]
+        options: DeliveryOptions,
+    },
     /// Import and immediately teleport, as one call with one presence
     /// confirmation (`Broker::import_and_teleport`): what a direct
     /// (non-MCP) teleport uses instead of exporting and uploading on its
@@ -203,6 +217,9 @@ pub enum Request {
         /// says otherwise (older clients never sent it).
         #[serde(default = "default_true")]
         launch: bool,
+        /// The user's choices, as in [`Request::Teleport`].
+        #[serde(default)]
+        options: DeliveryOptions,
     },
     /// Wipe deliveries on a target.
     Release {
@@ -227,11 +244,6 @@ pub fn error_code(e: &Error) -> &'static str {
         Error::Locked => "locked",
         Error::NoVault(_) => "no_vault",
         Error::Disabled => "disabled",
-        // Distinguishable from a plain "forbidden" (S1): the caller can
-        // retry with relay_plaintext_ack instead of treating this as a
-        // dead end, the way a UI shows an acknowledgement prompt rather
-        // than a raw error.
-        Error::Forbidden(m) if m.contains("relay_plaintext_ack") => "relay_plaintext_unsealed",
         Error::Forbidden(_) => "forbidden",
         Error::PresenceFailed(_) => "presence_failed",
         Error::Denied(_) => "denied",
@@ -341,6 +353,13 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, bytes: &[u8]) -> std::
     w.flush().await
 }
 
+/// [`write_frame`] to a client, which gets [`WRITE_TIMEOUT`] to take it: one
+/// that stopped reading (a suspended process) counts as gone.
+#[cfg(any(unix, windows))]
+async fn write_reply<W: AsyncWriteExt + Unpin>(w: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, write_frame(w, bytes)).await?
+}
+
 /// Dispatches one request for a verified caller.
 pub async fn dispatch(broker: &Broker, caller: &CallerIdentity, req: Request) -> Response {
     macro_rules! reply {
@@ -360,6 +379,7 @@ pub async fn dispatch(broker: &Broker, caller: &CallerIdentity, req: Request) ->
                 .map(|k| serde_json::json!({ "recovery_key": k }))
         ),
         Request::Unlock(r) => reply!(broker.unlock(caller, r).await),
+        Request::VerifyPassphrase(r) => reply!(broker.verify_passphrase(caller, r).await),
         Request::Lock => reply!(broker.lock(caller).await),
         Request::SetDisabled { disabled } => reply!(broker.set_disabled(caller, disabled).await),
         Request::SetAutoWipe { on } => reply!(broker.set_auto_wipe(caller, on).await),
@@ -425,17 +445,22 @@ pub async fn dispatch(broker: &Broker, caller: &CallerIdentity, req: Request) ->
         Request::ListRules => reply!(broker.list_rules(caller).await),
         Request::AddRule(spec) => reply!(broker.add_rule(caller, spec).await),
         Request::RemoveRule { id } => reply!(broker.remove_rule(caller, &id).await),
-        Request::Teleport(r) => reply!(broker.teleport(caller, r).await),
+        Request::Teleport { request, options } => {
+            reply!(broker.teleport_with_options(caller, request, options).await)
+        }
         Request::ImportAndTeleport {
             spec,
             target,
             save,
             launch,
-            ..
+            options,
+            progress: _,
         } => {
             reply!(
                 broker
-                    .import_and_teleport_launching(caller, spec, target, save, launch, None)
+                    .import_and_teleport_with_options(
+                        caller, spec, target, save, launch, options, None
+                    )
                     .await
             )
         }
@@ -917,19 +942,20 @@ pub async fn serve(listener: tokio::net::UnixListener, broker: Arc<Broker>, poli
 }
 
 /// Maximum total time allowed to acquire a verification slot and complete
-/// kernel/bundle peer identification on Unix sockets. Generous enough to hash
-/// a ~230 MiB Linux AppImage bundle on a slow disk while preventing indefinite
-/// hangs from a stalling same-UID FUSE server.
-#[cfg(unix)]
+/// peer identification (kernel and bundle checks on Unix, the Authenticode
+/// check on Windows). Generous enough to hash a ~230 MiB Linux AppImage bundle
+/// on a slow disk while preventing indefinite hangs from an executable on a
+/// file system that stalls (a same-UID FUSE server, a dead network share).
+#[cfg(any(unix, windows))]
 const PEER_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum number of concurrent blocking Unix peer verifications. Keeping the
+/// Maximum number of concurrent blocking peer verifications. Keeping the
 /// semaphore permit inside `spawn_blocking` until the syscall returns ensures
-/// a stalling FUSE server can never exhaust Tokio's blocking thread pool.
-#[cfg(unix)]
+/// a stalling file system can never exhaust Tokio's blocking thread pool.
+#[cfg(any(unix, windows))]
 const MAX_CONCURRENT_PEER_VERIFICATIONS: usize = 4;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn peer_verify_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEM.get_or_init(|| {
@@ -939,7 +965,7 @@ fn peer_verify_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn run_peer_verify<F>(
     sem: Arc<tokio::sync::Semaphore>,
     verify_timeout: Duration,
@@ -1055,18 +1081,37 @@ pub async fn serve_pipe(mut listener: PipeListener, broker: Arc<Broker>, policy:
     }
 }
 
+/// [`crate::winpeer::identify_pipe_peer`], bounded like the Unix check: it
+/// opens and hashes the peer's executable, which may take arbitrarily long.
+#[cfg(windows)]
+async fn identify_pipe_peer_async(
+    pipe: &impl std::os::windows::io::AsHandle,
+    policy: TrustPolicy,
+    side: crate::winpeer::PipeSide,
+) -> std::result::Result<CallerIdentity, crate::caller::PeerError> {
+    use std::os::windows::io::AsRawHandle;
+    // Duplicate the pipe handle so that even if the check times out and the
+    // caller drops `pipe`, the blocking thread cannot inspect a closed or
+    // reused handle.
+    let owned = pipe
+        .as_handle()
+        .try_clone_to_owned()
+        .map_err(|e| crate::caller::PeerError::Unavailable(e.to_string()))?;
+    run_peer_verify(
+        peer_verify_semaphore().clone(),
+        PEER_VERIFY_TIMEOUT,
+        move || crate::winpeer::identify_pipe_peer(owned.as_raw_handle(), &policy, side),
+    )
+    .await
+}
+
 #[cfg(windows)]
 async fn handle_pipe(
     mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
     broker: Arc<Broker>,
     policy: &TrustPolicy,
 ) {
-    use std::os::windows::io::AsRawHandle;
-    match crate::winpeer::identify_pipe_peer(
-        pipe.as_raw_handle(),
-        policy,
-        crate::winpeer::PipeSide::Client,
-    ) {
+    match identify_pipe_peer_async(&pipe, policy.clone(), crate::winpeer::PipeSide::Client).await {
         Ok(caller) => serve_connection(pipe, caller, broker).await,
         Err(e) => refuse(&mut pipe, &broker, e).await,
     }
@@ -1086,6 +1131,21 @@ async fn refuse<S: AsyncWriteExt + Unpin>(
     }
 }
 
+/// A reply as frame bytes. One over [`MAX_FRAME`] becomes an error the client
+/// can show, instead of a connection that closes without an answer.
+#[cfg(any(unix, windows))]
+fn encode_reply(resp: &Response) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(resp)?;
+    if bytes.len() <= MAX_FRAME {
+        return Ok(bytes);
+    }
+    let n = bytes.len();
+    bytes.zeroize();
+    serde_json::to_vec(&Response::err(&Error::Invalid(format!(
+        "the answer is {n} bytes; the limit is {MAX_FRAME}. Ask for fewer entries"
+    ))))
+}
+
 /// Answers one identified peer's requests until it goes away.
 #[cfg(any(unix, windows))]
 async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
@@ -1100,8 +1160,8 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             _ => return,
         };
         let parsed = serde_json::from_slice::<Request>(&frame);
-        // An `init` or `unlock` frame carries a passphrase: wipe the raw
-        // bytes as soon as they are parsed.
+        // `init`, `unlock` and `verify_passphrase` frames carry a passphrase:
+        // wipe the raw bytes as soon as they are parsed.
         frame.zeroize();
         let resp = match parsed {
             Ok(Request::ImportAndTeleport {
@@ -1110,9 +1170,19 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 save,
                 progress: true,
                 launch,
+                options,
             }) => {
-                match teleport_streaming(&mut stream, &broker, &caller, spec, target, save, launch)
-                    .await
+                match teleport_streaming(
+                    &mut stream,
+                    &broker,
+                    &caller,
+                    spec,
+                    target,
+                    save,
+                    launch,
+                    options,
+                )
+                .await
                 {
                     Some(r) => r,
                     None => return,
@@ -1121,12 +1191,12 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             Ok(req) => dispatch(&broker, &caller, req).await,
             Err(e) => Response::err(&Error::Invalid(format!("bad request: {e}"))),
         };
-        let Ok(mut bytes) = serde_json::to_vec(&resp) else {
+        let Ok(mut bytes) = encode_reply(&resp) else {
             return;
         };
         drop(resp);
         // An `init` reply carries the recovery key.
-        let written = write_frame(&mut stream, &bytes).await;
+        let written = write_reply(&mut stream, &bytes).await;
         bytes.zeroize();
         if written.is_err() {
             return;
@@ -1136,8 +1206,11 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 /// `import_and_teleport` with its stages written as frames while it runs;
 /// the reply is returned for the caller to write. None when the client went
-/// away (the teleport still finishes).
+/// away (the teleport still finishes). The teleport never waits for the
+/// client to read: it takes the broker's locks, so leaving it half polled
+/// could stop every other caller too.
 #[cfg(any(unix, windows))]
+#[allow(clippy::too_many_arguments)]
 async fn teleport_streaming<S: AsyncWriteExt + Unpin>(
     stream: &mut S,
     broker: &Broker,
@@ -1146,39 +1219,54 @@ async fn teleport_streaming<S: AsyncWriteExt + Unpin>(
     target: String,
     save: bool,
     launch: bool,
+    options: DeliveryOptions,
 ) -> Option<Response> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TeleportStage>();
     let sink: StageSink = Arc::new(move |s| {
         let _ = tx.send(s);
     });
-    let work = broker.import_and_teleport_launching(caller, spec, target, save, launch, Some(sink));
-    tokio::pin!(work);
-    let mut connected = true;
-    let mut sent = 0usize;
-    // Bounded: the teleport future ends, and at most MAX_STAGE_FRAMES go out.
-    let result = loop {
-        tokio::select! {
-            r = &mut work => break r,
-            Some(s) = rx.recv() => {
-                if connected && sent < MAX_STAGE_FRAMES {
-                    sent += 1;
-                    let frame = serde_json::to_vec(&Response::stage(s)).unwrap_or_default();
-                    connected = write_frame(stream, &frame).await.is_ok();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let work = async move {
+        let result = broker
+            .import_and_teleport_with_options(
+                caller,
+                spec,
+                target,
+                save,
+                launch,
+                options,
+                Some(sink),
+            )
+            .await;
+        let _ = done_tx.send(());
+        result
+    };
+    // Owns the receiver: once a write fails, later stages go nowhere.
+    let write_stages = async move {
+        let mut sent = 0usize;
+        let mut done = false;
+        // Bounded: the teleport ends, and closing the channel then ends this.
+        loop {
+            let stage = tokio::select! {
+                s = rx.recv() => s,
+                _ = &mut done_rx, if !done => {
+                    done = true;
+                    rx.close();
+                    continue;
                 }
+            };
+            let Some(stage) = stage else {
+                return Ok::<(), std::io::Error>(());
+            };
+            if sent < MAX_STAGE_FRAMES {
+                sent += 1;
+                let frame = serde_json::to_vec(&Response::stage(stage)).unwrap_or_default();
+                write_reply(stream, &frame).await?;
             }
         }
     };
-    if !connected {
-        return None;
-    }
-    while let Ok(s) = rx.try_recv() {
-        if sent >= MAX_STAGE_FRAMES {
-            break;
-        }
-        sent += 1;
-        let frame = serde_json::to_vec(&Response::stage(s)).unwrap_or_default();
-        write_frame(stream, &frame).await.ok()?;
-    }
+    let (result, written) = tokio::join!(work, write_stages);
+    written.ok()?;
     Some(match result {
         Ok(v) => Response::ok(v),
         Err(e) => Response::err(&e),
@@ -1342,7 +1430,6 @@ impl KeyvaultClient {
         path: &Path,
         check: ServerCheck,
     ) -> std::result::Result<Self, ConnectError> {
-        use std::os::windows::io::AsRawHandle;
         let stream = crate::winpipe::open_client(&crate::winpipe::pipe_name(path))
             .await
             .map_err(|e| {
@@ -1355,12 +1442,10 @@ impl KeyvaultClient {
         let server = match check {
             ServerCheck::Unverified => None,
             ServerCheck::Require(policy) => {
-                let id = crate::winpeer::identify_pipe_peer(
-                    stream.as_raw_handle(),
-                    &policy,
-                    crate::winpeer::PipeSide::Server,
-                )
-                .map_err(|e| ConnectError::Other(e.to_string()))?;
+                let id =
+                    identify_pipe_peer_async(&stream, policy, crate::winpeer::PipeSide::Server)
+                        .await
+                        .map_err(|e| ConnectError::Other(e.to_string()))?;
                 if !id.first_party {
                     return Err(ConnectError::Impostor {
                         path: path.to_path_buf(),
@@ -1406,7 +1491,7 @@ impl KeyvaultClient {
     ) -> Result<Value> {
         let mut bytes = serde_json::to_vec(req)?;
         let written = write_frame(&mut self.stream, &bytes).await;
-        // `init` and `unlock` frames carry a passphrase.
+        // `init`, `unlock` and `verify_passphrase` frames carry a passphrase.
         bytes.zeroize();
         written?;
         // Bounded: the server sends at most MAX_STAGE_FRAMES before the reply.
@@ -1458,6 +1543,11 @@ impl KeyvaultClient {
     /// recovery key (first party).
     pub async fn unlock(&mut self, req: UnlockRequest) -> Result<()> {
         self.call(&Request::Unlock(req)).await.map(|_| ())
+    }
+    /// Checks the passphrase, locked or unlocked, changing nothing (first
+    /// party).
+    pub async fn verify_passphrase(&mut self, req: VerifyPassphraseRequest) -> Result<()> {
+        self.call(&Request::VerifyPassphrase(req)).await.map(|_| ())
     }
     /// Locks (first party).
     pub async fn lock(&mut self) -> Result<()> {
@@ -1583,7 +1673,16 @@ impl KeyvaultClient {
     }
     /// Teleport.
     pub async fn teleport(&mut self, req: TeleportRequest) -> Result<TeleportOutcome> {
-        self.typed(&Request::Teleport(req)).await
+        self.teleport_with_options(req, DeliveryOptions::default())
+            .await
+    }
+    /// [`Self::teleport`] with the user's [`DeliveryOptions`].
+    pub async fn teleport_with_options(
+        &mut self,
+        request: TeleportRequest,
+        options: DeliveryOptions,
+    ) -> Result<TeleportOutcome> {
+        self.typed(&Request::Teleport { request, options }).await
     }
     /// Import and immediately teleport in one call, one presence
     /// confirmation (first party). `save`: keep the captured item(s) in the
@@ -1600,6 +1699,7 @@ impl KeyvaultClient {
             save,
             progress: false,
             launch: true,
+            options: DeliveryOptions::default(),
         })
         .await
     }
@@ -1623,6 +1723,27 @@ impl KeyvaultClient {
         target: String,
         save: bool,
         launch: bool,
+        on: impl FnMut(TeleportStage) + Send,
+    ) -> Result<TeleportOutcome> {
+        self.import_and_teleport_with_options(
+            spec,
+            target,
+            save,
+            launch,
+            DeliveryOptions::default(),
+            on,
+        )
+        .await
+    }
+    /// [`Self::import_and_teleport_launching`] with the user's
+    /// [`DeliveryOptions`].
+    pub async fn import_and_teleport_with_options(
+        &mut self,
+        spec: ImportSpec,
+        target: String,
+        save: bool,
+        launch: bool,
+        options: DeliveryOptions,
         mut on: impl FnMut(TeleportStage) + Send,
     ) -> Result<TeleportOutcome> {
         let v = self
@@ -1633,6 +1754,7 @@ impl KeyvaultClient {
                     save,
                     progress: true,
                     launch,
+                    options,
                 },
                 &mut on,
             )
@@ -1702,6 +1824,120 @@ pub fn wire_to_error(e: WireError) -> Error {
         "rate_limited" => Error::RateLimited(e.message),
         "host_effects_refused" => Error::HostEffectsRefused(e.message),
         _ => Error::Backend(e.message),
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod peer_verify_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn peer_verify_bounds_concurrency_and_times_out_stalled_checks() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        // A stalled blocking call (e.g. hostile FUSE) times out without hanging
+        // the caller, and keeps holding its semaphore permit until it exits so
+        // concurrent callers cannot exhaust the blocking thread pool.
+        let err = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            Ok(CallerIdentity::for_tests("stalled", false))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::caller::PeerError::Unavailable(_)));
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(sem.available_permits(), 0);
+
+        // While the stalled thread holds the only slot, another check fails
+        // closed on contention without invoking the closure.
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_clone = ran.clone();
+        let contended = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
+            ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(CallerIdentity::for_tests("second", false))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            contended,
+            crate::caller::PeerError::Unavailable(_)
+        ));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Once the stalled thread exits, its permit is returned and a new check
+        // succeeds.
+        drop(release_tx);
+        let ok = run_peer_verify(sem, Duration::from_secs(1), || {
+            Ok(CallerIdentity::for_tests("recovered", true))
+        })
+        .await
+        .unwrap();
+        assert!(ok.first_party);
+    }
+
+    #[tokio::test]
+    async fn peer_verify_never_runs_more_checks_than_the_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_PEER_VERIFICATIONS,
+        ));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut checks = tokio::task::JoinSet::new();
+        for _ in 0..MAX_CONCURRENT_PEER_VERIFICATIONS * 4 {
+            let (sem, running, peak) = (sem.clone(), running.clone(), peak.clone());
+            checks.spawn(run_peer_verify(sem, PEER_VERIFY_TIMEOUT, move || {
+                peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                running.fetch_sub(1, Ordering::SeqCst);
+                Ok(CallerIdentity::for_tests("peer", false))
+            }));
+        }
+        while let Some(done) = checks.join_next().await {
+            done.unwrap().unwrap();
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            MAX_CONCURRENT_PEER_VERIFICATIONS
+        );
+    }
+
+    /// Both ends of a pipe are identified off the async worker, through the
+    /// same slots and deadline as on Unix.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_peers_are_verified_within_the_shared_bounds() {
+        use crate::winpeer::PipeSide;
+        let name = crate::winpipe::pipe_name(Path::new(&format!(
+            r"C:\cua-test-verify-{}\keyvault.sock",
+            std::process::id()
+        )));
+        let server = crate::winpipe::create_server(&name, true).unwrap();
+        let client = crate::winpipe::open_client(&name).await.unwrap();
+        server.connect().await.unwrap();
+        let policy = TrustPolicy::production();
+        let me = std::process::id() as i32;
+        let peer = identify_pipe_peer_async(&server, policy.clone(), PipeSide::Client).await;
+        assert_eq!(peer.unwrap().pid, me);
+        let peer = identify_pipe_peer_async(&client, policy.clone(), PipeSide::Server).await;
+        assert_eq!(peer.unwrap().pid, me);
+
+        // With every slot taken the check gives up at the deadline.
+        let _slots = peer_verify_semaphore()
+            .acquire_many(MAX_CONCURRENT_PEER_VERIFICATIONS as u32)
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let refused = identify_pipe_peer_async(&server, policy, PipeSide::Client).await;
+        assert!(matches!(
+            refused,
+            Err(crate::caller::PeerError::Unavailable(_))
+        ));
+        assert!(start.elapsed() >= PEER_VERIFY_TIMEOUT);
     }
 }
 
@@ -1958,6 +2194,134 @@ mod tests {
         assert!(matches!(file_err, Error::Forbidden(_)), "{file_err:?}");
     }
 
+    /// Uploads in many small steps, then counts the delivery.
+    #[derive(Default)]
+    struct ChattyBackend {
+        delivered: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::broker::Backend for ChattyBackend {
+        fn resolve_target(&self, name: &str) -> Result<String> {
+            Ok(format!("sandbox-{name}"))
+        }
+        fn inventory(&self, app: &str, _: Option<&str>) -> Result<crate::broker::Inventory> {
+            Ok(crate::broker::Inventory {
+                provider_id: app.into(),
+                ..Default::default()
+            })
+        }
+        fn capture(&self, spec: &ImportSpec) -> Result<Vec<crate::broker::Captured>> {
+            let (meta, payload) = crate::record::file_record("app/session.json", 0o600, b"x")?
+                .into_item(&spec.app, &spec.app, "Default", "full");
+            Ok(vec![crate::broker::Captured { meta, payload }])
+        }
+        async fn deliver(
+            &self,
+            _: &crate::broker::Target,
+            _: &str,
+            _: &str,
+            _: Vec<crate::model::PayloadEntry>,
+            _: u64,
+        ) -> Result<crate::broker::DeliveryOutcome> {
+            self.delivered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::broker::DeliveryOutcome {
+                import_id: "imp-1".into(),
+                imported: vec!["app/session.json".into()],
+                skipped: vec![],
+                launched: false,
+            })
+        }
+        async fn deliver_with_progress(
+            &self,
+            target: &crate::broker::Target,
+            provider_id: &str,
+            scope: &str,
+            entries: Vec<crate::model::PayloadEntry>,
+            expires_ms: u64,
+            stage: StageSink,
+        ) -> Result<crate::broker::DeliveryOutcome> {
+            for done in 0..500 {
+                stage(TeleportStage::Uploading { done, total: 500 });
+                tokio::task::yield_now().await;
+            }
+            self.deliver(target, provider_id, scope, entries, expires_ms)
+                .await
+        }
+        async fn wipe(&self, _: &str, _: Option<&str>, _: &str) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    /// A client that asked for progress and then stopped reading (Ctrl-Z
+    /// during a teleport) does not stop the teleport.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_does_not_stop_its_teleport() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(ChattyBackend::default());
+        let broker = Arc::new(
+            Broker::new(
+                crate::broker::BrokerConfig {
+                    dir: dir.path().join("keyvault"),
+                    keychain_path: None,
+                    os_protector: false,
+                },
+                backend.clone(),
+                Arc::new(crate::broker::FakePresence::new(true)),
+            )
+            .unwrap(),
+        );
+        let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+        broker
+            .init(
+                &cua,
+                InitRequest {
+                    os_protector: false,
+                    passphrase: Some("correct horse battery".into()),
+                    recovery_key: false,
+                },
+            )
+            .await
+            .unwrap();
+        // Room for a few stages only.
+        let (mut client, server) = tokio::io::duplex(1024);
+        let connection = tokio::spawn(serve_connection(server, cua, broker));
+        let req = serde_json::to_vec(&Request::ImportAndTeleport {
+            spec: ImportSpec {
+                app: "editor".into(),
+                whole_app: true,
+                ..Default::default()
+            },
+            target: "dev-1".into(),
+            save: false,
+            progress: true,
+            launch: false,
+            options: DeliveryOptions::default(),
+        })
+        .unwrap();
+        write_frame(&mut client, &req).await.unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            while backend.delivered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(delivered.is_ok(), "the teleport waits for its client");
+
+        // A client that reads again still gets every stage, then the reply.
+        let mut frames = Vec::new();
+        for _ in 0..502 {
+            frames.push(read_frame(&mut client).await.unwrap().unwrap());
+        }
+        let text = |i: usize| String::from_utf8_lossy(&frames[i]).into_owned();
+        assert!(text(0).contains("reading"), "{}", text(0));
+        assert!(text(500).contains("499"), "{}", text(500));
+        assert!(text(501).contains("session.json"), "{}", text(501));
+        connection.abort();
+    }
+
     /// A streaming `import_and_teleport`: stage frames, then the reply; the
     /// client hands each stage over in order and returns the outcome. The
     /// request opts in, so an older daemon that ignores the flag (one reply,
@@ -2034,56 +2398,40 @@ mod tests {
             Request::ImportAndTeleport {
                 progress: false,
                 launch: true,
+                options: DeliveryOptions {
+                    close_running_app: false,
+                    relay_plaintext_ack: false,
+                },
                 ..
             }
         ));
     }
 
     #[tokio::test]
-    async fn peer_verify_bounds_concurrency_and_times_out_stalled_checks() {
-        let sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-
-        // A stalled blocking call (e.g. hostile FUSE) times out without hanging
-        // the caller, and keeps holding its semaphore permit until it exits so
-        // concurrent callers cannot exhaust the blocking thread pool.
-        let err = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv();
-            Ok(CallerIdentity::for_tests("stalled", false))
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(err, crate::caller::PeerError::Unavailable(_)));
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(sem.available_permits(), 0);
-
-        // While the stalled thread holds the only slot, another check fails
-        // closed on contention without invoking the closure.
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran_clone = ran.clone();
-        let contended = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
-            ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(CallerIdentity::for_tests("second", false))
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            contended,
-            crate::caller::PeerError::Unavailable(_)
-        ));
-        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
-
-        // Once the stalled thread exits, its permit is returned and a new check
-        // succeeds.
-        drop(release_tx);
-        let ok = run_peer_verify(sem, Duration::from_secs(1), || {
-            Ok(CallerIdentity::for_tests("recovered", true))
-        })
-        .await
-        .unwrap();
-        assert!(ok.first_party);
+    async fn an_answer_over_the_frame_limit_is_an_error_and_keeps_the_connection() {
+        let d = tempfile::tempdir().unwrap();
+        let broker = Arc::new(crate::broker::tests::broker(d.path()));
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let caller = CallerIdentity::for_tests("com.trycua.cua", true);
+        let server = tokio::spawn(serve_connection(server_end, caller, broker));
+        let mut client = KeyvaultClient {
+            stream: client_end,
+            server: None,
+        };
+        // Fits as a request; the refusal quotes it, escaped twice over.
+        let login = LoginRequest {
+            url: "\\".repeat(MAX_FRAME / 2 - 1024),
+            target: "dev-1".into(),
+            ..Default::default()
+        };
+        let err = client.login(login).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains("the limit is")),
+            "{err}"
+        );
+        assert!(client.status().await.is_ok(), "still connected");
+        drop(client);
+        server.await.unwrap();
     }
 
     #[test]

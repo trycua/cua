@@ -88,6 +88,42 @@ impl ExecOutput {
     }
 }
 
+/// The most output (stdout and stderr together) [`GuestExec::exec`] keeps in
+/// memory for one command. A guest is not trusted: without a limit one
+/// command could exhaust the host's memory. [`GuestExec::exec_streaming`]
+/// has none, as it keeps nothing.
+pub const MAX_COLLECTED_OUTPUT: usize = 64 << 20;
+
+/// The error for a command whose collected output passed `limit` bytes.
+pub(crate) fn output_too_large(limit: usize) -> VmmError {
+    VmmError::other(format!(
+        "guest command output too large: more than {limit} bytes of stdout and stderr; \
+         stream the output or write it to a file in the guest"
+    ))
+}
+
+/// Collects what `rx` yields until its sender is gone; an error once stdout
+/// and stderr together pass `limit` bytes.
+pub(crate) async fn collect_output(
+    mut rx: tokio::sync::mpsc::Receiver<ExecChunk>,
+    limit: usize,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    while let Some(c) = rx.recv().await {
+        let len = match &c {
+            ExecChunk::Stdout(b) | ExecChunk::Stderr(b) => b.len(),
+        };
+        if len > limit - out.len() - err.len() {
+            return Err(output_too_large(limit));
+        }
+        match c {
+            ExecChunk::Stdout(b) => out.extend(b),
+            ExecChunk::Stderr(b) => err.extend(b),
+        }
+    }
+    Ok((out, err))
+}
+
 /// A piece of guest command output, forwarded as it arrives by
 /// [`GuestExec::exec_streaming`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +137,8 @@ pub enum ExecChunk {
 /// Run commands and place files inside a guest without an in-guest agent.
 #[async_trait]
 pub trait GuestExec: Send + Sync {
-    /// Run `req.script` with `/bin/sh -c`.
+    /// Run `req.script` with `/bin/sh -c`. Implementations here fail when
+    /// the output passes [`MAX_COLLECTED_OUTPUT`].
     async fn exec(&self, req: ExecRequest) -> Result<ExecOutput>;
 
     /// [`GuestExec::exec`], forwarding output to `sink` as it arrives, and
@@ -622,9 +659,37 @@ async fn run_with_stdin_env(
     stdin: Option<&[u8]>,
     timeout: Option<Duration>,
 ) -> Result<ExecOutput> {
-    let child = spawn_host(program, args, env, stdin)?;
-    let fut = child.wait_with_output();
-    let out = match timeout {
+    run_capped(program, args, env, stdin, timeout, MAX_COLLECTED_OUTPUT).await
+}
+
+/// [`run_with_stdin_env`] keeping at most `limit` bytes of output: past it
+/// the program is killed and the call fails.
+async fn run_capped(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+    stdin: Option<&[u8]>,
+    timeout: Option<Duration>,
+    limit: usize,
+) -> Result<ExecOutput> {
+    let mut child = spawn_host(program, args, env, stdin)?;
+    let out = child.stdout.take().expect("stdout piped");
+    let err = child.stderr.take().expect("stderr piped");
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let pumps = async move {
+        tokio::join!(
+            pump(out, tx.clone(), ExecChunk::Stdout),
+            pump(err, tx, ExecChunk::Stderr)
+        );
+        Ok(())
+    };
+    // Dropped on an error or a timeout, which kills the child
+    // (`kill_on_drop`).
+    let fut = async move {
+        let status = async { child.wait().await.map_err(VmmError::from) };
+        tokio::try_join!(status, pumps, collect_output(rx, limit))
+    };
+    let (status, (), (stdout, stderr)) = match timeout {
         Some(t) => tokio::time::timeout(t, fut)
             .await
             .map_err(|_| VmmError::Timeout {
@@ -635,9 +700,9 @@ async fn run_with_stdin_env(
         None => fut.await?,
     };
     Ok(ExecOutput {
-        exit_code: out.status.code().map(i64::from).unwrap_or(-1),
-        stdout: out.stdout,
-        stderr: out.stderr,
+        exit_code: status.code().map(i64::from).unwrap_or(-1),
+        stdout,
+        stderr,
     })
 }
 
@@ -820,6 +885,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.stdout_str(), "payload");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collected_output_is_capped_and_the_program_killed() {
+        let sh = |s: &str| ["-c".to_string(), s.to_string()];
+        // Endless output on both pipes: the call ends at the limit.
+        let e = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_capped(
+                "/bin/sh",
+                &sh("yes >&2 & exec yes"),
+                &[],
+                None,
+                None,
+                1 << 20,
+            ),
+        )
+        .await
+        .expect("ends at the limit")
+        .unwrap_err();
+        assert!(e.to_string().contains("output too large"), "{e}");
+        // Exactly the limit is still fine, over both streams.
+        let o = run_capped(
+            "/bin/sh",
+            &sh("printf 1234; printf 5678 >&2"),
+            &[],
+            None,
+            None,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!((o.stdout.len(), o.stderr.len()), (4, 4));
+        assert!(
+            run_capped(
+                "/bin/sh",
+                &sh("printf 1234; printf 56789 >&2"),
+                &[],
+                None,
+                None,
+                8,
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

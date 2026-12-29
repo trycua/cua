@@ -228,6 +228,8 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     let clickCountLabel = NSTextField(labelWithString: "clicks=0")
     var clicks = 0
     let sliderValueLabel = NSTextField(labelWithString: "slider_value=0")
+    private var sliderStarts = 0
+    private var sliderPeak = 0
     let checkStateLabel = NSTextField(labelWithString: "agreed=false")
     let actsThenErrors = RaisingCheckbox(checkboxWithTitle: "Acts then errors", target: nil, action: nil)
     let errorsOnly = RaisingCheckbox(checkboxWithTitle: "Errors only", target: nil, action: nil)
@@ -257,7 +259,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     let scrollOffsetLabel = NSTextField(labelWithString: "scroll_offset=0")
     let accelCountLabel = NSTextField(labelWithString: "accel_fired=0")
     var accelCount = 0
-    var keyMonitor: Any?
+    var inputMonitor: Any?
     // Opt-in jev-use task controls and their app-owned state file.
     let taskStatePath = ProcessInfo.processInfo.environment[kTaskStateEnv]
     let noteField = NSTextField(string: "")
@@ -301,7 +303,6 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         window.setContentSize(contentSize)
         super.init()
         buildContent()
-        installKeyboardMonitor()
         writeTaskState()
     }
 
@@ -395,6 +396,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         content.addArrangedSubview(sectionLabel("slider"))
         let slider = NSSlider(value: 0, minValue: 0, maxValue: 100,
                               target: self, action: #selector(onSlider))
+        installInputMonitor(slider: slider)
         slider.setAccessibilityIdentifier(kSliderAID)
         slider.isContinuous = true
         slider.translatesAutoresizingMaskIntoConstraints = false
@@ -768,14 +770,24 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         content.addArrangedSubview(row)
     }
 
+    @objc private func saveSheetBecameKey(_ notification: Notification) {
+        saveSheetLabel.stringValue = "save_sheet=key"
+    }
+
     @objc private func onSaveSheet() {
         let panel = NSSavePanel()
         panel.directoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         panel.nameFieldStringValue = kSaveSheetDefaultName
         saveSheetLabel.stringValue = "save_sheet=open"
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(saveSheetBecameKey(_:)),
+            name: NSWindow.didBecomeKeyNotification, object: panel)
         panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            NotificationCenter.default.removeObserver(
+                self, name: NSWindow.didBecomeKeyNotification, object: panel)
             let name = panel.url?.lastPathComponent ?? ""
-            self?.saveSheetLabel.stringValue =
+            self.saveSheetLabel.stringValue =
                 response == .OK ? "save_sheet=saved name=\(name)" : "save_sheet=cancelled"
         }
     }
@@ -878,10 +890,17 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         return f
     }
 
-    private func installKeyboardMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
+    private func installInputMonitor(slider: NSSlider) {
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) {
             [weak self] event in
             guard let self else { return event }
+            if event.type == .leftMouseDown {
+                if event.window === self.window,
+                   slider.bounds.contains(slider.convert(event.locationInWindow, from: nil)) {
+                    self.sliderStarts += 1
+                }
+                return event
+            }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let chordFlags: NSEvent.ModifierFlags = [.control, .shift]
             let key = event.charactersIgnoringModifiers?.lowercased()
@@ -898,8 +917,8 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     deinit {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
+        if let inputMonitor {
+            NSEvent.removeMonitor(inputMonitor)
         }
     }
 
@@ -932,7 +951,9 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     @objc private func onSlider(_ sender: NSSlider) {
-        sliderValueLabel.stringValue = "slider_value=\(Int(sender.doubleValue.rounded()))"
+        let value = Int(sender.doubleValue.rounded())
+        sliderPeak = max(sliderPeak, value)
+        sliderValueLabel.stringValue = "slider_value=\(value) peak=\(sliderPeak) starts=\(sliderStarts)"
     }
 
     @objc private func onCheckbox(_ sender: NSButton) {

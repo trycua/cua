@@ -22,9 +22,16 @@ extension Server {
     }
 
     func handleGetVM(name: String, storage: String? = nil) async throws -> HTTPResponse {
-        // Check if an async pull is in progress for this VM name
-        let pullProgress = await PullProgressTracker.shared.getPullProgress(for: name)
-        let pullError = await PullProgressTracker.shared.getError(for: name)
+        // Check if an async pull is in progress for this VM
+        let (pullName, target): (String, VMDirectory?)
+        do {
+            (pullName, target) = try Self.pullSubject(name: name, storage: storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
+        let pullProgress = await PullProgressTracker.shared.getPullProgress(
+            for: pullName, target: target)
+        let pullError = await PullProgressTracker.shared.getError(for: pullName, target: target)
 
         if let errorMsg = pullError {
             // Pull failed — surface the error
@@ -44,6 +51,16 @@ extension Server {
         } catch {
             return .badRequest(message: error.localizedDescription)
         }
+    }
+
+    /// How `PullProgressTracker` knows the VM `name`: by the name a pull gives
+    /// it and, when the caller says which storage it means, by its directory.
+    private static func pullSubject(name: String, storage: String?) throws -> (String, VMDirectory?) {
+        let controller = LumeController()
+        return (
+            controller.normalizeVMName(name: name),
+            try storage.map { try controller.pullTarget(image: "", name: name, storage: $0) }
+        )
     }
 
     /// The synthetic `GET /lume/vms/:name` body while an async pull runs:
@@ -67,7 +84,8 @@ extension Server {
         )
     }
 
-    /// `POST /lume/pull/cancel` with `{"name": "<vm>"}`: cancels the async pull
+    /// `POST /lume/pull/cancel` with `{"name": "<vm>"}` and, if VMs share that
+    /// name, `"storage"`: cancels the async pull
     /// started by `/lume/pull/start` for that name and waits (up to
     /// `pullCancelTimeout` seconds) until it stopped and cleaned up. 200 once it
     /// ended, 404 when no async pull runs for the name, 500 if it did not stop
@@ -84,7 +102,15 @@ extension Server {
             )
         }
 
-        let outcome = await PullProgressTracker.shared.cancel(name: request.name, timeout: timeout)
+        let (pullName, target): (String, VMDirectory?)
+        do {
+            (pullName, target) = try Self.pullSubject(
+                name: request.name, storage: request.storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
+        let outcome = await PullProgressTracker.shared.cancel(
+            name: pullName, target: target, timeout: timeout)
         switch outcome {
         case .notFound:
             return HTTPResponse(
@@ -127,15 +153,21 @@ extension Server {
             )
         }
 
-        let imageName = request.image.split(separator: ":").first.map(String.init) ?? request.image
+        let target: VMDirectory
+        do {
+            target = try LumeController().pullTarget(
+                image: request.image, name: request.name, storage: request.storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
         let imageId = TelemetryClient.imageId(
             request.image, registry: request.registry, organization: request.organization)
-        let vmName = request.name ?? imageName
+        let vmName = target.name
         let tracker = PullProgressTracker.shared
 
-        // A second start for a name that is already pulling joins that pull
+        // A second start for a VM that is already pulling joins that pull
         // instead of racing a duplicate download into the same VM directory.
-        if await tracker.activeCancellableToken(for: vmName) != nil {
+        guard let token = await tracker.beginUnlessPulling(name: vmName, target: target) else {
             return HTTPResponse(
                 statusCode: .accepted,
                 headers: ["Content-Type": "application/json"],
@@ -147,7 +179,6 @@ extension Server {
             )
         }
 
-        let token = await tracker.begin(name: vmName, cancellable: true)
         let pullStartedAt = Date()
         let telemetry = self.telemetryClient
 
@@ -343,7 +374,11 @@ extension Server {
             return HTTPResponse(
                 statusCode: .ok,
                 headers: ["Content-Type": "application/json"],
-                body: try JSONEncoder().encode(["message": "VM settings updated successfully"])
+                body: try JSONEncoder().encode([
+                    "message": request.dryRun == true
+                        ? "Dry run: the disk can be resized; nothing was changed"
+                        : "VM settings updated successfully"
+                ])
             )
         } catch {
             return HTTPResponse(
@@ -376,9 +411,9 @@ extension Server {
     }
 
     /// Saves a running VM's state and stops it; its next run resumes it.
-    func handleSuspendVM(name: String) async throws -> HTTPResponse {
+    func handleSuspendVM(name: String, storage: String? = nil) async throws -> HTTPResponse {
         do {
-            try await LumeController().suspendVM(name: name)
+            try await LumeController().suspendVM(name: name, storage: storage)
             return HTTPResponse(
                 statusCode: .ok,
                 headers: ["Content-Type": "application/json"],
@@ -527,13 +562,6 @@ extension Server {
     func handleRunVM(name: String, body: Data?) async throws -> HTTPResponse {
         Logger.info("Running VM", metadata: ["name": name])
 
-        // Log the raw body data if available
-        if let body = body, let bodyString = String(data: body, encoding: .utf8) {
-            Logger.info("Run VM raw request body", metadata: ["name": name, "body": bodyString])
-        } else {
-            Logger.info("No request body or could not decode as string", metadata: ["name": name])
-        }
-
         do {
             Logger.info("Creating VM controller and parsing request", metadata: ["name": name])
             let request: RunVMRequest
@@ -566,6 +594,7 @@ extension Server {
 
             let networkMode = try request.parseNetworkMode()
             let vncPolicy = try request.validatedVNCPolicy(noDisplayDefault: false)
+            let vncListen = try request.parsedVNCListen()
             let noDisplay = request.noDisplay ?? false
             let hostDevices = try request.validatedHostDevices()
             let guestTimePort = try request.validatedTimeVsockPort()
@@ -578,7 +607,7 @@ extension Server {
                 let capacityError = Self.macOSGuestCapacityError(
                     targetOS: target.os,
                     runningMacOSGuests: Self.runningMacOSGuestCount(
-                        try controller.runningVMs(), excluding: target.name)
+                        try controller.runningVMs(), excluding: target)
                 )
             {
                 return HTTPResponse(
@@ -601,6 +630,7 @@ extension Server {
                 networkMode: networkMode,
                 clipboard: request.clipboard ?? false,
                 vncPolicy: vncPolicy,
+                vncListen: vncListen,
                 forwards: request.forwards ?? [],
                 hostDevices: hostDevices,
                 guestTimePort: guestTimePort
@@ -663,8 +693,16 @@ extension Server {
             )
         }
 
-        let vmName = request.name ?? (request.image.split(separator: ":").first.map(String.init) ?? request.image)
-        let token = await PullProgressTracker.shared.begin(name: vmName, cancellable: false)
+        let target: VMDirectory
+        do {
+            target = try LumeController().pullTarget(
+                image: request.image, name: request.name, storage: request.storage)
+        } catch {
+            return .badRequest(message: error.localizedDescription)
+        }
+        let vmName = target.name
+        let token = await PullProgressTracker.shared.begin(
+            name: vmName, target: target, cancellable: false)
         do {
             let vmController = LumeController()
             try await vmController.pullImage(
@@ -688,7 +726,7 @@ extension Server {
                 body: try JSONEncoder().encode([
                     "message": "Image pulled successfully",
                     "image": request.image,
-                    "name": request.name ?? "default",
+                    "name": vmName,
                 ])
             )
         } catch {
@@ -788,19 +826,7 @@ extension Server {
     }
 
     func handleGetImages(_ request: HTTPRequest) async throws -> HTTPResponse {
-        let pathAndQuery = request.path.split(separator: "?", maxSplits: 1)
-        let queryParams =
-            pathAndQuery.count > 1
-            ? pathAndQuery[1]
-                .split(separator: "&")
-                .reduce(into: [String: String]()) { dict, param in
-                    let parts = param.split(separator: "=", maxSplits: 1)
-                    if parts.count == 2 {
-                        dict[String(parts[0])] = String(parts[1])
-                    }
-                } : [:]
-
-        let organization = queryParams["organization"] ?? "trycua"
+        let organization = try extractQueryParam(request: request, name: "organization") ?? "trycua"
 
         do {
             let vmController = LumeController()
@@ -1044,9 +1070,15 @@ extension Server {
         os.lowercased() == "macos"
     }
 
-    /// The running macOS guests in `vms`, leaving out the VM named `excluding`.
-    static func runningMacOSGuestCount(_ vms: [VMDetails], excluding name: String? = nil) -> Int {
-        vms.filter { $0.status == "running" && isMacOSGuest($0.os) && $0.name != name }.count
+    /// The running macOS guests in `vms`, leaving out `target`. VMs in
+    /// different storage locations can share a name.
+    static func runningMacOSGuestCount(
+        _ vms: [VMDetails], excluding target: VMDetails? = nil
+    ) -> Int {
+        vms.filter {
+            $0.status == "running" && isMacOSGuest($0.os)
+                && !($0.name == target?.name && $0.locationName == target?.locationName)
+        }.count
     }
 
     /// Why a VM with `targetOS` may not start while `runningMacOSGuests` macOS
@@ -1071,6 +1103,7 @@ extension Server {
         networkMode: NetworkMode? = nil,
         clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled,
+        vncListen: VNCListen = .loopback,
         forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
         guestTimePort: UInt32? = nil
@@ -1102,6 +1135,7 @@ extension Server {
                     name: name,
                     noDisplay: noDisplay,
                     sharedDirectories: sharedDirectories,
+                    vncListen: vncListen,
                     recoveryMode: recoveryMode,
                     storage: storage,
                     diskPath: diskPath,

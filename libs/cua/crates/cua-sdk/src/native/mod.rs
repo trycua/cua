@@ -15,6 +15,7 @@ mod config;
 mod cua;
 #[cfg(feature = "spaces")]
 mod elastic;
+mod env_access;
 #[cfg(feature = "host")]
 mod host;
 mod image;
@@ -87,6 +88,18 @@ pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
             .enable_all()
             .build()
             .expect("build the cua-sdk Tokio runtime")
+    })
+}
+
+/// A timestamp another process sent, as RFC 3339 (UTC, whole seconds).
+/// `None` past the year 9999: RFC 3339 cannot write it, and formatting it
+/// anyway panics.
+pub(crate) fn rfc3339(seconds: i64) -> Option<String> {
+    const YEAR_10000: u64 = 253_402_300_800;
+    let seconds = seconds.max(0) as u64;
+    (seconds < YEAR_10000).then(|| {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        humantime::format_rfc3339_seconds(at).to_string()
     })
 }
 

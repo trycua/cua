@@ -6,12 +6,17 @@
 
 use crate::{Error, Result};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited, combinators::UnsyncBoxBody};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
 use std::time::Duration;
+
+/// The most of a response body [`collect`] (and [`crate::Service::request`])
+/// keeps in memory. A guest is not trusted: without a limit one answer could
+/// exhaust the host's memory. [`open`] has none, as it keeps nothing.
+pub const MAX_COLLECTED_BODY: usize = 256 << 20;
 
 /// A whole HTTP response.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,24 +166,18 @@ impl HttpClient {
         }
     }
 
-    /// A whole request and response within `timeout`.
-    pub(crate) async fn request(
+    /// The status `GET url` is answered with within `timeout`. The body is not
+    /// read: a page that streams for ever has answered too.
+    pub(crate) async fn get_status(
         &self,
-        method: &str,
         url: &str,
         headers: &[(String, String)],
-        body: Option<Vec<u8>>,
         timeout: Duration,
-    ) -> Result<HttpResponse> {
-        let fut = async {
-            let resp = self
-                .open(method, url, headers, full(body.unwrap_or_default()), None)
-                .await?;
-            collect(resp).await
-        };
-        tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| Error::Timeout(format!("{method} {url}")))?
+    ) -> Result<u16> {
+        let resp = self
+            .open("GET", url, headers, full(Vec::new()), Some(timeout))
+            .await?;
+        Ok(resp.status().as_u16())
     }
 }
 
@@ -194,7 +193,8 @@ pub fn full(body: impl Into<Bytes>) -> RequestBody {
         .boxed_unsync()
 }
 
-/// Reads a streamed response whole.
+/// Reads a streamed response whole; an error once its body passes
+/// [`MAX_COLLECTED_BODY`] bytes.
 pub async fn collect(resp: StreamingResponse) -> Result<HttpResponse> {
     let status = resp.status().as_u16();
     let headers = resp
@@ -202,11 +202,26 @@ pub async fn collect(resp: StreamingResponse) -> Result<HttpResponse> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_string()))
         .collect();
-    let body = resp
-        .into_body()
+    let too_large = || {
+        Error::Http(format!(
+            "the response body is too large: more than {MAX_COLLECTED_BODY} bytes; stream it instead"
+        ))
+    };
+    let body = resp.into_body();
+    // Announced as too large: not even begun.
+    if hyper::body::Body::size_hint(&body).lower() > MAX_COLLECTED_BODY as u64 {
+        return Err(too_large());
+    }
+    let body = Limited::new(body, MAX_COLLECTED_BODY)
         .collect()
         .await
-        .map_err(|e| Error::Http(e.to_string()))?
+        .map_err(|e| {
+            if e.is::<LengthLimitError>() {
+                too_large()
+            } else {
+                Error::Http(e.to_string())
+            }
+        })?
         .to_bytes()
         .to_vec();
     Ok(HttpResponse {
@@ -247,4 +262,69 @@ pub async fn open(
     HttpClient::new()
         .open(method, &endpoint.url_for(path), &all, body, head_timeout)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that answers its first connection with `head`, then with as
+    /// many `chunk`s as the client takes (none: it says nothing more).
+    async fn server(head: &'static str, chunk: Option<Vec<u8>>) -> ServiceEndpoint {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(head.as_bytes()).await;
+            if let Some(c) = chunk {
+                while s.write_all(&c).await.is_ok() {}
+            }
+            let _ = s.read(&mut buf).await;
+        });
+        ServiceEndpoint {
+            url,
+            headers: vec![],
+        }
+    }
+
+    async fn collected(e: &ServiceEndpoint) -> Result<HttpResponse> {
+        let resp = open(e, "GET", "/", &[], full(Vec::new()), None).await?;
+        tokio::time::timeout(Duration::from_secs(60), collect(resp))
+            .await
+            .expect("collect ends")
+    }
+
+    #[tokio::test]
+    async fn a_body_announced_as_too_large_is_refused_unread() {
+        let e = server(
+            "HTTP/1.1 200 OK\r\ncontent-length: 1099511627776\r\n\r\n",
+            None,
+        )
+        .await;
+        let resp = open(&e, "GET", "/", &[], full(Vec::new()), None)
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), collect(resp))
+            .await
+            .expect("refused at once")
+            .unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_endless_body_is_cut_off() {
+        let mut chunk = b"100000\r\n".to_vec();
+        chunk.resize(chunk.len() + (1 << 20), b'x');
+        chunk.extend_from_slice(b"\r\n");
+        let e = server(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+            Some(chunk),
+        )
+        .await;
+        let err = collected(&e).await.unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
 }

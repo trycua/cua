@@ -51,6 +51,9 @@ pub const MAX_ATTACHMENTS: usize = 16;
 pub const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 /// ...or this many entries.
 pub const SEGMENT_ENTRIES: u64 = 10_000;
+/// Entries read from the Volume are numbered below this, what JSON readers
+/// count to exactly: it leaves room to number the ones after them.
+const MAX_SEQ: u64 = 1 << 53;
 /// The longest `thread_read` long poll.
 pub const MAX_FOLLOW: Duration = Duration::from_secs(25);
 /// The folder under the cua home.
@@ -947,15 +950,14 @@ impl ThreadStore {
 
     /// Takes the thread's write lock (blocking; held only for one write).
     fn lock(&self) -> Result<std::fs::File> {
-        std::fs::create_dir_all(self.log_dir()).map_err(io)?;
+        cua_home::create_private_dir(&self.log_dir()).map_err(io)?;
         let path = self.dir.join("thread.lock");
         cua_home::guard_write(&path).map_err(io)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .map_err(io)?;
+        let f = cua_home::open_private(
+            &path,
+            OpenOptions::new().create(true).truncate(false).write(true),
+        )
+        .map_err(io)?;
         f.lock().map_err(io)?;
         let space = self.dir.join("space.json");
         if !space.exists() {
@@ -996,8 +998,25 @@ impl ThreadStore {
     /// counted, and a torn last line dropped. Call with the lock held.
     fn recovered_head(&self) -> Result<Head> {
         let mut head = self.head()?;
+        loop {
+            head = self.recovered_segment(head)?;
+            // The crash may have come after an entry that began a segment of
+            // its own: its number is taken.
+            let next = head.next_seq;
+            if next == head.segment || !self.log_dir().join(segment_name(next)).exists() {
+                return Ok(head);
+            }
+            head.segment = next;
+            head.segment_entries = 0;
+            head.segment_bytes = 0;
+        }
+    }
+
+    /// [`Self::recovered_head`] within the head's own segment.
+    fn recovered_segment(&self, mut head: Head) -> Result<Head> {
         let path = self.log_dir().join(segment_name(head.segment));
-        let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) else {
+        let Ok(mut f) = cua_home::open_no_follow(&path, OpenOptions::new().read(true).write(true))
+        else {
             return Ok(head);
         };
         let len = f.metadata().map_err(io)?.len();
@@ -1013,7 +1032,7 @@ impl ThreadStore {
                 continue;
             }
             if let Ok(e) = serde_json::from_slice::<ThreadEntry>(line)
-                && e.seq >= head.next_seq
+                && (head.next_seq..MAX_SEQ).contains(&e.seq)
             {
                 head.next_seq = e.seq + 1;
                 head.segment_entries += 1;
@@ -1109,10 +1128,7 @@ impl ThreadStore {
         let mut line = serde_json::to_vec(e)?;
         line.push(b'\n');
         let path = self.log_dir().join(segment_name(head.segment));
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let mut f = cua_home::open_private(&path, OpenOptions::new().create(true).append(true))
             .map_err(io)?;
         f.write_all(&line).map_err(io)?;
         f.sync_data().map_err(io)?;
@@ -1123,14 +1139,15 @@ impl ThreadStore {
     }
 
     /// Replays entries (from the Volume) into an empty log, keeping their
-    /// seqs. Entries at or below the current last seq are skipped.
+    /// seqs. Entries at or below the current last seq are skipped, and so are
+    /// those numbered past [`MAX_SEQ`]: nothing could be written after one.
     pub fn replay(&self, mut entries: Vec<ThreadEntry>) -> Result<usize> {
         entries.sort_by_key(|e| e.seq);
         let _l = self.lock()?;
         let mut head = self.recovered_head()?;
         let mut n = 0;
         for e in entries {
-            if e.seq < head.next_seq {
+            if !(head.next_seq..MAX_SEQ).contains(&e.seq) {
                 continue;
             }
             self.write_entry(&mut head, &e)?;
@@ -1177,7 +1194,7 @@ impl ThreadStore {
         for (i, first) in segs.iter().enumerate() {
             // Skip segments that end at or before `after`.
             if let Some(next) = segs.get(i + 1)
-                && *next <= after + 1
+                && *next <= after.saturating_add(1)
             {
                 continue;
             }
@@ -1201,7 +1218,7 @@ impl ThreadStore {
         limit: usize,
     ) -> Result<(Vec<ThreadEntry>, bool)> {
         let bound = before.unwrap_or(self.last_seq()? + 1);
-        let lo = bound.saturating_sub(limit as u64 + 1);
+        let lo = bound.saturating_sub((limit as u64).saturating_add(1));
         let mut page: Vec<ThreadEntry> = self
             .read(lo, usize::MAX)?
             .into_iter()
@@ -1739,6 +1756,46 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_numbered_past_the_end_is_not_replayed() {
+        let (_d, s) = store();
+        let mut e = s.append(msg("a")).unwrap();
+        e.seq = 2;
+        let mut last = e.clone();
+        last.seq = u64::MAX;
+        assert_eq!(s.replay(vec![last, e]).unwrap(), 1);
+        assert_eq!(s.append(msg("b")).unwrap().seq, 3);
+        assert!(s.read(u64::MAX, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reading_after_the_largest_number_is_empty() {
+        let (_d, s) = store();
+        s.append(msg("a")).unwrap();
+        std::fs::write(s.dir().join("log").join(segment_name(2)), "").unwrap();
+        assert!(s.read(u64::MAX, 10).unwrap().is_empty());
+        assert_eq!(s.read_before(None, usize::MAX).unwrap().0.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_its_owners_only_and_never_a_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (d, s) = store();
+        s.append(msg("a")).unwrap();
+        let log = s.dir().join("log");
+        let seg = log.join(segment_name(1));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&log), mode(&seg)), (0o700, 0o600));
+        assert_eq!(mode(&s.dir().join("thread.lock")), 0o600);
+        let outside = d.path().join("outside");
+        std::fs::write(&outside, "mine").unwrap();
+        std::fs::remove_file(&seg).unwrap();
+        std::os::unix::fs::symlink(&outside, &seg).unwrap();
+        assert!(s.append(msg("b")).is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"mine");
+    }
+
+    #[test]
     fn a_crash_between_log_and_head_is_recovered_and_a_torn_line_dropped() {
         let (_d, s) = store();
         s.append(msg("a")).unwrap();
@@ -1758,6 +1815,29 @@ mod tests {
         assert_eq!(c.seq, 3);
         let texts: Vec<String> = s.read(0, 10).unwrap().into_iter().map(|e| e.text).collect();
         assert_eq!(texts, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_entry_that_began_a_segment_before_a_crash_keeps_its_number() {
+        let (_d, s) = store();
+        s.append(msg("a")).unwrap();
+        s.update_head(|h| h.segment_entries = SEGMENT_ENTRIES)
+            .unwrap();
+        let head = std::fs::read(s.dir().join("head.json")).unwrap();
+        s.append(msg("b")).unwrap();
+        // The crash lost the head write that followed "b".
+        cua_home::write_private(&s.dir().join("head.json"), &head).unwrap();
+        assert_eq!(s.append(msg("c")).unwrap().seq, 3);
+        assert_eq!(s.append(msg("d")).unwrap().seq, 4);
+        let all: Vec<(u64, String)> = s
+            .read(0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.seq, e.text))
+            .collect();
+        let want = [(1, "a"), (2, "b"), (3, "c"), (4, "d")];
+        assert_eq!(all, want.map(|(n, t)| (n, t.to_string())));
+        assert_eq!(s.segments(), vec![1, 2]);
     }
 
     #[test]

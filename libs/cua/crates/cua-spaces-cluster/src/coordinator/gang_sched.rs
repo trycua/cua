@@ -18,23 +18,63 @@ use cua_proto::env::v1 as pb;
 use super::gang::{self, GangSpec, Verdict, gstate};
 use super::store::{self, Change, Op, OpOut, state};
 use super::{
-    CoordError, Coordinator, Flight, GangPlan, GangRt, Health, Metrics, Phase, Sched, host_job_id,
-    need_of,
+    CoordError, Coordinator, Flight, GangPlan, GangRt, Metrics, Phase, Sched, Unstopped,
+    host_job_id, need_of,
 };
 
 /// A live gang member: job, rank, host, job attempt, gang attempt.
 type LiveMember = (i64, u32, String, u32, u32);
 
-/// Margin over a lost host's own self-fence time before its gang is placed
-/// again.
-const FENCE_MARGIN: Duration = Duration::from_secs(1);
+/// How long until the members `unstopped` are surely stopped (as far as time
+/// alone tells: a host that answers has to say so), and what to say
+/// meanwhile.
+fn fence_wait(unstopped: &[Unstopped]) -> (Duration, String) {
+    let now = Instant::now();
+    let wait = unstopped
+        .iter()
+        .filter_map(|u| u.until)
+        .map(|t| t.saturating_duration_since(now))
+        .max()
+        .unwrap_or_default();
+    let mut why = Vec::new();
+    let silent: Vec<String> = unstopped
+        .iter()
+        .filter(|u| u.until.is_some())
+        .map(|u| {
+            format!(
+                "{} (self-fence {} s)",
+                u.host,
+                u.self_fence_ms.div_ceil(1000)
+            )
+        })
+        .collect();
+    if !silent.is_empty() {
+        why.push(format!(
+            "re-placing once {} must have stopped its member: a host that cannot reach the pool stops its gang members itself",
+            silent.join(", ")
+        ));
+    }
+    let stopping: Vec<&str> = unstopped
+        .iter()
+        .filter(|u| u.until.is_none())
+        .map(|u| u.host.as_str())
+        .collect();
+    if !stopping.is_empty() {
+        why.push(format!(
+            "re-placing once {} says its member of the last attempt stopped",
+            stopping.join(", ")
+        ));
+    }
+    (wait, why.join("; "))
+}
 
 impl Coordinator {
     /// A flight that ends without its host's record of it (it never
     /// arrived, its host refused or was lost or removed): a gang member
     /// ends now (`started`: it may have run, which counts as a failure of
-    /// its gang) and its gang decides what is next; any other job goes back
-    /// to the queue (`retry`: counted as a lost attempt).
+    /// its gang) and its gang decides what is next; a job its owner canceled
+    /// ends canceled; any other job goes back to the queue (`retry`: counted
+    /// as a lost attempt).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn give_up(
         &self,
@@ -62,6 +102,14 @@ impl Coordinator {
                     state::ERROR
                 },
                 error,
+            ));
+        } else if f.user_cancel {
+            g.land(&f);
+            changes.push(super::member_end(
+                id,
+                f.attempt,
+                state::CANCELED,
+                super::BY_OWNER.into(),
             ));
         } else {
             changes.push(Change::Requeue {
@@ -110,10 +158,13 @@ impl Coordinator {
             .persist_ops(vec![Op::GangSubmit {
                 run: run.to_string(),
                 now_ms: now_ms(),
-                gang: spec.clone(),
+                gang: Box::new(spec.clone()),
             }])
             .await
             .map_err(CoordError::Store)?;
+        if let Some(OpOut::Refused(why)) = outs.first() {
+            return Err(CoordError::Conflict(why.clone()));
+        }
         let fresh = outs.first().is_some_and(OpOut::applied);
         if !fresh {
             // The first submit's spec is the run's: the same one attaches,
@@ -178,9 +229,18 @@ impl Coordinator {
             .collect();
         let mut plans = Vec::new();
         for run in runs {
+            // Never next to a member of an earlier attempt: looked at each
+            // time, because a host can come back (and then has to say its
+            // member ended) or go silent after the gang was queued.
+            let unstopped = g.unstopped(&run);
             let Some(r) = g.gangs.get_mut(&run) else {
                 continue;
             };
+            if !unstopped.is_empty() {
+                r.short = 0;
+                r.waiting = fence_wait(&unstopped).1;
+                continue;
+            }
             let need = need_of(&r.spec);
             // Each member needs a host of its own; elastic capacity (one
             // provider) is no gang member.
@@ -253,6 +313,10 @@ impl Coordinator {
                     rank: rank as u32,
                     node: cands[i].name.clone(),
                     usd_per_hour: cands[i].status.as_ref().map_or(0.0, |s| s.usd_per_hour),
+                    self_fence_after_ms: cands[i]
+                        .status
+                        .as_ref()
+                        .map_or(0, |s| s.self_fence_after_ms),
                     spec,
                 })
                 .collect();
@@ -282,12 +346,16 @@ impl Coordinator {
             now_ms: now_ms(),
             members: gp.members.clone(),
         };
+        let mut failed = None;
         let ids: Vec<i64> = match self.persist_ops(vec![op]).await {
             Ok(outs) => match outs.into_iter().next() {
                 Some(OpOut::Submitted(v)) => v.into_iter().map(|(id, _)| id).collect(),
                 _ => vec![],
             },
-            Err(_) => vec![],
+            Err(e) => {
+                failed = Some(e);
+                vec![]
+            }
         };
         let mut sends: BTreeMap<String, Vec<(i64, JobSpec)>> = BTreeMap::new();
         let mut links: HashMap<String, Arc<dyn NodeLink>> = HashMap::new();
@@ -306,6 +374,11 @@ impl Coordinator {
                 }
                 if let Some(r) = g.gangs.get_mut(&gp.run) {
                     r.placing = false;
+                    if let Some(e) = failed {
+                        // Not again at once: it may fail every time.
+                        r.ready_at = Instant::now() + Duration::from_secs(10);
+                        r.waiting = format!("its placement could not be recorded: {e}");
+                    }
                 }
                 return;
             }
@@ -313,9 +386,15 @@ impl Coordinator {
                 self.max_job
                     .fetch_max(*top, std::sync::atomic::Ordering::SeqCst);
             }
+            g.forget_departed(&gp.run);
             if let Some(r) = g.gangs.get_mut(&gp.run) {
                 r.placing = false;
-                r.state = gstate::RUNNING.into();
+                // Canceled while its placement was being recorded: it stays
+                // so, and its next step (it is marked changed) stops the
+                // members placed here.
+                if r.state != gstate::CANCELING {
+                    r.state = gstate::RUNNING.into();
+                }
                 r.attempt = gp.attempt;
                 r.size = gp.members.len() as u32;
                 r.placed_at = Instant::now();
@@ -349,6 +428,7 @@ impl Coordinator {
                         retries: 0,
                         max_attempts: 1,
                         user_cancel: false,
+                        stop_unheard: None,
                         reconciling: false,
                     },
                 );
@@ -513,10 +593,11 @@ impl Coordinator {
                         Duration::from_secs(1)
                     };
                     // A lost host stops its members itself once it stops
-                    // hearing from us: place the next attempt only after it
-                    // must have, so no rank ever runs twice at once.
-                    let (wait, fencing) = self.fence_wait(&members);
-                    delay = delay.max(wait);
+                    // hearing from us. `plan_gangs` holds the next attempt
+                    // until it must have, or says it did; the log keeps the
+                    // time for a coordinator that does not look.
+                    let (wait, fencing) =
+                        fence_wait(&self.sched.lock().expect("sched").unstopped(run));
                     waiting = fencing;
                     Metrics::inc(&self.metrics.retries);
                     Op::GangRequeue {
@@ -526,7 +607,7 @@ impl Coordinator {
                         infra: *infra,
                         refill,
                         error: why.clone(),
-                        ready_ms: at + delay.as_millis() as i64,
+                        ready_ms: at + delay.max(wait).as_millis() as i64,
                     }
                 }
             }
@@ -545,6 +626,7 @@ impl Coordinator {
             Op::GangEnd { state: to, .. } => {
                 tracing::info!(%run, attempt, state = %to, "gang ended");
                 g.gangs.remove(run);
+                g.forget_departed(run);
                 g.gang_jobs.retain(|_, r| r != run);
             }
             Op::GangRequeue {
@@ -585,7 +667,7 @@ impl Coordinator {
     /// the job's error).
     async fn stop_jobs(&self, jobs: Vec<(i64, String)>) {
         let mut changes = Vec::new();
-        let mut sends = Vec::new();
+        let mut stops = Vec::new();
         {
             let mut g = self.sched.lock().expect("sched");
             for (id, reason) in jobs {
@@ -596,82 +678,19 @@ impl Coordinator {
                     continue;
                 }
                 f.user_cancel = true;
-                let (node, attempt) = (f.node.clone(), f.attempt);
                 changes.push(Change::Canceling { id });
-                sends.push((
-                    g.nodes.get(&node).map(|n| n.link.clone()),
-                    id,
-                    attempt,
-                    reason,
-                ));
+                stops.push((id, reason));
             }
         }
         // Only what this coordinator recorded is sent: a holder that lost
         // its lease stops nobody's members.
         let applied = self.persist(changes).await;
-        let sends: Vec<_> = sends
+        let stops: Vec<_> = stops
             .into_iter()
             .zip(applied)
-            .filter_map(|((link, id, attempt, reason), ok)| {
-                ok.then_some((link?, id, attempt, reason))
-            })
+            .filter_map(|(s, ok)| ok.then_some(s))
             .collect();
-        for (link, id, attempt, reason) in sends {
-            let job_id = host_job_id(&self.cluster_id, id);
-            Metrics::inc(&self.metrics.fences);
-            tokio::spawn(async move {
-                let _ = link
-                    .cancel(pb::CancelHostJobRequest {
-                        job_id,
-                        attempt,
-                        reason,
-                    })
-                    .await;
-            });
-        }
-    }
-
-    /// How long until every lost host among `members`' hosts must have
-    /// stopped its members itself (it reports how long that takes after it
-    /// last heard from us; zero for hosts that do not), and what to say
-    /// meanwhile.
-    fn fence_wait(&self, members: &[gang::MemberRow]) -> (Duration, String) {
-        let g = self.sched.lock().expect("sched");
-        let now = Instant::now();
-        let waits: Vec<(Duration, String, u32)> = members
-            .iter()
-            .filter_map(|m| {
-                let n = g.nodes.get(&m.host)?;
-                if n.health != Health::Down {
-                    return None;
-                }
-                let fence = n.status.as_ref().map_or(0, |s| s.self_fence_after_ms);
-                if fence == 0 {
-                    return None;
-                }
-                let last = n.last_ok?;
-                Some((
-                    (last + Duration::from_millis(u64::from(fence)) + FENCE_MARGIN)
-                        .saturating_duration_since(now),
-                    m.host.clone(),
-                    fence,
-                ))
-            })
-            .collect();
-        let Some(max) = waits.iter().map(|w| w.0).max() else {
-            return (Duration::ZERO, String::new());
-        };
-        let hosts: Vec<String> = waits
-            .iter()
-            .map(|(_, h, f)| format!("{h} (self-fence {} s)", f.div_ceil(1000)))
-            .collect();
-        (
-            max,
-            format!(
-                "re-placing once {} must have stopped its member: a host that cannot reach the pool stops its gang members itself",
-                hosts.join(", ")
-            ),
-        )
+        tokio::spawn(self.arc().deliver_stops(stops));
     }
 
     /// Start barriers and the progress watchdog of the running gangs:
@@ -789,16 +808,9 @@ impl Coordinator {
     /// Its owner cancels gang `run` (when it is one that has not ended).
     /// Whether it was a gang.
     pub(super) async fn cancel_gang(&self, run: &str) -> bool {
-        let live = self
-            .sched
-            .lock()
-            .expect("sched")
-            .gangs
-            .get(run)
-            .map(|r| r.state.clone());
-        let Some(was) = live else {
+        if !self.sched.lock().expect("sched").gangs.contains_key(run) {
             return false;
-        };
+        }
         let applied = self
             .persist_ops(vec![Op::GangCancel {
                 run: run.to_string(),
@@ -809,9 +821,20 @@ impl Coordinator {
             .and_then(|o| o.first().map(OpOut::applied))
             .unwrap_or(false);
         if applied {
+            // What the cancel did is what the record says now: the gang may
+            // have been placed since this call began.
+            let r = run.to_string();
+            let ended = match self.store.call(move |c| gang::gang(c, &r)).await {
+                Ok(row) => row.is_none_or(|r| r.state == gstate::CANCELED),
+                Err(e) => {
+                    tracing::warn!(%run, "reading a canceled gang: {e}");
+                    false
+                }
+            };
             let mut g = self.sched.lock().expect("sched");
-            if was == gstate::QUEUED {
+            if ended {
                 g.gangs.remove(run);
+                g.forget_departed(run);
                 g.gang_jobs.retain(|_, r| r != run);
             } else if let Some(r) = g.gangs.get_mut(run) {
                 r.state = gstate::CANCELING.into();

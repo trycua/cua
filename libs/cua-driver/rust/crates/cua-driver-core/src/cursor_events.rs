@@ -62,7 +62,6 @@ pub fn clear_cursor_event_sink() {
 
 fn explicit_session(args: &Value) -> Option<String> {
     args.get("session")
-        .or_else(|| args.get("_session_id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|session| !session.is_empty())
@@ -75,35 +74,69 @@ pub fn begin_tool(name: &str, args: &Value) -> Option<String> {
 
 fn begin_tool_with(name: &str, args: &Value, mut emit: impl FnMut(CursorEvent)) -> Option<String> {
     let session = explicit_session(args)?;
-    if let Some(label) = args
-        .get("_public_session_label")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-    {
-        emit(CursorEvent::SetSessionLabel {
-            session: session.clone(),
-            label: label.to_owned(),
-        });
+    Activity::decode(name, args).begin(&session, None, &mut emit)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Activity {
+    active: bool,
+    show_label: Option<bool>,
+}
+
+impl Activity {
+    /// Direct inventory, permission and process operations are all cursor
+    /// actions. Only a wire start_session can set an initial badge.
+    pub(crate) const ACTION: Self = Self {
+        active: true,
+        show_label: None,
+    };
+
+    pub(crate) fn decode(name: &str, args: &Value) -> Self {
+        let show_label = if name == "start_session" {
+            args.get("cursor_badge")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<CursorBadgeSelection>(v).ok())
+                .and_then(|badge| badge.show_session_label)
+        } else {
+            None
+        };
+        Self {
+            active: classify_cursor_semantics(name, args).is_some(),
+            show_label,
+        }
     }
-    if name == "start_session" {
-        if let Some(visible) = args
-            .get("cursor_badge")
-            .cloned()
-            .and_then(|value| serde_json::from_value::<CursorBadgeSelection>(value).ok())
-            .and_then(|badge| badge.show_session_label)
-        {
+
+    pub(crate) fn for_session(self, session: &str, label: Option<&str>) -> Option<String> {
+        self.begin(session, label, emit)
+    }
+
+    fn begin(
+        self,
+        key: &str,
+        label: Option<&str>,
+        mut emit: impl FnMut(CursorEvent),
+    ) -> Option<String> {
+        let session = key.to_owned();
+        if let Some(label) = label {
+            emit(CursorEvent::SetSessionLabel {
+                session: session.clone(),
+                label: label.to_owned(),
+            });
+        }
+        if let Some(visible) = self.show_label {
             emit(CursorEvent::SetSessionLabelVisible {
                 session: session.clone(),
                 visible,
             });
         }
+        if !self.active {
+            return None;
+        }
+        emit(CursorEvent::Action {
+            session: session.clone(),
+        });
+        Some(session)
     }
-    classify_cursor_semantics(name, args)?;
-    emit(CursorEvent::Action {
-        session: session.clone(),
-    });
-    Some(session)
 }
 
 /// Finish the action [`begin_tool`] named.
@@ -189,14 +222,9 @@ mod tests {
     #[test]
     fn public_label_metadata_is_emitted_separately_from_private_cursor_key() {
         let mut events = Vec::new();
-        begin_tool_with(
-            "click",
-            &json!({
-                "session":"__cua_runtime_private:research",
-                "_public_session_label":"Research run",
-                "x":1,
-                "y":2
-            }),
+        Activity::decode("click", &json!({"x":1,"y":2})).begin(
+            "__cua_runtime_private:research",
+            Some("Research run"),
             |e| events.push(e),
         );
 

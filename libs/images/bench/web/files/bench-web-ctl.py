@@ -11,6 +11,9 @@ Adapters reach it the same way locally and through a sandbox service gateway
     POST /eval    {"expression", "await": bool}   -> {"value": ...} (returnByValue)
     GET  /state              {"url", "title"} of the active tab
 
+Requests with an Origin header get 403: browsers add it to what a page sends,
+and the page under test must not drive its own browser.
+
 Listens on 0.0.0.0:$BENCH_WEB_CTL_PORT (7000). CDP: 127.0.0.1:$BENCH_WEB_CDP_PORT (9223).
 """
 
@@ -168,13 +171,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _refuse_web_page(self) -> bool:
+        """Whether the request came from a web page (then it has been answered)."""
+        if self.headers.get("origin") is None:
+            return False
+        self._send(403, {"error": "requests from web pages are not allowed"})
+        return True
+
     def _body(self) -> dict:
         n = int(self.headers.get("content-length") or 0)
         if n > MAX_BODY:
             raise CdpError("body too large")
+        if n < 0:  # read() would take it as "until the client hangs up"
+            raise CdpError("bad content-length")
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
     def do_GET(self):  # noqa: N802
+        if self._refuse_web_page():
+            return
         try:
             if self.path == "/healthz":
                 # Ready only when a page target answers: right after start,
@@ -191,6 +205,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(503, {"ok": False, "error": str(e)})
 
     def do_POST(self):  # noqa: N802
+        if self._refuse_web_page():
+            return
         try:
             body = self._body()
             with LOCK:

@@ -50,6 +50,8 @@ struct State {
     machine_peering: AtomicBool,
     /// Every welcomed node is closed at once with this WebSocket close.
     close_after_welcome: Mutex<Option<(u16, String)>>,
+    /// The role machines see clients with (`None`: `owner`).
+    client_role: Mutex<Option<String>>,
     /// Nodes welcomed since start.
     welcomes: AtomicU64,
     /// The account credential (`x-cua-relay-authorization`) each client node
@@ -195,6 +197,13 @@ impl FakeCoordinator {
         push_netmaps(&self.state, self.mode);
     }
 
+    /// Account mode: the role machines see clients with from now on. Maps are
+    /// pushed again at once.
+    pub fn set_client_role(&self, role: &str) {
+        *self.state.client_role.lock().expect("role") = Some(role.to_owned());
+        push_netmaps(&self.state, self.mode);
+    }
+
     /// Closes every node right after it is welcomed, with `code` and
     /// `reason` (`None`: stops doing so), as the relay does when it drops
     /// a session for a reason of its own.
@@ -277,7 +286,12 @@ fn peers_of(state: &State, mode: Mode, me: &PeerInfo) -> Vec<PeerInfo> {
                     account: "acct-1".into(),
                     email: Some("ada@example.com".into()),
                     name: Some("Ada".into()),
-                    role: "owner".into(),
+                    role: state
+                        .client_role
+                        .lock()
+                        .expect("role")
+                        .clone()
+                        .unwrap_or_else(|| "owner".into()),
                     device: None,
                 });
             }

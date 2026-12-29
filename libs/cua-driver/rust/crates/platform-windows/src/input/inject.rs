@@ -1,54 +1,39 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Universal background mouse actuator: coordinate-routed pointer/touch
-//! injection that delivers a click to whatever window sits under a screen
-//! point **without** `SetForegroundWindow` and **without** moving the user's
-//! mouse cursor.
+//! Background pointer input by injection: a synthetic pen or touch contact
+//! that Windows routes to whatever window is under a screen point, without a
+//! foreground swap and without the user's mouse pointer.
 //!
-//! Why this exists: the PostMessage path (`mouse::post_click`) is invisible and
-//! never raises, but Chromium/Electron/GTK/WPF content silently ignore posted
-//! synthetic `WM_*BUTTON` messages — their input arrives through the *system
-//! input queue*, not the per-window message queue. The historical fallback for
-//! those was `send_click_synthesized` (SendInput + a `SetForegroundWindow`
-//! swap), which is exactly the visible "flash" we want to eliminate.
-//!
-//! Touch injection routes by coordinate through the system input queue (so
-//! Chromium et al. accept it; the OS promotes it to `WM_*BUTTON` for legacy
-//! Win32 windows that don't consume `WM_POINTER`), and — per the RE in
-//! `docs/windows-background-input-re-plan.md` §4.4 — the kernel injection path
-//! (`NtUserInjectMouseInput`/`NtUserInjectTouchInput`) gates only on a
-//! per-process injection-enable, NOT on the target being foreground. The one
-//! residual is that a tap on an *inactive* top-level window can still trigger
-//! click-activation; we contain that with `NoActivateGuard` (WS_EX_NOACTIVATE)
-//! plus a `force_foreground_attached(prev_fg)` re-assertion of the USER's
-//! foreground afterward. Per the macOS-aligned contract a background actuation
-//! never raises/restacks the target: when coordinate-routed input can't reach
-//! it (occluded at the point), the caller returns `background_unavailable`
-//! rather than raising it (see `target_visible_at_point`).
-//!
-//! Scope: left-button taps (single/double/triple). Right/middle have no clean
-//! touch mapping; callers fall back to their existing routing for those.
+//! Chromium, Electron, GTK and WPF content ignores posted `WM_*BUTTON`
+//! messages: its input arrives through the *system input queue*, not the
+//! per-window message queue. Injected contacts go through that queue, and the
+//! OS promotes them to `WM_*BUTTON` for legacy Win32 windows that don't
+//! consume `WM_POINTER`. A contact on an *inactive* top-level window can still
+//! activate it, which [`NoActivateGuard`] prevents. The driver never raises
+//! the target to win the hit test: a covered point is refused, and the caller
+//! can choose foreground delivery.
 
-use crate::focus::{ForegroundHold, FOREGROUND_HOLDS};
+use super::refuse_uipi;
 use anyhow::{bail, Result};
 use core::ffi::c_void;
-use cua_driver_core::desktop_state::{desktop, Dispatch};
+use cua_driver_core::desktop_state::{desktop, Dispatch, Worker};
+use cua_driver_core::drag_path::DragPath;
+use cua_driver_core::{
+    action_record::EscalationKind,
+    os::{Drag, Refusal, RefusalCode},
+};
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
     POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAGS, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -57,104 +42,10 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindow, LockSetForegroundWindow, SendMessageTimeoutW, SetCursorPos, SetForegroundWindow,
-    SetWindowLongPtrW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, LSFW_LOCK, LSFW_UNLOCK, PT_PEN,
-    PT_TOUCH, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL, WS_EX_NOACTIVATE,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, IsWindow, SetCursorPos,
+    SetWindowLongPtrW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH,
+    WS_EX_NOACTIVATE,
 };
-
-/// How long the foreground window's thread gets to answer before a foreground
-/// swap skips attaching to it.
-const FOREGROUND_ANSWER_MS: u32 = 250;
-
-/// Prevent other processes from taking the foreground during a background
-/// launch. Windows clears this lock itself on genuine user input.
-pub(crate) fn hold_foreground() -> Option<ForegroundHold> {
-    FOREGROUND_HOLDS.hold(|lock| {
-        let done = unsafe { LockSetForegroundWindow(if lock { LSFW_LOCK } else { LSFW_UNLOCK }) };
-        tracing::debug!(target: "launch_app.focus_lock", lock, ?done, "background launch");
-        done.is_ok()
-    })
-}
-
-/// Bring `target` to the foreground using the AttachThreadInput trick, which
-/// inherits the current foreground thread's FG-lock token so the swap is
-/// honored even on a foreground-locked session without UIAccess (mirrors the
-/// `bring_to_front` tool). Single attach, no retry loop — bounded. A
-/// foreground window whose thread does not answer within
-/// `FOREGROUND_ANSWER_MS` is not attached to, since attaching to a hung thread
-/// waits until it pumps again. Returns whether `target` actually became
-/// foreground.
-pub(crate) unsafe fn force_foreground_attached(target: HWND) -> bool {
-    let cur = GetForegroundWindow();
-    if cur == target {
-        return true;
-    }
-    let my_tid = GetCurrentThreadId();
-    let mut pid = 0u32;
-    let cur_tid = GetWindowThreadProcessId(cur, Some(&mut pid));
-    let attached = cur_tid != 0 && cur_tid != my_tid && answers_within(cur, FOREGROUND_ANSWER_MS);
-    if attached {
-        let _ = AttachThreadInput(my_tid, cur_tid, true);
-    }
-    let _ = SetForegroundWindow(target);
-    if attached {
-        let _ = AttachThreadInput(my_tid, cur_tid, false);
-    }
-    GetForegroundWindow() == target
-}
-
-pub(crate) fn answers_within(window: HWND, timeout_ms: u32) -> bool {
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            window,
-            WM_NULL,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            timeout_ms,
-            None,
-        )
-    };
-    sent.0 != 0
-}
-
-/// Retry an explicit visible foreground transition after a reserved no-name
-/// key grants this process the most-recent-input token. The key has no
-/// application meaning; the retry count keeps the transition bounded.
-pub(crate) unsafe fn force_foreground_assisted(target: HWND) -> (bool, bool) {
-    let dispatch = Dispatch::current();
-    if dispatch.check().is_err() {
-        return (false, false);
-    }
-    if unsafe { force_foreground_attached(target) } {
-        return (true, false);
-    }
-
-    if dispatch.check().is_err() {
-        return (false, false);
-    }
-    const VK_NONAME: u8 = 0xFC;
-    unsafe {
-        keybd_event(VK_NONAME, 0, KEYBD_EVENT_FLAGS(0), 0);
-        keybd_event(VK_NONAME, 0, KEYEVENTF_KEYUP, 0);
-    }
-    for _ in 0..3 {
-        if dispatch.check().is_err() {
-            break;
-        }
-        if unsafe { force_foreground_attached(target) } {
-            return (true, true);
-        }
-        if desktop().confirm(
-            dispatch.limit(std::time::Instant::now() + Duration::from_millis(25)),
-            || unsafe { GetForegroundWindow() } == target,
-        ) {
-            return (true, true);
-        }
-    }
-    (false, true)
-}
 
 /// RAII guard that makes a specific target window **unable to become the
 /// foreground/active window** for the duration of an actuation, by adding the
@@ -330,26 +221,6 @@ fn task_view_desktop(root: HWND) -> Desktop {
 /// button. `penFlags` is a raw u32 in the bindings, so use the literal.
 const PEN_FLAG_BARREL: u32 = 0x00000001;
 
-// (Removed ZorderGuard.) The macOS-aligned contract forbids a `background`
-// actuation from raising/restacking the target: coordinate-routed pen/touch
-// only lands on the topmost VISIBLE window, so an occluded target is reported
-// as `background_unavailable` (see `target_visible_at_point`) and the agent
-// escalates to `delivery_mode:"foreground"` instead of the driver raising it.
-
-/// An `InjectSyntheticPointerInput` call failed partway through a stroke, so
-/// part of the stroke may already have reached the target. A refusal built
-/// from it reports the effect as `unverifiable` rather than `refused`.
-#[derive(Debug)]
-pub struct StrokeInterrupted(pub(crate) String);
-
-impl std::fmt::Display for StrokeInterrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for StrokeInterrupted {}
-
 /// `InjectSyntheticPointerInput` measures `ptPixelLocation` from the top-left
 /// corner of the virtual desktop, not from the primary monitor's origin like
 /// every other screen coordinate. On a layout with a monitor left of (or above)
@@ -377,147 +248,142 @@ fn injection_point(sx: i32, sy: i32) -> (i32, i32) {
     screen_to_injection_point(sx, sy, left, top)
 }
 
-/// One down→up **pen** tap at screen `(sx, sy)`. When `barrel` is set the pen's
-/// barrel button is held for the contact, which the system maps to a secondary
-/// (right) click — both for `WM_POINTER`-aware apps (Chromium/WPF/UWP) and via
-/// pen→mouse promotion for legacy Win32. A fresh synthetic pen device is
-/// created and destroyed per tap (right/middle clicks are rare).
-fn pen_taps(
-    target_h: HWND,
-    prev_fg: HWND,
-    sx: i32,
-    sy: i32,
+/// One frame of a contact at a screen point. A pen with its barrel button held
+/// is the secondary (right) button.
+fn packet(
+    kind: POINTER_INPUT_TYPE,
     barrel: bool,
-    count: usize,
-) -> Result<()> {
-    let target_root = root_window(target_h);
-    let (raw_sx, raw_sy) = (sx, sy);
-    let (sx, sy) = injection_point(sx, sy);
-    unsafe {
-        let dev = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
-            .map_err(|e| anyhow::anyhow!("CreateSyntheticPointerDevice(PEN): {e}"))?;
-        let pen_flags = if barrel { PEN_FLAG_BARREL } else { 0 };
-        let mk = |flags| POINTER_TYPE_INFO {
-            r#type: PT_PEN,
-            Anonymous: POINTER_TYPE_INFO_0 {
-                penInfo: POINTER_PEN_INFO {
-                    pointerInfo: POINTER_INFO {
-                        pointerType: PT_PEN,
-                        pointerId: 0,
-                        pointerFlags: flags,
-                        sourceDevice: HANDLE::default(),
-                        hwndTarget: HWND::default(),
-                        ptPixelLocation: POINT { x: sx, y: sy },
-                        ..Default::default()
-                    },
-                    penFlags: pen_flags,
-                    penMask: 0,
-                    pressure: 512,
-                    rotation: 0,
-                    tiltX: 0,
-                    tiltY: 0,
-                },
+    flags: POINTER_FLAGS,
+    (x, y): (i32, i32),
+) -> POINTER_TYPE_INFO {
+    let (x, y) = injection_point(x, y);
+    let pointer = POINTER_INFO {
+        pointerType: kind,
+        pointerFlags: flags,
+        ptPixelLocation: POINT { x, y },
+        ..Default::default()
+    };
+    let contact = RECT {
+        left: x - 2,
+        top: y - 2,
+        right: x + 2,
+        bottom: y + 2,
+    };
+    let info = if kind == PT_PEN {
+        POINTER_TYPE_INFO_0 {
+            penInfo: POINTER_PEN_INFO {
+                pointerInfo: pointer,
+                penFlags: if barrel { PEN_FLAG_BARREL } else { 0 },
+                pressure: 512,
+                ..Default::default()
             },
-        };
-        let down = mk(POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
-        let up = mk(POINTER_FLAG_UP);
-        // Reuse the SAME synthetic device for every tap. A double/triple click
-        // is two/three down-up cycles from one digitizer; creating a fresh
-        // device per tap (the old loop) fails the next
-        // CreateSyntheticPointerDevice in quick succession — which is exactly
-        // why background double_click on Chromium errored. See #1984.
-        let mut result: Result<()> = Ok(());
-        let n = count.max(1);
-        for i in 0..n {
-            let live = || {
-                let alive = IsWindow(Some(target_h)).as_bool()
-                    && target_visible_at_point(target_h, raw_sx, raw_sy);
-                (alive, GetForegroundWindow().0 as u64)
-            };
-            let (target, prior) = (target_root.0 as u64, prev_fg.0 as u64);
-            if let Err(error) = Dispatch::current().admit_press(i, target, prior, live) {
-                result = Err(error);
-                break;
-            }
-            let r1 = InjectSyntheticPointerInput(dev, &[down]);
-            sleep(Duration::from_millis(25));
-            let r2 = InjectSyntheticPointerInput(dev, &[up]);
-            if let Err(e) = r1.and(r2) {
-                result =
-                    Err(StrokeInterrupted(format!("InjectSyntheticPointerInput(pen): {e}")).into());
-                break;
-            }
-            if i + 1 < n {
-                sleep(Duration::from_millis(70));
-            }
         }
-        DestroySyntheticPointerDevice(dev);
-        result?;
+    } else {
+        POINTER_TYPE_INFO_0 {
+            touchInfo: POINTER_TOUCH_INFO {
+                pointerInfo: pointer,
+                rcContact: contact,
+                rcContactRaw: contact,
+                pressure: 512,
+                ..Default::default()
+            },
+        }
+    };
+    POINTER_TYPE_INFO {
+        r#type: kind,
+        Anonymous: info,
     }
-    Ok(())
 }
 
-/// Inject a click at **screen** coordinates `(sx, sy)`, routed by the system to
-/// whatever window is under that point — without a foreground swap and without
-/// moving the user's cursor. The target is cloaked for the duration so any
-/// click-activation raise stays invisible, then the user's foreground is
-/// restored.
-///
-/// - `left`  → synthetic-pen primary tap (proven path; promoted to a left click
-///   for non-pointer-aware apps, and accepted directly by Chromium/WPF/UWP).
-/// - `right` → synthetic-pen tap with the barrel button held (secondary click).
-/// - `middle`→ unsupported (no clean pointer mapping); returns `Err` so the
-///   caller can fall back to its existing routing / structured error.
-///
-/// We use the same `CreateSyntheticPointerDevice`/`InjectSyntheticPointerInput`
-/// path for both buttons — `InjectTouchInput` proved unreliable for left-clicks
-/// on Chromium content (returned errors), whereas synthetic-pen injection lands
-/// reliably and routes by coordinate with no foreground dependency.
-pub fn inject_click_screen(
-    target: u64,
-    sx: i32,
-    sy: i32,
-    count: usize,
-    button: &str,
-) -> Result<()> {
-    if target == 0 {
-        bail!("inject_click_screen: null target window");
+fn device(kind: POINTER_INPUT_TYPE) -> Result<HSYNTHETICPOINTERDEVICE> {
+    unsafe { CreateSyntheticPointerDevice(kind, 1, POINTER_FEEDBACK_DEFAULT) }
+        .map_err(|error| anyhow::anyhow!("CreateSyntheticPointerDevice: {error}"))
+}
+
+/// A synthetic pen, for one gesture. Reuse it for every tap: creating the next
+/// device in quick succession fails (#1984).
+struct Pen(HSYNTHETICPOINTERDEVICE);
+
+impl Drop for Pen {
+    fn drop(&mut self) {
+        unsafe { DestroySyntheticPointerDevice(self.0) };
     }
-    let target_h = HWND(target as *mut _);
-    unsafe {
-        if !IsWindow(Some(target_h)).as_bool() {
-            bail!("inject_click_screen: invalid or stale target HWND");
+}
+
+/// The input went out in part, so it may have reached the target.
+fn interrupted(error: windows::core::Error) -> Refusal {
+    Refusal::uncertain(format!("InjectSyntheticPointerInput: {error}"))
+}
+
+/// The injected gesture's target, held inactive behind the front window.
+struct Behind {
+    hwnd: HWND,
+    front: HWND,
+    barrel: bool,
+    _still: NoActivateGuard,
+    _worker: Worker,
+}
+
+impl Behind {
+    fn hold(target: u64, at: (i32, i32), button: &str) -> Result<Self> {
+        let hwnd = HWND(target as *mut _);
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            bail!(Refusal::new(
+                RefusalCode::WindowNotFound,
+                "the window closed"
+            ));
         }
+        // Injection into the queue of a higher-integrity target is blocked too.
+        refuse_uipi(target)?;
+        let barrel = match button {
+            "left" => false,
+            "right" => true,
+            _ => bail!(Refusal::background(
+                "an injected contact has no middle button"
+            )),
+        };
+        if !unsafe { target_visible_at_point(hwnd, at.0, at.1) } {
+            let covered = Refusal::new(
+                RefusalCode::TargetOccluded,
+                "another window covers the point",
+            );
+            bail!(covered.escalate(EscalationKind::RetryWithForegroundDelivery));
+        }
+        let (worker, front) = crate::focus::behind(hwnd)?;
+        Ok(Self {
+            hwnd,
+            front,
+            barrel,
+            _still: NoActivateGuard::arm(hwnd),
+            _worker: worker,
+        })
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target) {
-        // Higher-integrity target: injection into its queue is blocked too.
-        bail!(msg);
-    }
+}
 
-    let barrel = match button {
-        "left" => false,
-        "right" => true,
-        other => bail!("background injection supports left/right buttons only (got {other:?})"),
+/// Click at a screen point with a synthetic pen. `InjectTouchInput` proved
+/// unreliable for clicks on Chromium content.
+pub(crate) fn inject_click(target: u64, at: (i32, i32), count: usize, button: &str) -> Result<()> {
+    let behind = Behind::hold(target, at, button)?;
+    let pen = Pen(device(PT_PEN)?);
+    let send = |flags| unsafe {
+        InjectSyntheticPointerInput(pen.0, &[packet(PT_PEN, behind.barrel, flags, at)])
     };
-
-    // macOS-aligned contract: a `background` actuation NEVER fronts or raises
-    // (mirrors macOS CGEvent-to-pid, which never touches z-order/focus). Synthetic
-    // pen/touch is coordinate-routed to the TOP-MOST VISIBLE window at the point,
-    // so if the target is occluded there we'd silently click the occluder. We do
-    // NOT raise to win the hit-test (that's the foreground rung's job, which the
-    // agent opts into). Instead bail — the caller surfaces `background_unavailable`
-    // and the agent escalates to `delivery_mode:"foreground"`.
-    if unsafe { !target_visible_at_point(target_h, sx, sy) } {
-        bail!(
-            "background coordinate injection cannot reach this target at ({sx},{sy}) \
-             — it is occluded by another window (raising it would break the \
-             no-foreground contract). Escalate to delivery_mode:\"foreground\"."
-        );
+    let root = root_window(behind.hwnd).0 as u64;
+    for i in 0..count.max(1) {
+        if i > 0 {
+            sleep(Duration::from_millis(70));
+        }
+        let live = || unsafe {
+            let alive = IsWindow(Some(behind.hwnd)).as_bool()
+                && target_visible_at_point(behind.hwnd, at.0, at.1);
+            (alive, GetForegroundWindow().0 as u64)
+        };
+        Dispatch::current().admit_press(i, root, behind.front.0 as u64, live)?;
+        let down = send(POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+        sleep(Duration::from_millis(25));
+        down.and(send(POINTER_FLAG_UP)).map_err(interrupted)?;
     }
-    let prev_fg = unsafe { GetForegroundWindow() };
-    let _worker = crate::focus::pointer(target_h, prev_fg, false)?;
-    let _noact = NoActivateGuard::arm(target_h);
-    pen_taps(target_h, prev_fg, sx, sy, barrel, count)
+    Ok(())
 }
 
 /// True when `target`'s top-level root is the window actually visible at screen
@@ -790,83 +656,37 @@ mod task_view_desktop_tests {
     }
 }
 
-/// One pen press-drag-release from screen `(sx0,sy0)` to `(sx1,sy1)`, with
-/// `steps` interpolated in-contact UPDATE points between the down and the up.
-/// A single synthetic pen device is created for the whole stroke. The barrel
-/// button is held when `barrel` is set (secondary-button drag).
-fn pen_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize, barrel: bool) -> Result<()> {
-    let (sx0, sy0) = injection_point(sx0, sy0);
-    let (sx1, sy1) = injection_point(sx1, sy1);
-    unsafe {
-        let dev = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
-            .map_err(|e| anyhow::anyhow!("CreateSyntheticPointerDevice(PEN): {e}"))?;
-        let pen_flags = if barrel { PEN_FLAG_BARREL } else { 0 };
-        let mk = |flags, x: i32, y: i32| POINTER_TYPE_INFO {
-            r#type: PT_PEN,
-            Anonymous: POINTER_TYPE_INFO_0 {
-                penInfo: POINTER_PEN_INFO {
-                    pointerInfo: POINTER_INFO {
-                        pointerType: PT_PEN,
-                        pointerId: 0,
-                        pointerFlags: flags,
-                        sourceDevice: HANDLE::default(),
-                        hwndTarget: HWND::default(),
-                        ptPixelLocation: POINT { x, y },
-                        ..Default::default()
-                    },
-                    penFlags: pen_flags,
-                    penMask: 0,
-                    pressure: 512,
-                    rotation: 0,
-                    tiltX: 0,
-                    tiltY: 0,
-                },
-            },
-        };
-        let result = stroke(dev, mk, (sx0, sy0), (sx1, sy1), steps.max(1), 8);
-        DestroySyntheticPointerDevice(dev);
-        result?;
-    }
-    Ok(())
-}
-
-/// The pen and touch devices differ in lifetime and cadence, but both
-/// must stop moving on interruption and lift at the last accepted point.
+/// The pen and touch devices differ in lifetime and cadence, but both must stop
+/// moving on interruption and lift at the last accepted point.
 fn stroke(
-    device: HSYNTHETICPOINTERDEVICE,
-    packet: impl Fn(POINTER_FLAGS, i32, i32) -> POINTER_TYPE_INFO,
-    from: (i32, i32),
-    to: (i32, i32),
+    send: impl Fn(POINTER_FLAGS, (i32, i32)) -> windows::core::Result<()>,
+    path: &DragPath,
     steps: usize,
-    interval_ms: u64,
+    interval: Duration,
 ) -> Result<()> {
-    let send = |flags, (x, y)| {
-        // SAFETY: the caller owns a live device for the full stroke.
-        unsafe { InjectSyntheticPointerInput(device, &[packet(flags, x, y)]) }
-            .map_err(|e| StrokeInterrupted(format!("InjectSyntheticPointerInput(drag): {e}")))
-    };
+    let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
+    let path = path.with_steps(steps);
     let dispatch = Dispatch::current();
     let held = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-    let mut last = from;
+    let mut last = whole(path.at(0.0));
     dispatch.admit()?;
-    send(POINTER_FLAG_DOWN | held, from)?;
+    send(POINTER_FLAG_DOWN | held, last).map_err(interrupted)?;
     let moves = (|| -> Result<()> {
-        for i in 1..=steps {
-            sleep(Duration::from_millis(interval_ms));
-            let t = i as f64 / steps as f64;
-            let point = (
-                from.0 + ((to.0 - from.0) as f64 * t).round() as i32,
-                from.1 + ((to.1 - from.1) as f64 * t).round() as i32,
-            );
+        for point in path.points() {
+            sleep(interval);
             dispatch.admit()?;
-            send(POINTER_FLAG_UPDATE | held, point)?;
-            last = point;
+            send(POINTER_FLAG_UPDATE | held, whole(point)).map_err(interrupted)?;
+            last = whole(point);
         }
-        sleep(Duration::from_millis(interval_ms));
+        sleep(interval);
         Ok(())
     })();
-    send(POINTER_FLAG_UP, last)?;
-    moves
+    send(POINTER_FLAG_UP, last).map_err(interrupted)?;
+    // An interruption after the press leaves a stroke cut short.
+    moves.map_err(|error| match error.downcast::<Refusal>() {
+        Ok(refusal) => refusal.into(),
+        Err(error) => Refusal::uncertain(error.to_string()).into(),
+    })
 }
 
 /// A **persistent** synthetic touch digitizer, created once and never
@@ -878,151 +698,68 @@ fn stroke(
 /// and promote it to mouse INTERNALLY, without the OS moving the system cursor.
 static TOUCH_DEV: Mutex<isize> = Mutex::new(0);
 
-/// One **touch** press-drag-release from screen `(sx0,sy0)` to `(sx1,sy1)` with
-/// `steps` interpolated in-contact moves, via the persistent [`TOUCH_DEV`].
-/// Unlike a pen (an absolute *cursor* device — injecting one drags the user's
-/// mouse pointer along), a touch contact from a standing digitizer is consumed
-/// as touch/stylus and does NOT move the user's cursor. Serialized on the
-/// single shared device (one stroke at a time across all sessions).
-fn touch_drag(sx0: i32, sy0: i32, sx1: i32, sy1: i32, steps: usize) -> Result<()> {
-    let (sx0, sy0) = injection_point(sx0, sy0);
-    let (sx1, sy1) = injection_point(sx1, sy1);
-    let mut dev_guard = TOUCH_DEV.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        // A non-pointer-aware window (WPF) makes the OS promote the PRIMARY touch
-        // contact to a mouse event, which drags the system cursor to the contact
-        // — and the OS gates delivery on the cursor actually reaching it, so the
-        // move can't be prevented from a background process (pinning/clipping the
-        // cursor just drops the input). What we CAN do is snap the cursor back to
-        // exactly where the user left it the instant the stroke ends, so the net
-        // displacement is zero and (with a fast, few-step stroke) the excursion
-        // is a brief flick rather than a sustained drag. Pointer-aware targets
-        // (Chromium) never promote, so the cursor never moves and this restore is
-        // a harmless no-op.
-        let mut cpos = POINT::default();
-        let have_cpos = GetCursorPos(&mut cpos).is_ok();
-        let dev = if *dev_guard != 0 {
-            HSYNTHETICPOINTERDEVICE(*dev_guard as *mut c_void)
-        } else {
-            let d = CreateSyntheticPointerDevice(PT_TOUCH, 1, POINTER_FEEDBACK_DEFAULT)
-                .map_err(|e| anyhow::anyhow!("CreateSyntheticPointerDevice(TOUCH): {e}"))?;
-            *dev_guard = d.0 as isize;
-            d
-        };
-        let mk = |flags, x: i32, y: i32| POINTER_TYPE_INFO {
-            r#type: PT_TOUCH,
-            Anonymous: POINTER_TYPE_INFO_0 {
-                touchInfo: POINTER_TOUCH_INFO {
-                    pointerInfo: POINTER_INFO {
-                        pointerType: PT_TOUCH,
-                        pointerId: 0,
-                        pointerFlags: flags,
-                        sourceDevice: HANDLE::default(),
-                        hwndTarget: HWND::default(),
-                        ptPixelLocation: POINT { x, y },
-                        ..Default::default()
-                    },
-                    touchFlags: 0,
-                    touchMask: 0,
-                    rcContact: RECT {
-                        left: x - 2,
-                        top: y - 2,
-                        right: x + 2,
-                        bottom: y + 2,
-                    },
-                    rcContactRaw: RECT {
-                        left: x - 2,
-                        top: y - 2,
-                        right: x + 2,
-                        bottom: y + 2,
-                    },
-                    orientation: 0,
-                    pressure: 512,
-                },
-            },
-        };
-        // Fast stroke: line-tool canvases only need down→up (the segment is the
-        // straight line between them), so a few in-contact frames with a tiny
-        // dwell is plenty — and the shorter the stroke, the briefer the cursor
-        // excursion before we snap it back.
-        let result = stroke(dev, mk, (sx0, sy0), (sx1, sy1), steps.clamp(1, 3), 2);
-        // Snap the cursor back to where the user left it. The OS processes the
-        // promoted mouse messages slightly after injection, so a single restore
-        // right after the `up` can be overrun by that late move — settle briefly,
-        // then restore, and restore once more to win the race. No-op for
-        // pointer-aware targets (Chromium) that never moved the cursor.
-        if have_cpos {
-            let _ = SetCursorPos(cpos.x, cpos.y);
-            sleep(Duration::from_millis(12));
-            let _ = SetCursorPos(cpos.x, cpos.y);
-        }
-        // device intentionally NOT destroyed — see TOUCH_DEV.
-        result?;
+/// A stroke of the standing digitizer, one at a time across all sessions.
+/// Unlike a pen (an absolute *cursor* device, which drags the user's pointer
+/// along), a touch contact does not move the pointer.
+fn touch_stroke(path: &DragPath, steps: usize) -> Result<()> {
+    let mut standing = TOUCH_DEV.lock().unwrap_or_else(|e| e.into_inner());
+    if *standing == 0 {
+        *standing = device(PT_TOUCH)?.0 as isize;
     }
-    Ok(())
+    let touch = HSYNTHETICPOINTERDEVICE(*standing as *mut c_void);
+    // A window that is not pointer-aware still makes the OS promote the
+    // primary contact to a mouse event, which drags the pointer to it, and
+    // pinning or clipping the pointer drops the input. So the stroke is short,
+    // since canvases only need the ends of the straight line, and the pointer
+    // goes back where the user left it.
+    let mut pointer = POINT::default();
+    let known = unsafe { GetCursorPos(&mut pointer) }.is_ok();
+    let send = |flags, at| unsafe {
+        InjectSyntheticPointerInput(touch, &[packet(PT_TOUCH, false, flags, at)])
+    };
+    let steps = if path.waypoints().len() > 2 {
+        steps.max(path.waypoints().len() - 1)
+    } else {
+        steps.clamp(1, 3)
+    };
+    let sent = stroke(send, path, steps, Duration::from_millis(2));
+    if known {
+        // The OS processes the promoted mouse messages slightly after the
+        // injection, so a late move can overrun the first restore.
+        unsafe {
+            let _ = SetCursorPos(pointer.x, pointer.y);
+            sleep(Duration::from_millis(12));
+            let _ = SetCursorPos(pointer.x, pointer.y);
+        }
+    }
+    sent
 }
 
-/// Inject a press-drag-release at **screen** coordinates, routed by the system
-/// to whatever window is under the path — without a foreground swap and without
-/// moving the user's cursor. This is the background fallback for canvases whose
-/// content (Chromium/WPF/GTK) silently drops a PostMessage drag: synthetic-pen
-/// input arrives through the system input queue and is accepted directly
-/// (Chromium/WPF) or promoted to mouse for legacy Win32. `left` → primary
-/// stroke, `right` → barrel-held secondary stroke; the target is held
-/// non-activatable + cloaked so any transient raise stays invisible.
-pub fn inject_drag_screen(
-    target: u64,
-    sx0: i32,
-    sy0: i32,
-    sx1: i32,
-    sy1: i32,
-    steps: usize,
-    button: &str,
-) -> Result<()> {
-    if target == 0 {
-        bail!("inject_drag_screen: null target window");
+/// Drag along a path of screen points, for canvases whose content drops a
+/// posted drag.
+pub(crate) fn inject_drag(target: u64, path: &DragPath, drag: &Drag) -> Result<()> {
+    // WPF's stylus stack only PROCESSES injected input while its window is the
+    // active foreground one, which background delivery must not force.
+    if super::delivery::is_wpf_target_window(target) {
+        bail!(Refusal::background(
+            "WPF reads an injected drag only while its window is in front"
+        ));
     }
-    let target_h = HWND(target as *mut _);
-    unsafe {
-        if !IsWindow(Some(target_h)).as_bool() {
-            bail!("inject_drag_screen: invalid or stale target HWND");
-        }
+    let (x, y) = path.at(0.0);
+    let behind = Behind::hold(target, (x.round() as i32, y.round() as i32), &drag.button)?;
+    if !behind.barrel {
+        return touch_stroke(path, drag.path.step_count());
     }
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(target) {
-        bail!(msg);
-    }
-    let barrel = match button {
-        "left" => false,
-        "right" => true,
-        other => bail!("background injection supports left/right buttons only (got {other:?})"),
+    let pen = Pen(device(PT_PEN)?);
+    let send = |flags, at| unsafe {
+        InjectSyntheticPointerInput(pen.0, &[packet(PT_PEN, true, flags, at)])
     };
-    // macOS-aligned contract: a `background` drag NEVER fronts/raises. WPF's
-    // Wisp stylus stack only PROCESSES injected input while the window is the
-    // ACTIVE foreground (verified by RE) — and background is not allowed to
-    // force that — so a WPF drag is simply undeliverable in background. Bail so
-    // the tool returns background_unavailable (escalate to foreground).
-    if crate::input::delivery::is_wpf_target_window(target) {
-        bail!(
-            "background drag is not deliverable to a WPF target — its Wisp stylus \
-             stack only processes injected input while the window is foreground, \
-             which background must not force. Escalate to delivery_mode:\"foreground\"."
-        );
-    }
-    // Coordinate-routed touch/pen lands on the topmost VISIBLE window at the
-    // start point. If the target is occluded there, bail rather than raise it.
-    if unsafe { !target_visible_at_point(target_h, sx0, sy0) } {
-        bail!(
-            "background drag cannot reach this target at the start point ({sx0},{sy0}) \
-             — it is occluded by another window. Escalate to delivery_mode:\"foreground\"."
-        );
-    }
-    let _worker = crate::focus::pointer(target_h, unsafe { GetForegroundWindow() }, false)?;
-    let _noact = NoActivateGuard::arm(target_h);
-    if barrel {
-        pen_drag(sx0, sy0, sx1, sy1, steps, true)
-    } else {
-        touch_drag(sx0, sy0, sx1, sy1, steps)
-    }
+    stroke(
+        send,
+        path,
+        drag.path.step_count().max(8),
+        Duration::from_millis(8),
+    )
 }
 
 #[cfg(test)]
@@ -1075,14 +812,6 @@ mod iconic_sentinel_tests {
         assert!(!point_in_rect(0, 0, 0, 0, 1920, -1));
     }
 }
-
-// (Removed inject_key_cloaked / inject_text_cloaked.) The macOS-aligned
-// contract forbids a `background` actuation from grabbing focus — even a
-// *cloaked* (hidden) one. Keyboard/text that the target's input stack would
-// drop in the background (VCL/classic-Win32 accelerators, Chromium key-combos,
-// WPF/terminal text) is now reported as `background_unavailable`; the agent
-// escalates to `delivery_mode:"foreground"`, which uses the explicit
-// SetForegroundWindow path (send_key_synthesized / send_text_synthesized).
 
 #[cfg(test)]
 mod injection_point_tests {

@@ -37,6 +37,9 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the release installer may run.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// How long downloading the release installer (a small script) may take.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// The command a person runs to install cua-driver themselves.
 pub fn install_command(os: Os) -> String {
     if os == Os::Windows {
@@ -187,6 +190,20 @@ pub fn check(command: &Path) -> Result<String, String> {
         .to_string())
 }
 
+/// Windows' own PowerShell, by its full path: a bare name also finds one next
+/// to this program or in any folder on PATH.
+fn powershell(system_root: Option<std::ffi::OsString>) -> PathBuf {
+    let root = system_root
+        .and_then(|r| r.into_string().ok())
+        // `C:\...`, spelled out so it holds wherever this is built.
+        .filter(|r| r.get(1..3) == Some(":\\"))
+        .unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(format!(
+        r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
+        root.trim_end_matches('\\')
+    ))
+}
+
 /// Runs cua-driver's release installer (the same one `cua.ai/install.sh
 /// --only cua-driver` runs) for `env`'s home. Err is a plain reason.
 pub fn install(env: &HostEnv) -> Result<(), String> {
@@ -200,7 +217,7 @@ pub fn install(env: &HostEnv) -> Result<(), String> {
         .map_err(|e| format!("can't write {}: {e}", log_path.display()))?;
     let mut script = None;
     let mut cmd = if env.os == Os::Windows {
-        let mut c = Command::new("powershell");
+        let mut c = Command::new(powershell(std::env::var_os("SystemRoot")));
         no_window(&mut c);
         c.args([
             "-NoProfile",
@@ -214,29 +231,7 @@ pub fn install(env: &HostEnv) -> Result<(), String> {
     } else {
         // Download first, then run: a failed download never runs a partial
         // script (the shape cua.ai/install.sh uses).
-        let file = std::env::temp_dir().join(format!(
-            "cua-driver-install-{}-{}.sh",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
-        let mut dl = Command::new("curl");
-        dl.args(["-fsSL", "--retry", "2", "-o"])
-            .arg(&file)
-            .arg(INSTALL_URL)
-            .stdin(Stdio::null());
-        let got = dl
-            .output()
-            .map_err(|e| format!("couldn't run curl to download the cua-driver installer: {e}"))?;
-        if !got.status.success() {
-            let _ = std::fs::remove_file(&file);
-            return Err(format!(
-                "couldn't download the cua-driver installer from {INSTALL_URL}: {}",
-                String::from_utf8_lossy(&got.stderr).trim()
-            ));
-        }
+        let file = download_installer(env, &log_dir, DOWNLOAD_TIMEOUT)?;
         let mut c = Command::new("/bin/bash");
         c.arg(&file);
         script = Some(file);
@@ -262,6 +257,33 @@ pub fn install(env: &HostEnv) -> Result<(), String> {
         )),
         Err(e) => Err(format!("{e} (log: {})", log_path.display())),
     }
+}
+
+/// Downloads the release installer into a new owner-only file in `dir` (cua's
+/// own folder, not the shared temporary one: bash runs what is in it) within
+/// `limit`, and returns the file.
+fn download_installer(env: &HostEnv, dir: &Path, limit: Duration) -> Result<PathBuf, String> {
+    let curl = env
+        .which("curl")
+        .ok_or("curl, which downloads the cua-driver installer, isn't installed")?;
+    let (out, file) = crate::fsutil::create_private(
+        &dir.join(format!("cua-driver-install-{}.sh", std::process::id())),
+    )
+    .map_err(|e| format!("can't write the cua-driver installer: {e}"))?;
+    let mut dl = crate::connection::base_command(env, &curl);
+    dl.args(["-fsSL", "--retry", "2", "--connect-timeout", "20"])
+        .arg(INSTALL_URL)
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::piped());
+    let why = match crate::connection::run_bounded(&mut dl, limit) {
+        Ok((status, _, _)) if status.success() => return Ok(file),
+        Ok((_, _, stderr)) => String::from_utf8_lossy(&stderr).trim().to_string(),
+        Err(e) => format!("curl: {e}"),
+    };
+    let _ = std::fs::remove_file(&file);
+    Err(format!(
+        "couldn't download the cua-driver installer from {INSTALL_URL}: {why}"
+    ))
 }
 
 /// A usable cua-driver: the installed one when it passes [`check`], else
@@ -331,5 +353,71 @@ fn no_window(_cmd: &mut Command) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+#[cfg(test)]
+mod powershell_tests {
+    use super::*;
+
+    #[test]
+    fn powershell_is_windows_own_by_its_full_path() {
+        let at = |root: Option<&str>| powershell(root.map(Into::into)).display().to_string();
+        let own = |root: &str| format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+        assert_eq!(at(Some(r"D:\Win\")), own(r"D:\Win"));
+        for bad in [None, Some(""), Some("."), Some(r"Windows")] {
+            assert_eq!(at(bad), own(r"C:\Windows"));
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod download_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// An env whose `curl` is `body`.
+    fn env(d: &Path, body: &str) -> HostEnv {
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmp = bin.join("curl.new");
+        std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, bin.join("curl")).unwrap();
+        let mut env = HostEnv::isolated(d);
+        env.path = vec![bin, "/usr/bin".into(), "/bin".into()];
+        env
+    }
+
+    #[test]
+    fn the_installer_lands_in_a_new_private_file() {
+        let d = tempfile::tempdir().unwrap();
+        let env = env(d.path(), "echo 'echo hi'");
+        // A link waiting at the name is not written through.
+        let theirs = d.path().join("theirs");
+        std::fs::write(&theirs, "mine").unwrap();
+        let name = format!("cua-driver-install-{}.sh", std::process::id());
+        std::os::unix::fs::symlink(&theirs, d.path().join(name)).unwrap();
+        let file = download_installer(&env, d.path(), Duration::from_secs(20)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "echo hi\n");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_download_that_fails_or_never_ends_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        for (body, limit, says) in [
+            ("echo 'curl: (6) no host' >&2; exit 6", 20_000, "no host"),
+            ("exec sleep 30", 300, "didn't finish"),
+        ] {
+            let env = env(d.path(), body);
+            let dir = d.path().join("logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            let e = download_installer(&env, &dir, Duration::from_millis(limit)).unwrap_err();
+            assert!(e.contains(says), "{e}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
     }
 }

@@ -17,6 +17,7 @@
 //! VM-only image such as omarchy builds it as an intermediate).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -70,7 +71,7 @@ impl Definition {
         let renamed;
         let dir = match legacy_dir(dir) {
             Some(new) => {
-                eprintln!(
+                crate::errln!(
                     "{} was renamed to {}; building that",
                     dir.display(),
                     new.display()
@@ -99,7 +100,10 @@ impl Definition {
             .to_path_buf();
         let json = match std::fs::read_to_string(dir.join("image.json")) {
             Ok(s) => serde_json::from_str(&s).map_err(|e| bad(format!("image.json: {e}")))?,
-            Err(_) => Value::Null,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            // Not "no image.json": that would build and push under another
+            // repository, with every output.
+            Err(e) => return Err(bad(format!("image.json: {e}"))),
         };
         let name = dir
             .file_name()
@@ -412,7 +416,7 @@ fn show(argv: &[String]) -> String {
 }
 
 fn run(argv: &[String]) -> Result<(), CuaError> {
-    eprintln!("+ {}", show(argv));
+    crate::errln!("+ {}", show(argv));
     let st = Command::new(&argv[0])
         .args(&argv[1..])
         .status()
@@ -425,7 +429,7 @@ fn run(argv: &[String]) -> Result<(), CuaError> {
 }
 
 fn pipe(a: &[String], b: &[String]) -> Result<(), CuaError> {
-    eprintln!("+ {} | {}", show(a), show(b));
+    crate::errln!("+ {} | {}", show(a), show(b));
     let mut first = Command::new(&a[0])
         .args(&a[1..])
         .stdout(Stdio::piped())
@@ -468,9 +472,8 @@ fn check_labels(def: &Definition, reference: &str) -> Result<(), CuaError> {
         .args(["inspect", "-f", "{{json .Config.Labels}}", reference])
         .output()
         .map_err(|e| failed(format!("docker: {e}")))?;
-    let tmp = std::env::temp_dir().join(format!("cua-image-manifest-{}.json", std::process::id()));
-    std::fs::write(&tmp, &manifest.stdout).map_err(|e| failed(e.to_string()))?;
-    let r = run(&[
+    let tmp = manifest_file(&manifest.stdout).map_err(|e| failed(e.to_string()))?;
+    run(&[
         "python3".into(),
         def.root
             .join("common/tools/cua-image-manifest")
@@ -481,9 +484,18 @@ fn check_labels(def: &Definition, reference: &str) -> Result<(), CuaError> {
         tmp.display().to_string(),
         "--labels".into(),
         String::from_utf8_lossy(&labels.stdout).trim().to_string(),
-    ]);
-    let _ = std::fs::remove_file(&tmp);
-    r
+    ])
+}
+
+/// `data` in a new temporary file with a random name, created exclusively
+/// (0600 on Unix), closed, and removed when dropped.
+fn manifest_file(data: &[u8]) -> std::io::Result<tempfile::TempPath> {
+    let mut f = tempfile::Builder::new()
+        .prefix("cua-image-manifest-")
+        .suffix(".json")
+        .tempfile()?;
+    f.write_all(data)?;
+    Ok(f.into_temp_path())
 }
 
 async fn pack(disk: &Path, arch: &str, reference: &str, push: bool) -> Result<Value, CuaError> {
@@ -501,7 +513,7 @@ async fn pack(disk: &Path, arch: &str, reference: &str, push: bool) -> Result<Va
             .push(&RegistryClient::new(vec![]), reference)
             .await
             .map_err(|e| failed(format!("push {reference}: {e}")))?;
-        eprintln!(
+        crate::errln!(
             "pushed {reference}@{} ({:.1}s)",
             d.digest,
             t0.elapsed().as_secs_f32()
@@ -535,7 +547,7 @@ async fn pack(disk: &Path, arch: &str, reference: &str, push: bool) -> Result<Va
             .trim()
             .to_string();
         run(&["docker".into(), "tag".into(), id, reference.into()])?;
-        eprintln!("loaded {reference} ({:.1}s)", t0.elapsed().as_secs_f32());
+        crate::errln!("loaded {reference} ({:.1}s)", t0.elapsed().as_secs_f32());
     }
     let _ = std::fs::remove_dir_all(&work);
     Ok(rec)
@@ -787,6 +799,23 @@ mod tests {
     }
 
     #[test]
+    fn manifest_files_are_new_private_and_removed() {
+        let a = manifest_file(b"{}").unwrap();
+        let b = manifest_file(b"[]").unwrap();
+        assert_ne!(a.to_path_buf(), b.to_path_buf());
+        assert_eq!(std::fs::read(&a).unwrap(), b"{}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let path = a.to_path_buf();
+        drop(a);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn omarchy_is_a_vm_only_amd64_image_with_its_own_vm_layer() {
         let def = Definition::load(&images_dir().join("omarchy")).unwrap();
         assert_eq!(def.repo(None), "ghcr.io/trycua/omarchy");
@@ -955,6 +984,25 @@ mod tests {
         let tags = cua_image::publish::series_tags(&spec.series, &spec.stamp);
         assert_eq!(tags.primary_pin, "24.04-20260925-abcdef1");
         assert_eq!(tags.containerdisk_pin, "24.04-disk-20260925-abcdef1");
+    }
+
+    #[test]
+    fn an_unreadable_image_json_is_not_a_missing_one() {
+        let d = tempfile::tempdir().unwrap();
+        let builder = d.path().join("common/disk-builder");
+        let image = d.path().join("img");
+        std::fs::create_dir_all(&builder).unwrap();
+        std::fs::create_dir(&image).unwrap();
+        std::fs::write(builder.join("Dockerfile"), "").unwrap();
+        std::fs::write(image.join("Dockerfile"), "").unwrap();
+        assert!(Definition::load(&image).unwrap().json.is_null());
+        std::fs::write(
+            image.join("image.json"),
+            b"{\"repository\": \"ghcr.io/x/y\", \"outputs\": {}, \"note\": \"\xff\"}",
+        )
+        .unwrap();
+        let e = Definition::load(&image).unwrap_err().to_string();
+        assert!(e.contains("image.json"), "{e}");
     }
 
     #[test]

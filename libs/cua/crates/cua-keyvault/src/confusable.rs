@@ -70,6 +70,14 @@ pub fn display_safe(s: &str) -> String {
 /// conservative floor that already collapses `gіthub`, `göogle` and `1Passwοrd`
 /// onto their real skeletons.
 fn skeleton_char(c: char) -> char {
+    // Full-width ASCII forms (`！`..=`～`, U+FF01..=U+FF5E) fold to their
+    // ASCII code point, which covers full-width letters and digits.
+    let c = match c {
+        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    };
+    // The table lists small letters; a capital looks like its own small one.
+    let c = c.to_lowercase().next().unwrap_or(c);
     match c {
         // Latin/Cyrillic/Greek look-alikes of ASCII letters.
         'а' | 'ɑ' | 'α' => 'a',
@@ -84,10 +92,7 @@ fn skeleton_char(c: char) -> char {
         'ԁ' => 'd',
         'ן' => 'l',
         'ɡ' => 'g',
-        // Full-width ASCII forms (`！`..=`～`, U+FF01..=U+FF5E) fold to their
-        // ASCII code point, which covers full-width letters and digits.
-        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        _ => c.to_ascii_lowercase(),
+        _ => c,
     }
 }
 
@@ -229,10 +234,14 @@ fn punycode_encode(input: &str) -> String {
 
 /// The ASCII (punycode) form of a single host label: non-ASCII labels become
 /// `xn--<punycode>`, ASCII labels are returned unchanged. This is what the DNS
-/// resolver sees, so it is the honest thing to show a user (red-team F18).
+/// resolver sees, so it is the honest thing to show a user (red-team F18). A
+/// label longer than DNS allows has no such form and is escaped instead.
 pub fn punycode_label(label: &str) -> String {
+    const MAX_LABEL: usize = 63;
     if label.is_ascii() {
         label.to_string()
+    } else if label.chars().count() > MAX_LABEL {
+        display_safe(label)
     } else {
         format!("xn--{}", punycode_encode(label))
     }
@@ -314,6 +323,19 @@ mod tests {
     }
 
     #[test]
+    fn capital_look_alikes_map_to_the_brand_too() {
+        // Full-width G, Cyrillic capital O and A, Greek capital Omicron.
+        for (spoof, brand) in [
+            ("\u{FF27}ithub.com", "github.com"),
+            ("G\u{041E}\u{041E}GLE.com", "google.com"),
+            ("\u{0410}pple.com", "apple.com"),
+            ("g\u{039F}ogle.com", "google.com"),
+        ] {
+            assert_eq!(impersonated_brand(spoof), Some(brand), "{spoof}");
+        }
+    }
+
+    #[test]
     fn punycode_renders_the_resolver_form() {
         // RFC 3492 / IDNA: bücher -> xn--bcher-kva.
         assert_eq!(punycode_label("b\u{00FC}cher"), "xn--bcher-kva");
@@ -328,5 +350,13 @@ mod tests {
         let shown = display_site(spoof);
         assert!(shown.starts_with("xn--"), "{shown}");
         assert_ne!(shown, "github.com");
+    }
+
+    /// The encoder's arithmetic only holds for labels DNS allows.
+    #[test]
+    fn an_overlong_label_is_escaped_not_encoded() {
+        let long = "a".repeat(5000) + "\u{10FFFF}";
+        let shown = display_site(&long);
+        assert!(shown.is_ascii() && shown.ends_with("\\u{10FFFF}"));
     }
 }

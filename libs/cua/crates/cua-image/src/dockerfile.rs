@@ -584,10 +584,21 @@ impl Dockerfile {
     }
 }
 
+/// How deep `${A:-${B:-...}}` may nest. Each level is a call: a file that
+/// nests without end would end the process.
+const MAX_NESTING: usize = 32;
+
 /// Expands `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:+a}`,
 /// `${VAR+a}` against `env`; `\$` is a literal dollar. Unset variables
-/// expand to nothing.
+/// expand to nothing, and what nests deeper than [`MAX_NESTING`] stays as it is.
 pub fn expand(s: &str, env: &BTreeMap<String, String>) -> String {
+    expand_nested(s, env, 0)
+}
+
+fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> String {
+    if depth > MAX_NESTING {
+        return s.to_string();
+    }
     let cs: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -599,14 +610,14 @@ pub fn expand(s: &str, env: &BTreeMap<String, String>) -> String {
             }
             '$' if i + 1 < cs.len() && cs[i + 1] == '{' => {
                 // The matching brace (a default may hold `${...}` itself).
-                let mut depth = 1usize;
+                let mut open = 1usize;
                 let close = cs[i + 2..].iter().position(|&c| {
                     match c {
-                        '{' => depth += 1,
-                        '}' => depth -= 1,
+                        '{' => open += 1,
+                        '}' => open -= 1,
                         _ => {}
                     }
-                    depth == 0
+                    open == 0
                 });
                 let Some(close) = close else {
                     out.push('$');
@@ -632,11 +643,11 @@ pub fn expand(s: &str, env: &BTreeMap<String, String>) -> String {
                     out.push_str(&if set(val) {
                         val.cloned().unwrap_or_default()
                     } else {
-                        expand(d, env)
+                        expand_nested(d, env, depth + 1)
                     });
                 } else if let Some(a) = rest.strip_prefix('+') {
                     if set(val) {
-                        out.push_str(&expand(a, env));
+                        out.push_str(&expand_nested(a, env, depth + 1));
                     }
                 } else if let Some(v) = val {
                     out.push_str(v);
@@ -681,6 +692,15 @@ mod tests {
             .into_iter()
             .map(|l| l.instr)
             .collect()
+    }
+
+    /// A file from an API caller must not overflow the stack of the daemon.
+    #[test]
+    fn defaults_nested_without_end_do_not_end_the_process() {
+        let nested = |n: usize| format!("{}x{}", "${A:-".repeat(n), "}".repeat(n));
+        assert_eq!(expand(&nested(MAX_NESTING), &env(&[])), "x");
+        let deep = expand(&nested(20_000), &env(&[]));
+        assert!(deep.starts_with("${A:-") && deep.ends_with('}'));
     }
 
     fn refused(t: &str) -> ParseError {

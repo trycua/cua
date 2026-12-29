@@ -723,8 +723,8 @@ Response for `SandboxService.GetServiceEndpoint`.
 
 | Field | # | Type | Description |
 | --- | --- | --- | --- |
-| `url` | 1 | `string` | Base URL, for example "http://127.0.0.1:52011/v1/sandboxes/dev/svc/mcp". Append the path. |
-| `headers` | 2 | repeated [`HttpHeader`](#httpheader) | Headers every request needs (the daemon's loopback bearer). |
+| `url` | 1 | `string` | Base URL, for example "http://127.0.0.1:52011/v1/sandboxes/local:dev/svc/mcp". Append the path. |
+| `headers` | 2 | repeated [`HttpHeader`](#httpheader) | Headers every request needs: a bearer for this service only, good until the sandbox stops, is suspended or is deleted. Ask again then. |
 
 ### GetEnvEndpointResponse
 
@@ -732,8 +732,8 @@ Response for `SandboxService.GetEnvEndpoint`.
 
 | Field | # | Type | Description |
 | --- | --- | --- | --- |
-| `url` | 1 | `string` | Loopback passthrough base URL, for example "http://127.0.0.1:52011/v1/sandboxes/dev/env". Append the gRPC path. |
-| `token` | 2 | `string` | Bearer token for the passthrough (the daemon's loopback token). |
+| `url` | 1 | `string` | Loopback passthrough base URL, for example "http://127.0.0.1:52011/v1/sandboxes/local:dev/env". Append the gRPC path. |
+| `token` | 2 | `string` | Bearer for `url`: opens this env only, until the sandbox stops, is suspended or is deleted. Ask again then. |
 | `spacesd_version` | 3 | `string` | spacesd version reported by the probe. |
 
 ### GetServiceUrlRequest

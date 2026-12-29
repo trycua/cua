@@ -13,13 +13,16 @@
 //!   stay refused for their lifetime by a hash, not by the id;
 //! - **devices**, their sessions and the account's audit chain (other
 //!   accounts' chains are separate and still verify), its phones' push
-//!   registrations and alert preferences, pairing codes;
+//!   registrations and alert preferences, pairing codes, public TCP shares;
 //! - **teams** (leave, delete the ones solely owned, scrub invites and the
 //!   audit log), who-reached-what rows (`grants`), usage and queued
 //!   analytics events, the account's default Space settings and its removed
 //!   computers' pending Space deletions, the cached
 //!   plan, cached team-access answers, mesh nodes and pairings, and the
 //!   account's pool.
+//!
+//! While it runs the account is locked out and its requests in progress are
+//! ended ([`crate::erasure`]).
 //!
 //! It needs the internal token (like every `/internal/v1/*` route), is
 //! idempotent (a second call, or an unknown account, answers 200 with zero
@@ -110,9 +113,11 @@ pub(crate) async fn erase(
 }
 
 async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::Value, String> {
-    // Until this returns, the mesh lets nobody of the account in. By then
-    // `grants` refuses the account tokens issued before (6. below).
-    let _erasing = relay.mesh.begin_erase(sub);
+    // Until this returns, nobody of the account is let in, and no request
+    // that was is still running. By then `grants` refuses the account's
+    // credentials from before (6. below).
+    let erasing = relay.begin_erase(sub);
+    erasing.requests_done().await;
     // The addresses the caller named plus every one the relay itself holds
     // for the account, found before anything is erased.
     let mut emails: Vec<String> = given.to_vec();
@@ -210,6 +215,14 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         }
     }
 
+    // Where others' records still name it: team machines it left, and Spaces
+    // kept from its computers.
+    relay
+        .directory
+        .forget_account(sub)
+        .await
+        .map_err(|e| failed("directory", format!("{e:?}")))?;
+
     // 4. Teams (so team access to others' machines goes too).
     let teams = relay
         .teams
@@ -224,6 +237,18 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
     if !touched.is_empty() {
         relay.reauthorize(Some(&touched));
     }
+    // A stream without an account is metered as whoever used the machine last.
+    for machine in relay
+        .machine_ids()
+        .iter()
+        .filter_map(|id| relay.machine(id))
+    {
+        for (user, c) in machine.presence() {
+            if me(&user) || c.email.as_deref().is_some_and(me) {
+                machine.forget_client(&user);
+            }
+        }
+    }
 
     // 6. The stores. The mesh goes before the devices: it also refuses the
     //    account's connects still in progress, so none is recorded in the
@@ -234,6 +259,14 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
     })
     .await?;
     relay.mesh.changed();
+    // Closing a share writes to the audit log: before the devices too.
+    let tcp_shares = match &relay.tcp {
+        Some(tcp) => tcp
+            .erase_account(sub)
+            .await
+            .map_err(|e| failed("tcp_shares", e))?,
+        None => 0,
+    };
     let devices = relay
         .devices
         .erase_account(sub, emails)
@@ -287,6 +320,7 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         "shares_removed": shares_removed,
         "devices": devices.devices,
         "pairing_codes": pairing_codes,
+        "tcp_shares": tcp_shares,
         "sessions_cut": sessions_cut + devices.sessions,
         "mesh_nodes": mesh_nodes,
         "push": push,

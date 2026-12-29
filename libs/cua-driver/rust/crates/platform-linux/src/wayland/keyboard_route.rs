@@ -14,6 +14,7 @@ use super::text_keys::{key_to_keysym, partition_modifiers, Modifier};
 use super::{text_keys, virtual_keyboard};
 use crate::input::Request;
 use crate::routes::{first_route, keyboard_routes, KeyboardRoute, Outcome};
+use cua_driver_core::os::DeliveryOutcome;
 
 /// A route Wayland keyboard input can go out on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,9 +145,12 @@ impl Keyboard<'_> {
     }
 }
 
-/// The reply suffix for keys sent on `route`, e.g. `" (via libei)"`.
-pub fn via(route: Option<KeyboardVia>) -> String {
-    route.map_or_else(String::new, |route| format!(" (via {})", route.label()))
+/// Keep the route the keys took in the record.
+pub(crate) fn noted(sent: DeliveryOutcome, via: Option<KeyboardVia>) -> DeliveryOutcome {
+    match via {
+        Some(via) => sent.detail(format!("sent via {}", via.label())),
+        None => sent,
+    }
 }
 
 /// Type into an already verified surface. Validate and normalize the
@@ -239,13 +243,6 @@ pub(crate) fn text_pacing(text: &str) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_reply_only_names_a_route_that_sent_input() {
-        assert_eq!(via(None), "");
-        assert_eq!(via(Some(KeyboardVia::Libei)), " (via libei)");
-        assert_eq!(via(Some(KeyboardVia::Niri)), " (via niri's keyboard)");
-    }
 
     /// Paced text is refused whole, as unpaced text is, so a retry can't type
     /// its start twice.

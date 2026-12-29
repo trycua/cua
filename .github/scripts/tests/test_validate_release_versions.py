@@ -43,7 +43,8 @@ def copy_release_sources(destination: Path) -> None:
         shutil.copytree(
             source,
             target,
-            ignore=shutil.ignore_patterns(".build", ".swiftpm", "target", "node_modules"),
+            # rust/test-apps stages desktop binaries, sometimes hundreds of MB per fixture.
+            ignore=shutil.ignore_patterns(".build", ".swiftpm", "target", "node_modules", "test-apps"),
         )
     for relative in (
         "libs/cua/VERSION",

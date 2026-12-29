@@ -9745,10 +9745,22 @@
     },
     {
      "abstract": "Record a demonstration in the HTML5 viewer (it records the screen and your input)",
-     "after_help": "Examples:\n  # Record on the sandbox dev and caption with Anthropic\n  cua skills record --sandbox dev --name export-invoice",
+     "after_help": "Examples:\n  # Record on the sandbox dev and caption with Anthropic\n  cua skills record --sandbox dev --name export-invoice\n  # Read the captioning key from a file only you can read\n  cua skills record --sandbox dev --api-key-file ~/.config/anthropic-key",
      "aliases": [],
      "arguments": [],
-     "flags": [],
+     "flags": [
+      {
+       "aliases": [],
+       "default_value": false,
+       "env": null,
+       "help": "Read the captioning provider's API key from the first line of stdin",
+       "hidden": false,
+       "name": "api-key-stdin",
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": false
+      }
+     ],
      "hidden": false,
      "hidden_aliases": [],
      "name": "record",
@@ -9826,8 +9838,24 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "API key for the captioning provider",
+       "help": "Read the captioning provider's API key from this file (default: the `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` environment variable)",
        "hidden": false,
+       "is_optional": true,
+       "multiple_values": false,
+       "name": "api-key-file",
+       "possible_values": [],
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": true,
+       "type": "path",
+       "value_name": "PATH"
+      },
+      {
+       "aliases": [],
+       "default_value": null,
+       "env": null,
+       "help": "Removed: refused with what to use instead",
+       "hidden": true,
        "is_optional": true,
        "multiple_values": false,
        "name": "api-key",
@@ -10034,7 +10062,7 @@
      "usage": "cua trajectory clean [OPTIONS]"
     },
     {
-     "abstract": "(internal) Serve a directory for the viewer",
+     "abstract": "(internal) Serve one archive to the viewer",
      "aliases": [],
      "arguments": [
       {
@@ -10042,7 +10070,7 @@
        "help": "",
        "hidden": false,
        "is_optional": false,
-       "name": "DIR",
+       "name": "ARCHIVE",
        "possible_values": [],
        "repeatable": false,
        "type": "path"
@@ -10072,7 +10100,7 @@
      ],
      "subcommand_optional": false,
      "subcommands": [],
-     "usage": "cua trajectory serve [OPTIONS] <DIR>"
+     "usage": "cua trajectory serve [OPTIONS] <ARCHIVE>"
     }
    ],
    "usage": "cua trajectory [OPTIONS] <COMMAND>"
@@ -17489,7 +17517,7 @@
     },
     {
      "abstract": "Add hosts in your cloud to your pool: computers made for Cua work that join by themselves (`cua cloud add aws`)",
-     "after_help": "Examples:\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6\n  cua cloud add aws --list\n  cua cloud add aws --down",
+     "after_help": "Examples:\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6\n  cua cloud add aws --list\n  cua cloud add aws --down --name aws-1\n  cua cloud add aws --down --all",
      "aliases": [],
      "arguments": [],
      "flags": [],
@@ -17501,7 +17529,7 @@
      "subcommands": [
       {
        "abstract": "EC2 hosts in your connected AWS account (`cua cloud connect aws`) that join your pool by themselves: Ubuntu 24.04 for CPU types, the AWS Deep Learning Base GPU image for g*/p* types. Each one is dedicated (made only for this work: jobs run in its own Space, with its GPU) and powers off (and is terminated) at its TTL",
-       "after_help": "Examples:\n  cua cloud add aws --count 2 --type c7i.large\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml\n  cua cloud add aws --list\n  cua cloud add aws --down",
+       "after_help": "Examples:\n  cua cloud add aws --count 2 --type c7i.large\n  cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml\n  cua cloud add aws --list\n  cua cloud add aws --down --name aws-1\n  cua cloud add aws --down --all",
        "aliases": [],
        "arguments": [],
        "flags": [
@@ -17531,11 +17559,33 @@
          "aliases": [],
          "default_value": false,
          "env": null,
-         "help": "Terminate the hosts `cua cloud add aws` made (all, or `--name`) and remove them from your pool",
+         "help": "Terminate hosts `cua cloud add aws` made (one with `--name`, every one with `--all`) and remove them from your pool. Lists them and asks first",
          "hidden": false,
          "name": "down",
          "repeatable": false,
          "short_name": null,
+         "takes_value": false
+        },
+        {
+         "aliases": [],
+         "default_value": false,
+         "env": null,
+         "help": "With --down: every AWS host this home made",
+         "hidden": false,
+         "name": "all",
+         "repeatable": false,
+         "short_name": null,
+         "takes_value": false
+        },
+        {
+         "aliases": [],
+         "default_value": false,
+         "env": null,
+         "help": "With --down: do not ask for confirmation (needed without a terminal)",
+         "hidden": false,
+         "name": "yes",
+         "repeatable": false,
+         "short_name": "y",
          "takes_value": false
         }
        ],
@@ -17898,7 +17948,7 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "A $/hour cap for this plan",
+       "help": "A $/hour cap for this plan, below the budget's",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,
@@ -18068,7 +18118,7 @@
      "usage": "cua cloud hosts [OPTIONS] <COMMAND>"
     },
     {
-     "abstract": "The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now",
+     "abstract": "The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now. Only a person can change them: in an agent's shell it only shows them",
      "after_help": "Examples:\n  cua cloud budget\n  cua cloud budget --max-per-hour 2 --monthly 40\n  cua cloud budget --autoscale off",
      "aliases": [],
      "arguments": [],

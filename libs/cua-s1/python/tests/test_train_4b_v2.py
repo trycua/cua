@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -10,11 +12,11 @@ TRAINING_ROOT = Path(__file__).resolve().parents[2] / "training"
 sys.path.insert(0, str(TRAINING_ROOT))
 
 try:
-    from cua_bench_s1.task import CuaTask, OptionSpec  # noqa: E402
+    from cua_bench_s1.task import CuaTask, OptionSpec, save_jsonl  # noqa: E402
 except ImportError:
     BENCH_S1_SRC = Path(__file__).resolve().parents[3] / "cua-bench-s1" / "python" / "src"
     sys.path.insert(0, str(BENCH_S1_SRC))
-    from cua_bench_s1.task import CuaTask, OptionSpec  # noqa: E402
+    from cua_bench_s1.task import CuaTask, OptionSpec, save_jsonl  # noqa: E402
 
 from cua_bench_s1.eval.adapter import option_key  # noqa: E402
 from cua_bench_s1.eval.scoring import score_task  # noqa: E402
@@ -27,6 +29,7 @@ from train_4b_v2 import (  # noqa: E402
     group_log_probs,
     lr_schedule,
     plan_example,
+    train,
 )
 
 from cua_s1.four_b import assign_letters  # noqa: E402
@@ -174,6 +177,20 @@ def test_plan_example_multimodal_needs_the_screenshot_on_disk(tmp_path):
     assert "input_ids" not in plan  # built lazily, per step
 
 
+def test_plan_example_finds_a_screenshot_stored_with_its_output_directory(tmp_path, monkeypatch):
+    """Some converters store `out_dir / name`, relative to where they ran."""
+    monkeypatch.chdir(tmp_path)
+    root = Path("data")
+    root.mkdir()
+    (root / "shot.png").write_bytes(b"")
+    task = _task(modality_available=["multimodal"], screenshot="data/shot.png", ax_tree=None)
+
+    plan = plan_example(task, _FakeTokenizer(), modality="multimodal", data_root=root)
+
+    assert plan is not None
+    assert plan["image_path"].samefile(root / "shot.png")
+
+
 def test_per_element_readout_matches_eval_scoring_on_the_same_logits():
     """The loss and the readout are scoped per element because that is what
     `eval.scoring` thresholds. Feeding one fixed logit row through both must
@@ -222,7 +239,40 @@ def test_evaluate_val_counts_a_task_only_when_every_element_is_right():
     plan = plan_example(_task(), _FakeTokenizer())
     assert evaluate_val(_FakeModel({10: 0.0, 11: 5.0, 12: 0.0}), [plan], torch, F) == 1.0
     assert evaluate_val(_FakeModel({10: 0.0, 11: 0.0, 12: 5.0}), [plan], torch, F) == 0.0
-    assert evaluate_val(_FakeModel({}), [], torch, F) == 0.0
+    with pytest.raises(ValueError, match="no validation examples"):
+        evaluate_val(_FakeModel({}), [], torch, F)
+
+
+def test_train_refuses_a_validation_split_without_usable_examples(tmp_path, monkeypatch):
+    # Every epoch would score the same, so the first one would be kept as best.
+    save_jsonl([_task()], tmp_path / "train.jsonl")
+    uncontested = [OptionSpec(element_id="ok", role="Button", label="OK", action="click")]
+    save_jsonl([_task(options=uncontested, expected={"ok": "click"})], tmp_path / "val.jsonl")
+
+    class Tokenizer(_FakeTokenizer):
+        pad_token = "<pad>"
+
+    def load_model(*args, **kwargs):
+        raise AssertionError("training started")
+
+    peft = types.ModuleType("peft")
+    peft.LoraConfig = peft.get_peft_model = None
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=lambda name: Tokenizer())
+    transformers.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=load_model)
+    transformers.AutoModelForImageTextToText = transformers.AutoProcessor = None
+    monkeypatch.setitem(sys.modules, "peft", peft)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+    args = argparse.Namespace(
+        train=str(tmp_path / "train.jsonl"),
+        val=str(tmp_path / "val.jsonl"),
+        modality="text",
+        data_root=None,
+        base_model="fake",
+    )
+
+    with pytest.raises(SystemExit, match="no usable validation examples"):
+        train(args)
 
 
 def test_lr_schedule_warms_up_then_decays_to_min_lr():

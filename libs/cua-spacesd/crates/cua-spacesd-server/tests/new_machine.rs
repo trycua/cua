@@ -122,7 +122,8 @@ async fn new_machine_regenerates_the_seal_key_rotates_the_token_and_the_old_key_
     assert_eq!(old_key.len(), 32);
     assert!(d.seal_file.exists());
     let to_old = cua_machine_seal::seal(
-        cua_machine_seal::MachinePublicKey(old_key.clone().try_into().unwrap()),
+        cua_machine_seal::MachinePublicKey::from_bytes(old_key.clone().try_into().unwrap())
+            .unwrap(),
         "space-1",
         "test",
         b"sealed to the snapshot's machine",
@@ -172,13 +173,13 @@ async fn new_machine_regenerates_the_seal_key_rotates_the_token_and_the_old_key_
         cua_machine_seal::MachineKeypair::load_or_create(&d.seal_file)
             .unwrap()
             .public()
-            .0
+            .to_bytes()
             .to_vec(),
         new_key
     );
     assert!(!opens(&d.ctx, &to_old));
     let to_new = cua_machine_seal::seal(
-        cua_machine_seal::MachinePublicKey(new_key.try_into().unwrap()),
+        cua_machine_seal::MachinePublicKey::from_bytes(new_key.try_into().unwrap()).unwrap(),
         "space-1",
         "test",
         b"sealed to this machine",
@@ -275,4 +276,121 @@ async fn an_await_token_file_driver_creates_no_seal_key_before_its_token() {
     assert!(ctx.apply_file_token(Some("rotated-token-0123456789")));
     assert!(!renewals.has_changed().unwrap());
     assert_eq!(ctx.machine_seal_public_key(), key);
+}
+
+#[tokio::test]
+async fn restart_with_new_machine_false_preserves_machine_id_and_seal_key() {
+    let data = tempfile::tempdir().unwrap();
+    let etc = tempfile::tempdir().unwrap();
+    let machine_id = etc.path().join("machine-id");
+    std::fs::write(&machine_id, format!("{SNAPSHOT_MACHINE_ID}\n")).unwrap();
+
+    let spawn_with_token = |token: Option<&str>, bootstrap: bool| {
+        let config = ServerConfig {
+            listen: "0.0.0.0:0".parse().unwrap(),
+            insecure_bootstrap: bootstrap,
+            data_dir: data.path().to_path_buf(),
+            shutdown_grace: Duration::from_secs(1),
+            machine_id_files: vec![machine_id.clone()],
+            ..ServerConfig::default()
+        };
+        let ctx = ServerContext::new(config, token.map(str::to_owned));
+        let server = ServerBuilder::new(ctx.clone()).build();
+        async move {
+            let addr = cua_spacesd_server::spawn_local(server).await.unwrap();
+            (format!("http://{addr}"), ctx)
+        }
+    };
+
+    // First boot with a delivered token: driver starts uninitialized.
+    let (url1, ctx1) = spawn_with_token(Some(SPACE_TOKEN), false).await;
+    let c1 = client(&url1, Some(SPACE_TOKEN)).await;
+    let caps1 = c1
+        .system()
+        .get_capabilities(GetCapabilitiesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!caps1.initialized);
+
+    let r1 = c1
+        .system()
+        .init(InitRequest {
+            token: SPACE_TOKEN.into(),
+            new_machine: true,
+            entropy: (0..64).collect(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r1.new_machine);
+    assert!(!r1.token_changed);
+
+    let key1 = seal_key(&c1).await;
+    let id1 = std::fs::read_to_string(&machine_id).unwrap();
+    let sealed = cua_machine_seal::seal(
+        cua_machine_seal::MachinePublicKey::from_bytes(key1.clone().try_into().unwrap()).unwrap(),
+        "space-1",
+        "test",
+        b"survives container restart",
+    )
+    .unwrap();
+    assert!(opens(&ctx1, &sealed));
+
+    // Restart with the same data_dir, machine-id file, and token.
+    let (url2, ctx2) = spawn_with_token(Some(SPACE_TOKEN), false).await;
+    let c2 = client(&url2, Some(SPACE_TOKEN)).await;
+    let caps2 = c2
+        .system()
+        .get_capabilities(GetCapabilitiesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!caps2.initialized);
+
+    let r2 = c2
+        .system()
+        .init(InitRequest {
+            token: SPACE_TOKEN.into(),
+            new_machine: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!r2.new_machine);
+    assert!(!r2.token_changed);
+    assert_eq!(seal_key(&c2).await, key1);
+    assert_eq!(std::fs::read_to_string(&machine_id).unwrap(), id1);
+    assert!(opens(&ctx2, &sealed));
+    assert!(
+        c2.system()
+            .get_capabilities(GetCapabilitiesRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .initialized
+    );
+
+    // Restart in bootstrap mode (e.g. tmpfs token lost): re-installing the
+    // token with `new_machine: false` still preserves machine-id and seal key.
+    let (url3, ctx3) = spawn_with_token(None, true).await;
+    let anon3 = client(&url3, None).await;
+    let r3 = anon3
+        .system()
+        .init(InitRequest {
+            token: SPACE_TOKEN.into(),
+            new_machine: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!r3.new_machine);
+    assert!(r3.token_changed);
+    let c3 = client(&url3, Some(SPACE_TOKEN)).await;
+    assert_eq!(seal_key(&c3).await, key1);
+    assert_eq!(std::fs::read_to_string(&machine_id).unwrap(), id1);
+    assert!(opens(&ctx3, &sealed));
 }

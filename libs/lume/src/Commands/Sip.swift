@@ -73,6 +73,7 @@ struct Sip: AsyncParsableCommand {
         let password = try resolvedAdminPassword()
         try Self.validateVNCPasswordCharacters(password)
         let vncdo = try Self.requireVNCExecutable(VNCDriver.locateVncdo())
+        try VNCDriver.requirePasswordEnvironment(vncdo: vncdo)
         Logger.info("Using vncdotool", metadata: ["path": vncdo])
 
         let selfExecutable = resolvedSelfExecutable()
@@ -131,7 +132,9 @@ struct Sip: AsyncParsableCommand {
             savedRecoveryLanguage = try await SipRecoveryLanguage.ensureEnglish(
                 password: password,
                 timeout: { limit, operation in try deadline.remaining(upTo: limit, operation: operation) },
-                run: { command, limit in try await ssh.execute(command: command, timeout: limit) })
+                run: { command, input, limit in
+                    try await ssh.execute(command: command, standardInput: input, timeout: limit)
+                })
             try await stopNormalBoot(
                 child: child, controller: controller, deadline: deadline, operation: "credential preflight")
             child.cleanup()
@@ -152,10 +155,11 @@ struct Sip: AsyncParsableCommand {
     @MainActor private func changePolicyInRecovery(
         controller: LumeController, executable: String, vncdo: String, password: String, deadline: SipDeadline
     ) async throws {
-        let vncPassword = Self.makeVNCPassword()
+        let vncPassword = VNCPassword.generate()
         Logger.info("Booting recovery", metadata: ["vm": name, "vnc_port": "\(vncPort)"])
         let child = try SipChildProcess(
-            executable: executable, arguments: runArguments(recovery: true, vncPassword: vncPassword), label: "recovery"
+            executable: executable, arguments: runArguments(recovery: true), label: "recovery",
+            environment: [VNCPassword.environmentVariable: vncPassword]
         )
 
         do {
@@ -220,7 +224,9 @@ struct Sip: AsyncParsableCommand {
                 await SipRecoveryLanguage.restore(
                     saved, password: password,
                     timeout: { limit, operation in try deadline.remaining(upTo: limit, operation: operation) },
-                    run: { command, limit in try await ssh.execute(command: command, timeout: limit) })
+                    run: { command, input, limit in
+                        try await ssh.execute(command: command, standardInput: input, timeout: limit)
+                    })
                 pendingLanguageRestore = nil
             }
 
@@ -372,10 +378,9 @@ struct Sip: AsyncParsableCommand {
         return which(selfPath) ?? selfPath
     }
 
-    private func runArguments(recovery: Bool, vncPassword: String? = nil) -> [String] {
+    private func runArguments(recovery: Bool) -> [String] {
         var args = ["run", name, "--no-display"]
-        if recovery { args.append(contentsOf: ["--recovery-mode", "true"]) }
-        if let vncPassword { args.append(contentsOf: ["--vnc-port", "\(vncPort)", "--vnc-password", vncPassword]) }
+        if recovery { args.append(contentsOf: ["--recovery-mode", "true", "--vnc-port", "\(vncPort)"]) }
         if let storage { args.append(contentsOf: ["--storage", storage]) }
         return args
     }
@@ -407,15 +412,6 @@ struct Sip: AsyncParsableCommand {
     static func requireVNCExecutable(_ path: String?) throws -> String {
         guard let path else { throw SipError.vncdoNotFound }
         return path
-    }
-
-    static func makeVNCPassword() -> String {
-        // Classic VNC authentication uses only the first eight password bytes.
-        let characters = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-        var generator = SystemRandomNumberGenerator()
-        return String((0..<8).map { _ in
-            characters[Int.random(in: characters.indices, using: &generator)]
-        })
     }
 
     static func statusMatches(_ output: String, expected state: State) -> Bool {
@@ -618,7 +614,8 @@ enum RecoveryLanguageState: Equatable, Sendable {
 /// Recovery starts in English with a US QWERTY layout regardless of host region,
 /// while restoring the guest's original NVRAM state afterward.
 enum SipRecoveryLanguage {
-    typealias CommandRunner = (String, Double) async throws -> SSHResult
+    /// Runs a command in the guest with this standard input and timeout.
+    typealias CommandRunner = (String, Data?, Double) async throws -> SSHResult
 
     static let nvramKey = "prev-lang:kbd"
     static let englishValue = "en-US:0"
@@ -664,27 +661,23 @@ enum SipRecoveryLanguage {
         return qwertyKeyboardIDs.contains(String(parts[1]))
     }
 
-    static func setCommand(value: String, password: String) -> String {
-        let escapedPassword = shellSingleQuoteEscape(password)
-        let escapedAssignment = shellSingleQuoteEscape("\(nvramKey)=\(value)")
-        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram '\(escapedAssignment)'"
+    // sudo reads the password from the command's input, where the guest's
+    // process list does not show it.
+    private static let sudo = "/usr/bin/sudo -S -p ''"
+
+    private static func passwordInput(_ password: String) -> Data { Data("\(password)\n".utf8) }
+
+    static func setCommand(value: String) -> String {
+        "\(sudo) /usr/sbin/nvram '\(shellSingleQuoteEscape("\(nvramKey)=\(value)"))'"
     }
 
-    static func deleteCommand(password: String) -> String {
-        let escapedPassword = shellSingleQuoteEscape(password)
-        let escapedKey = shellSingleQuoteEscape(nvramKey)
-        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -d '\(escapedKey)'"
-    }
+    static let deleteCommand = "\(sudo) /usr/sbin/nvram -d '\(nvramKey)'"
+    static let syncCommand = "\(sudo) /usr/sbin/nvram -s"
 
-    static func syncCommand(password: String) -> String {
-        let escapedPassword = shellSingleQuoteEscape(password)
-        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -s"
-    }
-
-    static func restoreCommand(for state: RecoveryLanguageState, password: String) -> String {
+    static func restoreCommand(for state: RecoveryLanguageState) -> String {
         switch state {
-        case .unset: return deleteCommand(password: password)
-        case .value(let raw): return setCommand(value: raw, password: password)
+        case .unset: return deleteCommand
+        case .value(let raw): return setCommand(value: raw)
         }
     }
 
@@ -699,7 +692,7 @@ enum SipRecoveryLanguage {
         let readTimeout = try timeout(15, "recovery language check")
         let readResult: SSHResult
         do {
-            readResult = try await run(readCommand, readTimeout)
+            readResult = try await run(readCommand, nil, readTimeout)
         } catch {
             Logger.warning(
                 "Could not read guest NVRAM \(nvramKey); continuing without overriding recovery language",
@@ -726,7 +719,8 @@ enum SipRecoveryLanguage {
 
         let writeTimeout = try timeout(15, "recovery language update")
         do {
-            let writeResult = try await run(setCommand(value: englishValue, password: password), writeTimeout)
+            let writeResult = try await run(
+                setCommand(value: englishValue), passwordInput(password), writeTimeout)
             guard writeResult.exitCode == 0 else {
                 Logger.warning(
                     "Could not set guest NVRAM \(nvramKey)=\(englishValue); continuing",
@@ -764,7 +758,8 @@ enum SipRecoveryLanguage {
     ) async {
         do {
             let restoreTimeout = try timeout(15, "recovery language restore")
-            let result = try await run(restoreCommand(for: previous, password: password), restoreTimeout)
+            let result = try await run(
+                restoreCommand(for: previous), passwordInput(password), restoreTimeout)
             guard result.exitCode == 0 else {
                 Logger.warning(
                     "Could not restore guest NVRAM \(nvramKey)",
@@ -796,7 +791,7 @@ enum SipRecoveryLanguage {
     ) async {
         do {
             let syncTimeout = try timeout(15, "recovery NVRAM sync")
-            let result = try await run(syncCommand(password: password), syncTimeout)
+            let result = try await run(syncCommand, passwordInput(password), syncTimeout)
             if result.exitCode != 0 {
                 Logger.warning(
                     "Guest NVRAM sync returned non-zero status",
@@ -840,7 +835,9 @@ struct SipDeadline: Sendable {
     private let logURL: URL
     private let logHandle: FileHandle
 
-    init(executable: String, arguments: [String], label: String) throws {
+    init(
+        executable: String, arguments: [String], label: String, environment: [String: String] = [:]
+    ) throws {
         let safeLabel = label.replacingOccurrences(of: " ", with: "-")
         logURL = FileManager.default.temporaryDirectory.appendingPathComponent(
             "lume-sip-\(safeLabel)-\(UUID().uuidString).log")
@@ -849,6 +846,7 @@ struct SipDeadline: Sendable {
         logHandle = try FileHandle(forWritingTo: logURL)
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
         process.standardOutput = logHandle
         process.standardError = logHandle
     }
@@ -928,7 +926,7 @@ enum SipError: Error, CustomStringConvertible {
         case .vmDidNotStop(let name, let operation):
             return "VM '\(name)' did not reach stopped state after \(operation)."
         case .unsupportedOS(let os): return "The sip command supports macOS VMs only (found: \(os))."
-        case .vncdoNotFound: return "vncdotool not found on PATH. Install with: pip3 install vncdotool"
+        case .vncdoNotFound: return "vncdotool not found on PATH. Install with: pip3 install 'vncdotool>=2'"
         case .conflictingPasswordSources: return "Use either --admin-password or --admin-password-stdin, not both."
         case .passwordStdinUnavailable: return "Could not read the admin password from standard input."
         case .passwordTerminalConfigurationFailed:

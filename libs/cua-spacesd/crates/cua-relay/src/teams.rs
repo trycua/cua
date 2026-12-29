@@ -1779,6 +1779,7 @@ mod tests {
     fn record(id: &str, owner: &str) -> MachineRecord {
         MachineRecord {
             id: id.into(),
+            share_label: String::new(),
             name: id.into(),
             owner: Owner {
                 id: owner.into(),

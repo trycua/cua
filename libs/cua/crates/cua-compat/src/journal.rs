@@ -63,6 +63,8 @@ pub struct Journal {
     failed: Mutex<HashSet<String>>,
     /// When the sweeper first judged a name unowned.
     judged: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Lines appended since the file was rewritten; locked while the file is
+    /// written.
     appended: Mutex<usize>,
 }
 
@@ -70,12 +72,21 @@ impl Journal {
     /// Loads `path` (missing: empty; `None`: in memory only).
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Arc<Journal>> {
         let mut owned = BTreeMap::new();
-        if let Some(p) = &path
-            && let Ok(text) = std::fs::read_to_string(p)
-        {
-            for l in text.lines() {
-                // A torn last line (machine crash) is ignored.
-                let Ok(l) = serde_json::from_str::<Line>(l) else {
+        if let Some(p) = &path {
+            let text = match std::fs::read(p) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                // Rewriting a journal that was not read would forget Spaces.
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("{}: {e}", p.display()),
+                    ));
+                }
+            };
+            for l in text.split(|b| *b == b'\n') {
+                // A torn line (machine crash) is ignored.
+                let Ok(l) = serde_json::from_slice::<Line>(l) else {
                     continue;
                 };
                 match l.op.as_str() {
@@ -107,7 +118,7 @@ impl Journal {
             failed: Mutex::default(),
             appended: Mutex::new(0),
         });
-        j.compact();
+        j.compact(&mut j.appended.lock().expect("journal"));
         Ok(j)
     }
 
@@ -129,20 +140,22 @@ impl Journal {
         out
     }
 
-    /// Rewrites the file with just the live entries (atomically).
-    fn compact(&self) {
+    /// Rewrites the file with just the live entries (atomically). `appended`
+    /// is the file's lock: a line appended while it is rewritten would be
+    /// lost.
+    fn compact(&self, appended: &mut usize) {
         let Some(p) = &self.path else { return };
-        let tmp = p.with_extension("jsonl.tmp");
-        if crate::tls::write_file(&tmp, self.lines().as_bytes(), 0o600).is_ok() {
-            let _ = std::fs::rename(&tmp, p);
+        if let Err(e) = crate::tls::write_file(p, self.lines().as_bytes(), 0o600) {
+            tracing::warn!("compat: owned-Spaces journal: {e}");
         }
-        *self.appended.lock().expect("journal") = 0;
+        *appended = 0;
     }
 
     fn append(&self, line: &Line) {
         let Some(p) = &self.path else { return };
         let mut text = serde_json::to_string(line).unwrap_or_default();
         text.push('\n');
+        let mut appended = self.appended.lock().expect("journal");
         let mut f = {
             let mut o = std::fs::OpenOptions::new();
             o.create(true).append(true);
@@ -162,13 +175,9 @@ impl Journal {
         if let Err(e) = f.write_all(text.as_bytes()) {
             tracing::warn!("compat: owned-Spaces journal: {e}");
         }
-        let n = {
-            let mut a = self.appended.lock().expect("journal");
-            *a += 1;
-            *a
-        };
-        if n > 4096 {
-            self.compact();
+        *appended += 1;
+        if *appended > 4096 {
+            self.compact(&mut appended);
         }
     }
 
@@ -343,6 +352,23 @@ impl Journaled {
     }
 }
 
+/// A create call in flight. Dropped before it returned (the caller gave up),
+/// the Space it may still make is the sweeper's to judge.
+struct Creating<'a> {
+    journal: &'a Journal,
+    name: String,
+    returned: bool,
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        self.journal.end_create(&self.name);
+        if !self.returned {
+            self.journal.mark_stale(&self.name);
+        }
+    }
+}
+
 /// Sweeps at start and then every few seconds, forever (spawn it once).
 pub async fn sweeper(b: Arc<Journaled>) {
     let mut wait = std::time::Duration::from_secs(2);
@@ -388,8 +414,14 @@ impl Backend for Journaled {
     ) -> Result<Created> {
         let name = spec.name.clone();
         self.journal.begin(&name, who);
+        let mut creating = Creating {
+            journal: &self.journal,
+            name: name.clone(),
+            returned: false,
+        };
         let res = self.inner.create_with(who, spec, extras).await;
-        self.journal.end_create(&name);
+        creating.returned = true;
+        drop(creating);
         if matches!(
             res,
             Err(BackendError::Unsupported(_) | BackendError::Invalid(_))
@@ -620,5 +652,61 @@ mod tests {
         t.await.unwrap().unwrap();
         b.journal.mark_stale("x");
         assert_eq!(b.sweep().await, 1, "now nobody claims it");
+    }
+
+    /// A create whose caller gave up before it returned: the Space it still
+    /// makes is swept.
+    #[tokio::test]
+    async fn an_abandoned_create_does_not_stay_in_flight() {
+        let mock = Arc::new(MockBackend::new());
+        let delay = &mock.create_delay_ms;
+        delay.store(60_000, std::sync::atomic::Ordering::Relaxed);
+        let b = Journaled::new(
+            mock.clone(),
+            Journal::open(None).unwrap(),
+            Some(Arc::new(|| Box::pin(async { HashSet::new() }))),
+        );
+        let who = Identity::default();
+        let wait = std::time::Duration::from_millis(50);
+        let create = b.create(&who, spec("x"));
+        assert!(tokio::time::timeout(wait, create).await.is_err());
+        delay.store(0, std::sync::atomic::Ordering::Relaxed);
+        mock.create(&who, spec("x")).await.unwrap();
+        b.journal.mark_stale("x");
+        assert_eq!(b.sweep().await, 1);
+        assert!(mock.names().await.is_empty());
+    }
+
+    /// One damaged line does not hide the Spaces of the others.
+    #[test]
+    fn a_damaged_line_is_skipped_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("owned.jsonl");
+        let j = Journal::open(Some(p.clone())).unwrap();
+        j.begin("a", &Identity::default());
+        let mut bytes = std::fs::read(&p).unwrap();
+        bytes.splice(0..0, *b"\xff\xfe torn\n");
+        std::fs::write(&p, bytes).unwrap();
+        assert_eq!(Journal::open(Some(p)).unwrap().owned_names(), ["a"]);
+    }
+
+    /// Entries added while the file is rewritten are in it afterwards.
+    #[test]
+    fn a_rewrite_loses_no_entry() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("owned.jsonl");
+        let j = Journal::open(Some(p.clone())).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let j = &j;
+                s.spawn(move || {
+                    for i in 0..3000 {
+                        j.begin(&format!("s{t}-{i}"), &Identity::default());
+                    }
+                });
+            }
+        });
+        let again = Journal::open(Some(p)).unwrap();
+        assert_eq!(again.owned_names().len(), 12_000);
     }
 }

@@ -219,34 +219,143 @@ enum LumeVersionCheck {
         ProcessInfo.processInfo.environment[installScriptURLEnv] ?? defaultInstallScriptURL
     }
 
-    static func runInstallScript(version: String) throws -> Int32 {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+    /// Downloads the installer, runs it, and returns only once `lume` reports
+    /// `version`. Nothing runs unless the whole script arrived over HTTPS.
+    static func applyUpdate(
+        version: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        scriptURL: String = installScriptURL(),
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        download: (_ url: String, _ destination: URL) throws -> Void = downloadInstallScript
+    ) throws {
+        let directory = try makePrivateDirectory(in: temporaryDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-        var environment = ProcessInfo.processInfo.environment
+        let script = directory.appendingPathComponent("install.sh")
+        guard FileManager.default.createFile(
+            atPath: script.path, contents: nil, attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try download(scriptURL, script)
+        try validateInstallScript(at: script)
+
+        var environment = environment
         environment["LUME_VERSION"] = version
         environment["LUME_INSTALL_CHANNEL"] = "update_apply"
-        process.environment = environment
-        let homeDirectory = environment["HOME"]
-            .map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? FileManager.default.homeDirectoryForCurrentUser
-        process.arguments = installScriptArguments(homeDirectory: homeDirectory)
+        let homeDirectory = homeDirectory(environment: environment)
 
+        let status = try run(
+            "/bin/bash",
+            installScriptArguments(scriptPath: script.path, homeDirectory: homeDirectory),
+            environment: environment
+        )
+        guard status == 0 else {
+            throw UpdateApplyError.installerFailed(status: status)
+        }
+
+        let installed = installedVersion(
+            at: installedBinary(environment: environment, homeDirectory: homeDirectory),
+            environment: environment
+        )
+        guard installed == version else {
+            throw UpdateApplyError.versionMismatch(expected: version, installed: installed)
+        }
+    }
+
+    static func installScriptArguments(scriptPath: String, homeDirectory: URL) -> [String] {
+        let servicePlist = homeDirectory.appendingPathComponent(backgroundServicePlistPath)
+        let preserveService = FileManager.default.fileExists(atPath: servicePlist.path)
+        return preserveService ? [scriptPath] : [scriptPath, "--no-background-service"]
+    }
+
+    /// curl exits non-zero on HTTP errors and on transfers cut short.
+    static func downloadInstallScript(from url: String, to destination: URL) throws {
+        let status = try run(
+            "/usr/bin/curl",
+            [
+                "--fail", "--silent", "--show-error", "--location",
+                "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                "--retry", "3", "--connect-timeout", "30", "--max-time", "300",
+                "--output", destination.path, "--url", url,
+            ],
+            environment: ProcessInfo.processInfo.environment
+        )
+        guard status == 0 else {
+            throw UpdateApplyError.downloadFailed(url: url, curlStatus: status)
+        }
+    }
+
+    /// Rejects an empty file, a page that is not a shell script (a captive
+    /// portal, say), and a script bash cannot parse to the end.
+    static func validateInstallScript(at script: URL) throws {
+        let data = try Data(contentsOf: script)
+        guard !data.isEmpty else {
+            throw UpdateApplyError.invalidInstaller("the downloaded file is empty")
+        }
+        let firstLine = String(decoding: data.prefix { $0 != UInt8(ascii: "\n") }, as: UTF8.self)
+        guard firstLine.range(
+            of: #"^#!\s*/\S*(/|/env\s+)(ba)?sh(\s|$)"#, options: .regularExpression
+        ) != nil else {
+            throw UpdateApplyError.invalidInstaller("the downloaded file is not a shell script")
+        }
+        guard try run("/bin/bash", ["-n", script.path], environment: [:]) == 0 else {
+            throw UpdateApplyError.invalidInstaller("the downloaded script is incomplete or malformed")
+        }
+    }
+
+    /// Where install.sh puts the `lume` command.
+    static func installedBinary(environment: [String: String], homeDirectory: URL) -> URL {
+        let directory = environment["INSTALL_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? homeDirectory.appendingPathComponent(".local/bin", isDirectory: true)
+        return directory.appendingPathComponent("lume")
+    }
+
+    /// The version `binary --version` prints, or nil if it does not run.
+    static func installedVersion(at binary: URL, environment: [String: String]) -> String? {
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["--version"]
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let output = Pipe()
+        process.standardOutput = output
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func homeDirectory(environment: [String: String]) -> URL {
+        environment["HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    /// A new directory only this user can enter (mkdtemp creates it 0700).
+    private static func makePrivateDirectory(in parent: URL) throws -> URL {
+        var template = Array(parent.appendingPathComponent("lume-update.XXXXXX").path.utf8CString)
+        guard mkdtemp(&template) != nil else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let path = template.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private static func run(
+        _ executable: String, _ arguments: [String], environment: [String: String]
+    ) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
-    }
-
-    static func installScriptArguments(
-        homeDirectory: URL,
-        installCommand: String = manualInstallCommand()
-    ) -> [String] {
-        let servicePlist = homeDirectory.appendingPathComponent(backgroundServicePlistPath)
-        let preserveService = FileManager.default.fileExists(atPath: servicePlist.path)
-        let command = preserveService
-            ? installCommand
-            : "\(installCommand) -s -- --no-background-service"
-        return ["-c", command]
     }
 
     static func isNewer(_ lhs: String, than rhs: String) -> Bool {
@@ -392,5 +501,44 @@ enum VersionCheckError: Error, CustomStringConvertible, LocalizedError {
 
     var errorDescription: String? {
         description
+    }
+}
+
+enum UpdateApplyError: Error, Equatable, CustomStringConvertible, LocalizedError {
+    case downloadFailed(url: String, curlStatus: Int32)
+    case invalidInstaller(String)
+    case installerFailed(status: Int32)
+    case versionMismatch(expected: String, installed: String?)
+
+    var description: String {
+        switch self {
+        case .downloadFailed(let url, let status):
+            return "Could not download the installer from \(url) (curl exit status \(status)). Nothing was installed."
+        case .invalidInstaller(let reason):
+            return "Refusing to run the installer: \(reason). Nothing was installed."
+        case .installerFailed(let status):
+            return "Installer failed with exit status \(status)."
+        case .versionMismatch(let expected, let installed):
+            return "The installer finished, but lume \(expected) is not installed "
+                + "(found \(installed ?? "no working lume"))."
+        }
+    }
+
+    var errorDescription: String? {
+        description
+    }
+
+    var exitStatus: Int32 {
+        if case .installerFailed(let status) = self { return status }
+        return 1
+    }
+
+    /// One of the values the telemetry schema allows.
+    var telemetryFailureClass: String {
+        switch self {
+        case .downloadFailed, .invalidInstaller: return "installer_launch"
+        case .installerFailed: return "installer_exit"
+        case .versionMismatch: return "unknown"
+        }
     }
 }

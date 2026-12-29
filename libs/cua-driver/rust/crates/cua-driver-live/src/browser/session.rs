@@ -11,14 +11,13 @@ use super::Host;
 use crate::apps::{usable, App};
 use crate::{call, invoke, os, structured, target::Target, Driver, Live};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use cua_driver_core::authorization::{
-    authorize_tool_call_with_context, grant_covers_product, has_any_active_grant, PermissionMode,
-};
 use cua_driver_core::browser::{
     probe_active_port, ActivePortStatus, BrowserClassification, BrowserProcessRole, BrowserProduct,
 };
-use cua_driver_core::session_authorization::{configured_registry, EffectiveAuthorizationContext};
-use cua_driver_core::session_manifest::ManifestDecision;
+use cua_driver_core::restrictions::{
+    grant_covers_product, has_any_active_grant, Decision, PermissionMode, Restrictions,
+};
+
 use cua_driver_sdk::ToolResult;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -304,7 +303,8 @@ fn supported(class: &BrowserClassification) -> bool {
 /// What the daemon's policy allows. Reading it never opens a connection,
 /// changes the foreground or asks for approval.
 pub(crate) struct Access {
-    context: Arc<EffectiveAuthorizationContext>,
+    context: Arc<Restrictions>,
+    mode: PermissionMode,
     prepare: bool,
     #[cfg(test)]
     grant_override: Option<bool>,
@@ -312,9 +312,10 @@ pub(crate) struct Access {
 
 impl Access {
     pub(crate) fn configured(prepare: bool) -> Option<Self> {
-        let context = configured_registry().and_then(|registry| registry.legacy_context());
+        let context = cua_driver_core::restrictions::configured_restrictions();
         Some(Self {
-            context: context.ok()?,
+            context: Arc::new(context.ok()?),
+            mode: cua_driver_core::restrictions::configured_permission_mode().ok()?,
             prepare,
             #[cfg(test)]
             grant_override: None,
@@ -322,7 +323,7 @@ impl Access {
     }
 
     fn needs_grant(&self, product: Option<BrowserProduct>) -> bool {
-        if self.context.mode() != PermissionMode::Standard {
+        if self.mode != PermissionMode::Standard {
             return false;
         }
         #[cfg(test)]
@@ -344,12 +345,11 @@ impl Access {
     }
 
     fn listed(&self, tool: &str) -> bool {
-        let manifest = self.context.capability_manifest();
-        manifest.is_none_or(|m| m.decision(tool) == ManifestDecision::Allow)
+        self.context.listable(tool)
     }
 
     fn allows(&self, tool: &str, args: &Value) -> bool {
-        authorize_tool_call_with_context(tool, args, &self.context).is_ok()
+        self.context.decision(tool, args) == Decision::Allow
     }
 
     /// Whether `browser` may start an isolated browser and work in it.
@@ -385,10 +385,8 @@ impl Access {
         if status == "attached" {
             return "open";
         }
-        let manifest = self.context.capability_manifest();
-        let readable = |profile: &&Path| {
-            manifest.is_none_or(|manifest| !manifest.path_touches_denied(profile))
-        };
+
+        let readable = |profile: &&Path| !self.context.path_touches_denied(profile);
         let profile = profile.filter(readable).map(Path::to_owned);
         let Some(profile) = profile.filter(|_| status == "endpoint_required") else {
             return "unknown";
@@ -544,7 +542,9 @@ impl Host<'_> {
             self.desktop.lists(tool),
             "Browser operation disabled by the host"
         );
-        args["session"] = json!(self.desktop.transport());
+        // The transport ID represents the unnamed session. Browser bindings need a
+        // named session, so invoke scopes this label to the connection's driver.
+        args["session"] = json!("packed-browser");
         Ok(args)
     }
 
@@ -774,11 +774,7 @@ impl Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::session_authorization::{
-        SessionAuthorizationRegistry, SessionModeCeiling,
-    };
-    use cua_driver_core::session_manifest::load_manifest;
-    use std::time::Duration;
+    use cua_driver_core::restrictions::load_manifest;
 
     #[test]
     fn tabs_follow_active_until_pinned_and_never_recycle_closed_names() {
@@ -935,18 +931,9 @@ resources:
         );
         std::fs::write(file.path(), manifest).unwrap();
         let manifest = Arc::new(load_manifest(file.path()).unwrap());
-        let ceiling = SessionModeCeiling::for_trusted_sessions(
-            [Standard, Bounded, Unrestricted],
-            true,
-            Duration::from_secs(3600),
-            Duration::from_secs(300),
-        )
-        .unwrap();
-        let registry = SessionAuthorizationRegistry::with_ceiling(ceiling);
         [Standard, Bounded, Unrestricted].map(|mode| Access {
-            context: registry
-                .compatibility_context(mode, Some(manifest.clone()))
-                .unwrap(),
+            mode,
+            context: manifest.clone(),
             prepare: true,
             grant_override: Some(mode == Standard),
         })
@@ -1029,7 +1016,7 @@ resources:
 
     #[tokio::test]
     async fn live_grants_update_access_visibility_dynamically_and_respect_manifests() {
-        use cua_driver_core::authorization::{
+        use cua_driver_core::restrictions::{
             grant_live_authorization, revoke_all_grants, revoke_grant, GrantScope,
         };
         use std::collections::BTreeSet;
@@ -1061,18 +1048,9 @@ resources:
         )
         .unwrap();
         let manifest = Arc::new(load_manifest(file.path()).unwrap());
-        let ceiling = SessionModeCeiling::for_trusted_sessions(
-            [PermissionMode::Standard],
-            true,
-            Duration::from_secs(3600),
-            Duration::from_secs(300),
-        )
-        .unwrap();
-        let registry = SessionAuthorizationRegistry::with_ceiling(ceiling);
         let access = Access {
-            context: registry
-                .compatibility_context(PermissionMode::Standard, Some(manifest))
-                .unwrap(),
+            mode: PermissionMode::Standard,
+            context: manifest,
             prepare: true,
             grant_override: None,
         };

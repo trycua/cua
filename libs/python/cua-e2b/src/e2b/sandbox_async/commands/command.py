@@ -195,6 +195,31 @@ class Commands:
         )
         return handle if background else await handle.wait()
 
+    async def _run_with_input(
+        self,
+        cmd: str,
+        data: str,
+        envs: Optional[Dict[str, str]] = None,
+        user: Optional[Username] = None,
+        cwd: Optional[str] = None,
+        timeout: Optional[float] = 60,
+        request_timeout: Optional[float] = None,
+    ) -> CommandResult:
+        """`run` in the foreground, with `data` written to the command's
+        stdin: the way to hand it a secret. A command line shows in `ps`, and
+        so does an environment passed here when the command runs through
+        `sudo`. stdin stays open, so the command must know where `data` ends."""
+        handle = await self.run(
+            cmd, True, envs, user, cwd, stdin=True, timeout=timeout, request_timeout=request_timeout
+        )
+        try:
+            await _bounded(handle.send_stdin(data), request_timeout)
+        except Exception:
+            if not await handle.kill():
+                await handle.wait()  # it ended by itself: its own error says why
+            raise
+        return await handle.wait()
+
     async def _start(self, cmd, envs, user, cwd, stdin, timeout, request_timeout):
         try:
             await _bounded(

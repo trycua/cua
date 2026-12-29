@@ -21,7 +21,11 @@
 
 #![cfg(target_os = "windows")]
 
-use std::process::{Command, Stdio};
+#[path = "support/desktop.rs"]
+mod desktop;
+use desktop::{launch, marker_value, snapshot, start_session};
+const TITLE: &str = "CuaTestHarness";
+
 use std::time::{Duration, Instant};
 
 use cua_driver_testkit::ax;
@@ -33,109 +37,20 @@ use cua_driver_testkit::{harness_app, Driver, McpDriver};
 
 /// WPF harness app (built by `tests/fixtures/build/windows.ps1`). Path mirrors
 /// `shared/scenarios.json`'s `wpf.exe_relative_path`.
-fn harness_wpf_exe() -> std::path::PathBuf {
+fn harness_exe() -> std::path::PathBuf {
     harness_app("harness-wpf", "CuaTestHarness.Wpf.exe")
-}
-
-/// Launch the WPF harness app and return its pid and native window id.
-/// Skips (returns None) if the harness app isn't built.
-fn launch_wpf(driver: &mut McpDriver) -> Option<(u32, u64)> {
-    let exe = harness_wpf_exe();
-    if !exe.exists() {
-        if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-            panic!("required WPF harness is missing at {exe:?}");
-        }
-        eprintln!("[desktop-scope] WPF harness not built ({exe:?}) — skipping window-target tests");
-        return None;
-    }
-    let launched = driver.reaper().spawn(
-        Command::new(&exe)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    );
-    if let Err(error) = launched {
-        if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-            panic!("failed to launch required WPF harness {exe:?}: {error}");
-        }
-        eprintln!("[desktop-scope] WPF harness launch failed: {error}; skipping");
-        return None;
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        let r = driver.call("list_windows", serde_json::json!({}));
-        if let Some(arr) = r.structured()["windows"].as_array() {
-            for w in arr {
-                let title = w["title"].as_str().unwrap_or("");
-                if !title.contains("CuaTestHarness") {
-                    continue;
-                }
-                let pid = w["pid"].as_u64().unwrap_or(0) as u32;
-                let wid = w["window_id"].as_u64().unwrap_or(0);
-                if pid != 0 && wid != 0 {
-                    driver.reaper().track_pid(pid);
-                    return Some((pid, wid));
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-        panic!("required WPF harness window never appeared");
-    }
-    eprintln!("[desktop-scope] WPF harness window never appeared — skipping");
-    None
-}
-
-fn snapshot(
-    driver: &mut McpDriver,
-    session: &str,
-    pid: u32,
-    wid: u64,
-) -> cua_driver_testkit::ToolResponse {
-    driver.call(
-        "get_window_state",
-        serde_json::json!({ "session": session, "pid": pid as i64, "window_id": wid }),
-    )
 }
 
 fn element_center(state: &cua_driver_testkit::ToolResponse, id: &str) -> (i64, i64) {
     let index = ax::element_index_by_id(state.tree_text(), id)
         .unwrap_or_else(|| panic!("missing WPF element {id:?}: {}", state.tree_text()));
-    let element = state.structured()["elements"]
-        .as_array()
-        .and_then(|elements| {
-            elements
-                .iter()
-                .find(|element| element["element_index"].as_u64() == Some(index))
-        })
-        .unwrap_or_else(|| panic!("WPF element {id:?} has no structured frame"));
-    let frame = &element["frame"];
+    let frame = &state.element(index)["frame"];
     (
         (frame["x"].as_f64().expect("frame x") + frame["w"].as_f64().expect("frame w") / 2.0)
             as i64,
         (frame["y"].as_f64().expect("frame y") + frame["h"].as_f64().expect("frame h") / 2.0)
             as i64,
     )
-}
-
-fn marker_value(state: &cua_driver_testkit::ToolResponse, marker: &str) -> Option<u64> {
-    let text = state.tree_text();
-    let idx = text.find(marker)? + marker.len();
-    let digits: String = text[idx..]
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
-}
-
-fn start_session(driver: &mut McpDriver, session: &str) {
-    let r = driver.call("start_session", serde_json::json!({ "session": session }));
-    assert!(
-        !r.is_error(),
-        "start_session {session} failed: {}",
-        r.text()
-    );
 }
 
 fn run_desktop_fixture_case(
@@ -163,7 +78,7 @@ fn run_desktop_fixture_case(
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch_wpf(&mut driver).expect("required WPF harness did not launch");
+        let (pid, wid) = launch(&mut driver);
         let posture = driver.call(
             "bring_to_front",
             serde_json::json!({"session": window_session, "pid": pid as i64, "window_id": wid}),
@@ -251,6 +166,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
                 "desktop click did not update the WPF click oracle: {}",
                 after.tree_text()
             );
+            desktop::click_crop(driver, window_session, desktop_session, pid, wid);
         },
     );
 }

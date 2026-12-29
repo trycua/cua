@@ -6,21 +6,38 @@
 //! This is deliberately not a second public interface. Both imported SDK
 //! objects and the daemon host construct the same runtime here; transport
 //! adapters are downstream consumers of `CuaDriver`. The runtime itself is
-//! core's [`DriverSurface`]; this module builds the platform registry it
+//! core's [`Wire`]; this module builds the platform registry it
 //! serves and reports its calls to the host's activity observer.
 
 use crate::{DriverActivityEvent, DriverActivityKind, DriverActivityObserver};
-pub(crate) use cua_driver_core::driver_surface::SurfaceSession as RuntimeSession;
+/// Bound calls share the daemon's startup gate with ordinary calls.
+pub(crate) struct RuntimeSession {
+    runtime: Arc<DriverRuntime>,
+    session: cua_driver_core::wire::BoundSession,
+}
+impl RuntimeSession {
+    pub(crate) async fn invoke(&self, name: &str, args: Value) -> Option<ToolResult> {
+        if !self.runtime.is_running() {
+            return None;
+        }
+        if let Some(refusal) = self.runtime.permissions_pending_refusal() {
+            return Some(refusal);
+        }
+        self.runtime.surface.ensure_idle_sweep();
+        self.session.invoke(name, args).await
+    }
+}
 use cua_driver_core::{
-    authorization::{PermissionMode, RiskClass},
-    driver_surface::{CallReport, DriverSurface},
-    session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling},
-    session_manifest::SessionManifest,
-    tool::ToolRegistry,
+    protocol::ToolResult,
+    restrictions::{self, PermissionMode, Restrictions},
+    wire::{DelegatedSessionRequest, SessionAuthorizationError, SessionModeCeiling, Wire},
 };
 use cursor_overlay::CursorConfig;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 #[cfg(test)]
 // A tokio mutex: the async tests hold it across awaits to serialize runtime
@@ -55,12 +72,12 @@ pub(crate) struct RuntimeOptions {
         allow(dead_code)
     )]
     pub prepare_desktop_environment: bool,
-    pub register_host_tools: Option<fn(&mut ToolRegistry)>,
+    pub register_host_tools: Option<fn(&mut Wire)>,
     pub authorization_ceiling: Option<SessionModeCeiling>,
-    pub compatibility_authorization: Option<(PermissionMode, Option<Arc<SessionManifest>>)>,
+    pub compatibility_authorization: Option<(PermissionMode, Option<Arc<Restrictions>>)>,
     /// Constructor-only authorization host. This object is never reachable from
     /// public tool arguments or transport metadata.
-    pub authorization_host: Option<Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    pub authorization_host: Option<Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     pub activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
 
@@ -85,7 +102,7 @@ impl RuntimeOptions {
     pub(crate) fn embedded_with_ceiling(
         authorization_ceiling: SessionModeCeiling,
         compatibility_permission_mode: PermissionMode,
-        compatibility_manifest: Option<Arc<SessionManifest>>,
+        compatibility_manifest: Option<Arc<Restrictions>>,
     ) -> Self {
         Self {
             authorization_ceiling: Some(authorization_ceiling),
@@ -98,14 +115,15 @@ impl RuntimeOptions {
     }
 }
 
-/// A platform's [`DriverSurface`] under the authorization its host chose.
+/// A platform's [`Wire`] under the authorization its host chose.
 pub(crate) struct DriverRuntime {
-    surface: Arc<DriverSurface>,
-    scope_key: String,
+    surface: Arc<Wire>,
+    observer: Option<Arc<dyn DriverActivityObserver>>,
+    pending: AtomicBool,
 }
 
 impl std::ops::Deref for DriverRuntime {
-    type Target = Arc<DriverSurface>;
+    type Target = Arc<Wire>;
 
     fn deref(&self) -> &Self::Target {
         &self.surface
@@ -125,54 +143,138 @@ impl DriverRuntime {
                 "Cua Driver requires an interactive Windows user session: {reason}{hint}"
             )));
         }
-        let authorization_registry = Arc::new(match options.authorization_ceiling.clone() {
-            Some(ceiling) => SessionAuthorizationRegistry::with_ceiling(ceiling),
-            None => SessionAuthorizationRegistry::process()
-                .map_err(RuntimeCreateError::Authorization)?,
-        });
-        let compatibility_context = match options.compatibility_authorization.clone() {
-            Some((mode, manifest)) => authorization_registry
-                .compatibility_context(mode, manifest)
-                .map_err(RuntimeCreateError::Authorization)?,
-            None => authorization_registry
-                .legacy_context()
-                .map_err(RuntimeCreateError::Authorization)?,
-        };
-        let scope_key = compatibility_context.runtime_scope_key();
-        let observer = options.activity_observer.clone().map(|observer| {
-            Box::new(move |report: &CallReport<'_>| report_activity(observer.as_ref(), report))
-                as Box<cua_driver_core::driver_surface::CallObserver>
-        });
-        let surface = DriverSurface::open(
-            authorization_registry,
-            compatibility_context,
-            observer,
+
+        let mut wire = cua_driver_core::wire::with_runtime_scope(
+            uuid::Uuid::new_v4().simple().to_string(),
             || build_registry(&options),
         );
-        Ok(Arc::new(Self { surface, scope_key }))
+        let (mode, manifest) = match options.compatibility_authorization {
+            Some(v) => v,
+            None => (
+                restrictions::configured_permission_mode()
+                    .map_err(RuntimeCreateError::Authorization)?,
+                None,
+            ),
+        };
+        if let Some(m) = manifest {
+            m.validate_for_mode(mode)
+                .map_err(RuntimeCreateError::Authorization)?;
+            wire.narrow(&m)
+        }
+        wire.mode = mode;
+        wire.ceiling = options.authorization_ceiling;
+        let runtime = Arc::new(Self {
+            surface: wire.shared(),
+            observer: options.activity_observer,
+            pending: AtomicBool::new(false),
+        });
+        Ok(runtime)
+    }
+    pub fn runtime_scope_key(&self) -> String {
+        self.surface.runtime_scope_key().to_owned()
     }
 
-    pub(crate) fn runtime_scope_key(&self) -> String {
-        self.scope_key.clone()
+    pub fn tools_list(&self) -> Result<Option<Value>, String> {
+        self.is_running()
+            .then(|| block_on_tools_list(&self.surface))
+            .transpose()
+    }
+    pub fn create_trusted_session(
+        self: &Arc<Self>,
+        r: DelegatedSessionRequest,
+    ) -> Result<Arc<RuntimeSession>, SessionAuthorizationError> {
+        self.surface.create_trusted_session(r).map(|session| {
+            Arc::new(RuntimeSession {
+                session,
+                runtime: self.clone(),
+            })
+        })
+    }
+    pub async fn shutdown(&self) {
+        self.surface.drain().await
+    }
+    pub fn set_awaiting_permissions(&self, v: bool) {
+        self.pending.store(v, Ordering::Release)
+    }
+    pub fn permissions_pending_refusal(&self) -> Option<ToolResult> {
+        self.pending.load(Ordering::Acquire).then(||{
+ let message="permissions_pending: macOS Accessibility or Screen Recording permission is still pending; no action started, retry after the permission gate completes";
+ ToolResult::error(message).with_structured(serde_json::json!({"status":"refused","refusal":{"code":"permissions_pending","message":message}}))
+ })
+    }
+    pub async fn invoke(&self, name: &str, args: Value) -> Option<ToolResult> {
+        self.call(name, args, None, false).await
+    }
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        args: Value,
+        owner: Option<&str>,
+        view: bool,
+    ) -> Option<ToolResult> {
+        if !self.is_running() {
+            return None;
+        }
+        if let Some(refusal) = self.permissions_pending_refusal() {
+            return Some(refusal);
+        }
+        self.surface.ensure_idle_sweep();
+        let observed = self.observer.as_ref().map(|o| {
+            let adapters = cua_driver_core::wire::enforcement_adapter_inventory_json();
+            let ids = adapters
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|a| {
+                    a["operations"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|n| n == name)
+                        || name == "browser_prepare"
+                            && a["id"]
+                                == if args["strategy"]["kind"] == "existing_profile" {
+                                    "browser_prepare.existing_profile"
+                                } else {
+                                    "browser_prepare.isolated"
+                                }
+                })
+                .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                .collect();
+            (o, args["session"].as_str().map(str::to_owned), ids)
+        });
+        let result = if view {
+            self.surface.invoke_browser_view(args, owner).await
+        } else {
+            self.surface.invoke_transport(name, args, owner).await
+        };
+        if let Some((observer, session, adapters)) = observed {
+            report_activity(observer.as_ref(), name, session, adapters, &result)
+        }
+        Some(result)
     }
 }
-
-fn report_activity(observer: &dyn DriverActivityObserver, report: &CallReport<'_>) {
-    let refusal_code = report
-        .result
+fn report_activity(
+    observer: &dyn DriverActivityObserver,
+    tool: &str,
+    session: Option<String>,
+    adapters: Vec<String>,
+    result: &ToolResult,
+) {
+    let refusal_code = result
         .structured_content
         .as_ref()
         .and_then(|value| value.pointer("/refusal/code"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let success = report.result.is_error != Some(true);
+    let success = result.is_error != Some(true);
     let event = |kind| DriverActivityEvent {
         kind,
         unix_ms: now_unix_ms(),
-        tool_name: report.tool.to_owned(),
+        tool_name: tool.to_owned(),
         adapter_ids: Vec::new(),
-        risk_class: RiskClass::R0.as_str().to_owned(),
-        public_session: report.session.clone(),
+        risk_class: "r0".to_owned(),
+        public_session: session.clone(),
         refusal_code: None,
     };
     let kind = if success {
@@ -183,27 +285,56 @@ fn report_activity(observer: &dyn DriverActivityObserver, report: &CallReport<'_
         DriverActivityKind::ActionFailed
     };
     observer.on_activity(DriverActivityEvent {
-        adapter_ids: report.adapters.iter().map(|id| id.to_string()).collect(),
-        risk_class: report.risk.as_str().to_owned(),
+        adapter_ids: adapters.clone(),
+        risk_class: cua_driver_core::wire::risk_metadata_json(tool)["class"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
         refusal_code,
         ..event(kind)
     });
     if !success {
         return;
     }
-    if report.tool == "start_session" {
+    if tool == "start_session" {
         observer.on_activity(event(DriverActivityKind::SessionStarted));
     }
-    if report
-        .adapters
-        .contains(&"browser_prepare.existing_profile")
+    if adapters
+        .iter()
+        .any(|id| id == "browser_prepare.existing_profile")
     {
         observer.on_activity(event(DriverActivityKind::GrantIssued));
     }
-    if report.tool == "end_session" {
+    if tool == "end_session" {
         observer.on_activity(event(DriverActivityKind::GrantRevoked));
         observer.on_activity(event(DriverActivityKind::SessionEnded));
     }
+}
+fn block_on_tools_list(registry: &Wire) -> Result<Value, String> {
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            Ok(tokio::task::block_in_place(|| {
+                handle.block_on(registry.tools_list_live())
+            }))
+        }
+        Ok(_) => std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("cua-driver-tools-list".into())
+                .spawn_scoped(scope, || tools_list_on_new_runtime(registry))
+                .map_err(|error| format!("spawn tools_list helper thread: {error}"))?
+                .join()
+                .map_err(|_| "tools_list helper thread panicked".to_owned())?
+        }),
+        Err(_) => tools_list_on_new_runtime(registry),
+    }
+}
+
+fn tools_list_on_new_runtime(registry: &Wire) -> Result<Value, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("create tools_list runtime: {error}"))?;
+    Ok(runtime.block_on(registry.tools_list_live()))
 }
 
 fn now_unix_ms() -> u64 {
@@ -225,7 +356,7 @@ pub(crate) fn tool_inventory(options: RuntimeOptions) -> Value {
     build_registry(&options).tools_list()
 }
 
-fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
+fn build_registry(options: &RuntimeOptions) -> Wire {
     #[cfg(target_os = "macos")]
     let mut registry = {
         platform_macos::register_tools_with_cursor_and_provider(
@@ -262,20 +393,13 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
     )))]
     let mut registry = {
         let _ = options;
-        ToolRegistry::new()
+        Wire::new()
     };
 
     if let Some(register_host_tools) = options.register_host_tools {
         register_host_tools(&mut registry);
     }
-    let perception_registered = registry.tools_list()["tools"]
-        .as_array()
-        .is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                tool.get("name").and_then(Value::as_str) == Some("parse_visual_regions")
-            })
-        });
-    if !perception_registered {
+    if !registry.is_known_tool("parse_visual_regions") {
         registry.register_perception_tool(crate::configured_perception_client());
     }
     registry
@@ -299,7 +423,7 @@ fn configure_linux_runtime(prepare_desktop_environment: bool) {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use cua_driver_core::consent::{
+    use cua_driver_core::wire::{
         ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision,
     };
     use std::sync::Mutex;
@@ -357,6 +481,15 @@ mod tests {
     fn canonical_inventory_advertises_unavailable_perception_tool() {
         let inventory = tool_inventory(RuntimeOptions::embedded());
         let tools = inventory["tools"].as_array().unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let names: std::collections::BTreeSet<_> = tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names.len(), 37, "{names:?}");
+            assert_eq!(tools.len(), names.len());
+        }
         assert_eq!(
             tools
                 .iter()
@@ -368,7 +501,7 @@ mod tests {
 
     #[test]
     fn host_perception_registration_is_not_duplicated_in_inventory() {
-        fn register(registry: &mut ToolRegistry) {
+        fn register(registry: &mut Wire) {
             registry.register_perception_tool(
                 cua_driver_core::perception_client::PerceptionClient::unavailable(),
             );
@@ -460,7 +593,7 @@ mod tests {
             }
         }
 
-        fn register_blocking_perception(registry: &mut ToolRegistry) {
+        fn register_blocking_perception(registry: &mut Wire) {
             registry
                 .register_perception_tool(PerceptionClientHandle::live(Arc::new(BlockingResolver)));
         }

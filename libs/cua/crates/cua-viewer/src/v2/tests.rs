@@ -37,6 +37,16 @@ struct Recorded {
 struct Fake {
     recorded: Arc<Mutex<Recorded>>,
     quic: Arc<Mutex<Option<(u16, String)>>>,
+    /// gRPC calls are accepted and never answered.
+    stalled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Fake {
+    async fn answer(&self) {
+        if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 fn authorized<T>(request: &tonic::Request<T>) -> Result<(), tonic::Status> {
@@ -58,6 +68,7 @@ impl pb::stream_service_server::StreamService for Fake {
         request: tonic::Request<pb::ListTargetsRequest>,
     ) -> Result<tonic::Response<pb::ListTargetsResponse>, tonic::Status> {
         authorized(&request)?;
+        self.answer().await;
         Ok(tonic::Response::new(pb::ListTargetsResponse {
             targets: vec![
                 pb::StreamTarget {
@@ -153,6 +164,7 @@ impl pb::stream_service_server::StreamService for Fake {
         request: tonic::Request<pb::CloseMediaRequest>,
     ) -> Result<tonic::Response<pb::CloseMediaResponse>, tonic::Status> {
         authorized(&request)?;
+        self.answer().await;
         self.recorded
             .lock()
             .unwrap()
@@ -411,6 +423,7 @@ async fn start() -> (String, Fake) {
     let fake = Fake {
         recorded: Arc::default(),
         quic: Arc::default(),
+        stalled: Arc::default(),
     };
     let identity = cua_media_transport::quic::QuicIdentity::generate().unwrap();
     let endpoint = quinn::Endpoint::server(
@@ -629,4 +642,235 @@ fn quic_close_codes_map_back_to_websocket_codes() {
     assert_eq!(v2::close_code::quic_error(4401), 0x401);
     let digits = format!("{:x}", 0x404u32).parse::<u16>().unwrap();
     assert_eq!(4000 + digits, 4404);
+}
+
+#[test]
+fn ipv6_server_urls_parse() {
+    let options = V2Options::parse("http://[::1]:3211/?quic=1").unwrap();
+    assert_eq!(options.server, "http://[::1]:3211");
+    assert_eq!(options.host, "::1", "the form the resolver accepts");
+}
+
+#[tokio::test]
+async fn a_server_that_stops_answering_fails_the_call() {
+    let (url, fake) = start().await;
+    let mut link = V2Link::connect(&url, Some(TOKEN), None).await.unwrap();
+    link.send(open_session("w1", 3)).await.unwrap();
+    fake.stalled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::pause();
+    let limit = Duration::from_secs(120);
+    let list = link.send(ClientMessage::ListWindows {
+        on_screen_only: true,
+    });
+    tokio::time::timeout(limit, list)
+        .await
+        .expect("ListTargets must end")
+        .unwrap_err();
+    let close = link.send(ClientMessage::CloseSession {
+        session_id: session_id(),
+    });
+    tokio::time::timeout(limit, close)
+        .await
+        .expect("closing must end")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dropping_the_link_closes_its_media_session() {
+    let (url, fake) = start().await;
+    let mut link = V2Link::connect(&url, Some(TOKEN), None).await.unwrap();
+    link.send(open_session("w1", 3)).await.unwrap();
+    // What a reconnect after a transport error does.
+    drop(link);
+    for _ in 0..50 {
+        if fake.recorded.lock().unwrap().closes == [SESSION] {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the server still holds the session");
+}
+
+#[tokio::test]
+async fn an_input_sequence_gap_reaches_the_session_loop() {
+    let (url, _) = start().await;
+    let mut link = V2Link::connect(&url, Some(TOKEN), None).await.unwrap();
+    let gap = encode_server_text(&v2::ServerMessage::Error {
+        code: v2::ErrorCode::InputSequenceGap,
+        message: "gap".into(),
+        expected_sequence: Some(41),
+    });
+    // The server rejects every later batch, so the session must restart.
+    assert!(matches!(
+        link.translate(Raw::Text(gap)),
+        Some(V2Event::Server(ServerMessage::Error { .. }))
+    ));
+}
+
+#[test]
+fn v2_interactive_input_enables_the_interactive_path() {
+    let mut greeting = greeting().into_iter();
+    greeting.next();
+    let Some(v2::ServerMessage::SessionOpened(session)) = greeting.next() else {
+        panic!("expected session_opened")
+    };
+    let hello = v2::Hello::server(vec![v2::capability::INPUT_INTERACTIVE.into()]);
+    let opened = v1_opened(session, &hello);
+    assert!(opened
+        .capabilities
+        .iter()
+        .any(|capability| capability == "input.interactive.v1"));
+}
+
+#[test]
+fn audio_resumes_after_the_track_restarts() {
+    let output = Collect::default();
+    let mut player = AudioPlayer::new(Some(Box::new(output.clone())));
+    let v2::ServerMessage::AudioConfig(config) = greeting().pop().unwrap() else {
+        panic!("expected audio_config")
+    };
+    player.configure(&AudioConfig {
+        codec: v2::AudioCodecName::PcmS16le,
+        ..config
+    });
+    let mut packet = |discontinuity, sequence, pts_us| {
+        player.packet(&encode_audio_packet(
+            &AudioPacketHeader {
+                discontinuity,
+                dtx: false,
+                track_id: 1,
+                sequence,
+                pts_us,
+                frame_samples: 960,
+                config_epoch: 1,
+            },
+            &[0; 960 * 2 * 2],
+        ));
+        output.0.lock().unwrap().0 / (960 * 2)
+    };
+    assert_eq!(packet(false, 1_000, 1_000_000), 1);
+    // The restarted track starts its sequence anywhere.
+    assert_eq!(packet(true, 5, 2_000_000), 2);
+    assert_eq!(packet(false, 6, 2_020_000), 3);
+    // A reordered packet from before the restart stays dropped.
+    assert_eq!(packet(true, 4, 1_980_000), 3);
+}
+
+#[test]
+fn a_server_cannot_open_audio_decoders_without_end() {
+    let mut player = AudioPlayer::new(Some(Box::new(Collect::default())));
+    let v2::ServerMessage::AudioConfig(config) = greeting().pop().unwrap() else {
+        panic!("expected audio_config")
+    };
+    for track_id in 1..=1_000 {
+        player.configure(&AudioConfig {
+            track_id,
+            ..config.clone()
+        });
+    }
+    assert_eq!(player.tracks.len(), 256);
+}
+
+/// Media ahead of the session is the server's to size: what is kept of it is
+/// bounded in bytes, not only in packets.
+#[tokio::test]
+async fn early_media_is_kept_within_a_byte_budget() {
+    const PACKET: usize = 4 * 1024 * 1024;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let hostile = axum::Router::new().fallback(|upgrade: WebSocketUpgrade| async {
+        upgrade
+            .protocols(["rcdp.v2"])
+            .on_upgrade(|mut socket| async move {
+                for _ in 0..40 {
+                    let packet = AxumMessage::Binary(vec![0; PACKET].into());
+                    let _ = socket.send(packet).await;
+                }
+                for message in greeting() {
+                    let text = AxumMessage::Text(encode_server_text(&message).into());
+                    let _ = socket.send(text).await;
+                }
+                std::future::pending::<()>().await;
+            })
+    });
+    tokio::spawn(async move { axum::serve(listener, hostile).await });
+    let (url, _) = start().await;
+    let mut link = V2Link::connect(&url, Some(TOKEN), None).await.unwrap();
+    // The media socket is the hostile server; the calls go to the usual one.
+    link.options.server = format!("http://{address}");
+    link.send(open_session("w1", 3)).await.unwrap();
+    let kept: usize = std::iter::from_fn(|| match link.early.pop()? {
+        Raw::Binary(packet) => Some(packet.len()),
+        _ => Some(0),
+    })
+    .sum();
+    assert!(kept >= PACKET, "early media is still kept");
+    assert!(kept <= 80 * 1024 * 1024, "{kept} bytes kept");
+}
+
+#[test]
+fn audio_ahead_of_its_config_is_kept_within_a_byte_budget() {
+    let output = Collect::default();
+    let mut player = AudioPlayer::new(Some(Box::new(output)));
+    let packet = encode_audio_packet(
+        &AudioPacketHeader {
+            discontinuity: false,
+            dtx: false,
+            track_id: 9,
+            sequence: 1,
+            pts_us: 1,
+            frame_samples: 960,
+            config_epoch: 1,
+        },
+        &vec![0; 1024 * 1024 / 2],
+    );
+    for _ in 0..100 {
+        player.packet(&packet);
+    }
+    // One fits in full, the rest do not.
+    assert_eq!(player.stats.dropped, 99);
+}
+
+/// The path names a resource on the server already connected to. One that
+/// reads as more of the host would send the ticket elsewhere.
+#[tokio::test]
+async fn a_media_path_cannot_name_another_host() {
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = format!("@{}/media", elsewhere.local_addr().unwrap());
+    let options = V2Options::parse("http://127.0.0.1:9").unwrap();
+    let connect = connect_ws(&options, &path, TICKET);
+    tokio::select! {
+        result = connect => assert!(result.is_err()),
+        _ = elsewhere.accept() => panic!("the ticket went to another host"),
+    }
+}
+
+/// An uncompressed picture of a large display is one frame of over 16 MiB.
+#[tokio::test]
+async fn a_media_packet_over_16_mib_arrives() {
+    const PAYLOAD: usize = 20 * 1024 * 1024;
+    let router = axum::Router::new().route(
+        "/media",
+        axum::routing::get(|upgrade: WebSocketUpgrade| async {
+            upgrade
+                .protocols(["rcdp.v2"])
+                .on_upgrade(|mut socket| async move {
+                    let packet = vec![7u8; PAYLOAD];
+                    let _ = socket.send(AxumMessage::Binary(packet.into())).await;
+                    let _ = socket.recv().await;
+                })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let options = V2Options::parse(&url).unwrap();
+    let mut socket = connect_ws(&options, "/media", TICKET).await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(30), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the packet is within the protocol's limit");
+    assert_eq!(message.into_data().len(), PAYLOAD);
 }

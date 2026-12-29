@@ -3,8 +3,8 @@
 
 use std::backtrace::Backtrace;
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,11 +12,13 @@ use tracing_subscriber::EnvFilter;
 
 const DEFAULT_FILTER: &str =
     "info,cua_spacesd_client::input=debug,cua_spacesd_client::host_input=debug,cua_spacesd_client::geometry=debug,cua_spacesd::quic=debug";
-const LOG_RETENTION_DAYS: usize = 14;
-const LOG_RETENTION: Duration = Duration::from_secs(LOG_RETENTION_DAYS as u64 * 24 * 60 * 60);
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+const LOG_RETENTION: Duration = Duration::from_secs(14 * SECONDS_PER_DAY);
 /// A panic log past this size keeps only its last half.
 const MAX_PANIC_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_COMPONENT_LOG_BYTES: u64 = 100 * 1024 * 1024;
+/// A log file past this size is followed by another one for the same day.
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub struct DiagnosticsGuard {
     _writer: tracing_appender::non_blocking::WorkerGuard,
@@ -37,20 +39,12 @@ impl Drop for DiagnosticsGuard {
 
 pub fn init(component: &str) -> Result<DiagnosticsGuard, Box<dyn Error + Send + Sync>> {
     let directory = log_directory();
-    fs::create_dir_all(&directory)?;
+    create_log_directory(&directory)?;
     archive_legacy_log(&directory, component)?;
-    prune_component_logs(&directory, component, SystemTime::now())?;
+    restrict_existing_logs(&directory, component)?;
     let path = directory.join(format!("{component}.panic.log"));
     cap_panic_log(&path)?;
-    // Daily files, and the appender itself drops the oldest past the
-    // retention window, so a long-running process stays bounded between
-    // restarts too (startup pruning also caps the total size).
-    let appender = tracing_appender::rolling::Builder::new()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix(format!("{component}.log"))
-        .max_log_files(LOG_RETENTION_DAYS)
-        .build(&directory)?;
-    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let (writer, guard) = tracing_appender::non_blocking(ComponentLog::open(directory, component)?);
     let filter =
         EnvFilter::try_from_env("CUA_ENV_LOG").unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
     tracing_subscriber::fmt()
@@ -75,6 +69,150 @@ pub fn init(component: &str) -> Result<DiagnosticsGuard, Box<dyn Error + Send + 
     })
 }
 
+/// The component's log: one file a day, continued in numbered files past
+/// [`MAX_LOG_FILE_BYTES`]. Old files are dropped at every new file, so a
+/// long-running process stays within the retention window and the size cap.
+struct ComponentLog {
+    directory: PathBuf,
+    component: String,
+    day: u64,
+    file: File,
+    bytes: u64,
+}
+
+impl ComponentLog {
+    fn open(directory: PathBuf, component: &str) -> io::Result<Self> {
+        let day = today();
+        let (file, bytes) = open_component_file(&directory, component, day)?;
+        Ok(Self {
+            directory,
+            component: component.to_string(),
+            day,
+            file,
+            bytes,
+        })
+    }
+}
+
+impl Write for ComponentLog {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let day = today();
+        if day != self.day || self.bytes >= MAX_LOG_FILE_BYTES {
+            (self.file, self.bytes) = open_component_file(&self.directory, &self.component, day)?;
+            self.day = day;
+        }
+        let written = self.file.write(buffer)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Opens the day's first file with room left (other processes of the
+/// component append to the same ones), then prunes the others.
+fn open_component_file(directory: &Path, component: &str, day: u64) -> io::Result<(File, u64)> {
+    let first = format!("{component}.log.{}", date(day));
+    let mut path = directory.join(&first);
+    let mut next = 1;
+    let bytes = loop {
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.len() >= MAX_LOG_FILE_BYTES => {
+                path = directory.join(format!("{first}.{next}"));
+                next += 1;
+            }
+            Ok(metadata) => break metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break 0,
+            Err(error) => return Err(error),
+        }
+    };
+    let file = open_private(OpenOptions::new().create(true).append(true), &path)?;
+    prune_component_logs(directory, component, SystemTime::now(), Some(&path))?;
+    Ok((file, bytes))
+}
+
+/// Days since the Unix epoch (UTC).
+fn today() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() / SECONDS_PER_DAY)
+}
+
+/// `YYYY-MM-DD` of a day since the Unix epoch, in the Gregorian calendar.
+fn date(day: u64) -> String {
+    // Years start in March here, so a leap day is the last day of its year.
+    let day = day + 719_468;
+    let era = day / 146_097;
+    let day_of_era = day % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day_of_month = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day_of_month:02}")
+}
+
+/// Creates the log directory; the ones it has to make are the user's only.
+fn create_log_directory(directory: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(directory)
+}
+
+/// Opens a log file only the user can read, whatever the umask is and
+/// whatever mode an older version left it with.
+fn open_private(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
+/// Takes other users' access away from the logs older versions wrote.
+fn restrict_existing_logs(directory: &Path, component: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let prefixes = [
+            format!("{component}.log."),
+            format!("{component}.panic.log"),
+        ];
+        for entry in fs::read_dir(directory)?.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+            if is_file && prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (directory, component);
+    Ok(())
+}
+
 /// Keeps the panic log bounded: past the cap only its last half stays.
 fn cap_panic_log(path: &Path) -> std::io::Result<()> {
     use std::io::{Read as _, Seek as _, SeekFrom};
@@ -92,7 +230,11 @@ fn cap_panic_log(path: &Path) -> std::io::Result<()> {
     let mut tail = Vec::with_capacity(keep as usize);
     f.take(keep).read_to_end(&mut tail)?;
     let tmp = path.with_extension("log.tmp");
-    fs::write(&tmp, &tail)?;
+    open_private(
+        OpenOptions::new().create(true).write(true).truncate(true),
+        &tmp,
+    )?
+    .write_all(&tail)?;
     fs::rename(tmp, path)
 }
 
@@ -111,7 +253,14 @@ fn archive_legacy_log(directory: &Path, component: &str) -> std::io::Result<()> 
     )
 }
 
-fn prune_component_logs(directory: &Path, component: &str, now: SystemTime) -> std::io::Result<()> {
+/// Drops the component's logs past the retention window, then the oldest
+/// ones until a whole new file fits under the size cap. `current` stays.
+fn prune_component_logs(
+    directory: &Path,
+    component: &str,
+    now: SystemTime,
+    current: Option<&Path>,
+) -> std::io::Result<()> {
     let prefix = format!("{component}.log.");
     let mut files = fs::read_dir(directory)?
         .filter_map(Result::ok)
@@ -136,8 +285,11 @@ fn prune_component_logs(directory: &Path, component: &str, now: SystemTime) -> s
     files.sort_by_key(|(_, modified, _)| *modified);
     let mut total = files.iter().map(|(_, _, bytes)| *bytes).sum::<u64>();
     for (path, _, bytes) in files {
-        if total <= MAX_COMPONENT_LOG_BYTES {
+        if total <= MAX_COMPONENT_LOG_BYTES - MAX_LOG_FILE_BYTES {
             break;
+        }
+        if current == Some(path.as_path()) {
+            continue;
         }
         if fs::remove_file(path).is_ok() {
             total = total.saturating_sub(bytes);
@@ -188,7 +340,7 @@ fn install_panic_hook(path: PathBuf) {
             .map(|duration| duration.as_millis())
             .unwrap_or(0);
         let backtrace = Backtrace::force_capture();
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(mut file) = open_private(OpenOptions::new().create(true).append(true), &path) {
             let _ = writeln!(
                 file,
                 "{timestamp_ms} ERROR panic pid={} location={location} payload={payload:?}\n{backtrace}",
@@ -202,7 +354,7 @@ fn install_panic_hook(path: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use super::{log_directory, prune_component_logs};
+    use super::{date, log_directory, prune_component_logs};
 
     #[test]
     fn explicit_log_directory_wins() {
@@ -234,7 +386,20 @@ mod tests {
         std::fs::create_dir_all(&temporary).unwrap();
         let unrelated = temporary.join("keep.txt");
         std::fs::write(&unrelated, b"keep").unwrap();
-        prune_component_logs(&temporary, "client", std::time::SystemTime::now()).unwrap();
+        prune_component_logs(&temporary, "client", std::time::SystemTime::now(), None).unwrap();
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn log_files_are_named_by_calendar_date() {
+        for (day, name) in [
+            (0, "1970-01-01"),
+            (11_016, "2000-02-29"),
+            (11_017, "2000-03-01"),
+            (19_723, "2024-01-01"),
+            (20_453, "2025-12-31"),
+        ] {
+            assert_eq!(date(day), name);
+        }
     }
 }

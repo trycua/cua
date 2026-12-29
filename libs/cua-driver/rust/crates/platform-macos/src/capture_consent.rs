@@ -137,8 +137,8 @@ pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
         return Some(unreadable_message_for(read_timeout));
     }
     let approvals = approvals_path()?;
-    let bundle_id = crate::tools::main_bundle_identifier();
-    let evidence = crate::tools::driver_daemon_direct_capture_evidence_store();
+    let bundle_id = crate::health_report::current_bundle_identifier();
+    let evidence = crate::permissions::report::driver_daemon_direct_capture_evidence_store();
     let message = match consent_state_within(
         &approvals,
         &bundle,
@@ -170,7 +170,7 @@ pub fn direct_capture_consented() -> bool {
 
 pub(crate) fn window_stream_consented(verified_preview: impl FnOnce() -> bool) -> bool {
     direct_capture_state().allows_window_stream(
-        crate::tools::embedded_host_is_responsible(),
+        crate::permissions::report::embedded_host_is_responsible(),
         verified_preview,
     )
 }
@@ -179,7 +179,7 @@ fn direct_capture_state() -> ConsentState {
     if answers().consented {
         return ConsentState::Recorded;
     }
-    let before_alert = crate::tools::macos_product_version()
+    let before_alert = crate::health_report::sw_vers_product_version()
         .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
         .is_some_and(|major| major < 15);
     let state = if before_alert {
@@ -188,8 +188,8 @@ fn direct_capture_state() -> ConsentState {
         consent_state(
             &approvals,
             &bundle,
-            crate::tools::main_bundle_identifier().as_deref(),
-            crate::tools::driver_daemon_direct_capture_evidence_store().as_ref(),
+            crate::health_report::current_bundle_identifier().as_deref(),
+            crate::permissions::report::driver_daemon_direct_capture_evidence_store().as_ref(),
         )
     } else {
         ConsentState::Unknown
@@ -436,7 +436,7 @@ fn app_bundle_of(executable: &Path) -> Option<PathBuf> {
 
 /// macOS 15 introduced the direct-capture consent.
 pub(crate) fn macos_has_direct_capture_consent() -> bool {
-    crate::tools::macos_product_version()
+    crate::health_report::sw_vers_product_version()
         .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
         .is_some_and(|major| major >= 15)
 }
@@ -715,21 +715,22 @@ mod tests {
 
     #[test]
     fn a_verified_grant_counts_as_consent_without_an_approvals_entry() {
+        use crate::permissions::answer::TccIdentity;
         let home = tempfile::tempdir().expect("tempdir");
         let file = home.path().join("ScreenCaptureApprovals.plist");
         let bundle = Path::new("/Applications/CuaDriver.app");
         let id = Some("com.trycua.driver");
         let release = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver";
-        let evidence_for = |executable: &str, attribution: Option<&str>| {
-            crate::tools::consent_evidence_store_for_identity(
+        let daemon = TccIdentity::DriverDaemon("com.trycua.driver");
+        let evidence_for = |executable: &str, identity: &TccIdentity| {
+            crate::permissions::report::consent_evidence_store_for_identity(
                 executable,
                 home.path(),
-                attribution,
+                identity,
                 true,
             )
         };
-        let evidence =
-            evidence_for(release, Some("driver-daemon")).expect("release evidence store");
+        let evidence = evidence_for(release, &daemon).expect("release evidence store");
 
         assert_eq!(
             consent_state(&file, bundle, id, Some(&evidence)),
@@ -766,7 +767,7 @@ mod tests {
 
         let local = evidence_for(
             "/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local",
-            Some("driver-daemon"),
+            &daemon,
         )
         .expect("local evidence store");
         assert_eq!(
@@ -776,23 +777,22 @@ mod tests {
 
         // Embedded in a host, or launched by a caller, the alert names that
         // app, so the driver's own grant does not count.
-        for attribution in [Some("host"), Some("caller"), None] {
+        let host = TccIdentity::Host {
+            bundle_id: String::new(),
+            embedded: true,
+        };
+        for identity in [host, TccIdentity::ResponsibleApp(42), TccIdentity::Unknown] {
             assert_eq!(
-                consent_state(
-                    &file,
-                    bundle,
-                    id,
-                    evidence_for(release, attribution).as_ref()
-                ),
+                consent_state(&file, bundle, id, evidence_for(release, &identity).as_ref()),
                 ConsentState::Missing
             );
         }
         // A daemon macOS does not hold responsible for itself raises the
         // alert for whichever app it answers to.
-        let reparented = crate::tools::consent_evidence_store_for_identity(
+        let reparented = crate::permissions::report::consent_evidence_store_for_identity(
             release,
             home.path(),
-            Some("driver-daemon"),
+            &daemon,
             false,
         );
         assert_eq!(

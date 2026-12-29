@@ -10,7 +10,6 @@
 use crate::modal::fstools::StdinSink;
 use bytes::Bytes;
 use cua_spacesd_client::{Command, ProcessEvent, SpacesdClient, pb};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -107,8 +106,30 @@ const LOG_CHUNKS: usize = 100_000;
 struct Inner {
     out: [OutBuf; 2],
     exit: Option<Exit>,
+    /// How far each descriptor was read, for [`Session::push_paced`].
+    seen: [u64; 2],
     generation: u64,
     log: std::collections::VecDeque<LogChunk>,
+}
+
+/// One numbered run of input chunks (`SendInputRequest.sequence`).
+struct InputWriter {
+    id: String,
+    /// The last sequence the Space acknowledged.
+    applied: u64,
+    /// The chunk after it, sent and not acknowledged: the call failed, or
+    /// its caller stopped waiting. The Space may have applied it.
+    unsettled: Option<Vec<u8>>,
+}
+
+impl InputWriter {
+    fn new() -> Self {
+        Self {
+            id: format!("modal-{:016x}", rand::random::<u64>()),
+            applied: 0,
+            unsettled: None,
+        }
+    }
 }
 
 /// Control of the running process behind a session.
@@ -116,8 +137,6 @@ struct Inner {
 pub struct ProcCtl {
     client: SpacesdClient,
     tag: String,
-    writer: String,
-    seq: Arc<AtomicU64>,
 }
 
 impl ProcCtl {
@@ -127,30 +146,61 @@ impl ProcCtl {
         }
     }
 
-    pub async fn send_stdin(&self, data: Vec<u8>) -> Result<(), tonic::Status> {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+    /// Writes the start of `data` (all of it, unless an earlier call left a
+    /// chunk unsettled) and returns how many bytes that settled, which may be
+    /// more than `data` holds.
+    ///
+    /// A number belongs to one chunk until the Space acknowledges it: a retry
+    /// sends the same bytes under the same number, so the Space applies them
+    /// once. Bytes that do not continue the unsettled chunk cannot take its
+    /// number (they could be dropped as a duplicate) nor the one after it (a
+    /// gap fails every later write), so they start a new run.
+    async fn send_input(
+        &self,
+        writer: &mut InputWriter,
+        pty: bool,
+        data: &[u8],
+    ) -> Result<usize, tonic::Status> {
+        let chunk = match writer.unsettled.take() {
+            Some(c) if data.starts_with(&c) || c.starts_with(data) => c,
+            Some(_) => {
+                *writer = InputWriter::new();
+                data.to_vec()
+            }
+            None => data.to_vec(),
+        };
+        let sent = chunk.len();
+        // Kept before the call: it can be cancelled at any wait.
+        writer.unsettled = Some(chunk.clone());
+        let input = if pty {
+            pb::process_input::Input::Pty(chunk)
+        } else {
+            pb::process_input::Input::Stdin(chunk)
+        };
         let req = pb::SendInputRequest {
             process: Some(self.selector()),
-            input: Some(pb::ProcessInput {
-                input: Some(pb::process_input::Input::Stdin(data)),
-            }),
-            sequence: seq,
-            writer_id: self.writer.clone(),
+            input: Some(pb::ProcessInput { input: Some(input) }),
+            sequence: writer.applied + 1,
+            writer_id: writer.id.clone(),
         };
-        self.client.process().send_input(req).await.map(|_| ())
-    }
-
-    pub async fn send_pty(&self, data: Vec<u8>) -> Result<(), tonic::Status> {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let req = pb::SendInputRequest {
-            process: Some(self.selector()),
-            input: Some(pb::ProcessInput {
-                input: Some(pb::process_input::Input::Pty(data)),
-            }),
-            sequence: seq,
-            writer_id: self.writer.clone(),
-        };
-        self.client.process().send_input(req).await.map(|_| ())
+        match self.client.process().send_input(req).await {
+            Ok(_) => {
+                writer.applied += 1;
+                writer.unsettled = None;
+                Ok(sent)
+            }
+            Err(e) => {
+                // The chunk itself is refused (it is too large): it was never
+                // applied, and a retry in smaller pieces takes its number.
+                if matches!(
+                    e.code(),
+                    tonic::Code::InvalidArgument | tonic::Code::OutOfRange
+                ) {
+                    writer.unsettled = None;
+                }
+                Err(e)
+            }
+        }
     }
 
     pub async fn close_stdin(&self) -> Result<(), tonic::Status> {
@@ -179,7 +229,11 @@ impl ProcCtl {
 /// Where a session's stdin goes.
 enum Stdin {
     /// A process, plain pipe or PTY.
-    Process { ctl: ProcCtl, pty: bool },
+    Process {
+        ctl: ProcCtl,
+        pty: bool,
+        writer: InputWriter,
+    },
     /// An internal operation.
     Internal(StdinSink),
     /// No stdin (the process has /dev/null).
@@ -195,6 +249,8 @@ struct StdinState {
 pub struct Session {
     inner: Mutex<Inner>,
     tx: watch::Sender<u64>,
+    /// Rung when a reader moved on.
+    read_on: tokio::sync::Notify,
     stdin: tokio::sync::Mutex<(Stdin, StdinState)>,
     ctl: Mutex<Option<ProcCtl>>,
     /// The task reading the process's output; ended when the session is finished.
@@ -220,10 +276,12 @@ impl Session {
             inner: Mutex::new(Inner {
                 out: Default::default(),
                 exit: None,
+                seen: [0; 2],
                 generation: 0,
                 log: Default::default(),
             }),
             tx,
+            read_on: tokio::sync::Notify::new(),
             stdin: tokio::sync::Mutex::new((
                 stdin,
                 StdinState {
@@ -273,6 +331,36 @@ impl Session {
             g.log.pop_front();
         }
         self.bump(&mut g);
+    }
+
+    /// [`Session::push`] for output larger than what is kept: waits for the
+    /// reader rather than drop what it has not read. `false`: the session
+    /// ended, nobody wants the rest.
+    pub async fn push_paced(&self, fd: usize, bytes: &[u8]) -> bool {
+        for piece in bytes.chunks(CHUNK) {
+            let mut ended = self.tx.subscribe();
+            loop {
+                let read_on = self.read_on.notified();
+                tokio::pin!(read_on);
+                read_on.as_mut().enable();
+                {
+                    let g = self.inner.lock().expect("session");
+                    if g.exit.is_some() {
+                        return false;
+                    }
+                    let total = g.out[fd].total() + piece.len() as u64;
+                    if total <= CAP as u64 || total - g.seen[fd] <= CAP as u64 / 2 {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    _ = read_on => {}
+                    r = ended.changed() => if r.is_err() { return false },
+                }
+            }
+            self.push(fd, piece);
+        }
+        true
     }
 
     /// The log chunks in `[since_ns, until_ns)` with their bytes (those no
@@ -335,7 +423,11 @@ impl Session {
         let mut rx = self.tx.subscribe();
         loop {
             {
-                let g = self.inner.lock().expect("session");
+                let mut g = self.inner.lock().expect("session");
+                if offset > g.seen[fd] {
+                    g.seen[fd] = offset.min(g.out[fd].total());
+                    self.read_on.notify_waiters();
+                }
                 let chunk = g.out[fd].slice(offset, CHUNK)?;
                 if !chunk.is_empty() {
                     return Ok(Some(Bytes::copy_from_slice(chunk)));
@@ -371,7 +463,7 @@ impl Session {
         if state.closed && skip >= data.len() && eof {
             return Ok(());
         }
-        let fresh = if skip >= data.len() {
+        let mut fresh = if skip >= data.len() {
             &[][..]
         } else {
             &data[skip..]
@@ -379,29 +471,31 @@ impl Session {
         if state.closed && !fresh.is_empty() {
             return Err(StdinErr::Closed);
         }
-        if !fresh.is_empty() {
-            match sink {
-                Stdin::Process { ctl, pty } => {
-                    let r = if *pty {
-                        ctl.send_pty(fresh.to_vec()).await
-                    } else {
-                        ctl.send_stdin(fresh.to_vec()).await
-                    };
-                    r.map_err(StdinErr::Rpc)?;
+        while !fresh.is_empty() {
+            let sent = match sink {
+                Stdin::Process { ctl, pty, writer } => ctl
+                    .send_input(writer, *pty, fresh)
+                    .await
+                    .map_err(StdinErr::Rpc)?,
+                Stdin::Internal(s) => {
+                    s.send(Some(Bytes::copy_from_slice(fresh))).await?;
+                    fresh.len()
                 }
-                Stdin::Internal(s) => s.send(Some(Bytes::copy_from_slice(fresh))).await?,
                 Stdin::None => return Err(StdinErr::Closed),
-            }
-            state.written += fresh.len() as u64;
+            };
+            state.written += sent as u64;
+            fresh = fresh.get(sent..).unwrap_or_default();
         }
         if eof && !state.closed {
             match sink {
-                Stdin::Process { ctl, pty } => {
+                Stdin::Process { ctl, pty, writer } => {
                     if !*pty {
                         ctl.close_stdin().await.map_err(StdinErr::Rpc)?;
                     } else {
                         // The terminal's EOF.
-                        ctl.send_pty(vec![0x04]).await.map_err(StdinErr::Rpc)?;
+                        ctl.send_input(writer, true, &[0x04])
+                            .await
+                            .map_err(StdinErr::Rpc)?;
                     }
                 }
                 Stdin::Internal(s) => s.send(None).await?,
@@ -486,13 +580,12 @@ fn from_handle(
     let ctl = ProcCtl {
         client: c.clone(),
         tag,
-        writer: format!("modal-{:016x}", rand::random::<u64>()),
-        seq: Arc::new(AtomicU64::new(0)),
     };
     let stdin = if has_stdin {
         Stdin::Process {
             ctl: ctl.clone(),
             pty,
+            writer: InputWriter::new(),
         }
     } else {
         Stdin::None
@@ -514,7 +607,13 @@ fn from_handle(
                     });
                     break;
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    s.finish(Exit {
+                        error: Some("the process's output ended without its exit".into()),
+                        ..Default::default()
+                    });
+                    break;
+                }
                 Err(e) => {
                     // The link to the guest is gone for good.
                     s.finish(Exit {
@@ -587,6 +686,42 @@ mod tests {
         assert_eq!(&s.read(STDOUT, 1).await.unwrap().unwrap()[..], b"bcd");
     }
 
+    /// Output several times what is kept reaches a reader whole.
+    #[tokio::test]
+    async fn paced_output_waits_for_its_reader() {
+        let cfg = Config {
+            discard_stdout: false,
+            discard_stderr: false,
+            merge_stderr: false,
+        };
+        let s = internal(None, &cfg);
+        let size = 2 * CAP + CAP / 2;
+        let w = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                let ok = s.push_paced(STDOUT, &vec![7u8; size]).await;
+                s.finish(Exit::code(0));
+                ok
+            })
+        };
+        let mut off = 0u64;
+        while let Some(c) = s.read(STDOUT, off).await.expect("nothing was dropped") {
+            off += c.len() as u64;
+        }
+        assert_eq!(off, size as u64);
+        assert!(w.await.unwrap());
+
+        // Nobody reads, and the session ends: the writer does not hang.
+        let s = internal(None, &cfg);
+        let w = {
+            let s = s.clone();
+            tokio::spawn(async move { s.push_paced(STDOUT, &vec![7u8; 2 * CAP]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        s.finish(Exit::code(1));
+        assert!(!w.await.unwrap());
+    }
+
     #[tokio::test]
     async fn stderr_merges_into_stdout_when_asked() {
         let s = internal(
@@ -602,5 +737,81 @@ mod tests {
         s.finish(Exit::code(0));
         assert_eq!(s.total(STDOUT), 2);
         assert_eq!(s.total(STDERR), 0);
+    }
+
+    /// `cat` in a mock Space, with stdin.
+    async fn cat() -> (cua_spacesd_client::testing::MockServer, Arc<Session>) {
+        use cua_spacesd_client::testing::{MockAuth, MockServer};
+        let space = MockServer::start(MockAuth::default()).await;
+        let opts = cua_spacesd_client::ConnectOptions::parse(&space.url()).unwrap();
+        let client = SpacesdClient::connect(opts).await.unwrap();
+        let cfg = Config {
+            discard_stdout: false,
+            discard_stderr: false,
+            merge_stderr: false,
+        };
+        let s = start(&client, Command::new("cat").stdin(true), cfg)
+            .await
+            .unwrap();
+        (space, s)
+    }
+
+    /// Everything the process wrote until it ended.
+    async fn output(s: &Session) -> String {
+        let mut got = Vec::new();
+        while let Some(c) = s.read(STDOUT, got.len() as u64).await.unwrap() {
+            got.extend_from_slice(&c);
+        }
+        String::from_utf8(got).unwrap()
+    }
+
+    /// A write the Space never got leaves no gap in the numbering, whether
+    /// the client retries it or goes on with other bytes.
+    #[tokio::test]
+    async fn a_failed_stdin_write_does_not_block_later_ones() {
+        use tonic::Code;
+        for (code, next) in [
+            (Code::Unavailable, "two "),
+            (Code::Unavailable, "other "),
+            (Code::InvalidArgument, "two "),
+            (Code::InvalidArgument, "tw"),
+        ] {
+            let (space, s) = cat().await;
+            s.write_stdin(0, b"one ", false).await.unwrap();
+            space.state.fail_next_inputs([code]);
+            let failed = s.write_stdin(4, b"two ", false).await;
+            assert!(matches!(failed, Err(StdinErr::Rpc(_))), "{failed:?}");
+            assert_eq!(s.stdin_status().await, (4, false));
+
+            s.write_stdin(4, next.as_bytes(), false).await.unwrap();
+            let (written, _) = s.stdin_status().await;
+            assert_eq!(written, 4 + next.len() as u64, "{code:?} {next:?}");
+            s.write_stdin(written, b"three", true).await.unwrap();
+            assert_eq!(output(&s).await, format!("one {next}three"), "{code:?}");
+        }
+    }
+
+    /// A write whose reply was lost is in the process already: the retry the
+    /// client makes at the same offset, cut anyhow, does not write it twice
+    /// or drop what follows it.
+    #[tokio::test]
+    async fn a_retried_stdin_write_is_applied_once() {
+        for retry in ["two ", "two three ", "tw"] {
+            let (space, s) = cat().await;
+            s.write_stdin(0, b"one ", false).await.unwrap();
+            space
+                .state
+                .lose_input_replies
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            s.write_stdin(4, b"two ", false).await.unwrap_err();
+
+            s.write_stdin(4, retry.as_bytes(), false).await.unwrap();
+            let rest = b"one two three four";
+            let (written, _) = s.stdin_status().await;
+            s.write_stdin(written, &rest[written as usize..], true)
+                .await
+                .unwrap();
+            assert_eq!(output(&s).await, "one two three four", "{retry:?}");
+        }
     }
 }

@@ -19,7 +19,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// How much of ffmpeg's messages an error quotes.
+const STDERR_TAIL: usize = 8 * 1024;
 
 /// What to record.
 #[derive(Clone, Debug)]
@@ -54,7 +57,8 @@ pub struct Recorded {
     pub bytes: u64,
 }
 
-/// A running recording.
+/// A running recording. Dropping it ends the recording too; only
+/// [`ScreenRecording::stop`] says whether the file was finished.
 pub struct ScreenRecording {
     stop: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
@@ -116,6 +120,17 @@ pub fn ffmpeg_args(fps: u32, out: &Path) -> Vec<String> {
     .collect()
 }
 
+/// Reads `from` to its end and returns the last [`STDERR_TAIL`] bytes.
+async fn tail(mut from: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n @ 1..) = from.read(&mut buf).await {
+        kept.extend_from_slice(&buf[..n]);
+        kept.drain(..kept.len().saturating_sub(STDERR_TAIL));
+    }
+    kept
+}
+
 impl SpacesdClient {
     /// Starts recording the primary display to `opts.out`.
     pub async fn record_screen(&self, opts: RecordOptions) -> Result<ScreenRecording> {
@@ -136,7 +151,9 @@ impl SpacesdClient {
             .spawn()
             .map_err(|e| Error::Protocol(format!("starting ffmpeg: {e}")))?;
         let mut stdin = child.stdin.take().expect("piped");
-        let stderr = child.stderr.take().expect("piped");
+        // Read while it runs: an ffmpeg blocked on a full pipe takes no more
+        // frames and never exits.
+        let stderr = tokio::spawn(tail(child.stderr.take().expect("piped")));
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
         let c = self.clone();
@@ -184,10 +201,8 @@ impl SpacesdClient {
             if status.success() {
                 Ok(())
             } else {
-                use tokio::io::AsyncReadExt;
-                let mut err = String::new();
-                let mut stderr = stderr;
-                let _ = stderr.read_to_string(&mut err).await;
+                let err = stderr.await.unwrap_or_default();
+                let err = crate::error::printable(&String::from_utf8_lossy(&err));
                 Err(format!("ffmpeg exited with {status}: {}", err.trim()))
             }
         });
@@ -201,23 +216,29 @@ impl SpacesdClient {
     }
 }
 
+impl Drop for ScreenRecording {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 impl ScreenRecording {
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::SeqCst)
     }
 
     /// Ends the recording and returns the finished file.
-    pub async fn stop(self) -> Result<Recorded> {
+    pub async fn stop(mut self) -> Result<Recorded> {
         self.stop.store(true, Ordering::SeqCst);
         let seconds = self.started.elapsed().as_secs_f64();
-        match self.task.await {
+        match (&mut self.task).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(Error::Protocol(e)),
             Err(e) => return Err(Error::Protocol(e.to_string())),
         }
         let bytes = std::fs::metadata(&self.out).map(|m| m.len()).unwrap_or(0);
         Ok(Recorded {
-            path: self.out,
+            path: self.out.clone(),
             frames: self.frames.load(Ordering::SeqCst),
             seconds,
             bytes,

@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, NamedTuple, Optional, Protocol, Tuple, Union
 from urllib.parse import quote
@@ -141,8 +141,8 @@ class SandboxCreateResponse:
     sandbox_id: str
     sandbox_domain: Optional[str]
     envd_version: str
-    envd_access_token: Optional[str]
-    traffic_access_token: Optional[str]
+    envd_access_token: Optional[str] = field(repr=False)
+    traffic_access_token: Optional[str] = field(repr=False)
 
 
 def api_exception_from_code(

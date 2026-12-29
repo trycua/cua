@@ -333,13 +333,44 @@ struct UnattendedSetupTests {
         #expect(SystemSSHClient.connectTimeoutSeconds(for: -5) == 10)
     }
 
+    @Test("A guest user name is never read as an ssh option that runs a command on the host")
+    func userNameIsNotAnSSHOption() throws {
+        let marker = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lume-ssh-option-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let process = SystemSSHClient(
+            host: "127.0.0.1", port: 1, user: "-oProxyCommand=touch \(marker.path) #"
+        ).makeExecuteProcess(command: "localhost", askpassPath: "/usr/bin/false", timeout: 5)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus != 0)
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test("A setup file with a wait that cannot run is refused", arguments: [
+        "retry_delay: 9223372036854775807", "retry_delay: 99999999999", "retry_delay: -1",
+        "timeout: 9223372036854775807", "timeout: -1",
+    ])
+    func impossibleHealthCheckWaits(line: String) throws {
+        func yaml(_ line: String) -> String {
+            "boot_commands: []\nboot_wait: 0\nhealth_check:\n  type: ssh\n  \(line)\n"
+        }
+        #expect(throws: UnattendedConfigError.self) {
+            try UnattendedConfig.parse(yaml: yaml(line))
+        }
+        #expect(try UnattendedConfig.parse(yaml: yaml("retry_delay: 5")).healthCheck?.retryDelay == 5)
+    }
+
     @Test("HealthCheckRunner falls back to system SSH on NIO connection failure and timeout")
     func healthCheckFallsBackToSystemSSH() async throws {
         let nioCalls = NIOLockedValueBox(0)
         let systemCalls = NIOLockedValueBox(0)
 
         let executor = FallbackSSHExecutor(
-            executeNIO: { _, _, _, _, _, _ in
+            executeNIO: { _, _, _, _, _, _, _ in
                 let count = nioCalls.withLockedValue {
                     $0 += 1
                     return $0
@@ -349,7 +380,7 @@ struct UnattendedSetupTests {
                 }
                 throw SSHError.timeout
             },
-            executeSystem: { _, _, _, _, command, _ in
+            executeSystem: { _, _, _, _, command, _, _ in
                 let count = systemCalls.withLockedValue {
                     $0 += 1
                     return $0
@@ -382,8 +413,8 @@ struct UnattendedSetupTests {
         ] {
             let systemCalls = NIOLockedValueBox(0)
             let executor = FallbackSSHExecutor(
-                executeNIO: { _, _, _, _, _, _ in throw error },
-                executeSystem: { _, _, _, _, _, _ in
+                executeNIO: { _, _, _, _, _, _, _ in throw error },
+                executeSystem: { _, _, _, _, _, _, _ in
                     systemCalls.withLockedValue { $0 += 1 }
                     return SSHResult(exitCode: 0, output: "unexpected")
                 }
@@ -411,11 +442,11 @@ struct UnattendedSetupTests {
         let systemCommands = NIOLockedValueBox<[String]>([])
 
         let executor = FallbackSSHExecutor(
-            executeNIO: { _, _, _, _, _, _ in
+            executeNIO: { _, _, _, _, _, _, _ in
                 nioCalls.withLockedValue { $0 += 1 }
                 throw SSHError.connectionFailed("NIOPosix.NIOConnectionError error 1")
             },
-            executeSystem: { _, _, _, _, command, _ in
+            executeSystem: { _, _, _, _, command, _, _ in
                 systemCommands.withLockedValue { $0.append(command) }
                 if command.contains("base64 -D") {
                     return SSHResult(exitCode: 0, output: "MARKER_OWNER=0:0\nDIAGNOSTICS_MARKER_OWNER=0:0\n")
@@ -455,8 +486,8 @@ struct UnattendedSetupTests {
     func standaloneFinalizationAndPostSshFallback() async throws {
         let finalizationSystemCalls = NIOLockedValueBox(0)
         let finalizationExecutor = FallbackSSHExecutor(
-            executeNIO: { _, _, _, _, _, _ in throw SSHError.connectionFailed("Operation not permitted") },
-            executeSystem: { _, _, _, _, _, _ in
+            executeNIO: { _, _, _, _, _, _, _ in throw SSHError.connectionFailed("Operation not permitted") },
+            executeSystem: { _, _, _, _, _, _, _ in
                 finalizationSystemCalls.withLockedValue { $0 += 1 }
                 return SSHResult(exitCode: 0, output: "MARKER_OWNER=0:0\nDIAGNOSTICS_MARKER_OWNER=0:0\n")
             }
@@ -467,8 +498,8 @@ struct UnattendedSetupTests {
 
         let postSystemCommands = NIOLockedValueBox<[String]>([])
         let postExecutor = FallbackSSHExecutor(
-            executeNIO: { _, _, _, _, _, _ in throw SSHError.connectionFailed("Operation not permitted") },
-            executeSystem: { _, _, _, _, command, _ in
+            executeNIO: { _, _, _, _, _, _, _ in throw SSHError.connectionFailed("Operation not permitted") },
+            executeSystem: { _, _, _, _, command, _, _ in
                 postSystemCommands.withLockedValue { $0.append(command) }
                 return SSHResult(exitCode: 0, output: "ok")
             }
@@ -489,8 +520,8 @@ struct UnattendedSetupTests {
             "MARKER_OWNER=0:0\nDIAGNOSTICS_MARKER_OWNER=501:20\n",
         ] {
             let executor = FallbackSSHExecutor(
-                executeNIO: { _, _, _, _, _, _ in SSHResult(exitCode: 0, output: output) },
-                executeSystem: { _, _, _, _, _, _ in SSHResult(exitCode: 0, output: output) }
+                executeNIO: { _, _, _, _, _, _, _ in SSHResult(exitCode: 0, output: output) },
+                executeSystem: { _, _, _, _, _, _, _ in SSHResult(exitCode: 0, output: output) }
             )
             let installer = UnattendedInstaller(sshExecutor: executor)
             await #expect(throws: UnattendedError.self) {

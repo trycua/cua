@@ -162,11 +162,16 @@ pub async fn find_vpc(ec2: &aws_sdk_ec2::Client, owner: &str) -> Result<Option<S
     for f in owner_filters(owner) {
         req = req.filters(f);
     }
-    let out = req.send().await.map_err(|e| err("find the Cua VPC", e))?;
+    let out = req
+        .into_paginator()
+        .items()
+        .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .await
+        .map_err(|e| err("find the Cua VPC", e))?;
     // The lowest id when two processes raced to create one: all of them
     // settle on the same VPC.
     Ok(out
-        .vpcs()
         .iter()
         .filter(|v| !v.is_default().unwrap_or(false) && model::is_ours(&tags_of(v.tags()), owner))
         .filter_map(|v| v.vpc_id())
@@ -646,10 +651,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for v in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua VPCs", e))?
-        .vpcs()
     {
         if !v.is_default().unwrap_or(false) {
             push("vpc", v.vpc_id(), tags_of(v.tags()), "");
@@ -660,10 +667,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for s in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua subnets", e))?
-        .subnets()
     {
         push(
             "subnet",
@@ -677,10 +686,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for r in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua route tables", e))?
-        .route_tables()
     {
         push(
             "route_table",
@@ -694,10 +705,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for g in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua internet gateways", e))?
-        .internet_gateways()
     {
         push(
             "internet_gateway",

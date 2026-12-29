@@ -11,12 +11,12 @@
 //! the registry selects a late event before the next action starts.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cua_driver_core::{
+    action_record::ActionEffect,
     desktop_state::{desktop, DesktopState, Dispatch, Window},
-    os_backend::DeliveryOutcome,
+    os::{Changes as Seen, DeliveryOutcome},
     window_observation::{window_change_timeout, MacReport},
 };
 
@@ -45,130 +45,13 @@ impl From<&WindowInfo> for WindowEvent {
     }
 }
 
-#[derive(Clone)]
-struct KnownWindows {
-    epoch: u64,
-    windows_epoch: u64,
-    ids: HashSet<u32>,
-}
-
-/// Cached full-desktop layer-0 window-id set keyed by `windows_epoch`.
-///
-/// Quiet event-driven samples clone this set without calling WindowServer,
-/// while incremental `Open`/`Modal`/`Close` events advance it from the desktop
-/// journal. When `needs_full_scan` fires (`Event::WindowList`,
-/// `Event::Disconnected`, journal wrap, or a zero-id `Open`/`Modal`), the
-/// detector diffs the live scan against this pre-action set instead of
-/// silently returning `Changes::no_change()`.
-#[derive(Default)]
-struct KnownWindowsCache(Mutex<Option<KnownWindows>>);
-
-impl KnownWindowsCache {
-    fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    fn ids_at(
-        &self,
-        state: &DesktopState,
-        start_epoch: u64,
-        start_windows_epoch: u64,
-    ) -> Option<HashSet<u32>> {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.as_mut()?;
-        if entry.windows_epoch == start_windows_epoch {
-            if start_epoch > entry.epoch {
-                entry.epoch = start_epoch;
-            }
-            return Some(entry.ids.clone());
-        }
-        if entry.windows_epoch > start_windows_epoch {
-            return None;
-        }
-        let Some((snap, events)) = state.window_lifecycle_since(entry.epoch) else {
-            *guard = None;
-            return None;
-        };
-        if snap.windows_epoch != start_windows_epoch {
-            if snap.windows_epoch < start_windows_epoch {
-                *guard = None;
-            }
-            return None;
-        }
-        for (window, opened) in events {
-            if let Ok(id) = u32::try_from(window.id) {
-                if is_overlay_window_id(id) {
-                    continue;
-                }
-                if opened {
-                    entry.ids.insert(id);
-                } else {
-                    entry.ids.remove(&id);
-                }
-            }
-        }
-        entry.epoch = snap.epoch;
-        entry.windows_epoch = snap.windows_epoch;
-        Some(entry.ids.clone())
-    }
-
-    fn record_if_unchanged(
-        &self,
-        state: &DesktopState,
-        expected_windows_epoch: u64,
-        ids: &HashSet<u32>,
-    ) {
-        let snap = state.snapshot();
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !snap.connected {
-            *guard = None;
-            return;
-        }
-        if snap.windows_epoch == expected_windows_epoch
-            && guard
-                .as_ref()
-                .is_none_or(|prev| prev.windows_epoch <= snap.windows_epoch)
-        {
-            *guard = Some(KnownWindows {
-                epoch: snap.epoch,
-                windows_epoch: snap.windows_epoch,
-                ids: ids.clone(),
-            });
-        }
-    }
-}
-
-fn known_windows_cache() -> &'static KnownWindowsCache {
-    static CACHE: OnceLock<KnownWindowsCache> = OnceLock::new();
-    CACHE.get_or_init(KnownWindowsCache::default)
-}
-
-/// Drop the cached pre-action layer-0 window-id set (for example when the AX
-/// observer switches to a different target process).
-pub(crate) fn invalidate_known_windows() {
-    known_windows_cache().clear();
-}
-
-/// Seed the process-local known layer-0 window-id set from an unfiltered
-/// enumeration when `desktop()` is connected and still at
-/// `expected_windows_epoch`.
-pub(crate) fn record_known_windows_if_unchanged(expected_windows_epoch: u64, ids: &HashSet<u32>) {
-    known_windows_cache().record_if_unchanged(desktop(), expected_windows_epoch, ids);
-}
-
 /// Choose the report at capture time. A deferred call never has a
 /// baseline, even when its receipt is finished on another worker.
 pub struct Snapshot {
     timeout: Duration,
     plan: MacReport,
-    window_ids: HashSet<u32>,
-    /// Pre-action known layer-0 window ids copied from `KnownWindowsCache`
-    /// when `event_driven` is true and no fresh per-action `on_screen` list
-    /// was captured (`has_baseline == false`).
-    known_window_ids: Option<HashSet<u32>>,
-    /// True when `window_ids` was populated from a full pre-action on-screen
-    /// list (either already cached or captured for a non-event-driven report).
-    has_baseline: bool,
+    /// The normal windows on screen before the action.
+    window_ids: HashSet<u64>,
     /// True when a connected native AX/NSWorkspace observer covers this
     /// background `MacReport::Sample` snapshot, so a quiet action skips both
     /// full `CGWindowListCopyWindowInfo` scans and falls back to targeted
@@ -225,9 +108,28 @@ impl Changes {
     }
 
     /// Say what changed after what was sent.
-    pub(crate) fn after(&self, mut sent: DeliveryOutcome) -> DeliveryOutcome {
-        sent.summary.push_str(&self.result_suffix());
-        sent
+    pub(crate) fn after(&self, sent: DeliveryOutcome) -> DeliveryOutcome {
+        let seen = self.seen();
+        let mut sent = sent;
+        if !seen.opened.is_empty() && sent.record.effect == ActionEffect::SuspectedNoop {
+            sent.record.effect = ActionEffect::Unverifiable;
+            sent.record.escalation = None;
+        }
+        sent.noted((!seen.is_empty()).then(|| seen.to_string()))
+    }
+
+    fn seen(&self) -> Seen {
+        let named = |windows: &[WindowEvent]| {
+            let name = |w: &WindowEvent| (w.app_name.clone(), w.title.clone());
+            windows.iter().map(name).collect()
+        };
+        Seen {
+            opened: named(&self.new_windows),
+            other_app: self.foreground_changed,
+            earlier_opened: named(&self.earlier_new_windows),
+            earlier_other_app: self.earlier_foreground_changed,
+            deferred: self.deferred,
+        }
     }
 
     /// True when we found evidence that the action triggered a cross-app
@@ -236,78 +138,6 @@ impl Changes {
     pub fn needs_restore(&self) -> bool {
         self.foreground_changed || !self.new_windows.is_empty()
     }
-
-    /// One-liner summary to append to a tool result, or empty string
-    /// when nothing interesting happened.
-    ///
-    /// Current changes keep the Swift receipt format. A late notice
-    /// names its time relative to the previous action, without claiming
-    /// that either action opened the window.
-    pub fn result_suffix(&self) -> String {
-        let mut suffix = String::new();
-        if !self.earlier_new_windows.is_empty() {
-            suffix.push_str(&format!(
-                "\n\n🪟 New window(s) observed since the previous action: {}.",
-                window_summaries(&self.earlier_new_windows)
-            ));
-        } else if self.earlier_foreground_changed {
-            suffix.push_str(
-                "\n\n🔀 After the previous action returned, a different app became frontmost.",
-            );
-        }
-        // run_steps keeps only the first line of a receipt. Keep the
-        // previous watch's note on that line, including for a live step.
-        if !suffix.is_empty() && cua_driver_core::pacing::in_batch() {
-            suffix = format!(" {}", suffix.trim_start());
-        }
-        if self.deferred {
-            suffix.push_str(DEFERRED_NOTE);
-            return suffix;
-        }
-        if !self.needs_restore() {
-            return suffix;
-        }
-
-        if !self.new_windows.is_empty() {
-            suffix.push_str(&format!(
-                "\n\n🪟 Action opened new window(s): {}.",
-                window_summaries(&self.new_windows)
-            ));
-        } else {
-            suffix.push_str("\n\n🔀 Action caused a different app to become frontmost.");
-        }
-        suffix
-    }
-}
-
-/// Result suffix for an action whose caller skipped the window-change wait.
-pub(crate) const DEFERRED_NOTE: &str =
-    "\n\n⏭️ Window changes not observed: post_action_wait \"none\" \
-     returned without waiting. A later window change may be reported on the same caller's \
-     next action for that process.";
-
-/// `App ("Title", …); Other` for a result suffix, grouped by app name.
-fn window_summaries(windows: &[WindowEvent]) -> String {
-    let mut by_app: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
-    for w in windows {
-        by_app.entry(&w.app_name).or_default().push(&w.title);
-    }
-    by_app
-        .into_iter()
-        .map(|(app, titles)| {
-            let titles: Vec<String> = titles
-                .into_iter()
-                .filter(|t| !t.is_empty())
-                .map(|t| format!("\"{t}\""))
-                .collect();
-            if titles.is_empty() {
-                app.to_string()
-            } else {
-                format!("{app} ({})", titles.join(", "))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 /// Returns true when `pid` belongs to this cua-driver process, including
@@ -355,7 +185,7 @@ fn is_daemon_window(window: &WindowInfo) -> bool {
 }
 
 #[cfg(test)]
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -397,13 +227,6 @@ impl WindowChangeDetector {
         Self::capture_with(prior_front, true, None, Some(windows))
     }
 
-    /// Capture the same before-state without arming reactive focus suppression.
-    /// Foreground delivery owns its temporary activation and restoration, so a
-    /// wildcard lease would race the target while the action is settling.
-    pub fn snapshot_without_suppression(prior_front: Option<i32>) -> Snapshot {
-        Self::capture(prior_front, false, None)
-    }
-
     /// Like [`Self::snapshot_without_suppression`], reusing or lazily
     /// populating `windows`.
     pub(crate) fn snapshot_without_suppression_with_windows(
@@ -411,17 +234,6 @@ impl WindowChangeDetector {
         windows: &mut OnScreenWindows,
     ) -> Snapshot {
         Self::capture_with(prior_front, false, None, Some(windows))
-    }
-
-    /// Capture the before-state and suppress cross-app activations while
-    /// allowing one intentional target activation.
-    ///
-    /// The raw background pixel-click path needs this middle ground:
-    /// focus-without-raise makes `allowed_pid` AppKit-active so its event queue
-    /// accepts the click, but a link or hand-off that activates a different app
-    /// must still restore the user's original foreground.
-    pub fn snapshot_allowing_activation(prior_front: Option<i32>, allowed_pid: i32) -> Snapshot {
-        Self::capture(prior_front, true, Some(allowed_pid))
     }
 
     /// Like [`Self::snapshot_allowing_activation`], reusing or lazily
@@ -468,7 +280,7 @@ impl WindowChangeDetector {
         snapshot.start_windows_epoch = state_snap.windows_epoch;
         snapshot.start_focus_epoch = state_snap.focus_epoch;
         snapshot.populate_baseline_with(
-            (desktop(), Some(known_windows_cache())),
+            desktop(),
             foreground_mode,
             previous,
             cache,
@@ -479,7 +291,7 @@ impl WindowChangeDetector {
     }
 
     fn capture_from(
-        window_ids: HashSet<u32>,
+        window_ids: HashSet<u64>,
         prior_front: Option<i32>,
         suppress_focus: bool,
         allowed_pid: Option<i32>,
@@ -500,13 +312,10 @@ impl WindowChangeDetector {
         });
 
         let timeout = window_change_timeout();
-        let has_baseline = !window_ids.is_empty();
         Snapshot {
             timeout,
             plan: Dispatch::current().macos_report(timeout),
             window_ids,
-            known_window_ids: None,
-            has_baseline,
             event_driven: false,
             start_epoch: 0,
             start_windows_epoch: 0,
@@ -528,7 +337,7 @@ impl Snapshot {
         capture: impl FnOnce() -> Vec<WindowDescription>,
     ) {
         self.populate_baseline_with(
-            (desktop(), None),
+            desktop(),
             foreground_mode,
             previous,
             windows,
@@ -539,7 +348,7 @@ impl Snapshot {
 
     fn populate_baseline_with(
         &mut self,
-        (state, known_cache): (&DesktopState, Option<&KnownWindowsCache>),
+        state: &DesktopState,
         foreground_mode: bool,
         previous: Option<Window>,
         windows: &mut OnScreenWindows,
@@ -549,15 +358,11 @@ impl Snapshot {
         if self.event_driven {
             if let Some(existing) = windows.as_deref() {
                 self.baseline_descriptions(existing, previous);
-                if let Some(cache) = known_cache {
-                    cache.record_if_unchanged(state, self.start_windows_epoch, &self.window_ids);
-                }
+                state.list(self.start_windows_epoch, self.window_ids.iter().copied());
                 return;
             }
-            if let Some(known) = known_cache
-                .and_then(|cache| cache.ids_at(state, self.start_epoch, self.start_windows_epoch))
-            {
-                self.known_window_ids = Some(known);
+            if let Some(known) = state.listed(self.start_windows_epoch) {
+                self.window_ids = known;
                 if let Some(prev) = previous {
                     if let Ok(id) = u32::try_from(prev.id) {
                         if let Some(w) = describe(id).filter(|w| {
@@ -574,13 +379,11 @@ impl Snapshot {
                 }
                 return;
             }
-            // Cache is cold or invalidated (e.g. first action after connect, or
-            // after an untracked WindowList/Disconnected/wrap between actions):
-            // capture once so any `needs_full_scan` transition can diff cleanly.
+            // The desktop knows no full list (first action after connect, or a
+            // notice that named no window): read one, so that such a notice
+            // during this action has something to be compared with.
             self.baseline_descriptions(windows.get_or_capture_with(capture), previous);
-            if let Some(cache) = known_cache {
-                cache.record_if_unchanged(state, self.start_windows_epoch, &self.window_ids);
-            }
+            state.list(self.start_windows_epoch, self.window_ids.iter().copied());
             return;
         }
         let needs_baseline = if foreground_mode {
@@ -590,9 +393,6 @@ impl Snapshot {
         };
         if needs_baseline {
             self.baseline_descriptions(windows.get_or_capture_with(capture), previous);
-            if let Some(cache) = known_cache.filter(|_| !foreground_mode && self.has_baseline) {
-                cache.record_if_unchanged(state, self.start_windows_epoch, &self.window_ids);
-            }
         }
     }
 
@@ -603,8 +403,8 @@ impl Snapshot {
                 .filter(|w| w.layer == 0 && !is_overlay_window_id(w.window_id))
         };
         if matches!(self.plan, MacReport::Sample | MacReport::Wait(_)) {
-            self.window_ids.extend(layer0().map(|w| w.window_id));
-            self.has_baseline = true;
+            let ids = layer0().map(|w| u64::from(w.window_id));
+            self.window_ids.extend(ids);
         }
         if let Some(prev) = previous {
             self.earlier = layer0()
@@ -626,7 +426,8 @@ impl Snapshot {
     #[cfg(test)]
     fn baseline(&mut self, windows: &[WindowInfo], previous: Option<Window>) {
         if matches!(self.plan, MacReport::Sample | MacReport::Wait(_)) {
-            self.window_ids.extend(windows.iter().map(|w| w.window_id));
+            let ids = windows.iter().map(|w| u64::from(w.window_id));
+            self.window_ids.extend(ids);
         }
         if let Some(prev) = previous {
             self.earlier = windows
@@ -644,7 +445,7 @@ impl Snapshot {
     pub fn detect(self) -> Changes {
         let (timeout, plan) = (self.timeout, self.plan);
         self.report_with(
-            (desktop(), Some(known_windows_cache())),
+            desktop(),
             timeout,
             plan,
             observe_host,
@@ -670,7 +471,7 @@ impl Snapshot {
         observe: impl FnMut() -> (Vec<WindowInfo>, Option<i32>),
     ) -> Changes {
         self.report_with(
-            (desktop(), None),
+            desktop(),
             timeout,
             report,
             observe,
@@ -690,14 +491,6 @@ impl Snapshot {
 
     fn try_detect_quiet_with(&mut self, state: &DesktopState) -> Option<Changes> {
         self.try_detect_quiet_with_overlay(state, is_overlay_window_id)
-    }
-
-    fn event_baseline(&self) -> &HashSet<u32> {
-        if self.has_baseline {
-            &self.window_ids
-        } else {
-            self.known_window_ids.as_ref().unwrap_or(&self.window_ids)
-        }
     }
 
     fn try_detect_quiet_with_overlay(
@@ -729,11 +522,9 @@ impl Snapshot {
         // `spawn_blocking`.
         let (opened, needs_full_scan) = state.window_events_since(self.start_epoch);
         if !needs_full_scan {
-            let baseline = self.event_baseline();
             let all_ignored = opened.into_iter().all(|window| {
-                u32::try_from(window.id)
-                    .ok()
-                    .is_none_or(|id| is_overlay(id) || baseline.contains(&id))
+                self.window_ids.contains(&window.id)
+                    || u32::try_from(window.id).map_or(true, &is_overlay)
             });
             if all_ignored {
                 return Some(self.finalize(state, now.epoch, until, Changes::no_change()));
@@ -792,7 +583,7 @@ impl Snapshot {
 
     fn report_with(
         self,
-        ctx: (&DesktopState, Option<&KnownWindowsCache>),
+        state: &DesktopState,
         timeout: Duration,
         report: MacReport,
         observe: impl FnMut() -> (Vec<WindowInfo>, Option<i32>),
@@ -800,7 +591,7 @@ impl Snapshot {
         describe: impl FnMut(u32) -> Option<WindowDescription>,
     ) -> Changes {
         self.report_with_overlay(
-            ctx,
+            state,
             timeout,
             report,
             observe,
@@ -813,7 +604,7 @@ impl Snapshot {
     #[allow(clippy::too_many_arguments)]
     fn report_with_overlay(
         mut self,
-        (state, known_cache): (&DesktopState, Option<&KnownWindowsCache>),
+        state: &DesktopState,
         timeout: Duration,
         report: MacReport,
         mut observe: impl FnMut() -> (Vec<WindowInfo>, Option<i32>),
@@ -828,7 +619,6 @@ impl Snapshot {
         let until = started + timeout;
         let now_snap = state.snapshot();
         let mut epoch = now_snap.epoch;
-        let known_ctx = known_cache.map(|cache| (state, cache, now_snap.windows_epoch));
         let result = match report {
             MacReport::Disabled => Changes::no_change(),
             MacReport::Deferred => Changes::deferred(),
@@ -851,10 +641,9 @@ impl Snapshot {
                     let mut scanned = None;
                     if structure_changed {
                         let (opened, needs_full_scan) = state.window_events_since(self.start_epoch);
-                        let baseline = self.event_baseline();
                         if needs_full_scan || !now_snap.connected {
                             scanned = Some(
-                                self.observe_against(baseline, known_ctx, &mut observe)
+                                self.observe_listing(state, now_snap.windows_epoch, &mut observe)
                                     .unwrap_or_else(Changes::no_change),
                             );
                         } else {
@@ -865,7 +654,7 @@ impl Snapshot {
                                 };
                                 if !seen.insert(window_id)
                                     || is_overlay(window_id)
-                                    || baseline.contains(&window_id)
+                                    || self.window_ids.contains(&window.id)
                                 {
                                     continue;
                                 }
@@ -926,25 +715,24 @@ impl Snapshot {
         &self,
         observe: &mut impl FnMut() -> (Vec<WindowInfo>, Option<i32>),
     ) -> Option<Changes> {
-        self.observe_against(&self.window_ids, None, observe)
+        self.compare(observe())
     }
 
-    fn observe_against(
+    /// [`Self::observe_once`], and `state` keeps the list it read.
+    fn observe_listing(
         &self,
-        baseline: &HashSet<u32>,
-        known_ctx: Option<(&DesktopState, &KnownWindowsCache, u64)>,
+        state: &DesktopState,
+        windows_epoch: u64,
         observe: &mut impl FnMut() -> (Vec<WindowInfo>, Option<i32>),
     ) -> Option<Changes> {
-        let (current, current_front) = observe();
-        if let Some((state, cache, expected_windows_epoch)) = known_ctx {
-            let ids: HashSet<u32> = current
-                .iter()
-                .filter(|w| w.layer == 0 && !is_overlay_window_id(w.window_id))
-                .map(|w| w.window_id)
-                .collect();
-            cache.record_if_unchanged(state, expected_windows_epoch, &ids);
-        }
-        let new_windows = Self::opened(baseline, &current);
+        let seen = observe();
+        let normal = seen.0.iter().filter(|w| w.layer == 0);
+        state.list(windows_epoch, normal.map(|w| w.window_id.into()));
+        self.compare(seen)
+    }
+
+    fn compare(&self, (current, current_front): (Vec<WindowInfo>, Option<i32>)) -> Option<Changes> {
+        let new_windows = Self::opened(&self.window_ids, &current);
         let foreground_changed = match (self.front_pid, current_front) {
             (Some(orig), Some(cur)) => orig != cur,
             _ => false,
@@ -957,10 +745,10 @@ impl Snapshot {
     }
 
     /// Exclude transient UI such as our cursor overlay.
-    fn opened(snapshot_ids: &HashSet<u32>, current: &[WindowInfo]) -> Vec<WindowEvent> {
+    fn opened(snapshot_ids: &HashSet<u64>, current: &[WindowInfo]) -> Vec<WindowEvent> {
         current
             .iter()
-            .filter(|w| !snapshot_ids.contains(&w.window_id) && !is_daemon_window(w))
+            .filter(|w| !snapshot_ids.contains(&w.window_id.into()) && !is_daemon_window(w))
             .map(WindowEvent::from)
             .collect()
     }
@@ -1031,7 +819,7 @@ mod tests {
     /// Regression for trycua/cua#1592 Bug 2.
     #[test]
     fn diff_excludes_new_windows_owned_by_the_daemon() {
-        let snap: HashSet<u32> = [1].into_iter().collect();
+        let snap = HashSet::from([1u64]);
         let daemon_pid = std::process::id() as i32;
         let cur = vec![
             win(1, daemon_pid + 1, "Safari", "Home"),
@@ -1047,96 +835,40 @@ mod tests {
     }
 
     #[test]
-    fn changes_result_suffix_no_change_is_empty() {
-        let c = Changes::no_change();
-        assert_eq!(c.result_suffix(), "");
-        assert!(!c.needs_restore());
-    }
+    fn an_action_is_told_what_changed_and_nothing_when_nothing_did() {
+        let sent = || {
+            let transport = cua_driver_core::action_record::ActionTransport::MacosAxAction;
+            DeliveryOutcome::untargeted(transport)
+        };
+        assert!(!Changes::no_change().needs_restore());
+        assert!(Changes::no_change().after(sent()).notes.is_empty());
 
-    #[test]
-    fn changes_result_suffix_single_new_window_with_title() {
-        let c = Changes {
+        let opened = Changes {
             new_windows: vec![WindowEvent {
                 window_id: 99,
                 pid: 100,
                 app_name: "Chrome".into(),
                 title: "New Tab".into(),
             }],
-            foreground_changed: false,
             ..Changes::no_change()
         };
-        assert!(c.needs_restore());
-        assert_eq!(
-            c.result_suffix(),
-            "\n\n🪟 Action opened new window(s): Chrome (\"New Tab\")."
-        );
-    }
+        assert!(opened.needs_restore());
+        let seen = Seen {
+            opened: vec![("Chrome".into(), "New Tab".into())],
+            ..Seen::default()
+        };
+        assert_eq!(opened.after(sent()).notes, [seen.to_string()]);
 
-    #[test]
-    fn changes_result_suffix_groups_windows_by_app() {
-        let c = Changes {
-            new_windows: vec![
-                WindowEvent {
-                    window_id: 1,
-                    pid: 100,
-                    app_name: "Chrome".into(),
-                    title: "Tab A".into(),
-                },
-                WindowEvent {
-                    window_id: 2,
-                    pid: 100,
-                    app_name: "Chrome".into(),
-                    title: "Tab B".into(),
-                },
-                WindowEvent {
-                    window_id: 3,
-                    pid: 101,
-                    app_name: "Mail".into(),
-                    title: "".into(),
-                },
-            ],
+        let fronted = Changes {
             foreground_changed: true,
             ..Changes::no_change()
         };
-        let suffix = c.result_suffix();
-        // BTreeMap sort order is alphabetical by app name → Chrome before Mail.
-        assert_eq!(
-            suffix,
-            "\n\n🪟 Action opened new window(s): Chrome (\"Tab A\", \"Tab B\"); Mail."
-        );
-    }
-
-    #[test]
-    fn changes_result_suffix_foreground_change_only() {
-        let c = Changes {
-            new_windows: vec![],
-            foreground_changed: true,
-            ..Changes::no_change()
+        assert!(fronted.needs_restore());
+        let seen = Seen {
+            other_app: true,
+            ..Seen::default()
         };
-        assert!(c.needs_restore());
-        assert_eq!(
-            c.result_suffix(),
-            "\n\n🔀 Action caused a different app to become frontmost."
-        );
-    }
-
-    #[test]
-    fn changes_result_suffix_empty_title_is_dropped() {
-        let c = Changes {
-            new_windows: vec![WindowEvent {
-                window_id: 1,
-                pid: 100,
-                app_name: "Finder".into(),
-                title: "".into(),
-            }],
-            foreground_changed: false,
-            ..Changes::no_change()
-        };
-        // No title → just the app name, no parentheses.
-        assert_eq!(
-            c.result_suffix(),
-            "\n\n🪟 Action opened new window(s): Finder."
-        );
+        assert_eq!(fronted.after(sent()).notes, [seen.to_string()]);
     }
 
     #[test]
@@ -1184,7 +916,7 @@ mod tests {
         });
         assert!(started.elapsed() < Duration::from_millis(25));
         assert!(!changes.needs_restore());
-        assert_eq!(changes.result_suffix(), "");
+        assert!(changes.seen().is_empty());
     }
 
     #[test]
@@ -1244,7 +976,7 @@ mod tests {
     }
 
     /// The tail state is process-wide; tests that touch it run one at a time.
-    static TAIL_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static TAIL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[tokio::test]
     async fn quiet_actions_compare_once_and_detach_without_waiting() {
@@ -1331,7 +1063,11 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "returned after {elapsed:?}"
         );
-        assert_eq!(changes.result_suffix(), DEFERRED_NOTE);
+        let seen = Seen {
+            deferred: true,
+            ..Seen::default()
+        };
+        assert_eq!(changes.seen(), seen);
         assert!(KEY_FOCUS.has_detached());
         desktop().publish(opened);
         assert_eq!(
@@ -1347,7 +1083,7 @@ mod tests {
     /// focus-steal lease are still running (trycua/cua#4771).
     #[test]
     fn the_desktop_lane_is_free_while_the_detached_watch_runs() {
-        use cua_driver_core::tool::DesktopCall;
+        use cua_driver_core::lanes::DesktopCall;
         let _serial = lock(&TAIL_TEST_LOCK);
         KEY_FOCUS.end_detached();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1432,10 +1168,11 @@ mod tests {
         let second = next.detect_bounded_with(timeout_from(Some("0")), || {
             panic!("a zero timeout must not observe the host")
         });
-        assert_eq!(
-            second.result_suffix(),
-            "\n\n🪟 New window(s) observed since the previous action: App (\"Save\")."
-        );
+        let earlier = Seen {
+            earlier_opened: vec![("App".into(), "Save".into())],
+            ..Seen::default()
+        };
+        assert_eq!(second.seen(), earlier);
         assert!(!second.needs_restore());
         assert!(desktop()
             .change_since(desktop().snapshot().epoch, Instant::now(), 7)
@@ -1683,7 +1420,6 @@ mod tests {
         let make_snap = |has_baseline: bool| {
             let mut s = snapshot_with_plan(MacReport::Sample, Some(7));
             s.event_driven = true;
-            s.has_baseline = has_baseline;
             if has_baseline {
                 s.window_ids.insert(1);
             }
@@ -1696,12 +1432,11 @@ mod tests {
         // Cold epoch cache captures once to establish the pre-action set;
         // subsequent baselines without a cached on-screen list reuse it with
         // zero full scans and resolve `previous` via targeted `describe`.
-        let known_cache = KnownWindowsCache::default();
         let mut cold_cache = OnScreenWindows::default();
         let mut cold = make_snap(false);
         let mut cold_captures = 0usize;
         cold.populate_baseline_with(
-            (&state, Some(&known_cache)),
+            &state,
             false,
             None,
             &mut cold_cache,
@@ -1712,13 +1447,12 @@ mod tests {
             |_| panic!("cold capture resolves previous from full scan"),
         );
         assert_eq!(cold_captures, 1);
-        assert!(cold.has_baseline);
 
         let mut cache = OnScreenWindows::default();
         let mut s = make_snap(false);
         let mut described = 0usize;
         s.populate_baseline_with(
-            (&state, Some(&known_cache)),
+            &state,
             false,
             Some(Window { pid: 7, id: 2 }),
             &mut cache,
@@ -1729,15 +1463,14 @@ mod tests {
             },
         );
         assert_eq!(described, 1);
-        assert!(!s.has_baseline);
-        assert_eq!(s.known_window_ids, Some(HashSet::from([1])));
+        assert_eq!(s.window_ids, HashSet::from([1]));
         assert_eq!(s.earlier.len(), 1);
         assert_eq!(s.earlier[0].window_id, 2);
         assert!(cache.as_deref().is_none());
 
         // Quiet action performs zero full scans, zero frontmost reads, zero describes.
         let quiet = make_snap(false).report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || panic!("quiet event-driven sample must not scan all windows"),
@@ -1751,7 +1484,7 @@ mod tests {
         state.publish(Event::Focus(Window { pid: 8, id: 0 }));
         let mut front_reads = 0usize;
         let focus_only = make_snap(false).report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || panic!("focus-only change must not scan all windows"),
@@ -1773,7 +1506,7 @@ mod tests {
         close_snap.start_windows_epoch = before_close.windows_epoch;
         close_snap.start_focus_epoch = before_close.focus_epoch;
         let closed = close_snap.report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || panic!("close-only without baseline must not scan all windows"),
@@ -1796,7 +1529,7 @@ mod tests {
         open_snap.start_focus_epoch = before_open.focus_epoch;
         let mut describe_ids = Vec::new();
         let opened = open_snap.report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || panic!("open event without baseline must use targeted describe"),
@@ -1824,7 +1557,7 @@ mod tests {
         with_base.start_windows_epoch = before_open.windows_epoch;
         with_base.start_focus_epoch = before_open.focus_epoch;
         let diffed = with_base.report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || panic!("open event with baseline and complete journal must use targeted describe"),
@@ -1852,10 +1585,9 @@ mod tests {
         let daemon_pid = std::process::id() as i32;
         let state = DesktopState::default();
         state.publish(Event::Connected);
-        let known_cache = KnownWindowsCache::default();
 
         let seed = state.snapshot();
-        known_cache.record_if_unchanged(&state, seed.windows_epoch, &HashSet::from([1, 99]));
+        state.list(seed.windows_epoch, [1, 99]);
 
         let make_warm_snap = |snap_state: cua_driver_core::desktop_state::DesktopSnapshot| {
             let mut s = snapshot_with_plan(MacReport::Sample, Some(7));
@@ -1865,23 +1597,22 @@ mod tests {
             s.start_focus_epoch = snap_state.focus_epoch;
             let mut on_screen = OnScreenWindows::default();
             s.populate_baseline_with(
-                (&state, Some(&known_cache)),
+                &state,
                 false,
                 None,
                 &mut on_screen,
-                || panic!("warm known-windows cache must not scan"),
+                || panic!("a warm list must not scan"),
                 |_| panic!("no previous open to describe"),
             );
-            assert!(!s.has_baseline);
             s
         };
 
-        // 1. AXSheetCreated -> Event::WindowList with has_baseline == false.
+        // 1. AXSheetCreated -> Event::WindowList with no list of its own.
         let s_sheet = make_warm_snap(state.snapshot());
         state.publish(Event::WindowList);
         let mut sheet_scans = 0usize;
         let sheet_changes = s_sheet.report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || {
@@ -1904,13 +1635,13 @@ mod tests {
         assert_eq!(sheet_changes.new_windows[0].window_id, 2);
         assert!(!sheet_changes.foreground_changed);
 
-        // 2. Zero-id Modal with has_baseline == false (also verifies known_cache
+        // 2. Zero-id Modal with no list of its own (also verifies the list
         //    was refreshed to {1, 2, 99} by the WindowList scan above).
         let s_modal = make_warm_snap(state.snapshot());
         state.publish(Event::Modal(Window { pid: 7, id: 0 }));
         let mut modal_scans = 0usize;
         let modal_changes = s_modal.report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || {
@@ -1932,18 +1663,18 @@ mod tests {
         assert_eq!(modal_changes.new_windows.len(), 1);
         assert_eq!(modal_changes.new_windows[0].window_id, 3);
 
-        // 3. Incremental Open/Close between actions updates known_cache without scanning.
+        // 3. Incremental Open/Close between actions updates the list without scanning.
         state.publish(Event::Open(Window { pid: 7, id: 4 }));
         state.publish(Event::Close(Window { pid: 7, id: 3 }));
         let s_disc = make_warm_snap(state.snapshot());
-        assert_eq!(s_disc.known_window_ids, Some(HashSet::from([1, 2, 4, 99])));
+        assert_eq!(s_disc.window_ids, HashSet::from([1, 2, 4, 99]));
 
-        // 4. Event::Disconnected with has_baseline == false reports new windows
-        //    and foreground change, and clears the cached window-id set.
+        // 4. Event::Disconnected with no list of its own reports new windows
+        //    and foreground change, and clears the list.
         state.publish(Event::Disconnected);
         let mut disc_scans = 0usize;
         let disc_changes = s_disc.report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::from_secs(1),
             MacReport::Sample,
             || {
@@ -1968,9 +1699,7 @@ mod tests {
         assert!(disc_changes.foreground_changed);
         state.publish(Event::Connected);
         let reconnected = state.snapshot();
-        assert!(known_cache
-            .ids_at(&state, reconnected.epoch, reconnected.windows_epoch)
-            .is_none());
+        assert!(state.listed(reconnected.windows_epoch).is_none());
     }
 
     #[test]
@@ -2060,7 +1789,6 @@ mod tests {
         let make = |has_baseline: bool, snap: cua_driver_core::desktop_state::DesktopSnapshot| {
             let mut s = snapshot_with_plan(MacReport::Sample, Some(7));
             s.event_driven = true;
-            s.has_baseline = has_baseline;
             if has_baseline {
                 s.window_ids.insert(1);
             }
@@ -2080,7 +1808,7 @@ mod tests {
 
         // Baseline-bearing `report_with_overlay` skips full `CGWindowList` scan.
         let reported = make(true, base).report_with_overlay(
-            (&state, None),
+            &state,
             Duration::ZERO,
             MacReport::Sample,
             || panic!("overlay-only events must not trigger full window scan"),
@@ -2100,7 +1828,7 @@ mod tests {
         state.publish(Event::Open(Window { pid: 7, id: 88 }));
         let mut described = Vec::new();
         let mixed = make(false, before_mixed).report_with_overlay(
-            (&state, None),
+            &state,
             Duration::ZERO,
             MacReport::Sample,
             || panic!("mixed incremental open must not run full scan"),
@@ -2131,12 +1859,10 @@ mod tests {
 
         let state = DesktopState::default();
         state.publish(Event::Connected);
-        let known_cache = KnownWindowsCache::default();
 
         let make_base = |snap: cua_driver_core::desktop_state::DesktopSnapshot| {
             let mut s = snapshot_with_plan(MacReport::Sample, Some(7));
             s.event_driven = true;
-            s.has_baseline = true;
             s.window_ids = HashSet::from([1, 2]);
             s.timeout = Duration::ZERO;
             s.start_epoch = snap.epoch;
@@ -2156,7 +1882,7 @@ mod tests {
         assert!(!inline.needs_restore());
 
         let reported = make_base(before_close).report_with(
-            (&state, Some(&known_cache)),
+            &state,
             Duration::ZERO,
             MacReport::Sample,
             || panic!("close-only event must not run full scan"),
@@ -2188,7 +1914,7 @@ mod tests {
             );
             let mut observed = 0usize;
             let changes = make_base(before).report_with(
-                (&state, Some(&known_cache)),
+                &state,
                 Duration::ZERO,
                 MacReport::Sample,
                 || {

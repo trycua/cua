@@ -7,7 +7,7 @@
 use super::{DEFAULT_TIMEOUT_S, E2b, ENVD_VERSION, TemplateTarget};
 use crate::auth::KeyEntry;
 use crate::backend::{BackendError, CreateSpec, Source};
-use crate::state::{OnTimeout, Record, now_ms};
+use crate::state::{Claim, OnTimeout, Record, deadline_in, now_ms};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, RawQuery, State};
@@ -26,10 +26,19 @@ pub fn routes(e2b: Arc<E2b>) -> Router {
         .route("/sandboxes/{id}/refreshes", post(refresh))
         .route("/sandboxes/{id}/connect", post(connect))
         .route("/v2/sandboxes/{id}/connect", post(connect))
-        .route("/sandboxes/{id}/pause", post(pause))
+        .route(
+            "/sandboxes/{id}/pause",
+            post(|e, id, h, b| crate::detached(pause(e, id, h, b))),
+        )
         .route("/sandboxes/{id}/resume", post(resume))
-        .route("/sandboxes/{id}/snapshots", post(snapshot))
-        .route("/sandboxes/{id}/fork", post(fork))
+        .route(
+            "/sandboxes/{id}/snapshots",
+            post(|e, id, h, b| crate::detached(snapshot(e, id, h, b))),
+        )
+        .route(
+            "/sandboxes/{id}/fork",
+            post(|e, id, h, b| crate::detached(fork(e, id, h, b))),
+        )
         .route("/sandboxes/{id}/metrics", get(metrics))
         .route("/snapshots", get(list_snapshots))
         .route(
@@ -359,7 +368,10 @@ fn validate_create(b: &Value, schema: &str) -> Option<String> {
 
 /// The outbound policy of a `network` object (`allowOut`, `denyOut`), and
 /// the `network` JSON `get_info` shows for it.
-fn network_policy(n: &Value, no_internet: bool) -> Result<(super::egress::Policy, Value), String> {
+pub(super) fn network_policy(
+    n: &Value,
+    no_internet: bool,
+) -> Result<(super::egress::Policy, Value), String> {
     let list = |k: &str| -> Vec<String> {
         n.get(k)
             .and_then(Value::as_array)
@@ -422,6 +434,12 @@ fn unsupported_create_fields(b: &Value) -> Option<String> {
     None
 }
 
+/// Whether `key` may start from, list or delete the checkpoint `name`: not
+/// the gateway's own bases, nor what another key made.
+async fn may_use(e: &E2b, key: &KeyEntry, name: &str) -> bool {
+    !super::golden::is_golden(name) && e.store.may_use_snapshot(name, &key.id()).await
+}
+
 /// Resolves `templateID` to a backend source.
 async fn resolve_template(
     e: &E2b,
@@ -452,10 +470,11 @@ async fn resolve_template(
         .strip_prefix(&format!("{}/", namespace(key)))
         .unwrap_or(template);
     match e.backend.checkpoints(&who).await {
-        Ok(cps) if cps.iter().any(|c| c.name == template) => {
-            return Ok(Source::Checkpoint(template.to_string()));
+        Ok(cps) => {
+            if cps.iter().any(|c| c.name == template) && may_use(e, key, template).await {
+                return Ok(Source::Checkpoint(template.to_string()));
+            }
         }
-        Ok(_) => {}
         Err(err) => return Err(backend_error(err)),
     }
     if template.contains('/') {
@@ -673,7 +692,7 @@ async fn start_sandbox_as(
         access_token: crate::auth::new_token(),
         traffic_token: (!n.public_traffic).then(crate::auth::new_token),
         started_at_ms: now,
-        end_at_ms: Some(now + n.timeout_ms),
+        end_at_ms: Some(deadline_in(n.timeout_ms)),
         on_timeout: n.on_timeout,
         delete_after_pause_ms: None,
         hard_end_at_ms: None,
@@ -686,6 +705,7 @@ async fn start_sandbox_as(
         held_checkpoint: n.held_checkpoint,
         extra: {
             let mut x = Map::new();
+            x.insert("timeout_ms".into(), n.timeout_ms.into());
             if n.internet_set {
                 x.insert("internet_set".into(), Value::Bool(true));
             }
@@ -907,6 +927,21 @@ async fn kill(
     }
 }
 
+/// Changes the record of a sandbox that runs; `false` when it is gone or
+/// paused. A paused one has no lifetime: a deadline set on it would have the
+/// reaper delete what its owner put aside.
+async fn update_running(e: &E2b, id: &str, f: impl FnOnce(&mut Record)) -> bool {
+    e.store
+        .update(id, |r| {
+            if !r.paused {
+                f(r);
+            }
+            !r.paused
+        })
+        .await
+        .unwrap_or(false)
+}
+
 /// `POST /sandboxes/{id}/timeout` `{timeout}`: the lifetime from now.
 async fn set_timeout(
     State(e): State<Arc<E2b>>,
@@ -926,8 +961,14 @@ async fn set_timeout(
         Err(r) => return r,
     };
     let ms = timeout_ms(&b, "timeout");
-    let at = now_ms() + ms;
-    e.store.update(&id, |r| r.end_at_ms = Some(at)).await;
+    let at = deadline_in(ms);
+    let set = |r: &mut Record| {
+        r.end_at_ms = Some(at);
+        r.extra.insert("timeout_ms".into(), ms.into());
+    };
+    if !update_running(&e, &id, set).await {
+        return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
+    }
     // `timeout=0` ends the sandbox now: a killing sandbox is gone before
     // this answers, so `is_running()` right after is false (the reaper alone
     // left a window of a few hundred ms).
@@ -940,6 +981,10 @@ async fn set_timeout(
         e.kill(&id).await;
     }
     no_content()
+}
+
+fn extend(r: &mut Record, at: u64) {
+    r.end_at_ms = Some(r.end_at_ms.unwrap_or(0).max(at));
 }
 
 /// `POST /sandboxes/{id}/refreshes` `{duration}`: extends the lifetime.
@@ -960,12 +1005,10 @@ async fn refresh(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let at = now_ms() + timeout_ms(&b, "duration");
-    e.store
-        .update(&id, |r| {
-            r.end_at_ms = Some(r.end_at_ms.unwrap_or(0).max(at))
-        })
-        .await;
+    let at = deadline_in(timeout_ms(&b, "duration"));
+    if !update_running(&e, &id, |r| extend(r, at)).await {
+        return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
+    }
     no_content()
 }
 
@@ -989,34 +1032,32 @@ async fn connect(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let at = now_ms() + timeout_ms(&b, "timeout");
-    if r.paused {
-        // `connect(on_resume="reboot")` (`memory: false`): come back from
-        // the kept disk, not the kept memory.
-        if b.get("memory").and_then(Value::as_bool) == Some(false) {
-            e.store
-                .update(&id, |r| {
-                    r.extra.insert("reboot_on_resume".into(), Value::Bool(true));
-                })
-                .await;
+    let at = deadline_in(timeout_ms(&b, "timeout"));
+    if !r.paused {
+        if e.check_gone(&r).await {
+            return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
         }
-        let r = e.store.get(&id).await.unwrap_or(r);
-        if let Err(err) = e.resume(&r).await {
-            return backend_error(err);
+        if update_running(&e, &id, |r| extend(r, at)).await {
+            return json_response(StatusCode::OK, sandbox_json(&e, &r));
         }
-        e.store.update(&id, |r| r.end_at_ms = Some(at)).await;
-        let r = e.store.get(&id).await.unwrap_or(r);
-        return json_response(StatusCode::CREATED, sandbox_json(&e, &r));
+        // Its lifetime ended a moment ago: resumed below when it was paused.
     }
-    if e.check_gone(&r).await {
-        return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
+    // `connect(on_resume="reboot")` (`memory: false`): come back from
+    // the kept disk, not the kept memory.
+    if b.get("memory").and_then(Value::as_bool) == Some(false) {
+        e.store
+            .update(&id, |r| {
+                r.extra.insert("reboot_on_resume".into(), Value::Bool(true));
+            })
+            .await;
     }
-    e.store
-        .update(&id, |r| {
-            r.end_at_ms = Some(r.end_at_ms.unwrap_or(0).max(at))
-        })
-        .await;
-    json_response(StatusCode::OK, sandbox_json(&e, &r))
+    let r = e.store.get(&id).await.unwrap_or(r);
+    if let Err(err) = e.resume(&r).await {
+        return backend_error(err);
+    }
+    e.store.update(&id, |r| r.end_at_ms = Some(at)).await;
+    let r = e.store.get(&id).await.unwrap_or(r);
+    json_response(StatusCode::CREATED, sandbox_json(&e, &r))
 }
 
 /// `POST /sandboxes/{id}/pause` `{memory}`: suspend (RAM kept unless `memory`
@@ -1093,7 +1134,7 @@ async fn resume(
     if let Err(err) = e.resume(&r).await {
         return backend_error(err);
     }
-    let at = now_ms() + timeout_ms(&b, "timeout");
+    let at = deadline_in(timeout_ms(&b, "timeout"));
     let auto_pause = b.get("autoPause").and_then(Value::as_bool);
     e.store
         .update(&id, |r| {
@@ -1139,16 +1180,29 @@ async fn snapshot(
         .filter(|n| !n.is_empty())
         .map(|n| n.rsplit('/').next().unwrap_or(n).to_string());
     let name = given.clone().unwrap_or_else(new_id);
+    // A name is one checkpoint for every key of this machine: saving to it
+    // again would replace the other's.
+    let claim = match e.store.claim_snapshot(&name, &key.id()).await {
+        Some(c) if !super::golden::is_golden(&name) => c,
+        _ => {
+            return api_error(
+                StatusCode::CONFLICT,
+                format!("the snapshot name '{name}' is taken"),
+            );
+        }
+    };
     if let Err(err) = e
         .backend
         .checkpoint(&r.identity(), &r.cua_name, &name)
         .await
     {
+        if claim == Claim::New {
+            e.store.forget_snapshot(&name).await;
+        }
         return backend_error(err);
     }
-    if b.get("memory").and_then(Value::as_bool) == Some(false) {
-        e.store.mark_fs_only(&name).await;
-    }
+    let fs_only = b.get("memory").and_then(Value::as_bool) == Some(false);
+    e.store.set_fs_only(&name, fs_only).await;
     let names = match &given {
         Some(n) => vec![format!("{}/{n}", namespace(&key))],
         None => {
@@ -1198,7 +1252,7 @@ async fn list_snapshots(
     };
     let mut items = Vec::new();
     for cp in cps {
-        if e.store.is_held(&cp.name).await || super::golden::is_golden(&cp.name) {
+        if e.store.is_held(&cp.name).await || !may_use(&e, &key, &cp.name).await {
             continue;
         }
         if source.as_ref().is_some_and(|s| *s != cp.source) {
@@ -1219,11 +1273,10 @@ fn paginate(items: Vec<Value>, limit: Option<usize>, next: Option<&str>) -> Resp
     let limit = limit.filter(|l| *l > 0).unwrap_or(100);
     let page: Vec<Value> = items.iter().skip(start).take(limit).cloned().collect();
     let mut resp = json_response(StatusCode::OK, Value::Array(page));
-    if start + limit < items.len() {
-        resp.headers_mut().insert(
-            "x-next-token",
-            (start + limit).to_string().parse().expect("header"),
-        );
+    let next = start.saturating_add(limit);
+    if next < items.len() {
+        resp.headers_mut()
+            .insert("x-next-token", http::HeaderValue::from(next));
     }
     resp
 }
@@ -1248,6 +1301,10 @@ async fn delete_template(
             format!("'{id}' is a template alias from templates.json; edit that file to remove it"),
         );
     }
+    let id = id.rsplit('/').next().unwrap_or(&id).to_string();
+    if !may_use(&e, &key, &id).await {
+        return api_error(StatusCode::NOT_FOUND, format!("snapshot '{id}' not found"));
+    }
     if e.store.is_held(&id).await {
         return api_error(
             StatusCode::CONFLICT,
@@ -1258,7 +1315,6 @@ async fn delete_template(
         daemon: key.daemon.clone(),
         token: key.token.clone(),
     };
-    let id = id.rsplit('/').next().unwrap_or(&id).to_string();
     match e.backend.delete_checkpoint(&who, &id).await {
         Ok(true) => {
             e.store.forget_snapshot(&id).await;
@@ -1296,10 +1352,29 @@ async fn fork(
         .unwrap_or(1)
         .clamp(1, 100) as usize;
     let cp = format!("fork-{id}-{}", &crate::auth::new_token()[..8]);
-    if let Err(err) = e.backend.checkpoint(&r.identity(), &r.cua_name, &cp).await {
-        return backend_error(err);
+    e.store.hold_checkpoint(&cp, &key.id()).await;
+    let out = fork_from(&e, &key, &r, &cp, count, timeout_ms(&b, "timeout")).await;
+    // Each fork that runs holds it too.
+    if e.store.release_checkpoint(&cp).await {
+        crate::state::delete_checkpoint(&e.store, e.backend.as_ref(), &r.identity(), &cp).await;
     }
-    let timeout = timeout_ms(&b, "timeout");
+    match out {
+        Ok(v) => json_response(StatusCode::CREATED, Value::Array(v)),
+        Err(err) => backend_error(err),
+    }
+}
+
+/// Takes the checkpoint `cp` of `r` and starts `count` sandboxes from it;
+/// the answer's entry for each.
+async fn fork_from(
+    e: &Arc<E2b>,
+    key: &KeyEntry,
+    r: &Record,
+    cp: &str,
+    count: usize,
+    timeout: u64,
+) -> Result<Vec<Value>, BackendError> {
+    e.backend.checkpoint(&r.identity(), &r.cua_name, cp).await?;
     let tasks = (0..count).map(|_| {
         let n = NewSandbox {
             template_id: r.template_id.clone(),
@@ -1322,7 +1397,7 @@ async fn fork(
                 .map(|n| (super::egress::Policy::default(), n.clone())),
             alias: r.alias.clone(),
             internet_set: r.extra.get("internet_set").is_some(),
-            source: Source::Checkpoint(cp.clone()),
+            source: Source::Checkpoint(cp.to_string()),
             timeout_ms: timeout,
             metadata: r.metadata.clone(),
             env_vars: r.env_vars.clone(),
@@ -1330,7 +1405,7 @@ async fn fork(
             on_timeout: r.on_timeout,
             auto_resume: r.auto_resume,
             public_traffic: r.traffic_token.is_none(),
-            held_checkpoint: Some(cp.clone()),
+            held_checkpoint: Some(cp.to_string()),
             place: placement_from_metadata(&r.metadata),
         };
         let e = e.clone();
@@ -1339,13 +1414,9 @@ async fn fork(
     });
     let results = futures_util::future::join_all(tasks).await;
     let mut out = Vec::new();
-    let mut any = false;
     for res in results {
         match res {
-            Ok(fr) => {
-                any = true;
-                out.push(json!({"sandbox": sandbox_json(&e, &fr)}));
-            }
+            Ok(fr) => out.push(json!({"sandbox": sandbox_json(e, &fr)})),
             Err(err) => {
                 let status = match err {
                     BackendError::NotFound(_) => 404,
@@ -1356,10 +1427,7 @@ async fn fork(
             }
         }
     }
-    if !any {
-        let _ = e.backend.delete_checkpoint(&r.identity(), &cp).await;
-    }
-    json_response(StatusCode::CREATED, Value::Array(out))
+    Ok(out)
 }
 
 /// `GET /sandboxes/{id}/metrics`: one sample from the guest.
@@ -1403,7 +1471,9 @@ fn metric_json(m: &cua_spacesd_client::pb::MetricsResponse) -> Value {
     let ts_ms = m
         .sampled_at
         .as_ref()
-        .map(|t| (t.seconds.max(0) as u64) * 1000 + (t.nanos.max(0) as u64) / 1_000_000)
+        .map(|t| {
+            (t.seconds.max(0) as u64).saturating_mul(1000) + (t.nanos.max(0) as u64) / 1_000_000
+        })
         .unwrap_or_else(now_ms);
     json!({
         "timestamp": rfc3339(ts_ms),

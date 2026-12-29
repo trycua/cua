@@ -144,7 +144,8 @@ final class StreamRowsModel: ObservableObject {
     }
 
     static func remote(_ w: StreamWindow) -> AppRemoteWindow {
-        func px(_ v: CGFloat) -> UInt32? { v > 0 ? UInt32(v.rounded()) : nil }
+        // The Space's own numbers: one no pixel count can hold is no size, not a crash.
+        func px(_ v: CGFloat) -> UInt32? { UInt32(exactly: v.rounded()).flatMap { $0 > 0 ? $0 : nil } }
         return AppRemoteWindow(
             id: w.id, appName: w.app, title: w.title, visible: true, appId: w.appID,
             targetEpoch: w.epoch, widthPx: px(w.surfaceSize.width), heightPx: px(w.surfaceSize.height),

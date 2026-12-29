@@ -8,12 +8,12 @@ use super::*;
 use crate::capture::rgba_frame;
 use crate::input::Request;
 use crate::routes::Outcome;
-use crate::wayland::compositor::{Body, Bounds, Focused, Listing, WaylandCompositor};
+use crate::wayland::compositor::{Bounds, Focused, Listing, WaylandCompositor};
 use crate::wayland::gate::{AimedPoint, InputGate, PointerTarget};
 use crate::wayland::keyboard_route::{Keyboard, KeyboardVia};
 use crate::wayland::text_keys::{chord_keysym, key_to_keysym, partition_modifiers};
 use crate::wayland::windows::{apply_pid_filter, window_info};
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 
 pub(in crate::wayland) struct Adapter;
 
@@ -84,25 +84,22 @@ impl WaylandCompositor for Adapter {
         here(|| activate(req, id, pid))
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         here(|| {
-            crate::interaction::transaction(
-                req,
-                &mut ipc().for_input(req),
+            crate::interaction::take_focus(
+                ipc().for_input(req),
                 |ipc| save_focus(ipc, target.pid, target.id),
                 |ipc, saved| match saved {
                     Some(saved) => focus_saved(ipc, saved, FOCUS_CONFIRM_TIMEOUT),
                     None => activate(req, target.id, Some(target.pid)),
                 },
-                body,
                 restore_saved,
             )
-            .map(|()| Focused::Ran)
+            .map(Focused::Held)
         })
     }
 
@@ -110,20 +107,12 @@ impl WaylandCompositor for Adapter {
         Some(keyboard_focus().ok()? == Some(id))
     }
 
-    fn refusal_suggestion(&self, detail: &str) -> Option<&'static str> {
-        refusal_suggestion(detail)
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
+        here(|| window_capture(id, pid))
     }
 
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
-        here(|| window_capture(id, pid).map(CapturedImage::Rgba))
-    }
-
-    fn capture_display(&self) -> Outcome<CapturedImage> {
-        here(|| {
-            Ok(CapturedImage::Rgba(rgba_frame(
-                display_capture(None)?.pixels,
-            )))
-        })
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
+        here(|| Ok(rgba_frame(display_capture(None)?.pixels)))
     }
 
     fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
@@ -136,7 +125,7 @@ impl WaylandCompositor for Adapter {
         desktop_snapshot()
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, serde_json::Value)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<Monitor>)> {
         screen_report()
     }
 

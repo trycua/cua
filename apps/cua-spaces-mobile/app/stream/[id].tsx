@@ -2,20 +2,16 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useState } from "react";
 
-import { ensureUnlocked, needsUnlock, useLock, VIEWER_FRESH_MS } from "../../src/auth/lock";
 import { Gated } from "../../src/features/auth/Gated";
-import { LockScreen } from "../../src/features/auth/LockScreen";
 import { StreamView } from "../../src/features/stream/StreamView";
-import { useBackend, useSpaceList } from "../../src/state/backend";
-import { usePrefs } from "../../src/state/prefs";
+import { useDesktopControl } from "../../src/features/stream/useDesktopControl";
+import { useSpaceList } from "../../src/state/backend";
 
 function Stream({ id }: { id: string }) {
   const router = useRouter();
-  const backend = useBackend();
   const { list } = useSpaceList();
-  const [controlled, setControlled] = useState(false);
+  const { controlled, toggle } = useDesktopControl(id);
   const scene = list?.spaces.find((s) => s.id === id)?.scene ?? "blank";
   return (
     <StreamView
@@ -23,34 +19,18 @@ function Stream({ id }: { id: string }) {
       scene={scene}
       mode="full"
       controlled={controlled}
-      onClose={() => router.back()}
-      onToggleControl={async (on) => {
-        // Taking control of a desktop needs an unlock no older than five minutes.
-        if (on && !(await ensureUnlocked("Take control of this computer", usePrefs.getState().requireUnlock && !backend.capabilities.sample))) return;
-        setControlled(on);
-        await backend.takeControl(id, on).catch(() => setControlled(!on));
-      }}
+      // Opened from a link there is no screen behind this one.
+      onClose={() => (router.canGoBack() ? router.back() : router.replace("/"))}
+      onToggleControl={toggle}
     />
   );
-}
-
-/** The desktop of a computer needs an unlock no older than five minutes. */
-function Fresh({ children }: { children: React.ReactNode }) {
-  const backend = useBackend();
-  const required = usePrefs((p) => p.requireUnlock) && !backend.capabilities.sample;
-  const unlockedAt = useLock((s) => s.unlockedAt);
-  if (needsUnlock({ required, unlockedAt, now: Date.now(), maxAgeMs: VIEWER_FRESH_MS }))
-    return <LockScreen title="Unlock to see this desktop" reason="Open the desktop of a computer" />;
-  return <>{children}</>;
 }
 
 export default function StreamRoute() {
   const { id } = useLocalSearchParams<{ id: string }>();
   return (
     <Gated>
-      <Fresh>
-        <Stream id={id} />
-      </Fresh>
+      <Stream id={id} />
     </Gated>
   );
 }

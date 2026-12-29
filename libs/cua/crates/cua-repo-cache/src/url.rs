@@ -33,22 +33,10 @@ pub fn parse(raw: &str) -> Result<RepoUrl, Unsupported> {
         return Err(Unsupported);
     }
     let u = url::Url::parse(raw).map_err(|_| Unsupported)?;
-    if u.scheme() != "https"
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || u.port().is_some_and(|p| p != 443)
-    {
+    if u.query().is_some() || u.fragment().is_some() {
         return Err(Unsupported);
     }
-    let host = match u.host() {
-        Some(url::Host::Domain(d)) => d.to_ascii_lowercase(),
-        _ => return Err(Unsupported),
-    };
-    if !host.contains('.') || host == "localhost" || host.ends_with(".local") {
-        return Err(Unsupported);
-    }
+    let host = plain_https_host(&u).ok_or(Unsupported)?;
     let mut path = u.path().trim_end_matches('/').to_string();
     if let Some(p) = path.strip_suffix(".git") {
         path = p.trim_end_matches('/').to_string();
@@ -67,6 +55,32 @@ pub fn parse(raw: &str) -> Result<RepoUrl, Unsupported> {
     let url = format!("https://{host}{path}");
     let key = hex::encode(&Sha256::digest(url.as_bytes())[..8]);
     Ok(RepoUrl { url, key, host })
+}
+
+/// The host of `u` when it is `https` on the default port, with no
+/// credentials in it and a host name that can be a public one.
+fn plain_https_host(u: &url::Url) -> Option<String> {
+    if u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.port().is_some_and(|p| p != 443)
+    {
+        return None;
+    }
+    let Some(url::Host::Domain(host)) = u.host() else {
+        return None;
+    };
+    let host = host.to_ascii_lowercase();
+    let named = host.contains('.') && host != "localhost" && !host.ends_with(".local");
+    named.then_some(host)
+}
+
+/// The URL to use for a redirect to `target`, when a repository may come
+/// from there: the rules for the host are those of the URL a clone names.
+pub async fn public_redirect(target: &str) -> Option<String> {
+    let u = url::Url::parse(target).ok()?;
+    let host = plain_https_host(&u)?;
+    host_is_public(&host).await.then(|| u.to_string())
 }
 
 /// The repositories a command line clones: every `https://` word of a text
@@ -132,16 +146,15 @@ fn v6_is_public(ip: Ipv6Addr) -> bool {
         return v4_is_public(v4);
     }
     let s = ip.segments();
-    !(ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Unique local fc00::/7, link-local fe80::/10, documentation 2001:db8::/32.
-        || (s[0] & 0xfe00) == 0xfc00
-        || (s[0] & 0xffc0) == 0xfe80
-        || (s[0] == 0x2001 && s[1] == 0x0db8)
-        // NAT64 and 6to4 can wrap a private v4 address.
-        || (s[0] == 0x0064 && s[1] == 0xff9b)
-        || s[0] == 0x2002)
+    // Only 2000::/3 is global unicast. Everything else is local, reserved or
+    // wraps a v4 address that may be private (`::a.b.c.d`, `::ffff:0:a.b.c.d`,
+    // NAT64). In it, Teredo and the other protocol blocks (2001::/23) and 6to4
+    // (2002::/16) wrap one too, and 2001:db8::/32 and 3fff::/20 are
+    // documentation.
+    (s[0] & 0xe000) == 0x2000
+        && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+        && s[0] != 0x2002
+        && !(s[0] == 0x3fff && s[1] < 0x1000)
 }
 
 /// Whether every address `host` resolves to is public: the daemon never
@@ -243,10 +256,27 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            // Other ways to write a private v4 address in v6.
+            "::10.0.0.1",
+            "::ffff:0:10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "2002:a00:1::1",
+            "2001:0:a00:1::1",
+            // Site-local, discard-only, multicast and documentation.
+            "fec0::1",
+            "100::1",
+            "ff02::1",
+            "2001:db8::1",
+            "3fff::1",
         ] {
             assert!(!ip_is_public(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["140.82.112.3", "8.8.8.8", "2606:50c0:8000::154"] {
+        for ip in [
+            "140.82.112.3",
+            "8.8.8.8",
+            "2606:50c0:8000::154",
+            "2001:4860::8888",
+        ] {
             assert!(ip_is_public(ip.parse().unwrap()), "{ip}");
         }
     }

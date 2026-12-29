@@ -172,7 +172,9 @@ jobs:
         os: ${{ fromJSON(needs.changes.outputs.legs_discovery) }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       # Warm the non-certifying driver checks on each OS. The release
       # gate still builds the shipping profile on main and on tags.
       - uses: ./.github/actions/rust-cache
@@ -181,7 +183,7 @@ jobs:
           shared-key: cua-driver-fast
           fast-link: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -240,7 +242,9 @@ jobs:
         os: ${{ fromJSON(needs.changes.outputs.legs_parity) }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
@@ -322,7 +326,9 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
         with:
           install-deps: "false"
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
@@ -333,10 +339,10 @@ jobs:
           packages: >-
             clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev
             libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm

@@ -669,8 +669,8 @@ async fn an_account_being_erased_stays_out_of_the_mesh() {
     // Two erasures at once: the account stays out until both are done. Its
     // device and its machine are still known, as they are between the steps
     // of an erasure.
-    let first = relay.mesh().begin_erase(sub);
-    let second = relay.mesh().begin_erase(sub);
+    let first = relay.begin_erase(sub);
+    let second = relay.begin_erase(sub);
     let refused = Some(StatusCode::UNAUTHORIZED);
     let door = &relay;
     let connect = |headers: Headers| async move { challenged(door, headers).await.err() };
@@ -1113,7 +1113,98 @@ async fn the_phone_kill_switch_cuts_every_phone_and_no_computer() {
     desk_node.assert_in().await;
 }
 
+#[tokio::test]
+async fn another_machines_answer_does_not_use_up_a_pairing_request() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let relay = Relay::new(config(&issuer));
+    let mut asked = join(&relay, machine(ID, FIRST), NodeKind::Machine).await;
+    let mut other = join(&relay, machine(SPACE, SECOND), NodeKind::Machine).await;
+    let mut client = join(&relay, Vec::new(), NodeKind::Client).await;
+    let send = |msg: ClientMsg| Message::Text(serde_json::to_string(&msg).unwrap());
+    let request = ClientMsg::Pair {
+        machine_id: ID.into(),
+        ts: 0,
+        proof: String::new(),
+    };
+    client.socket.send(send(request)).await.unwrap();
+    let request_id = loop {
+        if let ServerMsg::PairRequest { request_id, .. } = next(&mut asked.socket).await.unwrap() {
+            break request_id;
+        }
+    };
+    let reply = |accept| ClientMsg::PairReply {
+        request_id: request_id.clone(),
+        accept,
+        reason: String::new(),
+    };
+    for accept in [false, true] {
+        other.socket.send(send(reply(accept))).await.unwrap();
+    }
+    other.assert_in().await;
+    assert_eq!(status(&relay).pairings, 0);
+    asked.socket.send(send(reply(true))).await.unwrap();
+    loop {
+        if let ServerMsg::PairResult { ok, machine_id, .. } =
+            next(&mut client.socket).await.unwrap()
+        {
+            assert!(ok);
+            assert_eq!(machine_id, ID);
+            break;
+        }
+    }
+    assert_eq!(status(&relay).pairings, 1);
+}
+
 // The relay's own limits.
+
+#[tokio::test]
+async fn an_account_looping_with_new_keys_stops_growing_the_registry() {
+    const LIMIT: usize = cua_relay::mesh::MAX_NEW_NODES_PER_WINDOW;
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::new(RelayConfig {
+        state_file: Some(dir.path().join("relay.json")),
+        ..config(&issuer)
+    });
+    cua_relay::mesh::spawn(&relay);
+    let ada = account(&issuer, "ada");
+    let first = SecretKey::generate();
+    let try_join = |key: SecretKey, who: Headers| {
+        let relay = relay.clone();
+        async move {
+            let join = challenged(&relay, who).await.unwrap();
+            join.hello(NodeKind::Client, &key).await.map(drop)
+        }
+    };
+    try_join(first.clone(), ada.clone()).await.unwrap();
+    let joins = (1..LIMIT).map(|_| try_join(SecretKey::generate(), ada.clone()));
+    for joined in futures_util::future::join_all(joins).await {
+        joined.unwrap();
+    }
+    eventually("they all left", || counts(&relay) == (LIMIT, 0)).await;
+    // Past the write that is due.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let file = dir.path().join("relay.mesh.json");
+    let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before = written();
+    for _ in 0..5 {
+        assert_eq!(
+            try_join(SecretKey::generate(), ada.clone()).await,
+            Err(closed(
+                proto::CLOSE_RATE_LIMITED,
+                "too many new mesh nodes: retry after 60 s"
+            ))
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(written(), before, "a refused join writes nothing");
+    assert_eq!(counts(&relay), (LIMIT, 0));
+    // A node it already has, and another account, still get in.
+    try_join(first, ada).await.unwrap();
+    try_join(SecretKey::generate(), account(&issuer, "bob"))
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 async fn clients_that_join_together_stay_within_the_unpaired_limit() {

@@ -27,6 +27,14 @@ pub fn temp_home() -> &'static std::path::Path {
     .path()
 }
 
+/// Records `name` as a VM this (temp) cua home created, as a start does: Cua
+/// touches no other VM in Lume.
+#[allow(dead_code)]
+pub fn own(name: &str) {
+    temp_home();
+    cua_vmm::lume::OwnedVms::default().mark(name, cua_vmm::lume::OwnedKind::Instance, None);
+}
+
 /// Custom handler for `POST /lume/vms` in [`FakeLume`].
 pub type CreateHandler = fn(&mut FakeLume, &str) -> (u16, Value);
 
@@ -41,6 +49,11 @@ pub struct FakeLume {
     pub hang_run: bool,
     /// `POST /lume/vms` never answers (a create a cancelled start cut off).
     pub hang_create: bool,
+    /// `DELETE /lume/vms/:name` returns HTTP 500 and keeps the VM.
+    pub fail_delete: bool,
+    /// Requests whose path ends with this are carried out, then answered only
+    /// after a while (a caller that stops waiting meanwhile).
+    pub slow: Option<&'static str>,
     /// Custom handler for `POST /lume/vms` (Linux VM creation).
     pub on_create: Option<CreateHandler>,
     /// Hook run after a `GET /lume/vms/:name` response is computed.
@@ -310,6 +323,19 @@ fn handle(st: &mut FakeLume, method: &str, path: &str, body: Value) -> (u16, Val
             vm["ipAddress"] = Value::Null;
             (202, json!({ "message": "stopping" }))
         }
+        ("POST", p) if p.ends_with("/rename") => {
+            let name = p
+                .trim_start_matches("/lume/vms/")
+                .trim_end_matches("/rename");
+            let Some(mut vm) = st.vms.remove(name) else {
+                return not_found(name);
+            };
+            vm["name"] = body["newName"].clone();
+            let new = body["newName"].as_str().unwrap().to_string();
+            st.vms.insert(new, vm);
+            (200, json!({}))
+        }
+        ("DELETE", _) if st.fail_delete => (500, json!({ "message": "lume error" })),
         ("DELETE", _) => match st.vms.remove(name) {
             Some(_) => (200, json!({})),
             None => not_found(name),
@@ -387,6 +413,10 @@ pub async fn serve(state: Arc<Mutex<FakeLume>>) -> String {
                     let _ = tokio::net::TcpStream::connect(addr).await;
                     return;
                 }
+                let slow = state.lock().unwrap().slow;
+                if slow.is_some_and(|s| path.ends_with(s)) {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
                 let resp = resp.to_string();
                 let out = format!(
                     "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
@@ -407,7 +437,6 @@ pub fn runtime(url: String) -> LumeRuntime {
         channel: cua_home::channel::CuaChannel::Stable,
         url,
         spawn_serve: false,
-        allow_install: false,
         root: home.join("lume-root"),
         ip_timeout: Duration::from_secs(10),
         pull_timeout: Duration::from_secs(10),

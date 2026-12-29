@@ -13,13 +13,22 @@ use std::time::Duration;
 #[cfg(unix)]
 use cua_media_protocol::WireHeader;
 #[cfg(unix)]
-use cua_media_transport::{read_packet, write_packet};
+use cua_media_transport::write_packet;
 #[cfg(unix)]
 use cua_spacesd_session::{Connection, OutboundPacket, ServerRuntime};
 
 /// Default TCP port of the cua-spacesd daemon ("cua": c=3, u=21, a=1).
 /// Used by `--listen` when no address is given and by the Linux default mode.
 pub const DEFAULT_PORT: u16 = 3211;
+
+#[cfg(any(unix, not(cua_headless)))]
+mod conn;
+mod private_file;
+#[cfg(all(test, unix, not(cua_headless)))]
+mod test_support;
+#[cfg(any(unix, not(cua_headless)))]
+pub use conn::accept_failed;
+pub use private_file::write_private_file;
 
 // The legacy daemon modes serve the desktop; the static headless build
 // (musl, see build.rs) has none of them.
@@ -63,7 +72,13 @@ pub async fn serve_unix(
     let listener = UnixListener::bind(socket_path)?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                conn::accept_failed("unix", &error).await;
+                continue;
+            }
+        };
         let connection = runtime.connect();
         tokio::spawn(async move {
             if let Err(error) = serve_connection(stream, connection).await {
@@ -78,16 +93,19 @@ async fn serve_connection(
     stream: tokio::net::UnixStream,
     mut connection: Connection,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = stream.into_split();
+    let mut packets = conn::PacketReader::spawn(reader);
     let outbound_ready = connection.outbound_ready();
     let mut deadline_tick = tokio::time::interval(Duration::from_millis(50));
     deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
-            packet = read_packet(&mut reader) => {
-                let Some((header, payload)) = packet? else {
-                    return Ok(());
+            event = packets.recv() => {
+                let (header, payload) = match event {
+                    conn::PacketEvent::Packet(header, payload) => (header, payload),
+                    conn::PacketEvent::Closed => return Ok(()),
+                    conn::PacketEvent::Error(error) => return Err(error.into()),
                 };
                 let WireHeader::Client(message) = header else {
                     return Err("client sent a non-client packet".into());
@@ -113,26 +131,21 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     for packet in packets {
-        match packet {
-            OutboundPacket::Control(message) => {
-                write_packet(writer, &WireHeader::Server(message), &[]).await?;
-            }
+        let (header, payload) = match packet {
+            OutboundPacket::Control(message) => (WireHeader::Server(message), Default::default()),
             OutboundPacket::Video {
                 descriptor,
                 payload,
-            } => {
-                write_packet(writer, &WireHeader::Video(descriptor), &payload).await?;
-            }
+            } => (WireHeader::Video(descriptor), payload),
             OutboundPacket::AppIcon {
                 descriptor,
                 payload,
-            } => {
-                write_packet(writer, &WireHeader::AppIcon(descriptor), &payload).await?;
-            }
+            } => (WireHeader::AppIcon(descriptor), payload),
             OutboundPacket::ClipboardFiles { message, payload } => {
-                write_packet(writer, &WireHeader::Server(message), &payload).await?;
+                (WireHeader::Server(message), payload)
             }
-        }
+        };
+        conn::send_within(payload.len(), write_packet(writer, &header, &payload)).await?;
     }
     Ok(())
 }
@@ -157,6 +170,8 @@ mod tests {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use tokio_tungstenite::tungstenite::http::HeaderValue;
     use tokio_tungstenite::tungstenite::Message;
+
+    use cua_media_transport::read_packet;
 
     use super::*;
 
@@ -359,6 +374,74 @@ mod tests {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         write_packet(stream, &WireHeader::Client(message), &[]).await?;
         Ok(())
+    }
+
+    async fn connect_unix(path: &Path) -> tokio::net::UnixStream {
+        for _ in 0..200 {
+            if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the daemon does not accept connections");
+    }
+
+    /// A request that arrives in pieces is one request, however long the
+    /// daemon's own timer runs in between.
+    #[tokio::test]
+    async fn a_request_split_by_a_pause_is_answered() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("s");
+        let server_path = path.clone();
+        let server = tokio::spawn(async move {
+            serve_unix(&server_path, fixture_runtime())
+                .await
+                .map_err(|error| error.to_string())
+        });
+        let mut stream = connect_unix(&path).await;
+        let hello = WireHeader::Client(ClientMessage::Hello(Hello::default()));
+        let packet = cua_media_transport::encode_packet(&hello, &[]).unwrap();
+        let (first, rest) = packet.split_at(packet.len() / 2);
+        use tokio::io::AsyncWriteExt as _;
+        stream.write_all(first).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stream.write_all(rest).await.unwrap();
+        assert!(matches!(
+            receive(&mut stream).await.unwrap().0,
+            WireHeader::Server(ServerMessage::Hello(_))
+        ));
+        server.abort();
+    }
+
+    #[cfg(not(cua_headless))]
+    #[tokio::test]
+    async fn the_unix_listener_outlives_running_out_of_descriptors() {
+        if !test_support::in_own_process(
+            "tests::the_unix_listener_outlives_running_out_of_descriptors",
+        ) {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("s");
+        let server_path = path.clone();
+        tokio::spawn(async move {
+            serve_unix(&server_path, fixture_runtime())
+                .await
+                .map_err(|error| error.to_string())
+        });
+        drop(connect_unix(&path).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut taken = test_support::take_all_descriptors();
+        taken.pop();
+        let refused = tokio::net::UnixStream::connect(&path).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(taken);
+        drop(refused);
+        let mut stream = connect_unix(&path).await;
+        send(&mut stream, ClientMessage::Hello(Hello::default()))
+            .await
+            .unwrap();
+        assert!(receive(&mut stream).await.is_ok());
     }
 
     async fn receive(

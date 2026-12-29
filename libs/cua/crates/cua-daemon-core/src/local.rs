@@ -103,6 +103,39 @@ async fn delete_from(name: &str, answers: Vec<BackendAnswer>) -> RuntimeResult<(
     }
 }
 
+/// Deletes what create `create_id` made under `name`, on the backends in
+/// `answers` that have the name. [`DeleteOwned::NotFound`] only when every
+/// one answered and none has it: the caller then forgets the create, and
+/// nothing would ever delete what a backend that could not be asked holds.
+///
+/// [`DeleteOwned::NotFound`]: cua_sandbox_core::DeleteOwned::NotFound
+async fn delete_owned_from(
+    name: &str,
+    create_id: &str,
+    answers: Vec<BackendAnswer>,
+) -> RuntimeResult<cua_sandbox_core::DeleteOwned> {
+    use cua_sandbox_core::DeleteOwned;
+    let mut not_owned = false;
+    let mut failed = None;
+    for (_, status, rt) in answers {
+        match status {
+            Ok(()) => match rt.delete_if_owned(name, create_id).await {
+                Ok(DeleteOwned::Deleted) => return Ok(DeleteOwned::Deleted),
+                Ok(DeleteOwned::NotOwned) => not_owned = true,
+                Ok(DeleteOwned::NotFound) => {}
+                Err(e) => failed = Some(e),
+            },
+            Err(VmmError::NotFound(_)) => {}
+            Err(e) => failed = Some(e),
+        }
+    }
+    match failed {
+        _ if not_owned => Ok(DeleteOwned::NotOwned),
+        Some(e) => Err(rt_err(e)),
+        None => Ok(DeleteOwned::NotFound),
+    }
+}
+
 fn rt_err(e: VmmError) -> RuntimeError {
     match e {
         VmmError::NotFound(n) => RuntimeError::NotFound(n),
@@ -305,7 +338,8 @@ pub struct Resolved {
 /// resolver ([`cua_image::resolve`], see the module docs): the variant the
 /// backend runs, pinned by digest. A registry that does not know the ref
 /// (an image that only exists in the local engine) keeps the syntactic
-/// placement; a private registry that refuses our credentials is an error.
+/// placement; a private registry that refuses our credentials is an error,
+/// as is every such image with [`cua_image::RegistryCredentials::anonymous`].
 pub async fn resolve_placement(image: &str, os: &str) -> Result<Resolved> {
     resolve_placement_with(image, os, None).await
 }
@@ -433,10 +467,24 @@ async fn resolve_placement_inner(
     use cua_image::resolve::{Backend, Variant};
     let placement = place(image, os)?;
     let prefix = backend_prefix(image).map(|(p, _)| p);
-    let syntactic = |placement: Placement| Resolved {
-        placement,
-        arch: None,
-        image: None,
+    let anonymous = creds.is_some_and(cua_image::RegistryCredentials::is_anonymous);
+    // Read as the public reads it, an image is what its public registry
+    // says: never what this computer has under that name (its engine's own
+    // images, disks and local builds), and never read with its logins.
+    let not_public = |why: &str| {
+        Error::ProviderNotConfigured(format!(
+            "cannot use {image}: {why}. Only an image anyone can pull works here"
+        ))
+    };
+    let as_given = |placement: Placement, why: &str| {
+        if anonymous {
+            return Err(not_public(why));
+        }
+        Ok(Resolved {
+            placement,
+            arch: None,
+            image: None,
+        })
     };
     // A Windows image built on this computer (`windows:11`) has no registry
     // entry to read: it is a VM disk that carries cua-spacesd, so readiness
@@ -445,6 +493,9 @@ async fn resolve_placement_inner(
         && matches!(prefix, None | Some("vm"))
         && let Some(version) = cua_image::windows::build::local_build_target(reference)
     {
+        if anonymous {
+            return Err(not_public("it is built on this computer, not published"));
+        }
         // Always a VM, whatever the kind said by default: a Windows image is
         // never a container.
         let mut placement = placement.clone();
@@ -496,7 +547,7 @@ async fn resolve_placement_inner(
         (BackendKind::Container, ImageSource::Oci { reference }, None) => {
             (reference.clone(), Backend::Local)
         }
-        _ => return Ok(syntactic(placement)),
+        _ => return as_given(placement, "it is not a registry image"),
     };
     let host = cua_vmm::Arch::host();
     let found = match cua_image::resolve::resolve_with_credentials(
@@ -545,7 +596,7 @@ async fn resolve_placement_inner(
                 // Not a variant we know (a cua QEMU disk artifact, ...), or
                 // the caller named the backend: keep it as given.
                 tracing::debug!(reference, %reason, "image variant unknown; using the image as given");
-                return Ok(syntactic(placement));
+                return as_given(placement, &reason);
             }
             return Err(Error::Unsupported(format!("{reference}: {reason}")));
         }
@@ -558,6 +609,9 @@ async fn resolve_placement_inner(
             let host = cua_image::registry::parse_ref(&reference)
                 .map(|r| r.resolve_registry().to_string())
                 .unwrap_or_default();
+            if anonymous {
+                return Err(not_public(&e.to_string()));
+            }
             let hub = host.is_empty()
                 || host.contains("docker.io")
                 || host.starts_with("localhost")
@@ -565,11 +619,12 @@ async fn resolve_placement_inner(
             if !hub && matches!(e, cua_image::ImageError::Unauthorized(_)) {
                 return Err(Error::ProviderNotConfigured(format!(
                     "cannot read {reference}: {e}. Log in to {host} (`docker login`, or for ECR \
-                     `aws ecr get-login-password | docker login`), or set CUA_REGISTRY_USERNAME/PASSWORD"
+                     `aws ecr get-login-password | docker login`), or set CUA_REGISTRY_USERNAME, \
+                     CUA_REGISTRY_PASSWORD and CUA_REGISTRY_HOST={host}"
                 )));
             }
             tracing::debug!(reference, error = %e, "registry resolution failed; using the image string as given");
-            return Ok(syntactic(placement));
+            return as_given(placement, &e.to_string());
         }
     };
     let arch = found
@@ -1259,10 +1314,10 @@ impl VmmLocal {
             return None;
         }
         let root = cua_sandbox_core::repo_cache::current().mount_source()?;
-        // The built-in runtime's VM shares only cua's job directories (the
-        // cache lives in one), and not before it booted sharing them.
+        // The built-in runtime's VM shares the cache read-only, from its
+        // first boot under a version that does.
         if let Ok(Engine::Builtin(_)) = self.engine().await
-            && !(managed::is_shared(&root) && (!managed::running() || managed::shares_job_dirs()))
+            && !(managed::is_shared(&root) && (!managed::running() || managed::shares_now(&root)))
         {
             return None;
         }
@@ -1482,23 +1537,37 @@ impl VmmLocal {
     }
 
     /// Asks every backend for `name` at once (a slow engine does not hold up
-    /// the others), in [`Self::backends`] order.
-    async fn probe_backends(&self, name: &str) -> Vec<BackendAnswer> {
+    /// the others), in [`Self::backends`] order. An engine that is installed
+    /// but can't be connected to (Docker is stopped, say) may own `name`, so
+    /// unless another engine has it, that is an error and not "not found".
+    async fn probe_backends(&self, name: &str) -> RuntimeResult<Vec<BackendAnswer>> {
         let asks = Self::backends().into_iter().map(|kind| async move {
-            let rt = self.runtime(kind).await.ok()?;
+            let rt = match self.runtime(kind).await {
+                Ok(rt) => rt,
+                // Not installed: it holds nothing.
+                Err(VmmError::Missing { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
             let status = rt.status(name).await.map(|_| ());
-            Some((kind, status, rt))
+            Ok(Some((kind, status, rt)))
         });
-        futures_util::future::join_all(asks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+        let mut answers: Vec<BackendAnswer> = Vec::new();
+        let mut unreachable = None;
+        for asked in futures_util::future::join_all(asks).await {
+            match asked {
+                Ok(answer) => answers.extend(answer),
+                Err(e) => unreachable = unreachable.or(Some(e)),
+            }
+        }
+        match unreachable {
+            Some(e) if !answers.iter().any(|(_, status, _)| status.is_ok()) => Err(rt_err(e)),
+            _ => Ok(answers),
+        }
     }
 
     /// The backend that owns `name`.
     async fn owner(&self, name: &str) -> RuntimeResult<(BackendKind, Arc<dyn VmmRuntime>)> {
-        pick_owner(name, self.probe_backends(name).await)
+        pick_owner(name, self.probe_backends(name).await?)
     }
 }
 
@@ -2579,6 +2648,115 @@ impl VmmLocal {
     }
 }
 
+/// What starting a fork asks its engine for.
+fn fork_start_spec(spec: &LocalStartSpec) -> StartSpec {
+    let mut s = StartSpec::new(&spec.name, ImageSource::Existing)
+        .cpus(spec.cpus.max(1))
+        .memory_mb(spec.memory_mb.max(256))
+        .ready_timeout(spec.ready_timeout);
+    for p in &spec.ports {
+        s = s.port(*p);
+    }
+    for pr in &spec.probes {
+        s = s.probe(match &pr.http_path {
+            Some(path) => cua_vmm::Probe::http(pr.port, path.clone()),
+            None => cua_vmm::Probe::tcp(pr.port),
+        });
+    }
+    s.env = spec.env.clone();
+    s.forkable = spec.forkable;
+    s.keep_files = spec.keep_files;
+    s.restrict_network = spec.restrict_network;
+    s.egress = spec.egress.clone();
+    s.network = spec.network.clone();
+    s
+}
+
+/// Refuses to start a fork on Lume without network settings: Lume does not
+/// copy its source's, so it would start with the default ones.
+fn check_fork_network(kind: BackendKind, spec: &LocalStartSpec) -> RuntimeResult<()> {
+    if kind == BackendKind::Lume && spec.network.is_none() {
+        return Err(RuntimeError::Other(format!(
+            "the network settings of {}'s source are not known, so the fork is not started: it \
+             could be less protected than its source",
+            spec.name
+        )));
+    }
+    Ok(())
+}
+
+/// Where Lume keeps the gateway sockets of the VM in `vm_dir` (cua-vmm's
+/// `lume::gateway_run_dir`).
+fn lume_gateway_run_dir(vm_dir: &std::path::Path) -> std::path::PathBuf {
+    use sha2::Digest as _;
+    let h = sha2::Sha256::digest(vm_dir.display().to_string().as_bytes());
+    let hex: String = h.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    std::env::temp_dir().join(format!("cua-lgw-{hex}"))
+}
+
+/// Whether the Lume VM in `dir` was started unprotected by a Cua that
+/// recorded only protected networks: it published ports (`ports.json`) and
+/// nothing a gateway leaves behind is there. A path that cannot be looked at
+/// counts as there.
+fn lume_unprotected_before_records(dir: &std::path::Path) -> bool {
+    let absent = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    std::fs::read(dir.join("ports.json"))
+        .is_ok_and(|b| serde_json::from_slice::<Vec<u16>>(&b).is_ok())
+        && absent(&lume_gateway_run_dir(dir))
+        && LUME_GATEWAY_FILES.iter().all(|f| absent(&dir.join(f)))
+}
+
+/// What a Lume VM's gateway leaves in the VM's folder.
+const LUME_GATEWAY_FILES: [&str; 10] = [
+    "gateway.json",
+    "gateway.pid",
+    "gateway.sock",
+    "gateway.log",
+    cua_vmm::netgw::CONFIG_FILE,
+    cua_vmm::netgw::RULES_FILE,
+    cua_vmm::netgw::EVENTS_FILE,
+    cua_vmm::netgw::PID_FILE,
+    cua_vmm::netgw::LOG_FILE,
+    cua_vmm::tree::PEERS_FILE,
+];
+
+/// The settings Lume VM `name` runs with (`<root>/<name>/network.json`). A
+/// VM without them ran unprotected only when its files say so
+/// ([`lume_unprotected_before_records`]); otherwise, and when they cannot be
+/// read, an error.
+fn lume_kept_network(
+    root: &std::path::Path,
+    name: &str,
+) -> RuntimeResult<cua_vmm::network::NetworkSettings> {
+    use cua_vmm::network::{NetworkPreset, NetworkSettings};
+    // It names a folder under `root`, never one elsewhere.
+    cua_vmm::validate_name(name).map_err(rt_err)?;
+    let dir = root.join(name);
+    let unreadable = |e: String| {
+        RuntimeError::Other(format!(
+            "the network settings of {name} cannot be read ({e})"
+        ))
+    };
+    let bytes = match std::fs::read(dir.join("network.json")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if lume_unprotected_before_records(&dir) {
+                return Ok(NetworkSettings::preset(NetworkPreset::Unprotected));
+            }
+            return Err(RuntimeError::Other(format!(
+                "the network settings of {name} are missing, so it is not copied: the copy could \
+                 be less protected. Set them again with `cua network set {name} --network \
+                 internet` (or the network it should have)"
+            )));
+        }
+        Err(e) => return Err(unreadable(e.to_string())),
+    };
+    let v = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    cua_sandbox_core::state::parse_network_settings(&v).map_err(unreadable)
+}
+
 #[async_trait]
 impl LocalRuntime for VmmLocal {
     fn backend(&self) -> String {
@@ -2907,6 +3085,23 @@ impl LocalRuntime for VmmLocal {
         rt.set_network(name, settings).await.map_err(rt_err)
     }
 
+    /// Lume clones a VM without its network settings; the other engines
+    /// copy theirs to a fork.
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        if Self::backend_of(runtime_type) != Some(BackendKind::Lume) {
+            return Ok(None);
+        }
+        lume_kept_network(&cua_vmm::lume::LumeConfig::default().root, name).map(Some)
+    }
+
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        Self::backend_of(runtime_type) != Some(BackendKind::Lume)
+    }
+
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
         let (_, rt) = self.owner(name).await?;
         rt.suspend(name).await.map_err(rt_err)
@@ -3006,6 +3201,24 @@ impl LocalRuntime for VmmLocal {
         rt.fork(source, new_name).await.map_err(rt_err)
     }
 
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        let rt = match runtime_type {
+            Some(t) => {
+                let kind = Self::backend_of(t).ok_or_else(|| {
+                    RuntimeError::Other(format!("no local engine runs {t:?} sandboxes"))
+                })?;
+                self.runtime(kind).await.map_err(rt_err)?
+            }
+            None => self.owner(source).await?.1,
+        };
+        rt.fork_apart(source, new_name).await.map_err(rt_err)
+    }
+
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         let kind = Self::backend_of(runtime_type).ok_or_else(|| {
             RuntimeError::Other(format!("no local engine runs {runtime_type:?} sandboxes"))
@@ -3064,23 +3277,8 @@ impl LocalRuntime for VmmLocal {
             Some(kind) => self.runtime(kind).await.map_err(rt_err)?,
             None => self.owner(&spec.name).await?.1,
         };
-        let mut s = StartSpec::new(&spec.name, ImageSource::Existing)
-            .cpus(spec.cpus.max(1))
-            .memory_mb(spec.memory_mb.max(256))
-            .ready_timeout(spec.ready_timeout);
-        for p in &spec.ports {
-            s = s.port(*p);
-        }
-        for pr in &spec.probes {
-            s = s.probe(match &pr.http_path {
-                Some(path) => cua_vmm::Probe::http(pr.port, path.clone()),
-                None => cua_vmm::Probe::tcp(pr.port),
-            });
-        }
-        s.env = spec.env.clone();
-        s.forkable = spec.forkable;
-        s.keep_files = spec.keep_files;
-        let inst = rt.start(&s).await.map_err(rt_err)?;
+        check_fork_network(rt.kind(), spec)?;
+        let inst = rt.start(&fork_start_spec(spec)).await.map_err(rt_err)?;
         Ok(LocalInstance {
             backend: runtime_label(&inst),
             name: inst.name,
@@ -3221,7 +3419,7 @@ impl LocalRuntime for VmmLocal {
     }
 
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
-        delete_from(name, self.probe_backends(name).await).await
+        delete_from(name, self.probe_backends(name).await?).await
     }
 
     async fn delete_if_owned(
@@ -3229,38 +3427,7 @@ impl LocalRuntime for VmmLocal {
         name: &str,
         create_id: &str,
     ) -> RuntimeResult<cua_sandbox_core::DeleteOwned> {
-        use cua_sandbox_core::DeleteOwned;
-        let asks = Self::backends().into_iter().map(|kind| async move {
-            let rt = self.runtime(kind).await.ok()?;
-            // Check status first so stopped engines (Lume, built-in Linux VM,
-            // Apple Containerization) are not started just to answer NotFound.
-            match rt.status(name).await {
-                Ok(_) => Some(rt.delete_if_owned(name, create_id).await.map_err(rt_err)),
-                Err(VmmError::NotFound(_)) => None,
-                Err(_) => None,
-            }
-        });
-        let mut saw_not_owned = false;
-        let mut last_err = None;
-        for res in futures_util::future::join_all(asks)
-            .await
-            .into_iter()
-            .flatten()
-        {
-            match res {
-                Ok(DeleteOwned::Deleted) => return Ok(DeleteOwned::Deleted),
-                Ok(DeleteOwned::NotOwned) => saw_not_owned = true,
-                Ok(DeleteOwned::NotFound) => {}
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if saw_not_owned {
-            Ok(DeleteOwned::NotOwned)
-        } else if let Some(e) = last_err {
-            Err(e)
-        } else {
-            Ok(DeleteOwned::NotFound)
-        }
+        delete_owned_from(name, create_id, self.probe_backends(name).await?).await
     }
 
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
@@ -4792,6 +4959,38 @@ mod tests {
         assert!(orphan_down.exists());
     }
 
+    /// An engine that could not be asked may have what a failed create made:
+    /// "not found" would drop the create's lease, and nothing would ever
+    /// delete the instance.
+    #[tokio::test]
+    async fn a_failed_creates_instance_is_not_gone_while_an_engine_does_not_answer() {
+        let rt: Arc<dyn VmmRuntime> = Arc::new(QemuRuntime::new(QemuConfig {
+            root: tempfile::tempdir().unwrap().path().join("qemu"),
+            ..Default::default()
+        }));
+        let gone = || Err(VmmError::NotFound("box".into()));
+        let down = || Err(VmmError::other("the engine does not answer"));
+        for answers in [
+            vec![
+                (BackendKind::Container, down(), rt.clone()),
+                (BackendKind::Qemu, gone(), rt.clone()),
+            ],
+            vec![
+                (BackendKind::Qemu, gone(), rt.clone()),
+                (BackendKind::Container, down(), rt.clone()),
+            ],
+        ] {
+            let e = delete_owned_from("box", "c1", answers).await.unwrap_err();
+            assert!(e.to_string().contains("does not answer"), "{e}");
+        }
+        assert_eq!(
+            delete_owned_from("box", "c1", vec![(BackendKind::Qemu, gone(), rt)])
+                .await
+                .unwrap(),
+            cua_sandbox_core::DeleteOwned::NotFound
+        );
+    }
+
     /// A start the backend refuses outright (Lume's argument check, or an
     /// image pinned to a digest its tag no longer names) reaches the caller
     /// as an invalid argument, which `on=auto` does not take elsewhere. An
@@ -4848,6 +5047,167 @@ mod tests {
         };
         assert!(m.contains("try again"), "{m}");
         assert_eq!(code(unpinned), tonic::Code::Aborted);
+    }
+
+    /// An engine that does not copy its network settings to a fork (Lume)
+    /// takes them from the start spec: without them it would start `none`
+    /// as `internet`.
+    #[test]
+    fn a_fork_starts_with_the_network_settings_it_is_given() {
+        use cua_vmm::egress::EgressPolicy;
+        use cua_vmm::network::{NetworkPreset, NetworkSettings, spec_settings};
+        let deny = EgressPolicy {
+            deny: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        for settings in [
+            NetworkSettings::none(),
+            NetworkSettings::internet(),
+            NetworkSettings {
+                preset: NetworkPreset::Custom,
+                custom: deny.clone(),
+                ..Default::default()
+            },
+        ] {
+            let mut o = cua_sandbox_core::CreateOptions::new(
+                cua_sandbox_core::ProviderKind::Local,
+                "macos",
+            );
+            o.network_settings = Some(settings.clone());
+            o.egress = settings.custom.clone();
+            let spec = cua_sandbox_core::Sandboxes::local_start_spec(&o, "f", None);
+            let s = fork_start_spec(&spec);
+            assert_eq!(spec_settings(&s), settings);
+            assert_eq!(s.egress, settings.custom);
+            assert_eq!(s.restrict_network, settings.preset == NetworkPreset::None);
+        }
+    }
+
+    #[test]
+    fn a_lume_vms_kept_network_settings_are_read_or_refused() {
+        use cua_vmm::network::NetworkSettings;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("network.json");
+        std::fs::write(&file, serde_json::to_vec(&NetworkSettings::none()).unwrap()).unwrap();
+        assert_eq!(
+            lume_kept_network(root.path(), "vm").unwrap(),
+            NetworkSettings::none()
+        );
+        // Never the default (`internet`) for a file that does not say.
+        for bad in ["{}", "", "{\"preset\":\"no\"}"] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(lume_kept_network(root.path(), "vm").is_err(), "{bad:?}");
+        }
+    }
+
+    /// A stopped Lume VM from before every network was recorded: unprotected
+    /// only when its files prove it.
+    #[test]
+    fn a_lume_vm_without_network_settings_is_unprotected_only_when_its_files_say_so() {
+        use cua_vmm::network::{NetworkPreset, NetworkSettings};
+        let root = tempfile::tempdir().unwrap();
+        let refused = |why: &str| {
+            let e = lume_kept_network(root.path(), "vm").unwrap_err();
+            assert!(e.to_string().contains("are missing"), "{why}: {e}");
+        };
+        refused("no folder");
+        let dir = root.path().join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        refused("no ports");
+        let ports = dir.join("ports.json");
+        for bad in ["", "[3211", "{}"] {
+            std::fs::write(&ports, bad).unwrap();
+            refused(bad);
+        }
+        std::fs::write(&ports, "[3211]").unwrap();
+        let open = NetworkSettings::preset(NetworkPreset::Unprotected);
+        assert_eq!(lume_kept_network(root.path(), "vm").unwrap(), open);
+        for trace in LUME_GATEWAY_FILES {
+            std::fs::write(dir.join(trace), "").unwrap();
+            refused(trace);
+            std::fs::remove_file(dir.join(trace)).unwrap();
+        }
+        let run = lume_gateway_run_dir(&dir);
+        std::fs::create_dir(&run).unwrap();
+        let e = lume_kept_network(root.path(), "vm");
+        std::fs::remove_dir(&run).unwrap();
+        assert!(e.is_err(), "gateway socket folder");
+        assert_eq!(lume_kept_network(root.path(), "vm").unwrap(), open);
+    }
+
+    #[test]
+    fn a_lume_vm_name_never_leaves_its_folder() {
+        use cua_vmm::network::NetworkSettings;
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path().join("root");
+        std::fs::create_dir_all(root.join("vm")).unwrap();
+        let kept = serde_json::to_vec(&NetworkSettings::internet()).unwrap();
+        for dir in [top.path(), &root, &root.join("vm")] {
+            std::fs::write(dir.join("network.json"), &kept).unwrap();
+        }
+        assert!(lume_kept_network(&root, "vm").is_ok());
+        let absolute = root.join("vm").display().to_string();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../root/vm",
+            "vm/",
+            "vm/.",
+            "vm\\x",
+            "vm\0",
+            "v m",
+            &absolute,
+        ] {
+            let e = lume_kept_network(&root, bad).unwrap_err();
+            assert!(e.to_string().contains("sandbox name"), "{bad:?}: {e}");
+        }
+    }
+
+    /// A container engine that is stopped may hold the Space: a delete says so
+    /// instead of "not found", which would drop the record of a container that
+    /// is still there.
+    #[tokio::test]
+    async fn a_stopped_container_engine_is_not_an_answer() {
+        use cua_sandbox_core::LocalRuntime;
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = if cfg!(windows) {
+            "npipe:////./pipe/cua-test-no-engine".to_string()
+        } else {
+            format!("unix://{}", dir.path().join("none.sock").display())
+        };
+        let local = VmmLocal::new(ContainerConfig {
+            endpoint: Some(endpoint),
+            ..Default::default()
+        });
+        let name = "space-test-stopped-engine";
+        for e in [
+            local.delete(name).await.unwrap_err(),
+            local.endpoints(name).await.unwrap_err(),
+        ] {
+            assert!(!matches!(e, RuntimeError::NotFound(_)), "{e}");
+            assert!(e.to_string().contains("container engine"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lume_fork_without_network_settings_is_not_started() {
+        let o =
+            cua_sandbox_core::CreateOptions::new(cua_sandbox_core::ProviderKind::Local, "macos");
+        let mut spec = cua_sandbox_core::Sandboxes::local_start_spec(&o, "f", None);
+        assert!(check_fork_network(BackendKind::Lume, &spec).is_ok());
+        spec.network = None;
+        assert!(check_fork_network(BackendKind::Qemu, &spec).is_ok());
+        assert!(check_fork_network(BackendKind::Lume, &spec).is_err());
+        let local = VmmLocal::default();
+        assert!(local.copies_network_to_forks("qemu"));
+        if cfg!(target_os = "macos") {
+            assert!(!local.copies_network_to_forks("lume"));
+            let e = local.start_fork("lume", &spec).await.unwrap_err();
+            assert!(e.to_string().contains("not known"), "{e}");
+        }
     }
 
     #[test]
@@ -5194,6 +5554,53 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(lume_only_vm.unwrap().placement.backend, BackendKind::Lume);
+    }
+
+    /// An anonymous placement is what a public registry says, or nothing:
+    /// where the owner's create would use the name as given (an image only
+    /// the engine has, a disk, a local build), it is refused.
+    #[tokio::test]
+    async fn an_anonymous_placement_never_falls_back_to_this_computer() {
+        use cua_sandbox_core::placement::{Kind, Runtime};
+        let _turn = FAKE_REGISTRY.lock().await;
+        let host = cua_vmm::Arch::host().oci();
+        let mut reg = cua_image::testing::FakeRegistry::default();
+        let digest = reg.index("ghcr.io/acme/app:1", &[host], false, None);
+        reg.refuse
+            .insert("ghcr.io/acme/private:1".into(), "unauthorized");
+        reg.refuse
+            .insert("docker.io/library/myapp:latest".into(), "unauthorized");
+        cua_image::resolve::set_source(Some(std::sync::Arc::new(reg)));
+        let anonymous = cua_image::RegistryCredentials::anonymous();
+        let place = |image: &'static str, anonymously: bool| {
+            let creds = anonymously.then(|| anonymous.clone());
+            async move {
+                resolve_placement_for(image, "linux", Kind::Auto, &Runtime::Auto, creds.as_ref())
+                    .await
+            }
+        };
+        let public = place("ghcr.io/acme/app:1", true).await;
+        let owners = place("myapp:latest", false).await;
+        let mut refused = Vec::new();
+        for image in [
+            "myapp:latest",
+            "ghcr.io/acme/none:1",
+            "ghcr.io/acme/private:1",
+            "ghcr.io/trycua/windows:11",
+            "/disks/owner.qcow2",
+        ] {
+            refused.push((image, place(image, true).await));
+        }
+        cua_image::resolve::set_source(None);
+
+        assert_eq!(
+            public.unwrap().placement.image,
+            ImageSource::oci(format!("ghcr.io/acme/app@{digest}"))
+        );
+        assert!(owners.unwrap().image.is_none(), "the owner's own image");
+        for (image, got) in refused {
+            assert!(got.is_err(), "{image}: {got:?}");
+        }
     }
 
     /// A digest-only Lume reference is refused at placement, and a create

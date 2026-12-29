@@ -365,7 +365,9 @@ fn site_key(provider: &str, site: &str) -> String {
     format!("{provider}|{site}")
 }
 
-fn files_key(provider: &str) -> String {
+/// The key of an app's files: no site can have it (one named `files` would
+/// share `<app>|files`, and one tick would stand for both).
+pub(super) fn files_key(provider: &str) -> String {
     format!("{provider}|\u{1}files")
 }
 
@@ -378,32 +380,9 @@ fn site_of_item(i: &KvItem) -> String {
         .unwrap_or_default()
 }
 
-/// A conservative registrable domain for a cookie host, an origin or a host
-/// (the broker's grouping; see `cua_keyvault::record::site_of`).
-pub fn site_of(domain: &str) -> String {
-    const MULTI: [&str; 10] = [
-        "co.uk", "org.uk", "gov.uk", "ac.uk", "co.jp", "com.au", "com.br", "co.nz", "co.in",
-        "com.cn",
-    ];
-    let d = domain.trim();
-    let d = d.split_once("://").map_or(d, |(_, r)| r);
-    let d = d.split(['/', '?', '#']).next().unwrap_or(d);
-    let d = d.rsplit_once('@').map_or(d, |(_, r)| r);
-    let d = match d.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => h,
-        _ => d,
-    };
-    let host = d.trim_start_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 || host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return host;
-    }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if MULTI.contains(&last_two.as_str()) {
-        return format!("{}.{last_two}", labels[labels.len() - 3]);
-    }
-    last_two
-}
+/// The site a cookie host, an origin or a host groups under, exactly as the
+/// broker groups it.
+pub use cua_home::site::site_of;
 
 /// The folder part of a file path ("Default" for `Default/Bookmarks`).
 fn folder_of(path: &str) -> String {
@@ -449,7 +428,7 @@ fn row(i: &KvItem, selected: bool, now: i64) -> VaultRow {
         symbol: kind.symbol().into(),
         title,
         subtitle,
-        updated: ago(now - i.updated_ms as i64),
+        updated: ago(now.saturating_sub(super::view::millis(i.updated_ms))),
         locked: !i.policy.unattended,
         lock_symbol: if i.policy.unattended {
             "lock.open"
@@ -667,7 +646,7 @@ pub fn view_on(
                         .map(|(kk, n)| kk.plural(*n))
                         .collect::<Vec<_>>()
                         .join(", "),
-                    updated: ago(now - newest(&its) as i64),
+                    updated: ago(now.saturating_sub(super::view::millis(newest(&its)))),
                     open: is_open,
                     rows: if is_open {
                         its.iter().map(|i| row(i, sel(i), now)).collect()
@@ -730,7 +709,7 @@ pub fn view_on(
                     if n == 1 { "" } else { "s" }
                 )
             },
-            updated: ago(now - newest(&group) as i64),
+            updated: ago(now.saturating_sub(super::view::millis(newest(&group)))),
             selected: tri(group.iter().filter(|i| sel(i)).count(), n),
             lock: lock_of(&group),
             open: open(&key),
@@ -870,7 +849,11 @@ pub fn vault_source(o: &KeyvaultOverview, provider_id: &str) -> KvVaultSource {
             .as_ref()
             .is_some_and(|s| s.features.iter().any(|f| f == "password_domains")),
         count: items.len() as u32,
-        newest_ms: items.iter().map(|i| i.updated_ms as i64).max().unwrap_or(0),
+        newest_ms: items
+            .iter()
+            .map(|i| super::view::millis(i.updated_ms))
+            .max()
+            .unwrap_or(0),
         ids: items.iter().map(|i| i.id.clone()).collect(),
     }
 }
@@ -1493,6 +1476,7 @@ mod tests {
         assert_eq!(site_of(".github.com"), "github.com");
         assert_eq!(site_of("https://gist.github.com:8443/x"), "github.com");
         assert_eq!(site_of("www.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_of("www.bank.com.mx"), "bank.com.mx");
         assert_eq!(site_of("localhost"), "localhost");
         assert_eq!(site_of("http://127.0.0.1:8000"), "127.0.0.1");
     }

@@ -272,6 +272,20 @@ async def test_get_host_is_sync_and_cached(backend):
     assert "://" not in host
 
 
+async def test_get_host_after_a_cold_boot_is_the_new_address(backend, monkeypatch):
+    sb = await _sandbox(backend)
+    m = backend.machines[sb.sandbox_id]
+
+    async def forward(port):  # a reboot ends the forwards, as in the real backend
+        return f"127.0.0.1:{40000 + port + m.reboots}"
+
+    monkeypatch.setattr(m, "forward", forward)
+    assert sb.get_host(8080) == "127.0.0.1:48080"
+    await sb.pause()
+    await sb.connect(on_resume="reboot")
+    assert sb.get_host(8080) == "127.0.0.1:48081"
+
+
 async def test_kill_deletes_once(backend):
     sb = await _sandbox(backend)
     assert await sb.kill(request_timeout=120) is True
@@ -602,6 +616,19 @@ async def test_fork_a_running_sandbox(backend):
     assert len(got) == 2 and all(isinstance(r, Exception) for r in got)
 
 
+async def test_a_fork_is_recorded_with_the_network_limits_it_has(backend):
+    sb = await _sandbox(backend, network={"deny_out": ["0.0.0.0/0"], "allow_out": ["1.1.1.1"]})
+    [fork] = await sb.fork()
+    held = await fork.get_info()
+    # another process only has the record
+    listed = await AsyncSandbox.get_info(fork.sandbox_id)
+    again = await (await AsyncSandbox.connect(fork.sandbox_id)).get_info()
+    assert held.allow_internet_access is False
+    for info in (listed, again):
+        assert info.allow_internet_access is False
+        assert info.network == held.network and info.network
+
+
 async def test_list_order(backend):
     a, b = await _sandbox(backend), await _sandbox(backend)
     for i, sb in enumerate((a, b)):
@@ -738,12 +765,12 @@ def test_git_status_parsing():
     from e2b.sandbox_async.git import parse_status
 
     st = parse_status(
-        "## main...origin/main [ahead 2, behind 1]\n"
-        " M changed.py\n"
-        "A  added.py\n"
-        "R  old.py -> new.py\n"
-        "UU both.py\n"
-        "?? new.txt\n"
+        "## main...origin/main [ahead 2, behind 1]\0"
+        " M changed.py\0"
+        "A  added.py\0"
+        "R  new.py\0old.py\0"
+        "UU both.py\0"
+        "?? new.txt\0"
     )
     assert (st.current_branch, st.upstream, st.ahead, st.behind, st.detached) == (
         "main",
@@ -757,9 +784,9 @@ def test_git_status_parsing():
     assert by["added.py"].staged and by["new.py"].renamed_from == "old.py"
     assert by["both.py"].status == "conflict" and st.has_conflicts
     assert st.untracked_count == 1 and st.staged_count == 3
-    fresh = parse_status("## No commits yet on main\n?? a.txt\n")
+    fresh = parse_status("## No commits yet on main\0?? a.txt\0")
     assert fresh.current_branch == "main" and fresh.has_untracked
-    assert parse_status("## HEAD (no branch)\n").detached
+    assert parse_status("## HEAD (no branch)\0").detached
 
 
 async def test_git_runs_git_commands(backend):
@@ -902,8 +929,7 @@ async def test_mcp_starts_the_gateway_as_e2b_does_and_iam_is_refused(backend):
     sb = await _sandbox(backend, mcp={"github": {"x": 1}})
     m = backend.machines[sb.sandbox_id]
     started = [c for c in m.spawned if "mcp-gateway" in c["argv"][-1]][0]
-    assert started["user"] == "root" and started["env"]["GATEWAY_ACCESS_TOKEN"] == sb._mcp_token
-    assert started["argv"][-1].startswith("mcp-gateway --config ")
+    assert started["user"] == "root" and started["stdin"] is True
     assert sb.get_mcp_url().startswith("http://") and sb.get_mcp_url().endswith("/mcp")
     backend.permissive = False
     with pytest.raises(e2b.SandboxException, match="Failed to start MCP gateway"):

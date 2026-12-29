@@ -589,12 +589,13 @@ message ConnectSpaceResponse {
   // env passthrough base URL (speaks `cua.env.v1`, gRPC and gRPC-Web, and
   // relays the `/media` and `/tunnel` WebSockets).
   string env_url = 2;
-  // Bearer for `env_url` (the daemon's loopback token).
+  // Bearer for `env_url`: opens this env only, until the Space stops, is
+  // suspended or is deleted. Empty when `env_url` is.
   string token = 3;
   // `cua.env.v1.GetCapabilitiesResponse` of the Space, protobuf-encoded.
   bytes capabilities = 4;
-  // The Space's declared services through the daemon (same bearer as
-  // `env_url`). `env_url` is empty when the Space runs no cua-spacesd.
+  // The Space's declared services through the daemon, each with its own
+  // token. `env_url` is empty when the Space runs no cua-spacesd.
   repeated SpaceServiceEndpoint services = 5;
   // Which way the daemon's connection to the Space went when connecting,
   // as `GetSpaceRouteResponse.route` describes it.
@@ -649,6 +650,9 @@ message SpaceServiceEndpoint {
   string url = 2;
   // Its MCP endpoint path, for example "/mcp".
   string mcp_path = 3;
+  // Bearer for `url`: opens this service only, until the Space stops, is
+  // suspended or is deleted.
+  string token = 4;
 }
 
 // Request for `SpaceService.ListSpaceTools`.

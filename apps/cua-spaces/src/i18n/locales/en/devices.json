@@ -4,5 +4,6 @@
   "devices.section.title": "Devices",
   "devices.recent.not_yours_label": "Not one of your devices",
   "devices.enroll.code_label": "One-time code",
-  "devices.approve.passphrase_label": "Keyvault passphrase"
+  "devices.approve.passphrase_label": "Keyvault passphrase",
+  "devices.deny.failed": "Could not deny {name}: {error}"
 }

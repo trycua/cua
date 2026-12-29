@@ -96,7 +96,9 @@ impl Golden {
                 match shapes.get(&key).cloned() {
                     Some(Entry::Ready(cp)) => return Some(cp),
                     Some(Entry::Failed(at)) if at.elapsed() < COOLDOWN => return None,
-                    Some(Entry::Building(n)) => Some(n),
+                    // Listening from here on: the build may end once the
+                    // lock is gone.
+                    Some(Entry::Building(n)) => Some(n.notified_owned()),
                     other => {
                         let live = shapes
                             .values()
@@ -113,7 +115,7 @@ impl Golden {
             match notify {
                 Some(n) => {
                     // Waiting for another create's build; re-check after.
-                    let _ = tokio::time::timeout(Duration::from_secs(600), n.notified()).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(600), n).await;
                 }
                 None => return self.build(e, who, variant, p, key).await,
             }

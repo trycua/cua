@@ -394,23 +394,27 @@ impl OidcValidator {
             .find_map(|k| DecodingKey::from_jwk(k).ok())
     }
 
-    /// Validates an account token.
+    /// Validates an account token. A request handler asks
+    /// `Relay::account_for_token`, which also knows about erased accounts.
     pub async fn validate(&self, token: &str) -> Result<Identity, TokenError> {
         self.validate_inner(token)
             .await
-            .map_err(|(reason, message)| {
-                let facts = crate::auth_log::TokenFacts::from_token(
-                    token,
-                    reason,
-                    &self.config.issuer,
-                    &self.config.audiences,
-                );
-                TokenError {
-                    reason,
-                    message,
-                    facts,
-                }
-            })
+            .map_err(|(reason, message)| self.refusal(token, reason, message))
+    }
+
+    /// Why `token` is refused, with what is safe to log about it.
+    pub(crate) fn refusal(&self, token: &str, reason: Reason, message: String) -> TokenError {
+        let facts = crate::auth_log::TokenFacts::from_token(
+            token,
+            reason,
+            &self.config.issuer,
+            &self.config.audiences,
+        );
+        TokenError {
+            reason,
+            message,
+            facts,
+        }
     }
 
     async fn validate_inner(&self, token: &str) -> Result<Identity, (Reason, String)> {
@@ -564,7 +568,7 @@ pub mod testing {
         /// Issuer URL (`iss`).
         pub issuer: String,
         /// `auth_time` claims per subject (none by default).
-        auth_times: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+        auth_times: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
         /// `amr` claims per subject (none by default): set to prove MFA.
         amrs: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
         /// `acr` claims per subject (none by default).
@@ -599,18 +603,23 @@ pub mod testing {
         /// Tokens for `sub` carry `auth_time` = `at` (Unix seconds) from now
         /// on: a fresh interactive sign-in when `at` is recent.
         pub fn set_auth_time(&self, sub: &str, at: i64) {
+            self.set_auth_time_claim(sub, at.into());
+        }
+
+        /// [`Self::set_auth_time`] with any JSON, as an odd issuer might.
+        pub fn set_auth_time_claim(&self, sub: &str, claim: serde_json::Value) {
             self.auth_times
                 .lock()
                 .expect("auth times")
-                .insert(sub.to_owned(), at);
+                .insert(sub.to_owned(), claim);
         }
 
-        fn auth_time(&self, sub: &str) -> Option<i64> {
+        fn auth_time(&self, sub: &str) -> Option<serde_json::Value> {
             self.auth_times
                 .lock()
                 .expect("auth times")
                 .get(sub)
-                .copied()
+                .cloned()
         }
 
         /// Tokens for `sub` carry `amr` = `methods` from now on (e.g.
@@ -722,7 +731,7 @@ pub mod testing {
                 claims["nbf"] = (now + nbf).into();
             }
             if let Some(auth_time) = self.auth_time(sub) {
-                claims["auth_time"] = auth_time.into();
+                claims["auth_time"] = auth_time;
             }
             if let Some(amr) = self.amr(sub) {
                 claims["amr"] = amr.into();
@@ -808,6 +817,34 @@ mod tests {
             .validate(&issuer.token("u1", None, "cua-relay", 300))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_time_is_read_when_it_is_unix_seconds_and_never_refuses_a_token() {
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let v = OidcValidator::with_jwks(OidcConfig::new(issuer.issuer.clone()), issuer.jwks());
+        let read = |claim: Option<serde_json::Value>| {
+            if let Some(claim) = claim {
+                issuer.set_auth_time_claim("u1", claim);
+            }
+            let token = issuer.token("u1", None, "cua-relay", 300);
+            let v = &v;
+            async move { v.validate(&token).await }
+        };
+        assert_eq!(read(None).await.unwrap().auth_time, None);
+        let at = serde_json::json!(1_700_000_000u64);
+        assert_eq!(read(Some(at)).await.unwrap().auth_time, Some(1_700_000_000));
+        // Anything else is no sign-in time, so never a fresh one.
+        for odd in [
+            serde_json::Value::Null,
+            serde_json::json!("1700000000"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!(true),
+        ] {
+            let id = read(Some(odd.clone())).await.unwrap();
+            assert_eq!(id.auth_time, None, "{odd}");
+        }
     }
 
     #[tokio::test]

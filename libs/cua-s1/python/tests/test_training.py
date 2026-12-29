@@ -5,12 +5,13 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 from torch.utils.data import DataLoader
 
 TRAINING_ROOT = Path(__file__).resolve().parents[2] / "training"
 sys.path.insert(0, str(TRAINING_ROOT))
 
-from train import MetaDataset  # noqa: E402
+from train import MetaDataset, evaluate  # noqa: E402
 
 
 def _write_jsonl(path: Path, rows: list[dict | None]) -> None:
@@ -78,3 +79,21 @@ def test_meta_dataset_reports_original_line_number(tmp_path: Path):
 
     with pytest.raises(ValueError, match=r"invalid\.jsonl:3$"):
         MetaDataset(path)
+
+
+def test_evaluate_calibration_counts_fully_confident_rows(tmp_path: Path):
+    path = tmp_path / "choices.jsonl"
+    _write_jsonl(path, [{"context": "c", "options": ["click", "skip"], "label": 1}] * 4)
+
+    class AlwaysFirst(torch.nn.Module):
+        def forward(self, batch, shuffle_context=False):
+            return torch.tensor([[100.0, 0.0]]).repeat(len(batch["labels"]), 1)
+
+    def collate(examples):
+        return {"labels": torch.tensor([example.label for example in examples])}
+
+    metrics = evaluate(AlwaysFirst(), MetaDataset(path), collate, torch.device("cpu"))
+
+    # Always certain and always wrong is the worst possible calibration.
+    assert metrics["top1"] == 0.0
+    assert metrics["ece"] == pytest.approx(1.0)

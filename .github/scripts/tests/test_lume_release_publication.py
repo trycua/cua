@@ -88,7 +88,6 @@ def test_stable_lume_publication_explicitly_disables_latest_promotion(tmp_path, 
     command = commands[0]
     for expression, value in {
         "${{ github.repository }}": REPOSITORY,
-        "${{ github.ref_name }}": TAG,
         "${{ github.sha }}": SHA,
     }.items():
         command = command.replace(expression, value)
@@ -108,6 +107,7 @@ def test_stable_lume_publication_explicitly_disables_latest_promotion(tmp_path, 
             "PATH": f"{tmp_path / 'bin'}:/usr/bin:/bin",
             "HOME": str(tmp_path),
             "GH_TOKEN": "local-fixture-token",
+            "GITHUB_REF_NAME": TAG,
             "GITHUB_API_URL": base_url,
         },
         capture_output=True,

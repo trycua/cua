@@ -75,6 +75,25 @@ func runResumesSavedState() async throws {
 }
 
 @MainActor
+@Test("The disk of a suspended guest of any system is not grown", arguments: [false, true])
+func savedStateBlocksDiskGrowth(dryRun: Bool) throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+  try Data("state".utf8).write(to: context.dir.statePath.url)
+
+  let (vm, _) = makeVM(context, services: [])
+  #expect(throws: DiskResizeError.self) {
+    try vm.resizeDiskSafely(to: 4096, options: DiskResizeOptions(dryRun: dryRun))
+  }
+  #expect(try Data(contentsOf: context.dir.diskPath.url).count == 1024)
+  #expect(context.dir.hasSavedState())
+
+  context.dir.discardSavedState()
+  try vm.resizeDiskSafely(to: 4096, options: DiskResizeOptions(dryRun: dryRun))
+  #expect(try Data(contentsOf: context.dir.diskPath.url).count == (dryRun ? 1024 : 4096))
+}
+
+@MainActor
 @Test("A state that does not restore boots the VM instead and is dropped")
 func unrestorableStateBoots() async throws {
   let (root, context) = try makeStateTestDirectory()
@@ -156,4 +175,26 @@ func stopDuringRestoreWaits() async throws {
   #expect(service.restoredStates.count == 1)
   #expect(service.stopCallCount == 1)
   #expect(service.state == .stopped)
+}
+
+@MainActor
+@Test("A stop that arrives while the VNC server starts leaves no guest running")
+func stopDuringVNCStartWaits() async throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let service = MockVMVirtualizationService()
+  let (vm, _) = makeVM(context, services: [service])
+  let vnc = try #require(vm.vncService as? MockVNCService)
+  vnc.startDelayNanos = 300_000_000
+  let run = Task { try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil) }
+  try await waitFor { vnc.startCallCount == 1 }
+  #expect(service.startCallCount == 0)
+  try await vm.stop()
+  try await run.value
+
+  #expect(service.startCallCount == 1)
+  #expect(service.state == .stopped)
+  #expect(!vnc.isRunning)
+  #expect(!vm.isRunActive)
 }

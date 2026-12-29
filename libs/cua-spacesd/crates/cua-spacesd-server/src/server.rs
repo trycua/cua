@@ -235,7 +235,9 @@ impl ServerBuilder {
         core_features.push(feature(crate::process::EXEC_LEDGER_FEATURE, true, ""));
         // `ProcessService.PutService` and the rest: commands kept running.
         core_features.push(feature(crate::process::services::FEATURE, true, ""));
+        let driver = DriverServiceImpl::new(tools.clone(), ctx.clone());
         let system = SystemServiceImpl::new(ctx.clone(), providers.clone(), core_features)
+            .with_driver(driver.clone())
             .with_diagnose(DiagnoseState::new(ctx.clone(), self.diagnoser));
 
         let reflection_v1 = tonic_reflection::server::Builder::configure()
@@ -255,7 +257,7 @@ impl ServerBuilder {
                     .into_server(),
             )
             .add_service(FilesystemServiceImpl::new(fs.clone()).into_server())
-            .add_service(DriverServiceImpl::new(tools.clone()).into_server())
+            .add_service(driver.into_server())
             .add_service(teleport.into_server())
             .add_service(TunnelServiceImpl::new(tunnel.clone()).into_server())
             .add_service(VolumeServiceImpl::new(volume.clone()).into_server())

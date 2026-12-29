@@ -291,9 +291,7 @@ pub enum OracleKind {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalCode {
-    BringToFrontExactWindowUnverified,
     BackgroundUnavailable,
-    BackgroundOccluded,
     TargetOccluded,
     BackgroundUipiBlocked,
     BrowserRouteUnavailable,
@@ -305,7 +303,6 @@ pub enum RefusalCode {
     BrowserConsentRequired,
     BrowserConsentRevoked,
     BrowserActionUnavailable,
-    ModifiedPointerUnavailable,
     WindowMinimized,
     ElementNotVisible,
     AppUnresponsive,
@@ -315,11 +312,7 @@ pub enum RefusalCode {
 impl RefusalCode {
     pub fn from_driver_code(code: &str) -> Option<Self> {
         match code {
-            "bring_to_front_exact_window_unverified" => {
-                Some(Self::BringToFrontExactWindowUnverified)
-            }
             "background_unavailable" => Some(Self::BackgroundUnavailable),
-            "background_occluded" => Some(Self::BackgroundOccluded),
             "target_occluded" => Some(Self::TargetOccluded),
             "background_uipi_blocked" => Some(Self::BackgroundUipiBlocked),
             "browser_route_unavailable" => Some(Self::BrowserRouteUnavailable),
@@ -331,7 +324,6 @@ impl RefusalCode {
             "browser_consent_required" => Some(Self::BrowserConsentRequired),
             "browser_consent_revoked" => Some(Self::BrowserConsentRevoked),
             "browser_action_unavailable" => Some(Self::BrowserActionUnavailable),
-            "modified_pointer_unavailable" => Some(Self::ModifiedPointerUnavailable),
             "window_minimized" => Some(Self::WindowMinimized),
             "element_not_visible" => Some(Self::ElementNotVisible),
             "app_unresponsive" => Some(Self::AppUnresponsive),
@@ -601,21 +593,21 @@ impl CaseSpec {
             let exact_activation_refusal = self.delivery == Delivery::Foreground
                 && self.scope == Scope::Window
                 && self.driver_route == DriverRoute::WindowState
-                && allowed_codes == &[RefusalCode::BringToFrontExactWindowUnverified];
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
             // A desktop pointer route that cannot carry keyboard modifier
             // state (native Wayland) must refuse a modified gesture before
             // dispatch. The fixture under the gesture is the oracle that
             // nothing reached it.
             let desktop_modifier_refusal = self.delivery == Delivery::Foreground
                 && self.scope == Scope::Desktop
-                && allowed_codes == &[RefusalCode::ModifiedPointerUnavailable];
+                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
             // A coordinate-routed foreground pointer action whose target cannot
             // be brought over a covering window must refuse before dispatch.
             // The covering window's journal proves nothing leaked into it.
             let covered_target_refusal = self.delivery == Delivery::Foreground
                 && self.scope == Scope::Window
                 && self.driver_route == DriverRoute::WindowsSendInput
-                && allowed_codes == &[RefusalCode::ForegroundUnavailable];
+                && allowed_codes == &[RefusalCode::TargetOccluded];
             // KWin's input gate takes only points the caller verified, so a
             // foreground pointer gesture addressed by element must refuse
             // before the focus or the pointer moves.
@@ -1570,13 +1562,13 @@ fn validate_one_turn(
     let successful_restore = action.as_ref().is_some_and(|value| {
         value["result_summary"]
             .as_str()
-            .is_some_and(|summary| summary.starts_with("✅ bring_to_front:"))
+            .is_some_and(|summary| summary.starts_with("✅ Brought "))
     });
     let refused_minimized_action = action.as_ref().is_some_and(|value| {
         value["result_error"].as_bool() == Some(true)
             && value["result_summary"]
                 .as_str()
-                .is_some_and(|summary| summary.starts_with("refused (window_minimized):"))
+                .is_some_and(|summary| summary.starts_with("window_minimized:"))
     });
     // A call on a pid that has no window errors out and the recorder names the
     // missing window, so there is no image or tree to require.
@@ -2779,11 +2771,37 @@ mod tests {
     }
 
     #[test]
+    fn a_covered_foreground_target_is_refused_as_occluded_without_a_leak() {
+        let drag = |route, code, oracles| {
+            CaseSpec::delivered(
+                "covered-drag",
+                "wpf",
+                "wpf",
+                "drag",
+                Targeting::Px,
+                Delivery::Foreground,
+                Scope::Window,
+                route,
+                oracles,
+            )
+            .expecting_refusal(vec![code])
+            .validate()
+        };
+        let input = DriverRoute::WindowsSendInput;
+        let occluded = RefusalCode::TargetOccluded;
+        let proof = || vec![OracleKind::FixtureState, OracleKind::NoLeakedInput];
+        drag(input, occluded, proof()).expect("a covered target may be declared refused");
+        for (route, code, oracles) in [
+            (input, RefusalCode::ForegroundUnavailable, proof()),
+            (DriverRoute::LinuxXTest, occluded, proof()),
+            (input, occluded, vec![OracleKind::FixtureState]),
+        ] {
+            assert!(drag(route, code, oracles).is_err());
+        }
+    }
+
+    #[test]
     fn desktop_refusal_is_limited_to_the_modified_pointer_limitation() {
-        assert_eq!(
-            RefusalCode::from_driver_code("modified_pointer_unavailable"),
-            Some(RefusalCode::ModifiedPointerUnavailable)
-        );
         let desktop_drag = |code| {
             CaseSpec::delivered(
                 "desktop-modified-drag",
@@ -2798,7 +2816,7 @@ mod tests {
             )
             .expecting_refusal(vec![code])
         };
-        let case = desktop_drag(RefusalCode::ModifiedPointerUnavailable);
+        let case = desktop_drag(RefusalCode::ForegroundUnavailable);
         case.validate()
             .expect("a desktop modified-pointer limitation may be declared");
         assert!(desktop_drag(RefusalCode::BackgroundUnavailable)
@@ -2814,7 +2832,7 @@ mod tests {
         let refused = CaseResult::evaluate(
             case.clone(),
             Observation::refused(
-                RefusalCode::ModifiedPointerUnavailable,
+                RefusalCode::ForegroundUnavailable,
                 vec![OracleKind::FixtureState],
                 "",
                 Evidence::default(),
@@ -3421,7 +3439,7 @@ mod tests {
             br#"{
                 "tool":"click",
                 "arguments":{"pid":1,"window_id":2,"element_index":3},
-                "result_summary":"refused (window_minimized): restore before retrying",
+                "result_summary":"window_minimized: the window is in the Dock. Nothing was done.",
                 "result_error":true,
                 "click_point":{"x":10,"y":20},
                 "action_truth":{"effect":"refused"}
@@ -3457,7 +3475,7 @@ mod tests {
             r#"{
                 "tool":"bring_to_front",
                 "arguments":{"pid":1,"window_id":2},
-                "result_summary":"✅ bring_to_front: pid 1 hwnd 0x2 is now foreground (was 0x1)."
+                "result_summary":"✅ Brought window 2 of pid 1 to the front."
             }"#
             .as_bytes(),
         )
@@ -3489,7 +3507,7 @@ mod tests {
             br#"{
                 "tool":"bring_to_front",
                 "arguments":{"pid":1,"window_id":2},
-                "result_summary":"bring_to_front: restore request failed"
+                "result_summary":"foreground_unavailable: window 2 of pid 1 did not come to the front."
             }"#,
         )
         .expect("write failed restore action");

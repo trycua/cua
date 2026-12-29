@@ -9,6 +9,21 @@ set -u
 # pipefail turns into a failed step.
 sudo_run() { sudo -S -p '' "$@" <<<"${CUA_SUDO_PW:-lume}"; }
 
+# Stop cua-spacesd first, and for good: its LaunchAgent has KeepAlive, and each
+# start copies the build's token from the setup share (still mounted) into
+# ~/.cua/spacesd again, before or after the check below. bootout lasts until the
+# next login, when a clone of the image loads the agent as usual.
+AGENT="gui/$(id -u)/com.trycua.spacesd"
+sudo_run launchctl bootout "$AGENT" 2>/dev/null
+for _ in $(seq 1 30); do
+    launchctl print "$AGENT" >/dev/null 2>&1 || break
+    sleep 1
+done
+if launchctl print "$AGENT" >/dev/null 2>&1; then
+    echo "FAILED: $AGENT is still loaded; it would write the build's token again" >&2
+    exit 1
+fi
+
 rm -rf "$HOME/.cua/spacesd" "$HOME"/Downloads/cua-doctor-* /tmp/cua-doctor /tmp/cua-spacesd.log \
     "$HOME/.zsh_history" "$HOME/.bash_history" "$HOME/.zsh_sessions" "$HOME/.vnc.env"
 mkdir -p "$HOME/.cua/spacesd"
@@ -82,6 +97,7 @@ security unlock-keychain -p lume "$KC/login.keychain-db"
 
 left=""
 [ -z "$(ls -A "$HOME/.cua/spacesd")" ] || left="$left ~/.cua/spacesd/*"
+[ ! -e /tmp/cua-spacesd.log ] || left="$left /tmp/cua-spacesd.log"
 [ ! -e /etc/cua/env-token ] || left="$left /etc/cua/env-token"
 n="$(/usr/bin/sqlite3 "$NDB" "SELECT count(*) FROM record r JOIN app a ON a.app_id=r.app_id
   WHERE a.identifier='com.apple.btmnotificationagent';" 2>/dev/null || echo 0)"

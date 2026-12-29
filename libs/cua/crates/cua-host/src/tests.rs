@@ -928,6 +928,65 @@ async fn a_spare_machine_provides_spaces_without_its_desktop() {
     assert!(e.to_string().contains("Apple"), "{e}");
 }
 
+/// Setting up again (to rename the computer, say) keeps the limits the owner
+/// set with `cua host config` and the share edges the daemon joined; naming a
+/// limit changes that one.
+#[tokio::test]
+async fn setting_up_again_keeps_the_owners_limits() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    for direct in [false, true] {
+        let f = fixture();
+        let host = f.host();
+        let mut opts = f.relay_opts(&relay.url);
+        if direct {
+            opts.mode = HostMode::Direct {
+                listen: "127.0.0.1:3211".parse().unwrap(),
+            };
+        }
+        opts.provide_spaces = Some(true);
+        let token = StaticToken("acct-token".into());
+        host.setup(opts.clone(), &token).await.unwrap();
+        host.configure(HostSettingsChange {
+            max_spaces: Some(6),
+            max_macos_vms: Some(1),
+            max_memory_gb: Some(32),
+            max_disk_gb: Some(200),
+            max_run_minutes: Some(480),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        host.set_share_edges(&[("wss://e.example".into(), "t".into())])
+            .unwrap();
+        let edges = host.policy().unwrap().unwrap().edges;
+        assert_eq!(edges.len(), 1);
+
+        host.setup(opts.clone(), &token).await.unwrap();
+        let limits = |p: &HostPolicy| {
+            (
+                p.max_spaces,
+                p.max_macos_vms,
+                p.max_memory_gb,
+                p.max_disk_gb,
+                p.max_run_minutes,
+            )
+        };
+        let policy = host.policy().unwrap().unwrap();
+        assert_eq!(limits(&policy), (6, 1, 32, 200, 480), "direct={direct}");
+        assert_eq!(policy.edges, edges, "direct={direct}");
+        assert!(
+            policy.shares && policy.shares_gateway.is_some(),
+            "the edges reach nothing without the gateway"
+        );
+
+        opts.max_memory_gb = Some(0);
+        host.setup(opts, &token).await.unwrap();
+        let policy = host.policy().unwrap().unwrap();
+        assert_eq!(limits(&policy), (6, 1, 0, 200, 480), "direct={direct}");
+    }
+}
+
 fn spec_args(f: &Fixture) -> Vec<String> {
     f.manager.spec.lock().unwrap().clone().unwrap().args
 }
@@ -3441,4 +3500,189 @@ async fn an_old_service_name_moves_to_the_home_own_one() {
         *f.manager.calls.lock().unwrap(),
         ["retire", "install", "start"]
     );
+}
+
+/// Nothing that holds a code, a session or a token shows it in `{:?}`, which
+/// is how values reach logs and error reports.
+#[test]
+fn debug_output_never_shows_a_secret() {
+    const SECRET: &str = "S3CR3T-value";
+    let s = || SECRET.to_string();
+    let mut opts = SetupOptions::relay("https://relay.example");
+    opts.device_session = Some(s());
+    let shown = [
+        format!(
+            "{:?}",
+            RelayClient::new("https://relay.example")
+                .unwrap()
+                .with_device_session(Some(s()))
+        ),
+        format!("{opts:?}"),
+        format!(
+            "{:?}",
+            Enrollment {
+                code: Some(s()),
+                ..Default::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            crate::relay::DeviceSession {
+                session: s(),
+                expires_at: 1,
+            }
+        ),
+        format!(
+            "{:?}",
+            PairingCode {
+                code: Some(s()),
+                ..Default::default()
+            }
+        ),
+        format!(
+            "{:?}",
+            PendingCode {
+                relay: "https://relay.example".into(),
+                device_id: "dev_1".into(),
+                code: s(),
+                expires_at: 1,
+            }
+        ),
+        format!(
+            "{:?}",
+            crate::spaces_api::ApiPairing {
+                code: s(),
+                ..Default::default()
+            }
+        ),
+    ];
+    for text in shown {
+        assert!(!text.contains(SECRET), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+    // A code with one wrong character is still most of a code.
+    let e = PairingCodeToken::parse("K7QM-4XPB-2RH!").err().unwrap();
+    assert!(!e.to_string().contains("4XPB-2RH!"), "{e}");
+}
+
+/// A removal queued while others are being finished is kept.
+#[tokio::test]
+async fn a_removal_queued_during_a_retry_is_not_lost() {
+    use std::sync::Mutex;
+    let f = fixture();
+    let queue = |url: &str, id: &str| {
+        serde_json::json!({
+            "relay_url": url, "machine_id": id, "machine_token": "cmt_x", "since_ms": 0,
+        })
+    };
+    let host = Arc::new(f.host());
+    let path = host.paths().driver_data.join("pending-removals.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // The relay queues another removal while it answers the first.
+    let during: Arc<Mutex<Option<String>>> = Arc::default();
+    let (write, to) = (during.clone(), path.clone());
+    let app = axum::Router::new().fallback(move || {
+        if let Some(text) = write.lock().unwrap().take() {
+            std::fs::write(&to, text).unwrap();
+        }
+        async { axum::Json(serde_json::json!({})) }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (one, two) = (queue(&url, "machine-one"), queue(&url, "machine-two"));
+    std::fs::write(&path, serde_json::json!([one]).to_string()).unwrap();
+    *during.lock().unwrap() = Some(serde_json::json!([one, two]).to_string());
+    host.finish_removals(None).await;
+    assert_eq!(host.pending_removals(), vec![(url, "machine-two".into())]);
+}
+
+/// "Stop sharing" while the relay can't be reached is still the owner's
+/// choice: signing out and in again does not turn sharing back on.
+#[tokio::test]
+async fn a_stop_the_relay_missed_is_kept_across_a_sign_out() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let f = fixture();
+    let host = f.host();
+    let id = host
+        .setup(f.relay_opts(&relay.url), &StaticToken("acct-token".into()))
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    let relay_at = |url: &str| {
+        let mut c = host.config().unwrap().unwrap();
+        c.relay_url = Some(url.into());
+        std::fs::write(host.paths().config(), serde_json::to_string(&c).unwrap()).unwrap();
+    };
+    relay_at("http://127.0.0.1:1");
+    assert!(host.stop_sharing().await.is_err(), "the relay was not told");
+    relay_at(&relay.url);
+    assert!(!host.config().unwrap().unwrap().sharing);
+
+    host.pause_signed_out().await.unwrap();
+    let resumed = host.resume_signed_in("user-1").await.unwrap();
+    assert!(!resumed.sharing, "still stopped");
+    assert!(!host.policy().unwrap().unwrap().sharing);
+    assert!(!relay.machine(&id).unwrap().sharing, "and now on the relay");
+}
+
+/// The share edges of the account that was signed in are its own: another
+/// account's computer does not go on joining them, and their tokens go.
+#[tokio::test]
+async fn a_switch_of_account_leaves_the_previous_accounts_share_edges() {
+    let relay = FakeRelay::start().await;
+    relay.add_account(&jwt("user-1"), "user-1", Some("ada@example.com"));
+    relay.add_account(&jwt("user-2"), "user-2", Some("bob@example.com"));
+    let f = fixture();
+    let host = f.host();
+    host.setup(f.relay_opts(&relay.url), &StaticToken(jwt("user-1")))
+        .await
+        .unwrap();
+    host.set_share_edges(&[("wss://edge.example.com".into(), "edge-secret".into())])
+        .unwrap();
+    let token = host.policy().unwrap().unwrap().edges[0].token_file.clone();
+    assert!(token.exists());
+    host.resume_or_switch_account("user-2", &StaticToken(jwt("user-2")))
+        .await
+        .unwrap();
+    let policy = host.policy().unwrap().unwrap();
+    assert_eq!(policy.owner, "user-2");
+    assert!(policy.edges.is_empty());
+    assert!(!token.exists(), "the edge token stays on disk");
+}
+
+/// Records that hold the only tokens for a computer's other registrations
+/// are never written over because they could not be read.
+#[tokio::test]
+async fn damaged_registration_records_are_not_taken_for_none() {
+    let relay = FakeRelay::start().await;
+    relay.add_account(&jwt("user-1"), "user-1", Some("ada@example.com"));
+    relay.add_account(&jwt("user-2"), "user-2", Some("bob@example.com"));
+    let f = fixture();
+    let host = f.host();
+    host.setup(f.relay_opts(&relay.url), &StaticToken(jwt("user-1")))
+        .await
+        .unwrap();
+    let damaged = r#"{"user-3": {"machine_id": "m3", "machine_token": "cmt_"#;
+    let kept = host.paths().dir.join("registrations.json");
+    std::fs::write(&kept, damaged).unwrap();
+    let as_b = StaticToken(jwt("user-2"));
+    let e = host
+        .resume_or_switch_account("user-2", &as_b)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("registrations.json"), "{e}");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), damaged);
+    std::fs::remove_file(&kept).unwrap();
+
+    let pending = host.paths().driver_data.join("pending-removals.json");
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    std::fs::write(&pending, damaged).unwrap();
+    let e = host.remove().await.unwrap_err();
+    assert!(e.to_string().contains("pending-removals.json"), "{e}");
+    assert_eq!(std::fs::read_to_string(&pending).unwrap(), damaged);
+    assert!(host.config().unwrap().is_some(), "nothing was removed");
 }

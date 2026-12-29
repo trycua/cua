@@ -111,7 +111,7 @@ impl DirectTransport {
         // Direct stdio is an action endpoint just like `serve`; enforce the same
         // admin lock, bounded-manifest approval/expiry, and legacy-approval
         // consistency before the first request can be read.
-        cua_driver_core::authorization::validate_startup_authorization()?;
+        cua_driver_core::restrictions::validate_startup_authorization()?;
         cua_driver_core::policy::validate_configured_policy()?;
         Ok(Self::from_adapter(SdkAdapter::load(driver).await?))
     }
@@ -137,7 +137,7 @@ impl DirectTransport {
         if text_only {
             cua_driver_core::text_only::prepare_tool_call(&mut request, sdk.inventory());
         }
-        apply_direct_session_identity(&mut request, &self.session);
+
         let id = request.id.clone().unwrap_or_default();
         let admitted = match cua_driver_core::server::admit_request(request, id, sdk.as_ref()) {
             Ok(admitted) => admitted,
@@ -227,18 +227,6 @@ impl DirectTransport {
 impl Drop for DirectTransport {
     fn drop(&mut self) {
         self.sdk.end_transport_sessions(&self.session);
-    }
-}
-
-/// Mark a tool call as made on one connection. It acts for its own `session`
-/// label, else for the connection.
-pub(crate) fn apply_direct_session_identity(request: &mut Request, transport_session: &str) {
-    if let Some(arguments) = request
-        .params
-        .as_mut()
-        .and_then(|params| params.get_mut("arguments"))
-    {
-        cua_driver_core::tool_args::apply_session_identity(arguments, Some(transport_session));
     }
 }
 

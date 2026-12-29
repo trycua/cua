@@ -30,6 +30,7 @@ use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible}
 
 use crate::uia::{UiaNode, UiaTreeResult};
 use cua_driver_core::accessibility::walk::{child_depths, Walk};
+use cua_driver_core::accessibility::{TreeText, Unread};
 use cua_driver_core::walk_budget::WalkBudget;
 
 const OBJID_CLIENT: u32 = 0xFFFFFFFC;
@@ -107,11 +108,10 @@ unsafe fn walk_unsafe(
     );
     if hr.is_err() || raw_root.is_null() {
         return UiaTreeResult {
-            tree_markdown: format!(
-                "- Window <SAL/VCL — MSAA fallback failed (AccessibleObjectFromWindow hr={hr:?})>\n"
-            ),
-            nodes: Vec::new(),
-            elements_complete: false,
+            text: TreeText::unread(&Unread::Msaa(format!(
+                "AccessibleObjectFromWindow hr={hr:?}"
+            ))),
+            ..Default::default()
         };
     }
     let root: IAccessible = IAccessible::from_raw(raw_root);
@@ -119,9 +119,9 @@ unsafe fn walk_unsafe(
     let mut state = MsaaWalk::new(budget, max_depth);
     walk(&root, 0, 0, None, &mut state);
     UiaTreeResult {
-        tree_markdown: state.render(query),
+        text: state.text(query),
         nodes: state.nodes,
-        elements_complete: false,
+        ..Default::default()
     }
 }
 
@@ -202,12 +202,6 @@ unsafe fn walk(
             control_type,
             name,
             actions,
-            value: None,
-            automation_id: None,
-            help_text: None,
-            enabled: None,
-            selected: None,
-            is_password: None,
             element_ptr: acc.clone().into_raw() as usize,
             center_x,
             center_y,
@@ -215,9 +209,9 @@ unsafe fn walk(
             msaa_role: role_int,
             depth,
             parent_element_index: parent_index,
-            in_web_content: false,
+            ..Default::default()
         };
-        let line = crate::uia::format_node_line(&node);
+        let line = node.row().text(crate::uia::PLATFORM);
         state.push(node, depth, element_index, Some(line));
     }
 

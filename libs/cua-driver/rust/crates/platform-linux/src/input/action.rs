@@ -16,28 +16,47 @@
 //! ends before the next desktop action starts.
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use cua_driver_core::desktop_state::Dispatch;
 
 /// One tool call: its deadline, whether its caller stopped waiting, and
 /// the desktop lease of the task that started it.
 pub struct Action {
     deadline: Instant,
-    phase: Mutex<ActionPhase>,
+    phase: Mutex<Phase>,
     /// Held across each admitted send, so [`Action::abandon`] can wait for
     /// one under way after shutting the fenced sockets under `phase`.
     sending: Mutex<()>,
     watch: Dispatch,
 }
 
-enum ActionPhase {
-    /// The caller is waiting; these sockets are shut if it stops.
-    Active(Vec<OwnedFd>),
-    /// The caller stopped waiting and every fenced socket is shut.
-    Abandoned,
+#[derive(Default)]
+struct Phase {
+    /// The caller stopped waiting.
+    abandoned: bool,
+    /// A press is down whose release needs the fenced sockets, so abandoning
+    /// leaves shutting them to [`Action::end_hold`].
+    holding: bool,
+    fenced: Vec<OwnedFd>,
+}
+
+impl Phase {
+    /// Hold the fenced sockets for a new press, unless the caller stopped
+    /// waiting. A refusal leaves alone the hold of an earlier press, whose
+    /// release the server may not have read.
+    fn hold(&mut self) -> bool {
+        self.holding |= !self.abandoned;
+        !self.abandoned
+    }
+
+    fn shut_abandoned(&mut self) {
+        if self.abandoned && !self.holding {
+            self.fenced.drain(..).for_each(|socket| shut_down(&socket));
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -50,7 +69,7 @@ impl Action {
     pub fn new(budget: Duration) -> Arc<Self> {
         Arc::new(Self {
             deadline: Instant::now() + budget,
-            phase: Mutex::new(ActionPhase::Active(Vec::new())),
+            phase: Mutex::default(),
             sending: Mutex::new(()),
             watch: Dispatch::current(),
         })
@@ -72,13 +91,34 @@ impl Action {
         })?
     }
 
+    /// [`Action::admit`] a press whose release must follow on the same
+    /// socket: abandoning still refuses every later send, but the fenced
+    /// sockets stay open until [`Action::end_hold`]. `send` must flush, since
+    /// what it leaves queued could go out after the caller stopped waiting.
+    pub(super) fn admit_hold<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
+        self.admit(|| {
+            let held = lock(&self.phase).hold();
+            held.then(send)
+        })?
+        .ok_or_else(out_of_time)
+    }
+
+    /// Whether a press is held, with the fenced sockets open for its release.
+    pub(super) fn is_holding(&self) -> bool {
+        lock(&self.phase).holding
+    }
+
+    /// The releases are out: shut the fenced sockets if the caller left.
+    pub(super) fn end_hold(&self) {
+        let mut phase = lock(&self.phase);
+        phase.holding = false;
+        phase.shut_abandoned();
+    }
+
     fn queue<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
         let _sending = lock(&self.sending);
         if self.is_abandoned() || Instant::now() >= self.deadline {
-            bail!(
-                "{}: the call ran out of time, so no further input was sent",
-                super::foreground::CODE_TIMEOUT
-            );
+            return Err(out_of_time());
         }
         self.watch.check()?;
         Ok(send())
@@ -87,27 +127,38 @@ impl Action {
     /// The caller stopped waiting: refuse every later [`Action::admit`].
     pub fn abandon(&self) {
         let mut phase = lock(&self.phase);
-        if let ActionPhase::Active(fenced) = &*phase {
-            fenced.iter().for_each(shut_down);
-        }
-        *phase = ActionPhase::Abandoned;
+        phase.abandoned = true;
+        phase.shut_abandoned();
+        let mut holding = phase.holding;
         drop(phase);
+        // A press under way finishes its write, unless the server has stopped
+        // reading: that write could block for good, so its socket is shut.
+        while holding && matches!(self.sending.try_lock(), Err(TryLockError::WouldBlock)) {
+            let mut phase = lock(&self.phase);
+            if !phase.fenced.iter().all(is_writable) {
+                phase.holding = false;
+                phase.shut_abandoned();
+            }
+            holding = phase.holding;
+            drop(phase);
+            std::thread::sleep(Duration::from_micros(100));
+        }
         drop(lock(&self.sending));
     }
 
-    /// Whether the caller stopped waiting, so fenced sockets are shut.
+    /// Whether the caller stopped waiting, so fenced sockets are shut unless
+    /// a press is held.
     pub fn is_abandoned(&self) -> bool {
-        matches!(*lock(&self.phase), ActionPhase::Abandoned)
+        lock(&self.phase).abandoned
     }
 
     /// Shut `socket` down once this action is abandoned, before waiting for a
     /// send under way, so nothing queued on it is written later.
     pub fn fence(&self, socket: impl AsFd) -> std::io::Result<()> {
         let socket = socket.as_fd().try_clone_to_owned()?;
-        match &mut *lock(&self.phase) {
-            ActionPhase::Active(fenced) => fenced.push(socket),
-            ActionPhase::Abandoned => shut_down(&socket),
-        }
+        let mut phase = lock(&self.phase);
+        phase.fenced.push(socket);
+        phase.shut_abandoned();
         Ok(())
     }
 
@@ -117,6 +168,22 @@ impl Action {
     pub fn abandon_on_drop(self: &Arc<Self>) -> AbandonOnDrop {
         AbandonOnDrop(self.clone())
     }
+}
+
+fn out_of_time() -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}: the call ran out of time, so no further input was sent",
+        super::foreground::CODE_TIMEOUT
+    )
+}
+
+fn is_writable(socket: &OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut poll, 1, 0) != 0 }
 }
 
 fn shut_down(socket: &OwnedFd) {
@@ -140,10 +207,7 @@ pub struct Request<'a> {
     pub(crate) action: Option<&'a Arc<Action>>,
     pub(crate) target: Option<cua_driver_core::desktop_state::Window>,
     pub(crate) gate: Option<&'a dyn crate::wayland::gate::InputGate>,
-    pub(crate) transaction: Option<&'a cua_driver_core::tool::DesktopLease>,
-    /// The next focus transaction leaves its target focused once the body
-    /// succeeded ([`crate::interaction::RestoreMode::KeepFocused`]).
-    pub(crate) keep_focus: bool,
+    pub(crate) transaction: Option<&'a cua_driver_core::lanes::DesktopLease>,
 }
 
 impl<'a> Request<'a> {
@@ -167,6 +231,17 @@ impl<'a> Request<'a> {
         send: impl FnOnce() -> Result<T, E>,
     ) -> Result<T> {
         self.admit(send)?.map_err(Into::into)
+    }
+
+    /// Send and flush a press; see [`Action::admit_hold`].
+    pub(super) fn send_hold<T, E: Into<anyhow::Error>>(
+        self,
+        send: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T> {
+        match self.action {
+            Some(action) => action.admit_hold(send)?.map_err(Into::into),
+            None => self.send(send),
+        }
     }
 
     /// Activation precedes target confirmation but is still cancellable.
@@ -255,6 +330,82 @@ mod tests {
         assert_eq!(worker().await, Duration::from_millis(800));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timed_out_call_holds_the_desktop_until_its_late_cleanup_is_done() {
+        use cua_driver_core::lanes::DesktopCall;
+        // niri: call 1 focused its window, then waited in niri past its budget.
+        // Its worker gives focus back afterwards. Desktop typing that started in
+        // between would have focus moved away under it.
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let call_1 = {
+            let events = events.clone();
+            DesktopCall::acquire()
+                .await
+                .unwrap()
+                .scope(spawn_blocking_bounded(
+                    "call 1",
+                    Duration::from_millis(50),
+                    move |req| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        // The next key is refused, but focus still goes back.
+                        assert!(req.admit(|| ()).is_err());
+                        events.lock().unwrap().push("call 1 gave focus back");
+                        Ok(())
+                    },
+                ))
+                .await
+                .unwrap()
+        };
+        assert!(call_1.is_err());
+        DesktopCall::acquire()
+            .await
+            .unwrap()
+            .scope(async { events.lock().unwrap().push("call 2 typed") })
+            .await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["call 1 gave focus back", "call 2 typed"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn input_that_cannot_be_cancelled_never_overlaps_the_next_desktop_action() {
+        use cua_driver_core::lanes::DesktopCall;
+        // A wtype child does not read the call's action, and an abandoned XTest
+        // call still sends its releases: a worker whose call timed out, or whose
+        // caller went away, can still send input. That input must not reach
+        // whatever the next desktop action targets.
+        for budget in [50, 60_000] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let worker_events = events.clone();
+            let call = DesktopCall::acquire().await.unwrap();
+            let call_1 = async move {
+                call.scope(spawn_blocking_bounded(
+                    "call 1",
+                    Duration::from_millis(budget),
+                    move |_| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        worker_events.lock().unwrap().push("call 1 typed");
+                        Ok(())
+                    },
+                ))
+                .await
+            };
+            // A 50 ms budget times out; with 60 s the caller is dropped first.
+            let _ = tokio::time::timeout(Duration::from_millis(100), call_1).await;
+            DesktopCall::acquire()
+                .await
+                .unwrap()
+                .scope(async { events.lock().unwrap().push("call 2 typed") })
+                .await;
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["call 1 typed", "call 2 typed"],
+                "budget {budget} ms"
+            );
+        }
+    }
+
     #[test]
     fn an_abandoned_or_expired_action_admits_nothing() {
         let action = Action::new(Duration::from_secs(60));
@@ -338,7 +489,44 @@ mod tests {
     }
 
     #[test]
+    fn a_held_press_keeps_its_socket_until_its_release_is_out() {
+        use std::io::{Read, Write};
+        let (mut socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let action = Action::new(Duration::from_secs(60));
+        action.fence(&socket).unwrap();
+        action
+            .admit_hold(|| socket.write_all(b"press "))
+            .unwrap()
+            .unwrap();
+        action.abandon();
+        action
+            .admit_hold(|| panic!("pressed after abandon"))
+            .unwrap_err();
+        socket.write_all(b"release").unwrap();
+        action.end_hold();
+        assert!(socket.write_all(b"late").is_err());
+        let mut sent = String::new();
+        peer.read_to_string(&mut sent).unwrap();
+        assert_eq!(sent, "press release");
+    }
+
+    #[test]
+    fn a_press_refused_after_abandon_keeps_the_earlier_hold() {
+        let mut phase = Phase::default();
+        assert!(phase.hold());
+        phase.abandoned = true;
+        assert!(!phase.hold());
+        assert!(phase.holding, "the earlier release still needs the socket");
+    }
+
+    #[test]
     fn abandon_shuts_a_fenced_socket_without_waiting_for_a_wedged_send() {
+        for hold in [false, true] {
+            abandon_a_wedged_send(hold);
+        }
+    }
+
+    fn abandon_a_wedged_send(hold: bool) {
         use std::io::Write;
         let (mut socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let action = Action::new(Duration::from_secs(60));
@@ -347,14 +535,19 @@ mod tests {
         let worker = {
             let action = action.clone();
             std::thread::spawn(move || {
-                action.admit(|| {
+                let send = || {
                     started.send(()).unwrap();
                     loop {
                         if let Err(error) = socket.write_all(&[0; 65536]) {
                             return error;
                         }
                     }
-                })
+                };
+                if hold {
+                    action.admit_hold(send)
+                } else {
+                    action.admit(send)
+                }
             })
         };
         sending.recv().unwrap();
@@ -445,7 +638,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cleanup_that_outlives_a_timed_out_worker_ends_before_the_next_call() {
-        use cua_driver_core::tool::DesktopCall;
+        use cua_driver_core::lanes::DesktopCall;
         let events = Arc::new(Mutex::new(Vec::new()));
         let cleanup = Arc::new(Mutex::new(None));
         let call_1 = {

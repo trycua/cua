@@ -11,6 +11,8 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# How long a timed-out `cb` may take to release its sandboxes before it is killed.
+STOP_GRACE_SECONDS = 60.0
 _RUN_ID_RE = re.compile(r"Run ID:\s+([a-f0-9-]{8,})")
 
 
@@ -37,6 +39,32 @@ def _all_sessions_terminal(run_id: str) -> bool:
     if not sessions:
         return False
     return all(s.get("status") in _terminal_statuses() for s in sessions)
+
+
+def _run_cb(cmd: list[str], env: dict[str, str], timeout: float) -> tuple[str, str]:
+    """Run ``cb`` and return (stdout, stderr); stop it if it exceeds ``timeout``.
+
+    ``cb`` runs the whole dataset in the foreground and releases its sandboxes on
+    SIGTERM, so it gets time to do that before it is killed.
+    """
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env
+    )
+    try:
+        return proc.communicate(timeout=timeout)
+    except BaseException as exc:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise TimeoutError(
+                f"`{' '.join(cmd[:3])}` did not finish within {timeout:g}s and was stopped. "
+                "Consider increasing the timeout or checking for stuck sandboxes."
+            ) from exc
+        raise
 
 
 def _run_single_rollout(
@@ -68,26 +96,22 @@ def _run_single_rollout(
     ]
 
     print(f"[rollout] Launching: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    deadline = time.monotonic() + timeout
+    stdout, stderr = _run_cb(cmd, env, timeout)
 
-    combined_output = proc.stdout + proc.stderr
-    run_id = _parse_run_id(combined_output)
+    run_id = _parse_run_id(stdout + stderr)
 
     if run_id is None:
         raise RuntimeError(
-            "Could not parse run_id from cb output.\n"
-            f"STDOUT:\n{proc.stdout}\n"
-            f"STDERR:\n{proc.stderr}"
+            f"Could not parse run_id from cb output.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
 
     print(f"[rollout] Run {run_id} launched. Waiting for sessions to complete...")
 
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if _all_sessions_terminal(run_id):
-            break
-        time.sleep(poll_interval)
-    else:
+    while not _all_sessions_terminal(run_id):
+        if time.monotonic() < deadline:
+            time.sleep(poll_interval)
+            continue
         raise TimeoutError(
             f"Run {run_id} did not complete within {timeout}s. "
             "Consider increasing the timeout or checking for stuck containers."

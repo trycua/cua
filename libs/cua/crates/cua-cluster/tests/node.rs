@@ -4,11 +4,13 @@
 
 mod common;
 
+use std::future::Future as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeExec, spec};
-use cua_cluster::node::{NodeConfig, NodeJobs};
+use cua_cluster::node::{FENCED, NodeConfig, NodeJobs, SharedRoom, SharedUse, lease_ref};
+use cua_proto::env::v1::{HostJobRef, ListHostJobsRequest};
 
 fn config(dir: &std::path::Path, cpus: u32) -> NodeConfig {
     NodeConfig {
@@ -383,6 +385,86 @@ async fn a_restart_mid_job_ends_it_with_error() {
     assert_eq!(st.jobs_running, 0);
 }
 
+/// A Space that cannot be removed after a restart holds up neither the other
+/// interrupted jobs nor, after a while, the host.
+#[tokio::test(start_paused = true)]
+async fn a_stuck_removal_after_a_restart_does_not_hold_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = String::new();
+    for (seq, id) in [(1, "stuck"), (2, "other")] {
+        let running = cua_cluster::ledger::JobRecord {
+            job_id: id.into(),
+            attempt: 1,
+            seq,
+            space: format!("{id}-1"),
+            accepted_at_ms: 1,
+            ..Default::default()
+        };
+        ledger += &serde_json::to_string(&running).unwrap();
+        ledger.push('\n');
+    }
+    std::fs::write(dir.path().join("ledger.jsonl"), ledger).unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    wait_state(&jobs, "other", "error").await;
+    assert_eq!(jobs.get("stuck").unwrap().state().as_str(), "running");
+    let early = jobs.run_batch(vec![spec("new", 1, &["echo"])], "s").await;
+    assert_eq!(early[0].outcome, "rejected");
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    wait_state(&jobs, "stuck", "error").await;
+    let late = jobs.run_batch(vec![spec("new", 1, &["echo"])], "s").await;
+    assert_eq!(late[0].outcome, "accepted", "{}", late[0].reason);
+}
+
+/// An executor that panics ends that job with `error` and gives back what
+/// the job held.
+#[tokio::test]
+async fn a_panic_in_the_executor_ends_the_job_and_frees_its_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 1), Arc::new(exec.clone())).unwrap();
+    jobs.run_batch(vec![spec("p", 1, &["panic"])], "s").await;
+    wait_state(&jobs, "p", "error").await;
+    assert_eq!(jobs.status().jobs_running, 0);
+    assert_eq!(exec.seen.lock().unwrap().removed.len(), 1);
+    let next = jobs.run_batch(vec![spec("n", 1, &["echo"])], "s").await;
+    assert_eq!(next[0].outcome, "accepted", "{}", next[0].reason);
+}
+
+/// The disk failed while a job ended, then works again: the host takes jobs
+/// again on its own. Nothing else writes the ledger of a host that refuses
+/// every job.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_takes_jobs_again_once_its_disk_works() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger.jsonl");
+    // A FIFO whose reader is gone: every write fails.
+    let made = std::process::Command::new("mkfifo").arg(&ledger).status();
+    assert!(made.unwrap().success());
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&ledger)
+        .unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    drop(reader);
+    jobs.cancel("gone", 1, "x").await;
+    let r = jobs.run_batch(vec![spec("a", 1, &["echo"])], "s").await;
+    assert_eq!(r[0].outcome, "rejected");
+    assert!(r[0].reason.contains("job ledger"), "{}", r[0].reason);
+    std::fs::write(dir.path().join("fixed"), b"").unwrap();
+    std::fs::rename(dir.path().join("fixed"), &ledger).unwrap();
+    for _ in 0..1000 {
+        if jobs.status().problem.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let r = jobs.run_batch(vec![spec("a", 1, &["echo"])], "s").await;
+    assert_eq!(r[0].outcome, "accepted", "{}", r[0].reason);
+}
+
 /// Job failures keep their kind: a non-zero exit is `failed`, a Space that
 /// does not start is `error`.
 #[tokio::test]
@@ -574,4 +656,427 @@ async fn status_lists_the_kinds_it_creates_as_spaces_and_jobs_refuse_the_rest() 
         "{}",
         r[0].reason
     );
+}
+
+/// A member of a gang of scheduler `pool` that runs until it is canceled.
+fn member(id: &str) -> cua_proto::env::v1::HostJobSpec {
+    let mut s = spec(id, 1, &["hang"]);
+    s.env.insert("CUA_RANK".into(), "0".into());
+    s.env.insert("CUA_PEERS".into(), "127.0.0.1:1".into());
+    s
+}
+
+/// One feed call of a scheduler at `term` (`None`: it names none).
+async fn feed(jobs: &NodeJobs, term: Option<u64>) {
+    feed_refs(
+        jobs,
+        term.map(|t| lease_ref("pool", t)).into_iter().collect(),
+    )
+    .await;
+}
+
+async fn feed_refs(jobs: &NodeJobs, release: Vec<HostJobRef>) {
+    let req = ListHostJobsRequest {
+        without_output: true,
+        release,
+        ..Default::default()
+    };
+    jobs.feed(None, &req).await;
+}
+
+async fn feed_for(jobs: &NodeJobs, term: Option<u64>, ms: u64) {
+    let end = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        feed(jobs, term).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Only the newest term keeps a gang member alive: neither a coordinator
+/// whose term is over nor a feed call without one puts off the self-fence.
+#[tokio::test]
+async fn a_superseded_term_does_not_put_off_the_self_fence() {
+    for stale in [Some(1), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+        jobs.set_self_fence_after(Duration::from_millis(1500));
+        feed(&jobs, Some(1)).await;
+        jobs.run_batch(vec![member("pool-1")], "pool").await;
+        // Term 2 took over: it keeps the member alive past the fence time.
+        feed_for(&jobs, Some(2), 3000).await;
+        assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+        // Only the old coordinator still calls.
+        feed_for(&jobs, stale, 3000).await;
+        let r = wait_state(&jobs, "pool-1", "canceled").await;
+        assert!(r.error.starts_with(FENCED), "{stale:?}: {}", r.error);
+        // Nor does its term come back once the newer one lapsed.
+        jobs.run_batch(vec![member("pool-2")], "pool").await;
+        feed(&jobs, Some(2)).await;
+        feed_for(&jobs, Some(1), 3000).await;
+        wait_state(&jobs, "pool-2", "canceled").await;
+    }
+}
+
+/// Schedulers from before terms keep their members with feed calls, also
+/// where one that named a term ran before them.
+#[tokio::test]
+async fn a_scheduler_without_terms_keeps_its_members_with_feed_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    feed_for(&jobs, None, 2500).await;
+    assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+    feed(&jobs, Some(7)).await;
+    feed_for(&jobs, None, 2500).await;
+    wait_state(&jobs, "pool-1", "canceled").await;
+    jobs.run_batch(vec![member("pool-2")], "pool").await;
+    feed_for(&jobs, None, 2500).await;
+    assert_eq!(jobs.get("pool-2").unwrap().state().as_str(), "running");
+}
+
+/// On a shared host a term counts only for the account that sent it.
+#[tokio::test]
+async fn a_term_is_its_accounts_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    jobs.release(Some("ada"), &[lease_ref("pool", 1)]);
+    jobs.run_batch_for("ada", vec![member("pool-1")], "pool")
+        .await;
+    for _ in 0..50 {
+        jobs.release(Some("bob"), &[lease_ref("pool", 9)]);
+        jobs.release(Some("ada"), &[lease_ref("pool", 1)]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let state = || jobs.get_for("ada", "pool-1", false).unwrap().state;
+    assert_eq!(state(), "running");
+    for _ in 0..50 {
+        jobs.release(Some("bob"), &[lease_ref("pool", 9)]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state(), "canceled");
+}
+
+/// A cancel sent again does not change why the job stopped.
+#[tokio::test]
+async fn a_job_ends_with_the_reason_of_its_first_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    jobs.cancel("pool-1", 1, "first").await;
+    jobs.cancel("pool-1", 1, "again").await;
+    assert_eq!(wait_state(&jobs, "pool-1", "canceled").await.error, "first");
+}
+
+/// A job attempt whose id looks like a lease is none: it neither sets a term
+/// nor renews one.
+#[tokio::test]
+async fn a_job_attempt_named_like_a_lease_is_no_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    let named = |term| HostJobRef {
+        attempt: 1,
+        ..lease_ref("pool", term)
+    };
+    feed(&jobs, Some(1)).await;
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    // Taken for a lease, term 9 would end term 1.
+    feed_refs(&jobs, vec![named(9)]).await;
+    feed_for(&jobs, Some(1), 2500).await;
+    assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+    for _ in 0..50 {
+        feed_refs(&jobs, vec![named(1)]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    wait_state(&jobs, "pool-1", "canceled").await;
+}
+
+/// A coordinator whose term is over is no sign of life either for members
+/// that live by feed calls (started after the lease lapsed).
+#[tokio::test]
+async fn a_superseded_term_is_no_sign_of_life() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(1));
+    feed(&jobs, Some(2)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    feed_for(&jobs, None, 2500).await;
+    assert_eq!(jobs.get("pool-1").unwrap().state().as_str(), "running");
+    feed_for(&jobs, Some(1), 3000).await;
+    let r = jobs.get("pool-1").unwrap();
+    assert_eq!(r.state().as_str(), "canceled");
+    assert!(r.error.starts_with(FENCED), "{}", r.error);
+}
+
+/// The lease of one pool is no sign of life for a member of another pool of
+/// the same account that lives by feed calls: that pool may be gone.
+#[tokio::test]
+async fn a_lease_keeps_only_its_own_pools_members() {
+    for owner in [None, Some("ada")] {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+        jobs.set_self_fence_after(Duration::from_secs(1));
+        let feed = async |refs: Vec<HostJobRef>, times: u32| {
+            for _ in 0..times {
+                let req = ListHostJobsRequest {
+                    without_output: true,
+                    release: refs.clone(),
+                    ..Default::default()
+                };
+                jobs.feed(owner, &req).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let id = |id: &str| owner.map_or(id.to_string(), |o| format!("{o}/{id}"));
+        let state = |j: &str| jobs.get(&id(j)).unwrap().state().as_str().to_string();
+        let mut members = vec![member("dead-1"), member("pool-1")];
+        for m in &mut members {
+            m.job_id = id(&m.job_id);
+        }
+        jobs.run_batch(members, "pool").await;
+        // Both live by feed calls without a term.
+        feed(vec![], 50).await;
+        assert_eq!(state("dead-1"), "running", "{owner:?}");
+        // Only the other pool still calls, with its lease.
+        feed(vec![lease_ref("pool", 1)], 60).await;
+        assert_eq!(state("pool-1"), "running", "{owner:?}");
+        let r = jobs.get(&id("dead-1")).unwrap();
+        assert_eq!(r.state().as_str(), "canceled", "{owner:?}");
+        assert!(r.error.starts_with(FENCED), "{owner:?}: {}", r.error);
+    }
+}
+
+/// A host that keeps records for a short time only still remembers the lease
+/// a running member lives by.
+#[tokio::test]
+async fn a_lease_is_kept_while_a_member_lives_by_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), 4);
+    cfg.retention = Duration::from_millis(1);
+    let jobs = NodeJobs::open(cfg, Arc::new(FakeExec::new())).unwrap();
+    jobs.set_self_fence_after(Duration::from_secs(3));
+    feed(&jobs, Some(1)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    jobs.run_batch(vec![member("pool-1")], "pool").await;
+    // Its lease lapses before it is due, and calls without a term go on.
+    let end = std::time::Instant::now() + Duration::from_secs(6);
+    while std::time::Instant::now() < end
+        && jobs
+            .get("pool-1")
+            .is_some_and(|r| r.state().as_str() == "running")
+    {
+        feed(&jobs, None).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        std::time::Instant::now() < end,
+        "a feed call without a term kept it running"
+    );
+}
+
+/// The jobs of the accounts a host is shared with fit in what its owner
+/// leaves them, together; a job's end gives its part back, and the owner's
+/// own jobs neither count nor are limited.
+#[tokio::test]
+async fn jobs_of_other_accounts_stay_within_the_owners_limits_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 16), Arc::new(FakeExec::new())).unwrap();
+    let hang = |id: &str| vec![spec(id, 1, &["hang"])];
+    let two = SharedRoom {
+        jobs: Some(2),
+        ..Default::default()
+    };
+    for (who, id) in [("bob", "p-1"), ("carol", "p-1")] {
+        let a = jobs.run_batch_shared(who, hang(id), "s", &two).await;
+        assert_eq!(a[0].outcome, "accepted", "{a:?}");
+        assert_eq!(a[0].job_id, id);
+    }
+    let used = SharedUse {
+        jobs: 2,
+        memory_mb: 512,
+        macos_vms: 0,
+    };
+    assert_eq!(jobs.shared_use(), used);
+    let a = jobs.run_batch_shared("bob", hang("p-2"), "s", &two).await;
+    assert_eq!(a[0].outcome, "rejected");
+    assert!(a[0].reason.contains("limits the Spaces"), "{}", a[0].reason);
+    let memory = SharedRoom {
+        memory_mb: Some(700),
+        ..Default::default()
+    };
+    let a = jobs
+        .run_batch_shared("bob", hang("p-2"), "s", &memory)
+        .await;
+    assert!(a[0].reason.contains("limits the memory"), "{}", a[0].reason);
+    // A size that would wrap around does not fit either.
+    let mut huge = hang("p-3");
+    huge[0].memory_mb = u64::MAX;
+    let a = jobs
+        .run_batch_shared("bob", huge, "s", &SharedRoom::default())
+        .await;
+    assert_eq!(a[0].outcome, "rejected", "{a:?}");
+    // The owner's.
+    let a = jobs.run_batch_for("ada", hang("p-1"), "s").await;
+    assert_eq!(a[0].outcome, "accepted");
+    assert_eq!(jobs.shared_use(), used);
+    // Bob cancels his: Carol's and the owner's run on, and there is room.
+    jobs.cancel_shared("bob", "p-1", 0, "").await.unwrap();
+    for _ in 0..500 {
+        if jobs.shared_use().jobs == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(jobs.shared_use().jobs, 1);
+    for who in ["carol", "ada"] {
+        assert_eq!(jobs.get_for(who, "p-1", false).unwrap().state, "running");
+    }
+    let a = jobs.run_batch_shared("bob", hang("p-2"), "s", &two).await;
+    assert_eq!(a[0].outcome, "accepted", "{a:?}");
+}
+
+/// The runner refuses what is the owner's whatever its caller checked.
+#[tokio::test]
+async fn the_runner_refuses_the_owners_space_and_services_to_other_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = FakeExec::new();
+    exec.kinds.push("machine".into());
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(exec.clone())).unwrap();
+    let mut machine = spec("p-1", 1, &["echo"]);
+    machine.kind = "machine".into();
+    let mut service = spec("p-2", 1, &["echo"]);
+    service.services = vec!["compat:x".into()];
+    let mut gang = spec("p-3", 1, &["echo"]);
+    gang.env = [("CUA_RANK", "0"), ("CUA_PEERS", "a:1,b:1")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+    let acks = jobs
+        .run_batch_shared(
+            "bob",
+            vec![machine, service, gang, spec("p-4", 1, &["echo"])],
+            "s",
+            &SharedRoom::default(),
+        )
+        .await;
+    let outcomes: Vec<&str> = acks.iter().map(|a| a.outcome.as_str()).collect();
+    assert_eq!(
+        outcomes,
+        ["rejected", "rejected", "rejected", "accepted"],
+        "{acks:?}"
+    );
+    for id in ["p-1", "p-2", "p-3"] {
+        assert_eq!(exec.starts(&format!("bob/{id}")), 0);
+        assert!(jobs.get_for("bob", id, false).is_none());
+    }
+}
+
+/// A cancel's reason is kept, so it is bounded.
+#[tokio::test]
+async fn a_long_cancel_reason_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    let why = "x".repeat(1 << 20);
+    let job = jobs.cancel_shared("bob", "p-1", 1, &why).await.unwrap();
+    assert_eq!(job.error.len(), 1000);
+}
+
+/// A caller that hangs up while its batch is being recorded (an RPC whose
+/// client went away) does not leave the job recorded as running, its
+/// capacity taken, and never started.
+#[tokio::test]
+async fn a_batch_whose_caller_hangs_up_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 1), Arc::new(exec.clone())).unwrap();
+    {
+        let mut call = Box::pin(jobs.run_batch(vec![spec("j1", 1, &["echo", "hi"])], "s"));
+        // Polled once: the batch is on its way to the ledger.
+        std::future::poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    wait_state(&jobs, "j1", "succeeded").await;
+    assert_eq!(exec.starts("j1"), 1);
+    // Its capacity is free again (the host has one CPU).
+    let next = jobs
+        .run_batch(vec![spec("j2", 1, &["echo", "hi"])], "s")
+        .await;
+    assert_eq!(next[0].outcome, "accepted", "{next:?}");
+}
+
+/// Large outputs come over several answers, each one a client can receive: an
+/// answer over the message limit would fail at the same cursor forever.
+#[tokio::test]
+async fn the_feed_never_answers_more_than_a_client_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 16), Arc::new(FakeExec::new())).unwrap();
+    let text = "x".repeat(10 << 20);
+    for i in 0..8 {
+        let mut s = spec(&format!("j{i}"), 1, &["echo", &text]);
+        s.max_output_bytes = 16 << 20;
+        let a = jobs.run_batch(vec![s], "s").await;
+        assert_eq!(a[0].outcome, "accepted", "{}", a[0].reason);
+    }
+    for i in 0..8 {
+        wait_state(&jobs, &format!("j{i}"), "succeeded").await;
+    }
+    let mut got = std::collections::BTreeSet::new();
+    let mut at = 0;
+    for _ in 0..100 {
+        let r = jobs.list(at, 1000, Duration::from_millis(500), true).await;
+        let bytes: usize = r.jobs.iter().map(|j| j.stdout.len()).sum();
+        assert!(
+            bytes < cua_spacesd_client::MAX_MESSAGE_BYTES,
+            "{bytes} bytes in one answer"
+        );
+        assert!(!r.more || r.next_seq > at, "no progress");
+        at = r.next_seq;
+        got.extend(
+            r.jobs
+                .iter()
+                .filter(|j| j.state == "succeeded" && j.stdout.len() == text.len() + 1)
+                .map(|j| j.job_id.clone()),
+        );
+        if got.len() == 8 {
+            return;
+        }
+    }
+    panic!("only {got:?}");
+}
+
+/// The newest record passing its retention does not make a scheduler's
+/// cursor look ahead of the ledger: nothing is served to it again.
+#[tokio::test(start_paused = true)]
+async fn a_cursor_stands_when_the_newest_record_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), 4);
+    cfg.retention = Duration::from_millis(1);
+    let jobs = NodeJobs::open(cfg, Arc::new(FakeExec::new())).unwrap();
+    jobs.run_batch(vec![spec("long", 1, &["hang"])], "s").await;
+    jobs.run_batch(vec![spec("short", 1, &["echo", "x"])], "s")
+        .await;
+    let mut cursor = 0;
+    for _ in 0..5000 {
+        let feed = jobs.list(0, 0, Duration::ZERO, false).await;
+        if feed.jobs.iter().any(|j| j.state == "succeeded") {
+            cursor = feed.next_seq;
+            break;
+        }
+        // The ledger is written by a real thread, on real time.
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    assert!(cursor > 0, "the short job's end is in the feed");
+    std::thread::sleep(Duration::from_millis(5));
+    // Past the runner's next sweep.
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert!(jobs.get("short").is_none(), "the ended job is forgotten");
+    assert!(jobs.get("long").is_some());
+    let next = jobs.list(cursor, 0, Duration::ZERO, false).await;
+    assert_eq!((next.jobs.len(), next.next_seq), (0, cursor));
 }

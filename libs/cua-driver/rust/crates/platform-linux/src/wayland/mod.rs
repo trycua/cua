@@ -64,6 +64,7 @@ pub mod portal_screenshot;
 mod primary_seat;
 #[cfg(any(feature = "portal-input", test))]
 mod region_route;
+pub(crate) mod seat_input;
 pub(crate) mod shell_cursor;
 pub mod shell_helper;
 mod shm;
@@ -100,7 +101,7 @@ pub use layout::DesktopInputSpace;
 pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
 #[cfg(test)]
 pub(crate) use pointer::tests::vptr_output_mode_tests as fake_pointer;
-pub(crate) use pointer::{click_window, element_pointer_gap, PointerButton};
+pub(crate) use pointer::{click_focused, element_pointer_gap, PointerButton};
 pub use pointer::{drag, last_synth_cursor_pos, scroll, scroll_at};
 pub(crate) use text_keys::NOTHING_TYPED;
 pub(crate) use windows::{
@@ -242,4 +243,50 @@ pub fn ensure_nested_session() {
             Err(e) => tracing::error!("cua nested compositor '{comp}' spawn failed: {e}"),
         }
     });
+}
+
+/// Retain a real in-flight operation for the worker cancellation tests.
+#[cfg(test)]
+async fn admitted_worker() -> (
+    cua_driver_core::wire::Wire,
+    String,
+    cua_driver_core::session::WorkerLease,
+) {
+    use cua_driver_core::{
+        protocol::ToolResult,
+        session,
+        wire::{ToolDef, Wire},
+    };
+    let mut wire = Wire::new();
+    wire.narrow(&cua_driver_core::Restrictions::parse("allow: [worker]").unwrap());
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let send = std::sync::Mutex::new(Some(send));
+    wire.register_call_handler(
+        ToolDef {
+            name: "worker".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type":"object"}),
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        },
+        move |call, _, _| {
+            let id = call.session().unwrap();
+            let lease = session::retain_worker(id, id).unwrap();
+            send.lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(lease)
+                .ok()
+                .unwrap();
+            async { ToolResult::text("ok") }
+        },
+    );
+    let _ = wire
+        .invoke("worker", serde_json::json!({"session":"test-worker"}))
+        .await;
+    let id = wire.runtime_session_key("test-worker");
+    (wire, id, recv.await.unwrap())
 }

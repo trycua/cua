@@ -24,60 +24,13 @@ public protocol CommandRunning: Sendable {
     func run(_ executable: String, _ arguments: [String], timeout: TimeInterval) -> CommandResult
 }
 
-/// `Process`, bounded by `timeout` (then terminated). Standard output is
-/// kept (bounded); standard error is dropped.
+/// Runs commands for real (`BoundedProcess`). Standard error is dropped.
 public struct ProcessRunner: CommandRunning {
     public init() {}
 
     public func run(_ executable: String, _ arguments: [String], timeout: TimeInterval) -> CommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-        do { try process.run() } catch {
-            return CommandResult(status: -1, output: error.localizedDescription)
-        }
-        // Read while it runs so a full pipe never blocks it.
-        let reader = OutputReader(pipe.fileHandleForReading)
-        var timedOut = false
-        if done.wait(timeout: .now() + timeout) == .timedOut {
-            timedOut = true
-            process.terminate()
-            if done.wait(timeout: .now() + 2) == .timedOut { kill(process.processIdentifier, SIGKILL); done.wait() }
-        }
-        return CommandResult(status: process.terminationStatus, output: reader.finish(), timedOut: timedOut)
-    }
-}
-
-/// Collects a pipe's output on a background queue (at most 1 MiB).
-private final class OutputReader: @unchecked Sendable {
-    private var data = Data()
-    private let lock = NSLock()
-    private let finished = DispatchSemaphore(value: 0)
-
-    init(_ handle: FileHandle) {
-        DispatchQueue.global().async { [self] in
-            while true {
-                let chunk = handle.availableData
-                if chunk.isEmpty { break }
-                lock.lock()
-                if data.count < 1 << 20 { data.append(chunk) }
-                lock.unlock()
-            }
-            finished.signal()
-        }
-    }
-
-    func finish() -> String {
-        _ = finished.wait(timeout: .now() + 2)
-        lock.lock()
-        defer { lock.unlock() }
-        return String(decoding: data, as: UTF8.self)
+        let r = BoundedProcess.run(executable, arguments, timeout: timeout)
+        return CommandResult(status: r.status, output: r.launchFailure ?? r.stdout, timedOut: r.timedOut)
     }
 }
 

@@ -4,65 +4,91 @@ import Virtualization
 
 // MARK: - Shared VM Manager
 
+/// The VMs this process runs, each known by its directory: VMs in different
+/// storage locations can share a name.
 @MainActor
 final class SharedVM {
     static let shared: SharedVM = SharedVM()
-    private var runningVMs: [String: VM] = [:]
+
+    /// One run, from the moment it is requested until `end`.
+    final class RunEntry {
+        fileprivate var key: String
+        /// Set once the run holds the VM's run lock; nil while it starts.
+        fileprivate(set) var vm: VM?
+
+        fileprivate init(key: String) { self.key = key }
+    }
+
+    private var entries: [String: RunEntry] = [:]
 
     private init() {}
 
-    func getVM(name: String) -> VM? {
-        return runningVMs[name]
-    }
-
-    func setVM(name: String, vm: VM) {
-        runningVMs[name] = vm
-    }
-
-    func removeVM(name: String) {
-        runningVMs.removeValue(forKey: name)
-    }
-
-    /// A VM other than `name` this process runs with MAC address `mac`.
-    func runningName(withMAC mac: String, except name: String) -> String? {
-        runningVMs.first { $0.key != name && $0.value.config.macAddress?.lowercased() == mac.lowercased() }?.key
-    }
-
-    /// Removes the entry for `name` only while it still holds `vm`, so a run
-    /// that ends never drops a later run's entry.
-    func removeVM(name: String, ifSame vm: VM) {
-        if runningVMs[name] === vm {
-            runningVMs.removeValue(forKey: name)
+    /// Reserves `directory` for a run. Throws `VMError.alreadyRunning` while
+    /// this process runs or starts that VM, and leaves that run's entry alone.
+    func beginRun(of directory: VMDirectory) throws -> RunEntry {
+        let key = directory.canonicalPath
+        if let current = entries[key], current.vm?.isRunActive ?? true {
+            throw VMError.alreadyRunning(directory.name)
         }
+        let entry = RunEntry(key: key)
+        entries[key] = entry
+        return entry
     }
 
-    /// The cached VM for `name` while its guest still runs in this process.
-    /// An entry for a guest that already stopped is dropped.
-    func liveVM(name: String) -> VM? {
-        guard let vm = runningVMs[name] else { return nil }
-        guard vm.isRunActive else {
-            runningVMs.removeValue(forKey: name)
-            return nil
-        }
+    /// Records the VM of a run that now holds the run lock.
+    func attach(_ vm: VM, to entry: RunEntry) {
+        entry.vm = vm
+    }
+
+    /// Ends the run. A later run of the same VM keeps its own entry.
+    func endRun(_ entry: RunEntry) {
+        if entries[entry.key] === entry { entries.removeValue(forKey: entry.key) }
+    }
+
+    /// Follows a running VM to its new directory after a rename.
+    func move(_ vm: VM, to directory: VMDirectory) {
+        guard let entry = entries.values.first(where: { $0.vm === vm }) else { return }
+        endRun(entry)
+        entry.key = directory.canonicalPath
+        entries[entry.key] = entry
+    }
+
+    /// The VM in `directory` while its guest runs in this process.
+    func liveVM(in directory: VMDirectory) -> VM? {
+        guard let vm = entries[directory.canonicalPath]?.vm, vm.isRunActive else { return nil }
         return vm
     }
 
-    /// Drops cached VMs whose guest no longer runs in this process, such as a
-    /// guest that shut itself down.
-    func removeStoppedVMs() {
-        runningVMs = runningVMs.filter { $0.value.isRunActive }
+    /// Every VM named `name` that runs in this process.
+    func liveVMs(named name: String) -> [VM] {
+        entries.values.compactMap(\.vm).filter { $0.isRunActive && $0.name == name }
+    }
+
+    /// The name of a VM other than the one in `directory` that this process
+    /// runs with MAC address `mac`.
+    func runningName(withMAC mac: String, except directory: VMDirectory) -> String? {
+        let key = directory.canonicalPath
+        return entries.first {
+            $0.key != key && $0.value.vm?.isRunActive == true
+                && $0.value.vm?.config.macAddress?.lowercased() == mac.lowercased()
+        }?.value.vm?.name
     }
 }
 
 // MARK: - Pull Progress Tracker
 
-/// Tracks async pulls keyed by VM name: their byte progress (read by
-/// `GET /lume/vms/:name`), their errors, and the task running each async pull
-/// so `POST /lume/pull/cancel` can stop it.
+/// Tracks pulls: their byte progress (read by `GET /lume/vms/:name`), their
+/// errors, and the task running each async pull so `POST /lume/pull/cancel`
+/// can stop it.
 ///
-/// Every pull gets a token from `begin`; progress and the final outcome are
-/// only applied while that token is the name's current pull, so a late
-/// progress update can never bring back a finished or cancelled entry.
+/// Every pull is known by the token `begin` returns, so overlapping pulls keep
+/// their own progress, outcome and cancel handle. A caller asks by VM name and,
+/// to tell apart VMs that share one, by `target`: the VM directory the pull
+/// ends up in (`LumeController.pullTarget`). Without a target on either side
+/// the name alone decides, and the newest pull of the name answers.
+///
+/// A VM that is there and can be read is never hidden: neither a pull that
+/// failed nor one that began when the VM already existed answers for its name.
 actor PullProgressTracker {
     static let shared = PullProgressTracker()
 
@@ -81,59 +107,105 @@ actor PullProgressTracker {
         case timedOut
     }
 
+    /// What a pull is for. `target` is nil when the caller did not say.
+    private struct Subject: Hashable {
+        let name: String
+        let target: String?
+
+        func matches(_ name: String, _ target: String?) -> Bool {
+            self.name == name
+                && (target == nil || self.target == nil || self.target == target)
+        }
+    }
+
     private struct ActivePull {
-        let token: UUID
+        let subject: Subject
+        let order: Int
         let cancellable: Bool
+        /// The VM existed before this pull began.
+        let hasExistingVM: Bool
         var progress: PullProgress
         var task: Task<Void, Never>?
         var cancelRequested = false
     }
 
-    private var active: [String: ActivePull] = [:]
-    private var errors: [String: String] = [:]
-    private var waiters: [UUID: [UUID: CheckedContinuation<Bool, Never>]] = [:]
+    private struct Failure {
+        let message: String
+        let order: Int
+    }
 
-    init() {}
+    private var active: [UUID: ActivePull] = [:]
+    private var failures: [Subject: Failure] = [:]
+    private var waiters: [UUID: [UUID: CheckedContinuation<Bool, Never>]] = [:]
+    private var lastOrder = 0
+    private let isReadable: @Sendable (_ name: String, _ target: String?) -> Bool
+
+    /// `isReadable` says whether a VM is there and can be read.
+    init(
+        isReadable: @escaping @Sendable (_ name: String, _ target: String?) -> Bool = { name, target in
+            if let target { return VMDirectory(Path(target)).isReadable() }
+            let all = (try? Home().getAllVMDirectories()) ?? []
+            return all.contains { $0.directory.name == name && $0.directory.isReadable() }
+        }
+    ) {
+        self.isReadable = isReadable
+    }
 
     /// Starts tracking a pull for `name` and returns its token. A cancellable
     /// pull is one whose task is handed over with `attach`.
-    func begin(name: String, cancellable: Bool) -> UUID {
+    func begin(name: String, target: VMDirectory? = nil, cancellable: Bool) -> UUID {
         let token = UUID()
-        active[name] = ActivePull(token: token, cancellable: cancellable, progress: .zero)
-        errors.removeValue(forKey: name)
+        let subject = Subject(name: name, target: target?.canonicalPath)
+        lastOrder += 1
+        active[token] = ActivePull(
+            subject: subject, order: lastOrder, cancellable: cancellable,
+            hasExistingVM: isReadable(name, subject.target), progress: .zero)
+        failures.removeValue(forKey: subject)
         return token
     }
 
+    /// Starts tracking a cancellable pull, or returns nil when one for the same
+    /// VM already runs. One step, so of two starts at the same time only one pulls.
+    func beginUnlessPulling(name: String, target: VMDirectory) -> UUID? {
+        guard activeCancellableToken(for: name, target: target) == nil else { return nil }
+        return begin(name: name, target: target, cancellable: true)
+    }
+
+    /// The newest pull that `condition` holds for.
+    private func newestPull(
+        for name: String, target: VMDirectory?, where condition: (ActivePull) -> Bool
+    ) -> UUID? {
+        let path = target?.canonicalPath
+        return active.filter { $0.value.subject.matches(name, path) && condition($0.value) }
+            .max { $0.value.order < $1.value.order }?.key
+    }
+
     /// The token of the cancellable pull running for `name`, if any.
-    func activeCancellableToken(for name: String) -> UUID? {
-        guard let entry = active[name], entry.cancellable else { return nil }
-        return entry.token
+    func activeCancellableToken(for name: String, target: VMDirectory? = nil) -> UUID? {
+        newestPull(for: name, target: target) { $0.cancellable }
     }
 
     /// Hands over the task running the pull `token`. If a cancel already
     /// arrived, the task is cancelled right away.
     func attach(_ task: Task<Void, Never>, name: String, token: UUID) {
-        guard var entry = active[name], entry.token == token else { return }
-        entry.task = task
-        active[name] = entry
-        if entry.cancelRequested { task.cancel() }
+        guard active[token] != nil else { return }
+        active[token]?.task = task
+        if active[token]?.cancelRequested == true { task.cancel() }
     }
 
     func setProgress(_ value: PullProgress, for name: String, token: UUID) {
-        guard var entry = active[name], entry.token == token, !entry.cancelRequested else { return }
-        entry.progress = value
-        active[name] = entry
+        guard active[token]?.cancelRequested == false else { return }
+        active[token]?.progress = value
     }
 
     /// Records how the pull `token` ended and wakes up anyone waiting on it.
     /// A pull that was asked to cancel leaves no entry and no error behind.
     func finish(name: String, token: UUID, outcome: Outcome) {
-        if let entry = active[name], entry.token == token {
-            active.removeValue(forKey: name)
-            if case .failed(let message) = outcome, !entry.cancelRequested {
-                errors[name] = message
+        if let pull = active.removeValue(forKey: token) {
+            if case .failed(let message) = outcome, !pull.cancelRequested {
+                failures[pull.subject] = Failure(message: message, order: pull.order)
             } else {
-                errors.removeValue(forKey: name)
+                failures.removeValue(forKey: pull.subject)
             }
         }
         if let pending = waiters.removeValue(forKey: token) {
@@ -141,14 +213,17 @@ actor PullProgressTracker {
         }
     }
 
-    /// Cancels the async pull running for `name` and waits up to `timeout`
-    /// seconds for its task to end (the task cleans up before it ends).
-    func cancel(name: String, timeout: TimeInterval = 30) async -> CancelOutcome {
-        guard var entry = active[name], entry.cancellable else { return .notFound }
-        let token = entry.token
-        entry.cancelRequested = true
-        active[name] = entry
-        entry.task?.cancel()
+    /// Cancels the newest async pull running for `name` and waits up to
+    /// `timeout` seconds for its task to end (the task cleans up before it
+    /// ends). Other pulls of the name keep running and can be cancelled next.
+    func cancel(
+        name: String, target: VMDirectory? = nil, timeout: TimeInterval = 30
+    ) async -> CancelOutcome {
+        guard let token = newestPull(for: name, target: target, where: {
+            $0.cancellable && !$0.cancelRequested
+        }) ?? activeCancellableToken(for: name, target: target) else { return .notFound }
+        active[token]?.cancelRequested = true
+        active[token]?.task?.cancel()
 
         let waiterId = UUID()
         let timer = Task { [weak self] in
@@ -168,21 +243,27 @@ actor PullProgressTracker {
         }
     }
 
-    func getPullProgress(for name: String) -> PullProgress? {
-        guard let entry = active[name], !entry.cancelRequested else { return nil }
-        return entry.progress
+    /// The progress of the pull that is making the VM `name`.
+    func getPullProgress(for name: String, target: VMDirectory? = nil) -> PullProgress? {
+        newestPull(for: name, target: target) { !$0.cancelRequested && !$0.hasExistingVM }
+            .flatMap { active[$0]?.progress }
     }
 
-    func getProgress(for name: String) -> Double? {
-        getPullProgress(for: name)?.percent
+    func getProgress(for name: String, target: VMDirectory? = nil) -> Double? {
+        getPullProgress(for: name, target: target)?.percent
     }
 
-    func getError(for name: String) -> String? {
-        return errors[name]
+    /// Why the last pull for `name` failed, while that left no VM to read.
+    func getError(for name: String, target: VMDirectory? = nil) -> String? {
+        let path = target?.canonicalPath
+        let failure = failures.filter { $0.key.matches(name, path) }
+            .max { $0.value.order < $1.value.order }
+        guard let failure, !isReadable(name, failure.key.target ?? path) else { return nil }
+        return failure.value.message
     }
 
-    func isPulling(_ name: String) -> Bool {
-        return active[name] != nil
+    func isPulling(_ name: String, target: VMDirectory? = nil) -> Bool {
+        newestPull(for: name, target: target) { _ in true } != nil
     }
 }
 
@@ -195,6 +276,11 @@ final class LumeController {
     private let vmFactory: VMFactory
     private let runLockProbe: RunLockProbe
     private let hostVolumeSpaceProbe: HostVolumeSpaceProbe
+    private let registryFactory: ImageRegistryFactory
+
+    /// Makes the registry for (registry, organization, username, password).
+    typealias ImageRegistryFactory =
+        (String?, String?, String?, String?) throws -> any ImageRegistry
 
     // MARK: - Initialization
 
@@ -203,24 +289,24 @@ final class LumeController {
         imageLoaderFactory: ImageLoaderFactory = DefaultImageLoaderFactory(),
         vmFactory: VMFactory = DefaultVMFactory(),
         runLockProbe: RunLockProbe = LsofRunLockProbe(),
-        hostVolumeSpaceProbe: HostVolumeSpaceProbe = FoundationHostVolumeSpaceProbe()
+        hostVolumeSpaceProbe: HostVolumeSpaceProbe = FoundationHostVolumeSpaceProbe(),
+        registryFactory: @escaping ImageRegistryFactory = RegistryFactory.createRegistry
     ) {
         self.home = home
         self.imageLoaderFactory = imageLoaderFactory
         self.vmFactory = vmFactory
         self.runLockProbe = runLockProbe
         self.hostVolumeSpaceProbe = hostVolumeSpaceProbe
+        self.registryFactory = registryFactory
     }
 
     // MARK: - Public VM Management Methods
 
     /// The VMs whose guests are running, across all storage locations unless
-    /// `storage` names one. Cache entries for guests that already stopped are
-    /// dropped first, so a guest that shut itself down is not counted as running.
+    /// `storage` names one. A guest that shut itself down is not counted as running.
     @MainActor
     public func runningVMs(storage: String? = nil) throws -> [VMDetails] {
-        SharedVM.shared.removeStoppedVMs()
-        return try list(storage: storage).filter { $0.status == "running" }
+        try list(storage: storage).filter { $0.status == "running" }
     }
 
     /// Lists all virtual machines in the system
@@ -232,15 +318,15 @@ final class LumeController {
                 // If storage is specified, only return VMs from that location
                 if storage.contains("/") || storage.contains("\\") {
                     // Direct path - check if it exists
-                    if !FileManager.default.fileExists(atPath: storage) {
+                    let directory = Path(storage)
+                    if !directory.exists() {
                         // Return empty array if the path doesn't exist
                         return []
                     }
 
                     // Try to get all VMs from the specified path
-                    let directoryURL = URL(fileURLWithPath: storage)
                     let contents = try FileManager.default.contentsOfDirectory(
-                        at: directoryURL,
+                        at: directory.url,
                         includingPropertiesForKeys: [.isDirectoryKey],
                         options: .skipsHiddenFiles
                     )
@@ -344,7 +430,7 @@ final class LumeController {
         }
 
         // Check if VM is running via SharedVM cache (same-process fast path)
-        let runningVM = SharedVM.shared.liveVM(name: vmName)
+        let runningVM = SharedVM.shared.liveVM(in: vmDir)
         var isRunning = runningVM != nil
 
         // Get VNC URL and IP address only if running
@@ -367,7 +453,8 @@ final class LumeController {
                     let live: Bool?
                     if let pid = session.pid {
                         live = runLockProbe.isLiveLockHolder(
-                            pid: pid, ofFileAt: vmDir.configPath.path)
+                            pid: pid,
+                            ofFileAt: (vmDir.heldRunLock() ?? vmDir.configPath).path)
                     } else {
                         live = false
                     }
@@ -411,8 +498,7 @@ final class LumeController {
             } else if hasActiveRunLock(vmDir: vmDir) {
                 // `sessions.json` is missing or unreadable (for example, removed
                 // while another process runs the VM, or before startup writes
-                // it). The exclusive lock on `config.json` still proves an
-                // active run without spawning `lsof` or contacting the daemon.
+                // it). The run lock still proves an active run without spawning `lsof` or contacting the daemon.
                 isRunning = true
                 sessionSuppressesVNCUrl = true
             }
@@ -450,14 +536,15 @@ final class LumeController {
         )
     }
 
-    /// Returns true when a VM run holds the exclusive `flock` on `config.json`.
+    /// Returns true when a VM run holds its exclusive lock.
     ///
-    /// Both `VM.run` and `MacDiskResizer` take an exclusive lock on
-    /// `config.json`, while only an offline resize also holds the sibling
+    /// Only a run locks `.run.lock`. A run of a Lume without that file locks
+    /// `config.json`, and so does `MacDiskResizer`, while only an offline resize also holds the sibling
     /// resize guard exclusively (`VM.run` takes it shared) or arms
     /// `resize.lock.json`. Probing is read-only so `list` and `get` never
     /// contend with each other or a starting VM.
     private func hasActiveRunLock(vmDir: VMDirectory) -> Bool {
+        if RunOwner.lockHeld(vmDir.runLockPath.url) == true { return true }
         guard RunOwner.lockHeld(vmDir.configPath.url) == true else {
             return false
         }
@@ -491,12 +578,26 @@ final class LumeController {
         }
     }
 
-    /// Classifies resize-guard contention using the transaction marker as the
-    /// authoritative signal. A running VM intentionally holds the guard for
-    /// its lifetime, so lock contention without a marker is not an interrupted
-    /// resize and must not suggest rollback.
-    private func resizeGuardContentionError(_ vmDir: VMDirectory, name: String) -> DiskResizeError {
-        vmDir.hasResizeMarker() ? .resizeInProgress(name) : .vmRunning(name)
+    /// Whether `storage` is a directory rather than the name of a location.
+    private static func isPath(_ storage: String) -> Bool {
+        storage.contains("/") || storage.contains("\\")
+    }
+
+    /// Finds VM `name`, in any location unless `storage` names one. Everything
+    /// that acts on an existing VM resolves it here, once, and then uses that
+    /// directory: the name alone can mean several VMs.
+    private func locateVM(
+        _ name: String, storage: String?
+    ) throws -> (directory: VMDirectory, location: String?) {
+        guard let storage, Self.isPath(storage) else {
+            let location = try validateVMExists(name, storage: storage)
+            return (try home.getVMDirectory(name, storage: location), location)
+        }
+        let vmDir = try home.getVMDirectoryFromPath(name, storagePath: storage)
+        guard vmDir.initialized() else {
+            throw vmDir.exists() ? VMError.notInitialized(name) : VMError.notFound(name)
+        }
+        return (vmDir, storage)
     }
 
     /// Clones a stopped VM (APFS copy-on-write). The clone gets a new MAC
@@ -523,58 +624,25 @@ final class LumeController {
             ])
 
         do {
-            // Validate source VM exists
-            let actualSourceLocation = try self.validateVMExists(normalizedName, storage: sourceLocation)
-
-            // Check if source VM is still being provisioned
-            let sourceVmDir = try home.getVMDirectory(normalizedName, storage: actualSourceLocation)
-            guard let resizeGuard = try sourceVmDir.tryAcquireResizeGuard(exclusive: false) else {
-                throw resizeGuardContentionError(sourceVmDir, name: normalizedName)
-            }
-            defer {
-                flock(resizeGuard.fileDescriptor, LOCK_UN)
-                try? resizeGuard.close()
-            }
-            try validateNotProvisioning(sourceVmDir, name: normalizedName)
-            try validateNoPendingResize(sourceVmDir, name: normalizedName)
-
+            let (sourceVmDir, actualSourceLocation) = try locateVM(
+                normalizedName, storage: sourceLocation)
             let destinationVmDir = try home.getVMDirectory(normalizedNewName, storage: destLocation)
-            guard let destinationGuard = try destinationVmDir.tryAcquireResizeGuard(exclusive: true)
-            else {
-                throw resizeGuardContentionError(destinationVmDir, name: normalizedNewName)
-            }
-            defer {
-                flock(destinationGuard.fileDescriptor, LOCK_UN)
-                try? destinationGuard.close()
+            if destinationVmDir.exists() {
+                Logger.error(
+                    "Destination VM already exists",
+                    metadata: ["destination": normalizedNewName])
+                throw HomeError.directoryAlreadyExists(path: destinationVmDir.dir.path)
             }
 
-            // Check the source is not running: this process runs it, or
-            // its session proves another one does. Not by its MAC address:
-            // a clone with a saved state shares its source's address, so a
-            // stopped clone would look running while its source runs.
-            if getVMDetailsLightweight(
-                vmDir: sourceVmDir, locationName: actualSourceLocation ?? "home")?.status
-                == "running"
-            {
-                Logger.error("Cannot clone a running VM", metadata: ["source": normalizedName])
-                throw VMError.alreadyRunning(normalizedName)
-            }
+            // Held until the copy is complete, so the source cannot start,
+            // resize or change meanwhile.
+            let sourceUse = try sourceVmDir.acquireExclusiveUse(
+                running: VMError.alreadyRunning(normalizedName))
+            defer { LockFile.release(sourceUse) }
+            try validateNotProvisioning(sourceVmDir, name: normalizedName)
+            let destinationUse = try destinationVmDir.acquireExclusiveUse()
+            defer { LockFile.release(destinationUse) }
 
-            // Check if destination already exists
-            do {
-                if destinationVmDir.exists() {
-                    Logger.error(
-                        "Destination VM already exists",
-                        metadata: ["destination": normalizedNewName])
-                    throw HomeError.directoryAlreadyExists(path: destinationVmDir.dir.path)
-                }
-            } catch VMLocationError.locationNotFound {
-                // Location not found is okay, we'll create it
-            } catch VMError.notFound {
-                // VM not found is okay, we'll create it
-            }
-
-            // Clone the VM directory (uses APFS clonefile for disk.img)
             if withSavedState && !sourceVmDir.hasSavedState() {
                 throw VMError.internalError(
                     "VM '\(normalizedName)' has no saved state to clone (suspend it first)")
@@ -582,28 +650,25 @@ final class LumeController {
             try home.cloneVMDirectory(
                 from: normalizedName,
                 to: normalizedNewName,
-                sourceLocation: sourceLocation,
+                sourceLocation: actualSourceLocation,
                 destLocation: destLocation,
                 includeSavedState: withSavedState
-            )
-            if withSavedState {
-                Logger.info(
-                    "VM cloned with its saved state",
-                    metadata: ["source": normalizedName, "destination": normalizedNewName])
-                return
+            ) { copy in
+                if withSavedState { return }
+                // The copy gets its own identity before it becomes a VM.
+                var config = try copy.loadConfig()
+                config.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
+                config.setMachineIdentifier(
+                    DarwinVirtualizationService.generateMachineIdentifier())
+                try copy.saveConfig(config)
             }
-
-            // Update MAC address in the cloned VM to ensure uniqueness
-            let clonedVM = try get(name: normalizedNewName, storage: destLocation)
-            try clonedVM.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
-
-            // Update MAC Identifier in the cloned VM to ensure uniqueness
-            try clonedVM.setMachineIdentifier(
-                DarwinVirtualizationService.generateMachineIdentifier())
 
             Logger.info(
                 "VM cloned successfully",
-                metadata: ["source": normalizedName, "destination": normalizedNewName])
+                metadata: [
+                    "source": normalizedName, "destination": normalizedNewName,
+                    "savedState": "\(withSavedState)",
+                ])
         } catch {
             Logger.error("Failed to clone VM", metadata: ["error": error.localizedDescription])
             throw error
@@ -614,30 +679,8 @@ final class LumeController {
     public func get(name: String, storage: String? = nil) throws -> VM {
         let normalizedName = normalizeVMName(name: name)
         do {
-            let vm: VM
-            if let storagePath = storage, storagePath.contains("/") || storagePath.contains("\\") {
-                // Storage is a direct path
-                let vmDir = try home.getVMDirectoryFromPath(normalizedName, storagePath: storagePath)
-                guard vmDir.initialized() else {
-                    // Throw a specific error if the directory exists but isn't a valid VM
-                    if vmDir.exists() {
-                        throw VMError.notInitialized(normalizedName)
-                    } else {
-                        throw VMError.notFound(normalizedName)
-                    }
-                }
-                // Pass the path as the storage context
-                vm = try self.loadVM(vmDir: vmDir, storage: storagePath)
-            } else {
-                // Storage is nil or a named location
-                let actualLocation = try self.validateVMExists(
-                    normalizedName, storage: storage)
-
-                let vmDir = try home.getVMDirectory(normalizedName, storage: actualLocation)
-                // loadVM will re-check initialized, but good practice to keep validateVMExists result.
-                vm = try self.loadVM(vmDir: vmDir, storage: actualLocation)
-            }
-            return vm
+            let (vmDir, location) = try locateVM(normalizedName, storage: storage)
+            return try self.loadVM(vmDir: vmDir, storage: location)
         } catch {
             Logger.error(
                 "Failed to get VM",
@@ -656,29 +699,12 @@ final class LumeController {
     public func getDetails(name: String, storage: String? = nil) throws -> VMDetails {
         let normalizedName = normalizeVMName(name: name)
         do {
-            let vmDir: VMDirectory
-            let locationName: String
-
-            if let storagePath = storage, storagePath.contains("/") || storagePath.contains("\\") {
-                // Storage is a direct path
-                vmDir = try home.getVMDirectoryFromPath(normalizedName, storagePath: storagePath)
-                guard vmDir.initialized() else {
-                    if vmDir.exists() {
-                        throw VMError.notInitialized(normalizedName)
-                    } else {
-                        throw VMError.notFound(normalizedName)
-                    }
-                }
-                locationName = storagePath
-            } else {
-                // Storage is nil or a named location - find the VM
-                let actualLocation = try self.validateVMExists(normalizedName, storage: storage)
-                vmDir = try home.getVMDirectory(normalizedName, storage: actualLocation)
-                locationName = actualLocation ?? "home"
-            }
+            let (vmDir, location) = try locateVM(normalizedName, storage: storage)
 
             // Use the lightweight path that includes provisioning status
-            guard let details = getVMDetailsLightweight(vmDir: vmDir, locationName: locationName) else {
+            guard let details = getVMDetailsLightweight(
+                vmDir: vmDir, locationName: location ?? "home")
+            else {
                 throw VMError.notFound(normalizedName)
             }
             return details
@@ -691,6 +717,20 @@ final class LumeController {
                 ])
             throw error
         }
+    }
+
+    /// Whether this process runs the VM and its guest has started. Without
+    /// `storage`, any running VM of that name counts.
+    @MainActor
+    func isGuestRunning(name: String, storage: String? = nil) -> Bool {
+        let normalizedName = normalizeVMName(name: name)
+        guard let storage else {
+            return SharedVM.shared.liveVMs(named: normalizedName).contains { $0.isGuestRunning }
+        }
+        guard let vmDir = try? locateVM(normalizedName, storage: storage).directory else {
+            return false
+        }
+        return SharedVM.shared.liveVM(in: vmDir)?.isGuestRunning == true
     }
 
     @MainActor
@@ -710,6 +750,8 @@ final class LumeController {
         vncPort: Int = 0,
         networkMode: NetworkMode = .nat
     ) async throws {
+        // Every later lookup normalizes the name too.
+        let name = normalizeVMName(name: name)
         Logger.info(
             "Creating VM",
             metadata: [
@@ -727,18 +769,16 @@ final class LumeController {
             ])
 
         // Validate parameters upfront
-        try validateCreateParameters(name: name, os: os, ipsw: ipsw, storage: storage)
+        try validateCreateParameters(
+            name: name, os: os, cpuCount: cpuCount, memorySize: memorySize, diskSize: diskSize,
+            display: display, ipsw: ipsw, storage: storage)
 
         // Create target VM directory early with provisioning marker
         // so VM appears in list immediately with "provisioning" status
         let vmDir = try home.getVMDirectory(name, storage: storage)
+        let created = try createVMDirectory(vmDir, name: name)
 
         do {
-            try FileManager.default.createDirectory(
-                atPath: vmDir.dir.path,
-                withIntermediateDirectories: true
-            )
-
             // Create minimal config so VM shows up in list
             let config = try VMConfig(
                 os: os,
@@ -755,7 +795,7 @@ final class LumeController {
             Logger.info("Provisioning marker created", metadata: ["name": name])
         } catch {
             // Clean up if we fail to set up provisioning marker
-            try? vmDir.delete()
+            try? created.remove()
             Logger.error("Failed to create VM", metadata: ["error": error.localizedDescription])
             throw error
         }
@@ -783,7 +823,7 @@ final class LumeController {
                 debugDir: debugDir,
                 noDisplay: noDisplay,
                 vncPort: vncPort,
-                vmDir: vmDir,
+                created: created,
                 networkMode: networkMode
             )
 
@@ -802,7 +842,7 @@ final class LumeController {
         } catch {
             // Clean up the pre-created directory on failure. If deletion fails, keep the
             // provisioning marker intact so the leftover VM remains discoverable.
-            cleanupFailedCreateVMDirectory(vmDir, context: "creation")
+            cleanupFailedCreateVMDirectory(created, context: "creation")
             Logger.error("Failed to create VM", metadata: ["error": error.localizedDescription])
             TelemetryClient.shared.recordProvisioningCompleted(
                 transport: .cli,
@@ -844,6 +884,8 @@ final class LumeController {
         networkMode: NetworkMode = .nat,
         telemetryTransport: TelemetryTransport = .http
     ) throws {
+        // Every later lookup normalizes the name too.
+        let name = normalizeVMName(name: name)
         Logger.info(
             "Starting async VM creation",
             metadata: [
@@ -854,18 +896,16 @@ final class LumeController {
             ])
 
         // Validate parameters upfront (this checks VM doesn't already exist)
-        try validateCreateParameters(name: name, os: os, ipsw: ipsw, storage: storage)
+        try validateCreateParameters(
+            name: name, os: os, cpuCount: cpuCount, memorySize: memorySize, diskSize: diskSize,
+            display: display, ipsw: ipsw, storage: storage)
 
         // Create VM directory and provisioning marker BEFORE spawning background task
         // so VM appears in list immediately with "provisioning" status
         let vmDir = try home.getVMDirectory(name, storage: storage)
+        let created = try createVMDirectory(vmDir, name: name)
 
         do {
-            try FileManager.default.createDirectory(
-                atPath: vmDir.dir.path,
-                withIntermediateDirectories: true
-            )
-
             // Create minimal config so VM shows up in list
             let config = try VMConfig(
                 os: os,
@@ -882,7 +922,7 @@ final class LumeController {
             Logger.info("Provisioning marker created", metadata: ["name": name])
         } catch {
             // Clean up if we fail to set up provisioning marker
-            try? vmDir.delete()
+            try? created.remove()
             Logger.error("Failed to create VM", metadata: ["error": error.localizedDescription])
             throw error
         }
@@ -914,7 +954,7 @@ final class LumeController {
                     ipsw: ipsw,
                     storage: storage,
                     unattendedConfig: unattendedConfig,
-                    vmDir: vmDir,
+                    created: created,
                     networkMode: networkMode
                 )
 
@@ -933,7 +973,7 @@ final class LumeController {
             } catch {
                 // Clean up the pre-created directory on failure. If deletion fails, keep the
                 // provisioning marker intact so the leftover VM remains discoverable.
-                controller.cleanupFailedCreateVMDirectory(vmDir, context: "async creation")
+                controller.cleanupFailedCreateVMDirectory(created, context: "async creation")
                 Logger.error("Async VM creation failed",
                             metadata: ["name": name, "error": error.localizedDescription])
                 TelemetryClient.shared.recordProvisioningCompleted(
@@ -948,18 +988,29 @@ final class LumeController {
         }
     }
 
-    private func cleanupFailedCreateVMDirectory(_ vmDir: VMDirectory, context: String) {
+    /// Creates the directory of a new VM. Of two creations of one name, the
+    /// second fails here and leaves the first one's directory alone.
+    @MainActor
+    private func createVMDirectory(_ vmDir: VMDirectory, name: String) throws -> CreatedVMDirectory {
         do {
-            if vmDir.exists() {
-                try vmDir.delete()
-            }
+            return try CreatedVMDirectory(creating: vmDir)
+        } catch HomeError.directoryAlreadyExists {
+            throw VMError.alreadyExists(name)
+        }
+    }
+
+    @MainActor
+    private func cleanupFailedCreateVMDirectory(_ created: CreatedVMDirectory, context: String) {
+        do {
+            try created.remove()
         } catch let cleanupError {
             Logger.error("Failed to clean up VM directory after \(context) failure",
                        metadata: ["error": cleanupError.localizedDescription])
         }
     }
 
-    /// Internal create method that skips validation (used by createAsync)
+    /// Internal create method that skips validation. The caller removes
+    /// `created` when this throws.
     @MainActor
     private func createInternal(
         name: String,
@@ -975,7 +1026,7 @@ final class LumeController {
         debugDir: String? = nil,
         noDisplay: Bool = true,
         vncPort: Int = 0,
-        vmDir: VMDirectory? = nil,
+        created: CreatedVMDirectory,
         networkMode: NetworkMode = .nat
     ) async throws {
         Logger.info(
@@ -997,6 +1048,8 @@ final class LumeController {
 
         // Track the temp directory for cleanup on failure
         let tempVMDir = vm.vmDirContext.dir
+        // Its lock lies next to it and would outlast it.
+        defer { tempVMDir.removeResizeGuard() }
 
         do {
             try await vm.setup(
@@ -1007,14 +1060,8 @@ final class LumeController {
                 display: display
             )
 
-            // If vmDir was pre-created (async flow), we need to handle finalization differently
-            if let existingVmDir = vmDir {
-                // Delete the pre-created directory (with just config and marker)
-                // and let finalize create it fresh with all the VM files
-                try existingVmDir.delete()
-            }
-
-            try vm.finalize(to: name, home: home, storage: storage)
+            // Replaces the pre-created directory (just the config and the marker)
+            try vm.finalize(to: created)
         } catch {
             // Clean up the temporary VM directory on setup/finalize failure
             Logger.info("Cleaning up temporary VM directory after failed creation",
@@ -1045,28 +1092,14 @@ final class LumeController {
 
             // Run the unattended installer
             let installer = UnattendedInstaller()
-            do {
-                try await installer.install(
-                    vm: finalVM,
-                    config: config,
-                    vncPort: vncPort,
-                    noDisplay: noDisplay,
-                    debug: debug,
-                    debugDir: debugDir
-                )
-            } catch {
-                // Clean up the finalized VM directory on unattended setup failure
-                Logger.info("Cleaning up VM after failed unattended setup",
-                           metadata: ["name": name])
-                do {
-                    let vmDirToDelete = try home.getVMDirectory(name, storage: storage)
-                    try vmDirToDelete.delete()
-                } catch let cleanupError {
-                    Logger.error("Failed to clean up VM after unattended setup failure",
-                               metadata: ["error": cleanupError.localizedDescription])
-                }
-                throw error
-            }
+            try await installer.install(
+                vm: finalVM,
+                config: config,
+                vncPort: vncPort,
+                noDisplay: noDisplay,
+                debug: debug,
+                debugDir: debugDir
+            )
 
             Logger.info("Offline unattended setup completed", metadata: ["name": name])
         }
@@ -1127,46 +1160,15 @@ final class LumeController {
             ])
 
         do {
-            let vmDir: VMDirectory
-            
-            // Check if storage is a direct path
-            if let storagePath = storage, storagePath.contains("/") || storagePath.contains("\\") {
-                // Storage is a direct path
-                vmDir = try home.getVMDirectoryFromPath(normalizedName, storagePath: storagePath)
-                guard vmDir.initialized() else {
-                    // Throw a specific error if the directory exists but isn't a valid VM
-                    if vmDir.exists() {
-                        throw VMError.notInitialized(normalizedName)
-                    } else {
-                        throw VMError.notFound(normalizedName)
-                    }
-                }
-            } else {
-                // Storage is nil or a named location
-                let actualLocation = try self.validateVMExists(normalizedName, storage: storage)
-                vmDir = try home.getVMDirectory(normalizedName, storage: actualLocation)
-            }
+            let (vmDir, location) = try locateVM(normalizedName, storage: storage)
 
             // Stop VM if it's running
-            if SharedVM.shared.liveVM(name: normalizedName) != nil {
-                try await stopVM(name: normalizedName)
+            if SharedVM.shared.liveVM(in: vmDir) != nil {
+                try await stop(vmDir, location: location)
             }
 
-            guard let resizeGuard = try vmDir.tryAcquireResizeGuard(exclusive: true) else {
-                throw resizeGuardContentionError(vmDir, name: normalizedName)
-            }
-            defer {
-                flock(resizeGuard.fileDescriptor, LOCK_UN)
-                try? resizeGuard.close()
-            }
-            try validateNoPendingResize(vmDir, name: normalizedName)
-            // Also guard against deleting a VM whose `config.json` run lock is
-            // held without the resize guard (for example, if the guard file was
-            // removed or an older Lume process owns the VM). We already hold the
-            // resize guard exclusively, so no offline resize can own `config.json`.
-            if RunOwner.lockHeld(vmDir.configPath.url) == true {
-                throw DiskResizeError.vmRunning(normalizedName)
-            }
+            let exclusiveUse = try vmDir.acquireExclusiveUse()
+            defer { LockFile.release(exclusiveUse) }
 
             try vmDir.delete()
             // The guard lives next to the VM directory; unlink it while
@@ -1258,33 +1260,36 @@ final class LumeController {
                 "mac_address": macAddress ?? "unchanged",
             ])
         do {
-            // Find the actual location of the VM
-            let actualLocation = try self.validateVMExists(
-                normalizedName, storage: storage)
-
-            let vm = try get(name: normalizedName, storage: actualLocation)
-
-            // Apply settings in order
-            if let cpu = cpu {
-                try vm.setCpuCount(cpu)
+            // Every value is checked before anything changes.
+            try Self.validateResources(cpu: cpu, memory: memory)
+            let newDisplay = try display.map { value in
+                guard let resolution = VMDisplayResolution(string: value) else {
+                    throw VMError.invalidDisplayResolution(value)
+                }
+                return resolution
             }
-            if let memory = memory {
-                try vm.setMemorySize(memory)
-            }
+            let newIdentifier = try machineIdentifier.map(Self.parseMachineIdentifier)
+            let newMacAddress = try macAddress.map(Self.parseMacAddress)
+
+            let vm = try get(name: normalizedName, storage: storage)
             if let diskSize = diskSize {
                 try vm.resizeDiskSafely(
                     to: diskSize,
                     options: DiskResizeOptions(
                         backup: !noBackup, keepBackup: keepBackup, dryRun: dryRun))
             }
-            if let display = display {
-                try vm.setDisplay(display)
-            }
-            if let machineIdentifier = machineIdentifier {
-                try vm.setMachineIdentifier(Self.parseMachineIdentifier(machineIdentifier))
-            }
-            if let macAddress = macAddress {
-                try vm.setMacAddress(Self.parseMacAddress(macAddress))
+            // A dry run changes nothing, whatever else was asked for.
+            if dryRun { return }
+            if cpu != nil || memory != nil || newDisplay != nil || newIdentifier != nil
+                || newMacAddress != nil
+            {
+                try vm.updateConfig { config in
+                    if let cpu { config.setCpuCount(cpu) }
+                    if let memory { config.setMemorySize(memory) }
+                    if let newDisplay { config.setDisplay(newDisplay) }
+                    if let newIdentifier { config.setMachineIdentifier(newIdentifier) }
+                    if let newMacAddress { config.setMacAddress(newMacAddress) }
+                }
             }
 
             Logger.info("VM settings updated successfully", metadata: ["name": normalizedName])
@@ -1307,32 +1312,26 @@ final class LumeController {
             "Stopping VM", metadata: ["name": normalizedName, "force": "\(force)"])
 
         do {
-            // Find the actual location of the VM
-            let actualLocation = try self.validateVMExists(
-                normalizedName, storage: storage)
-
-            // Check if VM is still being provisioned
-            let vmDir = try home.getVMDirectory(normalizedName, storage: actualLocation)
-            try validateNotProvisioning(vmDir, name: normalizedName)
-
-            // Try to get VM from cache first
-            let vm: VM
-            if let cachedVM = SharedVM.shared.liveVM(name: normalizedName) {
-                vm = cachedVM
-            } else {
-                vm = try get(name: normalizedName, storage: actualLocation)
-            }
-
-            try await vm.stop(force: force, timeout: timeout)
-            // Remove VM from cache after stopping
-            SharedVM.shared.removeVM(name: normalizedName)
+            let (vmDir, location) = try locateVM(normalizedName, storage: storage)
+            try await stop(vmDir, location: location, force: force, timeout: timeout)
             Logger.info("VM stopped successfully", metadata: ["name": normalizedName])
         } catch {
-            // Clean up cache even if stop fails
-            SharedVM.shared.removeVM(name: normalizedName)
             Logger.error("Failed to stop VM", metadata: ["error": error.localizedDescription])
             throw error
         }
+    }
+
+    /// Stops the VM in `vmDir`. The run that `SharedVM` tracks ends its own
+    /// entry, so a stop that fails leaves a running VM stoppable.
+    @MainActor
+    private func stop(
+        _ vmDir: VMDirectory, location: String?, force: Bool = false,
+        timeout: TimeInterval = VM.defaultStopTimeout
+    ) async throws {
+        try validateNotProvisioning(vmDir, name: vmDir.name)
+        let vm = try SharedVM.shared.liveVM(in: vmDir) ?? loadVM(vmDir: vmDir, storage: location)
+        try await vm.stop(force: force, timeout: timeout)
+        await vm.waitForRunToEnd()
     }
 
     /// Renames VM `name` to `newName`, running or not. A running VM must be
@@ -1342,43 +1341,63 @@ final class LumeController {
     public func renameVM(name: String, newName: String, storage: String? = nil) throws {
         let from = normalizeVMName(name: name)
         let to = normalizeVMName(name: newName)
-        guard !to.isEmpty, !to.contains("/"), to != ".", to != "..", !to.hasPrefix(".") else {
+        guard !to.hasPrefix("."), (try? VMStorage.validateName(to)) != nil else {
             throw ValidationError("Invalid VM name: \(newName)")
         }
-        let location = try validateVMExists(from, storage: storage)
-        let source = try home.getVMDirectory(from, storage: location)
+        let (source, location) = try locateVM(from, storage: storage)
         try validateNotProvisioning(source, name: from)
         let destination = try home.getVMDirectory(to, storage: location)
         if destination.exists() {
             throw HomeError.directoryAlreadyExists(path: destination.dir.path)
         }
-        let hosted = SharedVM.shared.getVM(name: from)
-        if hosted == nil,
-            getVMDetailsLightweight(vmDir: source, locationName: location ?? "home")?.status
-                == "running"
-        {
-            throw VMError.internalError(
-                "VM '\(from)' runs in another process; stop it before renaming it")
-        }
-        try FileManager.default.moveItem(at: source.dir.url, to: destination.dir.url)
-        if let vm = hosted {
-            vm.relocate(to: destination)
-            SharedVM.shared.removeVM(name: from)
-            SharedVM.shared.setVM(name: to, vm: vm)
+        let destinationGuard = try destination.acquireExclusiveUse()
+        do {
+            if let vm = SharedVM.shared.liveVM(in: source) {
+                // Its run holds the guard shared, which keeps a resize out.
+                try validateNoPendingResize(source, name: from)
+                try VMStorage.install(source.dir.url, at: destination)
+                flock(destinationGuard.fileDescriptor, LOCK_SH | LOCK_NB)
+                vm.relocate(to: destination, guardHandle: destinationGuard)
+                SharedVM.shared.move(vm, to: destination)
+            } else {
+                try source.withExclusiveUse(
+                    running: VMError.internalError(
+                        "VM '\(from)' runs in another process; stop it before renaming it")
+                ) {
+                    try VMStorage.install(source.dir.url, at: destination)
+                    source.removeResizeGuard()
+                }
+                LockFile.release(destinationGuard)
+            }
+        } catch {
+            if !destination.exists() { destination.removeResizeGuard() }
+            LockFile.release(destinationGuard)
+            throw error
         }
         Logger.info("VM renamed", metadata: ["from": from, "to": to])
     }
 
     /// Saves the state of VM `name`, which this process runs, and stops it:
-    /// its next run resumes where it was (`VM.suspend`).
+    /// its next run resumes where it was (`VM.suspend`). Without `storage`, it
+    /// is the one running VM of that name, wherever it is stored.
     @MainActor
-    public func suspendVM(name: String) async throws {
+    public func suspendVM(name: String, storage: String? = nil) async throws {
         let normalizedName = normalizeVMName(name: name)
-        guard let vm = SharedVM.shared.getVM(name: normalizedName) else {
-            throw VMError.notRunning(normalizedName)
+        let vm: VM
+        if storage == nil {
+            let running = SharedVM.shared.liveVMs(named: normalizedName)
+            guard let first = running.first else { throw VMError.notRunning(normalizedName) }
+            guard running.count == 1 else { throw VMBusyError.ambiguousName(normalizedName) }
+            vm = first
+        } else {
+            let vmDir = try locateVM(normalizedName, storage: storage).directory
+            guard let live = SharedVM.shared.liveVM(in: vmDir) else {
+                throw VMError.notRunning(normalizedName)
+            }
+            vm = live
         }
         try await vm.suspend()
-        SharedVM.shared.removeVM(name: normalizedName)
+        await vm.waitForRunToEnd()
     }
 
     @MainActor
@@ -1392,6 +1411,7 @@ final class LumeController {
         organization: String = "trycua",
         vncPort: Int = 0,
         vncPassword: String? = nil,
+        vncListen: VNCListen = .loopback,
         recoveryMode: Bool = false,
         storage: String? = nil,
         diskPath: Path? = nil,
@@ -1407,13 +1427,16 @@ final class LumeController {
         vsockUnixForwards: [VsockUnixForward] = [],
         telemetryTransport: TelemetryTransport = .cli
     ) async throws {
-        let normalizedName = normalizeVMName(name: name)
+        // `name:tag` is an image, or the VM a pull of it made.
+        let image = name.split(separator: ":").count == 2 ? name : nil
+        let normalizedName = try image.map(Self.defaultVMName(forImage:)) ?? name
         let effectiveDisplayMode = displayMode ?? (noDisplay ? .none : .vnc)
         if let option = VNCPolicy.conflictingOption(
             policy: vncPolicy,
             displayMode: effectiveDisplayMode,
             vncPort: vncPort,
-            vncPassword: vncPassword
+            vncPassword: vncPassword,
+            vncListen: vncListen
         ) {
             throw VMError.vncDisabledConflict(option)
         }
@@ -1440,32 +1463,22 @@ final class LumeController {
             ])
 
         do {
-            // Check if name is an image ref to auto-pull
-            let components = normalizedName.split(separator: ":")
-            if components.count == 2 { // Check if it looks like image:tag
-                // Attempt to validate if VM exists first, suppressing the error
-                // This avoids pulling if the VM already exists, even if name looks like an image ref
-                let vmExists = (try? self.validateVMExists(normalizedName, storage: storage)) != nil
-                if !vmExists {
-                    Logger.info(
-                        "VM not found, attempting to pull image based on name",
-                        metadata: ["imageRef": normalizedName])
-                    // Use the potentially new VM name derived from the image ref
-                    let potentialVMName = String(components[0])
-                    try await pullImage(
-                        image: normalizedName, // Full image ref
-                        name: potentialVMName, // Name derived from image
-                        registry: registry,
-                        organization: organization,
-                        storage: storage
-                    )
-                    // Important: After pull, the effective name might have changed
-                    // We proceed assuming the user wants to run the VM derived from image name
-                    // normalizedName = potentialVMName // Re-assign normalizedName if pull logic creates it
-                    // Note: Current pullImage doesn't return the final VM name, 
-                    // so we assume it matches the name derived from the image.
-                    // This might need refinement if pullImage behaviour changes.
-                }
+            // An image nobody pulled yet is pulled first. With a disk or NVRAM
+            // of its own, the VM needs no image.
+            if let image, diskPath == nil, nvramPath == nil,
+                (try? validateVMExists(normalizedName, storage: storage)) == nil,
+                try !pullTarget(image: image, name: normalizedName, storage: storage).exists()
+            {
+                Logger.info(
+                    "VM not found, attempting to pull image based on name",
+                    metadata: ["imageRef": image])
+                try await pullImage(
+                    image: image,
+                    name: normalizedName,
+                    registry: registry,
+                    organization: organization,
+                    storage: storage
+                )
             }
 
             // Determine effective storage path or name AND get the VMDirectory
@@ -1499,9 +1512,14 @@ final class LumeController {
             } else {
                 // Storage is nil or a named location - validate and get the actual name
                 if hasPathOverrides {
-                    // With overrides, try to find the VM but relax initialized check
-                    let actualLocationName = try? validateVMExists(normalizedName, storage: storage)
+                    // Only config.json is required. A requested location is
+                    // used as it is; another one can have a VM of the same name.
+                    let actualLocationName =
+                        storage ?? (try? validateVMExists(normalizedName))
                     vmDir = try home.getVMDirectory(normalizedName, storage: actualLocationName)
+                    guard vmDir.configPath.exists() else {
+                        throw VMError.notFound(normalizedName)
+                    }
                     effectiveStorage = actualLocationName
                 } else {
                     let actualLocationName = try validateVMExists(normalizedName, storage: storage)
@@ -1515,6 +1533,11 @@ final class LumeController {
                         "actual": effectiveStorage ?? "default",
                     ])
             }
+
+            // A VM that already runs, or starts, keeps its entry and this run
+            // is refused.
+            let entry = try SharedVM.shared.beginRun(of: vmDir)
+            defer { SharedVM.shared.endRun(entry) }
 
             // Check if VM is still being provisioned
             try validateNotProvisioning(vmDir, name: normalizedName)
@@ -1545,26 +1568,34 @@ final class LumeController {
             // Load the VM directly using the located VMDirectory and storage context
             let vm = try self.loadVM(vmDir: vmDir, storage: effectiveStorage, diskPath: diskPath, nvramPath: nvramPath)
             vm.telemetryTransport = telemetryTransport
+            // `VM.run` takes one for granted.
+            guard vm.config.macAddress != nil else {
+                throw ValidationError(
+                    "VM '\(normalizedName)' has no MAC address. Set one with 'lume set \(normalizedName) --mac-address random'.")
+            }
 
             // A saved state restores with the MAC address it was saved with:
             // when a running VM already has it (another clone of the same
             // state, or the VM a checkpoint was taken from), boot this one as
             // a new machine instead of putting two guests on one address.
             if vmDir.hasSavedState(), let mac = vm.config.macAddress,
-                let other = SharedVM.shared.runningName(withMAC: mac, except: normalizedName)
+                let other = SharedVM.shared.runningName(withMAC: mac, except: vmDir)
             {
                 Logger.info(
                     "The saved state's MAC address is in use; booting with a new identity",
                     metadata: ["name": normalizedName, "running": other])
                 try vm.dropSavedStateForNewIdentity()
             }
-            SharedVM.shared.setVM(name: normalizedName, vm: vm)
+            vm.runDidAcquireLock = { [weak vm] in
+                if let vm { SharedVM.shared.attach(vm, to: entry) }
+            }
             try await vm.run(
                 displayMode: effectiveDisplayMode,
                 sharedDirectories: sharedDirectories,
                 mount: mount,
                 vncPort: vncPort,
                 vncPassword: vncPassword,
+                vncListen: vncListen,
                 recoveryMode: recoveryMode,
                 usbMassStoragePaths: usbMassStoragePaths,
                 additionalDiskPaths: additionalDiskPaths,
@@ -1577,10 +1608,8 @@ final class LumeController {
                 vsockUnixForwards: vsockUnixForwards)
             // `run` returns once the guest has stopped, including when it shut
             // itself down, so the VM no longer runs in this process.
-            SharedVM.shared.removeVM(name: normalizedName, ifSame: vm)
             Logger.info("VM run ended", metadata: ["name": normalizedName])
         } catch {
-            SharedVM.shared.removeVM(name: normalizedName)
             Logger.error("Failed to run VM", metadata: ["error": error.localizedDescription])
             throw error
         }
@@ -1617,17 +1646,7 @@ final class LumeController {
         progressHandler: PullProgressHandler? = nil
     ) async throws {
         do {
-            // Split the image to get name and tag
-            let components = image.split(separator: ":")
-            guard components.count == 2 else {
-                throw ValidationError("Invalid image format. Expected format: name:tag")
-            }
-
-            let imageName = String(components[0])
-            let tag = String(components[1])
-
-            // Set default VM name if not provided
-            let vmName = name ?? "\(imageName)_\(tag)"
+            let vmName = try normalizeVMName(name: name ?? Self.defaultVMName(forImage: image))
 
             Logger.info("Pulling \(image)")
             Logger.debug(
@@ -1649,17 +1668,27 @@ final class LumeController {
                 force: force
             )
 
-            let targetDir = try? pullTargetDirectory(name: vmName, storage: storage)
-            try await Self.removingNewVMDirectoryOnCancel(targetDir) {
-                let imageRegistry = try RegistryFactory.createRegistry(
+            // One pull at a time into a directory: a second one is refused
+            // before it downloads anything.
+            let targetDir = try pullTarget(image: image, name: vmName, storage: storage)
+            guard let reservation = try targetDir.tryAcquirePullLock() else {
+                throw VMBusyError.pulling(vmName)
+            }
+            defer { targetDir.releasePullLock(reservation) }
+            // Another pull may have finished since the check above.
+            guard force || !targetDir.exists() else { throw VMError.alreadyExists(vmName) }
+
+            try await Self.removingNewVMDirectoryOnFailure(targetDir) { pulled in
+                let imageRegistry = try makeRegistry(
                     registry: registry, organization: organization,
                     username: username, password: password)
-                let _ = try await imageRegistry.pull(
+                let pulledDir = try await imageRegistry.pull(
                     image: image,
                     name: vmName,
                     locationName: storage,
                     force: force,
                     progressHandler: progressHandler)
+                try pulled(pulledDir)
 
                 Logger.debug(
                     "Setting new VM mac address",
@@ -1668,7 +1697,7 @@ final class LumeController {
                         "location": storage ?? "home",
                     ])
 
-                // Update MAC address in the cloned VM to ensure uniqueness
+                // Update MAC address in the pulled VM to ensure uniqueness
                 let vm = try self.get(name: vmName, storage: storage)
                 try vm.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
             }
@@ -1704,6 +1733,7 @@ final class LumeController {
         singleLayer: Bool = false,
         legacy: Bool = false
     ) async throws {
+        let name = normalizeVMName(name: name)
         do {
             Logger.debug(
                 "Pushing VM to registry",
@@ -1727,22 +1757,15 @@ final class LumeController {
                 organization: organization
             )
 
-            // Find the actual location of the VM
-            let actualLocation = try self.validateVMExists(name, storage: storage)
-
-            // Get the VM directory
-            let vmDir = try home.getVMDirectory(name, storage: actualLocation)
-            guard let resizeGuard = try vmDir.tryAcquireResizeGuard(exclusive: false) else {
-                throw resizeGuardContentionError(vmDir, name: name)
-            }
-            defer {
-                flock(resizeGuard.fileDescriptor, LOCK_UN)
-                try? resizeGuard.close()
-            }
-            try validateNoPendingResize(vmDir, name: name)
+            let vmDir = try locateVM(name, storage: storage).directory
+            // Held until the push ends, so the VM cannot start and write to
+            // the disk while it is read.
+            let exclusiveUse = try vmDir.acquireExclusiveUse(running: VMError.alreadyRunning(name))
+            defer { LockFile.release(exclusiveUse) }
+            try validateNotProvisioning(vmDir, name: name)
 
             // Use configured registry to push the VM
-            let imageRegistry = try RegistryFactory.createRegistry(
+            let imageRegistry = try makeRegistry(
                 registry: registry, organization: organization)
 
             try await imageRegistry.push(
@@ -1783,9 +1806,10 @@ final class LumeController {
             let ghcrDir = URL(fileURLWithPath: cacheDir).appendingPathComponent("ghcr")
 
             if FileManager.default.fileExists(atPath: ghcrDir.path) {
-                try FileManager.default.removeItem(at: ghcrDir)
-                try FileManager.default.createDirectory(
-                    at: ghcrDir, withIntermediateDirectories: true)
+                let kept = try pruneImageCache(at: ghcrDir)
+                if kept > 0 {
+                    Logger.info("Kept \(kept) cached image(s) that a pull is using")
+                }
                 Logger.info("Successfully removed cached images")
             } else {
                 Logger.info("No cached images found")
@@ -1810,7 +1834,7 @@ final class LumeController {
     public func getImages(organization: String = "trycua") async throws -> ImageList {
         Logger.info("Listing local images", metadata: ["organization": organization])
 
-        let imageRegistry = try RegistryFactory.createRegistry(organization: organization)
+        let imageRegistry = try makeRegistry(organization: organization)
         let cachedImages = try await imageRegistry.getImages()
 
         let imageInfos = cachedImages.map { image in
@@ -1831,11 +1855,9 @@ final class LumeController {
     }
 
     public func setHomeDirectory(_ path: String) throws {
-        // Try to set the home directory in settings
-        try SettingsManager.shared.setHomeDirectory(path: path)
-
-        // Force recreate home instance to use the new path
-        try home.validateHomeDirectory()
+        // Checks the path before it saves it. The other locations do not
+        // matter here: one can be on a volume that is not mounted.
+        try home.setHomeDirectory(path: path)
 
         Logger.info("Home directory updated", metadata: ["path": path])
     }
@@ -1913,7 +1935,7 @@ final class LumeController {
     // MARK: - Private Helper Methods
 
     /// Normalizes a VM name by replacing colons with underscores
-    private func normalizeVMName(name: String) -> String {
+    func normalizeVMName(name: String) -> String {
         let components = name.split(separator: ":")
         return components.count == 2 ? "\(components[0])_\(components[1])" : name
     }
@@ -1973,8 +1995,17 @@ final class LumeController {
     // MARK: - Validation Methods
 
     private func validateCreateParameters(
-        name: String, os: String, ipsw: String?, storage: String?
+        name: String, os: String, cpuCount: Int, memorySize: UInt64, diskSize: UInt64,
+        display: String, ipsw: String?, storage: String?
     ) throws {
+        try Self.validateResources(cpu: cpuCount, memory: memorySize)
+        guard diskSize > 0 else {
+            throw ValidationError("The disk size must be greater than zero")
+        }
+        // `VMConfig` would quietly use its default instead.
+        guard VMDisplayResolution(string: display) != nil else {
+            throw VMError.invalidDisplayResolution(display)
+        }
         if os.lowercased() == "macos" {
             guard let ipsw = ipsw else {
                 throw ValidationError("IPSW path required for macOS VM")
@@ -1993,6 +2024,16 @@ final class LumeController {
         let vmDir: VMDirectory = try home.getVMDirectory(name, storage: storage)
         if vmDir.exists() {
             throw VMError.alreadyExists(name)
+        }
+    }
+
+    /// Without a CPU or without memory, a VM cannot start.
+    private static func validateResources(cpu: Int?, memory: UInt64?) throws {
+        if let cpu, cpu < 1 {
+            throw ValidationError("The CPU count must be at least 1, got \(cpu)")
+        }
+        if let memory, memory == 0 {
+            throw ValidationError("The memory size must be greater than zero")
         }
     }
 
@@ -2031,10 +2072,15 @@ final class LumeController {
 
         // If no location specified, try to find the VM in any location
         let allVMs = try home.getAllVMDirectories()
-        if let foundVM = allVMs.first(where: { $0.directory.name == name }) {
-            // VM found, return its location
-            return foundVM.locationName
+        let locations = allVMs.filter { $0.directory.name == name }.map(\.locationName)
+        if !locations.isEmpty {
+            // The default location goes first, wherever the settings list it.
+            let defaultLocation = try? home.getDefaultLocation().name
+            return locations.first { $0 == defaultLocation } ?? locations[0]
         }
+
+        // A name that cannot be a VM, or a symbolic link in its place, says so.
+        _ = try home.getVMDirectory(name)
 
         // VM not found in any location
         throw VMError.notFound(name)
@@ -2112,36 +2158,71 @@ final class LumeController {
         }
     }
 
-    /// The directory a pull of `name` into `storage` ends up in.
-    private func pullTargetDirectory(name: String, storage: String?) throws -> VMDirectory {
-        if let storage, storage.contains("/") || storage.contains("\\") {
-            return try home.getVMDirectoryFromPath(name, storagePath: storage)
+    /// The configured image registry. One that would send its API key to
+    /// another host without HTTPS is refused.
+    private func makeRegistry(
+        registry: String? = nil, organization: String?, username: String? = nil,
+        password: String? = nil
+    ) throws -> any ImageRegistry {
+        let imageRegistry = try registryFactory(registry, organization, username, password)
+        if imageRegistry is GCSImageRegistry {
+            try getSettings().registry?.gcs?.requireSecureEndpoint()
         }
-        return try home.getVMDirectory(name, storage: storage)
+        return imageRegistry
     }
 
-    /// Runs a pull and, if the task is cancelled, removes the VM directory the
-    /// pull created. A directory that existed before the pull is never removed.
-    /// A cancel that arrives after the pull finished still removes what it made,
-    /// so a cancelled pull never leaves a VM behind.
+    /// The name of the VM a pull of `image` (`name:tag`) makes unless told otherwise.
+    static func defaultVMName(forImage image: String) throws -> String {
+        let components = image.split(separator: ":")
+        guard components.count == 2 else {
+            throw ValidationError("Invalid image format. Expected format: name:tag")
+        }
+        return "\(components[0].replacingOccurrences(of: "/", with: "_"))_\(components[1])"
+    }
+
+    /// The VM directory a pull of `image` ends up in: what `PullProgressTracker`
+    /// takes to tell apart pulls into VMs that share a name.
+    func pullTarget(image: String, name: String?, storage: String?) throws -> VMDirectory {
+        let vmName = try normalizeVMName(name: name ?? Self.defaultVMName(forImage: image))
+        if let storage, Self.isPath(storage) {
+            return try home.getVMDirectoryFromPath(vmName, storagePath: storage)
+        }
+        return try home.getVMDirectory(vmName, storage: storage)
+    }
+
+    /// Runs a pull and, if it fails or is cancelled, removes the VM directory
+    /// the pull created: one that kept its image's MAC address must not stay
+    /// behind. `body` reports that directory once it is in place, so one
+    /// that existed before the pull, or that something else created meanwhile,
+    /// is never removed. A cancel that arrives after the pull finished still
+    /// removes what it made, so a cancelled pull never leaves a VM behind.
     @MainActor
-    static func removingNewVMDirectoryOnCancel(
-        _ vmDir: VMDirectory?,
-        _ body: @MainActor () async throws -> Void
+    static func removingNewVMDirectoryOnFailure(
+        _ vmDir: VMDirectory,
+        _ body: @MainActor (_ pulled: @MainActor (VMDirectory) throws -> Void) async throws -> Void
     ) async throws {
-        let existedBefore = vmDir.map { FileManager.default.fileExists(atPath: $0.dir.path) } ?? true
+        let existedBefore = try VMStorage.identity(of: vmDir) != nil
+        var pulled: (directory: VMDirectory, identity: DirectoryIdentity)?
         func removeIfNew() {
-            guard !existedBefore, let vmDir,
-                FileManager.default.fileExists(atPath: vmDir.dir.path)
-            else { return }
-            Logger.info("Removing the VM directory of a cancelled pull", metadata: ["path": vmDir.dir.path])
-            try? FileManager.default.removeItem(atPath: vmDir.dir.path)
+            guard !existedBefore, let pulled else { return }
+            // Someone may already run or copy it; then it is theirs.
+            guard let use = try? pulled.directory.acquireExclusiveUse() else { return }
+            defer { LockFile.release(use) }
+            Logger.info(
+                "Removing the VM directory of an unfinished pull",
+                metadata: ["path": pulled.directory.dir.path])
+            try? VMStorage.remove(pulled.directory, ifStill: pulled.identity)
+            if !pulled.directory.exists() { pulled.directory.removeResizeGuard() }
         }
         do {
-            try await body()
+            try await body { directory in
+                if let identity = try VMStorage.identity(of: directory) {
+                    pulled = (directory, identity)
+                }
+            }
         } catch {
+            removeIfNew()
             if Task.isCancelled || error is CancellationError {
-                removeIfNew()
                 throw CancellationError()
             }
             throw error
@@ -2176,19 +2257,6 @@ final class LumeController {
         // Determine if storage is a path or a named storage location
         let vmDir: VMDirectory
         if let storage = storage, storage.contains("/") || storage.contains("\\") {
-            // Create the base directory if it doesn't exist
-            if !FileManager.default.fileExists(atPath: storage) {
-                Logger.info("Creating VM storage directory", metadata: ["path": storage])
-                do {
-                    try FileManager.default.createDirectory(
-                        atPath: storage,
-                        withIntermediateDirectories: true
-                    )
-                } catch {
-                    throw HomeError.directoryCreationFailed(path: storage)
-                }
-            }
-
             // Use getVMDirectoryFromPath for direct paths
             vmDir = try home.getVMDirectoryFromPath(name, storagePath: storage)
         } else {
@@ -2196,8 +2264,10 @@ final class LumeController {
             vmDir = try home.getVMDirectory(name, storage: storage)
         }
 
-        if vmDir.exists() && !force {
-            throw VMError.alreadyExists(name)
+        if vmDir.exists() {
+            guard force else { throw VMError.alreadyExists(name) }
+            // Refused before the download; the replacement checks it again.
+            try vmDir.requireUnused()
         }
     }
 
@@ -2223,8 +2293,5 @@ final class LumeController {
         guard !organization.isEmpty else {
             throw ValidationError("Organization cannot be empty")
         }
-
-        // Verify VM exists (this will throw if not found)
-        _ = try self.validateVMExists(name)
     }
 }

@@ -211,6 +211,27 @@ struct DriverSupervisorTests {
         #expect(!FileManager.default.fileExists(atPath: ran))
     }
 
+    /// A pause may last for days: its report is written once, not at every
+    /// look at the marker, and the driver starts when the marker goes.
+    @Test func aPauseIsReportedOnceAndEndsWithItsMarker() throws {
+        let home = try Home()
+        let driver = try home.driver(script: "#!/bin/sh\nexit 1\n")
+        try FileManager.default.createDirectory(atPath: (driver.pausedMarker as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: driver.pausedMarker, contents: Data("1\n".utf8))
+        var writes = Set<TimeInterval>()
+        var since: Date?
+        let r = try #require(Self.run(DriverSupervisor(driver: driver, options: Self.options())) { report in
+            guard report.state == "paused" else { return since != nil }
+            writes.insert(report.at)
+            let start = since ?? Date()
+            since = start
+            if Date().timeIntervalSince(start) > 1 { try? FileManager.default.removeItem(atPath: driver.pausedMarker) }
+            return false
+        })
+        #expect(writes.count == 1)
+        #expect(r.state != "paused")
+    }
+
     @Test func restartsBackOffToAMinute() {
         let secs = (1...9).map { Int(DriverSupervisor.restartDelay(attempt: $0)) }
         #expect(secs == [1, 2, 4, 8, 16, 32, 60, 60, 60])

@@ -3,19 +3,19 @@
 
 //! What trajectory recording photographs and walks on Linux.
 
-use crate::tools::backend::Native;
-use cua_driver_core::image_utils::CapturedImage;
+use crate::os::Native;
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::recording::{
-    recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED, TARGET_UNAVAILABLE,
+    app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
+    CAPTURE_FAILED, TARGET_UNAVAILABLE,
 };
-use serde_json::Value;
 
 impl EvidenceSource for Native {
     fn screenshot(
         &self,
         window_id: Option<u64>,
         pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    ) -> Result<RgbaFrame, &'static str> {
         let desktop = crate::desktop::desktop();
         let window = |xid| desktop.capture_window(xid, None).ok();
         let pid = pid.and_then(|pid| u32::try_from(pid).ok());
@@ -86,7 +86,7 @@ impl EvidenceSource for Native {
         } else {
             crate::atspi::walk_tree_bounded_within(pid, window_id, None, None, None, timeout)
         };
-        if result.nodes.is_empty() || result.tree_markdown.trim().is_empty() {
+        if result.nodes.is_empty() || result.text.trim().is_empty() {
             return None;
         }
         let element_count = result
@@ -94,37 +94,26 @@ impl EvidenceSource for Native {
             .iter()
             .filter(|node| node.element_index.is_some())
             .count();
-        let mut payload = serde_json::json!({
-            "pid": pid,
-            "window_id": window_id,
-            "element_count": element_count,
-            "tree_markdown": result.tree_markdown,
-            // The shared walk fields (see cua_driver_core::walk_budget).
-            "truncated": result.truncated,
-            "nodes_visited": result.nodes_visited,
-            "nodes_pending": result.nodes_pending,
-            "walk_elapsed_ms": result.elapsed_ms as u64,
-            "timeout_ms": budget.timeout_ms,
-        });
-        if let Some(reason) = result.truncation_reason {
-            payload["truncation_reason"] = serde_json::json!(reason);
-        }
-        serde_json::to_vec_pretty(&payload).ok()
+        app_state_json(
+            i64::from(pid),
+            window_id,
+            element_count,
+            &result.text,
+            &result.outcome(budget.timeout_ms),
+        )
     }
 
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
+        address: ElementAddress<'_>,
         capture_point: bool,
     ) -> Option<(u64, Option<(f64, f64)>)> {
         recorded_element(
             &self.state.snapshots,
-            i32::try_from(pid).ok()?,
-            args,
+            address,
             capture_point,
             |window_id, _, element| {
-                let point = move || element_window_local_xy(window_id, pid, element);
+                let point = move || element_window_local_xy(window_id, address.pid.into(), element);
                 if tokio::runtime::Handle::try_current().is_ok() {
                     std::thread::spawn(point).join().ok().flatten()
                 } else {
@@ -136,26 +125,15 @@ impl EvidenceSource for Native {
 
     fn pixel_point(
         &self,
-        args: &Value,
         window_id: Option<u64>,
         pid: Option<i64>,
-        mut x: f64,
-        mut y: f64,
+        x: f64,
+        y: f64,
     ) -> Option<(f64, f64)> {
         if !crate::wayland::compositor::records_desktop() {
             return Some((x, y));
         }
-        if let Some(pid) = pid {
-            // Match the action's screenshot scale before mapping into the recording.
-            if let Ok(ratio) = self.state.snapshots.screenshot_scale(
-                u32::try_from(pid).ok()? as i32,
-                args["window_id"].as_u64(),
-                &cua_driver_core::call::Call::parse(args),
-            ) {
-                x *= ratio;
-                y *= ratio;
-            }
-        }
+        // Core already applied the session's screenshot or capture transform.
         desktop_pixel_recording_point(window_id, pid, x, y)
     }
 }

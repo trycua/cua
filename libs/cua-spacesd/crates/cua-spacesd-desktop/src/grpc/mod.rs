@@ -27,8 +27,8 @@ mod windows;
 pub mod linux_backend;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use cua_proto::env::v1::{
     accessibility_service_server::AccessibilityServiceServer,
@@ -54,9 +54,13 @@ pub const SERVICES: &[&str] = &[
     "cua.env.v1.PresenceService",
 ];
 
+#[derive(Clone)]
 pub(crate) struct ScreenshotRecord {
     pub id: String,
+    /// What the image shows.
     pub logical_bounds: (f64, f64, f64, f64),
+    /// Where its whole source was (the image may be a region of it).
+    pub source_bounds: (f64, f64, f64, f64),
     pub image_size: (u32, u32),
     pub source: ScreenshotSource,
 }
@@ -88,6 +92,67 @@ pub(crate) struct DesktopState {
     pub activity: Arc<cua_spacesd_session::input_activity::InputActivity>,
     /// The presence cursor-shape prober, when a backend is installed.
     pub prober: Mutex<Option<Arc<cursor_shape::ShapeProber>>>,
+    pub readiness: Arc<ReadinessCheck>,
+}
+
+/// How long `Health` waits for the display.
+const READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The `Health` check of the display: at most one runs at a time. A display
+/// that stops answering then holds one thread, however often it is polled.
+#[derive(Default)]
+pub(crate) struct ReadinessCheck {
+    state: Mutex<ReadinessState>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct ReadinessState {
+    running: bool,
+    checks: u64,
+    last: Option<Result<(), String>>,
+}
+
+impl ReadinessCheck {
+    fn lock(&self) -> MutexGuard<'_, ReadinessState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn finish(&self, result: Result<(), String>) {
+        let mut state = self.lock();
+        state.running = false;
+        state.checks += 1;
+        state.last = Some(result);
+        self.finished.notify_all();
+    }
+
+    /// The result of the check that is running, or of a new one.
+    fn wait(self: &Arc<Self>, backend: &Arc<dyn DesktopBackend>) -> Result<(), String> {
+        let mut state = self.lock();
+        let seen = state.checks;
+        if !state.running {
+            let (check, backend) = (self.clone(), backend.clone());
+            std::thread::Builder::new()
+                .name("desktop-ready".into())
+                .spawn(move || {
+                    let ready = std::panic::AssertUnwindSafe(|| backend.desktop_ready());
+                    check.finish(
+                        std::panic::catch_unwind(ready)
+                            .unwrap_or_else(|_| Err("the display check failed".into())),
+                    );
+                })
+                .map_err(|error| format!("the display could not be checked: {error}"))?;
+            state.running = true;
+        }
+        let (state, _) = self
+            .finished
+            .wait_timeout_while(state, READY_TIMEOUT, |state| state.checks == seen)
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.checks == seen {
+            return Err("the display did not answer within 2 s".into());
+        }
+        state.last.clone().unwrap_or(Ok(()))
+    }
 }
 
 /// Keep at least this many screenshot ids (computer.proto).
@@ -96,7 +161,20 @@ pub(crate) const SCREENSHOT_HISTORY: usize = 16;
 pub(crate) const A11Y_HISTORY: usize = 64;
 
 impl DesktopState {
-    pub(crate) fn window(
+    /// [`Self::find_window`] off the async workers.
+    pub(crate) async fn window(
+        self: &Arc<Self>,
+        reference: &cua_proto::env::v1::WindowRef,
+    ) -> Result<WindowRecord, tonic::Status> {
+        let (state, reference) = (self.clone(), reference.clone());
+        tokio::task::spawn_blocking(move || state.find_window(&reference))
+            .await
+            .map_err(status::join_error)?
+    }
+
+    /// The window behind a reference. Reads the desktop: a display that
+    /// hangs blocks the caller, so never call it on an async worker.
+    pub(crate) fn find_window(
         &self,
         reference: &cua_proto::env::v1::WindowRef,
     ) -> Result<WindowRecord, tonic::Status> {
@@ -160,6 +238,7 @@ impl DesktopServiceProvider {
             quic: Mutex::new(None),
             activity: cua_spacesd_session::input_activity::global().clone(),
             prober: Mutex::new(None),
+            readiness: Arc::default(),
         });
         // The guest became a new machine: the QUIC media listener's key was
         // generated at start, so a memory snapshot shares it with every
@@ -476,16 +555,10 @@ impl ServiceProvider for DesktopServiceProvider {
     }
 
     fn health(&self) -> Vec<ComponentHealth> {
-        let state = self.state.clone();
         // Bounded: an X server that stops answering must not hang Health.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(state.backend.desktop_ready());
-        });
-        let ready = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap_or_else(|_| Err("the display did not answer within 2 s".into()));
-        vec![desktop_component(ready)]
+        vec![desktop_component(
+            self.state.readiness.wait(&self.state.backend),
+        )]
     }
 
     fn tool_provider(&self) -> Option<Arc<dyn cua_driver_core::server::ToolProvider>> {
@@ -599,16 +672,30 @@ impl cua_driver_core::server::ToolProvider for InputTools {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
         if !injects_input(name) {
-            return self.inner.invoke_tool(name, arguments).await;
+            return self
+                .inner
+                .invoke_with_transport(name, arguments, owner)
+                .await;
         }
-        let session = arguments["_session_id"].as_str().unwrap_or("default");
+        let session = arguments["session"].as_str().or(owner).unwrap_or("default");
         let guard = self
             .activity
             .announce(&format!("cua-driver:{session}"))
             .acquire()
             .await;
-        let result = self.inner.invoke_tool(name, arguments).await;
+        let result = self
+            .inner
+            .invoke_with_transport(name, arguments, owner)
+            .await;
         drop(guard);
         result
     }

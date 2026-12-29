@@ -41,6 +41,29 @@ outcome, no per-call checkpoint; small container-like workspaces) or `"checkpoin
 stale writer gets `StaleEpochError` instead of a tool result. `runDurableSession()` is the driver entry a coordinator
 launches per attempt (env `CUA_SESSION*`; exit 0 done, 78 permanent, 75 fenced). See the guide for the selection rule.
 
+### Whose Space it is
+
+Each log gets a random id, kept in the log. Default Space names derive from it, so two logs never arrive at the same
+Space; a conversation that already recorded its Space keeps it. A marker in the Space names the log that owns it, and a
+driver of any other log stops with a permanent `HaltError` before it changes anything. A coordinator that leases one
+durable Space to one session at a time sets `spaceOwnership: "leased"`: a session with a newer epoch then takes it over.
+
+### Fencing
+
+Everything that changes a Space carries the driver's epoch, and an epoch that is not a positive integer throws instead of
+running unfenced. cua-spacesd's file transfer has no epoch, so uploads go to a private staging directory and a fenced
+command moves them into place. Deleting and recreating a machine cannot carry one either: `SandboxSnapshots` checks the log,
+the Space's epoch and its owner right before each such step.
+
+### Checkpoints and files
+
+- `transactional.exclude` names paths the log does not hold. Recovery never touches them; if one is in the way, it stops.
+- A `SnapshotProvider` or `CheckpointStore` throws `CheckpointNotFoundError` (or returns `undefined`) only when a checkpoint
+  is known not to exist. Any other failure is retried, then halts the attempt so the session can be resumed.
+- Checkpoints that were taken but never recorded are deleted. Every recorded one is kept, since rewinding or forking can
+  still reach it; `checkpointRetention: n` keeps the newest `n` per conversation instead, and rewinding past them fails.
+- The log, checkpoints and their directories are readable by the current user only.
+
 Requires a Space whose cua-spacesd reports the `process.exec_ledger` capability.
 
 ## Tests

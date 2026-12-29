@@ -6,8 +6,8 @@
 #
 #   GH_TOKEN=<contents:write on trycua/cloud> request_staging_smoke.sh <component> <sha>
 #
-# Dispatch errors fail the request job. Driver requires its success before
-# the one-shot gate. Spaces can also receive a smoke from the cloud poller.
+# Dispatch errors fail the request job. The Spaces gate also accepts a
+# smoke started by the cloud poller for the same commit.
 set -uo pipefail
 
 component="${1:?component}"

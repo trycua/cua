@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import NIOConcurrencyHelpers
 import Virtualization
 
 /// Handles loading and validation of macOS restore images (IPSW files).
@@ -10,10 +11,11 @@ protocol ImageLoader: Sendable {
     typealias ImageRequirements = DarwinImageLoader.ImageRequirements
     func fetchLatestSupportedURL() async throws -> URL
     func loadImageRequirements(from url: URL) async throws -> ImageRequirements
+    /// Downloads the image to a new file that the caller owns and removes.
     func downloadLatestImage() async throws -> Path
 }
 
-final class DarwinImageLoader: NSObject, ImageLoader, @unchecked Sendable, URLSessionDownloadDelegate {
+final class DarwinImageLoader: ImageLoader {
     struct ImageRequirements: Sendable {
         let hardwareModel: Data
         let minimumSupportedCPUCount: Int
@@ -25,10 +27,6 @@ final class DarwinImageLoader: NSObject, ImageLoader, @unchecked Sendable, URLSe
         case unsupportedConfiguration
         case downloadFailed
     }
-    
-    private var lastLoggedProgress: Double = 0.0
-    private var progressLogger = ProgressLogger()
-    private var completionHandler: ((URL?, Error?) -> Void)?
     
     func fetchLatestSupportedURL() async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
@@ -57,57 +55,32 @@ final class DarwinImageLoader: NSObject, ImageLoader, @unchecked Sendable, URLSe
     }
     
     func downloadLatestImage() async throws -> Path {
-        let url = try await fetchLatestSupportedURL()
-        let tempDir = FileManager.default.temporaryDirectory
-        let downloadPath = tempDir.appendingPathComponent("latest.ipsw")
-        
-        // Reset progress logger state
-        progressLogger = ProgressLogger(threshold: 0.01)
-        
-        // Create a continuation to wait for download completion
-        return try await withCheckedThrowingContinuation { continuation in
-            let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-            let task = session.downloadTask(with: url)
-            
-            // Use the delegate method to handle completion
-            self.completionHandler = { location, error in
-                if let error = error {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                
-                do {
-                    // Remove existing file if it exists
-                    if FileManager.default.fileExists(atPath: downloadPath.path) {
-                        try FileManager.default.removeItem(at: downloadPath)
+        try await download(try await fetchLatestSupportedURL())
+    }
+
+    /// Downloads `url` to a file of its own, so that VMs created at the same
+    /// time never replace or remove the image another one installs from.
+    func download(
+        _ url: URL, configuration: URLSessionConfiguration = .default
+    ) async throws -> Path {
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lume-\(UUID().uuidString).ipsw")
+        let progress = NIOLockedValueBox(ProgressLogger(threshold: 0.01))
+        do {
+            _ = try await LayerDownload.run(
+                request: URLRequest(url: url), configuration: configuration, to: destination,
+                onBytes: { written, expected in
+                    guard expected > 0 else { return }
+                    progress.withLockedValue {
+                        $0.logProgress(
+                            current: Double(written) / Double(expected), context: "Downloading IPSW")
                     }
-                    
-                    try FileManager.default.moveItem(at: location!, to: downloadPath)
-                    Logger.info("Download completed and moved to: \(downloadPath.path)")
-                    continuation.resume(returning: Path(downloadPath.path))
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-            
-            task.resume()
+                })
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
         }
-    }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-        progressLogger.logProgress(current: progress, context: "Downloading IPSW")
-    }
-    
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // Call the stored completion handler
-        completionHandler?(location, nil)
-    }
-    
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // Call the stored completion handler with an error if it occurred
-        if let error = error {
-            completionHandler?(nil, error)
-        }
+        Logger.info("Download completed: \(destination.path)")
+        return Path(destination)
     }
 }

@@ -11019,8 +11019,8 @@ export type AppApproveSheetState = {
      */
     error?: string,
     /**
-     * The last code the relay saw expired: offers approving the waiting
-     * device of this name by id instead (see [`code_expired_fallback`]).
+     * The last code the relay saw expired: offers approving this
+     * waiting device by id instead (see [`code_expired_fallback`]).
      * Typing a new code clears it.
      */
     codeExpired: boolean
@@ -50379,7 +50379,7 @@ const FfiConverterTypeKvAppRow = (() => {
 
 export type KvApprovalRow = {
     /**
-     * Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+     * Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
      */
     key: string,
     /**
@@ -68893,7 +68893,10 @@ const uniffiTypeKeyvaultClientObjectFactory: UniffiObjectFactory<KeyvaultClientL
 const FfiConverterTypeKeyvaultClient = new FfiConverterObject(uniffiTypeKeyvaultClientObjectFactory);
 
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 export interface PcmSink {
 
@@ -68905,7 +68908,10 @@ export interface PcmSink {
 
 
 /**
- * Receives decoded audio. Must return quickly.
+ * Receives decoded audio. Must return quickly. The end of a track
+ * (`audio_track_state` with `state: "ended"`) and of the session (`closed`)
+ * reach [`DecodedFrameSink::on_event`], on the same thread and after the
+ * last [`PcmSink::on_pcm`] of that track.
  */
 export class PcmSinkImpl extends UniffiAbstractObject implements PcmSink {
 

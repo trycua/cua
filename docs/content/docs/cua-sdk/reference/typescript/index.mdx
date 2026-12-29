@@ -162,6 +162,7 @@ function connectMcp(config, clientInfo?): Promise<any>;
 
 Connects the official SDK's `Client` to `config` over streamable HTTP.
 A provider's headers may be short-lived: fetch a fresh config per connection.
+A redirect from the endpoint is an error, never followed.
 
 #### Parameters
 
@@ -421,7 +422,8 @@ The session id the daemon minted, once initialized.
 close(): Promise<void>;
 ```
 
-Ends the MCP session (`DELETE /mcp`). Never throws.
+Ends the MCP session (`DELETE /mcp`). Never throws, and gives up on a
+daemon that does not answer.
 
 ###### Returns
 
@@ -621,7 +623,9 @@ MCP server rather than only against this one, and the cost is a single
 round trip.
 
 The result is cached as a promise, not a value, so concurrent first calls
-share one handshake instead of racing two.
+share one handshake instead of racing two. It runs under its own signal:
+`options` bound this caller's wait, so one caller giving up never fails
+the others.
 
 ###### Parameters
 

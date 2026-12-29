@@ -70,22 +70,34 @@ pub fn set<S: Slots>(s: &S, account: &str, text: &str) -> Result<(), S::Err> {
         0
     } else {
         let pieces = split(text);
-        // Pieces first, header last: a failure midway leaves the previous
-        // value readable and removes any newly added chunks beyond `old` so
-        // an already-full Credential Manager is not polluted with orphans.
+        // Pieces first, header last: a failure midway puts back the pieces
+        // of the previous value, so it stays readable (and is never read
+        // mixed with the new one), and removes any newly added chunks beyond
+        // `old` so an already-full Credential Manager is not polluted with
+        // orphans.
+        let mut before = Vec::new();
+        for i in 0..old.min(pieces.len()) {
+            before.push(s.read(&chunk_name(account, i)).unwrap_or(None));
+        }
+        let undo = |written: usize| {
+            for (i, piece) in before.iter().enumerate().take(written) {
+                if let Some(piece) = piece {
+                    let _ = s.write(&chunk_name(account, i), piece);
+                }
+            }
+            for i in old..written {
+                let _ = s.remove(&chunk_name(account, i));
+            }
+        };
         for (i, p) in pieces.iter().enumerate() {
             if let Err(e) = s.write(&chunk_name(account, i), p) {
-                for j in old..i {
-                    let _ = s.remove(&chunk_name(account, j));
-                }
+                undo(i);
                 return Err(e);
             }
         }
         let header = format!("{PREFIX}{}:{}", pieces.len(), text.encode_utf16().count());
         if let Err(e) = s.write(account, &header) {
-            for j in old..pieces.len() {
-                let _ = s.remove(&chunk_name(account, j));
-            }
+            undo(pieces.len());
             return Err(e);
         }
         pieces.len()
@@ -234,6 +246,14 @@ mod tests {
                 self.0.remove(n)
             }
         }
+        // The previous value was split too, into as many pieces of the same
+        // length: a refreshed session.
+        let f = Fail(Mem::default());
+        let old = big(4000);
+        set(&f.0, "a", &old).unwrap();
+        assert!(set(&f, "a", &old.to_uppercase()).is_err());
+        assert_eq!(get(&f, "a").unwrap(), Some(old));
+
         let f = Fail(Mem::default());
         set(&f, "a", "old").unwrap();
         assert!(set(&f, "a", &big(4000)).is_err());

@@ -3,14 +3,13 @@
 
 //! What trajectory recording photographs and walks on Windows.
 
-use crate::tools::backend::Native;
+use crate::os::Native;
 use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::recording::{
-    app_state_json, recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED,
-    TARGET_UNAVAILABLE,
+    app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
+    CAPTURE_FAILED, TARGET_UNAVAILABLE,
 };
-use serde_json::Value;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -51,13 +50,13 @@ impl EvidenceSource for Native {
         &self,
         window_id: Option<u64>,
         pid: Option<i64>,
-    ) -> Result<CapturedImage, &'static str> {
+    ) -> Result<RgbaFrame, &'static str> {
         if window_id.is_none() && pid.is_none() {
             return crate::capture::screenshot_display_image().map_err(|_| CAPTURE_FAILED);
         }
         let hwnd = evidence_window(window_id, pid).ok_or(TARGET_UNAVAILABLE)?;
         match crate::capture::screenshot_window_image_with_occlusion(hwnd) {
-            Ok((_, true)) => Err("background_occluded"),
+            Ok((_, true)) => Err("target_occluded"),
             Ok((image, false)) => Ok(image),
             Err(error) if error.to_string().contains("minimized window") => Err("target_minimized"),
             Err(_) => Err(CAPTURE_FAILED),
@@ -102,22 +101,20 @@ impl EvidenceSource for Native {
             i64::from(pid),
             hwnd,
             element_count,
-            &result.tree_markdown,
+            &result.text,
             &walk.outcome(),
         )
     }
 
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
+        address: ElementAddress<'_>,
         capture_point: bool,
     ) -> Option<(u64, Option<(f64, f64)>)> {
-        let pid = u32::try_from(pid).ok()?;
+        let pid = u32::try_from(address.pid).ok()?;
         recorded_element(
             &self.state.snapshots,
-            pid as i32,
-            args,
+            address,
             capture_point,
             |window_id, _, element| {
                 element.rect?;

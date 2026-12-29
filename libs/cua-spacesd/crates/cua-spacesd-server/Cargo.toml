@@ -55,7 +55,9 @@ percent-encoding = "2"
 prost.workspace = true
 rand.workspace = true
 # mesh_host: is the relay coordinating a mesh (`/v1/info`)?
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# process::services: http(s) health checks, which also trust the system's
+# certificates (a guest's private CA).
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
 serde.workspace = true
 # `join` account mode: relay assertion verification (relay_account).
 cua-relay = { path = "../cua-relay", default-features = false }
@@ -74,6 +76,7 @@ tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 # ConPTY for PTY processes (portable-pty is MIT; its errors are anyhow).

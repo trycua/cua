@@ -4,11 +4,39 @@
 //! `cua volume config` in the Cua Spaces build: the Cua Volume's backend
 //! (local, S3-compatible, the Cua cloud) and its S3 keys.
 
-use std::io::{Read as _, Write};
+use std::io::Write;
 
 use cua_cli::drive_cmd::ConfigCmd;
 use cua_cli::util::line;
 use cua_sdk::CuaError;
+
+/// The settings in the config file, to change and save again: without the
+/// environment's overrides, which are not the file's to keep. A file that
+/// cannot be read is an error, never the defaults: saving those would drop
+/// the bucket settings in it. The backend a file names may have ended; the
+/// rest of that file still counts.
+fn saved_config(home: &std::path::Path) -> Result<cua_volume::config::DriveConfig, CuaError> {
+    let path = cua_volume::config::DriveConfig::path(home);
+    let unreadable = |e: String| {
+        CuaError::InvalidArgument(format!(
+            "{} cannot be read ({e}), so nothing was changed; fix it or move it away first",
+            path.display()
+        ))
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(e) => return Err(unreadable(e.to_string())),
+    };
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+    if value["backend"] == "cloud"
+        && let Some(o) = value.as_object_mut()
+    {
+        o.remove("backend");
+    }
+    serde_json::from_value(value).map_err(|e| unreadable(e.to_string()))
+}
 
 /// `cua volume config`.
 pub fn config(cmd: ConfigCmd, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
@@ -77,8 +105,9 @@ pub fn config(cmd: ConfigCmd, json: bool, out: &mut dyn Write) -> Result<i32, Cu
             root,
             path_style,
         } => {
-            let mut c = DriveConfig::load(&home).unwrap_or_default();
-            c.backend = BackendKind::parse(&backend).map_err(err)?;
+            let backend = BackendKind::parse(&backend).map_err(err)?;
+            let mut c = saved_config(&home)?;
+            c.backend = backend;
             if c.backend == BackendKind::S3 {
                 let mut s = c.s3.clone().unwrap_or(S3Settings {
                     region: "us-east-1".into(),
@@ -97,7 +126,9 @@ pub fn config(cmd: ConfigCmd, json: bool, out: &mut dyn Write) -> Result<i32, Cu
                     s.root = r;
                 }
                 s.path_style = path_style || s.path_style;
-                if s.bucket.is_empty() {
+                let from_env =
+                    std::env::var_os("CUA_DRIVE_S3_BUCKET").is_some_and(|b| !b.is_empty());
+                if s.bucket.is_empty() && !from_env {
                     return Err(CuaError::InvalidArgument(
                         "--backend s3 needs --bucket".into(),
                     ));
@@ -119,10 +150,7 @@ pub fn config(cmd: ConfigCmd, json: bool, out: &mut dyn Write) -> Result<i32, Cu
             Ok(0)
         }
         ConfigCmd::SetKeys => {
-            let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|e| CuaError::Internal(format!("stdin: {e}")))?;
+            let text = cua_cli::util::read_text(std::io::stdin(), cua_cli::util::MAX_SECRET_INPUT)?;
             let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
             let (Some(id), Some(secret)) = (lines.next(), lines.next()) else {
                 return Err(CuaError::InvalidArgument(

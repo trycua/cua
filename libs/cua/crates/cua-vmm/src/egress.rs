@@ -76,6 +76,25 @@ impl Domains {
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.deny.is_empty()
     }
+
+    /// Whether these rules let every name of `entry` (a rule by name)
+    /// through: no deny covers it, and an allow does or, with none,
+    /// `default_accept`.
+    pub fn allows(&self, entry: &str, default_accept: bool) -> bool {
+        let covered = |list: &[String]| list.iter().any(|p| covers_name(p, entry));
+        !covered(&self.deny) && (covered(&self.allow) || default_accept)
+    }
+}
+
+/// Whether the rule by name `pattern` matches every name `entry` does.
+/// `*.example.com` matches the names under `example.com`, not itself.
+fn covers_name(pattern: &str, entry: &str) -> bool {
+    let plain = |n: &str| n.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (pattern, entry) = (plain(pattern), plain(entry));
+    pattern == entry
+        || pattern
+            .strip_prefix('*')
+            .is_some_and(|under| entry.trim_start_matches("*.").ends_with(under))
 }
 
 /// Whether `entry` is a rule by name: `example.com` or `*.example.com`
@@ -854,21 +873,25 @@ pub fn check(backend: BackendKind, policy: &EgressPolicy) -> crate::Result<Rules
 
 // ------------------------------------------------------- container engine
 
-/// The nft table names of one sandbox, from a key that identifies it on
-/// its engine (cua home and name): `cua_egress_<12 hex>`.
+/// The nft table names of one container, from the key that identifies it on
+/// its engine (its MAC, [`new_engine_mac`]): `cua_egress_<12 hex>`.
 pub fn engine_table(key: &str) -> String {
     format!("cua_egress_{}", &hex(&Sha256::digest(key.as_bytes()))[..12])
 }
 
-/// The MAC address a container sandbox gets at create, from the same key:
-/// locally administered, unicast (`02:...`). Known before the container
-/// starts, so its rules can be in place before its first instruction.
-pub fn engine_mac(key: &str) -> String {
-    let d = Sha256::digest(format!("mac:{key}").as_bytes());
-    format!(
+/// A MAC address for one new container: random, locally administered, unicast
+/// (`02:...`). Known before the container starts, so its rules can be in place
+/// before its first instruction. It is never derived from the sandbox's name:
+/// the rules are keyed by it, and a name can stand for two containers (a claimed
+/// warm-pool member keeps its MAC when it is renamed, a deleted sandbox's name is
+/// used again, two computers share an engine), whose rules would then replace
+/// each other's.
+pub fn new_engine_mac() -> crate::Result<String> {
+    let r = crate::host::random_bytes(5)?;
+    Ok(format!(
         "02:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        d[0], d[1], d[2], d[3], d[4]
-    )
+        r[0], r[1], r[2], r[3], r[4]
+    ))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -917,7 +940,7 @@ pub struct EngineTarget {
     /// (such as Podman with netavark), in which case L2/tree rules stay closed
     /// to unknown unicast until the post-start apply replaces them.
     pub gateway_mac: Option<String>,
-    /// The container's MAC ([`engine_mac`]).
+    /// The container's MAC ([`new_engine_mac`]).
     pub mac: String,
     /// Its bridge port, once it runs (`None` before its first start).
     pub port: Option<BridgePort>,
@@ -1690,7 +1713,7 @@ mod tests {
             table: engine_table("home:web"),
             bridge: "docker0".into(),
             gateway_mac: Some("0a:de:71:61:ef:e1".into()),
-            mac: engine_mac("home:web"),
+            mac: "02:11:22:33:44:55".into(),
             port: port.then(|| BridgePort {
                 veth: "veth1a2b3c4".into(),
                 ipv4: Some(Ipv4Addr::new(172, 17, 0, 2)),
@@ -1769,13 +1792,13 @@ mod tests {
         assert_ne!(engine_table("a:b"), engine_table("a:c"));
         assert!(engine_table("a:b").starts_with("cua_egress_"));
         assert_eq!(engine_table("a:b").len(), "cua_egress_".len() + 12);
-        let mac = engine_mac("a:b");
+        let mac = new_engine_mac().unwrap();
         assert_eq!(normalize_mac(&mac).as_deref(), Some(mac.as_str()));
         assert!(
             mac.starts_with("02:"),
             "locally administered unicast: {mac}"
         );
-        assert_ne!(engine_mac("a:b"), engine_mac("a:c"));
+        assert_ne!(mac, new_engine_mac().unwrap());
         assert_eq!(
             normalize_mac("0A:DE:71:61:EF:E1").as_deref(),
             Some("0a:de:71:61:ef:e1")

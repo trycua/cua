@@ -25,19 +25,23 @@
 //!
 //! On unlock the vault refuses to load state whose in-file generation is below
 //! the anchor (fail closed); on every write it advances the anchor. The anchor
-//! never moves backwards.
+//! never moves backwards. An anchor that cannot be read is an error, never "no
+//! counter yet": otherwise damaging it would switch the check off.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// A monotonic per-vault generation counter kept outside the sealed files.
 pub trait GenerationAnchor: Send + Sync {
-    /// The highest generation recorded for `vault_id` (0 if none yet).
+    /// The highest generation recorded for `vault_id`. 0 only when the store
+    /// confirms none was recorded; a counter that is unreadable or damaged is
+    /// an error.
     fn last(&self, vault_id: &str) -> Result<u64>;
     /// Advances the high-water mark to `generation`. Never moves it backwards:
-    /// an implementation stores `max(existing, generation)`.
+    /// an implementation stores `max(existing, generation)`. The vault calls
+    /// this only once the index at `generation` is durable.
     fn record(&self, vault_id: &str, generation: u64) -> Result<()>;
 }
 
@@ -55,8 +59,13 @@ impl FileGenerationAnchor {
     }
 
     fn load(&self) -> Result<BTreeMap<String, u64>> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+        match crate::store::read_private(&self.path, crate::store::MAX_PLAIN_FILE_BYTES) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                Error::Corrupt(format!(
+                    "the anti-rollback counter {} is not readable: {e}",
+                    self.path.display()
+                ))
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(e) => Err(e.into()),
         }
@@ -74,7 +83,8 @@ impl GenerationAnchor for FileGenerationAnchor {
         if generation > *slot {
             *slot = generation;
         }
-        crate::store::write_private(&self.path, &serde_json::to_vec(&map)?)
+        crate::store::write_private(&self.path, &serde_json::to_vec(&map)?)?;
+        crate::store::sync_replaced(&self.path)
     }
 }
 
@@ -96,5 +106,36 @@ mod tests {
         assert_eq!(a.last("v").unwrap(), 9);
         // Independent per vault id.
         assert_eq!(a.last("other").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_missing_file_means_no_generation_yet() {
+        let d = tempfile::tempdir().unwrap();
+        let a = FileGenerationAnchor::new(d.path().join("gen.json"));
+        assert_eq!(a.last("v").unwrap(), 0);
+        a.record("v", 1).unwrap();
+        assert_eq!(a.last("v").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_and_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("gen.json");
+        let a = FileGenerationAnchor::new(&path);
+        for damaged in [&b""[..], b"{\"v\":", b"null", b"{\"v\":-1}", b"\0\0\0\0"] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(matches!(a.last("v"), Err(Error::Corrupt(_))));
+            assert!(matches!(a.record("v", 9), Err(Error::Corrupt(_))));
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_is_refused() {
+        // Reading a directory fails with something other than NotFound.
+        let d = tempfile::tempdir().unwrap();
+        let a = FileGenerationAnchor::new(d.path());
+        assert!(matches!(a.last("v"), Err(Error::Io(_))));
+        assert!(matches!(a.record("v", 9), Err(Error::Io(_))));
     }
 }

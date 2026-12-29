@@ -33,6 +33,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import bisect
 import errno
 import fcntl
 import json
@@ -58,8 +59,10 @@ DEFAULT_ROWS = 34
 # A recorded terminal session is a verbatim capture of whatever the CLI drew,
 # which can include an API key echoed into a banner, a bearer token in an error,
 # or the operator's home directory.  Everything committed to this repo goes
-# through these rules.  They are applied to the *bytes* as recorded, before the
-# cast is written, so the secret never reaches disk.
+# through these rules.  They are applied to the recorded *bytes* of the whole
+# session before the cast is written, so the secret never reaches disk.  Never
+# chunk by chunk: a read() boundary can fall inside a key, and neither half
+# would match.
 #
 # Each rule replaces with a same-shaped placeholder where it can, because
 # changing the width of a line changes how the terminal wraps it, and a golden
@@ -70,7 +73,10 @@ _SCRUB_RULES: list[tuple[re.Pattern[bytes], bytes]] = [
     # Anthropic-style keys.  Fixed prefix, variable tail.
     (re.compile(rb"sk-ant-[A-Za-z0-9_\-]{8,}"), b"sk-ant-REDACTED"),
     (re.compile(rb"sk-[A-Za-z0-9]{20,}"), b"sk-REDACTED"),
+    # Prefixed OpenAI and OpenRouter keys: their tails hold dashes and underscores.
+    (re.compile(rb"\bsk-(?:proj|svcacct|admin|or)-[A-Za-z0-9_\-]{16,}"), b"sk-REDACTED"),
     # GitHub tokens.
+    (re.compile(rb"github_pat_[A-Za-z0-9_]{16,}"), b"github_pat_REDACTED"),
     (re.compile(rb"gh[pousr]_[A-Za-z0-9]{16,}"), b"ghp_REDACTED"),
     # AWS access key ids.
     (re.compile(rb"AKIA[0-9A-Z]{16}"), b"AKIAREDACTEDREDACTED"),
@@ -144,15 +150,75 @@ def _split_utf8(data: bytes) -> tuple[bytes, bytes]:
         return data, b""
 
 
-def scrub(data: bytes, home: bytes | None) -> bytes:
-    """Apply every scrub rule to a chunk of recorded output."""
-    for pattern, replacement in _SCRUB_RULES:
-        data = pattern.sub(replacement, data)
-    if home:
-        # The operator's home path is not a secret in the cryptographic sense,
-        # but it is their name, and it makes goldens machine-specific.
-        data = data.replace(home, b"/Users/operator")
-    return data
+def _rules(home: bytes) -> list[tuple[re.Pattern[bytes], bytes]]:
+    # The operator's home path is not a secret in the cryptographic sense, but
+    # it is their name, and it makes goldens machine-specific.
+    return [*_SCRUB_RULES, (re.compile(re.escape(home)), b"/Users/operator")]
+
+
+def scrub_chunks(chunks: list[bytes], home: bytes) -> list[bytes]:
+    """Apply every scrub rule to one stream recorded as ``chunks``.
+
+    A match may span chunks: its replacement goes where it starts and the rest
+    of it is removed from the chunks after, so every other byte keeps its event.
+    """
+    for pattern, replacement in _rules(home):
+        stream = b"".join(chunks)
+        starts, at = [], 0
+        for chunk in chunks:
+            starts.append(at)
+            at += len(chunk)
+        out = [bytearray() for _ in chunks]
+
+        def keep(begin: int, end: int) -> None:
+            while begin < end:
+                i = bisect.bisect_right(starts, begin) - 1
+                stop = min(end, starts[i] + len(chunks[i]))
+                out[i] += stream[begin:stop]
+                begin = stop
+
+        done = 0
+        for match in pattern.finditer(stream):
+            keep(done, match.start())
+            out[bisect.bisect_right(starts, match.start()) - 1] += match.expand(replacement)
+            done = match.end()
+        keep(done, len(stream))
+        chunks = [bytes(chunk) for chunk in out]
+    return chunks
+
+
+def scrub_events(events: list[tuple[float, str, bytes]], home: bytes) -> list[tuple[float, str, str]]:
+    """The cast's events: each direction scrubbed as one stream, then decoded.
+
+    A read() boundary also lands in the middle of UTF-8 sequences (every box
+    drawing character is three bytes), so an incomplete tail moves to the next
+    event of its stream instead of decoding to U+FFFD on both sides.
+    """
+    texts = [""] * len(events)
+    for kind in ("o", "i"):
+        where = [i for i, event in enumerate(events) if event[1] == kind]
+        pending = b""
+        for i, chunk in zip(where, scrub_chunks([events[i][2] for i in where], home)):
+            data, pending = _split_utf8(pending + chunk)
+            texts[i] = data.decode("utf-8", "replace")
+        if pending:
+            texts[where[-1]] += pending.decode("utf-8", "replace")
+    return [(event[0], event[1], text) for event, text in zip(events, texts)]
+
+
+def scrub_value(value, home: bytes):
+    """Every string in a header value, scrubbed."""
+    if isinstance(value, str):
+        return scrub_chunks([value.encode("utf-8", "replace")], home)[0].decode("utf-8", "replace")
+    if isinstance(value, list):
+        return [scrub_value(item, home) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub_value(item, home) for key, item in value.items()}
+    return value
+
+
+def operator_home() -> bytes:
+    return os.path.expanduser("~").encode()
 
 
 # --------------------------------------------------------------------------
@@ -212,18 +278,10 @@ class Recorder:
         self.cols = cols
         self.rows = rows
         self.idle_cap = idle_cap
-        self.events: list[tuple[float, str, str]] = []
+        # As recorded, secrets included: memory only.  `cast_events` cleans them.
+        self.events: list[tuple[float, str, bytes]] = []
         self.seen = bytearray()
         self.start = 0.0
-        self.home = os.path.expanduser("~").encode()
-        # A read() boundary lands wherever the kernel put it, which is
-        # regularly in the middle of a UTF-8 sequence -- the box-drawing
-        # characters Claude Code uses for every frame are three bytes each.
-        # Splitting one across two cast events would make the cast invalid
-        # UTF-8, so an incomplete trailing sequence is held back and prepended
-        # to the next chunk.  Nothing is dropped and the ordering is unchanged;
-        # only the chunk boundary moves.
-        self._pending = b""
 
     # -- process lifetime ---------------------------------------------------
 
@@ -279,15 +337,14 @@ class Recorder:
             self._record(chunk)
 
     def _record(self, chunk: bytes) -> None:
-        cleaned = scrub(chunk, self.home)
-        self.seen.extend(cleaned)
+        self.seen.extend(chunk)
         self._answer_queries(chunk)
-        elapsed = round(time.time() - self.start, 6)
-        # Decode with surrogateescape so a split UTF-8 sequence at a chunk
-        # boundary round-trips instead of being lost.  The player re-encodes
-        # the same way; a byte that was never valid UTF-8 stays exactly as
-        # recorded rather than becoming U+FFFD in the golden.
-        self.events.append((elapsed, "o", cleaned.decode("utf-8", "replace")))
+        self.events.append((round(time.time() - self.start, 6), "o", chunk))
+
+    def cast_events(self) -> list[tuple[float, str, str]]:
+        # The input side too: a step script that types a token would otherwise
+        # leave it in the cast even though the echoed output copy was cleaned.
+        return scrub_events(self.events, operator_home())
 
     def _answer_queries(self, chunk: bytes) -> None:
         for pattern, reply in _QUERY_REPLIES:
@@ -304,12 +361,7 @@ class Recorder:
             # crashed or exited CLI), not a recorder failure.
             self.fd = -1
             return
-        elapsed = round(time.time() - self.start, 6)
-        # Scrub the input side too: a step script that types a token would
-        # otherwise leave it in the cast even though the echoed output copy
-        # was cleaned.
-        cleaned = scrub(data, self.home)
-        self.events.append((elapsed, "i", cleaned.decode("utf-8", "replace")))
+        self.events.append((round(time.time() - self.start, 6), "i", data))
 
     # -- steps --------------------------------------------------------------
 
@@ -401,6 +453,10 @@ def main() -> int:
         print(f"error: {argv[0]} not on PATH", file=sys.stderr)
         return 2
 
+    if args.cwd and not os.path.isdir(args.cwd):
+        print(f"error: --cwd {args.cwd} is not a directory", file=sys.stderr)
+        return 2
+
     version = _cli_version(argv)
     rec = Recorder(argv, args.cols, args.rows, args.idle_cap, args.cwd)
     rec.spawn()
@@ -428,8 +484,8 @@ def main() -> int:
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(header) + "\n")
-        for t, kind, data in rec.events:
+        fh.write(json.dumps(scrub_value(header, operator_home())) + "\n")
+        for t, kind, data in rec.cast_events():
             fh.write(json.dumps([t, kind, data], ensure_ascii=False) + "\n")
 
     size = os.path.getsize(args.out)

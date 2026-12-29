@@ -40,7 +40,10 @@ lume stop macos-tahoe                       # immediate
 - Closing the native window hides it; the guest keeps running.
 - Every display mode starts a VNC server unless `--vnc disabled`, which also
   turns off clipboard shortcuts in the native viewer and conflicts with
-  `--display vnc`, `--vnc-port` and `--vnc-password`.
+  `--display vnc`, `--vnc-port`, `--vnc-password` and `--vnc-listen all`.
+- The VNC server accepts connections from this Mac only. `--vnc-listen all`
+  opens it to the guest and your network, which the in-guest noVNC page from
+  `setup-cua.sh` needs. VNC does not encrypt the session.
 - Drop files or folders from Finder onto the native viewer to copy them over
   SSH to `/Users/lume/Desktop` (existing names are never overwritten).
 - One `lume run` process owns a VM. "Auxiliary storage is locked" means another
@@ -101,7 +104,7 @@ VM must be macOS and stopped, with a working admin account and Remote Login
 (unattended VMs already have both). Install the Recovery VNC driver once:
 
 ```bash skip="host-install"
-python3 -m pip install --user vncdotool
+python3 -m pip install --user 'vncdotool>=2'   # needs Python 3.11 or newer
 ```
 
 ```bash test="cli-shape" id="lume-sip-off-macos-tahoe"
@@ -149,11 +152,13 @@ lume serve --port 7778
 ```
 
 ```bash skip="no-runner"
-curl http://localhost:7777/lume/vms
+curl -H "Authorization: Bearer $(cat ~/.lume/server.token)" \
+  http://localhost:7777/lume/vms
 ```
 
-The API listens on `localhost` only. Keep it there unless you have a network
-boundary and a plan for authentication. Every endpoint is in the
+The API listens on `localhost` only, and every request needs the token that
+`lume serve` creates in `~/.lume/server.token`. Only your user can read that
+file. Requests that web pages send are refused. Every endpoint is in the
 [HTTP API reference](/lume/reference/http-api).
 
 ### Connect an MCP client

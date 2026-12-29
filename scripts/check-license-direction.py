@@ -14,7 +14,8 @@ a Swift package always uses its nearest LICENSE file). When no field is set, the
 nearest LICENSE file up the tree is used and the package is reported as having
 no declared licence.
 
-Exit status: 0 when clean, 1 on violations. Packages without a declared licence
+Exit status: 0 when clean, 1 on violations, and 1 when a manifest or a declared
+licence cannot be read, because its package was then not checked. Packages without a declared licence
 are warnings unless ``--strict`` is passed. Development-only edges (Cargo
 dev-dependencies, npm devDependencies, dependency groups) are skipped unless
 ``--include-dev`` is passed, because they are not shipped with the package.
@@ -369,13 +370,13 @@ def _parse_and(toks: List[str], pos: int) -> Tuple[List[List[str]], int]:
 
 
 def _parse_atom(toks: List[str], pos: int) -> Tuple[List[List[str]], int]:
-    if pos >= len(toks):
-        return [[]], pos
+    if pos >= len(toks) or toks[pos] == ")":
+        raise ValueError("incomplete licence expression")
     if toks[pos] == "(":
         inner, pos = _parse_or(toks, pos + 1)
-        if pos < len(toks) and toks[pos] == ")":
-            pos += 1
-        return inner, pos
+        if pos >= len(toks) or toks[pos] != ")":
+            raise ValueError("unbalanced licence expression")
+        return inner, pos + 1
     ident = toks[pos].rstrip("+")
     pos += 1
     if pos < len(toks) and toks[pos].upper() == "WITH":
@@ -383,14 +384,22 @@ def _parse_atom(toks: List[str], pos: int) -> Tuple[List[List[str]], int]:
     return [[ident]], pos
 
 
+def parse_license(expr: str) -> List[List[str]]:
+    """The expression's options. Raises ValueError unless all of it parses: in
+    "MIT GPL-3.0-only" the unread rest could be the licence that matters."""
+    toks = _tokens(normalise_license(expr))
+    dnf, pos = _parse_or(toks, 0)
+    if pos != len(toks):
+        raise ValueError("not a licence expression")
+    return dnf
+
+
 def license_options(expr: Optional[str]) -> List[List[str]]:
-    if not expr:
-        return []
+    """The options, or none for a missing or malformed expression."""
     try:
-        dnf, _ = _parse_or(_tokens(normalise_license(expr)), 0)
-    except IndexError:
-        return [[expr]]
-    return [opt for opt in dnf if opt]
+        return parse_license(expr) if expr else []
+    except ValueError:
+        return []
 
 
 def is_mit(expr: Optional[str]) -> bool:
@@ -441,6 +450,7 @@ class Repo:
                 self.dirs_with_license.setdefault(d or ".", rel)
         self.packages: List[Package] = []
         self.warnings: List[str] = []
+        self.errors: List[str] = []  # packages that could not be checked
         self.toml_cache: Dict[str, Optional[Dict[str, Any]]] = {}
 
     def _list_files(self) -> List[str]:
@@ -478,7 +488,7 @@ class Repo:
             try:
                 self.toml_cache[rel_path] = load_toml(self.abs(rel_path))
             except (OSError, ValueError) as exc:
-                self.warnings.append("could not parse %s: %s" % (rel_path, exc))
+                self.errors.append("could not parse %s: %s" % (rel_path, exc))
                 self.toml_cache[rel_path] = None
         return self.toml_cache[rel_path]
 
@@ -527,6 +537,12 @@ class Repo:
             else:
                 pkg.license = normalise_license(pkg.declared)
                 pkg.license_from = pkg.declared_from
+                try:
+                    parse_license(pkg.license)
+                except ValueError as exc:
+                    self.errors.append(
+                        "%s %s declares %r: %s" % (pkg.ecosystem, pkg.label, pkg.declared, exc)
+                    )
                 own = self.dirs_with_license.get(pkg.directory)
                 own_text = detect_license_text(self.abs(own)) if own else None
                 if own_text and not any(
@@ -600,7 +616,7 @@ class Repo:
             with open(self.abs(rel), encoding="utf-8") as fh:
                 data = json.load(fh)
         except (OSError, ValueError) as exc:
-            self.warnings.append("could not parse %s: %s" % (rel, exc))
+            self.errors.append("could not parse %s: %s" % (rel, exc))
             return
         if not isinstance(data, dict) or not data.get("name"):
             return
@@ -672,7 +688,7 @@ class Repo:
             with open(self.abs(rel), encoding="utf-8") as fh:
                 text = fh.read()
         except OSError as exc:
-            self.warnings.append("could not read %s: %s" % (rel, exc))
+            self.errors.append("could not read %s: %s" % (rel, exc))
             return
         m = re.search(r'Package\(\s*name:\s*"([^"]+)"', text)
         if not m:
@@ -885,6 +901,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     for w in repo.warnings:
         print("warning: %s" % w)
+    for e in repo.errors:
+        print("error: %s" % e)
 
     if undeclared:
         label = "error" if args.strict else "warning"
@@ -925,7 +943,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print("\nNo licence direction violations.")
 
-    if violations or (args.strict and undeclared):
+    if violations or repo.errors or (args.strict and undeclared):
         return 1
     return 0
 

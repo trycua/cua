@@ -80,8 +80,13 @@ struct Run: AsyncParsableCommand {
 
     @Option(
         name: [.customLong("vnc-password")],
-        help: "Password for the VNC server. Defaults to a random passphrase")
+        help: "Password for the VNC server. Defaults to a random password. Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters.")
     var vncPassword: String?
+
+    @Option(
+        name: [.customLong("vnc-listen")],
+        help: "Who can reach the VNC server: 'loopback' (default; this Mac only) or 'all' (every network interface, including the guest, the LAN and VPNs)")
+    var vncListen: VNCListen = .loopback
 
     @Option(help: "For MacOS VMs only, boot into the VM in recovery mode")
     var recoveryMode: Bool = false
@@ -178,42 +183,38 @@ struct Run: AsyncParsableCommand {
         }
     }
 
-    private var parsedSharedDirectories: [SharedDirectory] {
-        get throws {
-            try sharedDirectories.map { dirString -> SharedDirectory in
-                let components = dirString.split(separator: ":", maxSplits: 1)
-                let hostPath = String(components[0])
+    var parsedSharedDirectories: [SharedDirectory] {
+        get throws { try sharedDirectories.map(Self.parseSharedDirectory) }
+    }
 
-                // If no tag is provided, default to read-write
-                if components.count == 1 {
-                    return SharedDirectory(
-                        hostPath: hostPath,
-                        tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
-                        readOnly: false
-                    )
-                }
-
-                // Parse the tag if provided
-                let tag = String(components[1])
-                let readOnly: Bool
-                switch tag.lowercased() {
-                case "ro":
-                    readOnly = true
-                case "rw":
-                    readOnly = false
-                default:
-                    throw ValidationError(
-                        "Invalid tag value. Must be either 'ro' for read-only or 'rw' for read-write"
-                    )
-                }
-
-                return SharedDirectory(
-                    hostPath: hostPath,
-                    tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
-                    readOnly: readOnly
-                )
-            }
+    /// Parses `PATH`, `PATH:ro` or `PATH:rw`.
+    static func parseSharedDirectory(_ argument: String) throws -> SharedDirectory {
+        // Empty parts are kept: ":ro" has no path, it is not a path named "ro".
+        let components = argument.split(
+            separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let hostPath = String(components[0])
+        guard !hostPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ValidationError(
+                "Invalid --shared-dir '\(argument)': the path is empty. Expected PATH, PATH:ro or PATH:rw.")
         }
+
+        let readOnly: Bool
+        switch components.count == 1 ? "rw" : components[1].lowercased() {
+        case "ro":
+            readOnly = true
+        case "rw":
+            readOnly = false
+        default:
+            throw ValidationError(
+                "Invalid --shared-dir '\(argument)': the part after ':' must be 'ro' for read-only or 'rw' for read-write."
+            )
+        }
+
+        return SharedDirectory(
+            hostPath: hostPath,
+            tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
+            readOnly: readOnly
+        )
     }
 
     private var parsedUSBStorageDevices: [Path] {
@@ -228,6 +229,10 @@ struct Run: AsyncParsableCommand {
     }
 
     func validate() throws {
+        // Checked here so --detach reports a bad value instead of starting a
+        // background process that fails.
+        _ = try parsedSharedDirectories
+        _ = try parsedNetworkMode
         if clipboard && noClipboardDevice {
             throw ValidationError("'--clipboard' cannot be combined with '--no-clipboard-device'.")
         }
@@ -247,7 +252,8 @@ struct Run: AsyncParsableCommand {
             policy: vnc,
             displayMode: DisplayMode.resolve(requested: display, noDisplay: noDisplay),
             vncPort: vncPort,
-            vncPassword: vncPassword
+            vncPassword: vncPassword,
+            vncListen: vncListen
         ) {
             throw ValidationError(
                 "'--vnc disabled' starts no VNC server, so it cannot be combined with '\(option)'.")
@@ -256,8 +262,10 @@ struct Run: AsyncParsableCommand {
 
     @MainActor
     func run() async throws {
+        let vncPassword = vncPassword ?? VNCPassword.takeFromEnvironment()
         if detach {
-            let result = try DetachedVMRunner.launch(vmName: name, logPath: logFile)
+            let result = try DetachedVMRunner.launch(
+                vmName: name, logPath: logFile, vncPassword: vncPassword)
             print("Started '\(name)' in the background (PID \(result.processIdentifier)).")
             print("Log: \(result.logURL.path)")
             return
@@ -269,11 +277,11 @@ struct Run: AsyncParsableCommand {
             "headless": displayMode == .none
         ])
 
-        try await runVM(displayMode: displayMode)
+        try await runVM(displayMode: displayMode, vncPassword: vnc.isEnabled ? vncPassword : nil)
     }
 
     @MainActor
-    private func runVM(displayMode: DisplayMode) async throws {
+    private func runVM(displayMode: DisplayMode, vncPassword: String?) async throws {
         try await LumeController().runVM(
             name: name,
             noDisplay: noDisplay,
@@ -284,6 +292,7 @@ struct Run: AsyncParsableCommand {
             organization: organization,
             vncPort: vncPort,
             vncPassword: vncPassword,
+            vncListen: vncListen,
             recoveryMode: recoveryMode,
             storage: storage,
             diskPath: diskPath.map { Path($0) },

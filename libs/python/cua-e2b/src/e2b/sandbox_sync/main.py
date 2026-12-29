@@ -33,7 +33,7 @@ class Sandbox(SandboxApi):
 
     Create it with `Sandbox.create(...)`; the asynchronous implementation runs
     on a background thread (output callbacks you pass to `commands.run` run
-    there)."""
+    on yours)."""
 
     def __init__(self, inner: AsyncSandbox):
         self._s = inner

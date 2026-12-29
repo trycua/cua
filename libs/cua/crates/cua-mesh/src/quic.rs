@@ -34,7 +34,7 @@ const MAGIC: &[u8; 4] = b"CMS1";
 const SERVER_NAME: &str = "cua-mesh";
 
 /// What a stream asks for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StreamHeader {
     /// The service (`spacesd`, ...).
     pub service: String,
@@ -42,6 +42,19 @@ pub struct StreamHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
+
+impl std::fmt::Debug for StreamHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The session key is a credential: only whether there is one.
+        f.debug_struct("StreamHeader")
+            .field("service", &self.service)
+            .field("session", &self.session.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The largest stream header.
+const MAX_HEADER: usize = 4096;
 
 fn transport() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
@@ -131,9 +144,13 @@ pub(crate) async fn connect(
 /// Writes a stream header.
 pub(crate) async fn write_header(send: &mut quinn::SendStream, h: &StreamHeader) -> Result<()> {
     let json = serde_json::to_vec(h).map_err(|e| Error::Protocol(e.to_string()))?;
+    let len = u16::try_from(json.len())
+        .ok()
+        .filter(|n| usize::from(*n) <= MAX_HEADER)
+        .ok_or_else(|| Error::Protocol("stream header too large".into()))?;
     let mut buf = Vec::with_capacity(6 + json.len());
     buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&(json.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(&json);
     send.write_all(&buf)
         .await
@@ -150,7 +167,7 @@ pub(crate) async fn read_header(recv: &mut quinn::RecvStream) -> Result<StreamHe
         return Err(Error::Protocol("not a mesh stream".into()));
     }
     let len = u16::from_be_bytes([head[4], head[5]]) as usize;
-    if len > 4096 {
+    if len > MAX_HEADER {
         return Err(Error::Protocol("stream header too large".into()));
     }
     let mut json = vec![0u8; len];
@@ -237,4 +254,19 @@ pub(crate) async fn splice(mut tcp: tokio::net::TcpStream, mut stream: MeshStrea
     let _ =
         tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut stream, 64 << 10, 64 << 10).await;
     let _ = stream.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_never_prints_its_session_key() {
+        let h = StreamHeader {
+            service: "spacesd".into(),
+            session: Some("s3cret".into()),
+        };
+        let shown = format!("{h:?}");
+        assert!(shown.contains("spacesd") && !shown.contains("s3cret"));
+    }
 }

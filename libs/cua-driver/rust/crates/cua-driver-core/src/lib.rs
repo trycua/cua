@@ -13,6 +13,8 @@
 // here would churn every adapter's call sites for no runtime gain.
 #![allow(clippy::result_large_err)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub mod mcp_skills;
 pub mod mcp_wire;
 
@@ -49,6 +51,19 @@ pub fn is_embedded_sentinel(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
+static HOST_OWNED_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+/// Say that a host app owns this process without [`embedded_mode`]: the SDK's
+/// private worker, whose cleared environment has no marker.
+pub fn treat_as_host_owned() {
+    HOST_OWNED_RUNTIME.store(true, Ordering::Relaxed);
+}
+
+/// Whether what this process does lands under the identity of a host app.
+pub fn host_owned_runtime() -> bool {
+    embedded_mode() || HOST_OWNED_RUNTIME.load(Ordering::Relaxed)
+}
+
 /// Parent-EOF shutdown is valid only for a directly embedded daemon. Requiring
 /// both sentinels prevents an ambient variable from changing ordinary
 /// standalone or MCP stdin behavior.
@@ -61,47 +76,47 @@ pub mod action_record;
 pub mod action_target;
 pub mod agent_cursor;
 pub mod app_names;
-pub mod authority;
-pub mod authorization;
 pub mod background_input;
-pub mod background_retry;
 pub mod batch_tools;
 pub mod blocking;
 pub mod browser;
 pub mod build_info;
-pub mod call;
 pub(crate) mod capture_registry;
 pub mod capture_runtime;
 pub mod capture_warmup;
 pub mod clipboard;
+pub mod command;
+pub mod driver;
+pub use driver::{
+    Command, Driver, Grant, KillApp, ListApps, Outcome, Refusal, Request, Session, SnapshotRing,
+};
+pub use restrictions::{Decision, DeliveryPolicy, Restrictions, Rule};
 pub mod config_file;
 pub mod config_tools;
-pub mod consent;
 pub mod coordinate_space;
 pub mod cursor_events;
 pub mod cursor_hook;
 pub mod cursor_sampler;
 pub mod cursor_shape;
 pub mod daemon;
-pub mod delivery;
-pub mod desktop_capture_scale;
 pub mod desktop_pointer;
 pub mod desktop_state;
-pub mod dispatch_identity;
-pub mod driver_surface;
+pub mod drag_path;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
+mod engine;
 pub mod health_report;
 pub mod image_defaults;
 pub mod image_utils;
 pub mod interactive_input;
 #[cfg(any(unix, windows))]
 pub mod ipc;
+pub mod lanes;
 pub mod launch_guard;
 pub mod mcp_result;
 pub mod observations;
-pub mod os_backend;
+pub mod os;
 pub mod pacing;
 pub mod paths;
 pub mod perception_client;
@@ -113,28 +128,24 @@ pub mod post_action_wait;
 pub mod process;
 pub mod protocol;
 pub mod recording;
+mod region;
+pub mod restrictions;
 pub mod screen_lock;
 pub mod security_prompt;
 pub mod server;
 pub mod session;
-pub mod session_authorization;
-pub mod session_manifest;
 pub mod session_resources;
-pub mod session_tools;
 pub mod single_flight;
 #[cfg(test)]
 pub(crate) mod snapshot_test_support;
 pub mod text_only;
 pub mod text_sanitize;
 pub mod timestamp;
-pub mod tool;
 pub mod tool_activity;
 pub mod tool_args;
 pub mod tool_schema;
 pub mod typed_text;
 pub mod ui_tree_revision;
-pub mod unfocused_text;
-pub mod unsupported_platform;
 pub mod user_activity;
 pub mod walk_budget;
 pub mod walk_defaults;
@@ -142,6 +153,7 @@ pub mod window_inspection;
 pub mod window_observation;
 pub mod window_state_view;
 pub mod window_target;
+pub mod wire;
 
 pub use cua_driver_contract::TOOL_INVOCATION_FAILED_CODE;
 pub use recording::{video, RecordingSession};

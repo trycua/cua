@@ -20,7 +20,9 @@ interface ToolCallsGroupProps {
 
 export const ToolCallsGroup: React.FC<ToolCallsGroupProps> = ({ toolCalls }) => {
   const [isExpanded, setIsExpanded] = useState(false);
-  const [selectedCallIndex, setSelectedCallIndex] = useState(1);
+  // Until the user picks a call, show the first one that has a screenshot
+  const [pickedCallIndex, setPickedCallIndex] = useState<number | null>(null);
+  const selectedCallIndex = pickedCallIndex ?? toolCalls.findIndex((call) => call.screenshot);
 
   const getCallDescription = (message: AgentMessage): React.ReactNode => {
     if (message.type === 'computer_call') {
@@ -123,7 +125,7 @@ export const ToolCallsGroup: React.FC<ToolCallsGroupProps> = ({ toolCalls }) => 
                       <button
                         key={`call-${index}`}
                         type="button"
-                        onClick={() => setSelectedCallIndex(index)}
+                        onClick={() => setPickedCallIndex(index)}
                         disabled={message.type === 'reasoning'}
                         className={`w-full rounded border p-2 text-left text-neutral-700 transition-colors disabled:cursor-default! dark:text-neutral-300 ${
                           selectedCallIndex === index

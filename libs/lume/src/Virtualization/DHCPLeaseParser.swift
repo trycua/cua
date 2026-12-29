@@ -23,16 +23,11 @@ private struct DHCPLease {
         // Get the MAC part after the prefix and normalize it
         let rawMacAddress = String(hwParts[1]).trimmingCharacters(in: .whitespaces)
         
-        // Normalize the MAC address by ensuring each component is two digits
-        let normalizedMacAddress = rawMacAddress.split(separator: ":")
-            .map { component in
-                let hex = String(component)
-                return hex.count == 1 ? "0\(hex)" : hex
-            }
-            .joined(separator: ":")
+        let normalizedMacAddress = DHCPLeaseParser.normalizedMAC(rawMacAddress)
         
-        // Convert hex timestamp to Date
-        let timestampHex = lease.trimmingCharacters(in: CharacterSet(charactersIn: "0x"))
+        // Convert hex timestamp to Date. Only the prefix goes: a trailing zero
+        // is part of the number.
+        let timestampHex = lease.lowercased().hasPrefix("0x") ? String(lease.dropFirst(2)) : lease
         guard let timestamp = UInt64(timestampHex, radix: 16) else { return nil }
         let expirationDate = Date(timeIntervalSince1970: TimeInterval(timestamp))
         
@@ -43,9 +38,9 @@ private struct DHCPLease {
         )
     }
     
-    /// Checks if the lease is currently valid
-    var isValid: Bool {
-        expirationDate > Date()
+    /// Whether the lease is still valid at `date`
+    func isValid(at date: Date) -> Bool {
+        expirationDate > date
     }
 }
 
@@ -62,18 +57,14 @@ enum DHCPLeaseParser {
     /// - Returns: The IP address if found, nil otherwise
     static func getIPAddress(forMAC macAddress: String) -> String? {
         // Normalize the input MAC address to ensure consistent format
-        let normalizedMacAddress = macAddress.split(separator: ":").map { component in
-            let hex = String(component)
-            return hex.count == 1 ? "0\(hex)" : hex
-        }.joined(separator: ":")
+        let normalizedMacAddress = normalizedMAC(macAddress)
 
         // Check both sources: vmnet DHCP leases (NAT mode) and ARP table (bridged mode)
         let dhcpIP: String? = {
-            guard let leaseContents = try? String(contentsOfFile: leasePath, encoding: .utf8),
-                  let leases = try? parseDHCPLeases(leaseContents) else {
+            guard let leaseContents = try? String(contentsOfFile: leasePath, encoding: .utf8) else {
                 return nil
             }
-            return leases.first(where: { $0.macAddress == normalizedMacAddress })?.ipAddress
+            return leasedAddress(in: leaseContents, forMAC: normalizedMacAddress)
         }()
         let arpIP = getIPFromARP(forMAC: normalizedMacAddress)
 
@@ -86,6 +77,27 @@ enum DHCPLeaseParser {
 
         // No ARP entry means NAT mode (vmnet traffic doesn't appear in host ARP table)
         return dhcpIP
+    }
+
+    /// The address of the newest unexpired lease for `macAddress` in the
+    /// contents of a lease file. The file keeps old entries, so the first one
+    /// for a MAC address may name an address another VM has by now.
+    static func leasedAddress(
+        in contents: String, forMAC macAddress: String, now: Date = Date()
+    ) -> String? {
+        let mac = normalizedMAC(macAddress)
+        return parseDHCPLeases(contents)
+            .filter { $0.macAddress == mac && $0.isValid(at: now) }
+            .max { $0.expirationDate < $1.expirationDate }?
+            .ipAddress
+    }
+
+    /// Lowercase, with two digits in each component (the lease file drops
+    /// leading zeros).
+    static func normalizedMAC(_ macAddress: String) -> String {
+        macAddress.lowercased().split(separator: ":")
+            .map { $0.count == 1 ? "0\($0)" : String($0) }
+            .joined(separator: ":")
     }
 
     /// Looks up an IP address in the system ARP table by MAC address.
@@ -101,28 +113,33 @@ enum DHCPLeaseParser {
             return nil
         }
 
-        // ARP output format: ? (192.168.14.18) at be:bd:fd:9d:8b:38 on en0 ifscope [ethernet]
-        let lowercaseMAC = macAddress.lowercased()
-        for line in output.components(separatedBy: "\n") {
-            if line.lowercased().contains(lowercaseMAC) {
-                // Extract IP from parentheses: ? (192.168.14.18) at ...
-                if let openParen = line.firstIndex(of: "("),
-                   let closeParen = line.firstIndex(of: ")") {
-                    let ip = String(line[line.index(after: openParen)..<closeParen])
-                    return ip
-                }
-            }
-        }
+        return arpAddress(in: output, forMAC: macAddress)
+    }
 
+    /// The address `arp -an` output gives for `macAddress`, from lines such as
+    /// `? (192.168.14.18) at be:bd:fd:9d:8b:8 on en0 ifscope [ethernet]`.
+    /// Like the lease file, `arp` drops leading zeros.
+    static func arpAddress(in output: String, forMAC macAddress: String) -> String? {
+        let mac = normalizedMAC(macAddress)
+        for line in output.split(separator: "\n") {
+            let fields = line.split(separator: " ")
+            guard fields.count >= 4, fields[2] == "at", normalizedMAC(String(fields[3])) == mac,
+                fields[1].hasPrefix("("), fields[1].hasSuffix(")")
+            else { continue }
+            return String(fields[1].dropFirst().dropLast())
+        }
         return nil
     }
 
     /// Runs a small lookup process without allowing a stalled system utility to
-    /// block every VM status or clone operation indefinitely.
+    /// block every VM status or clone operation indefinitely. Output is drained
+    /// while the process runs: one that fills the pipe never exits otherwise.
+    /// Returns `nil` past `timeout` or `maxOutputBytes`.
     static func processOutput(
         executableURL: URL,
         arguments: [String],
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        maxOutputBytes: Int = 8 << 20
     ) -> String? {
         let process = Process()
         process.executableURL = executableURL
@@ -130,7 +147,7 @@ enum DHCPLeaseParser {
 
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
@@ -138,25 +155,51 @@ enum DHCPLeaseParser {
             return nil
         }
 
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.01)
+        // Monotonic: a wall-clock change must not move the deadline.
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        guard
+            let output = drain(
+                pipe.fileHandleForReading.fileDescriptor, deadline: deadline, limit: maxOutputBytes)
+        else {
+            process.terminate()
+            return nil
         }
-
+        // The output ended, so the process is exiting (or closed it early).
+        while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
         guard !process.isRunning else {
             process.terminate()
             return nil
         }
+        return String(data: output, encoding: .utf8)
+    }
 
-        return String(
-            data: pipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8)
+    /// Everything readable from `fd` up to its end, or `nil` when the end does
+    /// not come by `deadline` (system uptime) or within `limit` bytes.
+    private static func drain(_ fd: Int32, deadline: TimeInterval, limit: Int) -> Data? {
+        var output = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let left = deadline - ProcessInfo.processInfo.systemUptime
+            guard left > 0 else { return nil }
+            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&p, 1, Int32(min(left * 1000, Double(Int32.max)).rounded(.up)))
+            if ready < 0 && errno != EINTR { return nil }
+            if ready <= 0 { continue }
+            let n = read(fd, &buffer, buffer.count)
+            if n < 0 && errno == EINTR { continue }
+            if n < 0 { return nil }
+            if n == 0 { return output }
+            guard output.count + n <= limit else { return nil }
+            output.append(contentsOf: buffer[0..<n])
+        }
     }
     
     /// Parses the contents of a DHCP lease file into lease entries
     /// - Parameter contents: The raw contents of the lease file
     /// - Returns: Array of parsed lease entries
-    private static func parseDHCPLeases(_ contents: String) throws -> [DHCPLease] {
+    private static func parseDHCPLeases(_ contents: String) -> [DHCPLease] {
         var leases: [DHCPLease] = []
         var currentLease: [String: String] = [:]
         var inLeaseBlock = false

@@ -5,16 +5,17 @@
 // Space, and the mode a durable session picks and what it commits.
 
 import assert from "node:assert/strict"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import { createBashTool } from "@earendil-works/pi-durable/tools"
-import { ImageDoc, SpaceDoc } from "../dist/index.js"
+import { advanceEpoch, ImageDoc, SpaceDoc, StaleEpochError } from "../dist/index.js"
 import {
   applyDiff,
   capture,
   diff,
+  filesOf,
   reconcile,
   scan,
   DEFAULT_TRANSACTIONAL_LIMITS as limits,
@@ -41,7 +42,7 @@ const write = (cwd, path, content, mode) => {
 async function imageOf(spacesd, cwd, lim = limits) {
   const manifest = await scan(spacesd, cwd, lim)
   const image = {}
-  applyDiff(image, manifest, diff(undefined, manifest), await capture(spacesd, cwd, manifest, Object.keys(manifest), new Set()))
+  applyDiff(image, manifest, diff(new Map(), manifest), await capture(spacesd, cwd, manifest, [...manifest.keys()], new Set()))
   return { image, manifest }
 }
 
@@ -53,15 +54,15 @@ test("scan lists files, links, modes and hashes, and honors exclusions", async (
   write(cwd, "with space/it's.txt", "q")
   symlinkSync("a.txt", join(cwd, "link"))
   const all = await scan(spacesd, cwd, limits)
-  assert.deepEqual(Object.keys(all).sort(), ["a.txt", "bin/run.sh", "link", "skip/big.bin", "with space/it's.txt"])
-  assert.equal(all["bin/run.sh"].m, 0o755)
-  assert.equal(all["a.txt"].m, 0o644)
-  assert.equal(all["a.txt"].s, 6)
-  assert.equal(all.link.k, "l")
-  assert.equal(all.link.t, "a.txt")
+  assert.deepEqual([...all.keys()].sort(), ["a.txt", "bin/run.sh", "link", "skip/big.bin", "with space/it's.txt"])
+  assert.equal(all.get("bin/run.sh").m, 0o755)
+  assert.equal(all.get("a.txt").m, 0o644)
+  assert.equal(all.get("a.txt").s, 6)
+  assert.equal(all.get("link").k, "l")
+  assert.equal(all.get("link").t, "a.txt")
   const some = await scan(spacesd, cwd, { ...limits, exclude: ["skip"] })
-  assert.ok(!("skip/big.bin" in some))
-  assert.deepEqual(await scan(spacesd, join(cwd, "bin"), limits).then(Object.keys), ["run.sh"])
+  assert.ok(!some.has("skip/big.bin"))
+  assert.deepEqual(await scan(spacesd, join(cwd, "bin"), limits).then((m) => [...m.keys()]), ["run.sh"])
 })
 
 test("scan refuses a workspace over the file or byte limit, and names it cannot represent", async () => {
@@ -75,7 +76,7 @@ test("scan refuses a workspace over the file or byte limit, and names it cannot 
     scan(spacesd, cwd, { ...limits, maxBytes: 100 }),
     (e) => e instanceof TransactionalLimitExceeded && e.reason === "bytes",
   )
-  assert.equal(Object.keys(await scan(spacesd, cwd, { ...limits, maxFiles: 12 })).length, 12)
+  assert.equal((await scan(spacesd, cwd, { ...limits, maxFiles: 12 })).size, 12)
   write(cwd, "bad\\name.txt", "x")
   await assert.rejects(scan(spacesd, cwd, limits), TransactionalUnsupported)
   rmSync(join(cwd, "bad\\name.txt"))
@@ -88,13 +89,13 @@ test("diff names what changed; applyDiff keeps only the blobs the image uses", a
   write(cwd, "a.txt", "one")
   write(cwd, "b.txt", "two")
   const { image, manifest } = await imageOf(spacesd, cwd)
-  assert.deepEqual(diff(image.files, manifest), { upsert: [], remove: [] })
+  assert.deepEqual(diff(filesOf(image), manifest), { upsert: [], remove: [] })
   write(cwd, "a.txt", "ONE")
   rmSync(join(cwd, "b.txt"))
   write(cwd, "c.txt", "two")
   chmodSync(join(cwd, "c.txt"), 0o600)
   const next = await scan(spacesd, cwd, limits)
-  const changes = diff(image.files, next)
+  const changes = diff(filesOf(image), next)
   assert.deepEqual(changes, { upsert: ["a.txt", "c.txt"], remove: ["b.txt"] })
   // c.txt has b.txt's old content: the blob is already in the image and is not read again.
   const blobs = await capture(spacesd, cwd, next, changes.upsert, new Set(Object.keys(image.blobs)))
@@ -105,7 +106,7 @@ test("diff names what changed; applyDiff keeps only the blobs the image uses", a
 })
 
 test("reconcile makes the workspace equal the image: restores, removes, repairs modes, links and directory conflicts", async () => {
-  const { cwd, spacesd } = space()
+  const { dir, cwd, spacesd } = space()
   write(cwd, "keep.txt", "keep")
   write(cwd, "edit.txt", "before")
   write(cwd, "deep/er/file.txt", "deep")
@@ -124,25 +125,211 @@ test("reconcile makes the workspace equal the image: restores, removes, repairs 
   unlinkSync(join(cwd, "ln"))
   mkdirSync(join(cwd, "ln"))
   write(cwd, "ln/inside", "z")
-  const done = await reconcile(spacesd, cwd, image, limits)
+  const done = await reconcile(spacesd, cwd, image, limits, { epoch: 1, staging: `${dir}/staging` })
   assert.ok(done.written >= 5 && done.deleted >= 3, JSON.stringify(done))
   assert.deepEqual(workspaceListing(cwd), want)
   const after = await scan(spacesd, cwd, limits)
-  assert.equal(after["run.sh"].m, 0o755)
-  assert.equal(after.ln.k, "l")
+  assert.equal(after.get("run.sh").m, 0o755)
+  assert.equal(after.get("ln").k, "l")
   // Idempotent.
-  assert.deepEqual(await reconcile(spacesd, cwd, image, limits), { written: 0, deleted: 0 })
+  assert.deepEqual(await reconcile(spacesd, cwd, image, limits, { epoch: 1, staging: `${dir}/staging` }), { written: 0, deleted: 0 })
 })
 
 test("reconcile on an empty Space rebuilds the whole workspace from the log", async () => {
-  const { cwd, spacesd } = space()
+  const { dir, cwd, spacesd } = space()
   for (let i = 0; i < 30; i++) write(cwd, `d${i % 3}/f${i}.txt`, `content ${i}`)
   const { image } = await imageOf(spacesd, cwd)
   const want = workspaceListing(cwd)
   rmSync(cwd, { recursive: true })
   mkdirSync(cwd)
-  await reconcile(spacesd, cwd, image, limits)
+  await reconcile(spacesd, cwd, image, limits, { epoch: 1, staging: `${dir}/staging` })
   assert.deepEqual(workspaceListing(cwd), want)
+})
+
+/** The epoch and staging directory `reconcile` works with. */
+const at = (dir, epoch = 1) => ({ epoch, staging: `${dir}/staging` })
+
+test("a workspace far over the limits is reconciled without touching excluded files", async () => {
+  const { dir, cwd, spacesd } = space()
+  const lim = { maxFiles: 5, maxBytes: 200, exclude: ["data", "*.key"] }
+  write(cwd, "a.txt", "alpha")
+  const { image } = await imageOf(spacesd, cwd, lim)
+  // Excluded: the log does not have them, so nothing could bring them back.
+  write(cwd, "data/deep/model.bin", "precious")
+  write(cwd, "sub/tls.key", "secret")
+  // A runaway command: more than 20 times the limits, which used to empty the whole workspace.
+  for (let i = 0; i < 150; i++) write(cwd, `junk/${i % 7}/f${i}.txt`, "x".repeat(100))
+  write(cwd, "a.txt", "overwritten")
+  const done = await reconcile(spacesd, cwd, image, lim, at(dir))
+  assert.deepEqual(done, { written: 1, deleted: 150 })
+  assert.deepEqual(Object.keys(workspaceListing(cwd)).sort(), ["a.txt", "data/deep/model.bin", "sub/tls.key"])
+  assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "alpha")
+  assert.equal(readFileSync(join(cwd, "data/deep/model.bin"), "utf8"), "precious")
+})
+
+test("a directory that stands where a file goes and holds an excluded file stops the reconcile", async () => {
+  const { dir, cwd, spacesd } = space()
+  const lim = { ...limits, exclude: ["out/keep.db"] }
+  write(cwd, "out", "a file")
+  const { image } = await imageOf(spacesd, cwd, lim)
+  unlinkSync(join(cwd, "out"))
+  write(cwd, "out/keep.db", "precious")
+  write(cwd, "out/other.txt", "x")
+  await assert.rejects(reconcile(spacesd, cwd, image, lim, at(dir)), /out is a directory that holds files excluded/)
+  assert.equal(readFileSync(join(cwd, "out/keep.db"), "utf8"), "precious")
+})
+
+test("a file that cannot be deleted is an error, not silently left", { skip: process.getuid?.() === 0 && "root ignores modes" }, async () => {
+  const { dir, cwd, spacesd } = space()
+  write(cwd, "a.txt", "alpha")
+  const { image } = await imageOf(spacesd, cwd)
+  write(cwd, "locked/extra.txt", "x")
+  chmodSync(join(cwd, "locked"), 0o555)
+  try {
+    await assert.rejects(reconcile(spacesd, cwd, image, limits, at(dir)), /deleting files failed/)
+  } finally {
+    chmodSync(join(cwd, "locked"), 0o755)
+  }
+})
+
+const rootReads = { skip: process.getuid?.() === 0 && "root ignores modes" }
+
+test("a file that cannot be read is refused, not dropped from the image", rootReads, async () => {
+  const { cwd, spacesd } = space()
+  write(cwd, "a.txt", "alpha")
+  write(cwd, "it's.key", "precious", 0)
+  await assert.rejects(scan(spacesd, cwd, limits), (e) => e instanceof TransactionalUnsupported && /it's\.key cannot be read/.test(e.message))
+  assert.deepEqual([...(await scan(spacesd, cwd, { ...limits, exclude: ["*.key"] })).keys()], ["a.txt"])
+})
+
+test("a directory that cannot be listed is refused, not taken for empty", rootReads, async () => {
+  const { cwd, spacesd } = space()
+  write(cwd, "a.txt", "alpha")
+  write(cwd, "locked/data.db", "precious")
+  chmodSync(join(cwd, "locked"), 0)
+  try {
+    await assert.rejects(scan(spacesd, cwd, limits), (e) => e instanceof TransactionalUnsupported && /cannot be listed.*locked/.test(e.message))
+    assert.deepEqual([...(await scan(spacesd, cwd, { ...limits, exclude: ["locked"] })).keys()], ["a.txt"])
+  } finally {
+    chmodSync(join(cwd, "locked"), 0o755)
+  }
+})
+
+test("a file that vanishes or is replaced between the scan's passes is neither an error nor lost", async () => {
+  const { cwd, spacesd } = space()
+  write(cwd, "gone.txt", "x")
+  write(cwd, "saved.txt", "before")
+  // Between the passes one file goes for good and the other is away for the hashing pass only.
+  const spawn = spacesd.spawn.bind(spacesd)
+  let pass = 0
+  spacesd.spawn = async (command) => {
+    pass++
+    if (pass === 2) {
+      rmSync(join(cwd, "gone.txt"))
+      rmSync(join(cwd, "saved.txt"))
+    }
+    if (pass === 3) write(cwd, "saved.txt", "after")
+    return spawn(command)
+  }
+  const manifest = await scan(spacesd, cwd, limits)
+  assert.deepEqual([...manifest].map(([path, entry]) => [path, entry.s]), [["saved.txt", 5]])
+})
+
+test("a call that makes a file unreadable ends transactional mode instead of dropping the file from the image", rootReads, async () => {
+  const { dir, cwd, spacesd } = space()
+  write(cwd, "secret.db", "precious")
+  const s = await open({ dir, cwd, spacesd, mode: "auto", plan: [BASH("chmod 0 secret.db")] })
+  try {
+    await s.run()
+    const state = await s.harness.snapshot(SpaceDoc, s.root.id, context)
+    assert.equal(state.mode, "checkpoint")
+    assert.match(state.modeReason, /secret\.db cannot be read/)
+    const image = await s.harness.snapshot(ImageDoc, s.root.id, context)
+    assert.ok(image.files["secret.db"], "the image still has it")
+  } finally {
+    await s.close()
+  }
+})
+
+test("names the scan refuses can still be deleted", async () => {
+  const { dir, cwd, spacesd } = space()
+  write(cwd, "a.txt", "alpha")
+  const { image } = await imageOf(spacesd, cwd)
+  write(cwd, "bad\nname.txt", "x")
+  write(cwd, "bad\\name's.txt", "x")
+  write(cwd, "-rf", "x")
+  assert.deepEqual(await reconcile(spacesd, cwd, image, limits, at(dir)), { written: 0, deleted: 3 })
+  assert.deepEqual(Object.keys(workspaceListing(cwd)), ["a.txt"])
+})
+
+test("a stale driver's reconcile changes nothing, even when it is overtaken during its uploads", async () => {
+  const { dir, cwd, spacesd } = space()
+  write(cwd, "a.txt", "old")
+  const { image } = await imageOf(spacesd, cwd)
+  write(cwd, "a.txt", "the newer driver's")
+  write(cwd, "b.txt", "the newer driver's")
+  const want = workspaceListing(cwd)
+  await assert.rejects(reconcile(spacesd, cwd, image, limits, { ...at(dir), epoch: 0 }), /positive fencing epoch/)
+  assert.deepEqual(workspaceListing(cwd), want)
+
+  // The Space moves on right after the upload, which itself carries no epoch.
+  rmSync(join(cwd, "b.txt"))
+  const upload = spacesd.upload.bind(spacesd)
+  const uploaded = []
+  spacesd.upload = async (path, ...rest) => {
+    await upload(path, ...rest)
+    uploaded.push(path)
+    await advanceEpoch(spacesd, 2)
+  }
+  await assert.rejects(reconcile(spacesd, cwd, image, limits, at(dir, 1)), StaleEpochError)
+  assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "the newer driver's")
+  assert.ok(uploaded.length === 1 && uploaded[0].startsWith(`${dir}/staging/e1-`), String(uploaded))
+  assert.equal(statSync(uploaded[0]).mode & 0o777, 0o600)
+  assert.equal(statSync(`${dir}/staging`).mode & 0o777, 0o700)
+  // The next driver clears the stray upload and finishes.
+  spacesd.upload = upload
+  await reconcile(spacesd, cwd, image, limits, at(dir, 2))
+  assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "old")
+  assert.deepEqual(readdirSync(`${dir}/staging`), [])
+})
+
+test("files named like object properties are tracked, restored and deleted like any other", async () => {
+  const { dir, cwd, spacesd } = space()
+  const names = ["__proto__", "constructor", "prototype", "toString", "a|b"]
+  for (const name of names) write(cwd, name, `content of ${name}`)
+  symlinkSync("target|x", join(cwd, "link|y"))
+  const manifest = await scan(spacesd, cwd, limits)
+  assert.deepEqual([...manifest.keys()].sort(), [...names, "link|y"].sort())
+  const { image } = await imageOf(spacesd, cwd)
+  const logged = JSON.parse(JSON.stringify(image)) // as the log stores it
+  assert.deepEqual(diff(filesOf(logged), manifest), { upsert: [], remove: [] })
+  assert.deepEqual(diff(new Map(), manifest).upsert.length, 6)
+  const contents = () => readdirSync(cwd).sort().map((name) => [name, name === "link|y" ? "" : readFileSync(join(cwd, name), "utf8")])
+  const want = contents()
+  for (const name of names) unlinkSync(join(cwd, name))
+  write(cwd, "hasOwnProperty", "extra")
+  assert.deepEqual(await reconcile(spacesd, cwd, logged, limits, at(dir)), { written: 5, deleted: 1 })
+  assert.deepEqual(contents(), want)
+})
+
+test("transactional mode through the log: a file named constructor or __proto__ is committed and rebuilt", async () => {
+  const { dir, cwd, spacesd } = space()
+  const plan = [{ name: "bash", arguments: { command: "echo one > constructor; echo two > __proto__; echo three > a" } }, { name: "bash", arguments: { command: "rm constructor" } }]
+  const first = await open({ dir, cwd, spacesd, epoch: 1, mode: "transactional", plan })
+  await first.run()
+  await first.close()
+  assert.deepEqual(readdirSync(cwd).sort(), ["__proto__", "a"])
+  rmSync(cwd, { recursive: true })
+  mkdirSync(cwd)
+  unlinkSync(join(dir, "incarnation"))
+  const second = await open({ dir, cwd, spacesd, epoch: 2, mode: "transactional", plan })
+  try {
+    await second.durable.ensureSpace(second.harness, second.root.id, context)
+    assert.deepEqual(readdirSync(cwd).sort(), ["__proto__", "a"])
+    assert.equal(readFileSync(join(cwd, "__proto__"), "utf8"), "two\n")
+  } finally {
+    await second.close()
+  }
 })
 
 const WRITE = (cwd, name, content) => ({ name: "write", arguments: { path: join(cwd, name), content } })
@@ -168,7 +355,7 @@ test("transactional mode: each call commits its diff with its outcome, no checkp
     assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "one\ntwo\n")
     // The image is the workspace.
     const manifest = await scan(spacesd, cwd, limits)
-    assert.deepEqual(diff(image.files, manifest), { upsert: [], remove: [] })
+    assert.deepEqual(diff(filesOf(image), manifest), { upsert: [], remove: [] })
     assert.deepEqual(s.snapshots.calls, [], "no per-call checkpoint")
     const state = await s.harness.snapshot(SpaceDoc, s.root.id, context)
     assert.equal(state.mode, undefined)

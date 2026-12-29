@@ -11,7 +11,7 @@
 //                lost succeeds (it makes another session), and a prompt for
 //                an id it does not know is answered with stopReason "refusal"
 //
-// Steps: {say}, {tool: {id,title,kind,input,permission,effect,fail}},
+// Steps: {untilCancel}, {say}, {tool: {id,title,kind,input,permission,effect,fail}},
 //        {crash, once}, {killRunner, once}, {hold}, {pause}, {startsOnly}
 import * as acp from "@agentclientprotocol/sdk";
 import fs from "node:fs";
@@ -46,6 +46,7 @@ log({ ev: "start", epochEnv: process.env.CUA_SESSION_EPOCH ?? null, secret: proc
 // Notifications are fire-and-forget: let the runner read them before it dies.
 const settle = () => new Promise((r) => setTimeout(r, 300));
 
+let cancelled = null; // ends the step that waits for session/cancel
 async function runSteps(steps, sid, cx) {
   const note = (update) => cx.notify("session/update", { sessionId: sid, update });
   for (const st of steps) {
@@ -57,6 +58,7 @@ async function runSteps(steps, sid, cx) {
       process.kill(process.ppid, "SIGKILL");
       await new Promise((r) => setTimeout(r, 5000));
     }
+    if (st.untilCancel) await new Promise((r) => (cancelled = r));
     if (st.hold) await new Promise(() => {});
     if (st.tool) {
       const t = st.tool;
@@ -199,5 +201,8 @@ agent
     await runSteps(entry?.steps ?? [], ctx.params.sessionId, ctx.client);
     return { stopReason: "end_turn" };
   })
-  .onNotification("session/cancel", () => {})
+  .onNotification("session/cancel", () => {
+    log({ ev: "cancel" });
+    cancelled?.();
+  })
   .connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));

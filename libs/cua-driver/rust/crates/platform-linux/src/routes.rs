@@ -8,7 +8,10 @@
 use crate::capture::DisplayCoverage;
 use crate::desktop::{Compositor, Desktop};
 #[cfg(target_os = "linux")]
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::{
+    image_utils::RgbaFrame,
+    os::{Pointer, RawCapture},
+};
 
 /// What one route made of a call.
 pub(crate) enum Outcome<T> {
@@ -41,6 +44,14 @@ impl<T> Outcome<T> {
             Self::Done(value) => Outcome::Done(f(value)),
             Self::Refused(error) => Outcome::Refused(error),
             Self::NotApplicable => Outcome::NotApplicable,
+        }
+    }
+
+    pub(crate) fn and_then<U>(self, f: impl FnOnce(T) -> anyhow::Result<U>) -> Outcome<U> {
+        match self {
+            Self::Done(value) => f(value).into(),
+            Self::NotApplicable => Outcome::NotApplicable,
+            Self::Refused(error) => Outcome::Refused(error),
         }
     }
 
@@ -88,19 +99,6 @@ pub(crate) fn first_route<'a, R: Copy + 'a, T>(
 ) -> anyhow::Result<T> {
     try_routes(routes, run)
         .unwrap_or_refuse(|| anyhow::anyhow!("no Linux {capability} route applies to this desktop"))
-}
-
-/// What a cursor readout found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CursorReadout {
-    /// The compositor reported the real pointer.
-    Compositor(i32, i32),
-    /// The X server reported the real pointer.
-    X11(i32, i32),
-    /// Native Wayland lets no client read the real pointer. This is the last
-    /// position this process synthesized, in the desktop frame, or `None`
-    /// before its first move.
-    Unsupported { last_synthetic: Option<(i32, i32)> },
 }
 
 /// Compositor and protocol adapters shared by enumeration and capture.
@@ -190,7 +188,8 @@ pub(crate) enum KeyboardRoute {
 pub(crate) enum CursorReadoutRoute {
     /// The compositor's own pointer, in the desktop frame. Terminal.
     Compositor(Backend),
-    /// [`CursorReadout::Unsupported`]: the last synthesized position.
+    /// [`PointerSource::LastSent`]: native Wayland lets no client read the
+    /// real pointer.
     /// Terminal.
     LastSynthetic,
     /// XQueryPointer on the root window.
@@ -249,11 +248,10 @@ pub(crate) fn keyboard_routes(desktop: Desktop) -> &'static [KeyboardRoute] {
     }
 }
 
-/// One desktop-frame drag.
+/// One desktop-frame drag through two or more ordered waypoints.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DesktopDrag<'a> {
-    pub from: (i32, i32),
-    pub to: (i32, i32),
+    pub path: &'a [(i32, i32)],
     pub steps: usize,
     pub duration_ms: u64,
     pub button: u8,
@@ -304,7 +302,7 @@ fn cursor_readout_route(desktop: Desktop) -> CursorReadoutRoute {
 
 #[cfg(target_os = "linux")]
 impl Desktop {
-    pub(crate) fn capture_display(self) -> anyhow::Result<(CapturedImage, DisplayCoverage)> {
+    pub(crate) fn capture_display(self) -> anyhow::Result<(RgbaFrame, DisplayCoverage)> {
         first_route(
             "display capture",
             display_routes(self),
@@ -312,13 +310,9 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn capture_window(
-        self,
-        xid: u64,
-        pid: Option<u32>,
-    ) -> anyhow::Result<CapturedImage> {
+    pub(crate) fn capture_window(self, xid: u64, pid: Option<u32>) -> anyhow::Result<RgbaFrame> {
         self.capture_window_image_with_overlay_report(xid, pid)
-            .map(|(image, _)| image)
+            .map(|(capture, _)| capture.image)
     }
 
     pub(crate) fn capture_window_image_with_overlay_report(
@@ -326,7 +320,7 @@ impl Desktop {
         xid: u64,
         pid: Option<u32>,
     ) -> anyhow::Result<(
-        CapturedImage,
+        RawCapture,
         Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
     )> {
         first_route("window capture", window_routes(self), |route| {
@@ -390,7 +384,7 @@ impl Desktop {
 
 #[cfg(target_os = "linux")]
 impl Desktop {
-    pub(crate) fn cursor_position(self) -> anyhow::Result<CursorReadout> {
+    pub(crate) fn cursor_position(self) -> anyhow::Result<Option<Pointer>> {
         cursor_readout_route(self).read()
     }
 }

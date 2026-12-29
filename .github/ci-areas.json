@@ -231,6 +231,7 @@
    ],
    "workflows": [
     "ci-check-docs-links.yml",
+    "ci-cua-spacesd-html5.yml",
     "ci-test-scripts.yml",
     "license-check.yml"
    ]
@@ -279,8 +280,7 @@
   },
   "typescript": {
    "paths": [
-    "libs/typescript/**",
-    "libs/cuabot/**"
+    "libs/typescript/**"
    ],
    "workflows": [
     "ci-check-docs-image-refs.yml",
@@ -310,10 +310,7 @@
   },
   "containers": {
    "paths": [
-    "libs/kasm/**",
-    "libs/qemu-docker/**",
-    "libs/xfce/**",
-    "libs/xfce-cua/**"
+    "libs/qemu-docker/**"
    ],
    "workflows": [
     "ci-check-docs-image-refs.yml",

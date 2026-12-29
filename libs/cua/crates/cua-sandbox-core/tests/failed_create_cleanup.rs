@@ -233,6 +233,42 @@ async fn a_failed_create_never_deletes_a_name_that_was_already_in_use() {
     assert_eq!(rt.held(), 1);
 }
 
+/// A create that must be new never adopts: a name something has, recorded or
+/// not, is refused before anything starts, and a create id given to it is not
+/// dropped.
+#[tokio::test]
+async fn a_create_new_refuses_a_taken_name_and_touches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Fake::new(Mode::StartFails);
+    rt.live
+        .lock()
+        .unwrap()
+        .insert("mine".into(), InstanceStatus::Running);
+    let sbx = manager(&rt, dir.path());
+    let mut o = options("mine", false);
+    o.create_new = true;
+    o.create_id = Some("another".into());
+    for cancellable in [false, true] {
+        let e = if cancellable {
+            let never = cua_sandbox_core::CancellationToken::new();
+            sbx.create_cancellable(o.clone(), never).await
+        } else {
+            sbx.create(o.clone()).await
+        }
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&e, Error::Runtime(RuntimeError::AlreadyExists(n)) if n == "mine"),
+            "{e}"
+        );
+    }
+    assert_eq!((rt.held(), rt.delete_calls()), (1, 0));
+    // A free name is created, and cleaned up after when it fails.
+    o.name = Some("new".into());
+    assert!(sbx.create(o).await.is_err());
+    assert_eq!((rt.held(), rt.delete_calls()), (1, 1));
+}
+
 #[tokio::test]
 async fn an_interrupted_create_deletes_what_it_made_once() {
     let dir = tempfile::tempdir().unwrap();

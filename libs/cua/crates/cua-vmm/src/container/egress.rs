@@ -8,7 +8,7 @@
 //! root or not, can reach them.
 //!
 //! Every container gets a MAC address of its own at create
-//! ([`crate::egress::engine_mac`], recorded in [`LABEL_MAC`]), so its rules
+//! ([`crate::egress::new_engine_mac`], recorded in [`LABEL_MAC`]), so its rules
 //! are in place before the container starts, keyed by that MAC; once it
 //! runs, they are also bound to its bridge port, which must carry that
 //! MAC (no frame can pass for another container's). A container created
@@ -20,7 +20,11 @@
 //!
 //! The policy is kept per container under `~/.cua/docker/egress/<name>.json`:
 //! every start applies it again (an engine or host restart drops the
-//! rules), and forks inherit it.
+//! rules), and forks inherit it. The record says which container it belongs
+//! to ([`Kept::mac`]): one that is going away takes only its own rules and
+//! record with it, not those of a container that has its name by then. A
+//! checkpoint's is kept apart, under `checkpoints/`: a checkpoint may have
+//! the name of a container.
 //!
 //! **Secure default** ([`crate::network`]). Unless `CUA_SECURE_DEFAULT=0`,
 //! every container is policed, policy or not: its network settings
@@ -132,6 +136,10 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct Kept {
     /// The policy (empty: none, set on purpose).
     pub policy: EgressPolicy,
+    /// The MAC of the container this belongs to ([`LABEL_MAC`]); `None`: kept
+    /// from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     /// The nft table its rules were last written to, so a new MAC (a
     /// recreate) does not leave the old one behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +157,30 @@ pub(crate) struct Kept {
     pub drop_labels: Vec<(String, String)>,
 }
 
+impl Kept {
+    /// What a copy of this container starts with: its policy and network
+    /// settings, and its tree unless the copy stands `apart`.
+    pub(crate) fn copied(self, apart: bool) -> Self {
+        Self {
+            policy: self.policy,
+            mac: None,
+            table: None,
+            network: self.network,
+            tree: self.tree.filter(|_| !apart),
+            drop_labels: vec![],
+        }
+    }
+
+    /// Whether this may be the record of the container with MAC `mac`: not
+    /// when it names another one's.
+    fn belongs_to(&self, mac: Option<&str>) -> bool {
+        match (self.mac.as_deref(), mac) {
+            (Some(own), Some(mac)) => own == mac,
+            _ => true,
+        }
+    }
+}
+
 fn dir() -> PathBuf {
     host::cua_home().join("docker").join("egress")
 }
@@ -157,10 +189,103 @@ fn path(name: &str) -> PathBuf {
     dir().join(format!("{name}.json"))
 }
 
+fn checkpoint_path(name: &str) -> PathBuf {
+    dir().join("checkpoints").join(format!("{name}.json"))
+}
+
+fn read(path: &std::path::Path) -> Option<Kept> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Where the record of a container that is being policed is.
+enum Record<'a> {
+    /// On disk, under the sandbox's name.
+    Named,
+    /// In memory: a replacement's, while the sandbox's record is still that of
+    /// the container it is to replace.
+    Held(&'a mut Option<Kept>),
+}
+
+impl Record<'_> {
+    fn get(&self, name: &str) -> Option<Kept> {
+        match self {
+            Self::Named => kept(name),
+            Self::Held(k) => (*k).clone(),
+        }
+    }
+
+    fn put(&mut self, name: &str, k: Kept) -> Result<()> {
+        match self {
+            Self::Named => keep(name, &k),
+            Self::Held(held) => {
+                **held = Some(k);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The policy a container with record `k` is started under; `None`: no rules.
+pub(crate) fn enforced(k: Option<&Kept>) -> Option<EgressPolicy> {
+    // Under the secure default every container is policed.
+    k.map(|k| k.policy.clone())
+        .filter(|p| secure() || policy_blocks(p))
+        .or_else(|| secure().then(EgressPolicy::default))
+}
+
+/// What [`take_over`] found.
+pub(crate) struct TakenOver {
+    /// The table of the container that was replaced.
+    pub(crate) old_table: Option<String>,
+    /// The policy or settings were changed while the replacement was made: its
+    /// rules are not theirs yet.
+    pub(crate) changed: bool,
+}
+
+/// Makes the record of sandbox `name` that of the container with MAC `mac`,
+/// which has replaced the one before. `held`: the record it was started with,
+/// made from `seen`. The policy, settings and tree stay as they are on disk by
+/// now: they are the sandbox's, not the container's.
+pub(crate) fn take_over(
+    name: &str,
+    seen: Option<&Kept>,
+    held: Option<Kept>,
+    mac: &str,
+) -> TakenOver {
+    let now = kept(name);
+    let changed = now
+        .as_ref()
+        .is_some_and(|n| seen.is_none_or(|s| (&s.policy, &s.network) != (&n.policy, &n.network)));
+    let old_table = now.as_ref().or(seen).and_then(|k| k.table.clone());
+    let new = match (now, held) {
+        (Some(now), held) => {
+            let held = held.unwrap_or_default();
+            Some(Kept {
+                mac: held.mac.or_else(|| Some(mac.to_string())),
+                table: held.table,
+                drop_labels: held.drop_labels,
+                network: now.network.or(held.network.filter(|_| !changed)),
+                policy: now.policy,
+                tree: now.tree,
+            })
+        }
+        (None, held) => held,
+    };
+    let table = new.as_ref().and_then(|k| k.table.clone());
+    if let Some(k) = &new
+        && let Err(e) = keep(name, k)
+    {
+        tracing::warn!(container = name, error = %e, "could not keep a container's egress record");
+    }
+    TakenOver {
+        old_table: old_table.filter(|t| Some(t) != table.as_ref()),
+        changed,
+    }
+}
+
 /// The policy kept for container `name`; `None` when none was ever set.
 pub(crate) fn kept(name: &str) -> Option<Kept> {
-    let bytes = std::fs::read(path(name)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    read(&path(name))
 }
 
 /// Keeps `k` for container `name` (atomically via a unique sibling temp file).
@@ -179,6 +304,7 @@ pub(crate) fn planned_kept(spec: &crate::StartSpec) -> Option<Kept> {
     } else {
         Some(Kept {
             policy: spec.egress.clone(),
+            mac: None,
             table: None,
             network: spec.network.clone(),
             tree: spec.tree.clone(),
@@ -192,31 +318,49 @@ pub(crate) fn forget(name: &str) {
     let _ = std::fs::remove_file(path(name));
 }
 
-/// Gives container `to` the policy, network settings and tree of `from`
-/// (a fork, a rename, a checkpoint). A fork of a child stays in its tree;
-/// a fork of a top-level sandbox is a tree of its own, as its Space is.
-pub(crate) fn copy(from: &str, to: &str) -> Result<()> {
-    match kept(from) {
-        Some(k) => keep(
-            to,
-            &Kept {
-                policy: k.policy,
-                table: None,
-                network: k.network,
-                tree: k.tree,
-                drop_labels: vec![],
-            },
-        ),
-        None => Ok(()),
+/// Forgets what is kept for container `name`, unless another container took the
+/// name since `seen` was read.
+pub(crate) fn forget_unchanged(name: &str, seen: Option<&Kept>) {
+    if kept(name).as_ref() == seen {
+        forget(name);
     }
 }
 
-/// After a warm-pool claim: `to` stays in the tree `from` was in (`from`'s own tree when it had none), since the
-/// container did not move networks when it was renamed.
-pub(crate) fn keep_tree_of_claimed(from: &str, to: &str) -> Result<()> {
-    let Some(mut k) = kept(to) else { return Ok(()) };
-    k.tree = Some(claimed_tree(kept(from).and_then(|f| f.tree), from));
-    keep(to, &k)
+/// Keeps the policy, network settings and tree of container `from` for its
+/// checkpoint `checkpoint`: forks of the checkpoint start with them.
+pub(crate) fn keep_for_checkpoint(from: &str, checkpoint: &str) -> Result<()> {
+    let path = checkpoint_path(checkpoint);
+    std::fs::create_dir_all(dir().join("checkpoints"))?;
+    // Written even without a policy: an earlier checkpoint of this name may
+    // have left one.
+    let k = kept(from).unwrap_or_default().copied(false);
+    host::write_atomic(&path, &serde_json::to_vec_pretty(&k)?)?;
+    Ok(())
+}
+
+/// Forgets what is kept for checkpoint `checkpoint`.
+pub(crate) fn forget_checkpoint(checkpoint: &str) {
+    let _ = std::fs::remove_file(checkpoint_path(checkpoint));
+}
+
+/// What a fork of checkpoint or base `source` starts with. A checkpoint made
+/// before checkpoints had records of their own has it under its plain name.
+pub(crate) fn kept_for_checkpoint(source: &str) -> Option<Kept> {
+    read(&checkpoint_path(source)).or_else(|| kept(source))
+}
+
+/// After a warm-pool claim renamed container `from` to `to`: its record moves
+/// with it, still naming its MAC and the table its rules are in. It stays in the
+/// tree it was in (its own when it had none), since the container did not move
+/// networks when it was renamed.
+pub(crate) fn rename_claimed(from: &str, to: &str) -> Result<()> {
+    let Some(mut k) = kept(from) else {
+        return Ok(());
+    };
+    k.tree = Some(claimed_tree(k.tree, from));
+    keep(to, &k)?;
+    forget(from);
+    Ok(())
 }
 
 /// The tree a claimed container stays in: the one the member had, else the member's own.
@@ -260,7 +404,11 @@ pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> String {
     let tree = k
         .and_then(|k| k.tree.clone())
         .unwrap_or_else(|| name.to_string());
-    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
+    canonical_tree(&tree, |root| {
+        // The root names a file: only a real container name is looked up.
+        crate::types::validate_name(root).ok()?;
+        kept(root).and_then(|k| k.tree)
+    })
 }
 
 /// The tree `name` belongs to.
@@ -288,6 +436,26 @@ mod canonical_tree_tests {
         // A home made cold has no kept tree: its tree is its id, as before.
         assert_eq!(canonical_tree("local:cold", kept), "local:cold");
         assert_eq!(canonical_tree("not-a-space-id", kept), "not-a-space-id");
+    }
+
+    #[test]
+    fn a_tree_never_names_a_file_outside_the_kept_records() {
+        crate::host::temp_home();
+        let outside = super::dir().parent().unwrap().join("outside.json");
+        std::fs::create_dir_all(super::dir()).unwrap();
+        let kept = super::Kept {
+            tree: Some("theirs".into()),
+            ..Default::default()
+        };
+        std::fs::write(&outside, serde_json::to_vec(&kept).unwrap()).unwrap();
+        let member = super::Kept {
+            tree: Some("local:../outside".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::tree_of_from("member", Some(&member)),
+            "local:../outside"
+        );
     }
 }
 
@@ -733,9 +901,13 @@ pub(crate) fn policy_blocks(policy: &EgressPolicy) -> bool {
     policy.parse().is_ok_and(|r| r.blocks_anything())
 }
 
-/// The MAC address a new container named `name` gets.
-pub(crate) fn mac_for(name: &str) -> String {
-    egress::engine_mac(&format!("{}:{name}", super::home_tag()))
+/// The MAC address container `i` was created with ([`LABEL_MAC`]).
+pub(crate) fn labelled_mac(i: &bollard::models::ContainerInspectResponse) -> Option<String> {
+    i.config
+        .as_ref()
+        .and_then(|c| c.labels.as_ref())
+        .and_then(|l| l.get(LABEL_MAC))
+        .and_then(|m| egress::normalize_mac(m))
 }
 
 /// The part of [`PROBE`] that reports the host end of container process
@@ -884,7 +1056,7 @@ impl EngineCaps {
 const RESOLV_DIR: &str = "/var/lib/cua/resolv";
 
 /// The guest path the file is mounted at.
-const RESOLV_TARGET: &str = "/etc/resolv.conf";
+pub(crate) const RESOLV_TARGET: &str = "/etc/resolv.conf";
 
 /// The engine-host script that writes `$1` as container `$2`'s resolv.conf
 /// (in place, so a mounted file follows).
@@ -968,23 +1140,7 @@ async fn remove_resolv_with_helper(helper: &super::snapshot::Helper, key: &str) 
     if !file_name_ok(key) {
         return;
     }
-    if let Err(e) = helper.ensure().await {
-        tracing::debug!(resolv = key, error = %e, "could not start helper to remove resolv.conf");
-        return;
-    }
-    let argv = [
-        "nsenter",
-        "-t",
-        "1",
-        "-n",
-        "--",
-        "sh",
-        "-c",
-        REMOVE_RESOLV,
-        "sh",
-        key,
-    ];
-    if let Err(e) = helper.run(&argv, HELPER_TIMEOUT).await {
+    if let Err(e) = host_sh(helper, REMOVE_RESOLV, &[key]).await {
         tracing::debug!(resolv = key, error = %e, "could not remove a container's resolv.conf");
     }
 }
@@ -1324,15 +1480,66 @@ fn libpod_lookup_targets<'a>(net: &'a str, n: &'a bollard::models::NetworkInspec
 /// The engine-host script that feeds `$1` to `nft -f -`.
 const APPLY: &str = r#"printf '%s' "$1" | nft -f -"#;
 
+/// Runs `script` with `args` as root in the engine host's own network
+/// namespace (the helper's chroot, then `nsenter` into pid 1's).
+async fn host_sh(
+    helper: &super::snapshot::Helper,
+    script: &str,
+    args: &[&str],
+) -> Result<super::snapshot::HelperOut> {
+    helper.ensure().await?;
+    let mut argv = vec!["nsenter", "-t", "1", "-n", "--", "sh", "-c", script, "sh"];
+    argv.extend_from_slice(args);
+    helper.run(&argv, HELPER_TIMEOUT).await
+}
+
+/// Writes `text` with nft on the engine host.
+async fn host_apply(helper: &super::snapshot::Helper, text: &str) -> Result<()> {
+    let out = host_sh(helper, APPLY, &[text]).await?;
+    if out.code != 0 {
+        return Err(VmmError::Engine(format!(
+            "the engine's host refused the egress rules: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Removes tables from an engine host, also after the operation that needs it
+/// was cancelled.
+#[derive(Clone)]
+pub(crate) struct TableRemover {
+    helper: super::snapshot::Helper,
+    bridge_family: bool,
+}
+
+impl TableRemover {
+    /// Removes nft tables of container `name` (best effort).
+    pub(crate) async fn remove(&self, name: &str, tables: &[String]) {
+        if tables.is_empty() {
+            return;
+        }
+        let text: String = tables
+            .iter()
+            .map(|t| egress::engine_remove_for(t, self.bridge_family))
+            .collect();
+        if let Err(e) = host_apply(&self.helper, &text).await {
+            tracing::warn!(container = name, error = %e, "could not remove a container's egress rules");
+        }
+    }
+}
+
 impl ContainerRuntime {
-    /// Runs `script` with `args` as root in the engine host's own network
-    /// namespace (the helper's chroot, then `nsenter` into pid 1's).
+    /// [`host_sh`] on this engine's host.
     async fn engine_sh(&self, script: &str, args: &[&str]) -> Result<super::snapshot::HelperOut> {
-        let helper = self.helper();
-        helper.ensure().await?;
-        let mut argv = vec!["nsenter", "-t", "1", "-n", "--", "sh", "-c", script, "sh"];
-        argv.extend_from_slice(args);
-        helper.run(&argv, HELPER_TIMEOUT).await
+        host_sh(&self.helper(), script, args).await
+    }
+
+    pub(crate) async fn table_remover(&self) -> TableRemover {
+        TableRemover {
+            helper: self.helper(),
+            bridge_family: self.engine_bridge_family().await,
+        }
     }
 
     /// The `/etc/resolv.conf` mount for a container about to be created
@@ -1383,6 +1590,7 @@ impl ContainerRuntime {
     async fn set_guest_dns(
         &self,
         name: &str,
+        id: &str,
         i: &bollard::models::ContainerInspectResponse,
         servers: &[IpAddr],
     ) -> Result<()> {
@@ -1402,7 +1610,7 @@ impl ContainerRuntime {
             user: Some("0".into()),
             ..req
         };
-        if let Err(e) = self.exec_handle(name).exec(req).await {
+        if let Err(e) = self.exec_handle(id).exec(req).await {
             tracing::warn!(container = name, error = %e, "could not write the resolv.conf of a container made before Cua mounted one");
         }
         Ok(())
@@ -1684,8 +1892,8 @@ impl ContainerRuntime {
 
     /// Reattaches stopped container `name` when a tree network it was on no longer exists. Best effort: a container that
     /// cannot be repaired here still gets the error its start gives.
-    async fn repair_missing_tree_network(&self, name: &str) {
-        let Ok(Some(i)) = self.inspect(name).await else {
+    async fn repair_missing_tree_network(&self, name: &str, id: &str) {
+        let Ok(Some(i)) = self.inspect(id).await else {
             return;
         };
         if Self::status_from(&i) == crate::Status::Running {
@@ -1702,16 +1910,22 @@ impl ContainerRuntime {
         .await
         .into_iter()
         .any(|gone| gone);
-        if on_missing && let Err(e) = self.reattach_tree_network(name).await {
+        if on_missing && let Err(e) = self.reattach_tree_network(name, id).await {
             tracing::warn!(container = name, error = %e, "could not put a Space back on its tree network");
         }
     }
 
     /// Puts stopped container `name` back on its tree's network after that network was removed under it: makes the
     /// network when missing, clears the container's stale endpoint, and attaches it again with its own MAC and alias.
-    async fn reattach_tree_network(&self, name: &str) -> Result<()> {
-        let (cfg, _mac) = self
-            .mac_config(name)
+    /// The network is looked up by `name`; the engine is only told the verified container `id`.
+    async fn reattach_tree_network(&self, name: &str, id: &str) -> Result<()> {
+        // Its own MAC, which its label and its rules name.
+        let mac = match self.inspect(id).await?.as_ref().and_then(labelled_mac) {
+            Some(mac) => mac,
+            None => egress::new_engine_mac()?,
+        };
+        let cfg = self
+            .mac_config(name, &tree_of(name), &mac)
             .await?
             .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
         let (net, endpoint) = cfg
@@ -1724,7 +1938,7 @@ impl ContainerRuntime {
             .disconnect_network(
                 &net,
                 bollard::models::NetworkDisconnectRequest {
-                    container: name.to_string(),
+                    container: id.to_string(),
                     force: Some(true),
                 },
             )
@@ -1733,7 +1947,7 @@ impl ContainerRuntime {
             .connect_network(
                 &net,
                 bollard::models::NetworkConnectRequest {
-                    container: name.to_string(),
+                    container: id.to_string(),
                     endpoint_config: Some(endpoint),
                 },
             )
@@ -1741,26 +1955,18 @@ impl ContainerRuntime {
             .map_err(engine_err)
     }
 
-    /// The `NetworkingConfig` that gives a new container `name` its own MAC
-    /// on the network it belongs on, with the MAC: its tree's network under
-    /// the secure default (an error when it can't be made: never an open
+    /// The `NetworkingConfig` that puts container `name` of tree `tree` on the
+    /// network it belongs on with MAC `mac`: its tree's network under the
+    /// secure default (an error when it can't be made: never an open
     /// container), else the engine's default bridge (`None` when the engine
-    /// has none: such an engine refuses policies).
+    /// has none: such an engine refuses policies). It reads no record kept
+    /// for `name`, so a fresh create persists nothing before it won the name.
     pub(crate) async fn mac_config(
         &self,
         name: &str,
-    ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
-        self.mac_config_for(name, &tree_of(name)).await
-    }
-
-    /// Like [`Self::mac_config`], using `tree` instead of reading `name`'s
-    /// on-disk egress record (so a fresh create can build its create body in
-    /// memory before persisting anything).
-    pub(crate) async fn mac_config_for(
-        &self,
-        name: &str,
         tree: &str,
-    ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
+        mac: &str,
+    ) -> Result<Option<bollard::models::NetworkingConfig>> {
         let net = if secure() {
             self.ensure_tree_network_for(name, tree).await?
         } else {
@@ -1772,21 +1978,17 @@ impl ContainerRuntime {
             }
             DEFAULT_NETWORK.to_string()
         };
-        let mac = mac_for(name);
         // On its tree's network, its tree reaches it by name too:
         // `<space>.<tree>` (crate::tree::member_name).
         let aliases = secure().then(|| vec![tree_alias(name, tree)]);
         let endpoint = bollard::models::EndpointSettings {
-            mac_address: Some(mac.clone()),
+            mac_address: Some(mac.to_string()),
             aliases,
             ..Default::default()
         };
-        Ok(Some((
-            bollard::models::NetworkingConfig {
-                endpoints_config: Some([(net, endpoint)].into_iter().collect()),
-            },
-            mac,
-        )))
+        Ok(Some(bollard::models::NetworkingConfig {
+            endpoints_config: Some([(net, endpoint)].into_iter().collect()),
+        }))
     }
 
     /// The subnets and gateways of Docker network `net`.
@@ -1876,18 +2078,15 @@ impl ContainerRuntime {
             ));
         }
         let (net, ep) = nets.into_iter().next().expect("one network");
-        let label_mac = i
-            .config
-            .as_ref()
-            .and_then(|c| c.labels.as_ref())
-            .and_then(|l| l.get(LABEL_MAC))
-            .map(String::as_str);
-        let mac = rules_mac(ep.mac_address.as_deref(), label_mac, running).ok_or_else(|| {
-            VmmError::other(format!(
-                "container {name} has no MAC address on {net} yet; start it once, or \
+        let label_mac = labelled_mac(i);
+        let mac = rules_mac(ep.mac_address.as_deref(), label_mac.as_deref(), running).ok_or_else(
+            || {
+                VmmError::other(format!(
+                    "container {name} has no MAC address on {net} yet; start it once, or \
                      recreate it"
-            ))
-        })?;
+                ))
+            },
+        )?;
         let bridge = self.bridge_device(&net).await?;
         let pid = if running {
             i.state.as_ref().and_then(|s| s.pid).unwrap_or(0)
@@ -2039,41 +2238,39 @@ impl ContainerRuntime {
 
     /// Writes `text` with nft on the engine host.
     async fn engine_apply(&self, text: &str) -> Result<()> {
-        let out = self.engine_sh(APPLY, &[text]).await?;
-        if out.code != 0 {
-            return Err(VmmError::Engine(format!(
-                "the engine's host refused the egress rules: {}",
-                out.stderr.trim()
-            )));
-        }
-        Ok(())
+        host_apply(&self.helper(), text).await
     }
 
-    /// Writes `policy` for container `name` on the engine host (keyed by
+    /// Writes `policy` for container `name` (`id`) on the engine host (keyed by
     /// its MAC; bound to its bridge port as well when it runs) and keeps it.
-    pub(crate) async fn police(&self, name: &str, policy: &EgressPolicy) -> Result<()> {
-        self.police_with(name, policy, None).await.map(|_| ())
+    pub(crate) async fn police(&self, name: &str, id: &str, policy: &EgressPolicy) -> Result<()> {
+        self.police_with(name, id, policy, None, &mut Record::Named)
+            .await
+            .map(|_| ())
     }
 
     /// [`Self::police`]; with `known` (what the pass just before it in the
     /// same start read), the engine host is not probed again on the same bridge
     /// and a mounted resolv.conf, written by that pass, is not rewritten. It
     /// returns `Some` with what it read of the host once the bridge's MAC is
-    /// available, for such a following pass.
+    /// available, for such a following pass. The settings come from `record`,
+    /// the table it names is replaced, and what was written is kept there.
     async fn police_with(
         &self,
         name: &str,
+        id: &str,
         policy: &EgressPolicy,
         known: Option<&HostFacts>,
+        record: &mut Record<'_>,
     ) -> Result<Option<HostFacts>> {
         let legacy = egress::check(crate::BackendKind::Container, policy)?;
         let i = self
-            .inspect(name)
+            .inspect(id)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
-        let previous_kept = kept(name);
+        let previous_kept = record.get(name);
         let previous = previous_kept.as_ref().and_then(|k| k.table.clone());
-        let network = settings(name);
+        let network = settings_from(previous_kept.as_ref());
         if network.is_none() && !legacy.blocks_anything() {
             // Nothing to filter: remove what was there.
             if let Some(t) = &previous {
@@ -2081,15 +2278,12 @@ impl ContainerRuntime {
                 self.engine_apply(&egress::engine_remove_for(t, family))
                     .await?;
             }
-            return keep(
-                name,
-                &Kept {
-                    policy: policy.clone(),
-                    table: None,
-                    ..previous_kept.unwrap_or_default()
-                },
-            )
-            .map(|_| None);
+            let k = Kept {
+                policy: policy.clone(),
+                table: None,
+                ..previous_kept.unwrap_or_default()
+            };
+            return record.put(name, k).map(|_| None);
         }
         let running = matches!(
             Self::status_from(&i),
@@ -2102,7 +2296,7 @@ impl ContainerRuntime {
             && resolv_bind_key(i.host_config.as_ref().and_then(|h| h.binds.as_ref())).is_some();
         if secure() && !written {
             let servers = guest_servers(network.as_ref(), &ctx);
-            self.set_guest_dns(name, &i, &servers).await?;
+            self.set_guest_dns(name, id, &i, &servers).await?;
         }
         let rules = match &network {
             Some(s) => crate::network::compile_mode(s, &ctx, Mode::Secure)?,
@@ -2132,10 +2326,12 @@ impl ContainerRuntime {
             }
             return Err(e);
         }
-        keep(
+        record.put(
             name,
-            &Kept {
+            Kept {
                 policy: policy.clone(),
+                // The label's, which its removal will name.
+                mac: labelled_mac(&i).or(Some(target.mac)),
                 table: Some(target.table),
                 network: network.or(previous_kept.as_ref().and_then(|k| k.network.clone())),
                 tree: previous_kept.and_then(|k| k.tree),
@@ -2187,25 +2383,37 @@ impl ContainerRuntime {
         )))
     }
 
-    /// Removes container `name`'s rules from the engine host and forgets
-    /// its policy (the container is gone). Its resolv.conf is removed only
-    /// when a file key is given (`resolv_key`): the removal goes through the
-    /// helper, which must not be started for a file that was never written.
-    pub(crate) async fn unpolice(&self, name: &str, resolv_key: Option<&str>) {
-        if let Some(t) = kept(name).and_then(|k| k.table)
-            && let family = self.engine_bridge_family().await
-            && let Err(e) = self
-                .engine_apply(&egress::engine_remove_for(&t, family))
-                .await
-        {
-            tracing::warn!(container = name, error = %e, "could not remove a deleted container's egress rules");
+    /// Removes the rules of the container created with MAC `mac` from the
+    /// engine host and forgets the policy kept for `name` (the container is
+    /// gone), unless a new container has the name, and so the record, by now.
+    /// Its resolv.conf is removed only when a file key is given
+    /// (`resolv_key`): the removal goes through the helper, which must not be
+    /// started for a file that was never written.
+    pub(crate) async fn unpolice(&self, name: &str, mac: Option<&str>, resolv_key: Option<&str>) {
+        let record = kept(name);
+        let ours = record.as_ref().is_none_or(|k| k.belongs_to(mac));
+        let mut tables: Vec<String> = Vec::new();
+        if ours {
+            tables.extend(record.as_ref().and_then(|k| k.table.clone()));
+        }
+        // Under the secure default every container has rules, also one whose
+        // record does not say so.
+        if secure() || !ours {
+            tables.extend(mac.map(egress::engine_table));
+        }
+        tables.dedup();
+        if !tables.is_empty() {
+            self.table_remover().await.remove(name, &tables).await;
         }
         if let Some(key) = resolv_key {
             remove_resolv_with_helper(&self.helper(), key).await;
         }
+        if !ours {
+            return;
+        }
         let tree = tree_of(name);
         egress::forget_counted(name);
-        forget(name);
+        forget_unchanged(name, record.as_ref());
         // Its tree's network goes with the tree's last member.
         self.drop_tree_network_if_empty(&tree).await;
     }
@@ -2221,12 +2429,7 @@ impl ContainerRuntime {
         if !blocks(name) {
             return false;
         }
-        let labelled = i
-            .config
-            .as_ref()
-            .and_then(|c| c.labels.as_ref())
-            .and_then(|l| l.get(LABEL_MAC))
-            .and_then(|m| egress::normalize_mac(m));
+        let labelled = labelled_mac(i);
         let running = matches!(
             Self::status_from(i),
             crate::Status::Running | crate::Status::Paused
@@ -2262,25 +2465,40 @@ impl ContainerRuntime {
         )
     }
 
-    /// Starts container `name` under the policy kept for it: the rules are
+    /// Starts container `name` under the policy kept for it. The policy is
+    /// kept by `name`; every engine call goes to `id`, the container the
+    /// caller verified or created, never to whatever holds the name now. The rules are
     /// written (keyed by its MAC) before it starts and bound to its bridge
     /// port once it runs. A container whose rules cannot be written does
     /// not start, and one whose port cannot be bound is killed.
-    pub(crate) async fn start_policed(&self, name: &str) -> Result<()> {
+    pub(crate) async fn start_policed(&self, name: &str, id: &str) -> Result<()> {
+        self.start_with(name, id, Record::Named).await
+    }
+
+    /// [`Self::start_policed`] for container `id` that is to replace the one of
+    /// sandbox `name`: its record is `held` in memory. The record on disk and the
+    /// rules on the engine host stay the other container's, which something may
+    /// start at any time until it is replaced ([`take_over`]).
+    pub(crate) async fn start_replacement(
+        &self,
+        name: &str,
+        id: &str,
+        held: &mut Option<Kept>,
+    ) -> Result<()> {
+        self.start_with(name, id, Record::Held(held)).await
+    }
+
+    async fn start_with(&self, name: &str, id: &str, mut record: Record<'_>) -> Result<()> {
         // A Space stopped while its tree network was removed (#9621) must get one back before anything looks at it.
         if secure() {
-            self.repair_missing_tree_network(name).await;
+            self.repair_missing_tree_network(name, id).await;
         }
-        // Under the secure default every container is policed.
-        let policy = kept(name)
-            .map(|k| k.policy)
-            .filter(|p| secure() || policy_blocks(p))
-            .or_else(|| secure().then(EgressPolicy::default));
+        let policy = enforced(record.get(name).as_ref());
         let mut known = match &policy {
-            Some(p) => self.police_with(name, p, None).await?,
+            Some(p) => self.police_with(name, id, p, None, &mut record).await?,
             None => None,
         };
-        if let Err(e) = self.docker.start_container(name, None).await {
+        if let Err(e) = self.docker.start_container(id, None).await {
             // A Space stopped while its network was removed (#9621): put it back on a network and start it again,
             // rather than leaving it unstartable.
             if !is_missing_network(&e.to_string()) {
@@ -2290,30 +2508,29 @@ impl ContainerRuntime {
                 container = name,
                 "its network is gone; attaching it to a new one"
             );
-            self.reattach_tree_network(name).await?;
+            self.reattach_tree_network(name, id).await?;
             // The network was recreated (possibly keeping the same pinned
             // bridge name with a new MAC), so re-probe on the pass below.
             known = None;
             self.docker
-                .start_container(name, None)
+                .start_container(id, None)
                 .await
                 .map_err(engine_err)?;
         }
         // Bound to its port now that it runs, from what the pass above read
         // of the engine host a moment ago.
         if let Some(p) = &policy
-            && let Err(e) = self.police_with(name, p, known.as_ref()).await
+            && let Err(e) = self
+                .police_with(name, id, p, known.as_ref(), &mut record)
+                .await
         {
             let _ = self
                 .docker
-                .kill_container(
-                    name,
-                    None::<bollard::query_parameters::KillContainerOptions>,
-                )
+                .kill_container(id, None::<bollard::query_parameters::KillContainerOptions>)
                 .await;
             return Err(e);
         }
-        self.fix_gvisor_dns(name).await;
+        self.fix_gvisor_dns(name, id).await;
         Ok(())
     }
 
@@ -2326,10 +2543,10 @@ impl ContainerRuntime {
     /// own resolvers are reachable (the egress rules allow them on port 53),
     /// so the container's resolv.conf is rewritten to name them. Best effort:
     /// a container that keeps the embedded resolver is as it was before.
-    async fn fix_gvisor_dns(&self, name: &str) {
+    async fn fix_gvisor_dns(&self, name: &str, id: &str) {
         let Some(hc) = self
             .docker
-            .inspect_container(name, None)
+            .inspect_container(id, None)
             .await
             .ok()
             .and_then(|i| i.host_config)
@@ -2340,7 +2557,7 @@ impl ContainerRuntime {
         if hc.runtime.as_deref() != Some("runsc") || resolv_bind_key(hc.binds.as_ref()).is_some() {
             return;
         }
-        let Ok(current) = self.exec_capture(name, &["cat", "/etc/resolv.conf"]).await else {
+        let Ok(current) = self.exec_capture(id, &["cat", "/etc/resolv.conf"]).await else {
             return;
         };
         if !uses_embedded_resolver(&current) {
@@ -2367,7 +2584,7 @@ impl ContainerRuntime {
             text.replace('\'', "")
         );
         if let Err(e) = self
-            .exec_capture_as(name, &["sh", "-c", &write], Some("0"))
+            .exec_capture_as(id, &["sh", "-c", &write], Some("0"))
             .await
         {
             tracing::warn!(
@@ -2428,6 +2645,29 @@ mod tests {
         // the ruleset arrive as $1/$2.
         assert!(PROBE.contains(r#"br="$1"; pid="$2""#));
         assert!(APPLY.contains(r#""$1""#));
+    }
+
+    #[test]
+    fn a_fork_apart_leaves_its_sources_tree() {
+        let child = Kept {
+            policy: EgressPolicy::default(),
+            mac: Some("02:00:00:00:00:01".into()),
+            table: Some("t".into()),
+            network: Some(NetworkSettings::default()),
+            tree: Some("local:root".into()),
+            drop_labels: vec![("a".into(), "b".into())],
+        };
+        let same = child.clone().copied(false);
+        assert_eq!(tree_of_from("fork", Some(&same)), "local:root");
+        let apart = child.copied(true);
+        assert_eq!(apart.tree, None);
+        assert_eq!(
+            tree_of_from("fork", Some(&apart)),
+            tree_of_from("fork", None)
+        );
+        assert!(apart.network.is_some(), "the network settings stay");
+        assert!(apart.table.is_none());
+        assert!(apart.mac.is_none(), "the copy is another container");
     }
 
     #[test]
@@ -2825,10 +3065,68 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_per_container_name() {
-        assert_eq!(mac_for("web"), mac_for("web"));
-        assert_ne!(mac_for("web"), mac_for("db"));
-        assert!(egress::normalize_mac(&mac_for("web")).is_some());
+    fn a_record_belongs_to_one_container() {
+        let k = |mac: Option<&str>| Kept {
+            mac: mac.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(k(Some("a")).belongs_to(Some("a")));
+        assert!(!k(Some("a")).belongs_to(Some("b")));
+        // From before records or containers named a MAC.
+        assert!(k(None).belongs_to(Some("b")));
+        assert!(k(Some("a")).belongs_to(None));
+    }
+
+    #[test]
+    fn a_checkpoint_never_shares_a_containers_record() {
+        crate::host::temp_home();
+        let policy = |deny: &str| Kept {
+            policy: EgressPolicy {
+                deny: vec![deny.into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (box_, other) = ("ckpt-ns-box", "ckpt-ns-other");
+        keep(box_, &policy("10.0.0.0/8")).unwrap();
+        keep(other, &policy("192.0.2.0/24")).unwrap();
+        // A checkpoint of `other` named as the running container `box`.
+        keep_for_checkpoint(other, box_).unwrap();
+        assert_eq!(kept(box_), Some(policy("10.0.0.0/8")));
+        assert_eq!(kept_for_checkpoint(box_), Some(policy("192.0.2.0/24")));
+        forget_checkpoint(box_);
+        assert_eq!(kept(box_), Some(policy("10.0.0.0/8")));
+        // One made without a policy does not keep an older one's.
+        keep_for_checkpoint(other, "ckpt-ns-c").unwrap();
+        keep_for_checkpoint("ckpt-ns-unknown", "ckpt-ns-c").unwrap();
+        assert_eq!(kept_for_checkpoint("ckpt-ns-c"), Some(Kept::default()));
+        // A checkpoint from before they were kept apart.
+        assert_eq!(kept_for_checkpoint(other), Some(policy("192.0.2.0/24")));
+        forget(box_);
+        forget(other);
+        forget_checkpoint("ckpt-ns-c");
+    }
+
+    #[test]
+    fn a_claimed_member_takes_its_record_along() {
+        crate::host::temp_home();
+        let member = Kept {
+            mac: Some("02:00:00:00:00:09".into()),
+            table: Some("cua_egress_member".into()),
+            drop_labels: vec![("default:lan".into(), "10.0.0.0/8".into())],
+            ..Default::default()
+        };
+        keep("cua-pool-rec", &member).unwrap();
+        rename_claimed("cua-pool-rec", "claimed-rec").unwrap();
+        assert_eq!(kept("cua-pool-rec"), None);
+        assert_eq!(
+            kept("claimed-rec"),
+            Some(Kept {
+                tree: Some("cua-pool-rec".into()),
+                ..member
+            })
+        );
+        forget("claimed-rec");
     }
 
     #[test]

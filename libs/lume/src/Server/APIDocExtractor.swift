@@ -323,6 +323,7 @@ enum APIDocExtractor {
                     APIFieldDoc(name: "storage", type: "string", required: false, description: "VM storage location", defaultValue: nil),
                     APIFieldDoc(name: "clipboard", type: "boolean", required: false, description: "Enable bidirectional clipboard sync via SSH (experimental)", defaultValue: "false"),
                     APIFieldDoc(name: "vnc", type: "string", required: false, description: "VNC server policy: 'enabled' or 'disabled'. 'disabled' requires noDisplay=true, starts no VNC listener, and reports a null vncUrl", defaultValue: "enabled"),
+                    APIFieldDoc(name: "vncListen", type: "string", required: false, description: "Who can reach the VNC server: 'loopback' (this host only) or 'all' (every network interface, including the guest, the LAN and VPNs)", defaultValue: "loopback"),
                     APIFieldDoc(name: "forwards", type: "array", required: false, description: "Guest ports to publish on host loopback ports over a virtio socket device, through Cua's guest vsock agent. GET reports the host ports under 'forwards' once the agent answers; these connections are not subject to macOS Local Network privacy or VPN routes", defaultValue: nil),
                     APIFieldDoc(name: "audioDevice", type: "string", required: false, description: "Sound device for the guest: 'host' (host audio input and output), 'null-output' (an output-only device that discards the sound: guest apps can play audio, nothing reaches the host speakers, and there is no microphone), or 'none' (no sound device)", defaultValue: "host"),
                     APIFieldDoc(name: "noAudioDevice", type: "boolean", required: false, description: "Alias for audioDevice='none': leave the virtio sound device out of the VM, so the guest has no audio device. Cannot be combined with audioDevice", defaultValue: "false"),
@@ -357,7 +358,9 @@ enum APIDocExtractor {
                 contentType: "application/json",
                 description: "Stop options (optional)",
                 fields: [
-                    APIFieldDoc(name: "storage", type: "string", required: false, description: "VM storage location", defaultValue: nil)
+                    APIFieldDoc(name: "storage", type: "string", required: false, description: "VM storage location", defaultValue: nil),
+                    APIFieldDoc(name: "force", type: "boolean", required: false, description: "Power off the VM immediately instead of attempting a graceful shutdown first", defaultValue: "false"),
+                    APIFieldDoc(name: "timeout", type: "number", required: false, description: "Seconds to wait for a graceful shutdown before forcing power off", defaultValue: "\(Int(VM.defaultStopTimeout))")
                 ]
             ),
             responseBody: APIResponseDoc(
@@ -382,7 +385,13 @@ enum APIDocExtractor {
                 APIParameterDoc(name: "name", type: "string", required: true, description: "Name of the VM to suspend")
             ],
             queryParameters: [],
-            requestBody: nil,
+            requestBody: APIRequestBodyDoc(
+                contentType: "application/json",
+                description: "Suspend options (optional)",
+                fields: [
+                    APIFieldDoc(name: "storage", type: "string", required: false, description: "VM storage location", defaultValue: nil)
+                ]
+            ),
             responseBody: APIResponseDoc(
                 contentType: "application/json",
                 description: "Success message",

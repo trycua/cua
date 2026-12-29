@@ -1173,10 +1173,7 @@ fn run_pointer_action(
         assert!(
             response.is_error()
                 && response.structured()["code"] == "foreground_unavailable"
-                && response.structured()["effect"] == "refused"
-                && response
-                    .text()
-                    .contains("its compositor accepts only a verified point"),
+                && response.structured()["effect"] == "refused",
             "{}: {action} by element did not refuse exactly: {}",
             fixture.name,
             response.raw
@@ -1416,7 +1413,7 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
         assert!(
             matches!(mismatch, DriverError::Tool { ref tool, ref error_code, .. }
             if tool == "click" && matches!(error_code.as_str(),
-                "conflicting_element_target" | "window_target_not_found" | "window_target_mismatch")),
+                "conflicting_element_target" | "window_not_found" | "window_pid_mismatch")),
             "expected typed window-identity refusal, got {mismatch:?}"
         );
         thread::sleep(Duration::from_millis(150));
@@ -2001,7 +1998,7 @@ fn shared_case_with_native_hyprland(
             // delivered (and the focus sentinel proves nothing moved).
             ("electron", "right_click" | "double_click" | "drag", _)
             | ("electron", "scroll", Targeting::Px) => {
-                vec![RefusalCode::BackgroundOccluded]
+                vec![RefusalCode::TargetOccluded]
             }
             (
                 "electron",
@@ -2016,7 +2013,7 @@ fn shared_case_with_native_hyprland(
             ("tauri", "type_text" | "type_submit" | "editor_save", Targeting::Ax) => {
                 vec![RefusalCode::BackgroundUnavailable]
             }
-            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::BackgroundOccluded],
+            ("tauri", "drag", Targeting::Px) => vec![RefusalCode::TargetOccluded],
             _ => Vec::new(),
         }
     } else if cfg!(target_os = "macos") && delivery_kind == Delivery::Background {
@@ -2539,7 +2536,7 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
                     response.raw
                 );
                 assert!(
-                    response.text().contains("key equivalent of Edit > Paste"),
+                    response.text().contains("the menu command Edit > Paste"),
                     "{}: background Cmd+V ({addressing}) did not run Edit > Paste: {}",
                     fixture.name,
                     response.raw
@@ -2621,6 +2618,57 @@ fn web_set_value_keeps_numeric_text_exact() {
         return;
     }
     assert!(selected > 0, "no web set_value cells were selected");
+    resume_first_failure(failure);
+}
+
+/// A click on a segment of a Chromium date input focuses it, and text typed in front fills it.
+/// Chromium offers no press on a segment and ignores several characters in one key event (#10921).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn chromium_date_segments_take_focus_and_typed_text() {
+    let Some(spec) = host_specs()
+        .into_iter()
+        .find(|spec| spec.name == "electron")
+    else {
+        eprintln!("CUA_E2E_HARNESS_FILTER keeps no Chromium host");
+        return;
+    };
+    let case = CaseSpec::delivered(
+        "macos-electron-date-segments-type-text-ax-foreground".to_owned(),
+        spec.name,
+        "chromium",
+        "type_date_segments",
+        Targeting::Ax,
+        Delivery::Foreground,
+        Scope::Window,
+        cua_driver_testkit::e2e::DriverRoute::MacosCgEventHid,
+        vec![OracleKind::FixtureState],
+    );
+    if !cell_selected(&case) {
+        eprintln!("the date segment row did not match CUA_E2E_CELL_FILTER");
+        return;
+    }
+    let failure = run_host_case_with_outcome(case, &spec, |fixture| {
+        for (segment, text) in [("Month", "01"), ("Day", "21"), ("Year", "2027")] {
+            let state = snapshot(fixture);
+            let args = action_target_args(fixture, &state, segment, "ax", "background");
+            let clicked = fixture.driver.call("click", args);
+            assert!(
+                !clicked.is_error() && clicked.action_effect() == Some("confirmed"),
+                "the click did not focus {segment}: {}",
+                clicked.raw
+            );
+            let state = snapshot(fixture);
+            let mut args = action_target_args(fixture, &state, segment, "ax", "foreground");
+            args["text"] = serde_json::json!(text);
+            let typed = fixture.driver.call("type_text", args);
+            assert!(!typed.is_error(), "typing {segment} failed: {}", typed.raw);
+        }
+        assert_fixture_value(fixture, "date-input", "2027-01-21");
+        assert_fixture_value(fixture, "number-input", "42");
+        delivered_observation()
+    });
     resume_first_failure(failure);
 }
 

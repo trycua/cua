@@ -192,11 +192,17 @@ public struct TeleportManifest: Sendable, Hashable {
     /// convenient, because this call moves live credentials onto a machine an
     /// autonomous agent is driving. A caller cannot ship cookies by leaving a
     /// parameter at its default: if any approved item is sensitive and
-    /// `acknowledgingSensitiveItems` is `false`, this throws.
+    /// `acknowledgingSensitiveItems` is `false`, this throws. It throws for an
+    /// empty selection too: on the wire nothing selected means "the server's
+    /// default set", which holds the logged-in session, so approving nothing
+    /// would send it. `approvingServerDefault(into:)` asks for that by name.
     public func approving(_ items: [TeleportItem],
                           into space: Space,
                           acknowledgingSensitiveItems: Bool = false) throws -> Approval {
-        try approve(items, into: space,
+        guard !items.isEmpty else {
+            throw SpacesError.teleportRefused("nothing was selected to teleport")
+        }
+        return try approve(items, into: space,
                     acknowledgingSensitiveItems: acknowledgingSensitiveItems,
                     includes: items.map(\.relativePath))
     }
@@ -225,7 +231,11 @@ public struct TeleportManifest: Sendable, Hashable {
                 "approved entries that are not in this manifest: "
                 + unknown.map(\.relativePath).joined(separator: ", "))
         }
-        let sensitive = selected.filter(\.isSensitive)
+        // What is sensitive is the manifest's word, never the caller's copy of
+        // an item: a copy built by hand, or kept from an earlier manifest, can
+        // name the logged-in session without its flag.
+        let paths = Set(selected.map(\.relativePath))
+        let sensitive = items.filter { $0.isSensitive && paths.contains($0.relativePath) }
         guard sensitive.isEmpty || acknowledgingSensitiveItems else {
             throw SpacesError.teleportRefused(
                 "\(sensitive.count) approved entries are sensitive "
@@ -313,7 +323,7 @@ public struct SessionTeleport: Sendable {
         let manifest = TeleportManifest(app: app, scope: scope, raw: raw)
         guard !manifest.items.isEmpty else {
             throw SpacesError.malformedResponse(
-                tool: "teleport_manifest", detail: "no items for \(app.id) in \(raw)")
+                tool: "teleport_manifest", detail: "no items for \(app.id) in \(raw.shape)")
         }
         return manifest
     }
@@ -328,6 +338,9 @@ public struct SessionTeleport: Sendable {
     /// Space imported. It throws `teleportRefused` when the user declines,
     /// when the wait runs out, or with `requires_cua_app` when no Keyvault is
     /// reachable (an embedded runtime: the user needs the Cua app).
+    ///
+    /// Cancelling the task ends the wait with `CancellationError`: nobody is
+    /// left to want the session, so an approval given later moves nothing.
     @discardableResult
     public func send(_ approval: TeleportManifest.Approval,
                      consentTimeout: Duration = .seconds(120)) async throws -> TeleportReceipt {
@@ -343,13 +356,15 @@ public struct SessionTeleport: Sendable {
         ]
         // A `nil` include is the point, not an omission: it hands the choice
         // back to the server, whose default set leaves the expensive items out.
-        if let includes = approval.includes, !includes.isEmpty {
+        if let includes = approval.includes {
             args["include"] = .array(includes.map(JSONValue.string))
         }
         if approval.acknowledgedSensitive {
             args["acknowledge_sensitive"] = .bool(true)
         }
         let deadline = ContinuousClock.now + consentTimeout
+        try Task.checkCancellation()
+        var asked = ContinuousClock.now
         var raw = try await space.connection.callTool("teleport_app", args)
         // Bounded: each retry waits on the Keyvault (up to 20 s server side),
         // and the deadline ends the loop.
@@ -373,7 +388,7 @@ public struct SessionTeleport: Sendable {
             }
             guard object["consent_required"]?.boolValue == true else {
                 throw SpacesError.malformedResponse(
-                    tool: "teleport_app", detail: raw.stringValue ?? raw.description)
+                    tool: "teleport_app", detail: "no outcome in \(raw.shape)")
             }
             guard let request = object["request_id"]?.stringValue else {
                 // No Keyvault behind this runtime to file the request with.
@@ -384,10 +399,19 @@ public struct SessionTeleport: Sendable {
                     "Keyvault request \(request) is still waiting for the user's approval in Cua")
             }
             args["request_id"] = .string(request)
+            // Each of these calls can deliver the credentials, so a cancelled
+            // send makes no more of them. One answered at once is not asked
+            // again at once.
+            try await Task.sleep(until: min(asked + Self.retryPace, deadline), clock: .continuous)
+            try Task.checkCancellation()
+            asked = ContinuousClock.now
             raw = try await space.connection.callTool("teleport_app", args)
         }
         throw SpacesError.teleportRefused("the Keyvault did not answer")
     }
+
+    /// The least time between two asks about one consent request.
+    static let retryPace: Duration = .milliseconds(250)
 
     /// The Keyvault's `RequiresCuaApp` refusal (cua-keyvault `embedded`).
     static let requiresCuaApp = "requires_cua_app: Teleport requires the Cua app, which keeps your "

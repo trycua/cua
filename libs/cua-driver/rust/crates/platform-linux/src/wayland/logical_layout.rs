@@ -19,6 +19,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
 use super::connection::{client_state, Client, Global, Globals};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
+use cua_driver_core::os::Monitor;
 
 /// One output's logical rectangle plus its current mode, as announced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -323,20 +324,10 @@ const FIRST_UNDISTORTED_RELEASE: (u32, u32) = (6, 6);
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DistortedCapture {
     pub outputs: Vec<String>,
-    kwin_version: String,
+    pub kwin_version: String,
 }
 
 impl DistortedCapture {
-    /// What a reply that shows this capture adds to its text.
-    pub(crate) fn note(&self) -> String {
-        format!(
-            "; KWin {} captures rotated output {} distorted: this screenshot does \
-             not match the screen there, and desktop input there is refused",
-            self.kwin_version,
-            self.outputs.join(", ")
-        )
-    }
-
     /// Refuse a layout point on one of these outputs: a pixel read off the
     /// screenshot there is not that point on the screen.
     pub(crate) fn admit(
@@ -453,7 +444,7 @@ pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
 
 /// The frame plus the monitor list `get_desktop_state` reports, both from one
 /// read of the layout, in the shape the Hyprland and niri adapters publish.
-pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
+pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monitor>)>> {
     let Some((compositor, outputs)) = query()? else {
         return Ok(None);
     };

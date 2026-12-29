@@ -143,16 +143,7 @@ pub fn enforce_delivery_target(tool_name: &str, args: &Value) -> Result<(), Tool
         return Ok(());
     }
 
-    Err(crate::os_backend::Refusal::background(
-        "background_unavailable",
-        format!(
-            "{message}. To stay in the background, use target {{kind:\"window\", pid, window_id}} \
-             with x,y from that window's screenshot"
-        ),
-        message,
-        json!({}),
-    )
-    .into())
+    Err(crate::os::Refusal::background(message).into())
 }
 
 #[cfg(test)]

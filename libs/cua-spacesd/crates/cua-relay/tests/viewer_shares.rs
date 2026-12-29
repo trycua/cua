@@ -18,14 +18,18 @@ use tokio_util::sync::CancellationToken;
 
 const ISSUER: &str = "https://auth.test/realms/cua";
 
-/// The role inside an assertion (its payload is base64url JSON).
-fn role_of(assertion: &str) -> String {
+/// The claims inside an assertion (its payload is base64url JSON).
+fn claims_of(assertion: &str) -> serde_json::Value {
     use base64::Engine as _;
     let payload = assertion.split('.').nth(1).expect("payload");
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .expect("base64url");
-    let v: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+    serde_json::from_slice(&raw).expect("json")
+}
+
+fn role_of(assertion: &str) -> String {
+    let v = claims_of(assertion);
     v["role"].as_str().unwrap_or_default().to_owned()
 }
 
@@ -132,6 +136,17 @@ async fn viewers_get_a_viewer_assertion_and_revocation_is_immediate() {
     assert_eq!(view["viewers"], serde_json::json!(["bob@example.com"]));
     assert_eq!(call(bob.clone()).await, reqwest::StatusCode::OK);
     assert_eq!(role_of(seen.lock().unwrap().last().unwrap()), "viewer");
+    // The assertion says when he signed in, when his token does.
+    let last = || claims_of(seen.lock().unwrap().last().unwrap());
+    assert!(last().get("auth_time").is_none());
+    issuer.set_auth_time("bob", 1_700_000_000);
+    let signed_in = issuer.token("bob", Some("bob@example.com"), "cua-relay", 600);
+    assert_eq!(call(signed_in).await, reqwest::StatusCode::OK);
+    assert_eq!(last()["auth_time"], 1_700_000_000);
+    issuer.set_auth_time_claim("bob", serde_json::json!("yesterday"));
+    let odd = issuer.token("bob", Some("bob@example.com"), "cua-relay", 600);
+    assert_eq!(call(odd).await, reqwest::StatusCode::OK);
+    assert!(last().get("auth_time").is_none());
     // Bob's own view of the machine says viewer and hides the lists.
     let as_bob: serde_json::Value = http
         .get(format!("{base}/v1/machines/{id}"))

@@ -131,16 +131,16 @@ impl SpacesdClient {
             request.headers_mut().append(name, value);
         }
         let injector = HeaderInjector::new(&options.channel_config())?;
-        injector
-            .apply(&mut request)
-            .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
         let client = self.http_client()?;
         let limit = call
             .max_response_bytes
             .unwrap_or(DEFAULT_HTTP_RESPONSE_LIMIT);
         let timeout = call.timeout.unwrap_or(DEFAULT_HTTP_TIMEOUT);
         let exchange = async {
+            injector
+                .apply(&mut request)
+                .await
+                .map_err(|e| Error::Transport(e.to_string()))?;
             let response = client
                 .request(request)
                 .await

@@ -44,13 +44,19 @@ import Testing
 
     final class ScriptedPresence: SpacePresenceProtocol, @unchecked Sendable {
         var queue: [CuaSDK.PresenceEvent]
-        init(_ q: [CuaSDK.PresenceEvent]) { queue = q }
+        /// Out of events, the SDK's call times out rather than answer nil.
+        let timesOut: Bool
+        init(_ q: [CuaSDK.PresenceEvent], timesOut: Bool = false) {
+            queue = q
+            self.timesOut = timesOut
+        }
         func leave() async throws {}
         func me() async throws -> PresenceParticipant {
             PresenceParticipant(participantId: "me", principalId: "", displayName: "Me", color: "", kind: "human")
         }
         func nextEvent(timeoutMs: UInt64?) async throws -> CuaSDK.PresenceEvent? {
-            queue.isEmpty ? nil : queue.removeFirst()
+            if queue.isEmpty, timesOut { throw CuaError.Timeout(message: "waiting for a presence event") }
+            return queue.isEmpty ? nil : queue.removeFirst()
         }
         func roster() async throws -> [PresenceMember] { [] }
         func updateCursor(cursor: PresenceCursor) async throws {}
@@ -71,6 +77,21 @@ import Testing
             _ = try await session.waitFor(timeoutMs: 50, maxEvents: 3) { _ in true }
             XCTFail("an empty stream matched")
         } catch {}
+    }
+
+    /// The SDK's own timeout is `waitFor`'s "no match", not another error.
+    @Test func aWaitThatTimesOutSaysNoMatch() async {
+        let session = ScriptedPresence([], timesOut: true)
+        await #expect(throws: StreamError.self) {
+            _ = try await session.waitFor(timeoutMs: 50) { _ in true }
+        }
+    }
+
+    /// `UInt64.max` as "however long it takes" is not a crash.
+    @Test func aWaitWithoutALimitIsNotACrash() async throws {
+        let session = ScriptedPresence([moved("k", 0.1, 0.2)])
+        let event = try await session.waitFor(timeoutMs: .max) { _ in true }
+        #expect(event.participantId == "k")
     }
 }
 

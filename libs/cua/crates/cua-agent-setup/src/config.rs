@@ -14,25 +14,26 @@ pub fn path(env: &HostEnv) -> PathBuf {
     env.cua_home().join("config")
 }
 
-fn load(env: &HostEnv) -> Result<toml_edit::DocumentMut> {
+/// The parsed config, and its text (`None`: no file).
+fn load(env: &HostEnv) -> Result<(toml_edit::DocumentMut, Option<String>)> {
     let p = path(env);
-    let text = match std::fs::read_to_string(&p) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(Error::io(&p, e)),
-    };
-    text.parse::<toml_edit::DocumentMut>()
+    let seen = crate::read_config(&p)?;
+    let doc = seen
+        .as_deref()
+        .unwrap_or_default()
+        .parse::<toml_edit::DocumentMut>()
         .map_err(|e| Error::Malformed {
             path: p,
             detail: format!("TOML parse error: {}", e.to_string().trim()),
-        })
+        })?;
+    Ok((doc, seen))
 }
 
 /// Whether the user answered "never" to the agent onboarding prompt.
 pub fn onboarding_declined(env: &HostEnv) -> bool {
     load(env)
         .ok()
-        .and_then(|d| {
+        .and_then(|(d, _)| {
             d.get("onboarding")
                 .and_then(|t| t.get("agents"))
                 .and_then(|v| v.as_str())
@@ -43,7 +44,12 @@ pub fn onboarding_declined(env: &HostEnv) -> bool {
 
 /// Persists (`true`) or clears (`false`) the "never" answer.
 pub fn set_onboarding_declined(env: &HostEnv, declined: bool) -> Result<()> {
-    let mut d = load(env)?;
+    let _lock = fsutil::FileLock::acquire(&path(env))?;
+    fsutil::retry_changed(|| write_onboarding_declined(env, declined))
+}
+
+fn write_onboarding_declined(env: &HostEnv, declined: bool) -> Result<()> {
+    let (mut d, seen) = load(env)?;
     if declined {
         let t = d
             .entry("onboarding")
@@ -56,7 +62,11 @@ pub fn set_onboarding_declined(env: &HostEnv, declined: bool) -> Result<()> {
     } else if let Some(t) = d.get_mut("onboarding").and_then(|t| t.as_table_like_mut()) {
         t.remove("agents");
     }
-    fsutil::atomic_write(&path(env), d.to_string().as_bytes())
+    fsutil::replace(
+        &path(env),
+        seen.as_deref().map(str::as_bytes),
+        d.to_string().as_bytes(),
+    )
 }
 
 #[cfg(test)]

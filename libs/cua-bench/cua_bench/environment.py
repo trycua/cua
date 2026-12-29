@@ -215,8 +215,11 @@ class Environment:
             self.tasks = self.tasks_config_fn()
 
         # Get current task
-        if self.tasks is not None and self.current_task is None:
-            self.current_task = self.tasks[0] if task_id is None else self.tasks[task_id]
+        if self.tasks is not None:
+            if task_id is not None:
+                self.current_task = self.tasks[task_id]
+            elif self.current_task is None:
+                self.current_task = self.tasks[0]
 
         # Create sandbox from task config if provided
         if (

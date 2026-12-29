@@ -165,6 +165,11 @@ pub async fn find_unlogged(dir: &Path, store: &FsBackend, log: &OpLog) -> Result
         // The log was trimmed past the snapshot: expectations cannot be rebuilt.
         return Ok(vec![]);
     };
+    if !log.passed(snap.pos) {
+        // The records up to the snapshot were cut (another machine took the
+        // volume) and their heads moved back: those are no changes.
+        return find_unlogged_by_time(store, log).await;
+    }
     // What the heads should be: the snapshot plus what the log did since.
     let mut expect = snap.heads;
     for r in after {

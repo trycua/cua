@@ -7,10 +7,10 @@
  * WebSocket, and WebCodecs decodes H.264 into a canvas.
  */
 import { MediaSocketState, avcCodecString, encodeControl, parseBinary } from "../src/core/wire.js"
-import { attachMedia, closeMedia, openDesktopMedia, type JsonRpc, type OpenedMedia } from "../src/core/webmedia.js"
+import { MediaSlot, attachSource, closeMedia, openDesktopMedia, type JsonRpc, type MediaSource, type OpenedMedia } from "../src/core/webmedia.js"
 import { awaitingApproval, rowPreview, statusLabel, toBlocks, type Block, type FileEvent, type ThreadItem } from "../src/ui/blocks.js"
 import { renderActivity } from "../src/ui/activity.js"
-import { append, h, icon } from "../src/ui/dom.js"
+import { append, cssColor, h, icon } from "../src/ui/dom.js"
 import { friendlyError } from "../src/ui/errors.js"
 import { useImageList } from "../src/ui/images.js"
 import { renderDropZone, renderWindowList, type WindowRow } from "../src/ui/computer.js"
@@ -764,7 +764,7 @@ function dropApp(dt: DataTransfer): boolean {
 // --------------------------------------------------------------- computer
 
 const canvas = h("canvas", { width: 1280, height: 800 }) as HTMLCanvasElement
-let current: { ws: { close(code?: number): void; send?(d: string): void }; close: () => Promise<void> } | null = null
+const desktopStream = new MediaSlot(WebSocket as never)
 let streamedSpace: string | null = null
 let windowList: WindowRow[] = []
 let zoneStatus: DropZoneStatus = idleDropZone
@@ -808,12 +808,13 @@ function toggleWindowPip(w: WindowRow): void {
     .then(async () => {
       const t = await api<OpenedMedia & { needsHeaders: boolean }>("stream", { body: { maxFps: 30, maxDimension: 1280, windowId: w.windowId } })
       const paint = painter(c, () => {})
-      const { ws } = await attachMedia(WebSocket as never, t, 20_000, paint.feed)
+      const source = { media: t, close: () => api("stream/close", { body: { mediaSessionId: t.mediaSessionId } }).then(() => {}) }
+      const { ws } = await attachSource(WebSocket as never, source, 20_000, paint.feed)
       paint.socket = ws as never
       const close = () => {
         ws.close(1000)
         paint.reset()
-        void api("stream/close", { body: { mediaSessionId: t.mediaSessionId } }).catch(() => {})
+        void source.close().catch(() => {})
       }
       if (pip.isOpen(src)) windowStream = { key: pipKey(src), close }
       else close()
@@ -875,7 +876,7 @@ async function sendFiles(files: File[]): Promise<void> {
 function renderComputer(): void {
   const space = state.snap.space
   const streams = !!space && space.features.includes("desktop_stream")
-  const live = current && state.stream.frames > 0
+  const live = desktopStream.attached && state.stream.frames > 0
   const overlayText = !space ? "No Space yet" : !streams ? "This Space does not stream its desktop" : !state.stream.on ? "Stream stopped" : state.stream.status || "Connecting to the desktop…"
   const screen = h(
     "div",
@@ -1035,26 +1036,24 @@ function painter(target: HTMLCanvasElement, onFrame: (frames: number, width: num
 
 let statsTick = 0
 
-async function startStream(open: () => Promise<{ media: OpenedMedia; close: () => Promise<void> }>): Promise<void> {
-  await stopStream()
+async function startStream(open: () => Promise<MediaSource>): Promise<void> {
+  clearStream()
   if (typeof VideoDecoder === "undefined") throw new Error("this browser has no WebCodecs VideoDecoder")
   state.stream.status = "Connecting to the desktop…"
-  const { media, close } = await open()
-  const { ws } = await attachMedia(WebSocket as never, media, 20_000, desktopPainter.feed)
-  desktopPainter.socket = ws as never
-  current = { ws: ws as never, close }
+  const attached = await desktopStream.start(open, 20_000, desktopPainter.feed)
+  if (attached) desktopPainter.socket = attached.ws as never
 }
 
-async function stopStream(): Promise<void> {
-  const c = current
-  current = null
+function clearStream(): void {
   desktopPainter.reset()
   state.stream.frames = 0
   if (pip.isOpen(desktopSource)) pip.close()
-  if (c) {
-    c.ws.close(1000)
-    await c.close().catch(() => {})
-  }
+}
+
+async function stopStream(): Promise<void> {
+  const stopped = desktopStream.stop()
+  clearStream()
+  await stopped
 }
 
 /** Streams the selected Space through a server ticket (the spacesd token
@@ -1145,7 +1144,7 @@ async function refreshPresence(): Promise<void> {
     ...r.entries.map((m) =>
       h(
         "span",
-        { class: "avatar initials", style: `background:${m.color || "#5d5d63"}`, title: `${m.displayName}${m.agent ? " (agent)" : ""}${m.participantId === r.me ? " (you)" : ""}` },
+        { class: "avatar initials", style: `background:${cssColor(m.color, "#5d5d63")}`, title: `${m.displayName}${m.agent ? " (agent)" : ""}${m.participantId === r.me ? " (you)" : ""}` },
         m.displayName
           .split(/\s+/)
           .map((w) => w[0] ?? "")

@@ -11,6 +11,7 @@ import Constants from "expo-constants";
 import { Platform } from "react-native";
 
 import { nativeSigner, type DeviceSigner } from "./device";
+import { isNetworkError } from "../../store/network";
 import type { Enrollment, RelayClient } from "./relay";
 
 const SESSION_MARGIN = 60;
@@ -32,12 +33,23 @@ export function realDeviceName(
 /** What this phone states it can host for the pool: nothing today. Versioned and additive. */
 export const PHONE_CAPABILITIES = { v: 1, can_host_spaces: false, images: [] as string[], kinds: [] as string[], desktop: false };
 
-export type EnrollState = { state: "enrolled" } | { state: "pending"; code: string | null; expiresAt: number | null } | { state: "refused"; message: string };
+export type EnrollState =
+  | { state: "enrolled" }
+  | { state: "pending"; code: string | null; expiresAt: number | null }
+  | { state: "refused"; message: string; /** Nobody refused: the relay (or the sign-in provider) could not be reached. */ offline?: boolean };
+
+const refusal = (err: unknown): EnrollState => ({
+  state: "refused",
+  message: err instanceof Error ? err.message : String(err),
+  ...(isNetworkError(err) ? { offline: true } : {}),
+});
 
 const NO_KEY = "This build cannot hold this phone's key yet (the app core is not linked on this platform), so the phone cannot be added.";
 
 export class DeviceManager {
   private cached: { session: string; expires: number } | null = null;
+  /** Counts accounts on this phone: a session opened for an earlier one is never kept. */
+  private turn = 0;
 
   constructor(
     private readonly relay: RelayClient,
@@ -59,12 +71,24 @@ export class DeviceManager {
     const key = this.signer();
     if (!key) return null;
     try {
-      const s = await this.relay.deviceSession(await this.token(), key, this.now());
-      this.cached = { session: s.session, expires: s.expires_at };
-      return s.session;
+      return await this.open(key);
     } catch {
       return null;
     }
+  }
+
+  private async open(key: DeviceSigner): Promise<string> {
+    const turn = this.turn;
+    const s = await this.relay.deviceSession(await this.token(), key, this.now());
+    if (turn !== this.turn) throw new Error("Signed out.");
+    this.cached = { session: s.session, expires: s.expires_at };
+    return s.session;
+  }
+
+  /** The account leaves this phone: its device session is not the next account's. */
+  reset(): void {
+    this.turn++;
+    this.cached = null;
   }
 
   /** Registers this phone after an interactive sign-in. */
@@ -76,7 +100,7 @@ export class DeviceManager {
       const name = !this.name.trim() || /^this (phone|device)$/i.test(this.name.trim()) ? realDeviceName() : this.name;
       e = await this.relay.registerDevice(await this.token(), key, name, this.platform === "ios" ? "ios" : "android", this.now(), PHONE_CAPABILITIES);
     } catch (err) {
-      return { state: "refused", message: err instanceof Error ? err.message : String(err) };
+      return refusal(err);
     }
     this.cached = null;
     if (e.device.state === "enrolled") return { state: "enrolled" };
@@ -88,12 +112,11 @@ export class DeviceManager {
     const key = this.signer();
     if (!key) return { state: "refused", message: NO_KEY };
     try {
-      const s = await this.relay.deviceSession(await this.token(), key, this.now());
-      this.cached = { session: s.session, expires: s.expires_at };
+      await this.open(key);
       return { state: "enrolled" };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return /pending|not enrolled|approve/i.test(message) ? { state: "pending", code: null, expiresAt: null } : { state: "refused", message };
+      return /pending|not enrolled|approve/i.test(message) ? { state: "pending", code: null, expiresAt: null } : refusal(err);
     }
   }
 }

@@ -34,6 +34,14 @@ async fn fake(vms: &[(&str, &str, &str)]) -> (cua_vmm::lume::LumeRuntime, Arc<Mu
     (fake_lume::runtime(url), state)
 }
 
+/// What an earlier start on Apple's NAT left for `target`.
+fn earlier_start() {
+    let dir = fake_lume::temp_home().join("lume-root").join("target");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ports.json"), "[]").unwrap();
+    fake_lume::own("target");
+}
+
 fn runs(st: &FakeLume) -> usize {
     st.calls
         .iter()
@@ -63,6 +71,7 @@ async fn a_third_macos_vm_is_refused_before_it_boots() {
 
 #[tokio::test]
 async fn linux_vms_and_stopped_macos_vms_do_not_count() {
+    earlier_start();
     let (rt, state) = fake(&[
         ("a", "macOS", "running"),
         ("l", "linux", "running"),
@@ -86,6 +95,7 @@ async fn linux_vms_and_stopped_macos_vms_do_not_count() {
 /// stop. The error still says the limit, in plain words.
 #[tokio::test]
 async fn a_boot_refused_for_the_limit_by_vms_lume_does_not_list_says_so() {
+    earlier_start();
     let mut st = FakeLume {
         boot_fails: true,
         ..Default::default()

@@ -21,7 +21,7 @@
 //! - **Origin.** Only agent input draws an agent cursor. Input a trusted host
 //!   relays for a human (a Cua Spaces viewer clicking through a media
 //!   stream) is marked [`InputOrigin::Human`] with the private
-//!   [`INPUT_ORIGIN_ARG`]; its session never draws the overlay, because the
+//!   [`InputOrigin`]; its session never draws the overlay, because the
 //!   viewer already sees its own cursor and a second, agent-styled one on
 //!   the guest desktop would misattribute the human's action. Every platform
 //!   overlay checks [`overlay_suppressed`] at its single command entry point,
@@ -31,12 +31,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-
-/// Private (underscore-prefixed, so never caller-forgeable) tool argument a
-/// trusted adapter sets to say who originated the input: `"human"` or
-/// `"agent"`. Public callers' reserved arguments are stripped at every
-/// ingress, so an agent cannot hide its cursor by claiming to be a human.
-pub const INPUT_ORIGIN_ARG: &str = "_input_origin";
 
 /// Who originated a driver session's input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,7 +50,7 @@ impl InputOrigin {
         }
     }
 
-    /// Parse the [`INPUT_ORIGIN_ARG`] value; anything else is `None`.
+    /// Parse the [`InputOrigin`] value; anything else is `None`.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "agent" => Some(Self::Agent),
@@ -123,15 +117,10 @@ pub fn set_explicit_cursor(session: &str, enabled: bool) {
 }
 
 pub fn cursor_session(args: &serde_json::Value) -> Option<&str> {
-    ["session", "_session_id"]
-        .into_iter()
-        .find_map(|k| args.get(k)?.as_str().filter(|s| !s.is_empty()))
+    args.get("session")?.as_str().filter(|s| !s.is_empty())
 }
 
-pub(crate) fn explicit_cursor(args: &serde_json::Value) -> bool {
-    let Some(key) = cursor_session(args) else {
-        return false;
-    };
+pub(crate) fn explicit_for(key: &str) -> bool {
     origins()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -226,10 +215,6 @@ impl AgentCursorVisibility {
     }
 }
 
-/// Canonical refusal code returned when an explicit agent-cursor overlay tool
-/// cannot be serviced because no live overlay renderer is attached.
-pub const OVERLAY_FACILITY_UNAVAILABLE_CODE: &str = "facility_unavailable";
-
 /// Maximum time an explicit cursor-overlay tool waits for an in-flight overlay
 /// thread or main-thread event loop startup to finish before reporting
 /// [`OverlayUnavailableReason::RendererNotStarted`].
@@ -265,7 +250,7 @@ pub enum OverlayUnavailableReason {
 }
 
 impl OverlayUnavailableReason {
-    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os_backend::Refusal {
+    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os::Refusal {
         use cua_driver_contract::Platform::{Linux, Macos, Windows};
         use OverlayUnavailableReason::*;
         let (facility, system) = match platform {
@@ -303,11 +288,11 @@ impl OverlayUnavailableReason {
             (InitializationFailed,Windows)=>"the Windows overlay thread could not initialize its layered window or render timer",
             (InitializationFailed | UnsupportedCompositor,Macos)=>"the macOS overlay renderer failed to initialize",
         };
-        cursor_overlay_unavailable(
-            facility,
-            self,
-            format!("{system} agent cursor overlay is unavailable: {detail}"),
+        crate::os::Refusal::new(
+            crate::os::RefusalCode::FacilityUnavailable,
+            format!("{system} agent cursor overlay is unavailable ({facility}): {detail}"),
         )
+        .reason(self.as_str())
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -442,26 +427,6 @@ impl OverlayHostTracker {
             }
         }
     }
-}
-
-/// Build the canonical structured `facility_unavailable` refusal for an
-/// agent-cursor overlay tool when no live overlay renderer can service it.
-pub fn cursor_overlay_unavailable(
-    facility: &str,
-    reason: OverlayUnavailableReason,
-    message: impl Into<String>,
-) -> crate::os_backend::Refusal {
-    let message = message.into();
-    let fields = serde_json::json!({
-        "status": "refused",
-        "refusal": {
-            "code": OVERLAY_FACILITY_UNAVAILABLE_CODE,
-            "facility": facility,
-            "reason": reason.as_str(),
-            "message": message,
-        }
-    });
-    crate::os_backend::Refusal::reported(message, fields)
 }
 
 #[cfg(test)]
@@ -629,34 +594,22 @@ mod tests {
         let unique: std::collections::HashSet<&str> = reasons.iter().map(|r| r.as_str()).collect();
         assert_eq!(unique.len(), reasons.len());
 
-        let result = cursor_overlay_unavailable(
-            "windows_cursor_overlay",
-            OverlayUnavailableReason::NoDisplay,
-            "no active display",
-        );
-        let structured = result.fields().clone();
+        let refusal =
+            OverlayUnavailableReason::NoDisplay.refusal(cua_driver_contract::Platform::Windows);
+        let result = crate::protocol::ToolResult::from(refusal);
+        let structured = result.structured_content.clone().unwrap();
         assert_eq!(structured["status"], "refused");
-        assert_eq!(
-            structured["refusal"]["code"],
-            OVERLAY_FACILITY_UNAVAILABLE_CODE
-        );
-        assert_eq!(structured["refusal"]["facility"], "windows_cursor_overlay");
-        assert_eq!(structured["refusal"]["reason"], "no_display");
-        assert_eq!(structured["refusal"]["message"], "no active display");
+        assert_eq!(structured["reason"], "no_display");
         assert!(cua_driver_contract::is_refusal_envelope(&structured));
-        let result = crate::protocol::ToolResult::from(result);
         for tool in ["set_agent_cursor", "get_agent_cursor_state"] {
             let wire = serde_json::to_value(&result).unwrap();
             let checked = crate::mcp_result::conforming_tool_result(tool, wire);
             assert_eq!(checked["isError"], true);
             assert_eq!(
                 checked["structuredContent"]["refusal"]["code"],
-                OVERLAY_FACILITY_UNAVAILABLE_CODE
+                "facility_unavailable"
             );
-            assert_eq!(
-                checked["structuredContent"]["refusal"]["reason"],
-                "no_display"
-            );
+            assert_eq!(checked["structuredContent"]["reason"], "no_display");
         }
     }
 }

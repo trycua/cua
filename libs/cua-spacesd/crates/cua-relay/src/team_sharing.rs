@@ -11,7 +11,8 @@
 //!   `POST /internal/v1/share-check` ([`OrgAccess::share_check`]);
 //! - each time a shared person connects (same call, cached 60 s, fail closed
 //!   for a person never asked about while the API is down);
-//! - on start and daily, [`sweep`] sends every computer's shares to
+//! - on start, daily and after a membership push ([`spawn`]), [`sweep`]
+//!   sends every computer's shares to
 //!   `POST /internal/v1/share-sweep`, removes the people it names from
 //!   `allow` and `viewers` and cuts their open sessions. A repeat finds
 //!   nobody left to remove.
@@ -19,6 +20,7 @@
 //! Switched on with `CUA_RELAY_TEAM_ONLY_SHARING`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -29,6 +31,9 @@ use crate::directory::{MachinePatch, MachineRecord};
 use crate::oidc::Identity;
 use crate::org_access::OrgAccess;
 use crate::server::Relay;
+
+/// Wait before another try after a clean-up that failed.
+const SWEEP_RETRY: Duration = Duration::from_secs(30);
 
 /// What one clean-up run did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -111,15 +116,28 @@ pub async fn sweep(relay: &Relay) -> Result<SweepReport, String> {
     }
     let mut touched = Vec::new();
     for (id, who) in &remove {
-        match relay.directory.remove_shares(id, who).await {
-            Ok(Some(record)) => {
+        let clean = async {
+            // Nothing to clean, and no audit log to write to, once the owner
+            // is erased.
+            if relay.machine_record(id).is_none() {
+                return Ok(None);
+            }
+            let changed = relay.directory.remove_shares(id, who).await?;
+            if let Some(record) = &changed {
+                audit_sweep(relay, record, who);
+            }
+            Ok(changed)
+        };
+        match relay.erasures.run(clean).await.unwrap_or(Ok(None)) {
+            Ok(Some(_)) => {
                 report.removed += who.len();
                 touched.push(id.clone());
                 tracing::info!(machine = %id, people = who.len(), "outside shares removed (team-only sharing)");
-                audit_sweep(relay, &record, who);
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!(machine = %id, error = %e, "share sweep: could not save"),
+            Err::<_, crate::directory::DirectoryError>(e) => {
+                tracing::warn!(machine = %id, error = %e, "share sweep: could not save")
+            }
         }
     }
     if !touched.is_empty() {
@@ -129,8 +147,11 @@ pub async fn sweep(relay: &Relay) -> Result<SweepReport, String> {
     Ok(report)
 }
 
-/// Runs [`sweep`] once now and then every `sweep_every`, until the process
-/// ends. Does nothing unless team-only sharing is on and an API is set.
+/// Runs [`sweep`] once now, then every `sweep_every` and as soon as a
+/// membership push comes in (pushes during a run share the next one), until
+/// the process ends. One that failed is tried again after [`SWEEP_RETRY`]:
+/// until it succeeds, someone who left the team keeps the sessions they have
+/// open. Does nothing unless team-only sharing is on and an API is set.
 pub fn spawn(relay: &Relay) {
     let org: &OrgAccess = &relay.org;
     if !org.team_only_sharing() || !org.has_api() {
@@ -138,15 +159,21 @@ pub fn spawn(relay: &Relay) {
     }
     let relay = relay.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(relay.org.sweep_every());
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let every = relay.org.sweep_every();
         loop {
-            interval.tick().await;
-            match sweep(&relay).await {
+            let wait = match sweep(&relay).await {
                 Ok(r) => {
-                    tracing::info!(checked = r.checked, removed = r.removed, "share sweep done")
+                    tracing::info!(checked = r.checked, removed = r.removed, "share sweep done");
+                    every
                 }
-                Err(e) => tracing::warn!(error = %e, "share sweep failed; nobody removed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "share sweep failed; nobody removed");
+                    every.min(SWEEP_RETRY)
+                }
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = relay.org.memberships_changed() => {}
             }
         }
     });

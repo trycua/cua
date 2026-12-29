@@ -161,23 +161,20 @@ async fn same_named_item_on_chain(
 /// collapse is what the snapshot used. Trusted Screen extents (GTK3, Qt, GTK
 /// 4.6) were stored unchanged, so `screen_extents_collapsed` stays false and
 /// the inset is not removed from a point that never had it added.
+#[cfg(test)]
 fn window_coords_for_hit(
     screen: (i32, i32),
     client_origin: (i32, i32),
     gtk_inset: Option<(i32, i32)>,
     screen_extents_collapsed: bool,
 ) -> (i32, i32) {
-    let (mut x, mut y) = (
-        screen.0.saturating_sub(client_origin.0),
-        screen.1.saturating_sub(client_origin.1),
-    );
-    if screen_extents_collapsed {
-        if let Some((left, top)) = gtk_inset {
-            x = x.saturating_sub(left);
-            y = y.saturating_sub(top);
-        }
-    }
-    (x, y)
+    resolve_x11_hit_window_coords(
+        screen,
+        client_origin,
+        gtk_inset,
+        screen_extents_collapsed,
+        None,
+    )
 }
 
 /// `true` when this element's `GetExtents(Screen)` is the GTK4 `(0, 0)`
@@ -219,11 +216,15 @@ pub fn point_ownership(
     if crate::wayland::is_wayland() {
         return PointOwnership::Unknown;
     }
-    let Some(client_origin) = x11_window_origin(xid) else {
+    // Read on this blocking thread. The async hit-test below only consumes it.
+    let Some(X11WindowGeometry {
+        geometry: x11_window,
+        extents: gtk_extents,
+    }) = x11_window_geometry_and_gtk_extents(xid)
+    else {
         return PointOwnership::Unknown;
     };
-    // Read on this blocking thread. The async hit-test below only consumes it.
-    let gtk_inset = gtk_frame_extents(xid);
+    let client_origin = (x11_window.0, x11_window.1);
     let display = x11_display_size();
     let observed_raw = raw_ref(observed);
     let result: Result<PointOwnership> = bounded_for(
@@ -244,10 +245,25 @@ pub fn point_ownership(
             // GTK is not a frame-coordinate toolkit, so the VCL rebase below is
             // a no-op there and the CSD inverse above it does not disturb VCL
             // (LibreOffice has no `_GTK_FRAME_EXTENTS`).
-            let collapsed = gtk_inset.is_some()
+            let collapsed = gtk_extents.is_some()
                 && gtk_screen_extents_collapsed(conn, &observed_raw, display).await;
-            let (win_x, win_y) =
-                window_coords_for_hit((sx, sy), client_origin, gtk_inset, collapsed);
+            let resolved = match (gtk_extents, scoped.and_then(|ordinal| seeds.get(ordinal))) {
+                (Some(extents), Some(seed)) => match call(accessible_for(conn, seed)).await {
+                    Some(Ok(frame)) => {
+                        resolve_x11_frame_offset(&frame, x11_window, extents, display).await
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let gtk_inset = gtk_extents.map(|e| e.clamped_inset(x11_window.2, x11_window.3));
+            let (win_x, win_y) = resolve_x11_hit_window_coords(
+                (sx, sy),
+                client_origin,
+                gtk_inset,
+                collapsed,
+                resolved,
+            );
             let (hit_x, hit_y) = match scoped {
                 Some(ordinal) => {
                     let frame_origin = decoration_frame_origin(conn, &app, &seeds[ordinal]).await;

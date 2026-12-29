@@ -13,22 +13,17 @@ enum GatewayNetwork {
     }
 
     /// A file-handle attachment on a datagram socket bound beside `socket`
-    /// (`lume-<pid>.sock`) and connected to it, after the vfkit greeting
+    /// (`localSocketPath`) and connected to it, after the vfkit greeting
     /// the gateway learns its peer from.
     static func attachment(socket path: String) throws -> VZFileHandleNetworkDeviceAttachment {
-        let local = (path as NSString).deletingLastPathComponent + "/lume-\(getpid()).sock"
-        unlink(local)
         let fd = Darwin.socket(AF_UNIX, SOCK_DGRAM, 0)
         guard fd >= 0 else { throw Failure(description: "gateway network: socket: \(errno)") }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var local: String?
         do {
-            var la = try unixAddress(local)
             var ra = try unixAddress(path)
-            let bound = withUnsafePointer(to: &la) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-                }
-            }
-            guard bound == 0 else { throw Failure(description: "gateway network: bind \(local): \(errno)") }
+            local = try bindLocalSocket(
+                fd, directory: (path as NSString).deletingLastPathComponent)
             let connected = withUnsafePointer(to: &ra) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -48,11 +43,73 @@ enum GatewayNetwork {
             }
         } catch {
             close(fd)
-            unlink(local)
+            if let local { unlink(local) }
             throw error
         }
         return VZFileHandleNetworkDeviceAttachment(
             fileHandle: FileHandle(fileDescriptor: fd, closeOnDealloc: true))
+    }
+
+    /// The most sockets one process binds in one directory.
+    private static let maxLocalSockets = 256
+    private static let bindLock = NSLock()
+
+    /// The name of this process's `index`th socket in `directory`. VMs of
+    /// one process whose gateways share a folder each need their own: the
+    /// gateway answers a VM at this path.
+    static func localSocketPath(directory: String, index: Int) -> String {
+        directory + "/lume-\(getpid())" + (index == 0 ? "" : "-\(index)") + ".sock"
+    }
+
+    /// Binds `fd` to the first of this process's names in `directory` that no
+    /// live socket has, and returns it. A name left behind by a stopped VM
+    /// (or a dead process with the same pid) is taken over, so names stay
+    /// short and files do not pile up.
+    static func bindLocalSocket(_ fd: Int32, directory: String) throws -> String {
+        // Checking a name and taking it over must not interleave with
+        // another VM of this process doing the same.
+        bindLock.lock()
+        defer { bindLock.unlock() }
+        for index in 0..<maxLocalSockets {
+            let path = localSocketPath(directory: directory, index: index)
+            var address = try unixAddress(path)
+            var error = bindUnix(fd, &address)
+            if error == EADDRINUSE {
+                guard try !isLiveSocket(path) else { continue }
+                unlink(path)
+                error = bindUnix(fd, &address)
+            }
+            guard error == 0 else {
+                throw Failure(description: "gateway network: bind \(path): \(error)")
+            }
+            return path
+        }
+        throw Failure(description: "gateway network: too many sockets in \(directory)")
+    }
+
+    /// `bind`, returning 0 or the error number.
+    private static func bindUnix(_ fd: Int32, _ address: inout sockaddr_un) -> Int32 {
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return bound == 0 ? 0 : errno
+    }
+
+    /// Whether an open socket is bound to `path`. Connecting a datagram
+    /// socket sends nothing; it is refused when only the file is left.
+    private static func isLiveSocket(_ path: String) throws -> Bool {
+        let probe = Darwin.socket(AF_UNIX, SOCK_DGRAM, 0)
+        guard probe >= 0 else { throw Failure(description: "gateway network: socket: \(errno)") }
+        defer { close(probe) }
+        var address = try unixAddress(path)
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(probe, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return connected == 0 || (errno != ECONNREFUSED && errno != ENOENT)
     }
 
     /// The address the gateway's DHCP leased to `mac` and the guest uses,

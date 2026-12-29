@@ -400,7 +400,7 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   run_test protected-permission-prompt-socket "${test_runner[@]}" test -p cua-driver \
     --test permission_prompt_authorization_test -- --test-threads=1
   run_test protected-host-self-launch "${test_runner[@]}" test -p platform-macos \
-    --lib launch_app::tests -- --test-threads=1
+    --lib os::launch::tests -- --test-threads=1
   run_test sdk-runtime-contract "${test_runner[@]}" test -p cua-driver-sdk --lib -- --test-threads=1
   run_test sdk-runtime-configuration "${test_runner[@]}" test -p cua-driver-sdk \
     --test runtime_configuration -- --test-threads=1
@@ -424,6 +424,9 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
     --nocapture --test-threads=1
   run_test web-set-value-numeric-text "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
     --ignored --exact web_set_value_keeps_numeric_text_exact \
+    --nocapture --test-threads=1
+  run_test chromium-date-segments "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
+    --ignored --exact chromium_date_segments_take_focus_and_typed_text \
     --nocapture --test-threads=1
 fi
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then

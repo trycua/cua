@@ -96,7 +96,7 @@ class Cua:
         self.binary = binary
         self.home = home
         self.env = dict(os.environ, CUA_HOME=home, DO_NOT_TRACK="1", CUA_TELEMETRY="0")
-        self.root = os.path.join(home, "job-cache", "repos")
+        self.root = os.path.join(home, "repo-cache")
 
     def __call__(self, *args, timeout=1800) -> subprocess.CompletedProcess:
         return run([self.binary, *args], env=self.env, timeout=timeout)

@@ -116,6 +116,42 @@ describe.skipIf(!posix)("the supervisor", () => {
     expect(await new DaemonSupervisor(path.join(scratch, "missing"), scratch, () => false, {}).start()).toMatch(/could not run/);
   });
 
+  it("answers with the reason when the start itself throws", async () => {
+    // Node throws, instead of sending `error`, for some executables (here: a path no system takes).
+    const s = new DaemonSupervisor("/x/\0cua", scratch, () => false, {});
+    expect(await s.start()).toMatch(/could not run/);
+  });
+
+  it("keeps bringing the daemon back after a try that threw", async () => {
+    vi.useFakeTimers();
+    // On the unfixed code the loop's rejection has no handler: kept from failing the run, the count says it.
+    const unhandled = () => {};
+    process.on("unhandledRejection", unhandled);
+    try {
+      let reconnects = 0;
+      const lines: string[] = [];
+      const s = new DaemonSupervisor("/x/cua", scratch, () => false, { CUA_HOME: scratch });
+      const stop = s.supervise({
+        intervalMs: 10,
+        isUp: async () => reconnects > 1,
+        start: async () => null,
+        restarted: async () => {
+          if (++reconnects === 1) throw new Error("no connection");
+        },
+        daemonPid: async () => null,
+        report: () => {},
+        log: (l) => lines.push(l),
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      stop();
+      expect(reconnects).toBe(2);
+      expect(lines).toEqual([expect.stringContaining("no connection")]);
+    } finally {
+      process.off("unhandledRejection", unhandled);
+      vi.useRealTimers();
+    }
+  });
+
   it("asks the core's rule whether a daemon is this app's", async () => {
     const seen: [string | null, string][] = [];
     const s = new DaemonSupervisor("/x/cua", scratch, (exe, bundle) => (seen.push([exe, bundle]), true), {});
@@ -346,6 +382,13 @@ describe("the keychain check", () => {
     expect(parseKeychainCheck('{"state":"denied"}')).toEqual({ kind: "denied" });
     expect(parseKeychainCheck('{"state":"error","items":[{"error":"vault damaged"}]}')).toEqual({ kind: "failed", why: "vault damaged" });
     expect(parseKeychainCheck("")).toEqual({ kind: "failed", why: "no answer" });
+  });
+
+  it.skipIf(!posix)("reads the answer to its end, also what comes after cua exited", async () => {
+    const bin = path.join(scratch, "cua-keychain-late");
+    writeFileSync(bin, `#!/bin/sh\n(sleep 0.2; echo '{"state":"locked"}') &\n`);
+    chmodSync(bin, 0o755);
+    expect(await new BundledCuaKeychain(bin, { PATH: process.env.PATH }).check(false)).toEqual({ kind: "needsAccess", locked: true });
   });
 
   it.skipIf(!posix)("runs the bundled cua quietly, and only the clicked check may prompt", async () => {

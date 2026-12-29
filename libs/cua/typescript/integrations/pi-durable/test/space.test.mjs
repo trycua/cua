@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto"
 import { after, before, test } from "node:test"
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context"
 import { SpacesExecutionEnv, StaleEpochError, WorkspaceSnapshots, advanceEpoch, getExecRecord } from "../dist/index.js"
-import { sh } from "../dist/spacesd.js"
+import { probe, sh } from "../dist/spacesd.js"
 import { connectSpace, SPACE_URL } from "./space.mjs"
 
 const skip = SPACE_URL ? false : "set CUA_PI_SPACESD_URL"
@@ -21,14 +21,14 @@ before(async () => {
   if (skip) return
   spacesd = await connectSpace()
   cwd = `/tmp/pi-space-${randomUUID()}`
-  assert.equal((await sh(spacesd, `mkdir -p ${cwd}`)).code, 0)
   // Epoch 0 means unfenced: start fenced, as durableSpaces does.
   epoch = (await getExecRecord(spacesd, "probe")).epoch + 1
   await advanceEpoch(spacesd, epoch)
+  assert.equal((await sh(spacesd, `mkdir -p ${cwd}`, { epoch })).code, 0)
 })
 
 after(async () => {
-  if (spacesd) await sh(spacesd, `rm -rf ${cwd}`)
+  if (spacesd) await sh(spacesd, `rm -rf ${cwd}`, { epoch })
 })
 
 function env(extra = {}) {
@@ -49,7 +49,7 @@ test("a command with a request id runs once; a retry replays its outcome", { ski
   assert.deepEqual(first.result, { ok: true, value: { exitCode: 3 } })
   assert.deepEqual(again.result, first.result)
   assert.equal(again.output, "out\n")
-  const runs = await sh(spacesd, `wc -l < ${cwd}/runs.txt`)
+  const runs = await probe(spacesd, `wc -l < ${cwd}/runs.txt`)
   assert.equal(runs.stdout.trim(), "1")
   const { record } = await getExecRecord(spacesd, `${prefix}:0@${epoch}`)
   assert.equal(record.state, "exited")
@@ -67,7 +67,7 @@ test("a retry while the command still runs reattaches instead of starting it aga
   assert.deepEqual(a.result, { ok: true, value: { exitCode: 0 } })
   assert.deepEqual(b.result, a.result)
   assert.match(b.output, /finished/)
-  assert.equal((await sh(spacesd, `wc -l < ${cwd}/attach.txt`)).stdout.trim(), "1")
+  assert.equal((await probe(spacesd, `wc -l < ${cwd}/attach.txt`)).stdout.trim(), "1")
 })
 
 test("advancing the epoch kills fenced commands and refuses the old epoch", { skip }, async () => {
@@ -87,20 +87,20 @@ test("advancing the epoch kills fenced commands and refuses the old epoch", { sk
 test("files go through pi-env and a workspace checkpoint restores them exactly", { skip }, async () => {
   const fs = env()
   const root = `${cwd}/ws`
-  assert.equal((await sh(spacesd, `mkdir -p ${root}`)).code, 0)
+  assert.equal((await sh(spacesd, `mkdir -p ${root}`, { epoch })).code, 0)
   fs.cwd = root
   assert.equal((await fs.writeFile("a.txt", "one\n", context)).ok, true)
   assert.equal((await fs.createDir("sub/deep", { recursive: true }, context)).ok, true)
   assert.equal((await fs.writeFile("sub/deep/b.txt", "two\n", context)).ok, true)
   const spaces = { exists: async () => true, ensure: async () => {}, spacesd: async () => spacesd }
   const snapshots = new WorkspaceSnapshots({ spaces, root, guestDir: `${cwd}/store` })
-  const id = await snapshots.checkpoint("s", `t-${randomUUID()}`)
-  assert.equal(await snapshots.checkpoint("s", id), id, "idempotent by label")
+  const id = await snapshots.checkpoint("s", `t-${randomUUID()}`, { epoch })
+  assert.equal(await snapshots.checkpoint("s", id, { epoch }), id, "idempotent by label")
   assert.equal((await fs.writeFile("a.txt", "changed\n", context)).ok, true)
   assert.equal((await fs.remove("sub", { recursive: true }, context)).ok, true)
   assert.equal((await fs.writeFile("new.txt", "x", context)).ok, true)
   await fs.close()
-  await snapshots.restore("s", id)
+  await snapshots.restore("s", id, { epoch })
   const after = env()
   after.cwd = root
   assert.equal((await after.readTextFile("a.txt", context)).value, "one\n")

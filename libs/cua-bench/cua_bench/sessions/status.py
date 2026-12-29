@@ -2,36 +2,40 @@
 
 The runner records ``status`` (queued, starting, running, completed, failed,
 cancelled) and ``reward`` in ``runs.json`` and writes ``result.json`` next to
-the variant's ``run.log``. A variant left ``running`` by a process that no
-longer exists is reported from its ``result.json``, or as ``failed``.
+the variant's ``run.log``. A variant that a process which no longer exists
+left ``starting`` or ``running`` is reported from its ``result.json``, or as
+``failed``; one that it left ``queued`` never ran and is ``failed``.
 """
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
+
+from . import process
+from .process import State
 
 FINAL = ("completed", "failed", "cancelled", "stopped")
 
 
-def _pid_alive(pid: Any) -> bool:
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
+def _alive(session: Dict[str, Any], processes: Dict[Path, Tuple[State, Any]]) -> bool:
+    """Whether the process running ``session`` is, or may be, still there.
+
+    A pid alone proves nothing (the OS reuses it), so this asks the run's
+    process record; see :mod:`cua_bench.sessions.process`.
+    """
+    if not session.get("output_dir"):
         return False
-    if pid <= 0:
+    run_dir = Path(session["output_dir"]).parent
+    if run_dir not in processes:
+        processes[run_dir] = process.check(run_dir)
+    state, recorded = processes[run_dir]
+    if state not in (State.RUNNING, State.UNVERIFIED):
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    # A later run in the same --output-dir has another process.
+    pid = session.get("pid")
+    return recorded is None or pid is None or pid == recorded.pid
 
 
 def read_result(session: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -44,13 +48,20 @@ def read_result(session: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
 
-def session_status(session: Dict[str, Any]) -> Dict[str, Any]:
-    """``{"status": ..., "reward": ...}`` for a runs.json entry."""
+def session_status(
+    session: Dict[str, Any], processes: Optional[Dict[Path, Tuple[State, Any]]] = None
+) -> Dict[str, Any]:
+    """``{"status": ..., "reward": ...}`` for a runs.json entry.
+
+    Pass one ``processes`` dict for many sessions to look each run's process up once.
+    """
     status = session.get("status") or "unknown"
     reward = session.get("reward")
-    if status in ("starting", "running"):
-        if not _pid_alive(session.get("pid")):
-            result = read_result(session)
+    processes = {} if processes is None else processes
+    if status in ("starting", "running") or (status == "queued" and session.get("output_dir")):
+        if not _alive(session, processes):
+            # A queued variant never started, so a result there is not its own.
+            result = None if status == "queued" else read_result(session)
             if result is not None:
                 status = result.get("status") or "failed"
                 reward = result.get("reward", reward)

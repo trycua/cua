@@ -20,7 +20,7 @@ use std::sync::Arc;
 use clap::Subcommand;
 use cua_sdk::{Cua, CuaError, SpaceNetworkInfo};
 
-use crate::util::line;
+use crate::util::{boxed, line};
 
 /// `cua network`.
 #[derive(Subcommand, Debug, Clone)]
@@ -291,8 +291,8 @@ pub async fn run_hotspot(
             system_proxy,
             bypass,
         } => {
-            let s = spaces.space(space.clone()).await?;
-            let st = s.start_hotspot(Some(system_proxy), Some(bypass)).await?;
+            let s = boxed(|| spaces.space(space.clone())).await?;
+            let st = boxed(|| s.start_hotspot(Some(system_proxy), Some(bypass))).await?;
             if json {
                 line(out, hotspot_json(&st).to_string());
             } else {
@@ -311,8 +311,8 @@ pub async fn run_hotspot(
             }
         }
         HotspotCmd::Stop { space } => {
-            let s = spaces.space(space.clone()).await?;
-            let stopped = s.stop_hotspot().await?;
+            let s = boxed(|| spaces.space(space.clone())).await?;
+            let stopped = boxed(|| s.stop_hotspot()).await?;
             if json {
                 line(out, serde_json::json!({ "stopped": stopped }).to_string());
             } else if stopped.is_empty() {
@@ -322,8 +322,8 @@ pub async fn run_hotspot(
             }
         }
         HotspotCmd::Status { space } => {
-            let s = spaces.space(space.clone()).await?;
-            let all = s.hotspot_status().await?;
+            let s = boxed(|| spaces.space(space.clone())).await?;
+            let all = boxed(|| s.hotspot_status()).await?;
             if json {
                 line(
                     out,
@@ -456,6 +456,7 @@ pub(crate) fn reason_words(reason: &str) -> &'static str {
         "platform:daemon" => "Cua on this computer",
         "platform:other-tree" => "a Space in another tree",
         "tree:tcp-only" => "its tree over UDP (VM Spaces of a tree talk over TCP only)",
+        "platform:flow-limit" => "one connection too many (it has as many open as it may)",
         "platform:loopback" | "default:host-loopback" => "this computer's localhost",
         "default:host" | "default:host-address" => "this computer",
         "default:lan" => "your local network",

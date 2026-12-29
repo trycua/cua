@@ -97,8 +97,8 @@ struct Args {
         default_value_t = cua_relay::mux::MAX_STREAMS as u32
     )]
     max_streams_per_machine: u32,
-    /// yamux's own per-computer-connection stream cap (S7); must satisfy
-    /// machine-window-bytes >= this * 256 KiB.
+    /// yamux's own per-computer-connection stream cap (S7), of which clients
+    /// get at most 15/16; must satisfy machine-window-bytes >= this * 256 KiB.
     #[arg(
         long,
         env = "CUA_RELAY_MACHINE_MAX_STREAMS",

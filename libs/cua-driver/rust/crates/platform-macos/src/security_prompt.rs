@@ -20,32 +20,9 @@
 //! (`unrestricted` mode lifts the refusal).
 
 use cua_driver_core::{
-    os_backend::Refusal,
+    os::Refusal,
     security_prompt::{self, AlertContent, PromptInput, PromptOwner},
 };
-
-/// Input refused because it would reach a security or consent prompt. HID
-/// primitives return it as their error; [`tool_result`] turns it back into
-/// the refusal.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{owner} is showing a system security or consent prompt there; nothing was sent")]
-pub struct PromptProtected {
-    pub owner: String,
-}
-
-impl PromptProtected {
-    pub fn result(&self) -> Refusal {
-        security_prompt::refusal(&self.owner)
-    }
-}
-
-/// The refusal carried by a primitive's error, if that is why it failed.
-pub fn refusal(error: &anyhow::Error) -> Option<Refusal> {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<PromptProtected>())
-        .map(PromptProtected::result)
-}
 
 /// Refuse input addressed to a window or element of `pid` when `pid` draws
 /// prompts. A UserNotificationCenter target is refused whenever one of its
@@ -56,7 +33,7 @@ pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), Refusal> {
     }
     #[cfg(test)]
     if let Some(shown) = fixture::shown().filter(|shown| shown.owned_by(pid)) {
-        return Err(shown.refusal().result());
+        return Err(shown.refusal());
     }
     let owner = Owner::of(pid);
     let protected = match owner.kind {
@@ -67,7 +44,7 @@ pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), Refusal> {
             .any(|window| window.pid == pid && is_consent_window(pid, window.window_id)),
     };
     match protected {
-        true => Err(owner.refusal().result()),
+        true => Err(owner.refusal()),
         false => Ok(()),
     }
 }
@@ -76,7 +53,7 @@ pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), Refusal> {
 /// prompt's window covers it. Every on-screen prompt window counts, on any
 /// layer and in any order: prompts float above app windows, and a
 /// transparent overlay in front of one must not hide it.
-pub fn refuse_point(input: PromptInput, x: f64, y: f64) -> Result<(), PromptProtected> {
+pub fn refuse_point(input: PromptInput, x: f64, y: f64) -> Result<(), Refusal> {
     refuse_points(input, &[(x, y)])
 }
 
@@ -88,7 +65,7 @@ pub(crate) fn refuse_point_in(
     input: PromptInput,
     x: f64,
     y: f64,
-) -> Result<(), PromptProtected> {
+) -> Result<(), Refusal> {
     if input == PromptInput::Allow {
         return Ok(());
     }
@@ -106,7 +83,7 @@ pub(crate) fn refuse_point_in(
 /// fresh all-layer on-screen window snapshot (for multi-point gestures such as
 /// foreground drags). Points are checked in order so an earlier point's
 /// refusal takes precedence.
-pub fn refuse_points(input: PromptInput, points: &[(f64, f64)]) -> Result<(), PromptProtected> {
+pub fn refuse_points(input: PromptInput, points: &[(f64, f64)]) -> Result<(), Refusal> {
     if input == PromptInput::Allow || points.is_empty() {
         return Ok(());
     }
@@ -130,7 +107,7 @@ fn refuse_points_with(
     capture: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
     owner_of: impl FnMut(i32) -> Owner,
     is_consent: impl FnMut(i32, u32) -> bool,
-) -> Result<(), PromptProtected> {
+) -> Result<(), Refusal> {
     if points.is_empty() {
         return Ok(());
     }
@@ -143,7 +120,7 @@ fn refuse_points_in_with(
     windows: &[crate::windows::WindowDescription],
     mut owner_of: impl FnMut(i32) -> Owner,
     mut is_consent: impl FnMut(i32, u32) -> bool,
-) -> Result<(), PromptProtected> {
+) -> Result<(), Refusal> {
     if points.is_empty() {
         return Ok(());
     }
@@ -174,7 +151,7 @@ fn refuse_points_in_with(
 /// queue delivers keys to it. A prompt such as SecurityAgent's password
 /// sheet takes the front when it appears. UserNotificationCenter is refused
 /// only while it shows a consent alert.
-pub fn refuse_frontmost_keys(input: PromptInput) -> Result<(), PromptProtected> {
+pub fn refuse_frontmost_keys(input: PromptInput) -> Result<(), Refusal> {
     if input == PromptInput::Allow {
         return Ok(());
     }
@@ -185,7 +162,7 @@ pub fn refuse_frontmost_keys(input: PromptInput) -> Result<(), PromptProtected> 
     let Some(pid) = crate::apps::frontmost_pid_fresh() else {
         return Ok(());
     };
-    refuse_pid(input, pid).map_err(|_| Owner::of(pid).refusal())
+    refuse_pid(input, pid)
 }
 
 struct Owner {
@@ -203,10 +180,8 @@ impl Owner {
         }
     }
 
-    fn refusal(&self) -> PromptProtected {
-        PromptProtected {
-            owner: self.name.clone(),
-        }
+    fn refusal(&self) -> Refusal {
+        security_prompt::refusal(&self.name)
     }
 }
 
@@ -392,7 +367,7 @@ fn button_labels(path: &str, key_prefixes: &[&str]) -> Vec<String> {
 /// without a window server or a real prompt.
 #[cfg(test)]
 pub(crate) mod fixture {
-    use super::PromptProtected;
+    use super::{security_prompt, Refusal};
     use std::cell::Cell;
 
     /// The prompt's screen rectangle `(x, y, width, height)` and the pid
@@ -427,10 +402,8 @@ pub(crate) mod fixture {
             x >= left && x < left + width && y >= top && y < top + height
         }
 
-        pub(super) fn refusal(self) -> PromptProtected {
-            PromptProtected {
-                owner: "SecurityAgent".to_owned(),
-            }
+        pub(super) fn refusal(self) -> Refusal {
+            security_prompt::refusal("SecurityAgent")
         }
     }
 
@@ -512,7 +485,7 @@ mod tests {
                 b.y + b.height / 2.0,
             )
             .err()
-            .map(|refusal| refusal.owner);
+            .map(|refusal| refusal.to_string());
             if consent.is_none() || consent.as_ref().is_some_and(|(_, consent)| *consent) {
                 assert!(
                     refused.is_some(),
@@ -538,22 +511,6 @@ mod tests {
         );
         assert!(merge_label_tables(vec![tcc, Vec::new()]).is_empty());
         assert!(merge_label_tables(vec![Vec::new(), network]).is_empty());
-    }
-
-    #[test]
-    fn a_refused_primitive_error_maps_back_to_the_refusal() {
-        let error = anyhow::Error::new(PromptProtected {
-            owner: "SecurityAgent".to_owned(),
-        })
-        .context("desktop click failed");
-        let result = refusal(&error).expect("the refusal survives context");
-        let structured = result.fields();
-        assert_eq!(
-            structured["refusal"]["code"],
-            security_prompt::SECURITY_PROMPT_PROTECTED
-        );
-        assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
-        assert!(refusal(&anyhow::anyhow!("other failure")).is_none());
     }
 
     #[test]
@@ -645,7 +602,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(captures, 1);
-        assert_eq!(err.owner, "SecurityAgent");
+        assert!(err.to_string().contains("SecurityAgent"), "{err}");
 
         // Earlier point's refusal takes precedence over a later point's refusal.
         let err = refuse_points_with(
@@ -660,7 +617,7 @@ mod tests {
             |_, _| false,
         )
         .unwrap_err();
-        assert_eq!(err.owner, "SecurityAgent");
+        assert!(err.to_string().contains("SecurityAgent"), "{err}");
 
         // ConsentAlertsOnly checks is_consent per window.
         let err = refuse_points_with(
@@ -675,7 +632,7 @@ mod tests {
             |pid, wid| pid == 40 && wid == 5,
         )
         .unwrap_err();
-        assert_eq!(err.owner, "UserNotificationCenter");
+        assert!(err.to_string().contains("UserNotificationCenter"), "{err}");
     }
 
     #[test]
@@ -713,7 +670,7 @@ mod tests {
             |_, _| false,
         )
         .unwrap_err();
-        assert_eq!(err.owner, "SecurityAgent");
+        assert!(err.to_string().contains("SecurityAgent"), "{err}");
         assert!(
             refuse_points_in_with(&[(150.0, 50.0)], &[prompt_win], owner, |_, _| false).is_ok()
         );
@@ -721,12 +678,8 @@ mod tests {
         // Fixture prompt on the current thread is enforced by refuse_point_in,
         // while PromptInput::Allow bypasses it.
         let _guard = fixture::PromptShown::over((10.0, 10.0, 50.0, 50.0));
-        assert_eq!(
-            refuse_point_in(&[], PromptInput::Refuse, 25.0, 25.0)
-                .unwrap_err()
-                .owner,
-            "SecurityAgent"
-        );
+        let refused = refuse_point_in(&[], PromptInput::Refuse, 25.0, 25.0).unwrap_err();
+        assert!(refused.to_string().contains("SecurityAgent"), "{refused}");
         assert!(refuse_point_in(&[], PromptInput::Refuse, 90.0, 90.0).is_ok());
         assert!(refuse_point_in(&[], PromptInput::Allow, 25.0, 25.0).is_ok());
     }

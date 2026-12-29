@@ -5,6 +5,7 @@ import * as Notifications from "expo-notifications";
 import { useRouter } from "expo-router";
 import { useEffect, useRef } from "react";
 
+import type { Backend } from "../data/types";
 import { useApp } from "../state/app";
 import { useBackend, useForeground, useSpaceList } from "../state/backend";
 import { usePrefs } from "../state/prefs";
@@ -25,8 +26,18 @@ export function useNotifier(): void {
   const { deviceId } = useApp();
   const needsYouOn = usePrefs((p) => p.notifyNeedsYou);
   const doneOn = usePrefs((p) => p.notifyDone);
-  const seen = useRef<Set<string> | null>(null);
+  const seen = useRef(new Set<string>());
+  /** The Spaces that waited on the reader when the first list came, until each was read once: what they hold is not news. */
+  const old = useRef<Set<string> | null>(null);
   const foreground = useForeground();
+  /** The backend on screen now, null once this is gone: an alert is never posted for an account that left. */
+  const current = useRef<Backend | null>(backend);
+  useEffect(() => {
+    current.current = backend;
+    return () => {
+      current.current = null;
+    };
+  }, [backend]);
 
   useEffect(() => {
     setUpNotifications().catch(() => {});
@@ -46,23 +57,30 @@ export function useNotifier(): void {
 
   useEffect(() => {
     if (!list || !needsYouOn) return;
+    const waiting = list.spaces.filter((x) => x.tone === "you").map((x) => x.id);
+    // The alert about a Space with no entry of its own to name: once the Space stops waiting, the next time is news again.
+    for (const key of [...seen.current]) if (key.endsWith("#") && !waiting.includes(key.slice(0, -1))) seen.current.delete(key);
     // Only entries that appear after the app has the first list notify: opening the app is not news.
-    const first = seen.current === null;
-    seen.current ??= new Set();
+    old.current = new Set(old.current ? waiting.filter((id) => old.current!.has(id)) : waiting);
+    const quiet = new Set(old.current);
     (async () => {
       const needs = new Map<string, { seq: number; kind: "approval" | "question"; text: string }[]>();
-      for (const s of list.spaces.filter((x) => x.tone === "you")) {
-        const ms = await backend.members(s.id).catch(() => []);
+      for (const id of waiting) {
+        // Agents that could not be read are not agents that need nothing: the next list asks again.
+        const ms = await backend.members(id).catch(() => null);
+        if (!ms) continue;
         needs.set(
-          s.id,
+          id,
           ms.flatMap((m) => (m.needsYou ?? []).map((n) => ({ seq: n.seq, kind: n.kind, text: n.text }))),
         );
       }
       for (const n of needsYouIn(list, needs)) {
-        if (seen.current!.has(n.key)) continue;
-        seen.current!.add(n.key);
-        if (!first && (await permissionState()) === "granted") await postNeedsYou(n).catch(() => {});
+        if (seen.current.has(n.key)) continue;
+        seen.current.add(n.key);
+        if (quiet.has(n.payload.spaceId)) continue;
+        if ((await permissionState()) === "granted" && current.current === backend) await postNeedsYou(n).catch(() => {});
       }
+      for (const id of needs.keys()) old.current?.delete(id);
     })();
   }, [list, needsYouOn, backend]);
 
@@ -82,19 +100,36 @@ export function useNotifier(): void {
       }
       router.push(route.link as never);
     };
-    const sub = Notifications.addNotificationResponseReceivedListener(open);
+    const sub = Notifications.addNotificationResponseReceivedListener((r) => {
+      const key = keyOf(r);
+      const answer = r.actionIdentifier === ACTION_ALLOW || r.actionIdentifier === ACTION_DENY;
+      // The system may hand over the tap that opened the app twice, here and as the last response.
+      if (replayed.has(key) || (answer && handled.has(key))) return;
+      handled.add(key);
+      open(r);
+    });
+    let alive = true;
     // The app was closed and a tap on a push opened it: that tap is the last response.
     void Notifications.getLastNotificationResponseAsync?.()
       ?.then((r) => {
-        if (r && !handledCold.has(r.notification.request.identifier)) {
-          handledCold.add(r.notification.request.identifier);
-          open(r);
-        }
+        if (!alive || !r || handled.has(keyOf(r))) return;
+        handled.add(keyOf(r));
+        replayed.add(keyOf(r));
+        open(r);
       })
       .catch(() => {});
-    return () => sub.remove();
+    return () => {
+      alive = false;
+      sub.remove();
+    };
   }, [backend, router, outbox]);
 }
 
-/** A cold-start response is routed once per notification, however many times the screen mounts. */
-const handledCold = new Set<string>();
+const keyOf = (r: Notifications.NotificationResponse) => `${r.notification.request.identifier}:${r.actionIdentifier}`;
+/**
+ * What was tapped and acted on in this launch. The system keeps the last response and gives it again each time it is
+ * asked, so without this an Allow would be answered again when the screen mounts again, for whoever is signed in then.
+ */
+const handled = new Set<string>();
+/** The ones of those that came as the last response. */
+const replayed = new Set<string>();

@@ -460,6 +460,30 @@ pub struct Me<'a> {
     pub secret: &'a PoolSecret,
 }
 
+/// `bundle` wrapped by `me` to `m`.
+fn wrap_to(bundle: &Bundle, me: &Me<'_>, m: &Member) -> Result<Wrap, SealError> {
+    let sender_pk = Kem::sk_to_pk(&me.secret.sk);
+    let mode = hpke::OpModeS::Auth((me.secret.sk.clone(), sender_pk));
+    let pk = public_key(&m.pool_key)?;
+    let info = wrap_info(&bundle.account, bundle.generation, &m.device, me.device);
+    let (enc, ct) = hpke::single_shot_seal::<WrapAead, Kdf, Kem, _>(
+        &mode,
+        &pk,
+        &info,
+        &bundle.to_wire(),
+        b"",
+        &mut rand::rng(),
+    )
+    .map_err(|e| SealError::Malformed(format!("wrapping: {e}")))?;
+    Ok(Wrap {
+        device: m.device.clone(),
+        key: m.pool_key.clone(),
+        from: me.device.to_string(),
+        enc: b64().encode(enc.to_bytes()),
+        ct: b64().encode(ct),
+    })
+}
+
 impl Keyring {
     /// A keyring of `bundle` wrapped to every one of `members` (by `me`,
     /// which must be one of them).
@@ -479,33 +503,32 @@ impl Keyring {
         me: &Me<'_>,
         members: &[Member],
     ) -> Result<(), SealError> {
-        let sender_pk = Kem::sk_to_pk(&me.secret.sk);
-        let mode = hpke::OpModeS::Auth((me.secret.sk.clone(), sender_pk));
-        let plain = bundle.to_wire();
         for m in members {
-            if self.has(&m.device, &m.pool_key) {
-                continue;
+            if !self.has(&m.device, &m.pool_key) {
+                self.wraps.push(wrap_to(bundle, me, m)?);
             }
-            let pk = public_key(&m.pool_key)?;
-            let info = wrap_info(&bundle.account, bundle.generation, &m.device, me.device);
-            let (enc, ct) = hpke::single_shot_seal::<WrapAead, Kdf, Kem, _>(
-                &mode,
-                &pk,
-                &info,
-                &plain,
-                b"",
-                &mut rand::rng(),
-            )
-            .map_err(|e| SealError::Malformed(format!("wrapping: {e}")))?;
-            self.wraps.push(Wrap {
-                device: m.device.clone(),
-                key: m.pool_key.clone(),
-                from: me.device.to_string(),
-                enc: b64().encode(enc.to_bytes()),
-                ct: b64().encode(ct),
-            });
         }
         Ok(())
+    }
+
+    /// Adds a wrap of `bundle` made by `me` for `me` itself (`member`),
+    /// next to the one another device made: it opens whoever leaves.
+    pub fn add_own(
+        &mut self,
+        bundle: &Bundle,
+        me: &Me<'_>,
+        member: &Member,
+    ) -> Result<(), SealError> {
+        self.wraps.push(wrap_to(bundle, me, member)?);
+        Ok(())
+    }
+
+    /// Whether `me` has a wrap it made itself.
+    pub fn has_own(&self, me: &Me<'_>) -> bool {
+        let mine = me.secret.public();
+        self.wraps
+            .iter()
+            .any(|w| w.device == me.device && w.key == mine && w.from == me.device)
     }
 
     /// Whether `device` has a wrap for `pool_key`.
@@ -526,7 +549,8 @@ impl Keyring {
     }
 
     /// Opens this device's wrap: the bundle, checked to come from one of
-    /// `members` (verified) and to be of `account`.
+    /// `members` (verified) and to be of `account`. With several, one whose
+    /// maker is still a member.
     pub fn open(
         &self,
         account: &str,
@@ -534,15 +558,20 @@ impl Keyring {
         members: &[Member],
     ) -> Result<Bundle, SealError> {
         let mine = me.secret.public();
-        let w = self
+        let mut mine = self
             .wraps
             .iter()
-            .find(|w| w.device == me.device && w.key == mine)
-            .ok_or(SealError::NotShared)?;
-        let sender = members
-            .iter()
-            .find(|m| m.device == w.from && m.verify(account))
-            .ok_or_else(|| SealError::UnknownSender(w.from.clone()))?;
+            .filter(|w| w.device == me.device && w.key == mine)
+            .peekable();
+        let first = *mine.peek().ok_or(SealError::NotShared)?;
+        let (w, sender) = mine
+            .find_map(|w| {
+                members
+                    .iter()
+                    .find(|m| m.device == w.from && m.verify(account))
+                    .map(|m| (w, m))
+            })
+            .ok_or_else(|| SealError::UnknownSender(first.from.clone()))?;
         let spk = public_key(&sender.pool_key)?;
         let enc_raw = b64()
             .decode(&w.enc)

@@ -332,6 +332,7 @@ async fn verified(
         additions,
         deletions,
         commits,
+        shown: None,
     };
     let limits = PushLimits {
         max_bytes: BUNDLE_MAX_BYTES,
@@ -434,7 +435,7 @@ pub(crate) fn changes_script(repo: Option<&str>, base: Option<&str>) -> String {
          git -c core.quotepath=false diff --no-ext-diff --no-textconv --name-status -M \"$base\" -- | head -n 1000 | awk '{{print \"NAM\\t\" $0}}'; \
          git -c core.quotepath=false diff --no-ext-diff --no-textconv --name-only --diff-filter=d \"$base\" -- | head -n {FILES_MAX} | while IFS= read -r f; do \
            [ -f \"$f\" ] && printf 'SZ\\t%s\\t%s\\n' \"$f\" \"$(wc -c < \"$f\" | tr -d ' ')\"; done; \
-         git ls-files --others --exclude-standard | head -n {FILES_MAX} | while IFS= read -r f; do \
+         git -c core.quotepath=false ls-files --others --exclude-standard | head -n {FILES_MAX} | while IFS= read -r f; do \
            [ -f \"$f\" ] || continue; s=$(wc -c < \"$f\" | tr -d ' '); \
            if [ \"$s\" -gt 0 ] && ! grep -Iq . \"$f\" 2>/dev/null; then printf 'UNB\\t%s\\t%s\\n' \"$f\" \"$s\"; \
            else printf 'UNT\\t%s\\t%s\\t%s\\n' \"$f\" \"$(wc -l < \"$f\" | tr -d ' ')\" \"$s\"; fi; done",
@@ -629,7 +630,8 @@ pub(crate) async fn file_diff(
 }
 
 /// The shell script that prints one file's unified diff against the base,
-/// cut at [`DIFF_MAX`] plus a byte (to know it was cut).
+/// cut at [`DIFF_MAX`] plus a byte (to know it was cut). The path is that
+/// file's name, never one of git's patterns (`:(exclude)x`, `*.rs`).
 pub(crate) fn diff_script(
     repo: Option<&str>,
     base: Option<&str>,
@@ -641,8 +643,8 @@ pub(crate) fn diff_script(
     let oldq = old_path.map(sh_quote).unwrap_or_default();
     format!(
         "{}{TOP}{HEAD}{}f={q}; \
-         if git ls-files --error-unmatch -- \"$f\" >/dev/null 2>&1 || [ ! -e \"$f\" ]; then \
-           git -c core.quotepath=false diff --no-ext-diff --no-textconv -M -U{context} \"$base\" -- \"$f\" {oldq}; \
+         if git --literal-pathspecs ls-files --error-unmatch -- \"$f\" >/dev/null 2>&1 || [ ! -e \"$f\" ]; then \
+           git -c core.quotepath=false --literal-pathspecs diff --no-ext-diff --no-textconv -M -U{context} \"$base\" -- \"$f\" {oldq}; \
          else git -c core.quotepath=false diff --no-index --no-ext-diff --no-textconv -U{context} -- /dev/null \"$f\"; fi | head -c {}",
         enter(repo),
         base_of(base),
@@ -1133,6 +1135,59 @@ mod tests {
         assert!(gone.contains("ERR no such file"), "{gone}");
     }
 
+    /// A file named like one of git's patterns shows its own diff: git would
+    /// read `:(exclude)x` as "everything but x".
+    #[tokio::test]
+    async fn a_file_named_like_a_pattern_shows_its_own_diff() {
+        let (home, dir) = repo();
+        let odd = ":(exclude)a.txt";
+        let accent = "caf\u{e9}.txt";
+        std::fs::write(dir.join(odd), "hidden\n").unwrap();
+        std::fs::write(dir.join(accent), "ole\n").unwrap();
+        // Untracked, a name that is not ASCII is listed as it is.
+        let v = parse_changes(&sh(&changes_script(Some("app"), None), home.path()));
+        let listed = |v: &Value, p: &str| {
+            v["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["path"] == p)
+        };
+        assert!(listed(&v, accent) && listed(&v, odd), "{v}");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "third"]);
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        let base = git(&dir, &["rev-parse", "HEAD~1"]);
+        let d = sh(
+            &diff_script(Some("app"), Some(&base), odd, None, 3),
+            home.path(),
+        );
+        assert!(d.contains("+hidden") && !d.contains("+ole"), "{d}");
+        // The checked copy reads names the same way.
+        let bundle = home.path().join("p.bundle");
+        git(
+            &dir,
+            &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+        );
+        let binding = Binding {
+            head: head.clone(),
+            base: base.clone(),
+            files: 2,
+            additions: 2,
+            deletions: 0,
+            commits: 1,
+            shown: None,
+        };
+        let v = ht::verify_bundle_ref(&bundle, &binding, &PushLimits::default(), "HEAD")
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap();
+        let one = v.git(&["diff", &base, &head, "--", odd]).await.unwrap();
+        assert!(one.contains("+hidden") && !one.contains("+ole"), "{one}");
+        let names = v.git(&["diff", "--name-only", &base, &head]).await.unwrap();
+        assert!(names.lines().any(|n| n == accent), "{names}");
+    }
+
     /// What `file_preview` does with a script's output, without a Space.
     fn script_text_preview(path: &str, out: &str) -> Value {
         let size: u64 = out
@@ -1191,6 +1246,7 @@ mod tests {
             additions,
             deletions,
             commits,
+            shown: None,
         };
         let limits = PushLimits::default();
         let v = ht::verify_bundle_ref(&bundle, &binding, &limits, "refs/cua/phone-diff-t")

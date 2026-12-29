@@ -17,7 +17,11 @@
 #   verify-golden.sh [path/to/golden-required.txt]
 set -u
 
-MANIFEST="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/golden-required.txt}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_verify.sh
+. "$HERE/_verify.sh" || { echo "!! missing $HERE/_verify.sh" >&2; exit 2; }
+
+MANIFEST="${1:-$HERE/golden-required.txt}"
 [ -f "$MANIFEST" ] || { echo "!! missing manifest: $MANIFEST" >&2; exit 2; }
 
 missing=0
@@ -46,14 +50,16 @@ while IFS= read -r line; do
 done < "$MANIFEST"
 
 # Beyond mere existence: the two things whose absence is silent and fatal.
-# A driver bundle signed ad-hoc does NOT hold the seeded TCC grants, so the
-# image would boot, look fine, and prompt on every clone.
-for app in /Applications/CuaDriverLocal.app "/Applications/Cua Spacesd.app"; do
+# A driver bundle without Cua's Developer ID signature does NOT hold the seeded
+# TCC grants, so the image would boot, look fine, and prompt on every clone.
+for entry in "/Applications/CuaDriverLocal.app|$CUA_DRIVER_BUNDLE_ID" \
+             "/Applications/Cua Spacesd.app|$CUA_SPACESD_BUNDLE_ID"; do
+  app="${entry%|*}"
   if [ -d "$app" ]; then
-    if codesign -dv --verbose=2 "$app" 2>&1 | grep -q "TeamIdentifier="; then
-      printf '    ok      %s is certificate-backed\n' "$app"
+    if verify_cua_app "$app" "${entry#*|}"; then
+      printf '    ok      %s is signed by Cua\n' "$app"
     else
-      printf '\033[1;31m    MISSING certificate-backed signature on %s (ad-hoc signatures do not hold seeded TCC grants)\033[0m\n' "$app"
+      printf '\033[1;31m    MISSING Cua Developer ID signature on %s\033[0m\n' "$app"
       missing=$((missing + 1))
     fi
   fi

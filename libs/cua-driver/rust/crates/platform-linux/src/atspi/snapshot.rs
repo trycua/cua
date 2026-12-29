@@ -11,7 +11,7 @@
 //! frame the snapshot reported). Re-walking large trees (LibreOffice, GIMP,
 //! Nautilus) was the multi-second stall behind every element-index click.
 //!
-//! The free functions in `atspi` (perform_action, get_element_bounds,
+//! The free functions in `atspi` (perform_action,
 //! perform_action_at_point_in, ...) have only a pid and a window, so
 //! [`cached_element`] and [`hit_test`] read the newest snapshot of the window
 //! instead of threading the tool state through every input path.
@@ -46,6 +46,15 @@ pub struct CachedElement {
     pub in_web_content: bool,
     /// Screen-space frame `(x, y, w, h)` when the snapshot resolved one.
     pub bounds: Option<(i32, i32, u32, u32)>,
+}
+
+impl CachedElement {
+    /// The D-Bus object the snapshot saw here.
+    pub fn object(&self) -> anyhow::Result<&ObjectRef> {
+        self.object_ref.as_ref().ok_or_else(|| {
+            super::native::CachedElementGone("observed element has no D-Bus address".into()).into()
+        })
+    }
 }
 
 /// The elements of one read in index order: the numbers a point hit or an index
@@ -132,6 +141,7 @@ impl Elements {
 pub struct AtspiSnapshot(Elements);
 
 impl AtspiSnapshot {
+    #[cfg(test)]
     pub fn from_nodes(nodes: &[AtspiNode]) -> Self {
         Self::from_nodes_with_bounds(nodes, &[])
     }
@@ -199,7 +209,7 @@ impl Elements {
 /// [`hit_test`] can find.
 #[cfg(test)]
 pub(crate) fn registered_store(runtime: &str) -> std::sync::Arc<Observations<AtspiSnapshot>> {
-    cua_driver_core::tool::with_runtime_scope(runtime.into(), || {
+    cua_driver_core::wire::with_runtime_scope(runtime.into(), || {
         let store = std::sync::Arc::new(Observations::new());
         cua_driver_core::observations::register_runtime_store(&store);
         store

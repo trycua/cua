@@ -1472,3 +1472,23 @@ async fn azure_without_the_identity_needs_a_person_again() {
     );
     assert!(w.store.connection("azure").unwrap().is_none());
 }
+
+/// A delete that ended after the VM: asked again, it deletes the interface
+/// and the address that were left (the address is billed on its own).
+#[tokio::test]
+async fn an_azure_delete_that_ended_half_way_is_finished_by_the_next() {
+    let f = fake_azure(3600).await;
+    let az = f.azure(Arc::new(FakeIssuer::default()), None);
+    let conn = azure_conn();
+    let made = az
+        .provision(&conn, &spec("owner-1", "cua-space-1"))
+        .await
+        .unwrap();
+    f.z.lock()
+        .unwrap()
+        .resources
+        .retain(|k, _| !k.contains("/virtualmachines/"));
+    az.delete(&conn, &made[0], "owner-1").await.unwrap();
+    let left: Vec<String> = f.z.lock().unwrap().resources.keys().cloned().collect();
+    assert!(left.iter().all(|k| !k.contains("cua-space-1")), "{left:?}");
+}

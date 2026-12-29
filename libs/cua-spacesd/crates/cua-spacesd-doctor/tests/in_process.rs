@@ -210,3 +210,94 @@ async fn diagnose_without_a_doctor_is_a_clear_precondition_failure() {
     );
     assert!(error.to_string().contains("no doctor linked"), "{error}");
 }
+
+/// A cua-driver registry with nothing in it: enough for the server to report
+/// the driver's features.
+#[cfg(unix)]
+struct NoTools;
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl cua_driver_core::server::ToolProvider for NoTools {
+    async fn tools_list(&self) -> serde_json::Value {
+        serde_json::json!({ "tools": [] })
+    }
+
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(serde_json::json!({ "tools": [] }))
+    }
+
+    async fn invoke_tool(
+        &self,
+        name: &str,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("no tool {name}"))
+    }
+}
+
+/// `doctor --strict` with each image's own claims, against a server that
+/// reports the driver: no supported feature is unclaimed, whether or not the
+/// guest can open sealed calls. It runs the server instead of a list of
+/// features, so a new one cannot be forgotten here.
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_finds_every_reported_feature_in_the_image_claims() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    for can_seal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let machine_id = dir.path().join("machine-id");
+        if can_seal {
+            std::fs::write(&machine_id, "0e499f8038b24ee29a5185340af7be5e\n").unwrap();
+        } else {
+            // Unreadable as a file: the guest does not know who it is.
+            std::fs::create_dir(&machine_id).unwrap();
+        }
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.path().join("data"),
+            teleport_home: Some(dir.path().join("home")),
+            machine_id_files: vec![machine_id],
+            media_quic_port: 0,
+            ..ServerConfig::default()
+        };
+        let ctx = ServerContext::new(config, Some(TOKEN.into()));
+        let server = ServerBuilder::new(ctx).tools(Arc::new(NoTools)).build();
+        let addr = cua_spacesd_server::spawn_local(server).await.unwrap();
+        for image in ["linux", "omarchy", "macos", "bench/web", "bench/osworld"] {
+            let path = root.join("libs/images").join(image).join("image.json");
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            // The feature claims only: cua-image-manifest rewrites the rest.
+            let mut manifest = serde_json::json!({ "schema_version": 1, "name": image });
+            for key in [
+                "features_required",
+                "features_optional",
+                "features_not_applicable",
+            ] {
+                if let Some(list) = doc["claims"].get(key) {
+                    manifest[key] = list.clone();
+                }
+            }
+            let options = cua_spacesd_doctor::Options {
+                strict: true,
+                only: vec!["capabilities".into()],
+                expect_manifest: Some(manifest.to_string().into_bytes()),
+                ..Default::default()
+            };
+            let url = format!("http://{addr}");
+            let report =
+                cua_spacesd_doctor::diagnose(&url, Some(TOKEN.into()), options, None).await;
+            let unclaimed = check(&report, "capabilities.unclaimed");
+            assert_eq!(
+                unclaimed.status,
+                Status::Pass,
+                "{image}: {}",
+                unclaimed.message
+            );
+            let sealed = check(&report, "capabilities.optional.driver.sealed_call");
+            let want = if can_seal { Status::Pass } else { Status::Skip };
+            assert_eq!(sealed.status, want, "{image}: {}", sealed.message);
+        }
+    }
+}

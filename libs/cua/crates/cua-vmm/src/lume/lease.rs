@@ -110,16 +110,21 @@ pub fn lease_ip(leases: &[Lease], mac: &str, now: u64) -> Option<String> {
 }
 
 /// The IP of a live lease for host `name` that is not in `before` (a
-/// snapshot taken before the VM started), newest first.
+/// snapshot taken before the VM started), newest first. A guest picks the
+/// host name it asks with, so a lease that carries a MAC other than the VM's
+/// (`mac`) is another guest's, whatever it calls itself.
 pub fn fresh_lease_by_name(
     leases: &[Lease],
     before: &[Lease],
     name: &str,
+    mac: Option<&str>,
     now: u64,
 ) -> Option<String> {
+    let own = mac.and_then(normalize_mac);
     leases
         .iter()
         .filter(|l| l.name.as_deref() == Some(name) && l.expires > now && !before.contains(l))
+        .filter(|l| own.is_none() || l.mac.is_none() || l.mac == own)
         .max_by_key(|l| l.expires)
         .map(|l| l.ip.clone())
 }
@@ -155,7 +160,7 @@ pub async fn lookup(
     if let Some(ip) = mac.and_then(|m| lease_ip(&leases, m, now)) {
         return Some((ip, "dhcpd_leases (mac)"));
     }
-    if let Some(ip) = fresh_lease_by_name(&leases, before, name, now) {
+    if let Some(ip) = fresh_lease_by_name(&leases, before, name, mac, now) {
         return Some((ip, "dhcpd_leases (hostname)"));
     }
     let mac = mac?;
@@ -343,12 +348,35 @@ mod tests {
         assert_eq!(now[0].mac, None, "DUID leases carry no MAC");
         assert_eq!(lease_ip(&now, "e2:2d:52:04:4e:bb", 0), None);
         assert_eq!(
-            fresh_lease_by_name(&now, &before, "vm1", 0x6ab30000).as_deref(),
+            fresh_lease_by_name(&now, &before, "vm1", None, 0x6ab30000).as_deref(),
             Some("192.168.64.28")
         );
         // Only the stale lease: nothing (the VM has not asked yet).
-        assert_eq!(fresh_lease_by_name(&before, &before, "vm1", 0), None);
-        assert_eq!(fresh_lease_by_name(&now, &before, "vm2", 0), None);
+        assert_eq!(fresh_lease_by_name(&before, &before, "vm1", None, 0), None);
+        assert_eq!(fresh_lease_by_name(&now, &before, "vm2", None, 0), None);
+    }
+
+    /// A guest asks for a lease under any name it likes. One that asks under
+    /// another VM's must not get that VM's connections, and the token sent
+    /// with them.
+    #[tokio::test]
+    async fn a_guest_that_takes_another_vms_name_is_not_that_vm() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("leases");
+        let lease = |mac: &str, ip: &str| {
+            format!(
+                "{{\n\tname=vm1\n\tip_address={ip}\n\thw_address={mac}\n\tlease=0x7fffffff\n}}\n"
+            )
+        };
+        let other = lease("1,e6:6f:de:87:e5:c2", "192.0.2.66");
+        std::fs::write(&file, &other).unwrap();
+        let mac = Some("02:00:00:00:be:ef");
+        assert_eq!(lookup(mac, "vm1", &[], &file).await, None);
+        // One that names no MAC (a DUID) is still found by its name.
+        let own = lease("ff,f1:f5:dd:7f:0:2:0:0:ab:11:b7:8e", "192.0.2.28");
+        std::fs::write(&file, other + &own).unwrap();
+        let found = lookup(mac, "vm1", &[], &file).await.unwrap();
+        assert_eq!(found.0, "192.0.2.28");
     }
 
     #[test]

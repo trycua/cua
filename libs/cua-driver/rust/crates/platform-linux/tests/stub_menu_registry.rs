@@ -5,7 +5,7 @@
 
 #[test]
 fn registry_constructs_portable_menu_stub() {
-    let registry = platform_linux::tools::build_registry();
+    let registry = platform_linux::registry::build_registry();
     let definition = registry.get_def("invoke_menu").expect("menu stub exists");
     let contract = cua_driver_contract::tool_contract("invoke_menu").unwrap();
     assert_eq!(

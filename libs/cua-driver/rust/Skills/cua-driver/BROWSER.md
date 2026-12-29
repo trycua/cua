@@ -4,10 +4,13 @@ Use this guide for page content in Chromium-family browsers and Electron when pa
 
 ## Default MCP
 
+**Known issue in 0.88.0:** the packed `browser` tool cannot attach to a visible browser or start an isolated one. Both fail with `Browser targets require a named session` ([#11093](https://github.com/trycua/cua/issues/11093)). If you see that error, do not retry: use `computer`, or the full registry (`cua-driver mcp --legacy-mcp` or the CLI) with a named session.
+
 Check `browser.cdp` in `apps({})` for the intended app's front window:
 
 - `grant_required` or `unavailable`: select the PID with `apps({"select":PID})` and use `computer`. Standard mode needs a runtime grant for an existing profile: either run `cua-driver grant existing-profile` interactively (no restart, optionally scoped with `--browser` and `--ttl`) or start the driver with `--grant existing-profile`. Bounded mode needs a matching approved manifest.
-- `endpoint_required` or `attached`: call `browser({})` to read the selected or frontmost supported browser. If remote debugging is off, only the user can turn it on at `chrome://inspect/#remote-debugging`; use `computer` until then. `browser` never launches an isolated browser.
+- `endpoint_required` or `attached`: on a fresh connection, call `browser({})` to read the selected or frontmost supported browser without launching one. If remote debugging is off, only the user can turn it on at `chrome://inspect/#remote-debugging`; use `computer` until then.
+- For a driver-owned browser, explicitly call `browser({"profile":"isolated"})` for a throwaway profile or `browser({"profile":"isolated:work"})` for a named, reusable profile. The host must allow the launch and any applicable manifest must cover the requested profile and tools.
 
 Pass exactly one selector (`{"pid":844}` or exact `{"app":"Google Chrome"}`) to select and act in one call; use `pid` when several processes share a name. That process also becomes the selection for `computer`. With host permission, the driver can focus the window for the DevTools prompt; if window order is ambiguous, bring the intended window forward with permission.
 

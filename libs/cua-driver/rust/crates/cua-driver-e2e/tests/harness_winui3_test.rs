@@ -32,8 +32,11 @@ use cua_driver_testkit::e2e::{
 };
 use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
-use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
+use cua_driver_testkit::{harness_app, spawn_in_job, Driver, McpDriver};
 
+#[path = "support/pixels.rs"]
+mod pixels;
+use pixels::{pixel_frame, window_bounds};
 #[path = "support/foreground_text_oracle.rs"]
 mod foreground_text_oracle;
 use foreground_text_oracle::{ascii_escape, normalize_line_endings, stable_text};
@@ -140,79 +143,6 @@ fn run_background_case(
             Observation::delivered_with_fixture_state(passed)
         },
     );
-}
-
-fn window_bounds(driver: &mut McpDriver, pid: u32, wid: u64) -> (f64, f64, f64, f64) {
-    let response = driver.call("list_windows", serde_json::json!({ "pid": pid as i64 }));
-    let window = response.structured()["windows"]
-        .as_array()
-        .and_then(|windows| {
-            windows
-                .iter()
-                .find(|window| window["window_id"].as_u64() == Some(wid))
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "WinUI3 window {wid} is missing from list_windows: {}",
-                response.text()
-            )
-        });
-    let bounds = &window["bounds"];
-    let field = |name: &str| {
-        bounds[name]
-            .as_f64()
-            .unwrap_or_else(|| panic!("WinUI3 window bounds need {name}: {bounds}"))
-    };
-    (field("x"), field("y"), field("width"), field("height"))
-}
-
-/// The live frame of `target_id` in window-local screenshot pixels, resolved
-/// from the UIA snapshot so fixture layout and DPI scaling cannot move a
-/// coordinate action onto another control.
-fn pixel_frame(
-    state: &ToolResponse,
-    target_id: &str,
-    window: (f64, f64, f64, f64),
-) -> (f64, f64, f64, f64) {
-    let target_index = element_index_by_id(state.text(), target_id)
-        .unwrap_or_else(|| panic!("missing PX target {target_id:?}: {}", state.text()));
-    let target = state.structured()["elements"]
-        .as_array()
-        .expect("PX targeting requires structured elements")
-        .iter()
-        .find(|element| element["element_index"].as_u64() == Some(target_index))
-        .and_then(|element| element["frame"].as_object())
-        .unwrap_or_else(|| panic!("element [{target_index}] has no structured frame"))
-        .clone();
-    let (window_x, window_y, window_w, window_h) = window;
-    let target_w = target["w"].as_f64().unwrap_or(0.0);
-    let target_h = target["h"].as_f64().unwrap_or(0.0);
-    assert!(
-        target_w > 0.0 && target_h > 0.0 && window_w > 0.0 && window_h > 0.0,
-        "WinUI3 PX target and window need positive geometry: target={target:?}, window={window:?}"
-    );
-    let screenshot = |axis: &str| {
-        state.structured()[axis].as_f64().unwrap_or_else(|| {
-            panic!(
-                "PX targeting requires {axis}; screenshot_error: {}",
-                state.structured()["screenshot_error"]
-            )
-        })
-    };
-    let (screenshot_w, screenshot_h) = (
-        screenshot("screenshot_width"),
-        screenshot("screenshot_height"),
-    );
-    let scale_x = screenshot_w / window_w;
-    let scale_y = screenshot_h / window_h;
-    let x = (target["x"].as_f64().unwrap_or(0.0) - window_x) * scale_x;
-    let y = (target["y"].as_f64().unwrap_or(0.0) - window_y) * scale_y;
-    let (width, height) = (target_w * scale_x, target_h * scale_y);
-    assert!(
-        x >= 0.0 && x + width <= screenshot_w && y >= 0.0 && y + height <= screenshot_h,
-        "WinUI3 PX target frame ({x:.1}, {y:.1}, {width:.1}, {height:.1}) is outside the capture ({screenshot_w:.1}x{screenshot_h:.1})"
-    );
-    (x, y, width, height)
 }
 
 #[test]
@@ -784,7 +714,7 @@ fn harness_winui3_radio_select() {
 
 /// Documents cua-driver gap: WinUI3 Slider implements
 /// `RangeValuePattern`, not `ValuePattern`. cua-driver's `set_value` tool
-/// queries `ValuePatternId` specifically (tools/set_value.rs), so it silently
+/// queries `ValuePatternId` specifically (os/value.rs), so it silently
 /// fails on RangeValuePattern-only elements. Real fix: cua-driver should
 /// try RangeValuePattern.SetValue (coercing the string to a double) when
 /// ValuePattern isn't found.
@@ -956,12 +886,6 @@ fn harness_winui3_text_drag_select() {
             "background_unavailable",
             "WinUI3 background drag was not refused: {}",
             refused.text()
-        );
-        assert_eq!(
-            refused.structured()["event_kind"],
-            "mouse_move",
-            "WinUI3 background drag refusal names the wrong event kind: {}",
-            refused.structured()
         );
         assert_eq!(
             stable_text(&state_path, "txt-selectable-selection"),

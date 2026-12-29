@@ -16,6 +16,7 @@ use super::gate::{AimedPoint, InputGate, PointerTarget};
 use super::keyboard_route::{Keyboard, KeyboardVia};
 use crate::capture::DisplayCoverage;
 use crate::input::Request;
+use crate::interaction::{take_focus, GiveBack};
 use crate::routes::{
     allow_generic_foreground, try_routes, Backend, Outcome, FOREGROUND_ROUTES, INPUT_GATES,
     SESSION_OWNERS,
@@ -24,7 +25,9 @@ use crate::x11::WindowInfo;
 use anyhow::{Context, Result};
 use cua_driver_core::desktop_state::foreground::{identity, operation_deadline};
 use cua_driver_core::desktop_state::Window;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
+use cua_driver_core::os::Monitor;
+use cua_driver_core::os::RawCapture;
 use std::time::{Duration, Instant};
 
 /// `(x, y, width, height)` in layout coordinates.
@@ -33,14 +36,13 @@ pub(super) type Bounds = (i32, i32, u32, u32);
 /// Enumerated windows, and a note for the caller when the list is degraded.
 pub(super) type Listing = (Vec<WindowInfo>, Option<String>);
 
-/// The input an adapter runs while it holds focus or an input gate.
+/// The input an adapter runs while it holds an input gate.
 pub(super) type Body<'a> = dyn FnMut(Request<'_>) -> Result<()> + 'a;
 
 /// What a compositor running this session made of a foreground target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Focused {
-    /// The target was focused, and the body ran.
-    Ran,
+    /// The target has the focus, or gets it inside its input gate.
+    Held(Option<GiveBack>),
     /// The compositor runs the session but does not list the target, so no
     /// less specific adapter may guess at it.
     NotListed,
@@ -109,13 +111,8 @@ pub(super) trait WaylandCompositor: Sync {
         Outcome::NotApplicable
     }
 
-    /// Focus `target`, run `body`, and give the prior focus back.
-    fn with_focus(
-        &self,
-        _req: Request<'_>,
-        _target: Window,
-        _body: &mut Body<'_>,
-    ) -> Outcome<Focused> {
+    /// Focus `target` and say how to give the prior focus back.
+    fn focus(&self, _req: Request<'_>, _target: Window) -> Outcome<Focused> {
         if self.detect() {
             Outcome::Done(Focused::NotListed)
         } else {
@@ -127,11 +124,6 @@ pub(super) trait WaylandCompositor: Sync {
     /// A lock surface can take the keyboard without moving window focus.
     fn holds_keyboard(&self, _id: u64) -> Option<bool> {
         Some(true)
-    }
-
-    /// The next step for a refusal this adapter worded.
-    fn refusal_suggestion(&self, _detail: &str) -> Option<&'static str> {
-        None
     }
 
     /// What to change so this compositor offers window-bound input.
@@ -151,22 +143,23 @@ pub(super) trait WaylandCompositor: Sync {
 
     // ── Capture ──────────────────────────────────────────────────────────
 
-    fn capture_window(&self, _id: u64, _pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, _id: u64, _pid: Option<u32>) -> Outcome<RgbaFrame> {
         Outcome::NotApplicable
+    }
+
+    /// [`capture_window`](Self::capture_window) with the window's logical size,
+    /// for an adapter that copies the output pixels of a scaled window.
+    fn capture_window_pixels(&self, id: u64, pid: Option<u32>) -> Outcome<RawCapture> {
+        self.capture_window(id, pid).and_then(RawCapture::whole)
     }
 
     /// Pixels of window `id` scaled down by the compositor to `max_dimension`,
     /// with the window's logical size.
-    fn preview_window(
-        &self,
-        _id: u64,
-        _pid: u32,
-        _max_dimension: u32,
-    ) -> Outcome<(Vec<u8>, u32, u32)> {
+    fn preview_window(&self, _id: u64, _pid: u32, _max_dimension: u32) -> Outcome<RawCapture> {
         Outcome::NotApplicable
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
         Outcome::NotApplicable
     }
 
@@ -199,7 +192,7 @@ pub(super) trait WaylandCompositor: Sync {
         Ok((frame, composite))
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, serde_json::Value)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<Monitor>)> {
         Ok(self.desktop_snapshot()?.frame.screen_report())
     }
 
@@ -385,43 +378,37 @@ pub(super) fn focused_pid(read: impl FnOnce(Instant) -> Result<Option<(u32, u64)
 /// How long a compositor may take to apply and report a focus change.
 pub(super) const FOCUS_CONFIRM_CAP: Duration = Duration::from_millis(500);
 
-/// Run `body` with exact window `target` focused, on the one adapter that
-/// can confirm it, then give the prior focus back. The generic wlroots
-/// protocol may act only when no dedicated adapter runs the session.
-pub(crate) fn with_focus<T>(
-    req: Request<'_>,
-    target: Window,
-    body: impl FnOnce(Request<'_>) -> Result<T>,
-) -> Result<T> {
+/// Focus exact window `target` on the one adapter that can confirm it. The
+/// generic wlroots protocol may act only when no dedicated adapter runs the
+/// session.
+pub(crate) fn focus(req: Request<'_>, target: Window) -> Result<Option<GiveBack>> {
     let mut dedicated = false;
-    run_scoped(body, |body| {
-        let outcome = ask(&FOREGROUND_ROUTES, |compositor| {
-            match compositor.with_focus(req, target, body) {
-                Outcome::Done(Focused::NotListed) => {
-                    dedicated = true;
-                    Outcome::NotApplicable
-                }
-                outcome => outcome,
-            }
-        });
-        let outcome = match outcome {
-            Outcome::NotApplicable if allow_generic_foreground(super::is_wayland(), dedicated) => {
-                ask(&[Backend::Wlr], |wlr| wlr.with_focus(req, target, body))
+    let outcome = ask(&FOREGROUND_ROUTES, |compositor| {
+        match compositor.focus(req, target) {
+            Outcome::Done(Focused::NotListed) => {
+                dedicated = true;
+                Outcome::NotApplicable
             }
             outcome => outcome,
-        };
-        match outcome {
-            Outcome::Done(_) => Ok(()),
-            Outcome::Refused(error) => Err(error),
-            Outcome::NotApplicable => Err(with_registration_hint(
-                format!(
-                    "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {} for pid {}; no global keyboard input was sent",
-                    target.id, target.pid
-                ),
-                registration_hint(),
-            )),
         }
-    })
+    });
+    let outcome = match outcome {
+        Outcome::NotApplicable if allow_generic_foreground(super::is_wayland(), dedicated) => {
+            ask(&[Backend::Wlr], |wlr| wlr.focus(req, target))
+        }
+        outcome => outcome,
+    };
+    match outcome {
+        Outcome::Done(Focused::Held(back)) => Ok(back),
+        Outcome::Refused(error) => Err(error),
+        Outcome::Done(Focused::NotListed) | Outcome::NotApplicable => Err(with_registration_hint(
+            format!(
+                "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {} for pid {}; no global keyboard input was sent",
+                target.id, target.pid
+            ),
+            registration_hint(),
+        )),
+    }
 }
 
 /// Whether window `id` holds the keyboard, as far as the session can say.
@@ -429,45 +416,41 @@ pub(crate) fn holds_keyboard(id: u64) -> Option<bool> {
     owner().map_or(Some(true), |owner| owner.holds_keyboard(id))
 }
 
-/// The foreground transaction of an adapter whose focus is a `(pid, id)` it
+/// [`WaylandCompositor::focus`] for an adapter whose focus is a `(pid, id)` it
 /// can read and set.
-pub(super) fn focus_transaction(
+pub(super) fn focus_pair(
     req: Request<'_>,
     target: Window,
     read: impl FnOnce(Instant) -> Result<Option<(u32, u64)>>,
     focus: fn(u32, u64, Instant) -> Result<()>,
-    body: &mut Body<'_>,
 ) -> Outcome<Focused> {
     let target = (target.pid, target.id);
-    crate::interaction::transaction(
-        req,
-        &mut (),
+    take_focus(
+        (),
         |()| {
             let prior = read(req.deadline(FOCUS_CONFIRM_CAP))?;
             Ok((prior != Some(target)).then_some(prior))
         },
         |(), _| focus(target.0, target.1, req.deadline(FOCUS_CONFIRM_CAP)),
-        body,
-        |(), prior, cleanup| prior.map_or(Ok(()), |(pid, id)| focus(pid, id, cleanup)),
+        move |(), prior, cleanup| prior.map_or(Ok(()), |(pid, id)| focus(pid, id, cleanup)),
     )
-    .map(|()| Focused::Ran)
+    .map(Focused::Held)
     .into()
 }
 
-/// [`focus_transaction`] for a compositor whose IPC lists `windows`.
-pub(super) fn tree_transaction(
+/// [`focus_pair`] for a compositor whose IPC lists `windows`.
+pub(super) fn focus_in_tree(
     req: Request<'_>,
     target: Window,
     windows: &[super::window_tree::Window],
     read: impl FnOnce(Instant) -> Result<Option<(u32, u64)>>,
     focus: fn(u32, u64, Instant) -> Result<()>,
-    body: &mut Body<'_>,
 ) -> Outcome<Focused> {
     let Some(seen) = windows.iter().find(|window| window.id == target.id) else {
         return Outcome::Done(Focused::NotListed);
     };
     match identity(&(target.pid, target.id), Some(&(seen.pid, seen.id))) {
-        Ok(()) => focus_transaction(req, target, read, focus, body),
+        Ok(()) => focus_pair(req, target, read, focus),
         Err(error) => Outcome::Refused(error),
     }
 }
@@ -515,14 +498,6 @@ pub(crate) fn browser_bounds(id: u64) -> Option<[f64; 4]> {
         Outcome::Done(bounds) => Some(bounds.unwrap_or_default()),
         _ => None,
     }
-}
-
-/// The next step for a refusal one of the adapters worded.
-pub(crate) fn refusal_suggestion(detail: &str) -> Option<&'static str> {
-    SESSION_OWNERS
-        .into_iter()
-        .filter_map(Backend::compositor)
-        .find_map(|compositor| compositor.refusal_suggestion(detail))
 }
 
 /// How long the session's own keyboard route may take to type `keys` keys.

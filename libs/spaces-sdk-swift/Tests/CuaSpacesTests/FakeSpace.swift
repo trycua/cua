@@ -664,7 +664,7 @@ actor FakeSpacesBackend: SpacesTransport {
         case "cloud_remove_host":
             return .object(["removed": arguments["names"] ?? .array([]),
                             "failed": .array([.object(["name": "ghost-9", "error": "not found"])])])
-        case "cloud_budget":
+        case "cloud_budget", "cloud_budget_set":
             return .object(["policy": .object(["autoscale": arguments["autoscale"] ?? true,
                                                "max_usd_per_hour": arguments["max_usd_per_hour"] ?? .number(2.0),
                                                "monthly_usd": .number(300.0), "max_new_hosts": 8, "warm": true,

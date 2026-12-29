@@ -59,7 +59,7 @@ impl Registry {
         };
         for a in gone {
             a.listener.abort();
-            let _ = std::fs::remove_file(&a.key_path);
+            remove_key(&a.key_path);
         }
     }
 }
@@ -133,6 +133,16 @@ async fn create(
             "This sandbox's image has no running sshd, so SSH access cannot be offered (use a PTY: process.create_pty_session)",
         );
     }
+    // The endpoint: loopback listener piped to the guest's sshd.
+    let upstream = match d.backend.forward(&r.identity(), &r.cua_name, 22).await {
+        Ok(a) => a,
+        Err(e) => return backend_error(e),
+    };
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     // A one-time key, authorized for the sandbox user.
     let aid = super::api_uuid();
     let dir = d
@@ -177,22 +187,12 @@ async fn create(
     )
     .await;
     if !matches!(&install, Ok(o) if o.success()) {
-        let _ = std::fs::remove_file(&key_path);
+        remove_key(&key_path);
         return error(
             StatusCode::BAD_REQUEST,
             "Authorizing the access key in the sandbox failed",
         );
     }
-    // The endpoint: loopback listener piped to the guest's sshd.
-    let upstream = match d.backend.forward(&r.identity(), &r.cua_name, 22).await {
-        Ok(a) => a,
-        Err(e) => return backend_error(e),
-    };
-    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-        Ok(l) => l,
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut s, _)) = listener.accept().await else {
@@ -211,7 +211,7 @@ async fn create(
     let acc = Access {
         sandbox_id: r.id.clone(),
         key_id: key.id(),
-        expires_ms: now + minutes * 60_000,
+        expires_ms: crate::state::deadline_in(minutes.saturating_mul(60_000)),
         key_path: key_path.clone(),
         pub_line,
         listener: handle,
@@ -225,10 +225,24 @@ async fn create(
     // Expire it.
     let d2 = d.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(minutes.saturating_mul(60))).await;
         end(&d2, &token).await;
     });
     ok_json(out)
+}
+
+/// Takes the line `$1` out of the user's authorized keys.
+const UNAUTHORIZE: &str = r#"f=~/.ssh/authorized_keys
+[ -f "$f" ] || exit 0
+umask 077
+grep -vxF -- "$1" "$f" > "$f.cua"
+# 1: no other line is left.
+[ $? -le 1 ] && mv -- "$f.cua" "$f""#;
+
+/// Removes an access's key pair from the gateway host.
+fn remove_key(private: &std::path::Path) {
+    let _ = std::fs::remove_file(private);
+    let _ = std::fs::remove_file(format!("{}.pub", private.display()));
 }
 
 /// Ends an access: listener closed, key file removed, key unauthorized.
@@ -237,18 +251,21 @@ async fn end(d: &Arc<Daytona>, token: &str) -> bool {
         return false;
     };
     a.listener.abort();
-    let _ = std::fs::remove_file(&a.key_path);
+    remove_key(&a.key_path);
     if let Some(r) = d.store.get(&a.sandbox_id).await
         && let Ok(c) = d.spacesd(&r).await
     {
         let driver = d.drivers.of(&r.id, &c).await;
         let user = d.user_of(&r);
-        let _ = crate::guest::run_as(
-            &c, &driver, &user,
-            "[ -f ~/.ssh/authorized_keys ] && grep -vF -- \"$1\" ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.cua && mv ~/.ssh/authorized_keys.cua ~/.ssh/authorized_keys; true",
-            &[&a.pub_line],
-        )
-        .await;
+        match crate::guest::run_as(&c, &driver, &user, UNAUTHORIZE, &[&a.pub_line]).await {
+            Ok(o) if o.success() => {}
+            Ok(o) => tracing::warn!(
+                "compat: removing an SSH key from {}: {}",
+                r.id,
+                o.stderr_str().trim()
+            ),
+            Err(e) => tracing::warn!("compat: removing an SSH key from {}: {e}", r.id),
+        }
     }
     true
 }
@@ -335,5 +352,28 @@ mod tests {
             "{c}"
         );
         assert!(c.contains("IdentitiesOnly=yes"));
+    }
+
+    #[test]
+    fn a_revoked_key_is_taken_out_even_when_it_is_the_only_one() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let file = ssh.join("authorized_keys");
+        let revoke = || {
+            let s = std::process::Command::new("/bin/sh")
+                .args(["-c", UNAUTHORIZE, "sh", "ssh-ed25519 AAA cua"])
+                .env("HOME", home.path())
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        revoke(); // no file yet
+        std::fs::write(&file, "ssh-ed25519 AAA cua\n").unwrap();
+        revoke();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        std::fs::write(&file, "ssh-rsa mine\nssh-ed25519 AAA cua\n").unwrap();
+        revoke();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ssh-rsa mine\n");
     }
 }

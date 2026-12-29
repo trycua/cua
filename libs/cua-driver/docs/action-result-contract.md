@@ -113,10 +113,30 @@ field nor an edited document proves the file was saved.
 
 ## Recovery hints
 
-A refusal says what was refused and what to do next in its own error text,
-written where the refusal is raised. Read that text first: it is the whole
-answer, on every tool and platform. A stable `code` sits next to it for callers
-that branch on it.
+Every refusal has the same shape on every OS and for every tool:
+
+| Field | Values |
+| --- | --- |
+| `code` | what a client can switch on; also at `refusal.code` |
+| `effect` | `refused`: nothing was sent. `none`: it was tried and did not happen. `unknown`: input went out and may have done its work |
+| `status` | `refused`, or `failed` when `effect` is not `refused` |
+| `refusal.message` | the result text: the code, the cause in the words of the OS, and the way on |
+| `reason` | optional: a slug that tells two causes of one code apart |
+| `pid`, `window_id` | optional: what the call was about |
+| `hint` | optional: one sentence saying what to do next |
+| `warning` | optional: something else the caller must know |
+| `escalation` | optional: `{recommended, reason}`; `foreground`, `px`, `page` or `session` |
+| `window_point`, `screen_point` | the pixel a pointer action resolved to |
+
+The codes of native actions are `invalid_arguments`, `window_not_found`,
+`window_pid_mismatch`, `ambiguous_window_target`, `window_minimized`,
+`stale_element_token`, `element_not_visible`, `element_disabled`,
+`target_occluded`, `app_unresponsive`, `background_unavailable`,
+`background_uipi_blocked`, `foreground_unavailable`, `permission_denied`,
+`security_prompt_protected`, `screen_locked`, `display_asleep`, `user_busy`,
+`set_value_unavailable`, `menu_path_unavailable`, `capture_unavailable`,
+`surface_identity_unproven`, `facility_unavailable` and `operation_failed`.
+Branch on the code and on `effect`, never on the text.
 
 Some producers know more than fits in the text and set optional fields:
 
@@ -125,13 +145,15 @@ Some producers know more than fits in the text and set optional fields:
   forward and is safe to run as is. A browser refusal carries it as
   `refusal.detail.next_call`.
 
-For example, a background write to a covered Chromium window on Windows returns:
+For example, a background drag in a covered Chromium window on Windows returns
+(shortened):
 
 ```json
 {
   "effect": "refused",
-  "code": "background_occluded",
-  "hint": "Uncover the target window, then retry."
+  "code": "target_occluded",
+  "window_id": 197022,
+  "escalation": {"recommended": "foreground", "reason": "..."}
 }
 ```
 
@@ -153,12 +175,11 @@ Window-scoped actions accept a PID without `window_id` only when that process
 has exactly one eligible top-level window. The driver promotes that unique
 match to an exact `(pid, window_id)` target before dispatch. If the PID owns
 multiple eligible windows, the action fails before sending input with
-`code: "ambiguous_window_target"`, `effect: "refused"`, and a `candidates`
-array containing each candidate's `window_id`, title, application name when
-available, and on-screen state. Call `list_windows({pid})`, select the intended
-candidate, and retry with its explicit `window_id`.
+`code: "ambiguous_window_target"` and `effect: "refused"`; its message names
+each candidate's `window_id` and title. Call `list_windows({pid})`, select the
+intended candidate, and retry with its explicit `window_id`.
 
-A PID with no eligible windows fails with `code: "window_target_not_found"`.
+A PID with no eligible windows fails with `code: "window_not_found"`.
 Explicit `window_id` targets and `element_token` targets retain their exact
 resolution semantics; the guard does not replace or reinterpret them.
 

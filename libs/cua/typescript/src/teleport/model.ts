@@ -511,13 +511,28 @@ export function runEventFromCore(j: Json): RunEvent {
   }
 }
 
+/** Projects `SentItem` (`{ source, dest }`) or legacy string entries to guest destination paths. */
+function sentDests(v: unknown): string[] {
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const item of v) {
+    if (typeof item === "string") {
+      out.push(item)
+    } else if (item && typeof item === "object") {
+      const dest = str((item as Json).dest)
+      if (dest !== null) out.push(dest)
+    }
+  }
+  return out
+}
+
 /** A `cua_teleport::ux::RunReport` (serde JSON) as a {@link RunReport}. */
 export function runReportFromCore(j: Json): RunReport {
   const list = (v: unknown) => (Array.isArray(v) ? (v as string[]) : [])
   return {
     appId: String(j.app_id),
     installed: list(j.installed),
-    sent: list(j.sent),
+    sent: sentDests(j.sent),
     imported: list(j.imported),
     skipped: list(j.skipped),
     launched: Boolean(j.launched),

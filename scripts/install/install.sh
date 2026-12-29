@@ -45,7 +45,11 @@
 #   --no-skills         with cua-driver, add only its MCP server to your agents,
 #                       not its skill (by default both are added)
 #   -v, --verbose       print every step (manifest, downloads, signature checks)
-#   --require-signature fail unless a signature (minisign/cosign) verifies
+#   --require-signature fail unless a signature (minisign/cosign) verifies.
+#                       With cosign installed, or a minisign key set, that is
+#                       already so. The macOS app and command-line tools must
+#                       always carry Cua's Apple signature, with or without
+#                       this option.
 #   --dry-run           print what would happen, change nothing
 #   -y, --yes           accept the selection and every prompt (non-interactive)
 #   -h, --help          show this help
@@ -75,7 +79,9 @@ REPO="${CUA_INSTALL_REPO:-trycua/cua}"
 BASE_URL="${CUA_INSTALL_BASE_URL:-https://github.com/$REPO/releases/download}"
 # Rolling release that always carries the newest release-artifacts.json.
 LATEST_TAG="cua-install-latest"
-# Release key for artifact signatures (filled in by the release process).
+# Releases are signed with cosign and publish no minisign signatures, so there
+# is no built-in key. A mirror that signs its own copies sets one; from then on
+# an artifact without a verified signature is refused.
 MINISIGN_PUBKEY="${CUA_INSTALL_MINISIGN_PUBKEY:-}"
 # Only the release workflows may sign, each at its own release tag: the CLI
 # by cd-cua-sdk.yml at refs/tags/cua-sdk-v<version>, the app by
@@ -83,6 +89,11 @@ MINISIGN_PUBKEY="${CUA_INSTALL_MINISIGN_PUBKEY:-}"
 # main (rebuild_tag) is accepted only with a signed claim for its tag
 # (verify_rebuild_claim).
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
+# The Apple team that signs the Cua app and the macOS command-line tools (Cua
+# AI, Inc.). Not configurable.
+APPLE_TEAM="YCK386LBJ7"
+# The macOS Cua Spaces bundle identifier. Not configurable.
+APPLE_BUNDLE_ID="com.trycua.spaces.macos"
 
 want_cli=1
 cli_only=0
@@ -103,6 +114,10 @@ prefix=""
 modify_path=0
 no_modify_path=0
 sig_noted=0
+# Whether the last download, the CLI and the app had a signature verified.
+sig_ok=0
+cli_sig=0
+app_sig=0
 path_hint=""
 verbose=0
 no_tty_noted=0
@@ -117,6 +132,11 @@ dry_run=0
 assume_yes=0
 tmp=""
 mounted=""
+app_staging=""
+prev_app=""
+prev_app_dest=""
+link_staging=""
+file_staging=""
 existing_cua=""
 # What this run installed, for the closing summary.
 did_cli=""
@@ -154,6 +174,22 @@ detach_dmg() {
     hdiutil detach -quiet -force "$1" >/dev/null 2>&1 || true
 }
 
+restore_prev_app() {
+    if [ -n "$prev_app" ] && [ -n "$prev_app_dest" ] &&
+        { [ -e "$prev_app" ] || [ -L "$prev_app" ]; } &&
+        [ ! -e "$prev_app_dest" ] && [ ! -L "$prev_app_dest" ]; then
+        if mv -- "$prev_app" "$prev_app_dest"; then
+            prev_app=""
+            prev_app_dest=""
+        else
+            warn "could not restore $prev_app_dest; previous copy kept at $prev_app"
+            prev_app=""
+            prev_app_dest=""
+            app_staging=""
+        fi
+    fi
+}
+
 cleanup() {
     rc=$?
     if [ "$rc" != 0 ] && [ "$tel_on" = 1 ] && [ "$tel_ended" = 0 ]; then
@@ -164,11 +200,21 @@ cleanup() {
         stty "$tty_saved" </dev/tty 2>/dev/null || true
         tty_saved=""
     fi
+    restore_prev_app
     if [ -n "$mounted" ]; then
         detach_dmg "$mounted"
     fi
+    if [ -n "$app_staging" ]; then
+        rm -rf -- "$app_staging"
+    fi
+    if [ -n "$link_staging" ]; then
+        rm -rf -- "$link_staging"
+    fi
+    if [ -n "$file_staging" ]; then
+        rm -f -- "$file_staging"
+    fi
     if [ -n "$tmp" ] && [ -d "$tmp" ]; then
-        rm -rf "$tmp"
+        rm -rf -- "$tmp"
     fi
 }
 trap cleanup EXIT
@@ -676,6 +722,7 @@ rewrite_desktop_entry() {
     to_app="$3"
     [ -f "$desktop_file" ] && [ ! -L "$desktop_file" ] || return 0
     rw_rc=0
+    file_staging="$(mktemp "${desktop_file%/*}/.cua-desktop.XXXXXX")" || die "cannot create a file in ${desktop_file%/*}"
     CUA_FROM="$from_app" CUA_TO="$to_app" awk '
         BEGIN {
             from = ENVIRON["CUA_FROM"]
@@ -709,12 +756,14 @@ rewrite_desktop_entry() {
             print
         }
         END { exit(changed ? 0 : 2) }
-    ' "$desktop_file" >"$desktop_file.tmp.$$" || rw_rc=$?
+    ' "$desktop_file" >"$file_staging" || rw_rc=$?
     if [ "$rw_rc" -eq 0 ]; then
-        mv -f "$desktop_file.tmp.$$" "$desktop_file"
+        chmod 0644 "$file_staging"
+        mv -f -- "$file_staging" "$desktop_file"
     else
-        rm -f "$desktop_file.tmp.$$"
+        rm -f -- "$file_staging"
     fi
+    file_staging=""
 }
 
 # migrate_appimage BINDIR [DESKTOP_DIR]: move a legacy Linux AppImage at
@@ -930,12 +979,18 @@ detect_platform() {
 }
 
 # check_url URL: HTTPS only. Plain HTTP is allowed only to a loopback host
-# (tests and local mirrors), file:// only for a local manifest.
+# when the manifest itself is unset or loopback HTTP (tests and local
+# mirrors), file:// only for a local manifest.
 check_url() {
     case "$1" in
     *[[:space:]]* | http://*@*) die "refusing a malformed download URL: $1" ;;
     https://*) ;;
-    http://127.0.0.1[:/]* | http://localhost[:/]* | http://\[::1\][:/]*) ;;
+    http://127.0.0.1[:/]* | http://localhost[:/]* | http://\[::1\][:/]*)
+        case "${manifest_url:-}" in
+        "" | http://127.0.0.1[:/]* | http://localhost[:/]* | http://\[::1\][:/]*) ;;
+        *) die "refusing a loopback http:// URL from a remote manifest: $1" ;;
+        esac
+        ;;
     file://*)
         case "${manifest_url:-}" in
         file://*) ;;
@@ -946,12 +1001,53 @@ check_url() {
     esac
 }
 
+# wget_https URL DEST: wget alone follows a redirect from HTTPS to plain HTTP
+# (its --https-only covers recursive downloads only), so each redirect is
+# followed here, and from an https:// URL only to another one. Needs GNU wget:
+# one without --max-redirect fails instead of following on its own.
+wget_https() {
+    at="$1"
+    hops=0
+    while [ "$hops" -le 10 ]; do
+        answer="$(LC_ALL=C wget -S --max-redirect=0 --tries=3 --timeout=60 -O "$2" "$at" 2>&1)" && return 0
+        # Where the last response redirects to, if it is a redirect.
+        next="$(printf '%s\n' "$answer" | tr -d '\r' | awk '
+            $1 ~ /^HTTP\// { code = $2; to = "" }
+            tolower($1) == "location:" { to = $2 }
+            END { if (code ~ /^30[12378]$/) print to }')"
+        case "$next" in
+        //*) next="${at%%:*}:$next" ;;
+        /*)
+            host="${at#*://}"
+            next="${at%%:*}://${host%%/*}$next"
+            ;;
+        esac
+        case "$next" in
+        "") return 1 ;;
+        https://*) ;;
+        *)
+            case "$1|$next" in
+            http://*"|http://"*) ;;
+            *)
+                warn "refusing a redirect to a non-HTTPS URL: $next"
+                return 1
+                ;;
+            esac
+            ;;
+        esac
+        at="$next"
+        hops=$((hops + 1))
+    done
+    warn "too many redirects: $1"
+    return 1
+}
+
 # fetch URL DEST
 fetch() {
     check_url "$1"
     case "$1" in
     file://*)
-        cp "${1#file://}" "$2" || die "could not read $1"
+        cp -- "${1#file://}" "$2" || die "could not read $1"
         return
         ;;
     esac
@@ -963,10 +1059,7 @@ fetch() {
         esac
         curl --proto "$proto" --proto-redir "$proto" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1" || die "download failed: $1"
     elif has wget; then
-        case "$1" in
-        https://*) wget -q --https-only -O "$2" "$1" || die "download failed: $1" ;;
-        *) wget -q -O "$2" "$1" || die "download failed: $1" ;;
-        esac
+        wget_https "$1" "$2" || die "download failed: $1"
     else
         die "need curl or wget to download"
     fi
@@ -1020,7 +1113,8 @@ resolve_url() {
 }
 
 # cosign_identity ENTRY: the Sigstore certificate identity (workflow at its
-# release tag) that must have signed this manifest entry's artifact.
+# release tag) that must have signed this manifest entry's artifact. When
+# --version is pinned, a CLI entry for any other version is refused.
 cosign_identity() {
     c="$(json_field "$1" component)"
     v="$(json_field "$1" version)"
@@ -1028,7 +1122,13 @@ cosign_identity() {
     "" | *[!0-9A-Za-z.+-]*) return 1 ;;
     esac
     case "$c" in
-    cli) printf 'https://github.com/%s/.github/workflows/cd-cua-sdk.yml@refs/tags/cua-sdk-v%s\n' "$REPO" "$v" ;;
+    cli)
+        if [ -n "$version" ] && [ "$v" != "$version" ]; then
+            printf 'cua-install: error: manifest CLI version %s does not match requested --version %s\n' "$v" "$version" >&2
+            return 1
+        fi
+        printf 'https://github.com/%s/.github/workflows/cd-cua-sdk.yml@refs/tags/cua-sdk-v%s\n' "$REPO" "$v"
+        ;;
     app) printf 'https://github.com/%s/.github/workflows/cd-cua-spaces.yml@refs/tags/cua-spaces-v%s\n' "$REPO" "$v" ;;
     *) return 1 ;;
     esac
@@ -1070,14 +1170,18 @@ cosign_verify() {
 verify_rebuild_claim() {
     claim="$1.rebuild-claim.txt"
     # fetch dies on a missing file; a release without a claim is a failed check.
-    (fetch "$(dirname "$2")/rebuild-claim.txt" "$claim") >/dev/null 2>&1 || return 1
-    (fetch "$(dirname "$2")/rebuild-claim.txt.sigstore.json" "$claim.sigstore.json") >/dev/null 2>&1 || return 1
+    (fetch "${2%/*}/rebuild-claim.txt" "$claim") >/dev/null 2>&1 || return 1
+    (fetch "${2%/*}/rebuild-claim.txt.sigstore.json" "$claim.sigstore.json") >/dev/null 2>&1 || return 1
     cosign_verify "$claim" "$claim.sigstore.json" "$(rebuilt_identity)" rebuilt || return 1
     grep -Fx "tag cua-spaces-v$3" "$claim" >/dev/null || return 1
     grep -Fx "$(sha256_of "$1")  ${1##*/}" "$claim" >/dev/null || return 1
 }
 
-verify_signature() { # file entry
+# verify_signature FILE ENTRY: sets sig_ok=1 when a signature verified. A
+# computer that can check signatures (cosign, or a minisign key) must see one
+# verify: a manifest that lists none is refused, not trusted. Only a computer
+# with neither goes on with the sha256 alone, and the summary says so.
+verify_signature() {
     sig_ok=0
     minisig="$(json_field "$2" minisig)"
     if [ -n "$minisig" ] && [ -n "$MINISIGN_PUBKEY" ] && has minisign; then
@@ -1087,7 +1191,9 @@ verify_signature() { # file entry
         sig_ok=1
     fi
     bundle="$(json_field "$2" cosign_bundle)"
-    if [ "$sig_ok" = 0 ] && [ -n "$bundle" ] && has cosign; then
+    if [ "$sig_ok" = 0 ] && has cosign; then
+        [ -n "$bundle" ] ||
+            die "the release manifest lists no cosign signature for ${1##*/}; refusing to install it"
         fetch "$(resolve_url "$bundle")" "$1.sigstore.json"
         identity="$(cosign_identity "$2")" ||
             die "no release identity for ${1##*/} in the manifest"
@@ -1102,16 +1208,23 @@ verify_signature() { # file entry
         [ "$cosign_ok" = 1 ] || die "cosign signature check failed for ${1##*/}"
         sig_ok=1
     fi
-    if [ "$sig_ok" = 0 ] && [ "$require_sig" = 1 ]; then
-        die "no verifiable signature for ${1##*/} (install minisign or cosign)"
+    [ "$sig_ok" = 0 ] || return 0
+    if [ -n "$MINISIGN_PUBKEY" ]; then
+        [ -n "$minisig" ] ||
+            die "a minisign key is set, but the release manifest lists no minisign signature for ${1##*/}; refusing to install it"
+        die "a minisign key is set, but minisign is not installed; cannot check the signature of ${1##*/}"
     fi
-    if [ "$sig_ok" = 0 ] && { [ -n "$minisig" ] || [ -n "$bundle" ]; }; then
-        # sha256 is checked either way; the closing summary says so. The
-        # detail is for --verbose.
-        if [ "$sig_noted" = 0 ]; then
-            sig_noted=1
-            info "release signatures were not checked: neither minisign nor cosign is installed (--require-signature makes that an error)"
-        fi
+    if [ -n "$minisig" ] && has minisign; then
+        die "no minisign key to check the signature of ${1##*/} (set CUA_INSTALL_MINISIGN_PUBKEY, or install cosign)"
+    fi
+    if [ "$require_sig" = 1 ]; then
+        die "no verifiable signature for ${1##*/} (install cosign)"
+    fi
+    # The closing summary says signatures were not checked; the detail is for
+    # --verbose.
+    if [ "$sig_noted" = 0 ]; then
+        sig_noted=1
+        info "release signatures were not checked, only sha256: cosign is not installed (--require-signature makes that an error)"
     fi
 }
 
@@ -1124,7 +1237,7 @@ download() {
     sum="$(json_field "$entry" sha256)"
     [ -n "$name" ] && [ -n "$sum" ] || die "incomplete manifest entry for $1 $2 on $platform"
     case "$name" in
-    */* | .* | "") die "bad artifact name in manifest: $name" ;;
+    */* | .* | -* | "") die "bad artifact name in manifest: $name" ;;
     esac
     if [ "$dry_run" = 1 ]; then
         say "[dry-run] download $url (sha256 $sum)"
@@ -1303,6 +1416,55 @@ version_is_v1() {
     [ "$major" -ge 1 ]
 }
 
+# install_file SRC DEST: replaces DEST with an executable copy of SRC in one
+# step. The copy gets an unpredictable name next to DEST, so a link planted
+# there is never written through, and a link at DEST is replaced, not followed.
+install_file() {
+    [ ! -d "$2" ] || die "$2 is a directory; cannot install over it"
+    file_staging="$(mktemp "${2%/*}/.cua-install.XXXXXX")" || die "cannot create a file in ${2%/*}"
+    cp "$1" "$file_staging"
+    chmod 0755 "$file_staging"
+    mv -f "$file_staging" "$2"
+    file_staging=""
+}
+
+# verify_developer_id PATH IDENTIFIER [CODESIGN_OPTION...]: dies unless PATH is
+# intact and signed as IDENTIFIER by Cua's Apple team with a Developer ID
+# certificate. The options go to the integrity check (--deep for an app).
+verify_developer_id() {
+    signed_path="$1"
+    signed_id="$2"
+    shift 2
+    has codesign || die "codesign not found; cannot check the Apple code signature of ${signed_path##*/}"
+    if ! out="$(codesign --verify "$@" --strict --verbose=2 "$signed_path" 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        die "the Apple code signature of ${signed_path##*/} is missing or not valid; refusing to install it"
+    fi
+    out="$(codesign -dv --verbose=4 "$signed_path" 2>&1)" ||
+        die "could not read the Apple code signature of ${signed_path##*/}; refusing to install it"
+    if ! printf '%s\n' "$out" | grep -Fqx "TeamIdentifier=$APPLE_TEAM"; then
+        printf '%s\n' "$out" | grep -E '^(Authority|TeamIdentifier|Signature)=' >&2 || true
+        die "the code signature of ${signed_path##*/} is not from Cua AI, Inc. (Apple team $APPLE_TEAM); refusing to install it"
+    fi
+    # TeamIdentifier is text inside the signature. The requirement ties it to a
+    # Developer ID certificate that Apple issued to the team.
+    codesign --verify -R "=anchor apple generic and identifier \"$signed_id\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM\"" "$signed_path" >/dev/null 2>&1 ||
+        die "the code signature of ${signed_path##*/} was not made with the Apple Developer ID of Cua AI, Inc. for $signed_id; refusing to install it"
+}
+
+# verify_macos_cli DIR: dies unless every macOS program of the unpacked CLI
+# archive that install_cli copies is signed by Cua's Apple team. A program on
+# its own carries no stapled ticket and is not an app to spctl, so Gatekeeper is
+# not asked. The archive's other files are Linux programs for the guests.
+verify_macos_cli() {
+    for signed in cua:cua cua-vz:ai.cua.vz cua-netgw:ai.cua.netgw; do
+        mac_program="$(find "$1" -type f -name "${signed%%:*}" | head -n 1)"
+        [ -n "$mac_program" ] || continue
+        verify_developer_id "$mac_program" "${signed#*:}"
+    done
+    info "verified the Apple code signature of the command-line tools (Cua AI, Inc., team $APPLE_TEAM)"
+}
+
 install_cli() {
     bindir="$(cli_bin_dir)"
     target="$bindir/cua-spaces"
@@ -1332,6 +1494,7 @@ install_cli() {
     if [ "$install_spaces" = 1 ]; then
         step "Installing the command-line tools to $target"
         download cli tar.gz
+        cli_sig="$sig_ok"
         migrate_appimage "$bindir" "$desktop_dir"
         if [ "$dry_run" = 1 ]; then
             say "[dry-run] install cua -> $target"
@@ -1340,6 +1503,11 @@ install_cli() {
             tar -xzf "$artifact" -C "$tmp/cli" || die "could not unpack ${artifact##*/}"
             src="$(find "$tmp/cli" -type f -name cua | head -n 1)"
             [ -n "$src" ] || die "no cua binary inside ${artifact##*/}"
+            # Before anything from the archive runs or replaces a file.
+            if [ "$os" = darwin ]; then
+                verify_macos_cli "$tmp/cli"
+                [ "$cli_sig" = 1 ] || cli_sig=apple
+            fi
             mkdir -p "$bindir" || die "cannot create $bindir (try --prefix or run as root)"
             # A daemon already running keeps serving the old binary after the swap
             # (its exe shows "(deleted)"); note its version now, from the old CLI.
@@ -1350,9 +1518,7 @@ install_cli() {
             if [ -z "$old_daemon" ] && [ -x "$cua_link" ] && { [ -z "$have_cua" ] || ! version_is_v1 "$have_cua" || version_is_v1 "$want"; }; then
                 old_daemon="$(running_daemon_version "$cua_link")"
             fi
-            cp "$src" "$bindir/.cua-spaces.tmp.$$"
-            chmod 0755 "$bindir/.cua-spaces.tmp.$$"
-            mv -f "$bindir/.cua-spaces.tmp.$$" "$target"
+            install_file "$src" "$target"
             info "installed $target"
             # macOS microVMs: the monitor, its network gateway and the guest
             # init ship with the CLI and are found next to it, as is the static
@@ -1360,9 +1526,7 @@ install_cli() {
             for extra in cua-vz cua-netgw cua-microvm-init cua-spacesd-linux-aarch64 cua-spacesd-linux-x86_64; do
                 xsrc="$(find "$tmp/cli" -type f -name "$extra" | head -n 1)"
                 [ -n "$xsrc" ] || continue
-                cp "$xsrc" "$bindir/.$extra.tmp.$$"
-                chmod 0755 "$bindir/.$extra.tmp.$$"
-                mv -f "$bindir/.$extra.tmp.$$" "$bindir/$extra"
+                install_file "$xsrc" "$bindir/$extra"
             done
             restart_old_daemon "$target" "$old_daemon"
             did_cli="$target"
@@ -1382,8 +1546,17 @@ install_cli() {
         if [ "$dry_run" = 1 ]; then
             say "[dry-run] link $cua_link -> cua-spaces"
         elif [ -x "$target" ]; then
-            ln -sfn cua-spaces "$bindir/.cua.tmp.$$"
-            mv -f "$bindir/.cua.tmp.$$" "$cua_link"
+            if [ -d "$cua_link" ] && [ ! -L "$cua_link" ]; then
+                die "$cua_link is a directory; cannot install over it"
+            fi
+            link_staging="$(mktemp -d "$bindir/.cua-link.XXXXXX")" || die "cannot create a directory in $bindir"
+            ln -s cua-spaces "$link_staging/cua"
+            if [ -L "$cua_link" ] && [ -d "$cua_link" ]; then
+                rm -f -- "$cua_link"
+            fi
+            mv -f -- "$link_staging/cua" "$cua_link"
+            rmdir -- "$link_staging"
+            link_staging=""
         fi
     fi
     cua_bin="$target"
@@ -1391,6 +1564,28 @@ install_cli() {
 }
 
 # ---------------------------------------------------------------- the app
+
+# verify_macos_app APP: dies unless APP is intact, signed by Cua's Apple team
+# with a Developer ID certificate, and accepted by Gatekeeper.
+verify_macos_app() {
+    has spctl || die "spctl not found; cannot check the app's signature"
+    verify_developer_id "$1" "$APPLE_BUNDLE_ID" --deep
+    # Exit 3 is a denial, which can be transient while macOS looks up the
+    # notarization. With Gatekeeper turned off, spctl accepts.
+    try=1
+    while :; do
+        rc=0
+        out="$(spctl --assess --type execute --verbose "$1" 2>&1)" || rc=$?
+        [ "$rc" != 0 ] || break
+        if [ "$rc" != 3 ] || [ "$try" -ge 3 ]; then
+            printf '%s\n' "$out" >&2
+            die "macOS Gatekeeper did not accept the signature of ${1##*/}; refusing to install it"
+        fi
+        sleep "$((try * 2))"
+        try=$((try + 1))
+    done
+    info "verified the Apple code signature of ${1##*/} (Cua AI, Inc., team $APPLE_TEAM)"
+}
 
 install_app_darwin() {
     # The macOS app (SwiftUI) needs macOS 26; an older Mac would get an app
@@ -1437,14 +1632,40 @@ install_app_darwin() {
             mounted=""
             die "could not mount ${artifact##*/}"
         }
-    src="$(find "$mounted" -maxdepth 1 -name '*.app' | head -n 1)"
-    [ -n "$src" ] || die "no .app in ${artifact##*/}"
-    app_path="$appdir/${src##*/}"
+    src="$mounted/Cua Spaces.app"
+    if [ ! -d "$src" ] || [ -L "$src" ]; then
+        die "no Cua Spaces.app in ${artifact##*/}"
+    fi
+    app_path="$appdir/Cua Spaces.app"
     mkdir -p "$appdir"
-    rm -rf "$app_path.cua-new"
-    ditto "$src" "$app_path.cua-new" 2>/dev/null || cp -R "$src" "$app_path.cua-new"
-    rm -rf "$app_path"
-    mv "$app_path.cua-new" "$app_path"
+    # Copy into a private directory on the same disk, check that copy, then
+    # swap it into place. An app already there stays until the check passed,
+    # and is moved back if placing the new app fails.
+    app_staging="$(mktemp -d "$appdir/.cua-spaces.XXXXXX")" || die "cannot create a directory in $appdir"
+    staged="$app_staging/Cua Spaces.app"
+    ditto "$src" "$staged" || die "could not copy Cua Spaces.app from ${artifact##*/}"
+    # The disk image's window layout leaves this attribute on the bundle, which
+    # codesign --strict refuses. It is not part of the signed app.
+    xattr -d com.apple.FinderInfo "$staged" 2>/dev/null || true
+    verify_macos_app "$staged"
+    app_sig=1
+    if [ -e "$app_path" ] || [ -L "$app_path" ]; then
+        prev_app="$app_staging/previous.app"
+        prev_app_dest="$app_path"
+        mv -- "$app_path" "$prev_app" || {
+            prev_app=""
+            prev_app_dest=""
+            die "could not move existing $app_path aside"
+        }
+    fi
+    if ! mv -- "$staged" "$app_path"; then
+        restore_prev_app
+        die "could not install Cua Spaces.app to $appdir"
+    fi
+    prev_app=""
+    prev_app_dest=""
+    rm -rf -- "$app_staging"
+    app_staging=""
     detach_dmg "$mounted"
     mounted=""
     did_app="$app_path"
@@ -1462,6 +1683,7 @@ install_app_linux() {
         if [ "$sudo_cmd" != none ] && confirm "Install the Cua Spaces app with apt-get?" y; then
             step "Installing the Cua Spaces app with apt-get"
             download app deb
+            app_sig="$sig_ok"
             # shellcheck disable=SC2086
             run $sudo_cmd apt-get install -y "$artifact"
             app_path="cua-spaces-app"
@@ -1478,6 +1700,7 @@ install_app_linux() {
     fi
     step "Installing the Cua Spaces app to $target"
     download app appimage
+    app_sig="$sig_ok"
     migrate_appimage "$bindir" "$desktop_dir"
     app_path="$target"
     if [ "$dry_run" = 1 ]; then
@@ -1486,11 +1709,14 @@ install_app_linux() {
         return
     fi
     mkdir -p "$bindir" "$desktop_dir"
-    cp "$artifact" "$bindir/.cua-spaces-app.tmp.$$"
-    chmod 0755 "$bindir/.cua-spaces-app.tmp.$$"
-    mv -f "$bindir/.cua-spaces-app.tmp.$$" "$target"
+    install_file "$artifact" "$target"
     did_app="$target"
-    cat >"$desktop_dir/cua-spaces.desktop" <<EOF
+    desktop_file="$desktop_dir/cua-spaces.desktop"
+    if [ -d "$desktop_file" ] && [ ! -L "$desktop_file" ]; then
+        die "$desktop_file is a directory; cannot install over it"
+    fi
+    file_staging="$(mktemp "$desktop_dir/.cua-desktop.XXXXXX")" || die "cannot create a file in $desktop_dir"
+    cat >"$file_staging" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Cua Spaces
@@ -1499,6 +1725,12 @@ Exec="$target" %U
 Terminal=false
 Categories=Development;
 EOF
+    chmod 0644 "$file_staging"
+    if [ -L "$desktop_file" ] && [ -d "$desktop_file" ]; then
+        rm -f -- "$desktop_file"
+    fi
+    mv -f -- "$file_staging" "$desktop_file"
+    file_staging=""
 }
 
 runtime_ready() {
@@ -1695,6 +1927,32 @@ app_where() {
     esac
 }
 
+# How the CLI and app downloads were checked, for the summary. Their sha256
+# always was; a signature counts only when one verified.
+checked_note() {
+    [ -n "$did_cli$did_app" ] || return 0
+    # On a Mac the app's Apple signature was checked too. The CLI archive's Linux
+    # programs for the guests have only the sha256, so this does not say more.
+    if [ -n "$did_cli" ] && [ "$cli_sig" = apple ]; then
+        printf ' (checksums and Apple signatures verified)'
+        return 0
+    fi
+    signed=""
+    unsigned=""
+    if [ -n "$did_cli" ]; then
+        if [ "$cli_sig" = 1 ]; then signed=1; else unsigned=1; fi
+    fi
+    if [ -n "$did_app" ]; then
+        if [ "$app_sig" = 1 ]; then signed="${signed}app"; else unsigned=1; fi
+    fi
+    case "$signed:$unsigned" in
+    *:) printf ' (signatures verified)' ;;
+    :*) printf ' (checksums verified, signatures not checked)' ;;
+    *app:*) printf ' (checksums verified, signature verified only for the app)' ;;
+    *) printf ' (checksums verified, signature verified only for the command-line tools)' ;;
+    esac
+}
+
 # The closing lines: what was installed, then what to do next, in plain words.
 summary() {
     [ "$dry_run" = 0 ] && [ -z "$pair_code" ] || return 0
@@ -1704,9 +1962,7 @@ summary() {
     [ -z "$did_driver" ] || set -- "$@" "Cua Driver"
     say ""
     if [ $# -gt 0 ]; then
-        checked=""
-        [ -z "$did_cli$did_app" ] || checked=" (downloads checked)"
-        say "Installed $(join_and "$@")$checked."
+        say "Installed $(join_and "$@")$(checked_note)."
     fi
     if [ -n "$did_host" ]; then
         say "This computer is added to your account. It shows up in Cua Spaces on your other devices."

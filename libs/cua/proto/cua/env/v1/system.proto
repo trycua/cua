@@ -100,6 +100,13 @@ message GetCapabilitiesResponse {
   // with it, through which same-machine file transfers skip the network.
   // Unset when the guest has no such disk.
   BulkLane bulk = 17;
+  // Who this guest is for a sealed `DriverService.CallSealedTool`: a digest
+  // of its sealed-delivery key and of what its operating system calls this
+  // installation (`/etc/machine-id`, the platform UUID). The sender seals to
+  // it and the guest compares it with its own, so a guest that only has a
+  // copy of the key opens nothing. 43 base64url characters; empty when
+  // `machine_seal_public_key` is.
+  string machine_seal_guest_id = 18;
 }
 
 // A disk shared between a guest and the machine hosting it, carrying file

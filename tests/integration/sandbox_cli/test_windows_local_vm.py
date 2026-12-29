@@ -50,7 +50,8 @@ async def test_windows_local_vm():
     try:
         async with Sandbox.connect(name, local=True) as sb:
             out = await sb.shell.run("ver")
-            assert out.success or "Windows" in out.stdout
+            assert out.success
+            assert "Windows" in out.stdout
 
             screenshot = await sb.screenshot()
             assert screenshot[:4] == b"\x89PNG"

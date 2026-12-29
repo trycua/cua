@@ -397,6 +397,18 @@ export class WebCodecsSlots {
     return { wsUrl: t.wsUrl, ticketExpiresAt: t.expiresAt ?? undefined };
   }
 
+  private async pasteClipboard(spaceId: string): Promise<void> {
+    try {
+      await this.desktop.invoke(ELECTRON_BRIDGE_CHANNEL, {
+        id: `clipboard-${++ticketSeq}`,
+        method: "spaces.pasteClipboard",
+        args: { spaceId },
+      });
+    } catch {
+      // Clipboard sync is best-effort; never block or drop the paste shortcut.
+    }
+  }
+
   private open(slot: Slot): void {
     if (this.doc.visibilityState === "hidden") return;
     const gen = ++slot.generation;
@@ -415,6 +427,7 @@ export class WebCodecsSlots {
           interactive,
           audio: false,
           ...sessionConfig(slot.options, this.desktop.platform),
+          onBeforePaste: interactive ? () => this.pasteClipboard(slot.options.spaceId) : undefined,
           onFrame: (width, height) => {
             if (stats && current())
               stats.counts(slot.id, { received: session.stats?.framesReceived ?? 0, decoded: session.stats?.framesDecoded ?? 0, width, height });

@@ -8,6 +8,7 @@
 // daemon and the SDK, and hands the live services over. Every step shows on
 // the page's startup screen (`startup.get`, `startup.changed`).
 import { spawn, type ChildProcess } from "node:child_process";
+import { onFinished } from "./child-output";
 import { KEYCHAIN_NONINTERACTIVE_ENV } from "./daemon";
 import { sleep } from "./time";
 
@@ -107,15 +108,17 @@ export class BundledCuaKeychain implements KeychainAccessChecking {
       }
       this.running = child;
       let out = "";
-      child.stdout?.on("data", (d: Buffer) => (out += d.toString()));
+      child.stdout?.setEncoding("utf8").on("data", (d: string) => (out += d));
       const timer = timeoutMs === null ? null : setTimeout(() => this.stop(child), timeoutMs);
       child.on("error", (error) => {
         if (timer) clearTimeout(timer);
         resolve({ kind: "failed", why: `could not run ${this.cua}: ${error.message}` });
       });
-      child.on("exit", (_code, signal) => {
+      child.on("exit", () => {
         if (timer) clearTimeout(timer);
         if (this.running === child) this.running = null;
+      });
+      onFinished(child, (_code, signal) => {
         // Stopped or killed: never an answer (least of all access).
         resolve(signal ? { kind: "failed", why: "stopped" } : parseKeychainCheck(out));
       });

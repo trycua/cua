@@ -117,9 +117,15 @@ cua share approve share-1a2b3c4d5e6f
 cua share approve share-1a2b3c4d5e6f --always
 ```
 
+Approving, and making a public share yourself, asks you to confirm on this
+computer with Touch ID, Windows Hello or your password. If you decline, or this
+computer cannot ask, nothing goes public.
+
 An agent never agrees to a share server's cost for you: a share that needs
 one waits for you either way. Turn approval off with
-`cua share settings --approve-agents off`.
+`cua share settings --approve-agents off`, which you confirm the same way. While
+any agent may share without asking, letting more addresses connect by default
+needs that confirmation too.
 
 ## Daily data cap
 

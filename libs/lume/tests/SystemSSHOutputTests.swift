@@ -45,6 +45,14 @@ struct SystemSSHOutputTests {
     }
   }
 
+  @Test("A byte that is not UTF-8 does not cost the rest of the output")
+  func invalidUTF8() throws {
+    let process = command("printf 'before\\377after'; printf 'bad\\377error' >&2; exit 3")
+    let result = try SystemSSHClient.runCommand(process, timeout: 5)
+    #expect(result.exitCode == 3)
+    #expect(result.output == "before\u{FFFD}afterbad\u{FFFD}error")
+  }
+
   @Test("Both pipes are drained and stdout precedes filtered stderr")
   func bothStreams() throws {
     let process = command(
@@ -80,18 +88,29 @@ struct SystemSSHOutputTests {
     #expect(hasExpectedBytes)
   }
 
-  @Test("Timeout still stops a running command and preserves captured output")
+  /// `SSHError.timeout`, not a result that looks like the command's own.
+  private func expectTimeout(_ body: () throws -> SSHResult) {
+    do {
+      let result = try body()
+      Issue.record("Expected SSHError.timeout, got exit code \(result.exitCode)")
+    } catch SSHError.timeout {
+    } catch {
+      Issue.record("Expected SSHError.timeout, got \(error)")
+    }
+  }
+
+  @Test("Timeout stops a running command and is reported as a timeout")
   func timeout() throws {
     let marker = try makeMarkerPath()
     defer { try? FileManager.default.removeItem(at: marker.directory) }
 
     let process = command("printf before; : > \"$1\"; exec sleep 30", arguments: [marker.path])
-    let result = try SystemSSHClient.runCommand(process, timeout: 0.2) {
-      waitForMarker(at: marker.path, whileRunning: process)
+    expectTimeout {
+      try SystemSSHClient.runCommand(process, timeout: 0.2) {
+        waitForMarker(at: marker.path, whileRunning: process)
+      }
     }
     #expect(FileManager.default.fileExists(atPath: marker.path))
-    #expect(result.exitCode != 0)
-    #expect(result.output == "before")
     #expect(!process.isRunning)
   }
 
@@ -148,20 +167,16 @@ struct SystemSSHOutputTests {
       arguments: [marker.path]
     )
     var armedAt = Date()
-    let result = try SystemSSHClient.runCommand(
-      process,
-      timeout: 0.2,
-      killGracePeriod: 0.2
-    ) {
-      waitForMarker(at: marker.path, whileRunning: process)
-      armedAt = Date()
+    expectTimeout {
+      try SystemSSHClient.runCommand(process, timeout: 0.2, killGracePeriod: 0.2) {
+        waitForMarker(at: marker.path, whileRunning: process)
+        armedAt = Date()
+      }
     }
     let elapsed = Date().timeIntervalSince(armedAt)
     #expect(FileManager.default.fileExists(atPath: marker.path))
     #expect(!process.isRunning)
     #expect(process.terminationReason == .uncaughtSignal)
-    #expect(result.exitCode == SIGKILL)
-    #expect(result.output == "stubborn")
     #expect(elapsed < 10)
   }
 
@@ -175,19 +190,52 @@ struct SystemSSHOutputTests {
       arguments: [marker.path]
     )
     var armedAt = Date()
-    let result = try SystemSSHClient.runCommand(
-      process,
-      timeout: 0.2,
-      outputDrainGracePeriod: 0.2
-    ) {
-      waitForMarker(at: marker.path, whileRunning: process)
-      armedAt = Date()
+    expectTimeout {
+      try SystemSSHClient.runCommand(process, timeout: 0.2) {
+        waitForMarker(at: marker.path, whileRunning: process)
+        armedAt = Date()
+      }
     }
     let elapsed = Date().timeIntervalSince(armedAt)
     #expect(FileManager.default.fileExists(atPath: marker.path))
     #expect(!process.isRunning)
-    #expect(result.exitCode != 0)
     #expect(elapsed < 4)
+  }
+
+  @Test("A command's own output survives a grandchild that keeps the pipe open")
+  func grandchildOutlivesCommand() throws {
+    let process = command("printf before; sleep 4 & exit 6")
+    let startedAt = Date()
+    let result = try SystemSSHClient.runCommand(
+      process, timeout: 0.5, outputDrainGracePeriod: 0.2)
+    #expect(result.exitCode == 6)
+    #expect(result.output == "before")
+    #expect(Date().timeIntervalSince(startedAt) < 3)
+  }
+
+  @Test("Endless output stops the command at the limit", arguments: ["", " >&2"], [0.0, 30.0])
+  func outputLimit(destination: String, timeout: TimeInterval) throws {
+    let process = command("exec yes\(destination)")
+    let startedAt = Date()
+    do {
+      _ = try SystemSSHClient.runCommand(process, timeout: timeout, maxOutputBytes: 1 << 20)
+      Issue.record("Expected the output limit to fail the command")
+    } catch SSHError.commandFailed(let exitCode, let message) {
+      #expect(exitCode == -1)
+      #expect(message.contains("exceeded 1048576 bytes"))
+    }
+    #expect(!process.isRunning)
+    #expect(Date().timeIntervalSince(startedAt) < 15)
+  }
+
+  @Test("The limit counts stdout and stderr together and allows exactly that much")
+  func outputLimitIsShared() throws {
+    let script = "head -c 1000 /dev/zero | tr '\\000' x; head -c 1000 /dev/zero | tr '\\000' y >&2"
+    let result = try SystemSSHClient.runCommand(command(script), timeout: 10, maxOutputBytes: 2000)
+    #expect(result.output.utf8.count == 2000)
+    #expect(throws: SSHError.self) {
+      try SystemSSHClient.runCommand(command(script), timeout: 10, maxOutputBytes: 1999)
+    }
   }
 
   @Test(

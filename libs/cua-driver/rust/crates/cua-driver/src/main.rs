@@ -16,20 +16,29 @@
 mod autostart;
 mod broken_pipe;
 mod bundle;
+mod check_update_tool;
 mod cli;
+mod connect;
 mod doctor;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod duplicate_copies;
 mod env_vars;
 mod grant;
 mod perception_cli;
 mod perception_install;
 mod platform_main;
 mod private_worker;
+mod release_channel;
+mod release_source;
 mod responsibility;
 mod serve;
+mod skills;
 mod stop;
 mod telemetry;
 #[cfg(test)]
 mod test_support;
+mod updater;
+mod version_check;
 mod vnc;
 
 use cua_driver_core::ipc::lanes::Surface;
@@ -72,24 +81,24 @@ mod log_filter_tests {
 /// Fix the daemon's authorization from its trusted `serve` options. The core
 /// reads the environment, so the options are exported there first.
 fn configure_serve_authorization(options: &cli::ServeOptions) -> anyhow::Result<()> {
-    use cua_driver_core::{authorization, session_manifest};
+    use cua_driver_core::restrictions;
     if let Some(mode) = &options.permission_mode {
-        std::env::set_var(authorization::PERMISSION_MODE_ENV, mode);
+        std::env::set_var(restrictions::PERMISSION_MODE_ENV, mode);
     } else if options.dangerously_bypass_approvals
-        && std::env::var_os(authorization::PERMISSION_MODE_ENV).is_none()
+        && std::env::var_os(restrictions::PERMISSION_MODE_ENV).is_none()
     {
         // The flag both selects unrestricted mode and acknowledges its risk.
         // Environment-driven launchers keep the two-part contract.
-        std::env::set_var(authorization::PERMISSION_MODE_ENV, "unrestricted");
+        std::env::set_var(restrictions::PERMISSION_MODE_ENV, "unrestricted");
     }
     if options.dangerously_bypass_approvals {
-        std::env::set_var(authorization::DANGEROUS_BYPASS_ENV, "1");
+        std::env::set_var(restrictions::DANGEROUS_BYPASS_ENV, "1");
     }
     if let Some(path) = &options.capability_manifest {
-        std::env::set_var(session_manifest::CAPABILITY_MANIFEST_FILE_ENV, path);
+        std::env::set_var(restrictions::CAPABILITY_MANIFEST_FILE_ENV, path);
     }
     if options.approve_capability_manifest {
-        std::env::set_var(session_manifest::CAPABILITY_MANIFEST_APPROVED_ENV, "1");
+        std::env::set_var(restrictions::CAPABILITY_MANIFEST_APPROVED_ENV, "1");
     }
     configure_launch_authorization(&options.grants)
 }
@@ -97,13 +106,13 @@ fn configure_serve_authorization(options: &cli::ServeOptions) -> anyhow::Result<
 /// Compile the process policy from the final environment and `grants`. Nothing
 /// may read the mode or a policy earlier.
 fn configure_launch_authorization(grants: &[String]) -> anyhow::Result<()> {
-    use cua_driver_core::authorization::{self, PermissionMode};
-    authorization::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
-    let mode = authorization::configured_permission_mode().map_err(anyhow::Error::msg)?;
+    use cua_driver_core::restrictions::{self, PermissionMode};
+    restrictions::configure_launch_grants(grants).map_err(anyhow::Error::msg)?;
+    let mode = restrictions::configured_permission_mode().map_err(anyhow::Error::msg)?;
     if !grants.is_empty() && mode != PermissionMode::Standard {
         anyhow::bail!("--grant is valid only in standard permission mode");
     }
-    authorization::validate_startup_authorization()?;
+    restrictions::validate_startup_authorization()?;
     if mode == PermissionMode::Unrestricted {
         eprintln!(
             "DANGER: Cua Driver is running in unrestricted mode. Runtime approval prompts are disabled; prompt injection or unintended input may act with every capability allowed by the built-in, managed, and user policy ceilings. Use only in a disposable or fully trusted environment."
@@ -125,7 +134,7 @@ fn build_driver(
         host_owns_permission_ux,
         host_bundle_id: std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok(),
         prepare_desktop_environment: true,
-        register_host_tools: None,
+        register_host_tools: Some(check_update_tool::register_into),
         authorization_host: None,
         activity_observer: None,
     })
@@ -145,7 +154,7 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
         host_owns_permission_ux: false,
         host_bundle_id: None,
         prepare_desktop_environment: false,
-        register_host_tools: None,
+        register_host_tools: Some(check_update_tool::register_into),
         authorization_host: None,
         activity_observer: None,
     })
@@ -156,7 +165,7 @@ fn direct_driver(
 ) -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
     // Validate immutable process policy before platform initialization. The
     // adapter repeats this check before reading stdin as defense in depth.
-    cua_driver_core::authorization::validate_startup_authorization()?;
+    cua_driver_core::restrictions::validate_startup_authorization()?;
     cua_driver_core::policy::validate_configured_policy()?;
     // A plain stdio MCP process does not provide the required AppKit
     // main-thread host adapter. Explicit direct mode on macOS must therefore
@@ -298,7 +307,7 @@ fn main() -> std::process::ExitCode {
     cli::complete(code);
     // The one flush point: every command that returns here gives
     // already-enqueued telemetry a bounded chance to finish.
-    telemetry::flush_pending(std::time::Duration::from_millis(750));
+    telemetry::flush_pending();
     exit_code(code)
 }
 
@@ -398,7 +407,6 @@ fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> b
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
-    telemetry::capture_mcp_start();
     let live = options.live();
     // A host-locked session always runs in this process.
     let direct = options.pid.is_some()
@@ -423,6 +431,7 @@ fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
         };
         return cli::daemon::run_mcp_proxy(socket, grants, surface).map(|()| 0);
     }
+    telemetry::capture_mcp_startup(true);
     let open = move || {
         configure_launch_authorization(&grants)?;
         direct_driver(cursor.config())

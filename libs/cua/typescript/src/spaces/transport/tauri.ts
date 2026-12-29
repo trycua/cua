@@ -105,12 +105,15 @@ export class TauriTransport implements Transport {
  * promise rejects, the bridge's waiter is left to its own timeout.
  */
 async function race<T>(promise: Promise<T>, signal: AbortSignal, method: string): Promise<T> {
-  return await Promise.race([
-    promise,
-    new Promise<never>((_resolve, reject) => {
-      const onAbort = () => reject(new TransportError(`${method} was abandoned`))
-      if (signal.aborted) return onAbort()
-      signal.addEventListener("abort", onAbort, { once: true })
-    }),
-  ])
+  let onAbort!: () => void
+  const abandoned = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new TransportError(`${method} was abandoned`))
+  })
+  signal.addEventListener("abort", onAbort, { once: true })
+  if (signal.aborted) onAbort()
+  try {
+    return await Promise.race([promise, abandoned])
+  } finally {
+    signal.removeEventListener("abort", onAbort)
+  }
 }

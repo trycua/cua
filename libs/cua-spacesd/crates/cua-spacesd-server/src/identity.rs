@@ -76,6 +76,33 @@ pub fn new_machine_id(extra: &[u8]) -> String {
     hex::encode(id)
 }
 
+/// What this guest's operating system calls this installation: the first
+/// machine-id file, else the platform UUID; empty when it has neither. A copy
+/// of this guest's files on another machine has another one wherever the OS
+/// or the hypervisor gives it one. An error when a machine-id file is there
+/// but cannot be read: guessing would make this another guest.
+pub fn os_identity(config: &crate::ServerConfig) -> std::io::Result<String> {
+    if let Some(path) = config.machine_id_files.first() {
+        match std::fs::read_to_string(path) {
+            // An image not booted yet has an empty or "uninitialized" one.
+            Ok(id) if valid_machine_id(id.trim()) => return Ok(id.trim().to_owned()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(config.platform_uuid.clone().unwrap_or_default())
+}
+
+/// The hardware UUID of this (virtual) machine, where that and not a
+/// machine-id file is what tells two installations apart.
+pub fn platform_uuid() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        return None;
+    }
+    sysinfo::Product::uuid()
+}
+
 /// What [`apply`] should do to the guest.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GuestRenewal {

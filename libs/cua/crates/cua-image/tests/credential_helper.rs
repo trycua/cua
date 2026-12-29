@@ -307,6 +307,41 @@ async fn inline_credentials_are_used_at_once_without_the_helper() {
     assert_eq!(reg.manifest_requests(), (1, 0));
 }
 
+#[tokio::test]
+async fn an_anonymous_client_never_uses_what_the_host_is_signed_in_to() {
+    let _guard = ENV.lock().await;
+    let reg = Registry::start().await;
+    // Every login the host can have: inline, the helper, the environment,
+    // and a mirror that would answer for the registry.
+    let env = Env::new(Some(&reg.host));
+    unsafe {
+        std::env::set_var("CUA_INSECURE_REGISTRIES", &reg.host);
+        std::env::set_var("CUA_REGISTRY_USERNAME", "bot");
+        std::env::set_var("CUA_REGISTRY_PASSWORD", "s3cret");
+        std::env::set_var("CUA_REGISTRY_HOST", &reg.host);
+        std::env::set_var("CUA_REGISTRY_MIRRORS", "*=http://127.0.0.1:1");
+    }
+    let client = RegistryClient::anonymous();
+    let public = client.manifest(&reg.reference(PUBLIC)).await;
+    let private = client.manifest(&reg.reference(PRIVATE)).await;
+    unsafe {
+        for k in [
+            "CUA_INSECURE_REGISTRIES",
+            "CUA_REGISTRY_USERNAME",
+            "CUA_REGISTRY_PASSWORD",
+            "CUA_REGISTRY_HOST",
+            "CUA_REGISTRY_MIRRORS",
+        ] {
+            std::env::remove_var(k);
+        }
+    }
+    public.unwrap();
+    let e = private.unwrap_err();
+    assert!(matches!(e, ImageError::Unauthorized(_)), "{e:?}");
+    assert_eq!(env.helper_calls(), Vec::<String>::new());
+    assert_eq!(reg.manifest_requests().0, 0, "no request had credentials");
+}
+
 /// The real `ghcr.io/trycua/linux:24.04`, the way a Space create resolves it,
 /// with the fake helper configured. Needs the network:
 /// `cargo test -p cua-image --test credential_helper -- --ignored`.
@@ -323,5 +358,31 @@ async fn live_default_image_resolves_without_the_helper() {
     .await
     .unwrap();
     assert!(got.pinned_ref.starts_with("ghcr.io/trycua/linux@sha256:"));
+    assert_eq!(env.helper_calls(), Vec::<String>::new());
+}
+
+/// Real public images read with nobody's login, name lookup included. Needs
+/// the network, as above.
+#[tokio::test]
+#[ignore = "reads ghcr.io and docker.io"]
+async fn live_public_images_resolve_anonymously() {
+    let _guard = ENV.lock().await;
+    let env = Env::new(None);
+    let anonymous = cua_image::RegistryCredentials::anonymous();
+    for image in [
+        "ghcr.io/trycua/linux:24.04",
+        "docker.io/library/ubuntu:24.04",
+    ] {
+        let got = cua_image::resolve::resolve_with_credentials(
+            image,
+            cua_image::resolve::Backend::Container,
+            "arm64",
+            Some(&anonymous),
+        )
+        .await
+        .unwrap();
+        let pinned = cua_image::public::pinned_with_tag(&got).unwrap();
+        assert_eq!(pinned, format!("{image}@{}", got.digest));
+    }
     assert_eq!(env.helper_calls(), Vec::<String>::new());
 }

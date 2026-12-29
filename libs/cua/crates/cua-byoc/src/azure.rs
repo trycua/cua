@@ -260,11 +260,20 @@ impl Azure {
     }
 
     /// An absolute URL ARM handed back (an operation to poll), under this
-    /// client's root (they differ only for a fake server).
-    fn rebase(&self, link: &str) -> String {
+    /// client's root (they differ only for a fake server). The token goes to
+    /// no other host.
+    fn rebase(&self, link: &str) -> Result<String> {
+        let origin = |u: &str| reqwest::Url::parse(u).ok().map(|u| u.origin());
+        if origin(link).is_some_and(|o| Some(o) == origin(&self.arm)) {
+            return Ok(link.to_string());
+        }
         match link.find("/subscriptions/") {
-            Some(i) if !link.starts_with(&self.arm) => format!("{}{}", self.arm, &link[i..]),
-            _ => link.to_string(),
+            Some(i) => Ok(format!("{}{}", self.arm, &link[i..])),
+            None => Err(cloud_err(
+                "azure",
+                "follow a link",
+                "it leads outside Azure Resource Manager",
+            )),
         }
     }
 
@@ -328,8 +337,7 @@ impl Azure {
                 .then(|| header("location"))
                 .flatten()
         });
-        let text = resp.text().await.unwrap_or_default();
-        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let v = crate::api::json_body(resp, "azure", what).await?;
         if !status.is_success() {
             return Err(cloud_err("azure", what, arm_error(&v, status.as_u16())));
         }
@@ -361,7 +369,7 @@ impl Azure {
         let Some(poll) = &answer.poll else {
             return Ok(());
         };
-        let url = self.rebase(poll);
+        let url = self.rebase(poll)?;
         let deadline = Instant::now() + Duration::from_secs(15 * 60);
         loop {
             match self
@@ -1202,15 +1210,13 @@ impl CloudApi for Azure {
     }
 
     async fn delete(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        if !self.guard(conn, r, owner, "delete").await? {
-            return Ok(());
-        }
         let p = Purpose::Manage;
         self.delete_one(conn, p, &r.resource_type, &r.id, owner)
             .await?;
         if r.resource_type == "instance" {
             // Its interface goes with it; the address too, and both again
-            // here in case Azure kept them.
+            // here in case Azure kept them, or an earlier delete ended after
+            // the VM (a static address is billed on its own).
             let nic = r
                 .extra
                 .get("nic")
@@ -1246,7 +1252,7 @@ impl CloudApi for Azure {
         let mut out = Vec::new();
         while let Some(u) = next.take() {
             let v = self
-                .get(conn, Purpose::Manage, &self.rebase(&u), "list resources")
+                .get(conn, Purpose::Manage, &self.rebase(&u)?, "list resources")
                 .await?
                 .unwrap_or(Value::Null);
             for row in v["value"].as_array().into_iter().flatten() {
@@ -1285,9 +1291,7 @@ impl CloudApi for Azure {
                     project: conn.project.clone(),
                     created: row["createdTime"]
                         .as_str()
-                        .and_then(|t| humantime::parse_rfc3339_weak(t.get(..19).unwrap_or(t)).ok())
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
+                        .and_then(model::parse_time)
                         .unwrap_or(0),
                     expires: model::tag_expires(&tags),
                     tags,
@@ -1389,6 +1393,31 @@ mod tests {
             vec!["Microsoft.Compute/virtualMachines/delete"]
         );
         assert_eq!(missing_actions(&json!({})).len(), ACTIONS.len());
+    }
+
+    #[test]
+    fn a_link_never_takes_the_token_to_another_host() {
+        let a = Azure::with_endpoints("https://management.azure.com", "http://l", None, None);
+        let own = "https://management.azure.com/subscriptions/s/operations/1?t=2";
+        assert_eq!(a.rebase(own).unwrap(), own);
+        for link in [
+            "https://management.azure.com.evil.example/subscriptions/s/x",
+            "https://management.azure.com@evil.example/subscriptions/s/x",
+            "https://evil.example/subscriptions/s/x",
+        ] {
+            assert_eq!(
+                a.rebase(link).unwrap(),
+                "https://management.azure.com/subscriptions/s/x"
+            );
+        }
+        for link in [
+            "https://evil.example/x",
+            "https://management.azure.com.evil.example/x",
+            "http://management.azure.com/x",
+            "",
+        ] {
+            assert!(a.rebase(link).is_err(), "{link}");
+        }
     }
 
     #[test]

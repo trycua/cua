@@ -109,7 +109,7 @@ pnpm format:check
 ```
 
 Use a package's own `package.json` scripts when working outside that workspace,
-including CuaBot and the documentation site.
+including the documentation site.
 
 ## cua-driver Unit and Protocol Tests
 

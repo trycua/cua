@@ -245,5 +245,5 @@ cua-driver recording render ~/cua-trajectories/demo1 demo1.mp4
 | --- | --- |
 | `0` | Success. |
 | `1` | Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error). |
-| `2` | Invalid input: tool arguments that are not valid JSON. |
+| `2` | Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`. |
 | `64` | Usage error: an unknown or missing command, option or value, or conflicting options. |

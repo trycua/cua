@@ -331,10 +331,13 @@ pub fn history(
     })
 }
 
-/// A session id: 1 to 128 letters, digits, `-`, `_` or `.` (never a path).
+/// A session id: 1 to 128 letters, digits, `-`, `_` or `.` (never a path, and
+/// never starting with `-`: it is an argument of [`Agent::resume_command`],
+/// and an agent would read it as an option).
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
+        && !id.starts_with('-')
         && id != "."
         && id != ".."
         && id
@@ -374,6 +377,8 @@ mod tests {
             "a/b",
             "a\\b",
             "x y",
+            "--yolo",
+            "--dangerously-skip-permissions",
             &"a".repeat(129),
         ] {
             assert!(!valid_id(bad), "{bad:?}");

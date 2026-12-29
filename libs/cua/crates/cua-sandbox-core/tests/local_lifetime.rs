@@ -98,3 +98,80 @@ fn expiry_words() {
     assert_eq!(LocalExpiry::parse("SUSPEND"), Some(LocalExpiry::Suspend));
     assert_eq!(LocalExpiry::parse("explode"), None);
 }
+
+/// 9999-12-31T23:59:59Z, the last time RFC 3339 can write.
+const LAST: u64 = 253_402_300_799;
+
+#[tokio::test]
+async fn a_lifetime_no_clock_can_hold_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let sbx = Sandboxes::builder().state_dir(dir.path()).build();
+    sbx.state().save(&record("a", "running")).unwrap();
+    sbx.keep_alive("a", Duration::from_secs(60)).await.unwrap();
+    let before = sbx.local_expiry("a");
+    for too_long in [
+        Duration::MAX,
+        Duration::from_secs(i64::MAX as u64),
+        Duration::from_secs(LAST),
+    ] {
+        let set = sbx.keep_alive("a", too_long).await;
+        assert!(matches!(set, Err(Error::InvalidArgument(_))), "{set:?}");
+    }
+    // What it had stays.
+    assert_eq!(sbx.local_expiry("a"), before);
+}
+
+/// An earlier Cua recorded such lifetimes: that sandbox never ends, and the
+/// others still do.
+#[test]
+fn a_recorded_lifetime_past_every_clock_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let sbx = Sandboxes::builder().state_dir(dir.path()).build();
+    for (name, at) in [("huge", u64::MAX), ("late", LAST + 1), ("over", 1)] {
+        let SandboxState::Local(mut l) = record(name, "running") else {
+            unreachable!()
+        };
+        l.extra.insert("expires_at_unix".into(), at.into());
+        sbx.state().save(&SandboxState::Local(l)).unwrap();
+    }
+    assert_eq!(names(sbx.expired_local(SystemTime::now())), ["over"]);
+    assert!(sbx.local_expiry("huge").is_none());
+    assert!(sbx.local_expiry("late").is_none());
+}
+
+/// Clearing a lifetime while another writer changes or deletes the record
+/// keeps what that one did.
+#[test]
+fn clearing_a_lifetime_keeps_a_concurrent_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let sbx = Sandboxes::builder().state_dir(dir.path()).build();
+    for name in ["changed", "deleted"] {
+        sbx.state().save(&record(name, "running")).unwrap();
+        sbx.set_local_expiry(name, Duration::from_secs(60), None)
+            .unwrap();
+        let file = dir.path().join(format!("{name}.json"));
+        // Another process writes, with the store's lock held.
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(".lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|s| {
+            let clear = s.spawn(|| sbx.clear_local_expiry(name));
+            std::thread::sleep(Duration::from_millis(300));
+            if name == "deleted" {
+                std::fs::remove_file(&file).unwrap();
+            } else {
+                let mut raw = sbx.state().load_raw(name).unwrap();
+                raw.insert("env_token".into(), "rotated".into());
+                std::fs::write(&file, serde_json::to_vec(&raw).unwrap()).unwrap();
+            }
+            drop(lock);
+            clear.join().unwrap().unwrap();
+        });
+    }
+    assert!(sbx.state().load("deleted").is_none(), "brought back");
+    let raw = sbx.state().load_raw("changed").unwrap();
+    assert_eq!(raw["env_token"], "rotated");
+    assert!(!raw.contains_key("expires_at_unix"));
+}

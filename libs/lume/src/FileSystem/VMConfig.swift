@@ -143,7 +143,12 @@ struct VMConfig: Codable {
         _memorySize = try container.decodeIfPresent(UInt64.self, forKey: ._memorySize)
         _diskSize = try container.decodeIfPresent(UInt64.self, forKey: ._diskSize)
         _macAddress = try container.decodeIfPresent(String.self, forKey: .macAddress)
-        _display = VMDisplayResolution(string: try container.decode(String.self, forKey: .display))!
+        let display = try container.decode(String.self, forKey: .display)
+        guard let resolution = VMDisplayResolution(string: display) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .display, in: container, debugDescription: "Invalid display: \(display)")
+        }
+        _display = resolution
         _hardwareModel = try container.decodeIfPresent(Data.self, forKey: ._hardwareModel)
         _machineIdentifier = try container.decodeIfPresent(Data.self, forKey: ._machineIdentifier)
         // Default to .nat for backward compatibility with existing configs

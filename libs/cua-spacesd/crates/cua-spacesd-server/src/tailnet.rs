@@ -35,6 +35,11 @@ pub const PEER_HEADER: &str = "x-cua-peer-addr";
 /// How long a `whois` answer is reused.
 const CACHE: Duration = Duration::from_secs(30);
 
+/// How long `tailscale whois` may take. It asks a daemon on this computer,
+/// which answers at once or, when it hangs, never; the caller's request waits
+/// for it on a server thread.
+const WHOIS_LIMIT: Duration = Duration::from_secs(3);
+
 /// Who owns a tailnet node, per `tailscale whois`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhoIs {
@@ -103,20 +108,64 @@ fn tailscale_bins() -> Vec<String> {
 
 /// Asks the local tailnet client who owns `peer`.
 pub fn whois(peer: SocketAddr) -> Option<WhoIs> {
-    for bin in tailscale_bins() {
-        let Ok(out) = std::process::Command::new(&bin)
-            .args(["whois", "--json", &peer.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if out.status.success() {
-            return parse_whois(&String::from_utf8_lossy(&out.stdout));
+    whois_with(&tailscale_bins(), peer, WHOIS_LIMIT)
+}
+
+/// Asks the first of `bins` that answers, all of them within `limit`.
+fn whois_with(bins: &[String], peer: SocketAddr, limit: Duration) -> Option<WhoIs> {
+    let deadline = Instant::now() + limit;
+    for bin in bins {
+        match run_whois(bin, peer, deadline) {
+            Ok(Some(out)) => return parse_whois(&String::from_utf8_lossy(&out)),
+            Ok(None) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!(%bin, %peer, "tailnet identity: whois did not answer in time");
+                return None;
+            }
+            Err(_) => {}
         }
     }
     None
+}
+
+/// What `bin whois` printed, or `None` when it failed. One that is still
+/// running at `deadline` is ended.
+fn run_whois(bin: &str, peer: SocketAddr, deadline: Instant) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(bin)
+        .args(["whois", "--json", &peer.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    // On its own thread: a read of the pipe has no time limit.
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    let answered = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))
+        .and_then(|out| {
+            let out = out?;
+            // It closed its output, so it is about to exit.
+            loop {
+                match child.try_wait()? {
+                    Some(status) => return Ok(status.success().then_some(out)),
+                    None if Instant::now() >= deadline => {
+                        return Err(std::io::ErrorKind::TimedOut.into())
+                    }
+                    None => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        });
+    if answered.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    answered
 }
 
 struct Cached {
@@ -199,7 +248,39 @@ impl TailnetAuth {
     }
 }
 
+/// What the tailnet user `login` may do under `policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginRole {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+/// `None`: this computer is not shared with `login`.
+fn login_role(policy: &HostPolicy, login: &str) -> Option<LoginRole> {
+    let is = |a: &str| a.eq_ignore_ascii_case(login);
+    if !policy.sharing {
+        None
+    } else if policy.owner_email.as_deref().is_some_and(is)
+        || policy.owner.as_deref().is_some_and(is)
+    {
+        Some(LoginRole::Owner)
+    } else if policy.viewers.iter().any(|a| is(a)) {
+        Some(LoginRole::Viewer)
+    } else if policy.allow.iter().any(|a| is(a)) {
+        Some(LoginRole::Editor)
+    } else {
+        None
+    }
+}
+
 impl ExternalAuthenticator for TailnetAuth {
+    fn link_still_allowed(&self, caller: &RelayCaller) -> Result<bool, String> {
+        let policy = self.policy()?;
+        let role = login_role(&policy, &caller.account);
+        Ok(policy.share_desktop && matches!(role, Some(LoginRole::Owner | LoginRole::Editor)))
+    }
+
     fn share_gateway(&self) -> Result<Option<std::path::PathBuf>, String> {
         let policy = self.policy()?;
         if !policy.sharing {
@@ -223,19 +304,9 @@ impl ExternalAuthenticator for TailnetAuth {
                 return None;
             }
         };
-        if !policy.sharing {
-            return None;
-        }
         let login = who.login.as_str();
-        let is = |a: &str| a.eq_ignore_ascii_case(login);
-        let owner = policy.owner_email.as_deref().is_some_and(is)
-            || policy.owner.as_deref().is_some_and(is);
-        let viewer = !owner && policy.viewers.iter().any(|a| is(a));
-        let allowed = owner || viewer || policy.allow.iter().any(|a| is(a));
-        if !allowed {
-            // Not shared with this user: the env token (if any) decides.
-            return None;
-        }
+        // Not shared with this user: the env token (if any) decides.
+        let role = login_role(&policy, login)?;
         let principal = Principal {
             id: format!("tailnet:{}", login.to_ascii_lowercase()),
             display_name: if who.name.is_empty() {
@@ -248,13 +319,20 @@ impl ExternalAuthenticator for TailnetAuth {
         };
         Some(Ok(ExternalGrant {
             principal,
-            view_only: viewer,
+            view_only: role == LoginRole::Viewer,
             host_only: !policy.share_desktop,
             account: Some(RelayCaller {
                 account: login.to_owned(),
                 email: login.contains('@').then(|| login.to_owned()),
                 name: (!who.name.is_empty()).then(|| who.name.clone()),
-                role: if owner { "owner" } else { "shared" }.into(),
+                user: String::new(),
+                role: if role == LoginRole::Owner {
+                    "owner"
+                } else {
+                    "shared"
+                }
+                .into(),
+                relay_role: String::new(),
                 // The tailnet vouched for this caller just now (no relay
                 // assertion to date it by).
                 issued_at: std::time::SystemTime::now()
@@ -346,6 +424,34 @@ mod tests {
         assert!(a.authenticate(&headers("100.101.1.1:5000")).is_none());
         let (a, _d) = auth(r#"{"owner_email":"alice@example.com"}"#);
         assert!(a.authenticate(&headers("100.101.1.2:5000")).is_none());
+    }
+
+    /// A tailnet client that hangs holds up a request for a moment, not for
+    /// good; one that answers is still asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_tailnet_client_that_hangs_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let peer = "192.0.2.1:5000".parse().unwrap();
+        let hangs = script("hangs", "exec sleep 20");
+        let started = Instant::now();
+        assert_eq!(whois_with(&[hangs], peer, Duration::from_millis(300)), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let fails = script("fails", "exit 1");
+        let answers = script(
+            "answers",
+            r#"echo '{"UserProfile":{"LoginName":"alice@example.com"}}'"#,
+        );
+        let who = whois_with(&[fails, answers], peer, Duration::from_secs(20)).unwrap();
+        assert_eq!(who.login, "alice@example.com");
     }
 
     #[test]

@@ -70,14 +70,14 @@ export const KEYVAULT_MANAGE_ARGS: { [K in KeyvaultManageOp]: OpArgs<K> } = {
 export const KEYVAULT_MANAGE_TAURI_UNSUPPORTED = KEYVAULT_MANAGE_OPERATIONS;
 
 type Handlers = { [K in KeyvaultManageOp]: (args: OpArgs<K>) => Promise<OpResult<K>> };
-type Request = <T>(method: KeyvaultManageOp, args?: Record<string, unknown>) => Promise<T>;
+type Request = <T>(method: KeyvaultManageOp, args?: Record<string, unknown>, wait?: number | null) => Promise<T>;
 
 /** The SwiftUI host answers each with the Keyvault (`keyvault.get`'s shape), or the action's error. */
 export function webkitKeyvaultManageOps(request: Request, toOverview: (wk: never) => KeyvaultOverview): Handlers {
   return {
-    "keyvault.showItems": async () => toOverview(await request<never>("keyvault.showItems")),
+    "keyvault.showItems": async () => toOverview(await request<never>("keyvault.showItems", {}, null)),
     "keyvault.delete": async ({ itemIds }) => {
-      await request("keyvault.delete", { ids: itemIds });
+      await request("keyvault.delete", { ids: itemIds }, null);
       return null;
     },
     "keyvault.run": async ({ command }) => {

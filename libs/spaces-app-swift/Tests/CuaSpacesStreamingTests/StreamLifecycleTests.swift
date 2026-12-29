@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import CoreGraphics
+import CoreVideo
 import Cua
 import Foundation
 import Testing
@@ -72,6 +73,10 @@ private final class GatedProvider: SpaceStreamSourceProviding, @unchecked Sendab
 
     private var down = false
     private var refused = 0
+    private var dropsLeft = 0
+
+    /// The next `n` opens connect, and drop again before they are over.
+    func dropNextOpens(_ n: Int) { lock.withLock { dropsLeft = n } }
 
     var opened: [FakeMedia] { lock.lock(); defer { lock.unlock() }; return medias }
     /// Opens refused so far (while `isDown`).
@@ -98,7 +103,14 @@ private final class GatedProvider: SpaceStreamSourceProviding, @unchecked Sendab
         let media = FakeMedia(id: "media-\(medias.count)")
         medias.append(media)
         sinks.append(frames)
+        let drops = dropsLeft > 0
+        if drops { dropsLeft -= 1 }
         lock.unlock()
+        if drops {
+            frames.onEvent(event: MediaEvent(kind: "closed", json: #"{"code":1012,"reason":"restarting"}"#))
+            // The session has the event before this open returns.
+            try await Task.sleep(for: .milliseconds(50))
+        }
         return media
     }
 
@@ -272,6 +284,95 @@ private func eventually(_ what: String, _ cond: @MainActor () async -> Bool) asy
         await session.stop()
         await session.start()
         #expect(session.status == .streaming && provider.opened.count == 2)
+        await session.stop()
+    }
+
+    /// The daemon took the reopened stream and dropped it at once (it was
+    /// still restarting): the session tries again. It used to ignore the
+    /// second drop and show a dead stream as live for good.
+    @Test func aStreamThatDropsWhileItReopensIsReopenedAgain() async throws {
+        let provider = GatedProvider(gated: false)
+        let session = LiveStreamSession(provider: provider)
+        session.reconnectDelays = [.milliseconds(1), .milliseconds(1), .milliseconds(1)]
+        await session.start()
+        provider.dropNextOpens(1)
+        let sink = try #require(provider.frameSinks.first)
+        sink.onEvent(event: MediaEvent(kind: "closed", json: #"{"code":1006,"reason":"reset"}"#))
+        await eventually("a third transport") { provider.opened.count == 3 && session.status == .streaming }
+        #expect(provider.opened.map(\.closeCount) == [1, 1, 0], "each dropped transport is closed")
+        await session.stop()
+    }
+
+    /// Every reopen dropped again: the stream fails, saying why.
+    @Test func aStreamThatKeepsDroppingWhileItReopensFails() async throws {
+        let provider = GatedProvider(gated: false)
+        let session = LiveStreamSession(provider: provider)
+        session.reconnectDelays = [.milliseconds(1), .milliseconds(1)]
+        await session.start()
+        provider.dropNextOpens(2)
+        let sink = try #require(provider.frameSinks.first)
+        sink.onEvent(event: MediaEvent(kind: "closed", json: #"{"code":1006,"reason":"reset"}"#))
+        await eventually("the failure") {
+            if case .failed = session.status { return true } else { return false }
+        }
+        guard case let .failed(why) = session.status else { return }
+        #expect(why.contains("restarting"), "\(why)")
+        #expect(!session.isReconnecting && provider.opened.count == 3)
+        await session.stop()
+    }
+
+    /// Reconnected, with no frame yet, the window needs a reopen that
+    /// activates it, and that open fails: nothing tries again, so the stream
+    /// fails. It used to stay on "Reconnecting" with no way to try again.
+    @Test func anOpenThatFailsAfterAReconnectIsAFailure() async throws {
+        let provider = GatedProvider(gated: false)
+        let window = StreamWindow(id: "w-1", app: "Terminal", title: "t", epoch: 1)
+        let session = LiveStreamSession(provider: provider, source: .window(window))
+        session.reconnectDelays = [.milliseconds(1)]
+        await session.start()
+        try #require(provider.frameSinks.first).onEvent(
+            event: MediaEvent(kind: "closed", json: #"{"code":1006,"reason":"reset"}"#))
+        await eventually("the reopen") { provider.opened.count == 2 && session.status == .streaming }
+        #expect(session.isReconnecting, "until its first frame")
+        // The reopen is over once its transport answers events.
+        try await Task.sleep(for: .milliseconds(50))
+        provider.isDown = true
+        try #require(provider.frameSinks.last).onEvent(event: MediaEvent(kind: "input_ack", json:
+            #"{"through_sequence":0,"delivered":false,"error":{"code":"would_require_activation"}}"#))
+        await eventually("the failure") {
+            if case .failed = session.status { return true } else { return false }
+        }
+        #expect(!session.isReconnecting)
+        await session.stop()
+    }
+
+    /// A window closed in the Space while one of its frames was still being
+    /// decoded: that frame does not bring the stream back, and the socket's
+    /// close that follows does not start reconnecting to a window that is gone.
+    @Test func aLateFrameDoesNotReviveAClosedWindow() async throws {
+        let provider = GatedProvider(gated: false)
+        let window = StreamWindow(id: "w-1", app: "Terminal", title: "t", epoch: 1)
+        let session = LiveStreamSession(provider: provider, source: .window(window))
+        session.reconnectDelays = [.milliseconds(1)]
+        await session.start()
+        let sink = try #require(provider.frameSinks.first)
+        sink.onEvent(event: MediaEvent(kind: "lifecycle", json: #"{"kind":"closed"}"#))
+        let closed = LiveStreamSession.Status.failed("the streamed target closed")
+        await eventually("the close") { session.status == closed }
+        var picture: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &picture)
+        session.ingest(try #require(picture),
+                       descriptor: StreamFrameBacklogTests.descriptor(width: 64, height: 64, sequence: 1))
+        #expect(session.status == closed)
+        sink.onEvent(event: MediaEvent(kind: "closed", json: #"{"code":4410,"reason":"target closed"}"#))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(session.status == closed && provider.opened.count == 1)
+        // Try again opens it, and its frames count.
+        await session.start()
+        #expect(session.status == .streaming)
+        session.ingest(try #require(picture),
+                       descriptor: StreamFrameBacklogTests.descriptor(width: 64, height: 64, sequence: 1))
+        #expect(session.decodedFrameCount == 1)
         await session.stop()
     }
 

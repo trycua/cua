@@ -89,6 +89,10 @@ pub struct MachineView {
     pub connected_at: Option<u64>,
     /// Client URL: `<public_url>/m/<id>`.
     pub url: String,
+    /// [`MachineRecord::share_label`]: names the machine in the origins of
+    /// its share links (`<s|p><key>-<share label>.<host domain>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_label: Option<String>,
     /// Allowlist (owner view only).
     pub allow: Vec<String>,
     /// View-only accounts (owner view only).
@@ -261,7 +265,7 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
     let machine_token = bearer(headers, header::AUTHORIZATION.as_str())
         .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX));
     if let Some(token) = machine_token {
-        let record = relay.directory.machine_for_token(token).ok_or_else(|| {
+        let record = relay.machine_for_token(token).ok_or_else(|| {
             auth_log::rejected(headers, Route::Machines, Reason::UnknownMachineToken, None);
             error(StatusCode::UNAUTHORIZED, "invalid computer token")
         })?;
@@ -280,7 +284,8 @@ pub(crate) async fn caller(relay: &Relay, headers: &HeaderMap) -> Result<Caller,
         auth_log::rejected(headers, Route::Machines, Reason::MissingToken, None);
         return Err(error(StatusCode::UNAUTHORIZED, "missing account token"));
     };
-    oidc.validate(token)
+    relay
+        .account_for_token(oidc, token)
         .await
         .map(|who| {
             let g = gate(relay, session_header(headers), &who);
@@ -345,7 +350,8 @@ impl FromRequestParts<Relay> for RegisterCaller {
                 .peek(code)
                 .and_then(|p| {
                     // Revoking a device also voids the codes it made.
-                    if pairing_creator_revoked(state, &p) {
+                    // So does erasing the account.
+                    if pairing_creator_revoked(state, &p) || state.admit(&p.identity()).is_err() {
                         Err(crate::pairing::PairingError::Invalid)
                     } else {
                         Ok(p)
@@ -428,6 +434,7 @@ fn view(relay: &Relay, headers: &HeaderMap, record: &MachineRecord, role: Role) 
                 .unwrap_or(0)
         }),
         url: relay.machine_url(headers, &record.id),
+        share_label: Some(record.share_label.clone()).filter(|l| !l.is_empty()),
         allow: if role == Role::Owner {
             record.allow.clone()
         } else {
@@ -460,8 +467,7 @@ fn authorize(caller: &Caller, relay: &Relay, id: &str) -> Result<(MachineRecord,
         )),
         Caller::Account(who, _) => {
             let record = relay
-                .directory
-                .get(id)
+                .machine_record(id)
                 .ok_or_else(|| directory_error(DirectoryError::NotFound))?;
             // Machines not shared with the caller are indistinguishable from
             // missing ones.
@@ -547,7 +553,7 @@ async fn register(
     if let Some(record) = &existing {
         if record.owner.id == who.account {
             let by_machine = bearer(&headers, MACHINE_AUTHORIZATION_HEADER)
-                .and_then(|t| relay.directory.machine_for_token(t))
+                .and_then(|t| relay.machine_for_token(t))
                 .is_some_and(|m| m.id == record.id);
             let live = relay.machine(&record.id).filter(|m| {
                 matches!(&m.registrant, Registrant::Account(owner) if owner == &record.owner.id)
@@ -948,6 +954,7 @@ fn locked_view(relay: &Relay, record: &MachineRecord, role: Role) -> MachineView
         version: String::new(),
         connected_at: None,
         url: String::new(),
+        share_label: None,
         allow: Vec::new(),
         viewers: Vec::new(),
         clients: Vec::new(),
@@ -1136,18 +1143,8 @@ async fn delete_one(
                 if !delete_spaces {
                     continue;
                 }
-                match relay.directory.remove(&child.id).await {
-                    Ok(_) | Err(DirectoryError::NotFound) => {
-                        relay.teams.forget_machine(&child.id);
-                        relay.devices.audit(
-                            &child.owner.id,
-                            AuditEvent::new("machine_removed")
-                                .device(caller.actor().as_deref())
-                                .machine(&child.id)
-                                .detail(format!("Space of removed computer {id}")),
-                        );
-                    }
-                    Err(e) => return directory_error(e),
+                if let Err(e) = remove_space(&relay, &child, &id, caller.actor()).await {
+                    return directory_error(e);
                 }
             }
             tracing::info!(machine = %id, "machine removed");
@@ -1160,6 +1157,46 @@ async fn delete_one(
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => directory_error(e),
+    }
+}
+
+/// Removes `space`, which the removed computer `computer` provided, and writes
+/// so to its owner's audit log. The owner may be somebody else: their erasure
+/// waits for this write but does not end the caller's request, and a Space
+/// their erasure removes, or has removed, is left to it.
+async fn remove_space(
+    relay: &Relay,
+    space: &MachineRecord,
+    computer: &str,
+    actor: Option<String>,
+) -> Result<(), DirectoryError> {
+    let owner = &space.owner.id;
+    let Some(_hold) = relay.erasures.try_hold_sync(&[owner]) else {
+        return Ok(());
+    };
+    // `space` was read before the hold: it may be gone, or somebody else's.
+    if relay
+        .directory
+        .get(&space.id)
+        .is_none_or(|now| now.owner.id != *owner)
+    {
+        return Ok(());
+    }
+    match relay.directory.remove(&space.id).await {
+        Ok(_) => {
+            relay.teams.forget_machine(&space.id);
+            relay.devices.audit(
+                owner,
+                AuditEvent::new("machine_removed")
+                    .device(actor.as_deref())
+                    .machine(&space.id)
+                    .detail(format!("Space of removed computer {computer}")),
+            );
+            Ok(())
+        }
+        // Whoever removed it wrote so.
+        Err(DirectoryError::NotFound) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1432,4 +1469,48 @@ fn audit_sharing(relay: &Relay, record: &MachineRecord, actor: Option<&str>) {
         .device(actor)
         .machine(&record.id),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::RelayConfig;
+
+    fn space(id: &str, owner: &str) -> MachineRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "owner": {"id": owner}, "token_sha256": id,
+            "host": "computer-1",
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn removing_a_space_writes_nothing_about_an_erased_owner() {
+        let relay = Relay::new(RelayConfig::default());
+        let bobs = space("space-0001", "bob");
+        relay.directory.insert_for_test(bobs.clone());
+        let remove = || remove_space(&relay, &bobs, "computer-1", Some("ada".into()));
+
+        // While bob is erased, the Space is left to the erasure.
+        let erasing = relay.begin_erase("bob");
+        remove().await.unwrap();
+        assert!(relay.directory.get("space-0001").is_some());
+        assert!(relay.audit_kinds("bob").is_empty());
+        drop(erasing);
+
+        remove().await.unwrap();
+        assert!(relay.directory.get("space-0001").is_none());
+        assert_eq!(relay.audit_kinds("bob"), ["machine_removed"]);
+
+        // Gone since it was read, or registered again by somebody else.
+        remove().await.unwrap();
+        relay
+            .directory
+            .insert_for_test(space("space-0001", "carol"));
+        remove().await.unwrap();
+        assert!(relay.directory.get("space-0001").is_some());
+        assert_eq!(relay.audit_kinds("bob"), ["machine_removed"]);
+        assert!(relay.audit_kinds("carol").is_empty());
+        relay.begin_erase("bob").requests_done().await;
+    }
 }

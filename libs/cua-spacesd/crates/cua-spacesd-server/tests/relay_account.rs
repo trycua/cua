@@ -422,6 +422,7 @@ async fn sharing_with_another_account_and_forged_assertions() {
             space_role: None,
             dev: None,
             dcls: None,
+            auth_time: None,
         });
     let response = http_client()
         .request(
@@ -623,5 +624,163 @@ async fn a_ticket_minted_under_a_chosen_principal_dies_with_the_share() {
     .await;
     std::fs::write(&s.policy_file, r#"{"owner":"ada"}"#).unwrap();
     assert!(!probe().await, "the ticket died with the share");
+    s.shutdown.cancel();
+}
+
+/// Bob, an editor, signs a file link and takes it out of the app. It works
+/// for whoever holds it until he is removed, through the relay and directly
+/// at the computer, and allowing him again does not bring it back.
+#[tokio::test]
+async fn a_signed_file_link_ends_when_its_signer_is_removed() {
+    let s = setup().await;
+    let machine = format!("/v1/machines/{}", s.machine_id);
+    let allow = |allow: serde_json::Value| {
+        let (s, machine) = (&s, machine.clone());
+        async move {
+            let body = serde_json::json!({ "allow": allow });
+            let (status, v) = s.api("PATCH", &machine, Some(&s.ada()), Some(body)).await;
+            assert_eq!(status, http::StatusCode::OK, "{v}");
+        }
+    };
+    let get = |url: String| async move {
+        let r = http_client()
+            .request(http::Request::get(url).body(full(Vec::new())).unwrap())
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        (status, body_bytes(r, 1 << 16).await)
+    };
+    let file = s.target.path("linked.txt");
+    let bob = s.client(TransportPreference::Native, Some(s.bob())).await;
+    let ada = s.client(TransportPreference::Native, Some(s.ada())).await;
+    allow(serde_json::json!(["bob@example.com"])).await;
+    let (code, _) = run_sh(&bob, &format!("printf linked > {file}")).await;
+    assert_eq!(code, Some(0));
+    let sign = |c: cua_spacesd_client::SpacesdClient| {
+        let path = file.clone();
+        async move {
+            c.filesystem()
+                .create_signed_url(CreateSignedUrlRequest {
+                    path,
+                    method: SignedUrlMethod::Get as i32,
+                    ttl: Some(cua_proto::wkt::Duration {
+                        seconds: 600,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .expect("an editor signs a link")
+                .into_inner()
+                .url_path
+        }
+    };
+    let bobs = sign(bob.clone()).await;
+    let adas = sign(ada.clone()).await;
+    let root = sign(s.target.client(TransportPreference::Native).await).await;
+    assert!(bobs.contains("&by=bob&"), "{bobs}");
+    assert!(!bobs.contains("example.com"), "no address in it: {bobs}");
+    let relayed = |link: &str| format!("{}{link}", s.url());
+    let direct = |link: &str| format!("{}{link}", s.target.url);
+    for link in [&bobs, &adas, &root] {
+        for url in [relayed(link), direct(link)] {
+            assert_eq!(get(url.clone()).await, (200, b"linked".to_vec()), "{url}");
+        }
+    }
+
+    // Removed at the relay: the relay stops the link, whoever sends it.
+    allow(serde_json::json!([])).await;
+    let (status, body) = get(relayed(&bobs)).await;
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    let r = http_client()
+        .request(
+            http::Request::get(relayed(&bobs))
+                .header("authorization", format!("Bearer {}", s.ada()))
+                .body(full(Vec::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), http::StatusCode::FORBIDDEN);
+    // Renaming the account in it does not pass the computer.
+    let renamed = bobs.replace("&by=bob&", "&by=ada&");
+    assert_eq!(get(relayed(&renamed)).await.0, 403);
+    // The others go on.
+    assert_eq!(get(relayed(&adas)).await.0, 200);
+    assert_eq!(get(relayed(&root)).await.0, 200);
+
+    // Removed on the computer: it stops the link by itself.
+    let policy = |p: &str| std::fs::write(&s.policy_file, p).unwrap();
+    policy(r#"{"owner":"ada","viewers":["bob@example.com"]}"#);
+    assert_eq!(get(direct(&bobs)).await.0, 403);
+    assert_eq!(get(direct(&adas)).await.0, 200);
+    policy(r#"{"owner":"ada"}"#);
+    allow(serde_json::json!(["bob@example.com"])).await;
+    assert_eq!(get(direct(&bobs)).await.0, 403, "it stays ended");
+    assert_eq!(get(relayed(&bobs)).await.0, 403, "it stays ended");
+    // A link signed after he was let in again works.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let again = sign(bob.clone()).await;
+    assert_eq!(get(relayed(&again)).await.0, 200);
+
+    // Stopping sharing ends every account's links, not the owner token's.
+    policy(r#"{"owner":"ada","sharing":false}"#);
+    assert_eq!(get(direct(&adas)).await.0, 403);
+    assert_eq!(get(direct(&root)).await.0, 200);
+    s.shutdown.cancel();
+}
+
+/// Setting the driver up and stopping it are for the root token alone: no
+/// account the relay lets in may do either.
+#[tokio::test]
+async fn only_the_root_token_initializes_or_stops_the_driver() {
+    let s = setup().await;
+    let (status, _) = s
+        .api(
+            "PATCH",
+            &format!("/v1/machines/{}", s.machine_id),
+            Some(&s.ada()),
+            Some(serde_json::json!({"allow": ["bob@example.com"]})),
+        )
+        .await;
+    assert_eq!(status, http::StatusCode::OK);
+    let ctx = &s.target.local.as_ref().unwrap().ctx;
+    let token = ctx.auth().token();
+    for account in [s.bob(), s.ada()] {
+        let c = s.client(TransportPreference::Native, Some(account)).await;
+        assert_eq!(health_code(&c).await, tonic::Code::Ok);
+        let refused = c
+            .system()
+            .init(InitRequest {
+                token: "a-token-of-their-own".into(),
+                env: [("ADDED".to_owned(), "1".to_owned())].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused}");
+        let refused = c
+            .system()
+            .shutdown(ShutdownRequest {
+                mode: ShutdownMode::DriverExit as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused}");
+    }
+    assert_eq!(ctx.auth().token(), token);
+    assert!(!ctx.init_state().env.contains_key("ADDED"));
+    assert!(!ctx.shutdown_token().is_cancelled());
+    // The root token does.
+    let root = s.target.client(TransportPreference::Native).await;
+    root.system()
+        .init(InitRequest {
+            env: [("ADDED".to_owned(), "1".to_owned())].into(),
+            ..Default::default()
+        })
+        .await
+        .expect("the root token initializes");
+    assert!(ctx.init_state().env.contains_key("ADDED"));
     s.shutdown.cancel();
 }

@@ -18,7 +18,11 @@
 
 #![cfg(target_os = "linux")]
 
-use std::process::{Command, Stdio};
+#[path = "support/desktop.rs"]
+mod desktop;
+use desktop::{launch, marker_value, snapshot, start_session};
+const TITLE: &str = "CuaTestHarness GTK3";
+
 use std::time::{Duration, Instant};
 
 use cua_driver_testkit::e2e::{
@@ -35,129 +39,11 @@ fn harness_exe() -> std::path::PathBuf {
         .unwrap_or_else(|| harness_app("harness-gtk3", "CuaTestHarness.Gtk3"))
 }
 
-fn launch(driver: &mut McpDriver) -> Option<(u32, u64)> {
-    let exe = harness_exe();
-    if !exe.exists() {
-        if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-            panic!("required GTK3 harness is missing at {exe:?}");
-        }
-        eprintln!("[desktop-linux] GTK3 harness not built ({exe:?}) — run tests/fixtures/build/linux.sh; skipping");
-        return None;
-    }
-    let launched = driver.reaper().spawn(
-        Command::new(&exe)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-    );
-    if let Err(error) = launched {
-        if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-            panic!("failed to launch required GTK3 harness {exe:?}: {error}");
-        }
-        eprintln!("[desktop-linux] GTK3 harness launch failed: {error}; skipping");
-        return None;
-    }
-    let deadline = Instant::now() + Duration::from_secs(14);
-    while Instant::now() < deadline {
-        let r = driver.call("list_windows", serde_json::json!({}));
-        if let Some(wins) = r.structured()["windows"].as_array() {
-            for w in wins {
-                if w["title"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("CuaTestHarness GTK3")
-                {
-                    let pid = w["pid"].as_u64().unwrap_or(0) as u32;
-                    let wid = w["window_id"].as_u64().unwrap_or(0);
-                    if pid != 0 && wid != 0 {
-                        driver.reaper().track_pid(pid);
-                        return Some((pid, wid));
-                    }
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(400));
-    }
-    if std::env::var_os("CUA_TEST_REQUIRE_FIXTURES").is_some() {
-        panic!("required GTK3 harness window never appeared");
-    }
-    eprintln!("[desktop-linux] harness window never appeared — graphical session + AT-SPI available? skipping");
-    None
-}
-
-fn ax_snapshot(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> serde_json::Value {
-    driver
-        .call(
-            "get_window_state",
-            serde_json::json!({ "session": session, "pid": pid as i64, "window_id": wid }),
-        )
-        .structured()
-        .clone()
-}
-
-/// Screen-absolute center (px) of the increment button from `elements[].frame`
-/// (AT-SPI Component extents are screen-absolute). The GTK3 harness sets the
-/// button's accessible NAME to `btn-increment`; match any element whose blob
-/// carries that aid and has a frame, so we're robust to the exact field name.
-fn increment_center(snap: &serde_json::Value) -> Option<(i64, i64)> {
-    let els = snap["elements"].as_array()?;
-    let btn = els.iter().find(|e| {
-        serde_json::to_string(e)
-            .map(|s| s.contains("btn-increment"))
-            .unwrap_or(false)
-            && e.get("frame").map(|f| f.is_object()).unwrap_or(false)
-    })?;
-    let f = &btn["frame"];
-    let (x, y, w, h) = (
-        f["x"].as_f64()?,
-        f["y"].as_f64()?,
-        f["w"].as_f64()?,
-        f["h"].as_f64()?,
-    );
-    Some(((x + w / 2.0) as i64, (y + h / 2.0) as i64))
-}
-
-fn element_center_containing(snap: &serde_json::Value, marker: &str) -> Option<(i64, i64)> {
-    let element = snap["elements"].as_array()?.iter().find(|element| {
-        serde_json::to_string(element)
-            .map(|serialized| serialized.contains(marker))
-            .unwrap_or(false)
-            && element
-                .get("frame")
-                .map(|frame| frame.is_object())
-                .unwrap_or(false)
-    })?;
-    let frame = &element["frame"];
-    Some((
-        (frame["x"].as_f64()? + frame["w"].as_f64()? / 2.0) as i64,
-        (frame["y"].as_f64()? + frame["h"].as_f64()? / 2.0) as i64,
-    ))
-}
-
-fn counter(snap: &serde_json::Value) -> Option<u64> {
-    let tree = snap["tree_markdown"].as_str()?;
-    let idx = tree.find("counter=")? + "counter=".len();
-    let digits: String = tree[idx..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
-}
-
-fn marker_value(snap: &serde_json::Value, marker: &str) -> Option<u64> {
-    let tree = snap["tree_markdown"].as_str()?;
-    let idx = tree.find(marker)? + marker.len();
-    let digits: String = tree[idx..]
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
-}
-
-fn tree_contains(snap: &serde_json::Value, marker: &str) -> bool {
-    snap["tree_markdown"]
-        .as_str()
-        .map(|tree| tree.contains(marker))
-        .unwrap_or(false)
+fn element_center_containing(
+    snap: &cua_driver_testkit::ToolResponse,
+    marker: &str,
+) -> Option<(i64, i64)> {
+    desktop::center(snap, |e| e.to_string().contains(marker))
 }
 
 fn desktop_input_route() -> DriverRoute {
@@ -179,15 +65,6 @@ fn desktop_screenshot_on_niri(driver: &mut McpDriver, session: &str) {
         serde_json::json!({ "session": session }),
     );
     assert!(!r.is_error(), "get_desktop_state failed: {}", r.text());
-}
-
-fn start_session(driver: &mut McpDriver, session: &str) {
-    let r = driver.call("start_session", serde_json::json!({ "session": session }));
-    assert!(
-        !r.is_error(),
-        "start_session {session} failed: {}",
-        r.text()
-    );
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────────
@@ -216,22 +93,9 @@ fn desktop_scope_windowless_click_lands_on_control() {
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch(&mut driver).expect("required GTK3 harness did not launch");
+        let (pid, wid) = launch(&mut driver);
 
-        // Settle for the AT-SPI tree to register the button + its extents.
-        let mut snap = ax_snapshot(&mut driver, &window_session, pid, wid);
-        let mut center = increment_center(&snap);
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while center.is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(400));
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
-            center = increment_center(&snap);
-        }
-        let Some((cx, cy)) = center else {
-            panic!("increment button frame not found in required GTK3 AT-SPI tree");
-        };
-        let pre = counter(&snap).unwrap_or(0);
-        println!("[desktop-linux] increment button screen-center=({cx},{cy}) pre-counter={pre}");
+        let (cx, cy, pre) = desktop::increment(&mut driver, &window_session, pid, wid);
         let posture = driver.call(
             "bring_to_front",
             serde_json::json!({"session": window_session, "pid": pid as i64, "window_id": wid}),
@@ -272,7 +136,8 @@ fn desktop_scope_windowless_click_lands_on_control() {
                     );
                 }
                 std::thread::sleep(Duration::from_millis(500));
-                post = counter(&ax_snapshot(&mut driver, &window_session, pid, wid)).unwrap_or(pre);
+                post = desktop::counter(&snapshot(&mut driver, &window_session, pid, wid))
+                    .unwrap_or(pre);
                 if post > pre {
                     break;
                 }
@@ -281,7 +146,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
         };
 
         assert!(
-            first_text.to_lowercase().contains("desktop scope"),
+            first_text.contains("on the desktop"),
             "click not reported as desktop-scope: {first_text}"
         );
         assert!(
@@ -289,6 +154,7 @@ fn desktop_scope_windowless_click_lands_on_control() {
             "counter did not advance after window-less desktop clicks: pre={pre} post={post} \
          (the harness window never became clickable at ({cx},{cy}) within the retry budget)"
         );
+        desktop::click_crop(&mut driver, &window_session, &desktop_session, pid, wid);
         Observation::delivered_with_fixture_state(Vec::new())
     });
 }
@@ -315,7 +181,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch(&mut driver).expect("required GTK3 harness did not launch");
+        let (pid, wid) = launch(&mut driver);
         let posture = driver.call(
             "bring_to_front",
             serde_json::json!({"session": window_session, "pid": pid as i64, "window_id": wid}),
@@ -326,7 +192,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
             posture.text()
         );
 
-        let mut snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+        let mut snap = snapshot(&mut driver, &window_session, pid, wid);
         let deadline = Instant::now() + Duration::from_secs(8);
         let (x, y) = loop {
             if let Some(center) = element_center_containing(&snap, "scroll-tall-viewport") {
@@ -337,7 +203,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
                 "visible GTK3 scroll target was not exposed in the AT-SPI tree"
             );
             std::thread::sleep(Duration::from_millis(300));
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+            snap = snapshot(&mut driver, &window_session, pid, wid);
         };
         // The fixture's outer scroller keeps every control reachable on a short
         // window. At niri's 1.5 scale smoke the window is 520 logical px tall
@@ -345,7 +211,11 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
         let mut target = (x, y);
         desktop_screenshot_on_niri(&mut driver, &desktop_session);
         for _ in 0..6 {
-            let Some(bounds) = snap.get("window_bounds").filter(|b| b.is_object()) else {
+            let Some(bounds) = snap
+                .structured()
+                .get("window_bounds")
+                .filter(|b| b.is_object())
+            else {
                 break;
             };
             let (bx, by, bw, bh) = (
@@ -373,7 +243,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
                 outer.text()
             );
             std::thread::sleep(Duration::from_millis(300));
-            snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+            snap = snapshot(&mut driver, &window_session, pid, wid);
             target = element_center_containing(&snap, "scroll-tall-viewport")
                 .expect("GTK3 scroll target left the AT-SPI tree");
         }
@@ -396,7 +266,7 @@ fn desktop_scope_windowless_scroll_lands_on_control() {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let after = loop {
-            let state = ax_snapshot(&mut driver, &window_session, pid, wid);
+            let state = snapshot(&mut driver, &window_session, pid, wid);
             let offset = marker_value(&state, "scroll_offset=").unwrap_or(before);
             if offset > before || Instant::now() >= deadline {
                 break offset;
@@ -436,7 +306,7 @@ fn desktop_scope_hotkey_releases_modifiers() {
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch(&mut driver).expect("required GTK3 harness did not launch");
+        let (pid, wid) = launch(&mut driver);
         let posture = driver.call(
             "bring_to_front",
             serde_json::json!({"session": window_session, "pid": pid as i64, "window_id": wid}),
@@ -463,7 +333,7 @@ fn desktop_scope_hotkey_releases_modifiers() {
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let state = ax_snapshot(&mut driver, &window_session, pid, wid);
+            let state = snapshot(&mut driver, &window_session, pid, wid);
             if marker_value(&state, "hotkeys=").unwrap_or(0) >= 1 {
                 break;
             }
@@ -488,7 +358,7 @@ fn desktop_scope_hotkey_releases_modifiers() {
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let state = ax_snapshot(&mut driver, &window_session, pid, wid);
+            let state = snapshot(&mut driver, &window_session, pid, wid);
             if marker_value(&state, "key_presses=").unwrap_or(0) >= 1 {
                 break;
             }
@@ -520,7 +390,7 @@ fn desktop_drag_route(native_wayland: bool) -> DriverRoute {
 
 /// X11 holds the modifier for the whole desktop drag and releases it after.
 /// Native Wayland pointer routes cannot carry keyboard modifier state, so the
-/// driver must refuse with `modified_pointer_unavailable` before dispatch: the
+/// driver must refuse with the reason `modified_pointer_unavailable` before dispatch: the
 /// fixture under the gesture sees no press, drag, or click, and a following
 /// plain key still arrives unmodified.
 #[test]
@@ -540,7 +410,7 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
         vec![OracleKind::FixtureState],
     );
     let case = if native_wayland {
-        case.expecting_refusal(vec![RefusalCode::ModifiedPointerUnavailable])
+        case.expecting_refusal(vec![RefusalCode::ForegroundUnavailable])
     } else {
         case
     };
@@ -551,7 +421,7 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
         let desktop_session = format!("{cell_id}-desktop");
         start_session(&mut driver, &window_session);
         start_session(&mut driver, &desktop_session);
-        let (pid, wid) = launch(&mut driver).expect("required GTK3 harness did not launch");
+        let (pid, wid) = launch(&mut driver);
         let posture = driver.call(
             "bring_to_front",
             serde_json::json!({"session": window_session, "pid": pid as i64, "window_id": wid}),
@@ -563,7 +433,7 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
         );
         std::thread::sleep(Duration::from_millis(300));
 
-        let snap = ax_snapshot(&mut driver, &window_session, pid, wid);
+        let snap = snapshot(&mut driver, &window_session, pid, wid);
         let (x, y) = element_center_containing(&snap, "btn-clicktarget")
             .expect("GTK3 drag target frame not found");
         let before_keys = marker_value(&snap, "key_presses=").unwrap_or(0);
@@ -590,25 +460,20 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
                 .and_then(RefusalCode::from_driver_code);
             assert_eq!(
                 code,
-                Some(RefusalCode::ModifiedPointerUnavailable),
+                Some(RefusalCode::ForegroundUnavailable),
                 "native Wayland returned the wrong refusal: {}; raw={}",
                 drag.text(),
                 drag.raw
             );
-            assert_eq!(
-                drag.text(),
-                "modified drags are unavailable on native Wayland: the pointer route cannot \
-                 carry keyboard modifier state. Drag without the modifier, or use the app's menu \
-                 item or keyboard shortcut."
-            );
+            assert_eq!(drag.structured()["reason"], "modified_pointer_unavailable");
             assert_eq!(drag.structured()["effect"], "refused");
             std::thread::sleep(Duration::from_millis(250));
-            let after = ax_snapshot(&mut driver, &window_session, pid, wid);
+            let after = snapshot(&mut driver, &window_session, pid, wid);
             assert_eq!(
                 (
                     marker_value(&after, "drag_events=").unwrap_or(before_drags),
                     marker_value(&after, "clicks=").unwrap_or(before_clicks),
-                    tree_contains(&after, "drag_modifier=none"),
+                    after.tree_text().contains("drag_modifier=none"),
                 ),
                 (before_drags, before_clicks, true),
                 "refused modified drag reached the GTK3 fixture"
@@ -622,8 +487,8 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
             );
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                let state = ax_snapshot(&mut driver, &window_session, pid, wid);
-                if tree_contains(&state, "drag_modifier=ctrl") {
+                let state = snapshot(&mut driver, &window_session, pid, wid);
+                if state.tree_text().contains("drag_modifier=ctrl") {
                     break;
                 }
                 assert!(
@@ -648,7 +513,7 @@ fn desktop_scope_drag_holds_and_releases_modifier() {
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let state = ax_snapshot(&mut driver, &window_session, pid, wid);
+            let state = snapshot(&mut driver, &window_session, pid, wid);
             if marker_value(&state, "key_presses=").unwrap_or(before_keys) > before_keys {
                 break;
             }

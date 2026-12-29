@@ -4,6 +4,8 @@ export { processMessagesForRendering } from './messageProcessing';
 // localStorage utilities (used by local adapter)
 export {
   type StorageConfig,
+  StorageReadError,
+  StorageWriteError,
   saveItemsToLocalStorage,
   loadItemsFromLocalStorage,
   saveItemToLocalStorage,

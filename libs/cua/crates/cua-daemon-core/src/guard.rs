@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use cua_sandbox_core::StateStore;
 use cua_vmm::hostvms::{self, HostVm, Launcher};
+use cua_vmm::process::{ProcId, Signal};
 use serde::Serialize;
 
 /// The file of Space lifetimes in a home (`cua-spaces`).
@@ -104,24 +105,32 @@ pub struct Records {
     pub lifetimes: HashMap<String, (u64, String)>,
 }
 
-fn stems(dir: &Path) -> HashSet<String> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| {
-            e.path()
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-        })
-        .collect()
+/// The names of the `*.json` in `dir` (none when there is no such directory).
+fn stems(dir: &Path) -> std::io::Result<HashSet<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e),
+    };
+    let mut names = HashSet::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|x| x == "json")
+            && let Some(name) = path.file_stem()
+        {
+            names.insert(name.to_string_lossy().to_string());
+        }
+    }
+    Ok(names)
 }
 
 impl Records {
-    /// Reads `home`'s records.
-    pub fn load(home: &Path) -> Self {
+    /// Reads `home`'s records. An error is never "nothing is recorded": a VM
+    /// no record names is ended with its disk.
+    pub fn load(home: &Path) -> std::io::Result<Self> {
         let state = home.join("sandboxes");
+        let sandboxes = stems(&state)?;
+        let pool = stems(&state.join(".pool"))?;
         let mut lifetimes = HashMap::new();
         if let Some(Ok(map)) = std::fs::read(home.join(LIFETIMES_FILE))
             .ok()
@@ -142,7 +151,7 @@ impl Records {
         }
         // A local Space's lifetime is its sandbox's own record
         // (`sandboxes/<name>.json`), which wins over the file's.
-        for name in stems(&state) {
+        for name in &sandboxes {
             let Some(v) = std::fs::read(state.join(format!("{name}.json")))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
@@ -154,14 +163,14 @@ impl Records {
                     .get("on_expire")
                     .and_then(|x| x.as_str())
                     .unwrap_or("delete");
-                lifetimes.insert(name, (at, how.to_string()));
+                lifetimes.insert(name.clone(), (at, how.to_string()));
             }
         }
-        Self {
-            sandboxes: stems(&state),
-            pool: stems(&state.join(".pool")),
+        Ok(Self {
+            sandboxes,
+            pool,
             lifetimes,
-        }
+        })
     }
 }
 
@@ -229,21 +238,26 @@ fn now_secs() -> u64 {
 /// Stops the process of a VM (TERM, then KILL), after checking that the pid
 /// is still that VM, and cleans up its parent `pasta` helper on Linux if any.
 async fn end_process(vm: &HostVm) -> Result<(), String> {
+    // Its identity first, so what is checked is what is signalled.
+    let process = ProcId::of(vm.pid);
     if !hostvms::still_running(vm) {
         return Ok(());
     }
+    let Some(process) = process else {
+        return Err(format!("pid {} could not be identified", vm.pid));
+    };
     let pasta = cua_vmm::pasta::parent_qemu_pasta(vm.pid, &vm.root);
     let stopped = async {
-        cua_vmm::host::signal(vm.pid, "TERM");
+        process.signal(Signal::Term);
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            if !hostvms::still_running(vm) {
+            if !process.running() {
                 return Ok(());
             }
         }
-        cua_vmm::host::signal(vm.pid, "KILL");
+        process.signal(Signal::Kill);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if hostvms::still_running(vm) {
+        if process.running() {
             return Err(format!("pid {} did not exit", vm.pid));
         }
         Ok(())
@@ -324,23 +338,49 @@ pub async fn sweep_home(
     policy: &Policy,
     dry_run: bool,
 ) -> Vec<Ended> {
-    let rec = Records::load(home);
-    let now = now_secs();
+    let unread = |e: std::io::Error| {
+        tracing::warn!(home = %home.display(), error = %e, "the records of this home's VMs could not be read; none is ended");
+    };
+    let rec = match Records::load(home) {
+        Ok(rec) => rec,
+        Err(e) => {
+            unread(e);
+            return Vec::new();
+        }
+    };
     let mut out = Vec::new();
     for vm in vms {
         let starter = Launcher::read(&vm.dir());
         let starter_alive = starter.as_ref().is_some_and(Launcher::alive);
-        let Some(reason) = judge(
-            vm,
-            &rec,
-            daemon_alive,
-            starter.as_ref(),
-            starter_alive,
-            now,
-            policy,
-        ) else {
+        let verdict = |rec: &Records| {
+            judge(
+                vm,
+                rec,
+                daemon_alive,
+                starter.as_ref(),
+                starter_alive,
+                now_secs(),
+                policy,
+            )
+        };
+        let Some(mut reason) = verdict(&rec) else {
             continue;
         };
+        if !dry_run {
+            // Ending the VMs before it took time, in which it may have been
+            // recorded or its lifetime moved: judged again on what is there now.
+            let rec = match Records::load(home) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    unread(e);
+                    break;
+                }
+            };
+            match verdict(&rec) {
+                Some(now) => reason = now,
+                None => continue,
+            }
+        }
         let error = if dry_run {
             None
         } else {
@@ -515,9 +555,22 @@ mod tests {
             r#"{"local:a":{"expires_at_unix":900,"on_expire":"delete"},"local:b":{"expires_at_unix":700,"on_expire":"delete"}}"#,
         )
         .unwrap();
-        let r = Records::load(home.path());
+        let r = Records::load(home.path()).unwrap();
         assert_eq!(r.lifetimes["a"], (500, "suspend".to_string()));
         assert_eq!(r.lifetimes["b"], (700, "delete".to_string()));
+    }
+
+    #[tokio::test]
+    async fn records_that_cannot_be_read_end_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let mut v = vm("web", 99_999);
+        v.root = home.path().join("vmm").join("qemu");
+        let sweep =
+            async || sweep_home(home.path(), &[v.clone()], false, &Policy::default(), true).await;
+        assert_eq!(sweep().await.len(), 1, "with no records it is nobody's");
+        // A directory that does not list (here: it is none).
+        std::fs::write(home.path().join("sandboxes"), b"").unwrap();
+        assert_eq!(sweep().await, []);
     }
 
     const NOW: u64 = 1_000_000;

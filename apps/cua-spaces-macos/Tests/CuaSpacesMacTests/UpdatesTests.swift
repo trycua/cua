@@ -285,6 +285,22 @@ struct UpdatesTests {
         #expect(driver.state.message == UpdateUserDriver.restartStuckMessage)
     }
 
+    /// The restart failed, or the person cancelled the password prompt: they
+    /// were told, and the app must not quit under them seconds later.
+    @Test(arguments: [true, false]) func aRestartThatEndedDoesNotQuitTheApp(failed: Bool) {
+        let driver = UpdateUserDriver(currentVersion: "0.9.2")
+        var timers: [() -> Void] = []
+        var quits = 0
+        driver.schedule = { _, work in timers.append(work) }
+        driver.quitApp = { quits += 1 }
+        driver.resumeSilentUpdate = {}
+        driver.silentlyDownloaded(version: "0.9.3")
+        #expect(driver.installNow())
+        if failed { driver.handleError("offline") } else { driver.restartAborted() }
+        timers.removeFirst()()
+        #expect(quits == 0 && timers.isEmpty)
+    }
+
     @Test func aNewerClickSupersedesAnOlderRestartTimer() {
         let driver = UpdateUserDriver(currentVersion: "0.9.2")
         var timers: [() -> Void] = []

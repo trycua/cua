@@ -15,7 +15,7 @@ import json
 import time
 import traceback
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
@@ -229,9 +229,10 @@ class BatchRunner:
     async def run_job(self, job: Job) -> JobResult:
         """Run one variant; retry infrastructure failures up to ``retries`` times.
 
-        A retry starts over in a fresh sandbox. Only failures before the task
-        was evaluated retry (sandbox start, connection, setup errors); an agent
-        failure, a finished evaluation or a cancellation never does.
+        A retry starts over in a fresh sandbox. Only failures before the agent
+        started retry (sandbox start, connection, setup errors): once it has,
+        another run would be a second attempt at the task. An agent failure, a
+        grader error or a cancellation never retries.
         """
         retries = 0
         while True:
@@ -268,8 +269,12 @@ class BatchRunner:
         result._setup_started = None  # type: ignore[attr-defined]
         result._timing = {}  # type: ignore[attr-defined]
         result._error_obj = None  # type: ignore[attr-defined]
+        agent_started = False
         started = time.monotonic()
         job.output_dir.mkdir(parents=True, exist_ok=True)
+        # An earlier run in the same --output-dir (or the attempt being retried)
+        # left its result here. If this one is killed, that must not pass for its own.
+        (job.output_dir / "result.json").unlink(missing_ok=True)
         self._status(job, "starting")
 
         opener, attach = self._opener, self._attach
@@ -279,6 +284,10 @@ class BatchRunner:
         def on_progress(event: Progress) -> None:
             print(f"[sandbox] {event.stage}: {event.message}")
             self.reporter.progress(job, event)
+
+        def on_agent_start() -> None:
+            nonlocal agent_started
+            agent_started = True
 
         with task_log(job.output_dir / "run.log"):
             print(f"== {job.name} on {target.on} ({result.backend}) ==")
@@ -302,7 +311,12 @@ class BatchRunner:
                     session = attach(sandbox, spec)
                     try:
                         episode = await run_episode(
-                            env, job.variant, self.opts, job.output_dir, session=session
+                            env,
+                            job.variant,
+                            self.opts,
+                            job.output_dir,
+                            session=session,
+                            on_agent_start=on_agent_start,
                         )
                     finally:
                         await session.close()
@@ -321,10 +335,14 @@ class BatchRunner:
                 print("\n✗ Task cancelled (sandbox released)")
                 self._finish(job, result, started)
                 raise
-            except Exception as error:  # noqa: BLE001 - one variant never stops the batch
+            # One variant never stops the batch. Task code runs in this process,
+            # so its sys.exit() arrives here too.
+            except (Exception, SystemExit) as error:  # noqa: BLE001
                 result.error = explain_error(error, spec, target)
                 result._error_obj = error  # type: ignore[attr-defined]
-                result._retryable = not isinstance(error, TargetError)  # type: ignore[attr-defined]
+                result._retryable = not (  # type: ignore[attr-defined]
+                    agent_started or isinstance(error, TargetError)
+                )
                 traceback.print_exc()
                 print(f"\n✗ Task failed: {result.error}")
         self._finish(job, result, started)
@@ -334,7 +352,11 @@ class BatchRunner:
         from ..results import _now_utc, harbor_trial_fields
 
         result.duration_s = round(time.monotonic() - started, 2)
-        payload = {"schema_version": RESULT_SCHEMA_VERSION, **asdict(result)}
+        # Not asdict(): it deep-copies the evaluation, which may hold anything.
+        payload = {
+            "schema_version": RESULT_SCHEMA_VERSION,
+            **{f.name: getattr(result, f.name) for f in fields(result)},
+        }
         # Harbor TrialResult fields, additive (harbor tooling reads them).
         payload.update(
             harbor_trial_fields(
@@ -361,5 +383,5 @@ class BatchRunner:
             (job.output_dir / "result.json").write_text(json.dumps(payload, indent=2))
         except OSError:
             pass
-        fields = {"reward": result.reward, "error": result.error}
-        self._status(job, result.status, **{k: v for k, v in fields.items() if v is not None})
+        update = {"reward": result.reward, "error": result.error}
+        self._status(job, result.status, **{k: v for k, v in update.items() if v is not None})

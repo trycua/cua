@@ -600,31 +600,164 @@ EOF
 
 # ---------------------------------------------------------------- the removal steps
 
-# The app's own executable only: the daemon it started is stopped, with the
-# Spaces, by the steps after it.
-app_patterns() {
+# Processes are recognised by the program file they run, as the kernel reports
+# it, never by their name or command line: those are text that any process may
+# carry (an editor or a grep with one of our folders in its arguments). What
+# cannot be recognised is left running, with a warning.
+
+# can_identify_processes: whether this computer can tell what a process runs.
+can_identify_processes() {
     case "$os" in
-    darwin) printf '%s\n' 'Cua Spaces\.app/Contents/MacOS/(CuaSpacesMac|Cua Spaces)( |$)' ;;
+    darwin) has lsof && has ps ;;
+    linux) [ -d "$sysroot/proc" ] ;;
+    *) return 1 ;;
+    esac
+}
+
+# real_path FILE: FILE with links resolved, as the kernel reports it.
+real_path() {
+    readlink -f "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+# proc_exe PID: the program file PID runs. Not `ps -o comm=` on macOS: that is
+# the name the process gave itself. The first text mapping is the program.
+proc_exe() {
+    case "$os" in
+    darwin) lsof -a -nPw -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | sed -n 1p ;;
+    linux) readlink "$sysroot/proc/$1/exe" 2>/dev/null | sed 's/ (deleted)$//' ;;
+    esac
+}
+
+# proc_started PID: when PID started. A PID that was reused has another value.
+proc_started() {
+    case "$os" in
+    darwin) ps -o lstart= -p "$1" 2>/dev/null || true ;;
+    # Field 22; the name in field 2 may contain spaces and parentheses.
+    linux) sed 's/.*) //' "$sysroot/proc/$1/stat" 2>/dev/null | cut -d ' ' -f 20 ;;
+    esac
+}
+
+# proc_runs PID PROGRAM: PID runs the installed PROGRAM. An AppImage runs its
+# program from a private mount; its runtime names the AppImage in APPIMAGE.
+proc_runs() {
+    exe="$(proc_exe "$1")"
+    case "$exe" in
+    "") return 1 ;;
+    "$2") ! is_appimage "$2" ;;
+    */.mount_*/cua-spaces | */.mount_*/cua-spaces-app)
+        [ "$os" = linux ] && [ -r "$sysroot/proc/$1/environ" ] &&
+            tr '\0' '\n' <"$sysroot/proc/$1/environ" 2>/dev/null | grep -Fqx "APPIMAGE=$2"
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+# pids_running PROGRAM: the PIDs that run PROGRAM.
+pids_running() {
+    case "$os" in
+    darwin)
+        lsof -nPw -d txt -Fpn 2>/dev/null | CUA_PROGRAM="$1" awk '
+            /^p/ { pid = substr($0, 2); first = 1; next }
+            /^n/ && first { first = 0; if (substr($0, 2) == ENVIRON["CUA_PROGRAM"]) print pid }'
+        ;;
     linux)
-        printf '%s\n' "^$sysroot/opt/Cua Spaces/cua-spaces(-app)?( |\$)"
-        printf '%s\n' '^/tmp/\.mount_[^/]*/cua-spaces(-app)?( |$)'
+        for proc in "$sysroot"/proc/[0-9]*; do
+            if proc_runs "${proc##*/}" "$1"; then printf '%s\n' "${proc##*/}"; fi
+        done
         ;;
     esac
 }
 
-app_running() {
-    while IFS= read -r pattern; do
-        [ -n "$pattern" ] || continue
-        if pgrep -f "$pattern" >/dev/null 2>&1; then return 0; fi
+# processes_of PROGRAMS: "PID|STARTED|PROGRAM" for each live process that runs
+# one of PROGRAMS (one path per line).
+processes_of() {
+    while IFS= read -r program; do
+        [ -n "$program" ] || continue
+        program="$(real_path "$program")"
+        for pid in $(pids_running "$program"); do
+            started="$(proc_started "$pid")"
+            if [ -n "$started" ] && kill -0 "$pid" 2>/dev/null; then
+                printf '%s|%s|%s\n' "$pid" "$started" "$program"
+            fi
+        done
     done <<EOF
-$(app_patterns)
+$1
 EOF
-    return 1
+}
+
+# signal_processes SIGNAL PROCESSES: signals each listed process on its own,
+# after checking again that it is the process that was listed.
+signal_processes() {
+    while IFS='|' read -r pid started program; do
+        case "$pid" in
+        "" | *[!0-9]*) continue ;;
+        esac
+        if [ "$pid" -gt 1 ] && [ "$pid" != "$$" ] && [ -n "$started" ] &&
+            [ "$(proc_started "$pid")" = "$started" ] && proc_runs "$pid" "$program"; then
+            kill -s "$1" "$pid" 2>/dev/null || true
+        fi
+    done <<EOF
+$2
+EOF
+}
+
+# stop_programs PROGRAMS: stops what runs one of PROGRAMS: TERM, then KILL for
+# those of the same processes that are still there two seconds later.
+stop_programs() {
+    processes="$(processes_of "$1")"
+    [ -n "$processes" ] || return 0
+    signal_processes TERM "$processes"
+    waited=0
+    while [ -n "$(processes_of "$1")" ] && [ "$waited" -lt 2 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    [ -n "$(processes_of "$1")" ] || return 0
+    signal_processes KILL "$processes"
+    sleep 1
+    left="$(processes_of "$1")"
+    [ -n "$left" ] || return 0
+    while IFS='|' read -r pid started program; do
+        warn "$program is still running (process $pid); quit it yourself"
+    done <<EOF
+$left
+EOF
+    failed=1
+}
+
+# The app's own executable only: the daemon it started is stopped, with the
+# Spaces, by the steps after it.
+app_programs() {
+    while IFS= read -r app; do
+        [ -n "$app" ] || continue
+        case "$os" in
+        darwin)
+            [ -d "$app" ] || continue
+            is_cua_app "$app" || continue
+            for program in "$app/Contents/MacOS/CuaSpacesMac" "$app/Contents/MacOS/Cua Spaces"; do
+                [ ! -f "$program" ] || printf '%s\n' "$program"
+            done
+            ;;
+        linux) if [ -f "$app" ] && is_linux_app_bin "$app"; then printf '%s\n' "$app"; fi ;;
+        esac
+    done <<EOF
+$(app_candidates)
+EOF
+    if [ "$os" = linux ]; then
+        for program in "$sysroot/opt/Cua Spaces/cua-spaces" "$sysroot/opt/Cua Spaces/cua-spaces-app"; do
+            [ ! -f "$program" ] || printf '%s\n' "$program"
+        done
+    fi
 }
 
 quit_app() {
-    has pgrep || return 0
-    app_running || return 0
+    programs="$(app_programs)"
+    [ -n "$programs" ] || return 0
+    if ! can_identify_processes; then
+        warn "cannot tell whether Cua Spaces is running; quit it yourself if it is"
+        return 0
+    fi
+    [ -n "$(processes_of "$programs")" ] || return 0
     if [ "$dry_run" = 1 ]; then
         say "[dry-run] quit Cua Spaces"
         return 0
@@ -632,27 +765,13 @@ quit_app() {
     info "quitting Cua Spaces"
     if [ "$os" = darwin ] && has osascript; then
         bounded 15 osascript -e 'tell application id "com.trycua.spaces.macos" to quit' >/dev/null 2>&1 || true
+        waited=0
+        while [ -n "$(processes_of "$programs")" ] && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
     fi
-    waited=0
-    while app_running && [ "$waited" -lt 10 ]; do
-        sleep 1
-        waited=$((waited + 1))
-    done
-    if app_running; then
-        while IFS= read -r pattern; do
-            [ -n "$pattern" ] || continue
-            pkill -TERM -f "$pattern" >/dev/null 2>&1 || true
-        done <<EOF
-$(app_patterns)
-EOF
-        sleep 2
-        while IFS= read -r pattern; do
-            [ -n "$pattern" ] || continue
-            pkill -KILL -f "$pattern" >/dev/null 2>&1 || true
-        done <<EOF
-$(app_patterns)
-EOF
-    fi
+    stop_programs "$programs"
 }
 
 # The host service: `cua host remove` unregisters this computer from the relay
@@ -753,8 +872,20 @@ EOF
         ;;
     esac
     # A host driver copy still running from the cua home.
-    if [ -d "$cua_home/host/bin" ] && [ "$dry_run" = 0 ] && has pkill; then
-        pkill -f "$cua_home/host/bin/" >/dev/null 2>&1 || true
+    if [ "$dry_run" = 0 ]; then
+        host_programs=""
+        for program in "$cua_home/host/bin"/*; do
+            [ -f "$program" ] && [ -x "$program" ] || continue
+            host_programs="$host_programs$program
+"
+        done
+        if [ -z "$host_programs" ]; then
+            :
+        elif can_identify_processes; then
+            stop_programs "$host_programs"
+        else
+            warn "cannot tell whether a program in $cua_home/host/bin is still running; quit it yourself if it is"
+        fi
     fi
 }
 
@@ -873,6 +1004,7 @@ sign_out() {
             fi
         fi
     fi
+    may_clean_home || return 0
     while IFS= read -r h; do
         [ -n "$h" ] || continue
         for name in $SESSION_FILES; do
@@ -1068,12 +1200,20 @@ clean_profiles() {
 # Spaces and their data only with --delete-spaces.
 clean_state() {
     [ -d "$cua_home" ] || return 0
+    if [ "$home_recognised" = 0 ]; then
+        warn "CUA_HOME=$cua_home has no Cua files in it; leaving it alone"
+        return 0
+    fi
+    if ! may_clean_home; then
+        warn "not touching $cua_home: CUA_HOME is a folder that others use too"
+        return 0
+    fi
     if [ "$delete_spaces" = 1 ]; then
         if [ "$volume_mounted" = 1 ]; then
             warn "not deleting $cua_home while Cua Volume is mounted"
             return 0
         fi
-        delete_home
+        rm_path "$cua_home"
         return 0
     fi
     while IFS= read -r h; do
@@ -1110,23 +1250,20 @@ EOF
     fi
 }
 
-# delete_home: the whole cua home, for --delete-spaces. A CUA_HOME that Cua did
-# not create (no Cua files inside) is left alone.
-delete_home() {
-    if [ -n "${CUA_HOME:-}" ] && [ "$home_recognised" = 0 ]; then
-        warn "CUA_HOME=$cua_home has no Cua files in it; leaving it alone"
-        return 0
-    fi
-    rm_path "$cua_home"
+# may_clean_home: whether the cua home may lose files. Names such as bin, config
+# and cache also exist in folders that are not Cua's, so a CUA_HOME that was set
+# by hand must hold Cua files and not be a folder like the user's home.
+may_clean_home() {
+    [ "$home_recognised" = 1 ] && safe_path "$cua_home"
 }
 
-# A CUA_HOME that was set by hand is only deleted when Cua files are in it,
-# checked before any step removes some of them.
+# Checked before any step removes some of the files.
 home_recognised=1
 recognise_home() {
-    [ -n "${CUA_HOME:-}" ] || return 0
+    [ "${cua_home%/}" != "$HOME/.cua" ] || return 0
     home_recognised=0
-    for name in host sandboxes vmm daemon.json config.toml credentials.json spaces.json volume keyvault.sock; do
+    for name in host sandboxes vmm daemon.json config.toml credentials.json spaces.json volume keyvault.sock \
+        cua.sock spacesd env-tokens.json fleet-gc.lock host_consented spaces-install-mode; do
         if [ -e "$cua_home/$name" ]; then home_recognised=1; fi
     done
 }
@@ -1211,6 +1348,47 @@ check_url() {
     esac
 }
 
+# wget_https URL DEST: wget alone follows a redirect from HTTPS to plain HTTP
+# (its --https-only covers recursive downloads only), so each redirect is
+# followed here, and from an https:// URL only to another one. Needs GNU wget:
+# one without --max-redirect fails instead of following on its own.
+wget_https() {
+    at="$1"
+    hops=0
+    while [ "$hops" -le 10 ]; do
+        answer="$(LC_ALL=C wget -S --max-redirect=0 --tries=3 --timeout=60 -O "$2" "$at" 2>&1)" && return 0
+        # Where the last response redirects to, if it is a redirect.
+        next="$(printf '%s\n' "$answer" | tr -d '\r' | awk '
+            $1 ~ /^HTTP\// { code = $2; to = "" }
+            tolower($1) == "location:" { to = $2 }
+            END { if (code ~ /^30[12378]$/) print to }')"
+        case "$next" in
+        //*) next="${at%%:*}:$next" ;;
+        /*)
+            host="${at#*://}"
+            next="${at%%:*}://${host%%/*}$next"
+            ;;
+        esac
+        case "$next" in
+        "") return 1 ;;
+        https://*) ;;
+        *)
+            case "$1|$next" in
+            http://*"|http://"*) ;;
+            *)
+                warn "refusing a redirect to a non-HTTPS URL: $next"
+                return 1
+                ;;
+            esac
+            ;;
+        esac
+        at="$next"
+        hops=$((hops + 1))
+    done
+    warn "too many redirects: $1"
+    return 1
+}
+
 fetch() { # URL DEST
     check_url "$1"
     if has curl; then
@@ -1220,7 +1398,7 @@ fetch() { # URL DEST
         esac
         curl --proto "$proto" --proto-redir "$proto" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
     elif has wget; then
-        wget -q -O "$2" "$1"
+        wget_https "$1" "$2"
     else
         return 1
     fi

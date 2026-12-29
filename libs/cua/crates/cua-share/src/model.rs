@@ -255,7 +255,7 @@ pub struct Waiting {
 }
 
 /// One share, as the daemon keeps it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     /// `share-` plus 16 hex: the handle for `cua share stop`.
     pub handle: String,
@@ -293,6 +293,26 @@ pub struct Share {
     /// serves nothing until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+}
+
+/// Without the key and the link, which let whoever has them open a public
+/// share: this is what ends up in logs.
+impl std::fmt::Debug for Share {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Share")
+            .field("handle", &self.handle)
+            .field("name", &self.name)
+            .field("target", &self.target)
+            .field("access", &self.access)
+            .field("owner", &self.owner)
+            .field("teams", &self.teams)
+            .field("created_ms", &self.created_ms)
+            .field("expires_ms", &self.expires_ms)
+            .field("tcp", &self.tcp)
+            .field("origin", &self.origin)
+            .field("waiting", &self.waiting)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Share {
@@ -386,5 +406,28 @@ mod tests {
         assert!(check_ttl(Duration::from_secs(60)).is_ok());
         assert!(check_ttl(MAX_TTL).is_ok());
         assert!(check_ttl(MAX_TTL + Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn debug_output_has_no_token() {
+        let token = random_hex(20);
+        let share = Share {
+            handle: "share-1".into(),
+            key: token.clone(),
+            name: None,
+            target: Target::Port { port: 3000 },
+            access: Access::Public,
+            owner: Owner::default(),
+            teams: vec![],
+            created_ms: 1,
+            expires_ms: None,
+            url: format!("https://example.test/{token}/"),
+            tcp: None,
+            origin: None,
+            waiting: None,
+        };
+        let shown = format!("{share:?}");
+        assert!(shown.contains("share-1"), "{shown}");
+        assert!(!shown.contains(&token), "{shown}");
     }
 }

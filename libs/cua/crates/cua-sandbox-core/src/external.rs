@@ -84,6 +84,15 @@ pub const START_MARGIN: Duration = Duration::from_secs(60);
 
 /// How many stderr lines an error message carries.
 const STDERR_TAIL: usize = 20;
+/// The most a call may answer on stdout: a guest command's collected output
+/// ([`cua_vmm::exec::MAX_COLLECTED_OUTPUT`]) in base64, with room to spare.
+const MAX_ANSWER: usize = 128 << 20;
+/// How much of the end of a call's stderr is kept.
+const MAX_STDERR: usize = 64 << 10;
+/// How long a finished call's output may still arrive. Written before the
+/// exit, it is in the pipes already; what holds them open longer is a process
+/// the provider left running (`start` may leave the VM's own).
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// The guest port cua-spacesd listens on unless a provider says otherwise.
 const DEFAULT_SPACESD_PORT: u16 = crate::ENV_PORT;
@@ -580,7 +589,7 @@ fn check_manifest(name: &str, m: Manifest) -> Result<(Manifest, Kind), String> {
 /// Runs `info` synchronously (discovery is synchronous: it backs the
 /// placement checks), with [`INFO_TIMEOUT`].
 fn info_blocking(path: &Path) -> Result<Manifest, String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new(path)
         .arg("info")
@@ -593,39 +602,29 @@ fn info_blocking(path: &Path) -> Result<Manifest, String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"{}");
     }
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        if let Some(o) = stdout.as_mut() {
-            let _ = o.read_to_end(&mut s);
-        }
-        s
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        if let Some(e) = stderr.as_mut() {
-            let _ = e.read_to_end(&mut s);
-        }
-        s
-    });
+    let out = PipeReader::spawn(child.stdout.take(), MAX_INFO);
+    let err = PipeReader::spawn(child.stderr.take(), MAX_INFO);
     let deadline = std::time::Instant::now() + INFO_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
             Ok(None) => {
+                let why = if out.overflowed() || err.overflowed() {
+                    format!("info answered more than {MAX_INFO} bytes")
+                } else if std::time::Instant::now() >= deadline {
+                    format!("info timed out after {}s", INFO_TIMEOUT.as_secs())
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("info timed out after {}s", INFO_TIMEOUT.as_secs()));
+                return Err(why);
             }
             Err(e) => return Err(format!("info: {e}")),
         }
     };
-    let out = out_reader.join().unwrap_or_default();
-    let err = err_reader.join().unwrap_or_default();
+    let (out, err) = (out.finish(), err.finish());
     let tail = stderr_tail(&String::from_utf8_lossy(&err));
     if !status.success() {
         let why = protocol_error(&out)
@@ -634,6 +633,73 @@ fn info_blocking(path: &Path) -> Result<Manifest, String> {
         return Err(with_tail(format!("info failed: {why}"), &tail));
     }
     serde_json::from_slice(&out).map_err(|e| with_tail(format!("info answered {e}"), &tail))
+}
+
+/// The most `info` may print on stdout, and on stderr.
+const MAX_INFO: usize = 4 << 20;
+
+/// Reads a child's pipe on a thread of its own, up to a limit. The thread ends
+/// with the pipe, which a process the child left running can hold open: it is
+/// never joined.
+struct PipeReader {
+    read: Arc<std::sync::Mutex<Vec<u8>>>,
+    limit: usize,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn(pipe: Option<impl std::io::Read + Send + 'static>, limit: usize) -> Self {
+        let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (end, ended) = std::sync::mpsc::channel();
+        let into = read.clone();
+        std::thread::spawn(move || {
+            // Dropped with the thread, which tells `finish`.
+            let _end = end;
+            let Some(mut pipe) = pipe else { return };
+            let mut buf = [0u8; 16 * 1024];
+            while let Ok(n) = pipe.read(&mut buf) {
+                let mut v = into.lock().unwrap_or_else(|e| e.into_inner());
+                if n == 0 || v.len() > limit {
+                    return;
+                }
+                v.extend_from_slice(&buf[..n]);
+            }
+        });
+        Self { read, limit, ended }
+    }
+
+    fn overflowed(&self) -> bool {
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).len() > self.limit
+    }
+
+    /// What the ended child printed.
+    fn finish(self) -> Vec<u8> {
+        let _ = self.ended.recv_timeout(DRAIN_GRACE);
+        std::mem::take(&mut *self.read.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Reads `pipe` to its end into `into`. Past `limit` bytes it fails, or, for a
+/// `tail`, forgets the oldest.
+async fn read_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    into: &mut Vec<u8>,
+    limit: usize,
+    tail: bool,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else { return Ok(()) };
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut buf).await {
+        into.extend_from_slice(&buf[..n]);
+        if into.len() > limit {
+            if !tail {
+                return Err(format!("its answer is too large (more than {limit} bytes)"));
+            }
+            into.drain(..into.len() - limit);
+        }
+    }
+    Ok(())
 }
 
 fn stderr_tail(s: &str) -> Vec<String> {
@@ -725,6 +791,29 @@ pub struct ExternalRuntime {
     call_timeout: Duration,
 }
 
+/// What of `n` a provider's runtime would not keep. It is not a host-side
+/// point cua controls, so only what asks for no rules of its own passes: the
+/// default internet, No protection, and no network (`restrict_network`, a
+/// capability).
+fn unenforced(n: &cua_vmm::network::NetworkSettings) -> Option<String> {
+    use cua_vmm::network::NetworkPreset as P;
+    let what = if n.via.is_some() {
+        "an exit for the Space's connections".into()
+    } else if !n.custom.is_empty() {
+        "network allow and deny lists".into()
+    } else {
+        match n.preset {
+            P::Internet | P::Unprotected | P::None => return None,
+            P::Localhost | P::Lan | P::LocalhostLan | P::Custom => {
+                format!("the {} network preset", n.preset)
+            }
+        }
+    };
+    Some(format!(
+        "{what} (cua enforces network settings only with its own runtimes, outside the guest)"
+    ))
+}
+
 impl ExternalRuntime {
     /// The runtime of `provider`.
     pub fn new(provider: Arc<ExternalProvider>) -> Self {
@@ -785,7 +874,7 @@ impl ExternalRuntime {
         timeout: Duration,
         instance: Option<&str>,
     ) -> RuntimeResult<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let name = self.name().to_string();
         // Never log the request: `start` may carry registry credentials.
         tracing::debug!(provider = %name, verb, "external runtime call");
@@ -802,8 +891,8 @@ impl ExternalRuntime {
             })?;
         let body = serde_json::to_vec(request).map_err(|e| RuntimeError::Other(e.to_string()))?;
         let mut stdin = child.stdin.take();
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let run = async {
             let write = async {
                 if let Some(mut s) = stdin.take() {
@@ -813,26 +902,36 @@ impl ExternalRuntime {
                     let _ = s.shutdown().await;
                 }
             };
-            let read_out = async {
-                let mut v = Vec::new();
-                if let Some(o) = stdout.as_mut() {
-                    let _ = o.read_to_end(&mut v).await;
-                }
-                v
+            let pipes = async {
+                let ((), out, err) = tokio::join!(
+                    write,
+                    read_pipe(stdout, &mut out, MAX_ANSWER, false),
+                    read_pipe(stderr, &mut err, MAX_STDERR, true),
+                );
+                out.and(err)
             };
-            let read_err = async {
-                let mut v = Vec::new();
-                if let Some(e) = stderr.as_mut() {
-                    let _ = e.read_to_end(&mut v).await;
+            tokio::pin!(pipes);
+            // The call ends with the provider, not with its pipes: a process
+            // it left running may hold those open for as long as it lives.
+            tokio::select! {
+                read = &mut pipes => {
+                    read?;
+                    Ok::<_, String>(child.wait().await)
                 }
-                v
-            };
-            let ((), out, err) = tokio::join!(write, read_out, read_err);
-            let status = child.wait().await;
-            (status, out, err)
+                status = child.wait() => {
+                    if let Ok(read) = tokio::time::timeout(DRAIN_GRACE, &mut pipes).await {
+                        read?;
+                    }
+                    Ok(status)
+                }
+            }
         };
-        let (status, out, err) = match tokio::time::timeout(timeout, run).await {
-            Ok(r) => r,
+        let status = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(status)) => status,
+            // The child is killed when `child` drops (kill_on_drop).
+            Ok(Err(e)) => {
+                return Err(RuntimeError::Other(format!("runtime {name}: {verb}: {e}")));
+            }
             Err(_) => {
                 // The child is killed when `child` drops (kill_on_drop).
                 return Err(RuntimeError::Other(format!(
@@ -909,7 +1008,12 @@ impl ExternalRuntime {
         if !spec.mounts.is_empty() {
             return Err(self.unsupported("host directories mounted into the guest".into()));
         }
-        if spec.restrict_network && !caps.restrict_network {
+        let wants_restrict = spec.restrict_network
+            || spec
+                .network
+                .as_ref()
+                .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None);
+        if wants_restrict && !caps.restrict_network {
             return Err(self.unsupported("a restricted network".into()));
         }
         if !spec.egress.is_empty() {
@@ -919,6 +1023,9 @@ impl ExternalRuntime {
                  guest)"
                     .into(),
             ));
+        }
+        if let Some(what) = spec.network.as_ref().and_then(unenforced) {
+            return Err(self.unsupported(what));
         }
         if let Some(max) = caps.max_cpus
             && spec.cpus > max
@@ -1071,12 +1178,14 @@ fn start_request(spec: &LocalStartSpec) -> RuntimeResult<Value> {
             json!(spec.ready_timeout.as_secs()),
         );
         if let Some(c) = &spec.registry_credentials {
+            // `anonymous`: pull with nobody's login, the host's included.
             o.insert(
                 "registry_credentials".into(),
                 json!({
                     "registry": c.registry,
                     "username": c.username,
                     "password": c.password,
+                    "anonymous": c.is_anonymous(),
                 }),
             );
         }
@@ -1100,6 +1209,10 @@ impl LocalRuntime for ExternalRuntime {
     ) -> RuntimeResult<(LocalInstance, Option<ImageInfo>)> {
         self.check_spec(spec)?;
         let mut spec = spec.clone();
+        spec.restrict_network |= spec
+            .network
+            .as_ref()
+            .is_some_and(|n| n.preset == cua_vmm::network::NetworkPreset::None);
         spec.ports = spec.ports.iter().map(|p| self.to_guest_port(*p)).collect();
         spec.ports.sort_unstable();
         spec.ports.dedup();
@@ -1118,7 +1231,7 @@ impl LocalRuntime for ExternalRuntime {
         // Not a built-in container engine option.
         spec.container_runtime = None;
         let req = start_request(&spec)?;
-        let timeout = spec.ready_timeout + START_MARGIN;
+        let timeout = spec.ready_timeout.saturating_add(START_MARGIN);
         let wire: WireInstance = self.call("start", &req, timeout, Some(&spec.name)).await?;
         let image = wire.image.clone().map(|i| {
             let reference = i.reference.unwrap_or_else(|| spec.image.clone());
@@ -1279,7 +1392,9 @@ impl LocalRuntime for ExternalRuntime {
             "argv": ["/bin/sh", "-c", script],
             "env": BTreeMap::<String, String>::new(),
         });
-        let budget = timeout.map_or(self.call_timeout, |t| t + Duration::from_secs(10));
+        let budget = timeout.map_or(self.call_timeout, |t| {
+            t.saturating_add(Duration::from_secs(10))
+        });
         let out: WireExec = self.call("exec", &req, budget, Some(name)).await?;
         let stdout = b64(&out.stdout_b64)?;
         let stderr = b64(&out.stderr_b64)?;
@@ -1319,8 +1434,9 @@ impl LocalRuntime for ExternalRuntime {
 pub struct WithExternal {
     inner: Arc<dyn LocalRuntime>,
     registry: Arc<Registry>,
-    /// Instance → provider, learned from starts and listings.
-    owners: Mutex<HashMap<String, String>>,
+    /// Instance → provider (`None`: a built-in engine), learned from starts
+    /// and listings.
+    owners: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl WithExternal {
@@ -1342,7 +1458,30 @@ impl WithExternal {
         self.owners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), provider.to_string());
+            .insert(name.to_string(), Some(provider.to_string()));
+    }
+
+    /// `name` starts on a built-in engine, whatever had that name before.
+    fn remember_builtin(&self, name: &str) {
+        self.owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), None);
+    }
+
+    /// `provider` lists `name`: its own, unless that name was started on a
+    /// built-in engine.
+    fn listed(&self, name: &str, provider: &str) {
+        self.owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(name.to_string())
+            .and_modify(|o| {
+                if let Some(p) = o {
+                    *p = provider.to_string();
+                }
+            })
+            .or_insert_with(|| Some(provider.to_string()));
     }
 
     fn forget(&self, name: &str) {
@@ -1371,8 +1510,14 @@ impl WithExternal {
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .cloned();
-        if let Some(p) = known.and_then(|k| providers.iter().find(|p| p.name() == k).cloned()) {
-            return Some(ExternalRuntime::new(p));
+        match known {
+            Some(None) => return None,
+            Some(Some(k)) => {
+                if let Some(p) = providers.iter().find(|p| p.name() == k).cloned() {
+                    return Some(ExternalRuntime::new(p));
+                }
+            }
+            None => {}
         }
         let asks = providers.into_iter().map(|p| async move {
             let rt = ExternalRuntime::new(p);
@@ -1385,7 +1530,7 @@ impl WithExternal {
         let mut found = None;
         for (rt, rows) in futures_util::future::join_all(asks).await {
             for r in &rows {
-                self.remember(&r.name, rt.name());
+                self.listed(&r.name, rt.name());
             }
             if found.is_none() && rows.iter().any(|r| r.name == name) {
                 found = Some(rt);
@@ -1431,7 +1576,10 @@ impl LocalRuntime for WithExternal {
                 self.remember(&spec.name, rt.name());
                 rt.start_resolved(spec).await
             }
-            None => self.inner.start_resolved(spec).await,
+            None => {
+                self.remember_builtin(&spec.name);
+                self.inner.start_resolved(spec).await
+            }
         }
     }
 
@@ -1485,6 +1633,24 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        match self.by_type(runtime_type) {
+            Some(rt) => rt.kept_network(runtime_type, name).await,
+            None => self.inner.kept_network(runtime_type, name).await,
+        }
+    }
+
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        match self.by_type(runtime_type) {
+            Some(rt) => rt.copies_network_to_forks(runtime_type),
+            None => self.inner.copies_network_to_forks(runtime_type),
+        }
+    }
+
     async fn suspend(&self, name: &str) -> RuntimeResult<()> {
         match self.owner(name).await {
             Some(rt) => rt.suspend(name).await,
@@ -1521,7 +1687,10 @@ impl LocalRuntime for WithExternal {
                 self.remember(new_name, rt.name());
                 Ok(())
             }
-            None => self.inner.fork(source, new_name).await,
+            None => {
+                self.remember_builtin(new_name);
+                self.inner.fork(source, new_name).await
+            }
         }
     }
 
@@ -1562,7 +1731,31 @@ impl LocalRuntime for WithExternal {
                 self.remember(new_name, rt.name());
                 Ok(())
             }
-            None => self.inner.fork_on(runtime_type, source, new_name).await,
+            None => {
+                self.remember_builtin(new_name);
+                self.inner.fork_on(runtime_type, source, new_name).await
+            }
+        }
+    }
+
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        let external = match runtime_type {
+            Some(t) => self.by_type(t).is_some(),
+            None => self.owner(source).await.is_some(),
+        };
+        // The external runtime protocol knows no trees.
+        match runtime_type {
+            Some(t) if external => self.fork_on(t, source, new_name).await,
+            None if external => self.fork(source, new_name).await,
+            _ => {
+                self.remember_builtin(new_name);
+                self.inner.fork_apart(runtime_type, source, new_name).await
+            }
         }
     }
 
@@ -1628,7 +1821,7 @@ impl LocalRuntime for WithExternal {
             match rt.list().await {
                 Ok(rows) => {
                     for r in &rows {
-                        self.remember(&r.name, rt.name());
+                        self.listed(&r.name, rt.name());
                     }
                     out.extend(rows);
                 }
@@ -1684,7 +1877,13 @@ impl LocalRuntime for WithExternal {
                 }
                 r
             }
-            None => self.inner.delete(name).await,
+            None => {
+                let r = self.inner.delete(name).await;
+                if matches!(r, Ok(()) | Err(RuntimeError::NotFound(_))) {
+                    self.forget(name);
+                }
+                r
+            }
         }
     }
 
@@ -1704,7 +1903,16 @@ impl LocalRuntime for WithExternal {
                 }
                 r
             }
-            None => self.inner.delete_if_owned(name, create_id).await,
+            None => {
+                let r = self.inner.delete_if_owned(name, create_id).await;
+                if matches!(
+                    r,
+                    Ok(crate::DeleteOwned::Deleted | crate::DeleteOwned::NotFound)
+                ) {
+                    self.forget(name);
+                }
+                r
+            }
         }
     }
 
@@ -1904,5 +2112,9 @@ mod tests {
         let v = start_request(&spec).unwrap();
         assert_eq!(v["registry_credentials"]["username"], "u");
         assert_eq!(v["registry_credentials"]["password"], "p");
+        assert_eq!(v["registry_credentials"]["anonymous"], false);
+        spec.registry_credentials = Some(crate::RegistryCredentials::anonymous());
+        let v = start_request(&spec).unwrap();
+        assert_eq!(v["registry_credentials"]["anonymous"], true);
     }
 }

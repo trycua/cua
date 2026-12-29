@@ -121,7 +121,7 @@ async fn run_async(
     // A host app owns this runtime even without `--embedded`, so screencapture
     // takes the embedded default (off unless the host allows it; #5938).
     #[cfg(target_os = "macos")]
-    platform_macos::capture::treat_as_host_owned();
+    cua_driver_core::treat_as_host_owned();
     let driver = match CuaDriver::try_create_configured_for_host(
         initialization.configured_driver,
         DriverHostOptions {
@@ -129,7 +129,7 @@ async fn run_async(
             host_owns_permission_ux: true,
             host_bundle_id: Some(initialization.host_bundle_id.clone()),
             prepare_desktop_environment: true,
-            register_host_tools: None,
+            register_host_tools: Some(crate::check_update_tool::register_into),
             authorization_host: None,
             activity_observer: None,
         },

@@ -5,7 +5,7 @@
 //! destination platform's Steam root, so Steam auto-logs-in on launch.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 use cua_teleport_bundle::layout::steam::{launch_spec_for, remap, root_for, DISPLAY, ID};
@@ -33,6 +33,20 @@ impl SteamImporter {
     }
 }
 
+/// Steam's root under `dest_home`. On Linux a Steam that ran once makes
+/// `~/.steam/steam` a symlink to its real directory; that directory is used
+/// when it is in the home too, since imports never write through a symlink.
+fn steam_root(dest_home: &Path, platform: Platform) -> PathBuf {
+    let root = dest_home.join(root_for(platform));
+    let real = || {
+        let home = dest_home.canonicalize().ok()?;
+        let real = root.canonicalize().ok()?;
+        let within = real.strip_prefix(home).ok()?;
+        (!within.as_os_str().is_empty()).then(|| dest_home.join(within))
+    };
+    real().unwrap_or(root)
+}
+
 impl ImportProvider for SteamImporter {
     fn id(&self) -> &str {
         ID
@@ -49,11 +63,15 @@ impl ImportProvider for SteamImporter {
         platform: Platform,
         record: &mut ImportRecord,
     ) -> Result<LaunchSpec> {
-        record.create_dir_all(&dest_home.join(root_for(platform)))?;
+        let root = steam_root(dest_home, platform);
+        record.create_dir_all(&root)?;
         let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
         while let Some(entry) = reader.next_entry()? {
-            if let Some(rel) = remap(&entry.rel_path, platform) {
-                write_entry(&dest_home.join(rel), &entry, false, record)?;
+            let Some(rel) = remap(&entry.rel_path, platform) else {
+                continue;
+            };
+            if let Ok(within) = Path::new(&rel).strip_prefix(root_for(platform)) {
+                write_entry(&root.join(within), &entry, record)?;
             }
         }
         Ok(launch_spec_for(platform))
@@ -99,5 +117,26 @@ mod tests {
             .unwrap();
         assert!(dest.path().join(".steam/steam/registry.vdf").is_file());
         assert_eq!(spec.program, "steam");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_linux_steam_that_ran_once_is_reached_without_its_symlink() {
+        let bytes = bundle("steam", &[("steam/registry.vdf", 0o600, b"reg")]);
+        let dest = tempfile::tempdir().unwrap();
+        let real = dest.path().join(".local/share/Steam");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir(dest.path().join(".steam")).unwrap();
+        std::os::unix::fs::symlink(&real, dest.path().join(".steam/steam")).unwrap();
+        let mut record = ImportRecord::default();
+        SteamImporter::new()
+            .import_recorded(
+                &mut Cursor::new(bytes),
+                dest.path(),
+                Platform::Linux,
+                &mut record,
+            )
+            .unwrap();
+        assert!(real.join("registry.vdf").is_file());
+        assert!(record.wrote(&real.join("registry.vdf")));
     }
 }

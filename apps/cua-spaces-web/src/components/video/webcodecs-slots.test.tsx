@@ -705,4 +705,35 @@ describe("<StreamSurface> in the Electron shell", () => {
     expect(container.querySelector('[data-stream-state="placeholder"]')).toBeTruthy();
     expect(queryByText(/didn't start/)).toBeNull();
   });
+
+  it("wires onBeforePaste to spaces.pasteClipboard only for interactive slots and ignores failures", async () => {
+    const calls: Array<{ method: string; args: unknown }> = [];
+    let failPaste = false;
+    const desktop: CuaDesktopBridge = {
+      invoke: async (_channel: string, request?: unknown) => {
+        const r = request as { id: string; method: string; args: unknown };
+        if (r.method.startsWith("presence.")) return { id: r.id, ok: false, error: { message: "no presence", code: "unsupported" } };
+        calls.push({ method: r.method, args: r.args });
+        if (r.method === "spaces.pasteClipboard") {
+          if (failPaste) throw new Error("bridge unavailable");
+          return { id: r.id, ok: true, result: { sent: true } };
+        }
+        return { id: r.id, ok: true, result: { wsUrl: "ws://127.0.0.1:5123/m", expiresAt: null } };
+      },
+      platform: "win32",
+    };
+
+    slotIn(desktop, tile);
+    await flush();
+    expect(sessions[0]!.options.onBeforePaste).toBeUndefined();
+
+    slotIn(desktop, viewer);
+    await flush();
+    expect(typeof sessions[1]!.options.onBeforePaste).toBe("function");
+    await sessions[1]!.options.onBeforePaste!();
+    expect(calls.filter((c) => c.method === "spaces.pasteClipboard")).toEqual([{ method: "spaces.pasteClipboard", args: { spaceId: "local:a" } }]);
+
+    failPaste = true;
+    await expect(sessions[1]!.options.onBeforePaste!()).resolves.toBeUndefined();
+  });
 });

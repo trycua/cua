@@ -4,10 +4,12 @@
 //! The native walk owns handles. This borrowed view never touches the provider,
 //! changes the index space, or needs a second walk for a filtered response.
 
-mod markdown;
+mod line;
+mod shown;
 mod text;
 pub mod walk;
 
+pub use shown::{RowNote, RowText, TreeText, Unread};
 pub use text::TextColumns;
 
 use crate::{element_query, element_token};
@@ -16,19 +18,25 @@ use cua_driver_contract::{
 };
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Frame {
     Pixels(i32, i32, u32, u32),
     Points([f64; 4]),
 }
 
 impl Frame {
-    fn coordinates(&self) -> Option<ElementFrame> {
-        let [x, y, w, h] = match *self {
+    /// `[x, y, width, height]`.
+    pub fn sides(&self) -> [f64; 4] {
+        match *self {
             Self::Pixels(x, y, w, h) => [x.into(), y.into(), w.into(), h.into()],
-            Self::Points(rect) if rect.iter().all(|v| v.is_finite()) => rect,
-            _ => return None,
-        };
-        Some(ElementFrame { x, y, w, h })
+            Self::Points(rect) => rect,
+        }
+    }
+
+    fn coordinates(&self) -> Option<ElementFrame> {
+        let [x, y, w, h] = self.sides();
+        let finite = [x, y, w, h].iter().all(|side| side.is_finite());
+        finite.then_some(ElementFrame { x, y, w, h })
     }
 
     fn json(&self) -> Option<Value> {
@@ -42,7 +50,7 @@ impl Frame {
 
 /// A row in native DFS order. An unindexed row is display-only. An indexed
 /// row without proven snapshot membership is discoverable, but has no token.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Node<'a> {
     pub index: Option<usize>,
     pub discovery_only: bool,
@@ -50,12 +58,17 @@ pub struct Node<'a> {
     pub depth: usize,
     pub parent: Option<usize>,
     pub in_web_content: bool,
+    /// What the OS itself names it. The label may fall back to the value, an
+    /// identifier or the help, and the row would print the same text twice.
+    pub name: Option<&'a str>,
     pub label: Option<&'a str>,
     pub unlabelled: bool,
     pub automation_id: Option<&'a str>,
     pub value: Option<&'a str>,
     pub description: Option<&'a str>,
     pub help: Option<&'a str>,
+    /// The help as the row prints it, also where the label repeats it.
+    pub native_help: Option<&'a str>,
     pub title: Option<&'a str>,
     pub placeholder: Option<&'a str>,
     pub subrole: Option<&'a str>,
@@ -72,6 +85,7 @@ pub struct Node<'a> {
     pub actions: &'a [String],
     pub custom_actions: &'a [ElementCustomAction],
     pub frame: Option<Frame>,
+    pub notes: &'a [RowNote<'a>],
 }
 
 impl Node<'_> {
@@ -183,9 +197,9 @@ impl<'q> Projection<'q> {
         nodes: impl IntoIterator<Item = Node<'a>>,
         snapshot: Option<u32>,
         query: Option<&'q str>,
-        markdown: &str,
+        text: &str,
     ) -> Self {
-        let visible = query.map(|_| element_query::visible_indices(markdown));
+        let visible = query.map(|_| element_query::visible_indices(text));
         let mut total = 0;
         let mut elements = Vec::new();
         let mut observations = Vec::new();
@@ -209,6 +223,11 @@ impl<'q> Projection<'q> {
             elements,
             observations: Some(observations),
         }
+    }
+
+    /// Whether the rows are only those a query matched.
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.query.is_some()
     }
 
     pub fn publish(self, out: &mut Value, platform: Platform, markdown: String, complete: bool) {

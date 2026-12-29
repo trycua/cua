@@ -81,6 +81,23 @@ pub struct NodeRow {
     pub added_ms: i64,
     /// Most jobs at once for a provider node.
     pub max_jobs: u32,
+    /// How long after it last heard from us its gang members are surely
+    /// stopped (ms), as it said when it was last given one (0: unknown).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub self_fence_after_ms: u32,
+}
+
+impl NodeRow {
+    /// Whether a cloud supplies it: an elastic provider, or a machine added
+    /// there.
+    pub fn is_cloud(&self) -> bool {
+        self.via == "provider" || !self.provider.is_empty()
+    }
+}
+
+/// Leaves a value nobody set out of the pool log.
+pub(super) fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl std::fmt::Debug for NodeRow {
@@ -99,6 +116,7 @@ impl std::fmt::Debug for NodeRow {
             .field("ledger_id", &self.ledger_id)
             .field("added_ms", &self.added_ms)
             .field("max_jobs", &self.max_jobs)
+            .field("self_fence_after_ms", &self.self_fence_after_ms)
             .finish()
     }
 }
@@ -285,13 +303,28 @@ pub enum Change {
         /// Attempt.
         attempt: u32,
     },
-    /// The fence was delivered.
+    /// The attempt is known to have ended there.
     FenceDone {
         /// Host.
         node: String,
         /// Job.
         id: i64,
     },
+}
+
+impl Change {
+    /// Bytes of output it carries.
+    pub fn output_bytes(&self) -> usize {
+        match self {
+            Change::Complete {
+                stdout,
+                stderr,
+                result,
+                ..
+            } => stdout.len() + stderr.len() + result.len(),
+            _ => 0,
+        }
+    }
 }
 
 /// A job to submit.
@@ -342,17 +375,36 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// How a file that only this user may read is created.
+pub(super) fn private_file() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    o
+}
+
 impl Store {
     /// Opens (creating) the database at `path`.
     pub fn open(path: &Path) -> StoreResult<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
         }
+        // Host env tokens and jobs' environments live here: this user's only
+        // from its first byte.
+        private_file()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
         let conn = Connection::open(path).map_err(e)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // Host env tokens live here.
+            // An older version may have left it readable to others.
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         conn.execute_batch(
@@ -367,7 +419,8 @@ impl Store {
                provider TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
                os TEXT NOT NULL DEFAULT '', cursor INTEGER NOT NULL DEFAULT 0,
                ledger_id TEXT NOT NULL DEFAULT '', added_ms INTEGER NOT NULL,
-               max_jobs INTEGER NOT NULL DEFAULT 0);
+               max_jobs INTEGER NOT NULL DEFAULT 0,
+               self_fence_after_ms INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS runs(
                id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL,
                concurrency INTEGER NOT NULL DEFAULT 0);
@@ -387,17 +440,28 @@ impl Store {
              CREATE INDEX IF NOT EXISTS jobs_run ON jobs(run, id);
              CREATE TABLE IF NOT EXISTS fences(
                node TEXT NOT NULL, job INTEGER NOT NULL, attempt INTEGER NOT NULL,
+               departed INTEGER NOT NULL DEFAULT 0,
+               self_fence_after_ms INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY(node, job));",
         )
         .map_err(e)?;
-        // Columns added after the table first shipped.
-        let have: Vec<String> = conn
-            .prepare("SELECT name FROM pragma_table_info('jobs')")
-            .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect())
-            .map_err(e)?;
-        if !have.iter().any(|h| h == "ended_ms") {
-            conn.execute_batch("ALTER TABLE jobs ADD COLUMN ended_ms INTEGER NOT NULL DEFAULT 0;")
+        // Columns added after the tables first shipped.
+        for (table, col) in [
+            ("jobs", "ended_ms"),
+            ("nodes", "self_fence_after_ms"),
+            ("fences", "departed"),
+            ("fences", "self_fence_after_ms"),
+        ] {
+            let have: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info(?1)")
+                .and_then(|mut st| st.query_map([table], |r| r.get(0))?.collect())
                 .map_err(e)?;
+            if !have.iter().any(|h| h == col) {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0;"
+                ))
+                .map_err(e)?;
+            }
         }
         // Durable Spaces' table too: a machine that takes over rebuilds it
         // from the pool log before the coordinator starts.
@@ -473,10 +537,11 @@ fn node_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
         ledger_id: r.get(10)?,
         added_ms: r.get(11)?,
         max_jobs: r.get::<_, i64>(12)? as u32,
+        self_fence_after_ms: r.get(13)?,
     })
 }
 
-const NODE_COLS: &str = "name,direct,relay_url,relay_machine,token,via,provider,state,os,cursor,ledger_id,added_ms,max_jobs";
+const NODE_COLS: &str = "name,direct,relay_url,relay_machine,token,via,provider,state,os,cursor,ledger_id,added_ms,max_jobs,self_fence_after_ms";
 
 /// Every host.
 pub fn nodes(c: &Connection) -> StoreResult<Vec<NodeRow>> {
@@ -501,7 +566,7 @@ pub fn node(c: &Connection, name: &str) -> StoreResult<Option<NodeRow>> {
 }
 
 /// Adds or replaces a host (its feed position is kept when its ledger is
-/// the same).
+/// the same, and so is its self-fence time, which [`set_self_fence`] sets).
 pub fn upsert_node(c: &Connection, n: &NodeRow) -> StoreResult<()> {
     c.execute(
         "INSERT INTO nodes(name,direct,relay_url,relay_machine,token,via,provider,state,os,cursor,ledger_id,added_ms,max_jobs)
@@ -530,6 +595,16 @@ pub fn upsert_node(c: &Connection, n: &NodeRow) -> StoreResult<()> {
     .map_err(e)
 }
 
+/// Records the self-fence time a host reported.
+pub fn set_self_fence(c: &Connection, name: &str, after_ms: u32) -> StoreResult<()> {
+    c.execute(
+        "UPDATE nodes SET self_fence_after_ms=?2 WHERE name=?1",
+        params![name, after_ms],
+    )
+    .map(|_| ())
+    .map_err(e)
+}
+
 /// Sets a host's state.
 pub fn set_node_state(c: &Connection, name: &str, state: &str) -> StoreResult<bool> {
     c.execute(
@@ -540,25 +615,59 @@ pub fn set_node_state(c: &Connection, name: &str, state: &str) -> StoreResult<bo
     .map_err(e)
 }
 
-/// Removes a host and its fences.
-pub fn delete_node(c: &mut Connection, name: &str) -> StoreResult<bool> {
-    let tx = c.transaction().map_err(e)?;
-    tx.execute("DELETE FROM fences WHERE node=?1", [name])
-        .map_err(e)?;
-    let n = tx
-        .execute("DELETE FROM nodes WHERE name=?1", [name])
-        .map_err(e)?;
-    tx.commit().map_err(e)?;
-    Ok(n > 0)
+/// Removes a host. Its fences go too, except those of live gangs' members:
+/// they may still run there, and their next attempt has to wait for them. A
+/// host added again and not heard since has no self-fence time of its own:
+/// the one its fences kept stays.
+fn delete_node(c: &Connection, name: &str) -> StoreResult<bool> {
+    c.execute(
+        "DELETE FROM fences WHERE node=?1 AND job NOT IN
+           (SELECT m.job FROM gang_members m JOIN gangs g ON g.run=m.run
+            WHERE g.state IN ('queued','running','canceling'))",
+        [name],
+    )
+    .map_err(e)?;
+    c.execute(
+        "UPDATE fences SET departed=1, self_fence_after_ms=coalesce(
+           nullif((SELECT self_fence_after_ms FROM nodes WHERE name=?1), 0),
+           self_fence_after_ms)
+         WHERE node=?1",
+        [name],
+    )
+    .map_err(e)?;
+    c.execute("DELETE FROM nodes WHERE name=?1", [name])
+        .map(|n| n > 0)
+        .map_err(e)
 }
 
-/// Fences not delivered yet: (node, job, attempt).
-pub fn fences(c: &Connection) -> StoreResult<Vec<(String, i64, u32)>> {
+/// An attempt not known to have ended yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FenceRow {
+    /// Host.
+    pub node: String,
+    /// Job.
+    pub job: i64,
+    /// Attempt.
+    pub attempt: u32,
+    /// Its host was removed: nobody asks it any more, only time tells.
+    pub departed: bool,
+    /// The self-fence time of a departed host (ms; 0: unknown).
+    pub self_fence_after_ms: u32,
+}
+
+/// Attempts not known to have ended yet.
+pub fn fences(c: &Connection) -> StoreResult<Vec<FenceRow>> {
     let mut st = c
-        .prepare("SELECT node, job, attempt FROM fences")
+        .prepare("SELECT node, job, attempt, departed, self_fence_after_ms FROM fences")
         .map_err(e)?;
     st.query_map([], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u32))
+        Ok(FenceRow {
+            node: r.get(0)?,
+            job: r.get(1)?,
+            attempt: r.get::<_, i64>(2)? as u32,
+            departed: r.get(3)?,
+            self_fence_after_ms: r.get(4)?,
+        })
     })
     .map_err(e)?
     .collect::<Result<_, _>>()
@@ -586,22 +695,84 @@ pub fn run_limits(c: &Connection) -> StoreResult<Vec<(String, u32)>> {
         .map_err(e)
 }
 
-/// Inserts jobs; a key seen before returns the existing job instead.
-/// Returns (id, existed) per job.
-pub fn submit(
-    c: &mut Connection,
-    run: &str,
-    jobs: &[NewJob],
-    now_ms: i64,
-) -> StoreResult<Vec<(i64, bool)>> {
-    let tx = c.transaction().map_err(e)?;
-    let out = submit_in(&tx, run, jobs, now_ms)?;
-    tx.commit().map_err(e)?;
-    Ok(out)
+/// The concurrency limit run `run` was recorded with (0: none, or no run).
+pub fn run_limit(c: &Connection, run: &str) -> StoreResult<u32> {
+    c.query_row("SELECT concurrency FROM runs WHERE id=?1", [run], |r| {
+        r.get::<_, i64>(0)
+    })
+    .optional()
+    .map(|n| n.unwrap_or(0) as u32)
+    .map_err(e)
 }
 
-/// [`submit`] inside the caller's transaction.
-pub fn submit_in(
+/// Who submitted what `spec` runs ([`cua_cluster::model::ENV_RUN_SUBMITTER`]);
+/// empty: the owner.
+fn submitter_of(spec: &JobSpec) -> &str {
+    spec.env
+        .get(cua_cluster::model::ENV_RUN_SUBMITTER)
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+/// Why submit `op` may not be applied, if it may not (`None` for any other
+/// op). A run id is not a claim on the run that has it: a run is its first
+/// submitter's, it is a gang or a run of jobs and never both, and a job key
+/// names a job of one run. Read in the transaction that applies the op, so no
+/// other submit comes between the answer and the rows.
+fn refuse_submit(tx: &Connection, op: &Op) -> StoreResult<Option<String>> {
+    let (run, submitter, gang, jobs) = match op {
+        Op::Submit { run, jobs, .. } => {
+            let by = jobs.first().map_or("", |j| submitter_of(&j.spec));
+            if jobs.iter().any(|j| submitter_of(&j.spec) != by) {
+                return Ok(Some("the jobs of a run have one submitter".into()));
+            }
+            (run, by, false, jobs.as_slice())
+        }
+        Op::GangSubmit { run, gang, .. } => (run, submitter_of(&gang.spec), true, &[][..]),
+        _ => return Ok(None),
+    };
+    if run_submitter(tx, run)?.is_some_and(|holder| holder != submitter) {
+        return Ok(Some(format!(
+            "run {run} exists and was submitted by someone else; use a new run id"
+        )));
+    }
+    let has = |sql: &str| -> StoreResult<bool> {
+        tx.prepare_cached(sql)
+            .and_then(|mut s| s.exists([run]))
+            .map_err(e)
+    };
+    let is_gang = has("SELECT 1 FROM gangs WHERE run=?1")?;
+    if gang && !is_gang && has("SELECT 1 FROM jobs WHERE run=?1")? {
+        return Ok(Some(format!(
+            "run {run} exists and is no gang; use a new run id"
+        )));
+    }
+    if !gang && is_gang {
+        return Ok(Some(format!(
+            "run {run} exists and is a gang; use a new run id"
+        )));
+    }
+    let mut holder = tx
+        .prepare_cached("SELECT id, run FROM jobs WHERE key=?1")
+        .map_err(e)?;
+    for j in jobs {
+        let existing: Option<(i64, String)> = holder
+            .query_row([&j.key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(e)?;
+        if existing.is_some_and(|(_, r)| &r != run) {
+            return Ok(Some(format!(
+                "job key {:?} is taken by another run; use another key",
+                j.key
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Inserts jobs [`refuse_submit`] let pass; a key seen before returns the
+/// existing job instead. Returns (id, existed) per job.
+fn submit_in(
     tx: &Connection,
     run: &str,
     jobs: &[NewJob],
@@ -788,8 +959,10 @@ pub fn apply_change(tx: &Connection, ch: &Change) -> StoreResult<bool> {
                 .and_then(|mut s| s.execute(params![node, *seq as i64, ledger_id])),
             Change::FenceAdd { node, id, attempt } => tx
                 .prepare_cached(
-                    "INSERT INTO fences(node, job, attempt) VALUES(?1,?2,?3)
-                     ON CONFLICT(node, job) DO UPDATE SET attempt=max(attempt, excluded.attempt)",
+                    "INSERT INTO fences(node, job, attempt, departed)
+                     VALUES(?1,?2,?3, NOT EXISTS(SELECT 1 FROM nodes WHERE name=?1))
+                     ON CONFLICT(node, job) DO UPDATE SET
+                       attempt=max(attempt, excluded.attempt), departed=excluded.departed",
                 )
                 .and_then(|mut s| s.execute(params![node, id, *attempt as i64])),
             Change::FenceDone { node, id } => tx
@@ -900,6 +1073,54 @@ fn pct(sorted: &[i64], p: f64) -> i64 {
     sorted[i.min(sorted.len() - 1)]
 }
 
+/// The run job `id` belongs to.
+pub fn run_of_job(c: &Connection, id: i64) -> StoreResult<Option<String>> {
+    c.query_row("SELECT run FROM jobs WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(e)
+}
+
+/// Who submitted run `run` ([`cua_cluster::model::ENV_RUN_SUBMITTER`]; empty:
+/// the owner), from what it runs. `None`: no such run.
+pub fn run_submitter(c: &Connection, run: &str) -> StoreResult<Option<String>> {
+    // Only the environment: a spec may hold a bundle.
+    #[derive(serde::Deserialize, Default)]
+    struct Env {
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    }
+    let spec = c
+        .query_row("SELECT spec FROM gangs WHERE run=?1", [run], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(e)?;
+    let spec = match spec {
+        Some(s) => Some(s),
+        None => c
+            .prepare_cached("SELECT spec FROM jobs WHERE run=?1 ORDER BY id LIMIT 1")
+            .map_err(e)?
+            .query_row([run], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(e)?,
+    };
+    match spec {
+        Some(s) => Ok(Some(
+            serde_json::from_str::<Env>(&s)
+                .unwrap_or_default()
+                .env
+                .remove(cua_cluster::model::ENV_RUN_SUBMITTER)
+                .unwrap_or_default(),
+        )),
+        // A run whose jobs are all gone is still a run (the owner's).
+        None => c
+            .query_row("SELECT 1 FROM runs WHERE id=?1", [run], |_| Ok(()))
+            .optional()
+            .map(|r| r.map(|()| String::new()))
+            .map_err(e),
+    }
+}
+
 /// A run's summary (`None`: no such run).
 pub fn run_summary(c: &Connection, run: &str) -> StoreResult<Option<RunSummary>> {
     let Some((created_ms, concurrency)) = c
@@ -1008,7 +1229,10 @@ mod b64 {
 /// of the pool log (`rfcs/pool-self-coordination.md`). Applying the same
 /// ops in the same order to the same state gives the same state, which is
 /// what lets another machine take over from the log.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Its `Debug` says which op it is and for what job, never what it holds
+/// (environments, a session's bundle, a Space's token).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// A job changes ([`Change`]).
@@ -1039,7 +1263,8 @@ pub enum Op {
         /// `ready` or `draining`.
         state: String,
     },
-    /// A host is removed (and its fences).
+    /// A host is removed. Fences of live gangs' members there are kept until
+    /// the gang is placed again or ends.
     NodeDelete {
         /// Host.
         name: String,
@@ -1082,7 +1307,7 @@ pub enum Op {
         /// When.
         now_ms: i64,
         /// What it is.
-        gang: super::gang::GangSpec,
+        gang: Box<super::gang::GangSpec>,
     },
     /// A queued gang is placed as `attempt`: its members' jobs start,
     /// dispatched to their hosts.
@@ -1147,6 +1372,9 @@ pub enum OpOut {
     Applied(bool),
     /// Per submitted job: (id, the key existed already).
     Submitted(Vec<(i64, bool)>),
+    /// A submit that clashes with a run or a job there is: why. Nothing was
+    /// written. An answer, not an error: the writer tries an error again.
+    Refused(String),
 }
 
 impl OpOut {
@@ -1155,6 +1383,7 @@ impl OpOut {
         match self {
             OpOut::Applied(b) => *b,
             OpOut::Submitted(v) => v.iter().any(|(_, existed)| !existed),
+            OpOut::Refused(_) => false,
         }
     }
 
@@ -1193,6 +1422,17 @@ impl Op {
             Op::GangRequeue { .. } => "gang_requeue",
             Op::GangEnd { .. } => "gang_end",
             Op::GangCancel { .. } => "gang_cancel",
+        }
+    }
+
+    /// Bytes of the outputs and bundles it carries (what makes one large).
+    pub fn payload_bytes(&self) -> usize {
+        match self {
+            Op::Change { change } => change.output_bytes(),
+            Op::Submit { jobs, .. } => jobs.iter().map(|j| j.spec.bundle.len()).sum(),
+            Op::GangSubmit { gang, .. } => gang.spec.bundle.len(),
+            Op::GangPlace { members, .. } => members.iter().map(|m| m.spec.bundle.len()).sum(),
+            _ => 0,
         }
     }
 
@@ -1236,8 +1476,28 @@ impl Op {
     }
 }
 
-/// Applies `op` inside the caller's transaction.
+impl std::fmt::Debug for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Op")
+            .field("kind", &self.kind())
+            .field("job", &self.job())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Applies `op` inside the caller's transaction, unless it is a submit that
+/// may not be ([`OpOut::Refused`]).
 pub fn apply_op(tx: &Connection, op: &Op) -> StoreResult<OpOut> {
+    match refuse_submit(tx, op)? {
+        Some(why) => Ok(OpOut::Refused(why)),
+        None => replay_op(tx, op),
+    }
+}
+
+/// Applies an `op` that was accepted before: one the pool log holds. It is not
+/// judged again: a log may hold a submit an older coordinator accepted, and
+/// job ids count up from every one of them.
+pub fn replay_op(tx: &Connection, op: &Op) -> StoreResult<OpOut> {
     Ok(match op {
         Op::Change { change } => OpOut::Applied(apply_change(tx, change)?),
         Op::Submit {
@@ -1264,6 +1524,7 @@ pub fn apply_op(tx: &Connection, op: &Op) -> StoreResult<OpOut> {
                 let mut b = b;
                 b.cursor = row.cursor;
                 b.ledger_id = row.ledger_id.clone();
+                b.self_fence_after_ms = row.self_fence_after_ms;
                 b != row
             }))
         }
@@ -1271,14 +1532,7 @@ pub fn apply_op(tx: &Connection, op: &Op) -> StoreResult<OpOut> {
             let was = node(tx, name)?.map(|n| n.state);
             OpOut::Applied(was.is_some_and(|w| &w != state) && set_node_state(tx, name, state)?)
         }
-        Op::NodeDelete { name } => {
-            tx.execute("DELETE FROM fences WHERE node=?1", [name])
-                .map_err(e)?;
-            let n = tx
-                .execute("DELETE FROM nodes WHERE name=?1", [name])
-                .map_err(e)?;
-            OpOut::Applied(n > 0)
-        }
+        Op::NodeDelete { name } => OpOut::Applied(delete_node(tx, name)?),
         Op::Meta { k, v } => {
             let was = meta_get(tx, k)?;
             meta_set(tx, k, v)?;
@@ -1362,22 +1616,297 @@ mod tests {
         }
     }
 
+    /// Jobs `keys` of run `run`, submitted by `by` (empty: the owner).
+    fn submit_op(run: &str, by: &str, keys: &[&str]) -> Op {
+        Op::Submit {
+            run: run.into(),
+            concurrency: 0,
+            now_ms: 1,
+            jobs: keys
+                .iter()
+                .map(|k| NewJob {
+                    key: k.to_string(),
+                    spec: by_submitter(by),
+                    max_attempts: 3,
+                })
+                .collect(),
+        }
+    }
+
+    fn gang_op(run: &str, by: &str) -> Op {
+        Op::GangSubmit {
+            run: run.into(),
+            now_ms: 1,
+            gang: Box::new(super::super::gang::GangSpec {
+                min: 1,
+                max: 1,
+                retries: 1,
+                spec: by_submitter(by),
+                policy: Default::default(),
+            }),
+        }
+    }
+
+    fn by_submitter(by: &str) -> JobSpec {
+        let mut s = spec();
+        if !by.is_empty() {
+            s.env
+                .insert(cua_cluster::model::ENV_RUN_SUBMITTER.into(), by.into());
+        }
+        s
+    }
+
+    /// Every row of what a submit writes.
+    fn rows(c: &Connection) -> (i64, i64, i64) {
+        let n = |t: &str| {
+            c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        (n("runs"), n("jobs"), n("gangs"))
+    }
+
+    /// Submits the writer applies in one group: each sees the ones before it,
+    /// whoever sent them and whatever their keys are.
+    #[test]
+    fn a_submit_in_the_same_group_cannot_join_another_submitters_run() {
+        const SPACE: &str = "pc1:local:root";
+        let plain = |run: &str, by: &str, key: &str| submit_op(run, by, &[key]);
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (first, second)) in [
+            // The owner and a Space, no key in common, either one first.
+            (plain("r", "", "r/a"), plain("r", SPACE, "r/b")),
+            (plain("r", SPACE, "r/a"), plain("r", "", "r/b")),
+            (
+                plain("r", SPACE, "r/a"),
+                plain("r", "pc2:local:root", "r/b"),
+            ),
+            // A gang and jobs, of two submitters and of one.
+            (gang_op("r", ""), plain("r", SPACE, "r/a")),
+            (plain("r", "", "r/a"), gang_op("r", SPACE)),
+            (gang_op("r", SPACE), gang_op("r", "")),
+            (gang_op("r", ""), plain("r", "", "r/a")),
+            (plain("r", SPACE, "r/a"), gang_op("r", SPACE)),
+            // A key of another run, alone and after a free one.
+            (plain("r", "", "k"), plain("s", SPACE, "k")),
+            (plain("r", "", "k"), submit_op("s", "", &["free", "k"])),
+            // Two submitters in one submit.
+            (
+                plain("r", "", "r/a"),
+                match (plain("s", "", "s/a"), plain("s", SPACE, "s/b")) {
+                    (Op::Submit { jobs: mut a, .. }, Op::Submit { jobs: b, .. }) => {
+                        a.extend(b);
+                        Op::Submit {
+                            run: "s".into(),
+                            concurrency: 0,
+                            now_ms: 1,
+                            jobs: a,
+                        }
+                    }
+                    _ => unreachable!(),
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s = Store::open(&dir.path().join(format!("{i}.db"))).unwrap();
+            s.now(|c| {
+                let tx = c.transaction().map_err(e)?;
+                assert!(apply_op(&tx, &first)?.took_effect(), "{i}");
+                let before = rows(&tx);
+                let out = apply_op(&tx, &second)?;
+                assert!(matches!(out, OpOut::Refused(_)), "{i}: {out:?}");
+                assert!(!out.took_effect(), "never in the pool log");
+                assert_eq!(rows(&tx), before, "{i}: nothing is written");
+                // The first one again is still the same run.
+                let again = apply_op(&tx, &first)?;
+                assert!(!matches!(again, OpOut::Refused(_)), "{i}: {again:?}");
+                assert_eq!(rows(&tx), before, "{i}");
+                tx.commit().map_err(e)
+            })
+            .unwrap();
+        }
+    }
+
+    /// A pool log from before those checks still replays, every job of it.
+    #[test]
+    fn a_submit_the_log_holds_is_applied_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("c.db")).unwrap();
+        s.now(|c| {
+            for op in [
+                submit_op("r", "", &["k"]),
+                submit_op("r", "pc1:local:root", &["r/b"]),
+                submit_op("s", "", &["k", "s/a"]),
+                gang_op("r", ""),
+            ] {
+                assert!(replay_op(c, &op)?.took_effect(), "{op:?}");
+            }
+            assert_eq!(rows(c), (2, 3, 1));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A database from before hosts' self-fence times were kept gains the
+    /// column, and adding the host again keeps what was recorded.
+    #[test]
+    fn a_hosts_self_fence_time_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        let row = NodeRow {
+            name: "h".into(),
+            via: "local".into(),
+            state: "ready".into(),
+            ..Default::default()
+        };
+        let s = Store::open(&path).unwrap();
+        s.now(|c| {
+            upsert_node(c, &row)?;
+            c.execute_batch("ALTER TABLE nodes DROP COLUMN self_fence_after_ms")
+                .map_err(e)
+        })
+        .unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        s.now(|c| {
+            assert_eq!(node(c, "h")?.unwrap().self_fence_after_ms, 0);
+            set_self_fence(c, "h", 6000)?;
+            let again = apply_op(c, &Op::Node { row: row.clone() })?;
+            assert!(!again.took_effect());
+            assert_eq!(node(c, "h")?.unwrap().self_fence_after_ms, 6000);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Removing a host keeps the fences of live gangs' members there, with
+    /// its self-fence time, until their gang is placed again or ends.
+    #[test]
+    fn a_removed_hosts_gang_fences_are_kept_until_the_gang_moves_on() {
+        use super::super::gang::{GangMember, GangSpec, gstate};
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("c.db")).unwrap();
+        s.now(|c| {
+            for name in ["h", "k"] {
+                let row = NodeRow {
+                    name: name.into(),
+                    via: "local".into(),
+                    state: "ready".into(),
+                    ..Default::default()
+                };
+                apply_op(c, &Op::Node { row })?;
+            }
+            let member = |node: &str| GangMember {
+                rank: 0,
+                node: node.into(),
+                usd_per_hour: 0.0,
+                self_fence_after_ms: 6000,
+                spec: spec(),
+            };
+            let place = |c: &Connection, run: &str, attempt, node: &str| {
+                let op = Op::GangPlace {
+                    run: run.into(),
+                    attempt,
+                    now_ms: 1,
+                    members: vec![member(node)],
+                };
+                match apply_op(c, &op)? {
+                    OpOut::Submitted(v) => Ok(v[0].0),
+                    o => Err(format!("{o:?}")),
+                }
+            };
+            let fence = |c: &Connection, id| {
+                let change = Change::FenceAdd {
+                    node: "h".into(),
+                    id,
+                    attempt: 1,
+                };
+                apply_op(c, &Op::Change { change })
+            };
+            let mut jobs = Vec::new();
+            for run in ["moves", "ends"] {
+                let gang = GangSpec {
+                    min: 1,
+                    max: 1,
+                    retries: 1,
+                    spec: spec(),
+                    policy: Default::default(),
+                };
+                apply_op(
+                    c,
+                    &Op::GangSubmit {
+                        run: run.into(),
+                        now_ms: 1,
+                        gang: Box::new(gang),
+                    },
+                )?;
+                jobs.push(place(c, run, 1, "h")?);
+            }
+            // A job of no gang: its fence goes with the host.
+            for id in [jobs[0], jobs[1], 999] {
+                fence(c, id)?;
+            }
+            assert!(fences(c)?.iter().all(|f| !f.departed));
+            apply_op(c, &Op::NodeDelete { name: "h".into() })?;
+            let mut kept = fences(c)?;
+            kept.sort_by_key(|f| f.job);
+            assert_eq!(kept.iter().map(|f| f.job).collect::<Vec<_>>(), jobs);
+            assert!(
+                kept.iter()
+                    .all(|f| f.departed && f.self_fence_after_ms == 6000)
+            );
+            apply_op(
+                c,
+                &Op::GangRequeue {
+                    run: "moves".into(),
+                    attempt: 1,
+                    failed: false,
+                    infra: true,
+                    refill: false,
+                    error: String::new(),
+                    ready_ms: 1,
+                },
+            )?;
+            assert_eq!(fences(c)?.len(), 2);
+            place(c, "moves", 2, "k")?;
+            assert_eq!(
+                fences(c)?.iter().map(|f| f.job).collect::<Vec<_>>(),
+                jobs[1..]
+            );
+            apply_op(
+                c,
+                &Op::GangEnd {
+                    run: "ends".into(),
+                    attempt: 1,
+                    state: gstate::FAILED.into(),
+                    error: String::new(),
+                    result_job: 0,
+                    at_ms: 1,
+                },
+            )?;
+            assert!(fences(c)?.is_empty());
+            // A fence on a host that is not here is a departed one at once.
+            fence(c, 999)?;
+            assert!(fences(c)?[0].departed);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn keys_make_submits_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(&dir.path().join("c.db")).unwrap();
         s.now(|c| {
-            ensure_run(c, "r1", 0, 1)?;
-            let jobs: Vec<NewJob> = (0..3)
-                .map(|i| NewJob {
-                    key: format!("r1/{i}"),
-                    spec: spec(),
-                    max_attempts: 3,
-                })
-                .collect();
-            let a = submit(c, "r1", &jobs, 1)?;
+            let op = submit_op("r1", "", &["r1/0", "r1/1", "r1/2"]);
+            let submit = |c: &Connection| match apply_op(c, &op)? {
+                OpOut::Submitted(v) => Ok(v),
+                o => Err(format!("{o:?}")),
+            };
+            let a = submit(c)?;
             assert!(a.iter().all(|(_, existed)| !existed));
-            let b = submit(c, "r1", &jobs, 2)?;
+            let b = submit(c)?;
             assert_eq!(
                 a.iter().map(|x| x.0).collect::<Vec<_>>(),
                 b.iter().map(|x| x.0).collect::<Vec<_>>()
@@ -1396,18 +1925,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(&dir.path().join("c.db")).unwrap();
         s.now(|c| {
-            ensure_run(c, "r", 0, 1)?;
-            let id = submit(
-                c,
-                "r",
-                &[NewJob {
-                    key: "k".into(),
-                    spec: spec(),
-                    max_attempts: 3,
-                }],
-                1,
-            )?[0]
-                .0;
+            let id = match apply_op(c, &submit_op("r", "", &["k"]))? {
+                OpOut::Submitted(v) => v[0].0,
+                o => return Err(format!("{o:?}")),
+            };
             let done = |attempt: u32| Change::Complete {
                 id,
                 attempt,

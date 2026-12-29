@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import compile_lane as cl
 import extract
@@ -95,6 +97,37 @@ class CompileLaneTest(unittest.TestCase):
         names = [cl.target_name(b.id) for b in blocks]
         out = f"error[E0599]: no method named `x`\n  --> src/bin/{names[1]}.rs:3:5\n"
         self.assertEqual(sorted(cl.attribute(out, names, blocks)), ["p#b"])
+
+
+class SwiftBuildTest(unittest.TestCase):
+    """`swift build --target` takes one value: with several, only the last
+    target is built and the others were recorded as passing."""
+
+    def build(self, broken: str):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "p.mdx").write_text(
+            "".join(f'```swift test="swift" id="{i}"\nlet x = 1\n```\n' for i in ("one", "two"))
+        )
+        blocks = extract.all_blocks(tmp)
+
+        def swift(cmd, **_):
+            target = [b for a, b in zip(cmd, cmd[1:]) if a == "--target"][-1]
+            failed = target.endswith(broken)
+            err = f"/w/Sources/{target}/Block.swift:2:1: error: broken\n" if failed else ""
+            return subprocess.CompletedProcess(cmd, int(failed), "", err)
+
+        with mock.patch.object(cl.subprocess, "run", swift):
+            code, output, names = cl.build("swift", blocks, tmp / "work")
+        return code, cl.attribute(output, names, blocks)
+
+    def test_a_broken_block_fails_wherever_it_is_in_the_list(self):
+        for broken, block in (("One", "p#one"), ("Two", "p#two")):
+            code, errors = self.build(broken)
+            self.assertNotEqual(code, 0, f"{block} does not compile but the lane passed")
+            self.assertEqual(list(errors), [block])
+
+    def test_all_good_blocks_pass(self):
+        self.assertEqual(self.build("None"), (0, {}))
 
 
 if __name__ == "__main__":

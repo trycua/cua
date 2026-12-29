@@ -161,6 +161,7 @@ export function renderPicker(c: TeleportPickerController, icons: Map<string, str
         <p class="hint">${p.totalBytes ? `${esc(formatBytes(p.totalBytes))} leaves this computer.` : "No files or app data leave this computer."}</p>
         ${p.warnings.map((w) => `<p class="warn">${esc(w)}</p>`).join("")}
         ${p.sensitive ? `<label class="choice"><input type="checkbox" data-act="ack" ${s.acknowledged ? "checked" : ""}><span>I understand the secrets above leave this computer.</span></label>` : ""}
+        ${p.relayUnsealed ? `<label class="choice"><input type="checkbox" data-act="ack-relay" ${s.acknowledgedRelayPlaintext ? "checked" : ""}><span>Send without end-to-end encryption<br><span class="sub">${space} is too old for end-to-end encryption. Cua's servers could read what you send.</span></span></label>` : ""}
         <footer><button class="btn" data-act="back">Back</button>
         <button class="btn primary" data-act="confirm" ${canConfirm(s) ? "" : "disabled"}>Teleport</button></footer></div>`
     }
@@ -331,6 +332,7 @@ export function defineTeleportElements(registry: CustomElementRegistry = customE
         const t = ev.target as HTMLInputElement
         if (t.name === "move") this.#c?.dispatch({ type: "move", move: t.value as never })
         if (t.dataset.act === "ack") this.#c?.dispatch({ type: "acknowledge", value: t.checked })
+        if (t.dataset.act === "ack-relay") this.#c?.dispatch({ type: "acknowledge-relay-plaintext", value: t.checked })
       }
     }
     registry.define("cua-teleport-picker", Picker)

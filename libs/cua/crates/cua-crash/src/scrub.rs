@@ -74,18 +74,60 @@ pub fn scrub_text(s: &str) -> String {
 /// Replaces home folder prefixes (`/Users/<x>`, `/home/<x>`,
 /// `C:\Users\<x>`, and `home` itself) with `~` and emails with `[email]`.
 pub fn scrub_text_with_home(s: &str, home: Option<&str>) -> String {
-    let mut out = s.to_string();
-    if let Some(h) = home.map(|h| h.trim_end_matches(['/', '\\']))
-        && h.len() > 1
-        && out.contains(h)
-    {
-        out = out.replace(h, "~");
-    }
+    let out = match home.map(|h| h.trim_end_matches(['/', '\\'])) {
+        Some(h) if h.len() > 1 => replace_home(s, h),
+        _ => s.to_string(),
+    };
     scrub_emails(&scrub_home_dirs(&scrub_secrets(&out)))
+}
+
+/// `home` as `~`, only where it is a whole folder: with `/Users/al` as home,
+/// `/Users/alice/x` is someone else's (and would become `~ice/x`, which no
+/// later rule recognises).
+fn replace_home(s: &str, home: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (i, _) in s.match_indices(home) {
+        let end = i + home.len();
+        if s[end..].chars().next().is_none_or(is_sep) {
+            out.push_str(&s[last..i]);
+            out.push('~');
+            last = end;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 fn is_sep(c: char) -> bool {
     matches!(c, '/' | '\\') || c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',' | ')')
+}
+
+/// The length of the user name that starts `s` (the text after `/Users/`).
+/// Windows user names may hold spaces and apostrophes, so the name runs to the
+/// next path separator; it ends at the first space only where no separator
+/// follows in the same path.
+fn user_name_len(s: &str) -> usize {
+    let mut space = None;
+    let mut before = None;
+    for (i, c) in s.char_indices() {
+        let next = s[i + c.len_utf8()..].chars().next();
+        match c {
+            // A separator after a space starts another path.
+            '/' | '\\' if before.is_some_and(char::is_whitespace) => return space.unwrap_or(i),
+            '/' | '\\' => return i,
+            // Inside a name, as in `O'Brien`.
+            '\'' if before.is_some_and(char::is_alphanumeric)
+                && next.is_some_and(char::is_alphanumeric) => {}
+            c if c.is_control() || (is_sep(c) && !c.is_whitespace()) => {
+                return space.unwrap_or(i);
+            }
+            c if c.is_whitespace() => space = space.or(Some(i)),
+            _ => {}
+        }
+        before = Some(c);
+    }
+    space.unwrap_or(s.len())
 }
 
 fn scrub_home_dirs(s: &str) -> String {
@@ -101,7 +143,7 @@ fn scrub_home_dirs(s: &str) -> String {
             return out;
         };
         let after = &rest[i + mlen..];
-        let seg_len = after.find(is_sep).unwrap_or(after.len());
+        let seg_len = user_name_len(after);
         if seg_len == 0 {
             out.push_str(&rest[..i + mlen]);
             rest = after;
@@ -230,9 +272,20 @@ pub fn scrub_event(mut event: Event<'static>, home: Option<&str>) -> Event<'stat
     event.logger = None;
     scrub_opt(&mut event.culprit, home);
     scrub_opt(&mut event.transaction, home);
+    event.fingerprint = event
+        .fingerprint
+        .iter()
+        .map(|v| scrub_text_with_home(v, home).into())
+        .collect();
 
     for ex in &mut event.exception.values {
         ex.value = None;
+        ex.ty = scrub_text_with_home(&ex.ty, home);
+        if let Some(m) = &mut ex.mechanism {
+            m.description = None;
+            m.help_link = None;
+            m.data.clear();
+        }
         scrub_opt(&mut ex.module, home);
         scrub_stacktrace(&mut ex.stacktrace, home);
         scrub_stacktrace(&mut ex.raw_stacktrace, home);
@@ -306,6 +359,52 @@ mod tests {
         assert_eq!(scrub_text("/Users/"), "/Users/");
         assert_eq!(scrub_text("/usr/lib/libc.dylib"), "/usr/lib/libc.dylib");
         assert_eq!(scrub_text("/Users/a/x and /Users/b/y"), "~/x and ~/y");
+    }
+
+    /// Windows user names hold spaces: no part of one is left behind.
+    #[test]
+    fn a_user_name_with_spaces_leaves_nothing_behind() {
+        for (input, want) in [
+            (r"C:\Users\Jane Q Doe\AppData\x", r"~\AppData\x"),
+            ("C:/Users/Jane Doe/x.rs:3", "~/x.rs:3"),
+            (r"C:\Users\Pat O'Brien\x", r"~\x"),
+            ("'/Users/jane' is gone", "'~' is gone"),
+            ("in /Users/jane then stopped", "in ~ then stopped"),
+            ("/Users/jane /opt/x", "~ /opt/x"),
+            ("/Users/jane: no such file /opt/x", "~: no such file /opt/x"),
+            ("/Users/jane\n/opt/x", "~\n/opt/x"),
+        ] {
+            assert_eq!(scrub_text(input), want, "{input}");
+        }
+    }
+
+    /// A home folder whose name starts another user's never cuts that name in
+    /// half, which left the rest of it in the report.
+    #[test]
+    fn a_home_that_prefixes_another_user_leaks_nothing() {
+        let al = Some("/Users/al");
+        assert_eq!(scrub_text_with_home("/Users/alice/x.rs", al), "~/x.rs");
+        assert_eq!(scrub_text_with_home("/Users/al/x.rs", al), "~/x.rs");
+        assert_eq!(scrub_text_with_home("in /Users/al", al), "in ~");
+        assert_eq!(
+            scrub_text_with_home("/data/al/a /data/alice/b", Some("/data/al/")),
+            "~/a /data/alice/b"
+        );
+    }
+
+    #[test]
+    fn every_other_string_of_an_event_is_scrubbed() {
+        let mut ev = dirty();
+        ev.fingerprint = vec!["/home/alice/x".into()].into();
+        ev.exception.values[0].ty = "Bad</Users/alice/x>".into();
+        ev.exception.values[0].mechanism = Some(sentry::protocol::Mechanism {
+            ty: "panic".into(),
+            description: Some("alice".into()),
+            data: [("file".to_string(), "alice".into())].into(),
+            ..Default::default()
+        });
+        let all = format!("{:?}", scrub_event(ev, None));
+        assert!(!all.contains("alice"), "{all}");
     }
 
     #[test]

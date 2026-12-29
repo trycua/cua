@@ -714,8 +714,13 @@ impl Report {
         }
     }
 
-    /// `[ok] / [warn] / [fail] / [skip]` lines grouped by group.
+    /// `[ok] / [warn] / [fail] / [skip]` lines grouped by group. The report's
+    /// own text cannot carry terminal control sequences.
     pub fn to_human(&self) -> String {
+        crate::error::printable(&self.human())
+    }
+
+    fn human(&self) -> String {
         let mut out = String::new();
         let who = match &self.spacesd {
             Some(g) => format!("cua-spacesd {}", g.version),
@@ -901,13 +906,15 @@ impl SpacesdClient {
     }
 
     /// `SystemService.DiagnoseOnce`: only the final report.
+    /// Bounded as [`SpacesdClient::diagnose_report`] is.
     pub async fn diagnose_once(&self, options: pb::DiagnoseOptions) -> Result<Report> {
-        let report = self
-            .system()
-            .diagnose_once(pb::DiagnoseOnceRequest {
-                options: Some(options),
-            })
-            .await?
+        let budget = budget(&options);
+        let request = pb::DiagnoseOnceRequest {
+            options: Some(options),
+        };
+        let report = tokio::time::timeout(budget, self.system().diagnose_once(request))
+            .await
+            .map_err(|_| Error::Timeout(budget))??
             .into_inner()
             .report
             .ok_or_else(|| Error::Protocol("DiagnoseOnce returned no report".into()))?;
@@ -924,13 +931,7 @@ impl SpacesdClient {
         options: pb::DiagnoseOptions,
         mut on_check: impl FnMut(&Check),
     ) -> Result<Report> {
-        let budget = options
-            .timeout
-            .as_ref()
-            .map(|d| Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32))
-            .filter(|d| !d.is_zero())
-            .unwrap_or(Duration::from_secs(120))
-            + Duration::from_secs(30);
+        let budget = budget(&options);
         let run = async {
             let mut stream = match self.diagnose(options.clone()).await {
                 Ok(stream) => stream,
@@ -977,6 +978,17 @@ impl SpacesdClient {
             .await
             .map_err(|_| Error::Timeout(budget))?
     }
+}
+
+/// How long a run with `options` may take in all.
+fn budget(options: &pb::DiagnoseOptions) -> Duration {
+    options
+        .timeout
+        .as_ref()
+        .map(|d| Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32))
+        .filter(|d| !d.is_zero())
+        .unwrap_or(Duration::from_secs(120))
+        .saturating_add(Duration::from_secs(30))
 }
 
 /// Transport-level failures (not a verdict from the guest) that justify
@@ -1054,6 +1066,26 @@ mod tests {
         };
         report.finalize(false, Duration::from_millis(1234));
         report
+    }
+
+    #[test]
+    fn a_reports_text_cannot_drive_the_terminal() {
+        let mut check = Check::new("a.b", Status::Fail, "bad\u{1b}[2J");
+        check.remediation = "run\u{1b}]0;x\u{7}".into();
+        let report = Report {
+            producer: "p\u{9b}1m".into(),
+            checks: vec![check],
+            ..Report::default()
+        };
+        let human = report.to_human();
+        assert!(
+            human.contains("bad") && human.contains("fix: run"),
+            "{human}"
+        );
+        assert!(
+            human.chars().all(|c| c == '\n' || !c.is_control()),
+            "{human:?}"
+        );
     }
 
     #[test]

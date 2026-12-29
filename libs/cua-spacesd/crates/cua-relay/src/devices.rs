@@ -118,6 +118,9 @@ pub const BY_FRESH_SIGN_IN: &str = "bootstrap:fresh-sign-in";
 /// records (at most half the TTL), so an active device is not rewritten
 /// for every session.
 pub const RENEW_STEP_SECS: u64 = 86_400;
+/// Why a phone may not enroll a computer.
+const PHONE_APPROVES_COMPUTER: &str =
+    "a phone cannot approve a computer; approve it from a computer";
 /// `enrolled_by` of a device enrolled during the migration grace period.
 pub const BY_GRACE: &str = "bootstrap:grace";
 
@@ -279,12 +282,59 @@ impl DeviceRecord {
     }
 }
 
+/// What the store keeps about a device's pairing request besides the
+/// one-time code in its [`DeviceRecord`]: dropped once the device is
+/// enrolled or revoked, or the code expires ([`State::prune_requests`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PairingRequest {
+    /// The address the device asked from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_ip: Option<String>,
+    /// Someone said no. Kept (without the address) until the device
+    /// registers again, so it is told so and cannot be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    denied_at: Option<u64>,
+}
+
+/// A device waiting for a decision, found by its one-time code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingRequest {
+    /// The device.
+    pub device: DeviceRecord,
+    /// When it asked (Unix seconds).
+    pub requested_at: u64,
+    /// When its code stops working (Unix seconds).
+    pub expires_at: u64,
+    /// The address it asked from, when known.
+    pub requested_ip: Option<String>,
+}
+
+/// The answer to a pairing request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    /// Enroll the device.
+    Approve,
+    /// Refuse it.
+    Deny,
+}
+
+/// The key of a device as a person compares it on two screens: the first 16
+/// hex digits of the SHA-256 of its public key (those of its id), in groups
+/// of four.
+pub fn fingerprint(public_key: &str) -> Option<String> {
+    let raw = decode_public_key(public_key).ok()?;
+    let digest = hex::encode_upper(ring::digest::digest(&ring::digest::SHA256, &raw).as_ref());
+    Some([&digest[..4], &digest[4..8], &digest[8..12], &digest[12..16]].join(" "))
+}
+
 /// One audit event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     /// Unix seconds.
     pub ts: u64,
-    /// `device_registered`, `device_enrolled`, `device_rekeyed`,
+    /// `device_registered`, `device_enrolled`, `device_approved`,
+    /// `device_denied`, `device_rekeyed`,
     /// `device_renamed`, `device_revoked`, `device_session`, `machine_access`,
     /// `shared_access`, `unenrolled_access`, `share_added`,
     /// `share_removed`, `machine_registered`, `machine_removed`,
@@ -581,10 +631,59 @@ struct State {
     /// Start of the migration grace period (first start with devices).
     grace_started_at: u64,
     devices: BTreeMap<String, DeviceRecord>,
+    /// Pairing requests by device id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    requests: BTreeMap<String, PairingRequest>,
     /// Audit events of the change being applied, appended to the audit log
     /// once the change is persisted ([`DeviceStore::mutate`]).
     #[serde(skip)]
     pending_audit: Vec<(String, AuditEvent)>,
+}
+
+impl State {
+    /// Forgets the requests that are over: the device is gone, enrolled or
+    /// revoked, or its code expired. A denial stays.
+    fn prune_requests(&mut self, now: u64) {
+        let devices = &self.devices;
+        self.requests.retain(|id, r| {
+            devices.get(id).is_some_and(|d| {
+                matches!(d.state(now), DeviceState::Pending | DeviceState::Expired)
+                    && (r.denied_at.is_some() || d.code_expires.is_some_and(|e| e > now))
+            })
+        });
+    }
+
+    fn denied(&self, device: &str) -> bool {
+        self.requests
+            .get(device)
+            .is_some_and(|r| r.denied_at.is_some())
+    }
+
+    /// `account`'s device waiting for a decision that shows `code`. Compares
+    /// every code of the account in constant time; other accounts' codes are
+    /// never looked at.
+    fn waiting(&self, account: &str, code: &str, now: u64) -> Result<&DeviceRecord, DeviceError> {
+        use subtle::ConstantTimeEq as _;
+        let hash = sha256_hex(&normalize_code(code));
+        let mut found = None;
+        for d in self.devices.values().filter(|d| d.account == account) {
+            let Some(want) = &d.code_sha256 else { continue };
+            if bool::from(want.as_bytes().ct_eq(hash.as_bytes())) {
+                found = Some(d);
+            }
+        }
+        let device = found
+            .filter(|d| {
+                // An expired enrollment asks again the same way a new device does.
+                matches!(d.state(now), DeviceState::Pending | DeviceState::Expired)
+                    && !self.denied(&d.id)
+            })
+            .ok_or(DeviceError::RequestNotFound)?;
+        if device.code_expires.is_none_or(|e| e <= now) {
+            return Err(DeviceError::CodeExpired);
+        }
+        Ok(device)
+    }
 }
 
 /// The devices file as read: earlier relays also kept every account's
@@ -595,6 +694,8 @@ struct StoredState {
     grace_started_at: u64,
     #[serde(default)]
     devices: BTreeMap<String, DeviceRecord>,
+    #[serde(default)]
+    requests: BTreeMap<String, PairingRequest>,
     #[serde(default)]
     audit: BTreeMap<String, Vec<AuditEntry>>,
 }
@@ -986,10 +1087,25 @@ pub enum DeviceError {
     Proof(String),
     /// 403.
     Forbidden(String),
+    /// 403: the caller's own device key was revoked or replaced. It never
+    /// comes back. Said only once the key itself was proven.
+    Revoked(String),
+    /// 403: the account's sign-in is too old for this; signing in again
+    /// makes it work.
+    ReauthRequired(String),
     /// 404.
     NotFound,
     /// 404: no pending device shows this code.
     CodeNotFound,
+    /// 404: no pairing request of the account matches.
+    RequestNotFound,
+    /// 404: the pairing request ran out before a decision.
+    CodeExpired,
+    /// 403: a device tried to decide its own request.
+    SelfApproval,
+    /// 403: the device's pairing request was denied. Registering again asks
+    /// anew.
+    Denied,
     /// 409.
     Conflict(String),
     /// 500.
@@ -1002,6 +1118,8 @@ impl std::fmt::Display for DeviceError {
             Self::Invalid(m)
             | Self::Proof(m)
             | Self::Forbidden(m)
+            | Self::Revoked(m)
+            | Self::ReauthRequired(m)
             | Self::Conflict(m)
             | Self::Storage(m) => f.write_str(m),
             Self::NotFound => f.write_str("no such device"),
@@ -1009,6 +1127,12 @@ impl std::fmt::Display for DeviceError {
                 "no device is waiting with this code (codes expire after 10 minutes); \
                  approve by id instead (`cua devices approve <device id>`, ids in `cua devices ls`)",
             ),
+            Self::RequestNotFound => f.write_str("no pairing request is waiting with this code"),
+            Self::CodeExpired => f.write_str(
+                "this pairing request expired; start pairing again on the new device",
+            ),
+            Self::SelfApproval => f.write_str("a device cannot decide its own pairing request"),
+            Self::Denied => f.write_str("This pairing request was denied."),
         }
     }
 }
@@ -1058,6 +1182,9 @@ pub struct Registration<'a> {
     pub phone: bool,
     /// What it states it can host (already checked).
     pub capabilities: Option<crate::phone::Capabilities>,
+    /// The client address the request came from, trusted proxies resolved:
+    /// remembered while the device waits for a decision.
+    pub client_ip: Option<&'a str>,
 }
 
 /// Device store settings.
@@ -1192,17 +1319,23 @@ fn random_audit_key() -> [u8; 32] {
 /// The audit key next to `devices_path` (created 0600 on first use).
 fn load_or_create_audit_key(devices_path: &std::path::Path) -> std::io::Result<[u8; 32]> {
     let key_path = PathBuf::from(format!("{}.audit-key", devices_path.display()));
-    if let Ok(raw) = std::fs::read(&key_path) {
-        return raw.try_into().map_err(|raw: Vec<u8>| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "audit key {} is {} bytes, not 32",
-                    key_path.display(),
-                    raw.len()
-                ),
-            )
-        });
+    match std::fs::read(&key_path) {
+        Ok(raw) => {
+            return raw.try_into().map_err(|raw: Vec<u8>| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "audit key {} is {} bytes, not 32",
+                        key_path.display(),
+                        raw.len()
+                    ),
+                )
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Every recorded entry verifies under the key that is there: an
+        // unreadable one is never replaced.
+        Err(e) => return Err(e),
     }
     let key = random_audit_key();
     write_private(&key_path, &key)?;
@@ -1380,6 +1513,7 @@ impl DeviceStore {
         let StoredState {
             grace_started_at,
             mut devices,
+            requests,
             audit: mut legacy_audit,
         } = stored;
         // A device enrolled as an iPhone, iPad or Android before phones were a
@@ -1395,6 +1529,7 @@ impl DeviceStore {
         let state = State {
             grace_started_at,
             devices,
+            requests,
             pending_audit: Vec::new(),
         };
         let fresh = state.grace_started_at == 0;
@@ -1500,6 +1635,7 @@ impl DeviceStore {
         let snapshot = State {
             grace_started_at: state.grace_started_at,
             devices: state.devices.clone(),
+            requests: state.requests.clone(),
             pending_audit: Vec::new(),
         };
         self.file.replace(move |out| {
@@ -1554,24 +1690,31 @@ impl DeviceStore {
         &self,
         change: impl FnOnce(&mut State) -> Result<T, DeviceError>,
     ) -> Result<T, DeviceError> {
-        let (out, events, undo, durable) = {
+        let now = self.now();
+        let (out, events, undo, undo_requests, durable) = {
             let mut state = self.state.lock().expect("devices");
             let mut next = state.clone();
             let out = change(&mut next)?;
+            next.prune_requests(now);
             let events = std::mem::take(&mut next.pending_audit);
             let undo = MapUndo::diff(&state.devices, &next.devices);
-            let durable = if undo.is_empty() && next.grace_started_at == state.grace_started_at {
+            let undo_requests = MapUndo::diff(&state.requests, &next.requests);
+            let durable = if undo.is_empty()
+                && undo_requests.is_empty()
+                && next.grace_started_at == state.grace_started_at
+            {
                 Durable::ready()
             } else {
                 self.persist(&next)
             };
             *state = next;
-            (out, events, undo, durable)
+            (out, events, undo, undo_requests, durable)
         };
         if let Err(e) = durable.await {
             let mut state = self.state.lock().expect("devices");
             // Re-queued only if a later write may carry the change.
-            if undo.undo(&mut state.devices) && self.file.last_ok() {
+            let undone = undo.undo(&mut state.devices) | undo_requests.undo(&mut state.requests);
+            if undone && self.file.last_ok() {
                 self.persist(&state).detach();
             }
             return Err(DeviceError::Storage(e.to_string()));
@@ -1611,10 +1754,22 @@ impl DeviceStore {
         }
     }
 
+    /// Forgets the pairing requests that ran out, with the address they came
+    /// from, when no other change did so already.
+    fn expire_requests(&self) {
+        let mut state = self.state.lock().expect("devices");
+        let before = state.requests.len();
+        state.prune_requests(self.now());
+        if state.requests.len() != before {
+            self.persist(&state).detach();
+        }
+    }
+
     /// Drops audit entries older than `days` (0: keep them until the count
     /// limit trims them) from memory and from the audit file. Returns how
-    /// many were dropped. Called at start and then hourly.
+    /// many were dropped. Pairing requests that ran out go too. Called at start and then hourly.
     pub fn trim_audit(&self, days: u64) -> usize {
+        self.expire_requests();
         if days == 0 {
             return 0;
         }
@@ -1833,7 +1988,7 @@ impl DeviceStore {
                     ));
                 }
                 if existing.state(now) == DeviceState::Revoked {
-                    return Err(DeviceError::Forbidden(match &existing.superseded_by {
+                    return Err(DeviceError::Revoked(match &existing.superseded_by {
                         Some(by) => format!(
                             "this device key was replaced by {by} on the same computer; create a new device key to enroll again"
                         ),
@@ -1857,22 +2012,9 @@ impl DeviceStore {
                         "an account may register at most {MAX_DEVICES_PER_ACCOUNT} devices; revoke one first"
                     )));
                 }
-                let waiting = state
-                    .devices
-                    .values()
-                    .filter(|d| {
-                        d.account == account
-                            && d.revoked_at.is_none()
-                            && d.enrolled_at.is_none()
-                            && d.code_expires.is_some_and(|e| e > now)
-                    })
-                    .count();
-                if waiting >= MAX_WAITING_PER_ACCOUNT && !r.bootstrap {
-                    return Err(DeviceError::Forbidden(format!(
-                        "{MAX_WAITING_PER_ACCOUNT} phones and computers are already waiting for approval; approve or revoke one, or wait ten minutes"
-                    )));
-                }
             }
+            // Registering again asks anew: an earlier denial is over.
+            state.requests.remove(&id);
             let fresh = !state.devices.contains_key(&id);
             let mut device = state.devices.get(&id).cloned().unwrap_or(DeviceRecord {
                 id: id.clone(),
@@ -2029,10 +2171,36 @@ impl DeviceStore {
                     superseded,
                 });
             }
+            // The device ends up waiting, whatever it asked for: `bootstrap`
+            // that was not granted, and a key registered earlier whose code
+            // ran out, count like any other.
+            let waiting = state
+                .devices
+                .values()
+                .filter(|d| {
+                    d.account == account
+                        && d.id != id
+                        && d.revoked_at.is_none()
+                        && d.enrolled_at.is_none()
+                        && d.code_expires.is_some_and(|e| e > now)
+                })
+                .count();
+            if device.enrolled_at.is_none() && waiting >= MAX_WAITING_PER_ACCOUNT {
+                return Err(DeviceError::Forbidden(format!(
+                    "{MAX_WAITING_PER_ACCOUNT} phones and computers are already waiting for approval; approve or revoke one, or wait ten minutes"
+                )));
+            }
             let code = new_code();
             device.code_sha256 = Some(sha256_hex(&code));
             device.code_expires = Some(now + CODE_TTL_SECS);
             state.devices.insert(id.clone(), device.clone());
+            state.requests.insert(
+                id.clone(),
+                PairingRequest {
+                    requested_ip: r.client_ip.map(str::to_owned),
+                    denied_at: None,
+                },
+            );
             Ok(Registered {
                 device,
                 code: Some(code),
@@ -2066,8 +2234,7 @@ impl DeviceStore {
                 .get(approver)
                 .filter(|d| d.account == account && d.state(now) == DeviceState::Enrolled)
                 .ok_or_else(|| DeviceError::Forbidden("approve from an enrolled device".into()))?;
-            let approving_id = approving.id.clone();
-            let approving_strong = approving.strong;
+            let approving = approving.clone();
             let id = match (code, target) {
                 (Some(code), _) => {
                     let hash = sha256_hex(&normalize_code(code));
@@ -2087,29 +2254,28 @@ impl DeviceStore {
                     return Err(DeviceError::Invalid("give a code or a device id".into()))
                 }
             };
-            if id == approving_id {
+            if id == approving.id {
                 return Err(DeviceError::Forbidden(
                     "a device cannot approve itself".into(),
                 ));
             }
-            let approver_is_phone = state.devices.get(&approving_id).is_some_and(|d| d.is_phone());
+            let approver_is_phone = approving.is_phone();
+            let denied = state.denied(&id);
             let device = state
                 .devices
-                .get_mut(&id)
+                .get(&id)
                 .filter(|d| d.account == account)
                 .ok_or(DeviceError::NotFound)?;
             // A phone is a smaller kind of device: it cannot enroll a computer
             // (a stolen phone must not be able to make itself a full device).
             if approver_is_phone && !device.is_phone() {
-                return Err(DeviceError::Forbidden(
-                    "a phone cannot approve a computer; approve it from a computer".into(),
-                ));
+                return Err(DeviceError::Forbidden(PHONE_APPROVES_COMPUTER.into()));
             }
             // A stolen, unlocked phone must not be able to enroll more
             // devices on its own: approving from a phone needs a sign-in made
             // just now (the token's `auth_time`).
             if approver_is_phone && !step_up {
-                return Err(DeviceError::Forbidden(
+                return Err(DeviceError::ReauthRequired(
                     "approving a phone or computer from a phone needs you to sign in again just now".into(),
                 ));
             }
@@ -2117,33 +2283,167 @@ impl DeviceStore {
                 DeviceState::Revoked => {
                     return Err(DeviceError::Forbidden("the device was revoked".into()))
                 }
+                _ if denied => return Err(DeviceError::Denied),
+                // By id too, only a request that is still open: a pending
+                // device always has a code. An expired enrollment that has
+                // not asked again has none and may be renewed from the list.
+                DeviceState::Pending if device.code_expires.is_none_or(|e| e <= now) => {
+                    return Err(DeviceError::CodeExpired)
+                }
+                DeviceState::Expired if device.code_expires.is_some_and(|e| e <= now) => {
+                    return Err(DeviceError::CodeExpired)
+                }
                 DeviceState::Pending | DeviceState::Expired | DeviceState::Enrolled => {}
             }
-            device.enrolled_at = Some(now);
-            device.enrolled_until = Some(now + ttl);
-            device.enrolled_by = Some(approving_id.clone());
-            device.strong = approving_strong;
-            device.code_sha256 = None;
-            device.code_expires = None;
-            let approved = device.clone();
-            Self::push_audit(
-                state,
-                account,
-                AuditEvent::at("device_enrolled", now)
-                    .device(Some(&approved.id))
-                    .subject(approving_id),
-            );
-            let superseded = Self::supersede(
-                state,
-                account,
-                &approved.id,
-                approved.machine.as_deref(),
-                now,
-            );
-            Ok((approved, superseded))
+            Self::enroll_approved(state, &approving, &id, now, ttl)
         }).await?;
         self.end_sessions(&superseded);
         Ok(approved)
+    }
+
+    /// Enrolls `id` on `approver`'s word: ends its one-time code, records
+    /// who approved it and replaces older devices of the same machine
+    /// (returned).
+    fn enroll_approved(
+        state: &mut State,
+        approver: &DeviceRecord,
+        id: &str,
+        now: u64,
+        ttl: u64,
+    ) -> Result<(DeviceRecord, Vec<String>), DeviceError> {
+        let device = state.devices.get_mut(id).ok_or(DeviceError::NotFound)?;
+        device.enrolled_at = Some(now);
+        device.enrolled_until = Some(now + ttl);
+        device.enrolled_by = Some(approver.id.clone());
+        device.strong = approver.strong;
+        device.code_sha256 = None;
+        device.code_expires = None;
+        let approved = device.clone();
+        Self::push_audit(
+            state,
+            &approver.account,
+            AuditEvent::at("device_enrolled", now)
+                .device(Some(id))
+                .subject(approver.id.clone()),
+        );
+        let superseded = Self::supersede(
+            state,
+            &approver.account,
+            id,
+            approved.machine.as_deref(),
+            now,
+        );
+        Ok((approved, superseded))
+    }
+
+    /// `account`'s device waiting with `code`. Changes nothing: the code
+    /// still works afterwards.
+    pub fn waiting_request(
+        &self,
+        account: &str,
+        code: &str,
+    ) -> Result<WaitingRequest, DeviceError> {
+        let now = self.now();
+        let state = self.state.lock().expect("devices");
+        let device = state.waiting(account, code, now)?;
+        let expires_at = device.code_expires.unwrap_or(now);
+        Ok(WaitingRequest {
+            device: device.clone(),
+            requested_at: expires_at.saturating_sub(CODE_TTL_SECS),
+            expires_at,
+            requested_ip: state
+                .requests
+                .get(&device.id)
+                .and_then(|r| r.requested_ip.clone()),
+        })
+    }
+
+    /// `account`'s enrolled computers: what a phone of the account reaches.
+    /// A web browser (platform `web`) is enrolled too but shares no machine.
+    pub fn computers(&self, account: &str) -> Vec<DeviceRecord> {
+        let now = self.now();
+        let mut devices = self.list(account);
+        devices.retain(|d| {
+            !d.is_phone() && d.platform != "web" && d.state(now) == DeviceState::Enrolled
+        });
+        devices
+    }
+
+    /// `approver` (an enrolled device of `account`) approves or denies the
+    /// request of device `target`, which must be the one showing `code`.
+    /// Checked and changed under one lock, and the code is gone after either
+    /// answer, so a request is decided once. `via` says where the decision
+    /// came from, for the audit log. The caller has checked for a recent
+    /// sign-in.
+    pub async fn decide(
+        &self,
+        account: &str,
+        approver: &str,
+        target: &str,
+        code: &str,
+        decision: Decision,
+        via: &str,
+    ) -> Result<DeviceRecord, DeviceError> {
+        if approver == target {
+            return Err(DeviceError::SelfApproval);
+        }
+        let now = self.now();
+        let ttl = self.policy.ttl_secs;
+        let (decided, superseded) = self
+            .mutate(|state| {
+                let approving = state
+                    .devices
+                    .get(approver)
+                    .filter(|d| d.account == account && d.state(now) == DeviceState::Enrolled)
+                    .cloned()
+                    .ok_or_else(|| {
+                        DeviceError::Forbidden("decide from an enrolled device".into())
+                    })?;
+                let device = state.waiting(account, code, now)?;
+                if device.id != target {
+                    return Err(DeviceError::RequestNotFound);
+                }
+                let kind = match decision {
+                    Decision::Approve => {
+                        if approving.is_phone() && !device.is_phone() {
+                            return Err(DeviceError::Forbidden(PHONE_APPROVES_COMPUTER.into()));
+                        }
+                        "device_approved"
+                    }
+                    Decision::Deny => "device_denied",
+                };
+                Self::push_audit(
+                    state,
+                    account,
+                    AuditEvent::at(kind, now)
+                        .device(Some(approver))
+                        .subject(target)
+                        .detail(via),
+                );
+                if decision == Decision::Approve {
+                    return Self::enroll_approved(state, &approving, target, now, ttl);
+                }
+                let device = state.devices.get_mut(target).ok_or(DeviceError::NotFound)?;
+                device.code_sha256 = None;
+                device.code_expires = None;
+                let denied = device.clone();
+                state.requests.insert(
+                    target.to_owned(),
+                    PairingRequest {
+                        requested_ip: None,
+                        denied_at: Some(now),
+                    },
+                );
+                Ok((denied, Vec::new()))
+            })
+            .await?;
+        self.end_sessions(&superseded);
+        Ok(decided)
+    }
+
+    /// Whether device `id`'s last pairing request was denied.
+    pub fn is_denied(&self, id: &str) -> bool {
+        self.state.lock().expect("devices").denied(id)
     }
 
     /// Opens a device session: `sig` over [`session_message`] with the
@@ -2169,28 +2469,35 @@ impl DeviceStore {
         let raw = decode_public_key(&record.public_key).map_err(DeviceError::Invalid)?;
         self.check_proof(&raw, &session_message(device, ts), ts, sig)?;
         let until = match record.state(now) {
+            DeviceState::Pending | DeviceState::Expired if self.is_denied(device) => {
+                return Err(DeviceError::Denied)
+            }
             DeviceState::Enrolled => record.enrolled_until.unwrap_or(now),
             DeviceState::Pending => {
-                return Err(DeviceError::Forbidden(
-                    if self.policy.strict_for(record.is_phone()) {
-                        "this device is waiting for approval from an enrolled device".into()
-                    } else {
-                        "this device is not enrolled yet: sign in again (`cua auth login`) to enroll it, or approve it from an enrolled device".into()
-                    },
-                ))
+                return Err(if self.policy.strict_for(record.is_phone()) {
+                    DeviceError::Forbidden(
+                        "this device is waiting for approval from an enrolled device".into(),
+                    )
+                } else {
+                    DeviceError::ReauthRequired(
+                        "this device is not enrolled yet: sign in again (`cua auth login`) to enroll it, or approve it from an enrolled device".into(),
+                    )
+                })
             }
             DeviceState::Expired => {
-                return Err(DeviceError::Forbidden(
-                    if self.policy.strict_for(record.is_phone()) {
+                return Err(if self.policy.strict_for(record.is_phone()) {
+                    DeviceError::Forbidden(
                         "this device needs re-verification: approve it from an enrolled device"
-                            .into()
-                    } else {
-                        "this device's enrollment expired after a period without use: sign in again (`cua auth login`) to re-verify it, or approve it from an enrolled device".into()
-                    },
-                ))
+                            .into(),
+                    )
+                } else {
+                    DeviceError::ReauthRequired(
+                        "this device's enrollment expired after a period without use: sign in again (`cua auth login`) to re-verify it, or approve it from an enrolled device".into(),
+                    )
+                })
             }
             DeviceState::Revoked => {
-                return Err(DeviceError::Forbidden("this device was revoked".into()))
+                return Err(DeviceError::Revoked("this device was revoked".into()))
             }
         };
         let ttl = self.policy.ttl_secs;
@@ -2431,7 +2738,7 @@ impl DeviceStore {
             // A phone may take itself off the account; taking another device
             // off needs a sign-in made just now.
             if actor != id && !step_up && state.devices.get(actor).is_some_and(|d| d.is_phone()) {
-                return Err(DeviceError::Forbidden(
+                return Err(DeviceError::ReauthRequired(
                     "removing another phone or computer from a phone needs you to sign in again just now".into(),
                 ));
             }
@@ -2540,6 +2847,7 @@ pub(crate) mod tests {
                 mfa,
                 phone: false,
                 capabilities: None,
+                client_ip: None,
             })
             .await
     }
@@ -2566,6 +2874,67 @@ pub(crate) mod tests {
             grace_secs: 0,
             ..DevicePolicy::default()
         }
+    }
+
+    #[tokio::test]
+    async fn asking_to_bootstrap_does_not_lift_the_cap_on_waiting_devices() {
+        let store = DeviceStore::in_memory_at(enforcing(), 1_800_000_000);
+        // A refreshed token: its sign-in is long past the bootstrap window.
+        let stale = Some(store.now() - 86_400);
+        let mut keys = Vec::new();
+        for _ in 0..MAX_WAITING_PER_ACCOUNT {
+            let key = TestKey::new();
+            let r = register(&store, "acct", &key, true, stale).await.unwrap();
+            assert!(r.code.is_some(), "waits for an approval");
+            keys.push(key);
+        }
+        let refused = register(&store, "acct", &TestKey::new(), true, stale).await;
+        assert!(
+            matches!(&refused, Err(DeviceError::Forbidden(m)) if m.contains("already waiting")),
+            "{refused:?}"
+        );
+        // One that waits already may ask for a new code.
+        store.advance_now(1);
+        register(&store, "acct", &keys[0], true, stale)
+            .await
+            .unwrap();
+
+        // Keys whose codes ran out do not come back past the cap either.
+        store.advance_now(CODE_TTL_SECS + 1);
+        for _ in 0..MAX_WAITING_PER_ACCOUNT {
+            register(&store, "acct", &TestKey::new(), true, stale)
+                .await
+                .unwrap();
+        }
+        assert!(register(&store, "acct", &keys[0], true, stale)
+            .await
+            .is_err());
+
+        // The owner, signed in just now, still enrolls.
+        let r = register(&store, "acct", &TestKey::new(), true, Some(store.now()))
+            .await
+            .unwrap();
+        assert!(r.code.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_audit_key_is_an_error_and_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let key_path = dir.path().join("devices.json.audit-key");
+        drop(DeviceStore::open(path.clone(), enforcing()).unwrap());
+        let key = std::fs::read(&key_path).unwrap();
+        let mode = |m| std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        if std::fs::read(&key_path).is_ok() {
+            return; // Root reads any file.
+        }
+        let opened = DeviceStore::open(path, enforcing());
+        mode(0o600).unwrap();
+        assert!(opened.is_err(), "opened with another audit key");
+        assert_eq!(std::fs::read(&key_path).unwrap(), key);
     }
 
     /// A device enrolled as an iPhone before phones were a class carries no
@@ -2597,6 +2966,7 @@ pub(crate) mod tests {
                 // The old relay did not mark it.
                 phone: false,
                 capabilities: None,
+                client_ip: None,
             })
             .await
             .unwrap();
@@ -2956,7 +3326,7 @@ pub(crate) mod tests {
         assert!(session(&store, "acct", &b).await.is_err());
         assert!(matches!(
             register(&store, "acct", &b, false, None).await,
-            Err(DeviceError::Forbidden(_))
+            Err(DeviceError::Revoked(_))
         ));
     }
 
@@ -3857,6 +4227,7 @@ pub(crate) mod tests {
                 mfa,
                 phone,
                 capabilities: None,
+                client_ip: None,
             })
             .await
             .unwrap()
@@ -4148,7 +4519,7 @@ pub(crate) mod tests {
         set_until(past);
         let err = session(&store, "acct", &key).await.unwrap_err();
         assert!(
-            matches!(&err, DeviceError::Forbidden(m) if m.contains("sign in again")),
+            matches!(&err, DeviceError::ReauthRequired(m) if m.contains("sign in again")),
             "{err:?}"
         );
         assert_eq!(until(), past);
@@ -4379,7 +4750,7 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(&err, DeviceError::Forbidden(m) if m.contains("replaced by")),
+            matches!(&err, DeviceError::Revoked(m) if m.contains("replaced by")),
             "{err:?}"
         );
 
@@ -4522,5 +4893,166 @@ pub(crate) mod tests {
                 .await,
             Err(DeviceError::NotFound)
         );
+    }
+
+    /// An account with an enrolled computer, and `code` shown by a waiting
+    /// device.
+    async fn waiting_pair(store: &DeviceStore) -> (TestKey, TestKey, String) {
+        let (a, b) = (TestKey::new(), TestKey::new());
+        register(store, "acct", &a, true, Some(store.now()))
+            .await
+            .unwrap();
+        let code = register(store, "acct", &b, false, None)
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        (a, b, code)
+    }
+
+    #[tokio::test]
+    async fn an_expired_request_is_never_approved_by_code_or_id() {
+        let store = DeviceStore::in_memory_at(enforcing(), 1_800_000_000);
+        let (a, b, code) = waiting_pair(&store).await;
+        let found = store.waiting_request("acct", &code).unwrap();
+        assert_eq!(found.requested_at, 1_800_000_000);
+        assert_eq!(found.expires_at, 1_800_000_000 + CODE_TTL_SECS);
+        store.advance_now(CODE_TTL_SECS);
+        let before = store.get(&b.id());
+        assert_eq!(
+            store.waiting_request("acct", &code),
+            Err(DeviceError::CodeExpired)
+        );
+        for decision in [Decision::Approve, Decision::Deny] {
+            assert_eq!(
+                store
+                    .decide("acct", &a.id(), &b.id(), &code, decision, "t")
+                    .await,
+                Err(DeviceError::CodeExpired)
+            );
+        }
+        assert_eq!(
+            store
+                .approve("acct", &a.id(), None, Some(&b.id()), true)
+                .await,
+            Err(DeviceError::CodeExpired)
+        );
+        assert_eq!(store.get(&b.id()), before, "nothing changed");
+    }
+
+    #[tokio::test]
+    async fn an_expired_enrollment_that_asks_again_is_decided_like_a_new_device() {
+        let store = DeviceStore::in_memory_at(
+            DevicePolicy {
+                ttl_secs: 1_000,
+                ..enforcing()
+            },
+            1_800_000_000,
+        );
+        let (a, b, code) = waiting_pair(&store).await;
+        store
+            .decide("acct", &a.id(), &b.id(), &code, Decision::Approve, "t")
+            .await
+            .unwrap();
+        let now = store.advance_now(1_000);
+        register(&store, "acct", &a, true, Some(now)).await.unwrap();
+        let code = register(&store, "acct", &b, false, None)
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        store
+            .decide("acct", &a.id(), &b.id(), &code, Decision::Deny, "t")
+            .await
+            .unwrap();
+        assert_eq!(session(&store, "acct", &b).await, Err(DeviceError::Denied));
+        assert_eq!(
+            store
+                .approve("acct", &a.id(), None, Some(&b.id()), true)
+                .await,
+            Err(DeviceError::Denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn one_of_two_decisions_made_at_once_wins() {
+        let store = DeviceStore::in_memory(enforcing());
+        let (a, b, code) = waiting_pair(&store).await;
+        let (aid, bid) = (a.id(), b.id());
+        let (x, y) = tokio::join!(
+            store.decide("acct", &aid, &bid, &code, Decision::Approve, "t"),
+            store.decide("acct", &aid, &bid, &code, Decision::Deny, "t"),
+        );
+        assert!(x.is_ok() != y.is_ok(), "{x:?} {y:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_keeps_its_address_only_while_it_waits_and_a_denial_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let store = DeviceStore::open(path.clone(), enforcing()).unwrap();
+        let (a, b, _) = waiting_pair(&store).await;
+        let ts = now_secs() + 1;
+        let (public, id) = (b.public(), b.id());
+        let sig = b.sign(&register_message(&id, ts));
+        let code = store
+            .register(&Registration {
+                account: "acct",
+                user: "acct",
+                public_key: &public,
+                ts,
+                sig: &sig,
+                client_ip: Some("203.0.113.7"),
+                ..Registration::default()
+            })
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        store.flush();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("203.0.113.7"));
+        let store = DeviceStore::open(path.clone(), enforcing()).unwrap();
+        assert_eq!(
+            store
+                .waiting_request("acct", &code)
+                .unwrap()
+                .requested_ip
+                .as_deref(),
+            Some("203.0.113.7")
+        );
+        store
+            .decide("acct", &a.id(), &id, &code, Decision::Deny, "t")
+            .await
+            .unwrap();
+        store.flush();
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("203.0.113.7"));
+        let store = DeviceStore::open(path, enforcing()).unwrap();
+        assert!(store.is_denied(&id));
+        assert_eq!(session(&store, "acct", &b).await, Err(DeviceError::Denied));
+    }
+
+    #[tokio::test]
+    async fn the_hourly_sweep_forgets_requests_that_ran_out() {
+        let store = DeviceStore::in_memory_at(enforcing(), 1_800_000_000);
+        waiting_pair(&store).await;
+        store.trim_audit(0);
+        assert_eq!(store.state.lock().unwrap().requests.len(), 1);
+        store.advance_now(CODE_TTL_SECS);
+        store.trim_audit(0);
+        assert!(store.state.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn a_fingerprint_is_the_start_of_the_device_id() {
+        let key = TestKey::new();
+        let shown = fingerprint(&key.public()).unwrap();
+        assert_eq!(shown.len(), 19);
+        let compact = shown.replace(' ', "").to_lowercase();
+        assert!(key.id().starts_with(&format!("dev_{compact}")));
+        assert_eq!(fingerprint("pk"), None);
     }
 }

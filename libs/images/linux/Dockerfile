@@ -39,7 +39,12 @@
 #            binary = build error.
 #   release  download CUA_SPACESD_RELEASE_URL ({version} and {arch} =
 #            x86_64|aarch64 expanded), a .tar.gz holding a top-level
-#            `cua-spacesd` (.github/workflows/cd-cua-spacesd.yml).
+#            `cua-spacesd` (.github/workflows/cd-cua-spacesd.yml). Defaults to
+#            CUA_SPACESD_DEFAULT_VERSION, sha256 pinned here. Another
+#            CUA_SPACESD_VERSION must be pinned (never `latest`) and needs the
+#            archive's CUA_SPACESD_SHA256; there is no fallback to a checksum
+#            published next to the archive. scripts/images/with-spacesd-digest.sh
+#            passes the digest of a release after checking its Sigstore signature.
 #   none     no driver; the supervisor program idles. Used while the driver is
 #            not buildable, and as a sanity check that nothing else depends on it.
 # The older build args (CUA_GUESTD_* and CUA_ENV_DRIVER_* SOURCE/_VERSION/
@@ -74,11 +79,16 @@ FROM ubuntu:${UBUNTU_VERSION} AS slim
 
 ARG TARGETARCH
 # Empty = the older CUA_GUESTD_* / CUA_ENV_DRIVER_* arg, else the default in the RUN below
-# (local; 0.1.0, keep in step with libs/cua-spacesd/VERSION; the GitHub
-# release URL).
+# (local; CUA_SPACESD_DEFAULT_VERSION; the GitHub release URL).
 ARG CUA_SPACESD_SOURCE=
 ARG CUA_SPACESD_VERSION=
 ARG CUA_SPACESD_RELEASE_URL=
+ARG CUA_SPACESD_SHA256=
+# The release CUA_SPACESD_SOURCE=release takes by default, pinned with the sha256 of its archives
+# (SHA256SUMS of cua-spacesd-v0.1.0, whose Sigstore signature was checked).
+ARG CUA_SPACESD_DEFAULT_VERSION=0.1.0
+ARG CUA_SPACESD_DEFAULT_SHA256_AMD64=d149f36cbc8a453794700d4ba4377eacfe2e9275cdced63719de3a7818dfb820
+ARG CUA_SPACESD_DEFAULT_SHA256_ARM64=a00431c866ded68c0add722a05a630a2b74a2423ddd36197d2a7a055c8d917e1
 ARG CUA_GUESTD_SOURCE=
 ARG CUA_GUESTD_VERSION=
 ARG CUA_GUESTD_RELEASE_URL=
@@ -237,7 +247,7 @@ RUN --mount=type=bind,source=linux/dist,target=/dist \
     set -eu; \
     bin=/usr/local/bin/cua-spacesd; \
     CUA_SPACESD_SOURCE="${CUA_SPACESD_SOURCE:-${CUA_GUESTD_SOURCE:-${CUA_ENV_DRIVER_SOURCE:-local}}}"; \
-    CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION:-${CUA_GUESTD_VERSION:-${CUA_ENV_DRIVER_VERSION:-0.1.0}}}"; \
+    CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION:-${CUA_GUESTD_VERSION:-${CUA_ENV_DRIVER_VERSION:-$CUA_SPACESD_DEFAULT_VERSION}}}"; \
     default_url='https://github.com/trycua/cua/releases/download/cua-spacesd-v{version}/cua-spacesd-linux-{arch}.tar.gz'; \
     CUA_SPACESD_RELEASE_URL="${CUA_SPACESD_RELEASE_URL:-${CUA_GUESTD_RELEASE_URL:-${CUA_ENV_DRIVER_RELEASE_URL:-$default_url}}}"; \
     case "$CUA_SPACESD_SOURCE" in \
@@ -248,18 +258,23 @@ RUN --mount=type=bind,source=linux/dist,target=/dist \
         fi; \
         install -m 0755 "$src" "$bin" ;; \
       release) \
-        case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) arch="$TARGETARCH" ;; esac; \
+        case "$TARGETARCH" in \
+          amd64) arch=x86_64; default_sha="$CUA_SPACESD_DEFAULT_SHA256_AMD64" ;; \
+          arm64) arch=aarch64; default_sha="$CUA_SPACESD_DEFAULT_SHA256_ARM64" ;; \
+          *) echo "no cua-spacesd release for $TARGETARCH" >&2; exit 1 ;; \
+        esac; \
         CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#cua-spacesd-v}"; CUA_SPACESD_VERSION="${CUA_SPACESD_VERSION#v}"; \
-        if [ "$CUA_SPACESD_VERSION" = latest ]; then \
-          CUA_SPACESD_VERSION="$(curl -fsSL 'https://api.github.com/repos/trycua/cua/releases?per_page=100' \
-            | python3 -c 'import json,sys; print(next(r["tag_name"][len("cua-spacesd-v"):] for r in json.load(sys.stdin) if r["tag_name"].startswith("cua-spacesd-v") and not r["draft"] and not r["prerelease"]))')"; \
-          echo "latest cua-spacesd release: $CUA_SPACESD_VERSION"; \
+        case "$CUA_SPACESD_VERSION" in ""|latest|.*|-*|*[!A-Za-z0-9.+-]*) echo "CUA_SPACESD_SOURCE=release needs a pinned CUA_SPACESD_VERSION (not latest)" >&2; exit 1 ;; esac; \
+        if [ -z "$CUA_SPACESD_SHA256" ] && [ "$CUA_SPACESD_VERSION" = "$CUA_SPACESD_DEFAULT_VERSION" ]; then \
+          CUA_SPACESD_SHA256="$default_sha"; \
+        fi; \
+        if [ "${#CUA_SPACESD_SHA256}" -ne 64 ] || [ -n "$(printf '%s' "$CUA_SPACESD_SHA256" | tr -d '0-9a-f')" ]; then \
+          echo "cua-spacesd $CUA_SPACESD_VERSION needs CUA_SPACESD_SHA256 (64 lowercase hex digits)" >&2; exit 1; \
         fi; \
         url="$(echo "$CUA_SPACESD_RELEASE_URL" | sed "s/{version}/$CUA_SPACESD_VERSION/g; s/{arch}/$arch/g")"; \
         echo "fetching $url"; \
-        curl -fsSL -o /tmp/cua-spacesd.tar.gz "$url"; \
-        sum="$(curl -fsSL "$url.sha256" | cut -d' ' -f1)"; \
-        echo "$sum  /tmp/cua-spacesd.tar.gz" | sha256sum -c -; \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/cua-spacesd.tar.gz "$url"; \
+        echo "$CUA_SPACESD_SHA256  /tmp/cua-spacesd.tar.gz" | sha256sum -c -; \
         tar -xzf /tmp/cua-spacesd.tar.gz -C /usr/local/bin cua-spacesd; \
         rm /tmp/cua-spacesd.tar.gz; \
         chmod 0755 "$bin"; \
@@ -576,10 +591,14 @@ RUN set -eu; \
 
 # Firefox from Mozilla's APT repo (full tier only), with a policy that turns
 # off updates, telemetry and first-run pages.
-RUN curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc \
- && echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
+# As for Chromium and Docker: the key must have the pinned fingerprint, and
+# only the firefox package may come from the repo.
+ARG MOZILLA_APT_KEY=35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3
+RUN curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg | gpg --dearmor >/etc/apt/keyrings/packages.mozilla.org.gpg \
+ && gpg --show-keys --with-colons /etc/apt/keyrings/packages.mozilla.org.gpg | grep -q "^fpr:::::::::${MOZILLA_APT_KEY}:" \
+ && echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.gpg] https://packages.mozilla.org/apt mozilla main" \
       >/etc/apt/sources.list.d/mozilla.list \
- && printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' >/etc/apt/preferences.d/mozilla \
+ && printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: -1\n\nPackage: firefox\nPin: origin packages.mozilla.org\nPin-Priority: 1001\n' >/etc/apt/preferences.d/mozilla \
  && apt-get update \
  && apt-get install -y --no-install-recommends firefox \
  && rm -rf /var/lib/apt/lists/* \

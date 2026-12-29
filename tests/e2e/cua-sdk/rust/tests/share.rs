@@ -83,6 +83,7 @@ async fn files_and_ports_become_links_a_daemon_owns() {
             assert_eq!(c.stop_share("dash".into()).await?, vec![p.id.clone()]);
             assert_eq!(d.get(&p.url, Some("owner"))?.0, 404);
 
+            // Nobody can confirm a public share here: refused.
             let public = c
                 .share(
                     dir.display().to_string(),
@@ -90,13 +91,22 @@ async fn files_and_ports_become_links_a_daemon_owns() {
                     Some(60),
                     None,
                 )
+                .await;
+            assert!(
+                matches!(public, Err(CuaError::PermissionDenied(_))),
+                "{public:?}"
+            );
+            assert_eq!(c.shares().await?.len(), 1);
+
+            let site = c
+                .share(dir.display().to_string(), None, Some(60), None)
                 .await?;
-            assert!(public.url.contains("/share/pub/") && public.expires_at_unix.is_some());
-            let (code, body) = d.get(&public.url, None)?;
+            assert!(site.expires_at_unix.is_some());
+            let (code, body) = d.get(&site.url, Some("owner"))?;
             assert!(code == 200 && body.contains("report.html"), "{body}");
 
             assert_eq!(d.client().stop_all_shares().await?.len(), 2);
-            assert_eq!(d.get(&public.url, None)?.0, 404);
+            assert_eq!(d.get(&site.url, Some("owner"))?.0, 404);
             assert!(c.shares().await?.is_empty());
 
             for bad in [

@@ -19,7 +19,7 @@ use super::{
     CAPTURE_FAILED, TARGET_UNAVAILABLE,
 };
 use crate::action_record::{ActionEffect, ActionExecutionRecord};
-use crate::image_utils::{self, CapturedImage, RgbaFrame};
+use crate::image_utils::{self, RgbaFrame};
 
 #[derive(Default)]
 pub(super) struct TurnCapture {
@@ -40,17 +40,15 @@ pub(super) enum DispatchClickCapture {
     #[default]
     Pending,
     Captured {
-        png: Vec<u8>,
+        frame: RgbaFrame,
         x: f64,
         y: f64,
     },
     Failed(&'static str),
 }
 
-/// The click a recorded turn is about to dispatch. The registry hands it to
-/// the tool ([`Tool::invoke_recorded`](crate::tool::Tool::invoke_recorded)),
-/// so a backend that moves the aim while it prepares the target can record
-/// where the input really lands. Unrecorded and private calls have none.
+/// A backend that moves the aim while preparing the target can record where
+/// the input really lands. Unrecorded and private calls have no dispatch click.
 pub struct DispatchClick {
     pub(super) window_id: u64,
     pub(super) pid: i64,
@@ -67,13 +65,13 @@ impl DispatchClick {
     }
 
     /// Capture the exact target after scrolling and focus preparation and
-    /// before input: its PNG and the point in it. A call for another window
+    /// before input: its pixels and the point in it. A call for another window
     /// captures nothing. Only the first attempt counts, even when it fails.
     pub fn capture(
         &self,
         window_id: u64,
         pid: i64,
-        capture: impl FnOnce() -> Option<(Vec<u8>, f64, f64)>,
+        capture: impl FnOnce() -> Option<(RgbaFrame, f64, f64)>,
     ) {
         if (self.window_id, self.pid) != (window_id, pid) {
             return;
@@ -85,8 +83,8 @@ impl DispatchClick {
         // Callers are async tool handlers; the capture is a synchronous
         // screenshot, so it must not hold the runtime worker.
         *retained = match crate::blocking::run_blocking_section(capture) {
-            Some((png, x, y)) if point_in_image(&png, x, y) => {
-                DispatchClickCapture::Captured { png, x, y }
+            Some((frame, x, y)) if point_in_image(&frame, x, y) => {
+                DispatchClickCapture::Captured { frame, x, y }
             }
             Some(_) => DispatchClickCapture::Failed("invalid_capture"),
             None => DispatchClickCapture::Failed(CAPTURE_FAILED),
@@ -94,17 +92,19 @@ impl DispatchClick {
     }
 }
 
-/// Whether the point is inside the PNG. Reads only its header.
-pub(super) fn point_in_image(png: &[u8], x: f64, y: f64) -> bool {
-    image_utils::png_dimensions(png).is_ok_and(|(width, height)| {
+/// Whether the point is inside a complete frame.
+pub(super) fn point_in_image(frame: &RgbaFrame, x: f64, y: f64) -> bool {
+    frame.dimensions().is_ok_and(|(width, height)| {
         (0.0..f64::from(width)).contains(&x) && (0.0..f64::from(height)).contains(&y)
     })
 }
 
 /// A reserved recording turn captured immediately before tool dispatch.
-/// `ToolRegistry` passes this token back after dispatch so both phases share
+/// The session passes this token back after dispatch so both phases share
 /// one stable `turn-NNNNN` directory even when calls complete out of order.
 pub struct PendingTurn {
+    /// Both phases use the same bound backend, even for overlapping sessions.
+    pub(super) source: Option<Arc<dyn EvidenceSource>>,
     pub(super) generation: u64,
     pub(super) turn_dir: PathBuf,
     pub(super) tool_name: String,
@@ -156,13 +156,10 @@ pub(super) fn capture_turn(
         source.screenshot(window_id, pid)
     });
     let (screenshot, screenshot_classification, frame) = match image {
-        Ok(CapturedImage::Png(png)) => (Some(png), None, None),
-        Ok(CapturedImage::Rgba(frame)) => {
-            match image_utils::encode_rgba_to_png(&frame.rgba, frame.width, frame.height) {
-                Ok(png) => (Some(png), None, keep_frame.then_some(frame)),
-                Err(_) => (None, Some(CAPTURE_FAILED), None),
-            }
-        }
+        Ok(mut frame) => match frame.encode_png() {
+            Ok(png) => (Some(png), None, keep_frame.then_some(frame)),
+            Err(_) => (None, Some(CAPTURE_FAILED), None),
+        },
         Err(classification) => (None, Some(classification), None),
     };
     // The platform found no window for the pid, so there is no tree to walk
@@ -206,7 +203,6 @@ fn refused_before_any_dispatch(
 /// (it is cheap and keeps the visual trajectory continuous); the state walk is
 /// skipped when the call was refused before dispatch.
 pub(super) fn capture_after(
-    source: Option<&Arc<dyn EvidenceSource>>,
     pending: &PendingTurn,
     action_record: Option<&ActionExecutionRecord>,
     result_is_error: bool,
@@ -221,22 +217,30 @@ pub(super) fn capture_after(
         }
         Some(budget) => StatePlan::Capture(budget),
     };
-    capture_turn(source, pending.window_id, pending.pid, plan, false)
+    capture_turn(
+        pending.source.as_ref(),
+        pending.window_id,
+        pending.pid,
+        plan,
+        false,
+    )
 }
 
 /// Where a click is aimed, in the pixels of the recorded image.
 pub(super) fn resolve_click_point(
-    source: Option<&Arc<dyn EvidenceSource>>,
+    source: Option<&dyn EvidenceSource>,
     args: &Value,
+    native_point: Option<(f64, f64)>,
     element_point: Option<(f64, f64)>,
     window_id: Option<u64>,
     pid: Option<i64>,
 ) -> Option<(f64, f64)> {
     use crate::tool_args::ArgsExt;
-    match (args.opt_f64("x"), args.opt_f64("y"), source) {
-        (Some(x), Some(y), Some(source)) => source.pixel_point(args, window_id, pid, x, y),
-        (Some(x), Some(y), None) => Some((x, y)),
-        _ => element_point,
+    let point = native_point.or_else(|| args.opt_f64("x").zip(args.opt_f64("y")));
+    match (point, source) {
+        (Some((x, y)), Some(source)) => source.pixel_point(window_id, pid, x, y),
+        (Some(point), None) => Some(point),
+        (None, _) => element_point,
     }
 }
 
@@ -313,7 +317,7 @@ fn write_evidence_manifest(
     after: &TurnCapture,
     state_expected: bool,
     click: ClickEvidence,
-    supplemental: &DispatchClickCapture,
+    supplemental: Option<Result<(), &'static str>>,
 ) -> anyhow::Result<()> {
     let mut manifest = serde_json::json!({
         "schema": "cua-turn-evidence/v1",
@@ -343,17 +347,17 @@ fn write_evidence_manifest(
         },
     });
     match supplemental {
-        DispatchClickCapture::Pending => {
+        None => {
             manifest["click"]["source_image"] = serde_json::json!("before.png");
         }
-        DispatchClickCapture::Captured { .. } => {
+        Some(Ok(())) => {
             manifest["click"]["source_image"] = serde_json::json!("click_source.png");
             manifest["click_source"] =
                 serde_json::json!({"status": "captured", "source_image": "click_source.png"});
         }
-        DispatchClickCapture::Failed(reason) => {
+        Some(Err(reason)) => {
             manifest["click"]["source_image"] = serde_json::json!("click_source.png");
-            manifest["click_source"] = capture_status(false, true, Some(*reason));
+            manifest["click_source"] = capture_status(false, true, Some(reason));
         }
     }
     write_json_atomic(&turn_dir.join("evidence.json"), &manifest)
@@ -445,6 +449,7 @@ pub(super) fn write_turn(
     result_is_error: bool,
 ) -> anyhow::Result<()> {
     let PendingTurn {
+        source: _,
         generation: _,
         turn_dir,
         tool_name,
@@ -467,19 +472,18 @@ pub(super) fn write_turn(
     let supplemental = dispatch_click
         .map(|scope| std::mem::take(&mut *scope.capture.lock().unwrap()))
         .unwrap_or_default();
-    let (click_source, click_point) = match &supplemental {
-        DispatchClickCapture::Pending => (None, click_point),
-        DispatchClickCapture::Captured { png, x, y } => (Some(png.as_slice()), Some((*x, *y))),
-        DispatchClickCapture::Failed(_) => (None, None),
+    // Dispatch frames replace the original aim. A failed dispatch capture
+    // must never put the marker back on the pre-action image.
+    let (mut marker, click_point, supplemental) = match supplemental {
+        DispatchClickCapture::Pending => (before.frame.take(), click_point, None),
+        DispatchClickCapture::Captured { frame, x, y } => (Some(frame), Some((x, y)), Some(Ok(()))),
+        DispatchClickCapture::Failed(reason) => (None, None, Some(Err(reason))),
     };
-    let capture_attempted = !matches!(supplemental, DispatchClickCapture::Pending);
-    let marker_source = click_source.or(before.screenshot.as_deref());
-    // Offscreen accessibility bounds can be sentinel coordinates. Only a
-    // point inside a readable pre-action image can ground a spatial marker.
+    // Offscreen accessibility bounds can be sentinel coordinates.
     let click_point = click_point.filter(|&(x, y)| {
-        marker_source.is_none_or(|png| {
-            image_utils::png_dimensions(png).is_err() || point_in_image(png, x, y)
-        })
+        marker
+            .as_ref()
+            .is_none_or(|frame| point_in_image(frame, x, y))
     });
     std::fs::create_dir_all(&turn_dir)?;
     let now = now_ms();
@@ -514,7 +518,7 @@ pub(super) fn write_turn(
     if let Some((cx, cy)) = click_point {
         payload["click_point"] = serde_json::json!({"x": cx, "y": cy});
     }
-    if capture_attempted {
+    if supplemental.is_some() {
         payload["click_point_image"] = serde_json::json!("click_source.png");
     }
     if let Some(action_record) = action_record {
@@ -527,16 +531,17 @@ pub(super) fn write_turn(
     if arguments_redacted {
         payload["redacted"] = Value::Bool(true);
     }
-    let semantic_without_point = !matches!(supplemental, DispatchClickCapture::Failed(_))
-        && semantic_action_without_point(&payload);
+    let semantic_without_point =
+        !matches!(supplemental, Some(Err(_))) && semantic_action_without_point(&payload);
     let click_expected = click_family
         && !refused_before_target_resolution
         && !refused_before_dispatch
         && !semantic_without_point;
     write_json_atomic(&turn_dir.join("action.json"), &payload)?;
     write_phase_artifacts(&turn_dir, "after", &after)?;
-    if let Some(source) = click_source {
-        std::fs::write(turn_dir.join("click_source.png"), source)?;
+    if let (Some(Ok(())), Some(frame)) = (supplemental, &mut marker) {
+        let png = frame.encode_png()?;
+        std::fs::write(turn_dir.join("click_source.png"), png)?;
     }
 
     // Preserve the original post-action names for existing trajectory readers.
@@ -552,12 +557,8 @@ pub(super) fn write_turn(
     // after the modal HWND has closed.
     let mut click_captured = false;
     if click_expected {
-        if let (Some((cx, cy)), Some(screenshot)) = (click_point, marker_source) {
-            let marked = match before.frame.take().filter(|_| click_source.is_none()) {
-                Some(frame) => image_utils::crosshair_png(frame, cx, cy),
-                None => image_utils::crosshair_png_bytes(screenshot, cx, cy),
-            };
-            if let Ok(click_png) = marked {
+        if let (Some((cx, cy)), Some(frame)) = (click_point, marker) {
+            if let Ok(click_png) = image_utils::crosshair_png(frame, cx, cy) {
                 std::fs::write(turn_dir.join("click.png"), click_png)?;
                 click_captured = true;
             }
@@ -581,7 +582,7 @@ pub(super) fn write_turn(
                 "not_a_click_action"
             },
         },
-        &supplemental,
+        supplemental,
     )?;
 
     Ok(())

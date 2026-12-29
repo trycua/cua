@@ -7,17 +7,15 @@
 //! failed capture publishes nothing and never ends the watch or its view.
 
 use super::{
-    call, preview,
+    frame::{self, LiveFrame},
+    preview,
     source::{Media, Source},
-    structured, window_image, Driver, Journal,
+    window_image, Driver, Journal,
 };
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_core::image_defaults::ImageDefaults;
-use cua_driver_core::image_utils::{png_bytes_to_jpeg, ScreenshotEncoding};
-use image::GenericImageView;
+use cua_driver_core::image_utils::{RgbaFrame, ScreenshotEncoding};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
     sync::watch,
@@ -30,9 +28,8 @@ const MIN_PERIOD: Duration = Duration::from_millis(80);
 const CARET_BLINK_WAIT: Duration = Duration::from_millis(1200);
 pub(super) const FIRST_FRAME: Duration = Duration::from_millis(450);
 
-/// Keep native anchors lossless. Only transcode the image sent to the caller,
-/// never the source used for changed-pixel checks. Size is applied once by
-/// the SDK, which also maps the actor's input coordinates.
+/// The SDK sizes the native pixels once and maps the actor's input coordinates.
+/// The selected encoding applies only to images sent to the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Capture {
     pub max_dim: u32,
@@ -65,24 +62,6 @@ impl Capture {
     pub fn apply(self, args: &mut Value) {
         args["max_image_dimension"] = json!(self.max_dim);
     }
-
-    pub async fn encode(self, mut frame: Value) -> Result<Value> {
-        let ScreenshotEncoding::Jpeg { quality } = self.encoding else {
-            return Ok(frame);
-        };
-        if frame["mimeType"] == "image/jpeg" {
-            return Ok(frame);
-        }
-        ensure!(frame["mimeType"] == "image/png", "expected a PNG frame");
-        let data = frame["data"].take();
-        let jpeg = tokio::task::spawn_blocking(move || -> Result<String> {
-            let png = STANDARD.decode(data.as_str().context("missing image data")?)?;
-            Ok(STANDARD.encode(png_bytes_to_jpeg(&png, quality)?))
-        })
-        .await??;
-        ensure!(jpeg.len() <= super::MAX_FRAME_BYTES, "oversized JPEG frame");
-        Ok(json!({"type":"image","mimeType":"image/jpeg","data":jpeg}))
-    }
 }
 
 const HEARTBEAT: Duration = Duration::from_secs(3);
@@ -95,7 +74,7 @@ pub struct Film {
     pub samples: u64,
     sampled_at: Option<Instant>,
     latest: Option<[u8; 32]>,
-    recent: VecDeque<(Instant, Arc<Value>)>,
+    recent: VecDeque<(Instant, Arc<RgbaFrame>)>,
     // Why the latest capture attempt produced no frame, such as a modal.
     fault: Option<String>,
     ended: bool,
@@ -107,11 +86,11 @@ impl Film {
         self.fault = Some(reason);
     }
 
-    fn push(&mut self, at: Instant, frame: Value) -> Option<Arc<Value>> {
+    fn push(&mut self, at: Instant, frame: LiveFrame) -> Option<Arc<RgbaFrame>> {
         self.samples += 1;
         self.sampled_at = Some(at);
         self.fault = None;
-        let hash = digest(&frame);
+        let LiveFrame { hash, pixels } = frame;
         if self.latest.replace(hash) == Some(hash) {
             return None;
         }
@@ -119,16 +98,18 @@ impl Film {
             self.recent.pop_front();
         }
         self.sequence += 1;
-        let frame = Arc::new(frame);
-        self.recent.push_back((at, frame.clone()));
-        Some(frame)
+        self.recent.push_back((at, pixels.clone()));
+        Some(pixels)
     }
 
-    async fn replay(&self, output: &mut Vec<Value>, capture: Capture) -> Result<()> {
+    async fn replay(&self, log: &mut Journal, capture: Capture) -> Result<()> {
         for (i, (at, frame)) in self.recent.iter().enumerate() {
             let sequence = self.sequence - self.recent.len() as u64 + i as u64 + 1;
-            output.push(json!({"type":"text","text":format!("Historical preview #{sequence}, {} ms ago. Do not use for input.",at.elapsed().as_millis())}));
-            output.push(capture.encode((**frame).clone()).await?);
+            log.push(format!(
+                "Historical preview #{sequence}, {} ms ago. Do not use for input.",
+                at.elapsed().as_millis()
+            ));
+            log.image(capture.encode(frame.clone()).await?);
         }
         Ok(())
     }
@@ -160,16 +141,6 @@ impl Drop for Reading {
     }
 }
 
-fn digest(frame: &Value) -> [u8; 32] {
-    Sha256::digest(frame["data"].as_str().unwrap_or_default().as_bytes()).into()
-}
-
-/// Keep the actor's lossless image independent of the rolling preview history.
-struct Anchor {
-    hash: [u8; 32],
-    frame: Arc<Value>,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum TargetMatch {
     Match,
@@ -182,8 +153,8 @@ enum TargetMatch {
 }
 
 fn crop_caret_shaped(
-    before: &image::DynamicImage,
-    after: &image::DynamicImage,
+    before: &RgbaFrame,
+    after: &RgbaFrame,
     left: u32,
     top: u32,
     w: u32,
@@ -207,7 +178,7 @@ fn crop_caret_shaped(
     for y in top..top + h {
         let mut row_changed = false;
         for x in left..left + w {
-            if before.get_pixel(x, y) != after.get_pixel(x, y) {
+            if before.rgba_at(x, y) != after.rgba_at(x, y) {
                 row_changed = true;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
@@ -241,21 +212,11 @@ fn crop_caret_shaped(
     Some(true)
 }
 
-fn compare_targets(anchor: &Value, latest: &Value, points: &[[u32; 2]]) -> TargetMatch {
+fn compare_targets(before: &RgbaFrame, after: &RgbaFrame, points: &[[u32; 2]]) -> TargetMatch {
     // A 65-pixel square in the same image coordinates the actor used.
     const RADIUS: u32 = 32;
-    let decode = |frame: &Value| {
-        if frame["mimeType"] != "image/png" {
-            return None;
-        }
-        let png = STANDARD.decode(frame["data"].as_str()?).ok()?;
-        image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()
-    };
-    let (Some(before), Some(after)) = (decode(anchor), decode(latest)) else {
-        return TargetMatch::Changed;
-    };
-    let (width, height) = before.dimensions();
-    if before.dimensions() != after.dimensions() {
+    let (width, height) = (before.width, before.height);
+    if (width, height) != (after.width, after.height) {
         return TargetMatch::Changed;
     }
     let mut any_caret = false;
@@ -267,7 +228,7 @@ fn compare_targets(anchor: &Value, latest: &Value, points: &[[u32; 2]]) -> Targe
         let top = y.saturating_sub(RADIUS);
         let w = x.saturating_add(RADIUS + 1).min(width) - left;
         let h = y.saturating_add(RADIUS + 1).min(height) - top;
-        match crop_caret_shaped(&before, &after, left, top, w, h) {
+        match crop_caret_shaped(before, after, left, top, w, h) {
             Some(false) => {}
             Some(true) => any_caret = true,
             None => return TargetMatch::Changed,
@@ -276,19 +237,19 @@ fn compare_targets(anchor: &Value, latest: &Value, points: &[[u32; 2]]) -> Targe
     if !any_caret {
         return TargetMatch::Match;
     }
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     for &[x, y] in points {
         let left = x.saturating_sub(RADIUS);
         let top = y.saturating_sub(RADIUS);
         let w = x.saturating_add(RADIUS + 1).min(width) - left;
         let h = y.saturating_add(RADIUS + 1).min(height) - top;
-        hasher.update(left.to_le_bytes());
-        hasher.update(top.to_le_bytes());
-        hasher.update(w.to_le_bytes());
-        hasher.update(h.to_le_bytes());
+        hasher.update(&left.to_le_bytes());
+        hasher.update(&top.to_le_bytes());
+        hasher.update(&w.to_le_bytes());
+        hasher.update(&h.to_le_bytes());
         for py in top..top + h {
             for px in left..left + w {
-                hasher.update(after.get_pixel(px, py).0);
+                hasher.update(&after.rgba_at(px, py));
             }
         }
     }
@@ -322,8 +283,8 @@ pub struct Camera {
     film: watch::Receiver<Film>,
     lease: watch::Sender<Instant>,
     request: watch::Sender<preview::Demand>,
-    // The current view's frame. None until the first view.
-    anchor: Option<Anchor>,
+    // The actor keeps its lossless anchor even after it leaves preview history.
+    anchor: Option<LiveFrame>,
     // Frames can arrive between reporting the previous film and issuing
     // the next actor view. Account for them without waking that view's wait.
     reported: (u64, u64),
@@ -515,15 +476,10 @@ impl Camera {
     }
 
     /// Bind a new view's frame. True for the first view of this watch.
-    pub fn renew(&mut self, frame: &Value) -> bool {
+    pub fn renew(&mut self, frame: &LiveFrame) -> bool {
         self.view_sequence = self.film.borrow().sequence;
         self.lease.send_replace(Instant::now());
-        self.anchor
-            .replace(Anchor {
-                hash: digest(frame),
-                frame: Arc::new(frame.clone()),
-            })
-            .is_none()
+        self.anchor.replace(frame.clone()).is_none()
     }
 
     /// Why the latest capture after this view failed, until a capture succeeds.
@@ -561,7 +517,7 @@ impl Camera {
             ));
         }
         if let Some(capture) = replay {
-            film.replay(&mut log.content, capture).await?;
+            film.replay(log, capture).await?;
         }
         Ok(())
     }
@@ -611,16 +567,11 @@ impl Camera {
         if *check == FrameCheck::Surface || (anchor.is_some() && latest == anchor) {
             return Ok(());
         }
-        // Decode only on a hash mismatch. Use the exact fresh sample above,
-        // even if the preview advances while the blocking work runs.
+        // Inspect just the target crops of the exact fresh sample above.
         if let (FrameCheck::Points(points), Some(anchor_data), Some(image)) =
             (check, &self.anchor, image)
         {
-            let before = anchor_data.frame.clone();
-            let pts = points.clone();
-            match tokio::task::spawn_blocking(move || compare_targets(&before, &image, &pts))
-                .await?
-            {
+            match compare_targets(&anchor_data.pixels, &image, points) {
                 TargetMatch::Match => return Ok(()),
                 TargetMatch::Changed => {}
                 TargetMatch::CaretBlink(first_patch_hash) => {
@@ -678,13 +629,7 @@ impl Camera {
                         let Some(image) = image else {
                             break;
                         };
-                        let before = anchor_data.frame.clone();
-                        let pts = points.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            compare_targets(&before, &image, &pts)
-                        })
-                        .await?
-                        {
+                        match compare_targets(&anchor_data.pixels, &image, points) {
                             TargetMatch::Match => return Ok(()),
                             TargetMatch::CaretBlink(hash) if hash == first_patch_hash => {
                                 seen_hash = latest;
@@ -741,10 +686,10 @@ impl Camera {
 
 // Retry only a missing display-only capture. Identity, modal, authorization
 // and invalid frame errors are terminal. Never retry a dispatched action.
-async fn capture_frame<F, Fut>(mut read: F) -> Result<Value>
+async fn capture_frame<F, Fut>(mut read: F) -> Result<LiveFrame>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Option<Value>>>,
+    Fut: std::future::Future<Output = Result<Option<LiveFrame>>>,
 {
     if let Some(frame) = read().await? {
         return Ok(frame);
@@ -754,7 +699,7 @@ where
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub async fn preview(driver: &Driver, window: u64) -> Result<Value> {
+pub async fn preview(driver: &Driver, window: u64) -> Result<LiveFrame> {
     capture_frame(|| read_preview(driver, window, None, Capture::default())).await
 }
 
@@ -763,48 +708,86 @@ async fn read_preview(
     window: u64,
     watch: Option<&preview::Publisher>,
     settings: Capture,
-) -> Result<Option<Value>> {
+) -> Result<Option<LiveFrame>> {
     let mut args = json!({
         "pid":driver.target.pid, "window_id":window, "session":"live-preview", "display_only":true,
         "include_screenshot":true,"include_accessibility_tree":false
     });
     settings.apply(&mut args);
-    let result = call(driver, "get_window_state", args).await?;
-    let data = structured(&result)?;
+    let result = frame::read(driver, args).await?;
+    let data = result.data;
     ensure!(data["status"] != "refused", "{}", result.text);
     ensure!(data["display_only"] == true, "preview unavailable");
     if let Some(watch) = watch.filter(|_| !result.is_error) {
         watch.observe(driver, window, &data).await;
     }
-    if result.images.is_empty() && !data["screenshot_error"].is_null() {
+    if result.frame.is_none() && !data["screenshot_error"].is_null() {
         super::check_surface(window, &data, driver.foreground)?;
         return Ok(None);
     }
     ensure!(!result.is_error, "preview unavailable");
-    window_image(window, &result.images, &data, driver.foreground).map(Some)
+    window_image(window, result.frame.as_ref(), &data, driver.foreground).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn pixel_frame(value: u8) -> LiveFrame {
+        LiveFrame::new(Arc::new(RgbaFrame {
+            width: 1,
+            height: 1,
+            format: Default::default(),
+            pixels: vec![value, 0, 0, 255],
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn transient_changes_survive_a_return_to_the_same_frame() {
         let mut film = Film::default();
         for n in [0, 0, 1, 2, 3, 2, 2] {
-            film.push(Instant::now(), json!({"data":n.to_string()}));
+            film.push(Instant::now(), pixel_frame(n));
         }
         assert_eq!((film.samples, film.sequence), (7, 5));
         assert_eq!(
             film.recent
                 .iter()
-                .map(|(_, x)| x["data"].as_str().unwrap())
+                .map(|(_, x)| x.pixels[0])
                 .collect::<Vec<_>>(),
-            ["1", "2", "3", "2"]
+            [1, 2, 3, 2]
         );
     }
 
-    fn camera(matching: &Value) -> (watch::Sender<Film>, Camera) {
+    #[tokio::test]
+    async fn replay_encodes_the_same_history_in_the_requested_format() {
+        let mut film = Film::default();
+        for i in 0..6 {
+            film.push(Instant::now(), pixel_frame(i));
+        }
+        let pixels = film.recent.front().unwrap().1.clone();
+        for encoding in [
+            ScreenshotEncoding::Png,
+            ScreenshotEncoding::Jpeg { quality: 85 },
+        ] {
+            let mut log = Journal::new(0);
+            film.replay(
+                &mut log,
+                Capture {
+                    max_dim: 1,
+                    encoding,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(log.images.len(), HISTORY);
+            assert!(log.images.iter().all(|image| image.encoding == encoding));
+            assert!(log.content[0]["text"].as_str().unwrap().contains("#3,"));
+            assert!(Arc::ptr_eq(&pixels, &film.recent.front().unwrap().1));
+        }
+    }
+
+    fn camera(matching: &LiveFrame) -> (watch::Sender<Film>, Camera) {
         let mut film = Film::default();
         film.push(Instant::now(), matching.clone());
         let (sender, receiver) = watch::channel(film);
@@ -825,20 +808,15 @@ mod tests {
         (sender, camera)
     }
 
-    fn png(width: u32, changed: Option<[u32; 2]>) -> Value {
-        let mut image = image::RgbaImage::from_pixel(width, 100, image::Rgba([0, 0, 0, 255]));
-        if let Some([x, y]) = changed {
-            image.put_pixel(x, y, image::Rgba([1, 0, 0, 255]));
-        }
-        let bytes = cua_driver_core::image_utils::encode_rgba_to_png(&image, width, 100).unwrap();
-        json!({"mimeType":"image/png","data":STANDARD.encode(bytes)})
+    fn scene(width: u32, changed: Option<[u32; 2]>) -> LiveFrame {
+        scene_with_pixels(width, changed.as_slice())
     }
 
     async fn verify_frame(
         camera: &mut Camera,
         sender: &watch::Sender<Film>,
         check: &FrameCheck,
-        frame: Value,
+        frame: LiveFrame,
     ) -> Result<()> {
         let sample = async {
             sender.send_modify(|film| {
@@ -850,16 +828,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn film_and_anchor_share_pixels_and_ignore_only_padding_and_byte_order() {
+        use cua_driver_core::image_utils::PixelFormat::*;
+        let make = |format, pixel: [u8; 4]| {
+            LiveFrame::new(Arc::new(RgbaFrame {
+                width: 3,
+                height: 2,
+                format,
+                pixels: pixel.repeat(6),
+            }))
+            .unwrap()
+        };
+        let original = make(Bgrx8, [3, 2, 1, 0]);
+        let (sender, mut camera) = camera(&original);
+        assert!(Arc::ptr_eq(
+            &camera.anchor.as_ref().unwrap().pixels,
+            &original.pixels
+        ));
+        for (format, pixel) in [
+            (Bgrx8, [3, 2, 1, 17]),
+            (Rgbx8, [1, 2, 3, 41]),
+            (Bgra8, [3, 2, 1, 255]),
+            (Rgba8, [1, 2, 3, 255]),
+        ] {
+            verify_frame(
+                &mut camera,
+                &sender,
+                &FrameCheck::Anchor,
+                make(format, pixel),
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!((sender.borrow().samples, sender.borrow().sequence), (5, 1));
+        assert!(Arc::ptr_eq(&sender.borrow().recent[0].1, &original.pixels));
+        assert!(!camera.wait_for_change(Duration::from_millis(1)).await);
+        let different = make(Bgra8, [3, 2, 1, 254]);
+        let check = FrameCheck::Points(vec![[0, 0]]);
+        assert!(
+            verify_frame(&mut camera, &sender, &check, different.clone())
+                .await
+                .is_err()
+        );
+        assert!(camera.wait_for_change(Duration::from_millis(10)).await);
+        assert!(!camera.renew(&different));
+        assert!(Arc::ptr_eq(
+            &camera.anchor.as_ref().unwrap().pixels,
+            &different.pixels
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_different_native_format_outside_the_click_does_not_change_its_crop() {
+        use cua_driver_core::image_utils::PixelFormat;
+        let anchor = LiveFrame::new(Arc::new(RgbaFrame {
+            width: 133,
+            height: 1,
+            format: PixelFormat::Bgrx8,
+            pixels: [8, 9, 10, 0].repeat(133),
+        }))
+        .unwrap();
+        let (sender, mut camera) = camera(&anchor);
+        let mut other = RgbaFrame {
+            width: 133,
+            height: 1,
+            format: PixelFormat::Rgbx8,
+            pixels: [10, 9, 8, 99].repeat(133),
+        };
+        other.pixels[0] ^= 1;
+        let other = LiveFrame::new(Arc::new(other)).unwrap();
+        for (x, matches) in [(33, true), (32, false)] {
+            let check = FrameCheck::Points(vec![[x, 0]]);
+            assert_eq!(
+                verify_frame(&mut camera, &sender, &check, other.clone())
+                    .await
+                    .is_ok(),
+                matches
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn animation_outside_a_click_does_not_replace_the_actor_frame() {
-        let (sender, mut camera) = camera(&png(200, None));
+        let (sender, mut camera) = camera(&scene(200, None));
         let click = FrameCheck::Points(vec![[50, 50]]);
         // Roll the original frame out of preview history while the actor thinks.
         for x in 0..=HISTORY {
             sender.send_modify(|f| {
-                f.push(Instant::now(), png(200, Some([150 + x as u32, 50])));
+                f.push(Instant::now(), scene(200, Some([150 + x as u32, 50])));
             });
         }
-        let animated = png(200, Some([150, 50]));
+        let animated = scene(200, Some([150, 50]));
         verify_frame(&mut camera, &sender, &click, animated.clone())
             .await
             .unwrap();
@@ -874,26 +933,27 @@ mod tests {
 
     #[tokio::test]
     async fn scrolling_allows_motion_under_the_pointer_but_not_a_resize() {
-        let (sender, mut camera) = camera(&png(200, None));
+        let (sender, mut camera) = camera(&scene(200, None));
         let scroll = FrameCheck::Points(vec![]);
-        verify_frame(&mut camera, &sender, &scroll, png(200, Some([50, 50])))
+        verify_frame(&mut camera, &sender, &scroll, scene(200, Some([50, 50])))
             .await
             .unwrap();
-        assert!(verify_frame(&mut camera, &sender, &scroll, png(201, None))
-            .await
-            .is_err());
+        assert!(
+            verify_frame(&mut camera, &sender, &scroll, scene(201, None))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn a_change_near_any_planned_point_or_a_resize_still_refuses_input() {
-        let (sender, mut camera) = camera(&png(200, None));
+        let (sender, mut camera) = camera(&scene(200, None));
         let clicks = FrameCheck::Points(vec![[50, 50], [199, 99]]);
         for frame in [
-            png(200, Some([50, 50])),
-            png(200, Some([45, 57])),
-            png(200, Some([199, 99])),
-            png(201, None),
-            json!({"mimeType":"image/png","data":"not a PNG"}),
+            scene(200, Some([50, 50])),
+            scene(200, Some([45, 57])),
+            scene(200, Some([199, 99])),
+            scene(201, None),
         ] {
             assert_eq!(
                 verify_frame(&mut camera, &sender, &clicks, frame)
@@ -910,15 +970,15 @@ mod tests {
         let drag: crate::program::Action =
             serde_json::from_value(json!({"drag":[40, 50, 260, 50]})).unwrap();
         let drag = FrameCheck::Points(drag.check_points().unwrap());
-        let (sender, mut camera) = camera(&png(400, None));
+        let (sender, mut camera) = camera(&scene(400, None));
         // On the path between the ends, and far from both.
         for away in [[150, 50], [390, 10]] {
-            verify_frame(&mut camera, &sender, &drag, png(400, Some(away)))
+            verify_frame(&mut camera, &sender, &drag, scene(400, Some(away)))
                 .await
                 .unwrap();
         }
         for near in [[40, 50], [60, 70], [260, 50], [240, 30]] {
-            let changed = verify_frame(&mut camera, &sender, &drag, png(400, Some(near))).await;
+            let changed = verify_frame(&mut camera, &sender, &drag, scene(400, Some(near))).await;
             assert_eq!(
                 changed.unwrap_err().to_string(),
                 "pixels changed",
@@ -927,24 +987,29 @@ mod tests {
         }
     }
 
-    fn png_with_pixels(width: u32, pixels: &[[u32; 2]]) -> Value {
-        let mut image = image::RgbaImage::from_pixel(width, 100, image::Rgba([0, 0, 0, 255]));
-        for &[x, y] in pixels {
-            image.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+    fn scene_with_pixels(width: u32, changed: &[[u32; 2]]) -> LiveFrame {
+        let mut pixels = [0, 0, 0, 255].repeat(width as usize * 100);
+        for &[x, y] in changed {
+            pixels[(y * width + x) as usize * 4] = 255;
         }
-        let bytes = cua_driver_core::image_utils::encode_rgba_to_png(&image, width, 100).unwrap();
-        json!({"mimeType":"image/png","data":STANDARD.encode(bytes)})
+        LiveFrame::new(Arc::new(RgbaFrame {
+            width,
+            height: 100,
+            format: Default::default(),
+            pixels,
+        }))
+        .unwrap()
     }
 
     #[tokio::test]
     async fn caret_blink_inside_target_crop_waits_for_exact_return() {
-        let anchor = png_with_pixels(200, &[]);
+        let anchor = scene_with_pixels(200, &[]);
         let caret_pixels: Vec<[u32; 2]> = (45..58).map(|y| [40, y]).collect();
-        let caret = png_with_pixels(200, &caret_pixels);
+        let caret = scene_with_pixels(200, &caret_pixels);
         let mut caret_plus_outside = caret_pixels;
         caret_plus_outside.push([180, 10]);
-        let caret_outside = png_with_pixels(200, &caret_plus_outside);
-        let anchor_outside = png_with_pixels(200, &[[180, 10]]);
+        let caret_outside = scene_with_pixels(200, &caret_plus_outside);
+        let anchor_outside = scene_with_pixels(200, &[[180, 10]]);
         let target = FrameCheck::Points(vec![[50, 50]]);
 
         // Direct return to the exact anchor frame (e.g. Win32 caret blink back).
@@ -965,8 +1030,8 @@ mod tests {
         // caret digest, does not break the wait, and succeeds once the crop
         // itself matches the anchor bit-for-bit.
         assert_eq!(
-            compare_targets(&anchor, &caret, &[[50, 50]]),
-            compare_targets(&anchor, &caret_outside, &[[50, 50]]),
+            compare_targets(&anchor.pixels, &caret.pixels, &[[50, 50]]),
+            compare_targets(&anchor.pixels, &caret_outside.pixels, &[[50, 50]]),
         );
         let (sender, mut cam) = camera(&anchor);
         let samples = async {
@@ -988,7 +1053,7 @@ mod tests {
         // A caret stub clipped by the top edge of the 65x65 crop (top = 18 for
         // target y = 50, matching a neighboring text box above a button) also
         // waits for exact return.
-        let clipped_caret = png_with_pixels(200, &[[40, 18], [40, 19], [40, 20]]);
+        let clipped_caret = scene_with_pixels(200, &[[40, 18], [40, 19], [40, 20]]);
         let (sender, mut cam) = camera(&anchor);
         let samples = async {
             sender.send_modify(|f| {
@@ -1005,7 +1070,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_caret_changes_third_crop_state_and_faults_fail_closed() {
-        let anchor = png_with_pixels(200, &[]);
+        let anchor = scene_with_pixels(200, &[]);
         let target = FrameCheck::Points(vec![[50, 50]]);
 
         // 4 px wide bar and vertically gapped bar fail immediately as Changed.
@@ -1014,18 +1079,18 @@ mod tests {
             .collect();
         let gapped_bar: Vec<[u32; 2]> = (45..50).chain(52..57).map(|y| [40, y]).collect();
         for frame in [
-            png_with_pixels(200, &wide_bar),
-            png_with_pixels(200, &gapped_bar),
+            scene_with_pixels(200, &wide_bar),
+            scene_with_pixels(200, &gapped_bar),
         ] {
             assert_eq!(
-                compare_targets(&anchor, &frame, &[[50, 50]]),
+                compare_targets(&anchor.pixels, &frame.pixels, &[[50, 50]]),
                 TargetMatch::Changed
             );
         }
 
         // A third distinct state inside the crop fails immediately.
-        let caret = png_with_pixels(200, &(45..58).map(|y| [40, y]).collect::<Vec<_>>());
-        let shifted = png_with_pixels(200, &(45..58).map(|y| [45, y]).collect::<Vec<_>>());
+        let caret = scene_with_pixels(200, &(45..58).map(|y| [40, y]).collect::<Vec<_>>());
+        let shifted = scene_with_pixels(200, &(45..58).map(|y| [45, y]).collect::<Vec<_>>());
         for (next, expected) in [(Some(shifted), "pixels changed"), (None, "modal")] {
             let (sender, mut cam) = camera(&anchor);
             let samples = async {
@@ -1047,8 +1112,8 @@ mod tests {
 
     #[tokio::test]
     async fn permanent_caret_shaped_change_times_out_and_nudges_capture() {
-        let anchor = png_with_pixels(200, &[]);
-        let caret = png_with_pixels(200, &(45..58).map(|y| [40, y]).collect::<Vec<_>>());
+        let anchor = scene_with_pixels(200, &[]);
+        let caret = scene_with_pixels(200, &(45..58).map(|y| [40, y]).collect::<Vec<_>>());
         let target = FrameCheck::Points(vec![[50, 50]]);
         let (sender, mut cam) = camera(&anchor);
         let mut demand = cam.request.subscribe();
@@ -1080,7 +1145,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_frame_wait_is_bounded_and_never_becomes_an_input_anchor() {
-        let (sender, mut camera) = camera(&json!({"data":"old"}));
+        let (sender, mut camera) = camera(&pixel_frame(10));
         camera.anchor = None;
         sender.send_replace(Film::default());
         let start = Instant::now();
@@ -1090,7 +1155,7 @@ mod tests {
         let paint = async {
             tokio::task::yield_now().await;
             sender.send_modify(|f| {
-                f.push(Instant::now(), json!({"data":"paint"}));
+                f.push(Instant::now(), pixel_frame(11));
             });
         };
         tokio::time::timeout(Duration::from_millis(200), async {
@@ -1142,11 +1207,11 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_missing_capture_gets_one_retry() {
-        let mut reads = [None, Some(json!("fresh"))].into_iter();
+        let mut reads = [None, Some(pixel_frame(9))].into_iter();
         let frame = capture_frame(|| std::future::ready(Ok(reads.next().unwrap())))
             .await
             .unwrap();
-        assert_eq!(frame, "fresh");
+        assert_eq!(frame.pixels.pixels[0], 9);
         let mut count = 0;
         let error = capture_frame(|| {
             count += 1;
@@ -1169,13 +1234,13 @@ mod tests {
 
     #[tokio::test]
     async fn repaints_during_observation_are_counted_once_but_do_not_wake_a_new_wait() {
-        let same = json!({"data":"same"});
+        let same = pixel_frame(12);
         let (sender, mut camera) = camera(&same);
         let mut log = Journal::new(0);
         camera.report(&mut log, None).await.unwrap();
         sender.send_modify(|f| {
             for n in 0..5 {
-                f.push(Instant::now(), json!({"data":n.to_string()}));
+                f.push(Instant::now(), pixel_frame(n));
             }
             f.push(Instant::now(), same.clone());
         });
@@ -1197,7 +1262,7 @@ mod tests {
 
     #[tokio::test]
     async fn capture_faults_stay_visible_until_a_new_frame_arrives() {
-        let frame = json!({"data":"current"});
+        let frame = pixel_frame(13);
         let (sender, mut camera) = camera(&frame);
         let mut log = Journal::new(0);
         sender.send_modify(|film| film.fail(Instant::now(), "blocked".into()));
@@ -1223,8 +1288,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_earlier_repaint_and_a_heartbeat_do_not_confirm_a_text_edit() {
-        let (sender, mut camera) = camera(&json!({"data":"old"}));
-        let click = json!({"data":"focused"});
+        let (sender, mut camera) = camera(&pixel_frame(10));
+        let click = pixel_frame(14);
         sender.send_modify(|f| {
             f.push(Instant::now(), click.clone());
         });
@@ -1234,7 +1299,7 @@ mod tests {
         });
         assert!(!camera.response_since(start, Instant::now()).await);
         sender.send_modify(|f| {
-            f.push(Instant::now(), json!({"data":"typed"}));
+            f.push(Instant::now(), pixel_frame(15));
         });
         assert!(camera.response_since(start, Instant::now()).await);
         sender.send_modify(|f| f.ended = true);
@@ -1243,7 +1308,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_capture_refuses_the_next_check_without_ending_the_view() {
-        let same = json!({"data":"same"});
+        let same = pixel_frame(12);
         let (sender, mut camera) = camera(&same);
         // A fault before the view was minted does not refuse it.
         let earlier = Instant::now() - Duration::from_secs(1);
@@ -1294,20 +1359,20 @@ mod tests {
     #[tokio::test]
     async fn push_waits_for_the_original_frame_and_fails_closed_on_drift_or_modal() {
         for (next, expected) in [
-            (Some("original"), None),
-            (Some("banner"), Some("pixels changed")),
+            (Some(16), None),
+            (Some(19), Some("pixels changed")),
             (None, Some("modal")),
         ] {
-            let (sender, mut camera) = camera(&json!({"data":"original"}));
+            let (sender, mut camera) = camera(&pixel_frame(16));
             let samples = async {
                 tokio::task::yield_now().await;
                 sender.send_modify(|f| {
-                    f.push(Instant::now(), json!({"data":"blink"}));
+                    f.push(Instant::now(), pixel_frame(17));
                 });
                 tokio::task::yield_now().await;
                 sender.send_modify(|f| match next {
                     Some(data) => {
-                        f.push(Instant::now(), json!({"data":data}));
+                        f.push(Instant::now(), pixel_frame(data));
                     }
                     None => f.fail(Instant::now(), "modal".into()),
                 });
@@ -1320,7 +1385,7 @@ mod tests {
 
     #[tokio::test]
     async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
-        let (sender, mut camera) = camera(&json!({"data":"same"}));
+        let (sender, mut camera) = camera(&pixel_frame(12));
         for check in [FrameCheck::Anchor, FrameCheck::Surface] {
             let sample = camera.verify_pixels(&check);
             tokio::pin!(sample);
@@ -1330,7 +1395,7 @@ mod tests {
                 _=tokio::task::yield_now()=>{}
             }
             sender.send_modify(|f| {
-                f.push(Instant::now(), json!({"data":"changed"}));
+                f.push(Instant::now(), pixel_frame(18));
             });
             if check == FrameCheck::Anchor {
                 assert_eq!(sample.await.unwrap_err().to_string(), "pixels changed");

@@ -50,8 +50,9 @@ mkdir -p "$WORK/serve"
 EXEC="$HERE/guest-exec.py"
 QEMU_PID="" HTTP_PID=""
 cleanup() {
-    [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null
-    [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
+    # Either may have ended already; under set -e a failed kill would stop here.
+    [ -z "$HTTP_PID" ] || kill "$HTTP_PID" 2>/dev/null || true
+    [ -z "$QEMU_PID" ] || kill "$QEMU_PID" 2>/dev/null || true
     wait 2>/dev/null || true
     [ "$KEEP" = 1 ] || rm -rf "$WORK"
 }
@@ -62,9 +63,13 @@ echo "==> base $BASE"
 BASE_DIGEST="$(crane digest "$BASE")"
 BASE_PINNED="${BASE%%[:@]*}@$BASE_DIGEST"
 case "$BASE" in *@*) BASE_PINNED="$BASE" ;; esac
-if [ ! -f "$WORK/base/disk/disk.img" ]; then
+# A kept work directory can hold another base, or one whose extraction was cut
+# off: "ref" names the base and is written last.
+if [ "$(cat "$WORK/base/ref" 2>/dev/null || true)" != "$BASE_PINNED" ]; then
+    rm -rf "$WORK/base"
     mkdir -p "$WORK/base"
     crane export --platform linux/amd64 "$BASE_PINNED" - | tar -x -C "$WORK/base" disk/disk.img
+    printf '%s\n' "$BASE_PINNED" >"$WORK/base/ref"
 fi
 fmt="$(qemu-img info --output=json "$WORK/base/disk/disk.img" | jq -r .format)"
 qemu-img info "$WORK/base/disk/disk.img"

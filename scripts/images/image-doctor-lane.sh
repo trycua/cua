@@ -91,6 +91,9 @@ TIMEOUT="${TIMEOUT:-300}" SCALE="${SCALE:-1}" BOOT_TIMEOUT="${BOOT_TIMEOUT:-1200
 OUT="${OUT:-$PWD/doctor-out/$LANE}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+# The verdict below is read from report.json, so an earlier run's outputs in
+# the same directory must never stand in for this run's.
+rm -f "$OUT/report.json" "$OUT/report.xml" "$OUT/report.txt" "$OUT/lane.json"
 
 args=(doctor --format human --progress --effects "$EFFECTS" --timeout "$TIMEOUT"
       --out /tmp/cua-doctor/report.json --junit /tmp/cua-doctor/report.xml --artifacts /tmp/cua-doctor/artifacts)
@@ -254,7 +257,8 @@ set -e
 # boot-qemu.sh folds every failure into 1; trust the report when present.
 if [ -s "$OUT/report.json" ]; then
     status="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["summary"]["status"])' "$OUT/report.json")"
-    if [ "$status" = fail ] || { [ "$STRICT" = 1 ] && [ "$status" = warn ]; }; then rc=1; elif [ "$rc" != 2 ]; then rc=0; fi
+    # Only a known good status passes, as in doctor_ledger.py.
+    if [ "$status" != pass ] && { [ "$STRICT" = 1 ] || [ "$status" != warn ]; }; then rc=1; elif [ "$rc" != 2 ]; then rc=0; fi
 elif [ "$rc" = 0 ]; then
     rc=2
 fi

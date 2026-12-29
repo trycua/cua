@@ -75,6 +75,8 @@ struct Fake {
     devices: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// Sealed requests that reached the mailbox.
     rpcs: Arc<Mutex<Vec<Value>>>,
+    /// The pool API is a bare 404 (an older relay, or a proxy's answer).
+    no_api: Arc<AtomicBool>,
 }
 
 fn caller(h: &HeaderMap) -> String {
@@ -164,8 +166,20 @@ async fn serve(f: Fake) -> String {
         .route(
             "/v1/pool/rpc",
             post(|State(f): State<Fake>, Json(b): Json<Value>| async move {
+                if f.no_api.load(Ordering::SeqCst) {
+                    return (StatusCode::NOT_FOUND, Json(Value::Null));
+                }
                 f.rpcs.lock().unwrap().push(b);
                 refuse(StatusCode::FORBIDDEN, "test_reached", "reached the coordinator")
+            }),
+        )
+        .route(
+            "/v1/pool",
+            get(|State(f): State<Fake>| async move {
+                if f.no_api.load(Ordering::SeqCst) {
+                    return (StatusCode::NOT_FOUND, Json(Value::Null));
+                }
+                (StatusCode::OK, Json(json!({"epoch": 1, "holder": null})))
             }),
         )
         .with_state(f);
@@ -191,6 +205,8 @@ struct Dev {
     signer: Arc<Signer>,
     secret: PoolSecret,
     other: Arc<NodeJobs>,
+    /// A machine of the account, reached through the relay.
+    account: Option<Arc<NodeJobs>>,
 }
 
 #[async_trait]
@@ -208,7 +224,20 @@ impl Host for Dev {
         false
     }
     async fn account_machines(&self) -> Result<Vec<PoolMachine>, String> {
-        Ok(vec![])
+        Ok(self
+            .account
+            .iter()
+            .map(|jobs| PoolMachine {
+                row: NodeRow {
+                    name: "attic".into(),
+                    relay_machine: "m-attic".into(),
+                    via: "relay".into(),
+                    os: "linux".into(),
+                    ..Default::default()
+                },
+                link: Arc::new(LocalLink::new(jobs.clone(), "attic", "linux").owned_by("acct")),
+            })
+            .collect())
     }
     async fn direct_machines(&self) -> Vec<PoolMachine> {
         vec![PoolMachine {
@@ -251,6 +280,7 @@ async fn a_run_submitted_before_the_relay_connects_is_still_found_after() {
         keys: pool.keys(ACCOUNT),
         devices: Arc::default(),
         rpcs: Arc::default(),
+        no_api: Arc::default(),
     };
     let base = serve(fake.clone()).await;
     let me = Signer::new();
@@ -280,6 +310,7 @@ async fn a_run_submitted_before_the_relay_connects_is_still_found_after() {
         signer: me,
         secret: PoolSecret::generate(),
         other,
+        account: None,
     });
     let cfg = AgentConfig {
         lease_ttl: Duration::from_secs(3),
@@ -340,4 +371,95 @@ async fn a_run_submitted_before_the_relay_connects_is_still_found_after() {
         .request("pool", "cancel_run", json!({"run": "early-1"}))
         .await;
     assert_eq!(s, 200, "{v}");
+}
+
+/// A relay (or a proxy in front of it) answers one pool call with a bare 404:
+/// this machine coordinates alone only until the relay has the pool API again,
+/// and what it started on the account's machines meanwhile still ends there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_has_the_pool_api_again_coordinates_again() {
+    let pool = MemPool::new();
+    let fake = Fake {
+        keys: pool.keys(ACCOUNT),
+        devices: Arc::default(),
+        rpcs: Arc::default(),
+        no_api: Arc::new(AtomicBool::new(true)),
+    };
+    let base = serve(fake.clone()).await;
+    let me = Signer::new();
+    fake.devices
+        .lock()
+        .unwrap()
+        .insert(me.device(), (me.public_key(), "laptop".into()));
+    let dir = tempfile::tempdir().unwrap();
+    let runner = |name: &str, exec: FakeExec| {
+        NodeJobs::open(
+            NodeConfig {
+                dir: dir.path().join(name),
+                millicpus_total: 8000,
+                memory_total_mb: 1 << 16,
+                jobs_max: 0,
+                min_available_mb: 0,
+                retention: Duration::from_secs(3600),
+                output_retention: Duration::from_secs(3600),
+                boot_id: "b".into(),
+            },
+            Arc::new(exec),
+        )
+        .unwrap()
+    };
+    let attic = FakeExec::new();
+    let host = Arc::new(Dev {
+        relay: RelayPool::new(&base, ACCOUNT, Arc::new(Auth(me.device()))),
+        up: AtomicBool::new(true),
+        signer: me,
+        secret: PoolSecret::generate(),
+        other: runner("other", FakeExec::new()),
+        account: Some(runner("attic", attic.clone())),
+    });
+    let cfg = AgentConfig {
+        lease_ttl: Duration::from_millis(600),
+        discover_every: Duration::from_millis(100),
+        keys_grace: Duration::from_secs(10),
+        ..AgentConfig::default()
+    };
+    let agent = PoolAgent::start(dir.path().join("pool"), host.clone(), cfg)
+        .await
+        .unwrap();
+    let (s, v) = agent
+        .request(
+            "pool",
+            "submit",
+            json!({"run": "alone-1", "command": ["sleep", "6000"], "count": 1, "on": "attic"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(fake.rpcs.lock().unwrap().is_empty());
+    fake.no_api.store(false, Ordering::SeqCst);
+    let mut reached = false;
+    for _ in 0..100 {
+        let _ = agent.request("pool", "hosts", json!({})).await;
+        reached = !fake.rpcs.lock().unwrap().is_empty();
+        if reached {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(reached, "the relay was never asked again");
+    let mut run = Value::Null;
+    for _ in 0..200 {
+        run = agent
+            .request("pool", "run", json!({"run": "alone-1"}))
+            .await
+            .1;
+        if run["done"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(run["done"], true, "{run}");
+    let seen = attic.seen.lock().unwrap();
+    let starts: u32 = seen.starts.values().sum();
+    let ends: u32 = seen.ends.values().sum();
+    assert_eq!((starts, ends), (1, 1), "{run}");
 }

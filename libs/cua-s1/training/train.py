@@ -150,8 +150,10 @@ def evaluate(
     confidence = torch.cat(confidences)
     correct = torch.cat(corrects).float()
     expected_calibration_error = 0.0
-    for lower_bound in torch.linspace(0, 0.9, 10):
-        selected = (confidence >= lower_bound) & (confidence < lower_bound + 0.1)
+    # Ten bins; the last one includes confidence 1.0.
+    bins = (confidence * 10).long().clamp(max=9)
+    for bin_index in range(10):
+        selected = bins == bin_index
         if selected.any():
             expected_calibration_error += float(
                 selected.float().mean()

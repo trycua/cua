@@ -13,7 +13,10 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
+import os
+import threading
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional
 
@@ -78,6 +81,69 @@ def _one_loop() -> Iterator[Callable[[Any], Any]]:
         yield run
 
 
+def _result(future: concurrent.futures.Future) -> Any:
+    """``future.result()`` that Ctrl-C can interrupt: on Windows nothing
+    interrupts a wait without a timeout."""
+    while not concurrent.futures.wait([future], timeout=0.5).done:
+        pass
+    return future.result()
+
+
+class _BackgroundLoop:
+    """One event loop in a daemon thread, for sandboxes that outlive a call.
+
+    ``asyncio.run`` closes its loop after each call, and with it the connections
+    a transport made on that loop (QMP, OSWorld). Any thread may call :meth:`run`,
+    also several at once.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pid = 0
+
+    def _running(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            # A forked child has the loop but not its thread.
+            if self._loop is None or self._pid != os.getpid():
+                self._loop, self._pid = asyncio.new_event_loop(), os.getpid()
+                threading.Thread(
+                    target=self._loop.run_forever, name="cua-sandbox-sync", daemon=True
+                ).start()
+            return self._loop
+
+    def run(self, coro: Any) -> Any:
+        loop = self._running()
+        started: list[Any] = []
+
+        async def work() -> Any:
+            started.append(asyncio.current_task())
+            return await coro
+
+        async def settled() -> None:
+            if started:
+                await asyncio.wait(started)
+
+        future = asyncio.run_coroutine_threadsafe(work(), loop)
+        try:
+            return _result(future)
+        except BaseException:
+            if not future.done():
+                # Ctrl-C interrupts only this wait. As with asyncio.run, the
+                # coroutine gets to clean up (delete a sandbox half created).
+                future.cancel()
+                _result(asyncio.run_coroutine_threadsafe(settled(), loop))
+            raise
+
+
+_background = _BackgroundLoop()
+
+
+def _lasting_run() -> Callable[[Any], Any]:
+    """A ``run(coro)`` for a sandbox used after this call: always one loop."""
+    return _run if _in_event_loop() else _background.run
+
+
 class _SyncProxy:
     """Wraps an async object and makes attribute access synchronous."""
 
@@ -122,14 +188,16 @@ class Sandbox:
 
     @staticmethod
     def create(image: Optional[Image] = None, **kwargs: Any) -> _SyncProxy:
-        return _SyncProxy(_run(_AsyncSandbox.create(image, **_unwrap_pool(kwargs))))
+        run = _lasting_run()
+        return _SyncProxy(_call_run(run, _AsyncSandbox.create(image, **_unwrap_pool(kwargs))), run)
 
     @staticmethod
     def connect(name: Optional[str] = None, **kwargs: Any) -> _SyncProxy:
         async def connect() -> Any:
             return await _AsyncSandbox.connect(name, **kwargs)
 
-        return _SyncProxy(_run(connect()))
+        run = _lasting_run()
+        return _SyncProxy(_call_run(run, connect()), run)
 
     @staticmethod
     @contextmanager

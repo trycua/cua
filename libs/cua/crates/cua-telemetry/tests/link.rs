@@ -216,6 +216,35 @@ fn the_server_turning_linking_off_unlinks() {
 }
 
 #[test]
+fn an_unlinked_install_never_reports_as_the_old_person_again() {
+    let h = tempfile::tempdir().unwrap();
+    let (t, sink) = client(h.path(), NoticeMode::External);
+    t.acknowledge_notice();
+    t.offer_account(Some(ACCT));
+    send(&t);
+    let linked = install_id(h.path());
+    t.mark_account_checked();
+    // The server stopped offering linking: the merged id must go too.
+    assert_eq!(t.offer_account(None), LinkState::NotOffered);
+    assert!(
+        !t.account_check_due(Duration::from_secs(86_400)),
+        "the server just answered: not asked again at once"
+    );
+    send(&t);
+    let fresh = install_id(h.path());
+    assert_ne!(linked, fresh, "a new install id once unlinked");
+    assert_eq!(sink.events().last().unwrap()["distinct_id"], fresh.as_str());
+    // The next account is not merged with the first one through it.
+    assert_eq!(t.offer_account(Some(OTHER)), LinkState::Linked);
+    send(&t);
+    let ev = sink.events();
+    let ids = named(&ev, "$identify");
+    let last = ids.last().unwrap();
+    assert_eq!(last["distinct_id"], OTHER);
+    assert_eq!(last["properties"]["$anon_distinct_id"], fresh.as_str());
+}
+
+#[test]
 fn signing_out_starts_over_and_accounts_never_merge() {
     let h = tempfile::tempdir().unwrap();
     let (t, sink) = client(h.path(), NoticeMode::External);
@@ -288,4 +317,37 @@ fn a_signed_in_client_asks_again_at_most_once_per_period() {
         !h.path().join("telemetry").join(link::CHECKED_FILE).exists(),
         "nothing written while off"
     );
+}
+
+/// The daemon keeps running while the CLI signs out and another account signs
+/// in: it goes on with the new install id, so the accounts never merge.
+#[test]
+fn a_running_process_follows_a_sign_out_in_another_one() {
+    let h = tempfile::tempdir().unwrap();
+    let (daemon, sink) = client(h.path(), NoticeMode::External);
+    daemon.acknowledge_notice();
+    daemon.offer_account(Some(ACCT));
+    send(&daemon);
+    let first = install_id(h.path());
+    let hashed = daemon.salted_hash("space", "work");
+
+    let (cli, _) = client(h.path(), NoticeMode::External);
+    cli.forget_account().unwrap();
+    cli.offer_account(Some(OTHER));
+    send(&daemon);
+
+    let ev = sink.events();
+    let ids = named(&ev, "$identify");
+    let last = ids.last().unwrap();
+    assert_eq!(last["distinct_id"], OTHER);
+    assert_ne!(
+        last["properties"]["$anon_distinct_id"],
+        first.as_str(),
+        "the new account was merged with the last one's install id"
+    );
+    assert_eq!(
+        last["properties"]["$anon_distinct_id"],
+        install_id(h.path())
+    );
+    assert_ne!(daemon.salted_hash("space", "work"), hashed);
 }

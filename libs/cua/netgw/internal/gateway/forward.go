@@ -16,33 +16,35 @@
 // the rules before the gateway dials it (a refused TCP connection is
 // reset, a refused UDP flow dropped, and both reported); the host address
 // leads to the host's loopback only when the rules allow it (no NAT
-// table); open connections are tracked so a change of rules can close
-// them; the outbound connection is closed when the guest's endpoint
-// cannot be made.
+// table); connections and flows are tracked from before they are dialled
+// (flows.go), so a change of rules can cancel or close them and one VM's
+// number of them is limited; a connection one side has left does not wait
+// for the other forever (tree.Splice); the outbound connection is closed when the
+// guest's endpoint cannot be made.
 
 package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
-	"github.com/inetaf/tcpproxy"
 	log "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
-	"github.com/trycua/cua/libs/cua/netgw/internal/events"
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
+	"github.com/trycua/cua/libs/cua/netgw/internal/serve"
 	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
 
@@ -60,30 +62,39 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 	return tcp.NewForwarder(g.stack, 0, tcpMaxInFlight, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
 		dst, port := toAddr(id.LocalAddress), id.LocalPort
-		v := g.decide(policy.TCP, dst, port)
+		fl := g.newFlow(policy.TCP, dst, port)
+		v := g.decide(fl)
 		if !v.Accept {
 			r.Complete(true)
 			return
 		}
-		var outbound net.Conn
-		var err error
+		addr := g.target(v, dst, port)
+		dial := func(ctx context.Context) (net.Conn, error) { return g.dial(ctx, "tcp", addr) }
 		if tree.Range.Contains(dst) {
-			// The rules allow it; the tree carries it to a running member
-			// of this VM's tree only, never to the host's network.
-			sock, ok := g.treeSocket(dst)
-			if !ok {
-				g.events.Emit(events.Blocked, tree.ReasonOtherTree, string(policy.TCP), netip.AddrPortFrom(dst, port))
-				r.Complete(true)
-				return
+			dial = func(ctx context.Context) (net.Conn, error) {
+				sock, ok := g.treeSocket(dst)
+				if !ok {
+					return nil, errors.New("not a running member of the tree")
+				}
+				return tree.Dial(ctx, sock, g.tree.Self(), port)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), g.dialTimeout)
-			outbound, err = tree.Dial(ctx, sock, g.tree.Self(), port)
-			cancel()
-		} else {
-			outbound, err = net.DialTimeout("tcp", g.target(v, dst, port), g.dialTimeout)
 		}
+		if !g.admit(fl) {
+			r.Complete(true)
+			return
+		}
+		defer fl.end()
+		ctx, cancel := context.WithTimeout(fl.ctx, g.dialTimeout)
+		outbound, err := dial(ctx)
+		cancel()
 		if err != nil {
-			log.Tracef("dial %s: %v", g.target(v, dst, port), err)
+			log.Tracef("dial %s: %v", addr, err)
+			r.Complete(true)
+			return
+		}
+		// The connection goes on only if fl still holds, by the rules in
+		// force now that the dial is over.
+		if !fl.attach(outbound) || !g.decide(fl).Accept {
 			r.Complete(true)
 			return
 		}
@@ -91,7 +102,6 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 		ep, tcpErr := r.CreateEndpoint(&wq)
 		r.Complete(false)
 		if tcpErr != nil {
-			outbound.Close()
 			if _, ok := tcpErr.(*tcpip.ErrConnectionRefused); ok {
 				log.Debugf("guest endpoint: %v", tcpErr)
 			} else {
@@ -100,23 +110,39 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 			return
 		}
 		guest := gonet.NewTCPConn(&wq, ep)
-		var once sync.Once
-		closeBoth := func() {
-			once.Do(func() {
-				guest.Close()
-				outbound.Close()
-			})
+		if !fl.attach(guest) {
+			return
 		}
-		key := g.conns.add(&conn{proto: policy.TCP, dst: dst, port: port, close: closeBoth})
-		defer g.conns.remove(key)
-		defer closeBoth()
-		remote := tcpproxy.DialProxy{
-			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				return outbound, nil
-			},
-		}
-		remote.HandleConn(guest)
+		tree.Splice(guest, outbound)
 	})
+}
+
+// publishDialTimeout bounds the connection to a published guest port.
+const publishDialTimeout = 10 * time.Second
+
+// publish carries connections to host, on the host's loopback, to the
+// guest's port until Close.
+func (g *Gateway) publish(host string, guest netip.AddrPort) error {
+	ln, err := net.Listen("tcp", host)
+	if err != nil {
+		return err
+	}
+	g.forwards = append(g.forwards, ln)
+	to := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(guest.Addr().As4()), Port: guest.Port()}
+	go serve.Accept(ln, func(c net.Conn) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), publishDialTimeout)
+			in, err := gonet.DialContextTCP(ctx, g.stack, to, ipv4.ProtocolNumber)
+			cancel()
+			if err != nil {
+				log.Debugf("published port %s: %v", host, err)
+				c.Close()
+				return
+			}
+			tree.Splice(c, in)
+		}()
+	})
+	return nil
 }
 
 func (g *Gateway) udpForwarder() *udp.Forwarder {
@@ -126,18 +152,18 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			return true
 		}
 		dst, port := toAddr(id.LocalAddress), id.LocalPort
-		v := g.decide(policy.UDP, dst, port)
+		fl := g.newFlow(policy.UDP, dst, port)
+		v := g.decide(fl)
 		if !v.Accept {
 			return true
 		}
-		if tree.Range.Contains(dst) {
-			// The tree carries TCP only.
-			g.events.Emit(events.Blocked, tree.ReasonTCPOnly, string(policy.UDP), netip.AddrPortFrom(dst, port))
+		if !g.admit(fl) {
 			return true
 		}
 		var wq waiter.Queue
 		ep, tcpErr := r.CreateEndpoint(&wq)
 		if tcpErr != nil {
+			fl.end()
 			if _, ok := tcpErr.(*tcpip.ErrConnectionRefused); ok {
 				log.Debugf("guest endpoint: %v", tcpErr)
 			} else {
@@ -146,19 +172,51 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 			return false
 		}
 		target := g.target(v, dst, port)
-		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep)}, func(net.Addr) (net.Conn, error) {
-			return net.Dial("udp", target)
+		p, _ := forwarder.NewUDPProxy(&idleListener{underlying: gonet.NewUDPConn(&wq, ep), flow: fl}, func(net.Addr) (net.Conn, error) {
+			return g.dialUDP(fl, target)
 		})
-		key := g.conns.add(&conn{proto: policy.UDP, dst: dst, port: port, close: func() { _ = p.Close() }})
+		if !fl.attach(p) {
+			return true
+		}
 		go func() {
 			p.Run()
-			g.conns.remove(key)
 			// Datagrams of this flow that arrive from here on start a new
 			// request (and a new check).
-			ep.Close()
+			fl.end()
 		}()
 		return true
 	})
+}
+
+// dialUDP opens the outbound socket of fl, if fl still holds by the rules
+// in force. The proxy calls it with its table locked, and closing the proxy
+// takes that lock: never call fl.end here.
+func (g *Gateway) dialUDP(fl *flow, target string) (net.Conn, error) {
+	c, err := g.dial(fl.ctx, "udp", target)
+	if err != nil {
+		return nil, err
+	}
+	out := &flowConn{Conn: c, flow: fl}
+	if !fl.attach(out) {
+		return nil, net.ErrClosed
+	}
+	if !g.decide(fl).Accept {
+		out.Close()
+		go fl.end()
+		return nil, net.ErrClosed
+	}
+	return out, nil
+}
+
+// flowConn is a part of a flow that may close before the flow does.
+type flowConn struct {
+	net.Conn
+	flow *flow
+}
+
+func (c *flowConn) Close() error {
+	c.flow.detach(c)
+	return c.Conn.Close()
 }
 
 // idleListener ends a UDP flow after forwarder.UDPConnTrackTimeout without
@@ -170,15 +228,21 @@ type idleListener struct {
 		SetReadDeadline(t time.Time) error
 		io.Closer
 	}
+	flow *flow
 }
 
 func (l *idleListener) ReadFrom(b []byte) (int, net.Addr, error) {
 	_ = l.underlying.SetReadDeadline(time.Now().Add(forwarder.UDPConnTrackTimeout))
-	return l.underlying.ReadFrom(b)
+	n, from, err := l.underlying.ReadFrom(b)
+	if err == nil {
+		l.flow.touch()
+	}
+	return n, from, err
 }
 
 func (l *idleListener) WriteTo(b []byte, addr net.Addr) (int, error) {
 	_ = l.underlying.SetReadDeadline(time.Now().Add(forwarder.UDPConnTrackTimeout))
+	l.flow.touch()
 	return l.underlying.WriteTo(b, addr)
 }
 
@@ -188,51 +252,4 @@ func (l *idleListener) SetReadDeadline(t time.Time) error {
 
 func (l *idleListener) Close() error {
 	return l.underlying.Close()
-}
-
-// conn is one open connection or UDP flow.
-type conn struct {
-	proto policy.Proto
-	dst   netip.Addr
-	port  uint16
-	close func()
-}
-
-type registry struct {
-	mu   sync.Mutex
-	next uint64
-	open map[uint64]*conn
-}
-
-func newRegistry() *registry {
-	return &registry{open: map[uint64]*conn{}}
-}
-
-func (r *registry) add(c *conn) uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.next++
-	r.open[r.next] = c
-	return r.next
-}
-
-func (r *registry) remove(key uint64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.open, key)
-}
-
-func (r *registry) snapshot() []*conn {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]*conn, 0, len(r.open))
-	for _, c := range r.open {
-		out = append(out, c)
-	}
-	return out
-}
-
-// Open is the number of open connections and flows (tests).
-func (g *Gateway) Open() int {
-	return len(g.conns.snapshot())
 }

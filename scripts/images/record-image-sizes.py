@@ -113,9 +113,12 @@ def decompressed(media_type: str, chunks: Iterable[bytes]) -> Iterator[bytes]:
 
         def feed() -> None:
             assert proc.stdin
-            for c in chunks:
-                proc.stdin.write(c)
-            proc.stdin.close()
+            try:
+                for c in chunks:
+                    proc.stdin.write(c)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass  # zstd stopped reading; its exit status says why
 
         t = threading.Thread(target=feed, daemon=True)
         t.start()
@@ -126,7 +129,8 @@ def decompressed(media_type: str, chunks: Iterable[bytes]) -> Iterator[bytes]:
                 break
             yield b
         t.join()
-        proc.wait()
+        if proc.wait():
+            raise RuntimeError(f"zstd failed (exit {proc.returncode})")
         return
     if media_type.endswith("gzip"):
         d = zlib.decompressobj(zlib.MAX_WBITS | 32)
@@ -251,12 +255,19 @@ def measure_platform(
     for l in reversed(layers):
         proc = stream(repo, l["digest"])
         try:
-            found = tar_disk(decompressed(l["mediaType"], proc_chunks(proc)))
+            tar = decompressed(l["mediaType"], proc_chunks(proc))
+            found = tar_disk(tar)
+            if found:
+                return download, found[0], found[1]
+            # "Not in this layer" holds only when the whole layer was read: a
+            # failed download would otherwise be measured as a rootfs.
+            for _ in tar:
+                pass
+            if proc.wait():
+                raise RuntimeError(f"crane blob {repo}@{l['digest']} failed")
         finally:
             proc.kill()
             proc.wait()
-        if found:
-            return download, found[0], found[1]
         break  # no disk in the top layer: a container rootfs
     unpacked = 0
     for l in layers:
@@ -267,6 +278,9 @@ def measure_platform(
         try:
             for b in decompressed(l["mediaType"], proc_chunks(proc)):
                 unpacked += len(b)
+        except BaseException:
+            proc.kill()  # nobody reads the rest: it would block forever
+            raise
         finally:
             proc.wait()
         if proc.returncode:

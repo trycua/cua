@@ -4,6 +4,11 @@ on demand, so ``sb.tunnel.forward`` works on a direct cua-spacesd URL
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from cua_sandbox.transport import env as env_module
 from cua_sandbox.transport.env import EnvTransport
@@ -58,3 +63,25 @@ async def test_non_numeric_ports_are_rejected_before_connecting(monkeypatch):
     monkeypatch.setattr(env_module, "_connect_url", fail)
     with pytest.raises(ValueError, match="numeric"):
         await EnvTransport(url="http://10.0.0.5:3211").forward_tunnel("abstract")
+
+
+def test_the_state_directory_of_direct_urls_goes_with_the_process(tmp_path):
+    script = (
+        "import os\n"
+        "from cua_sandbox import _sdk\n"
+        "path = _sdk._private_state_dir()\n"
+        "assert path == _sdk._private_state_dir()\n"
+        "if hasattr(os, 'fork'):\n"
+        "    pid = os.fork()\n"
+        "    if pid == 0:\n"
+        "        raise SystemExit\n"  # a forked child leaves its parent's alone
+        "    os.waitpid(pid, 0)\n"
+        "assert path.is_dir()\n"
+        "print(path)\n"
+    )
+    env = {**os.environ, "TMPDIR": str(tmp_path), "TEMP": str(tmp_path), "TMP": str(tmp_path)}
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, env=env, check=True
+    )
+    assert Path(done.stdout.strip()).parent == tmp_path
+    assert list(tmp_path.iterdir()) == []

@@ -1,12 +1,11 @@
 import { useMemo } from 'react';
 import type { Computer } from '../types';
-import { getComputerId } from '../types';
 
 /**
  * Resolves which computer is currently selected.
  *
  * Priority:
- *   1. The computer whose ID matches `currentComputerId` (playground-level selection).
+ *   1. The computer whose record `id` is `currentComputerId` (playground-level selection).
  *   2. Falls back to `chatComputer` (per-chat selection).
  *
  * This keeps the computer dropdown in sync with the VNC viewer while
@@ -19,7 +18,7 @@ export function useSelectedComputer(
 ): Computer | undefined {
   return useMemo(() => {
     if (currentComputerId) {
-      const match = computers.find((c) => getComputerId(c) === currentComputerId);
+      const match = computers.find((c) => c.id === currentComputerId);
       if (match) {
         return match;
       }

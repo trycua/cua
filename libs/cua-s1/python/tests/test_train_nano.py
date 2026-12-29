@@ -115,3 +115,75 @@ def test_tiny_base_training_run_produces_loadable_checkpoint(
     scores = loaded_model.score_elements(elements, loaded_collator)
     assert "submit" in scores
     assert set(scores["submit"]) == {0, 1}
+
+
+def test_crop_element_image_reads_the_frame_as_two_corners(tmp_path, nano_data):
+    image_module = pytest.importorskip("PIL.Image")
+    screenshot = tmp_path / "shot.png"
+    image = image_module.new("RGB", (200, 100), "white")
+    image.paste("red", (50, 20, 90, 40))
+    image.save(screenshot)
+
+    crop = nano_data.crop_element_image(str(screenshot), (50, 20, 90, 40))
+
+    assert crop.size == (40, 20)
+    assert crop.getcolors() == [(800, (255, 0, 0))]
+
+
+def test_prepared_dataset_loads_unicode_line_separators(
+    tmp_path, nano_data, cua_bench_s1_task_module
+):
+    task = _make_task(cua_bench_s1_task_module, "task-0")
+    task.ax_tree = "Button 'first\u2028second\x85third'"
+    tasks_path = tmp_path / "tasks.jsonl"
+    cua_bench_s1_task_module.save_jsonl([task], tasks_path)
+
+    nano_data.build_split(tasks_path, "text", tmp_path, "train")
+
+    (row,) = nano_data.NanoPreparedDataset(tmp_path / "train.jsonl", "text").rows
+    assert "first\u2028second\x85third" in row["context_text"]
+
+
+class _MeanColorBackbone:
+    """One token per crop: its mean colour, so a crop's source is visible."""
+
+    def encode(self, images, batch_size=64):
+        colors = [image.resize((1, 1)).getpixel((0, 0)) for image in images]
+        return torch.tensor(colors, dtype=torch.float32).unsqueeze(1)
+
+
+def _multimodal_dataset(task_module, folder, color):
+    image_module = pytest.importorskip("PIL.Image")
+    folder.mkdir()
+    image_module.new("RGB", (20, 20), color).save(folder / "shot.png")
+    task = _make_task(task_module, "task-0")
+    task.modality_available = ["multimodal"]
+    task.screenshot = "shot.png"
+    task_module.save_jsonl([task], folder / "tasks.jsonl")
+    return folder / "tasks.jsonl"
+
+
+def test_build_split_reads_screenshots_from_the_dataset(
+    tmp_path, monkeypatch, nano_data, cua_bench_s1_task_module
+):
+    monkeypatch.setattr("cua_s1.nano.load_vision_backbone", lambda name: _MeanColorBackbone())
+    tasks = _multimodal_dataset(cua_bench_s1_task_module, tmp_path / "red", (255, 0, 0))
+    monkeypatch.chdir(tmp_path)
+
+    nano_data.build_split(tasks, "multimodal", tmp_path / "out", "train")
+
+    dataset = nano_data.NanoPreparedDataset(tmp_path / "out" / "train.jsonl", "multimodal")
+    assert dataset.features.tolist() == [[[255.0, 0.0, 0.0]]]
+
+
+def test_a_split_name_with_a_dot_keeps_its_own_features(
+    tmp_path, monkeypatch, nano_data, cua_bench_s1_task_module
+):
+    monkeypatch.setattr("cua_s1.nano.load_vision_backbone", lambda name: _MeanColorBackbone())
+    for name, color in (("train", (255, 0, 0)), ("train.v2", (0, 0, 255))):
+        tasks = _multimodal_dataset(cua_bench_s1_task_module, tmp_path / name, color)
+        monkeypatch.chdir(tasks.parent)
+        nano_data.build_split(tasks, "multimodal", tmp_path / "out", name)
+
+    dataset = nano_data.NanoPreparedDataset(tmp_path / "out" / "train.v2.jsonl", "multimodal")
+    assert dataset.features.tolist() == [[[0.0, 0.0, 255.0]]]

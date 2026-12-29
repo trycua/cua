@@ -97,13 +97,30 @@ pub struct TargetArgs {
 }
 
 impl TargetArgs {
-    fn target(&self) -> CloudTarget {
-        let token = self
-            .token_stdin
-            .then(|| std::io::read_to_string(std::io::stdin()).unwrap_or_default())
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-        CloudTarget {
+    fn target(&self) -> Result<CloudTarget, CuaError> {
+        self.target_with(|| crate::providers::read_secret("API token: "))
+    }
+
+    /// [`TargetArgs::target`] with `stdin` for `--token-stdin`. A token asked
+    /// for there and missing is an error: going on without it would use
+    /// another token (`HCLOUD_TOKEN`, the saved one), perhaps of another
+    /// account.
+    fn target_with(
+        &self,
+        stdin: impl FnOnce() -> Result<String, CuaError>,
+    ) -> Result<CloudTarget, CuaError> {
+        let token = if self.token_stdin {
+            let token = stdin()?.trim().to_string();
+            if token.is_empty() {
+                return Err(CuaError::InvalidArgument(
+                    "--token-stdin: no API token on stdin".into(),
+                ));
+            }
+            Some(token)
+        } else {
+            None
+        };
+        Ok(CloudTarget {
             token,
             provider: self.provider.trim().to_ascii_lowercase(),
             profile: self.profile.clone(),
@@ -111,7 +128,7 @@ impl TargetArgs {
             zone: self.zone.clone(),
             project: self.project.clone(),
             environment: self.environment.clone(),
-        }
+        })
     }
 }
 
@@ -315,7 +332,8 @@ pub enum CloudCmd {
     #[command(after_help = "Examples:
   cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6
   cua cloud add aws --list
-  cua cloud add aws --down")]
+  cua cloud add aws --down --name aws-1
+  cua cloud add aws --down --all")]
     Add {
         #[command(subcommand)]
         cloud: AddCloud,
@@ -337,7 +355,8 @@ pub enum CloudCmd {
     Hosts(HostsCmd),
     /// The elastic pool's budget: a $/hour cap, a monthly cap, the
     /// autoscale switch. Without flags, shows them and what the clouds cost
-    /// now.
+    /// now. Only a person can change them: in an agent's shell it only shows
+    /// them.
     #[command(after_help = "Examples:
   cua cloud budget
   cua cloud budget --max-per-hour 2 --monthly 40
@@ -423,7 +442,7 @@ pub struct PlanArgs {
     /// Only your own devices.
     #[arg(long)]
     pub devices_only: bool,
-    /// A $/hour cap for this plan.
+    /// A $/hour cap for this plan, below the budget's.
     #[arg(long = "max-per-hour")]
     pub max_usd_per_hour: Option<f64>,
     /// Add the machines the plan needs.
@@ -512,7 +531,8 @@ pub enum AddCloud {
   cua cloud add aws --count 2 --type c7i.large
   cua cloud add aws --count 2 --type g6.xlarge --ttl-hours 6 --tag team=ml
   cua cloud add aws --list
-  cua cloud add aws --down")]
+  cua cloud add aws --down --name aws-1
+  cua cloud add aws --down --all")]
     Aws(crate::onboard::AwsArgs),
 }
 
@@ -586,7 +606,6 @@ pub async fn run(
             resource_group,
             check,
         } => {
-            let t = target.target();
             let options = cua_sdk::CloudConnectOptions {
                 auth: if oidc {
                     Some("oidc".to_string())
@@ -610,10 +629,15 @@ pub async fn run(
                 check,
                 agent: cua_sandbox_core::byoc::caller_agent(),
             };
-            let provider = t.provider.clone();
-            let result = spaces
-                .cloud_connect(t, make_default, ttl_hours, Some(options))
-                .await;
+            let provider = target.provider.trim().to_ascii_lowercase();
+            let result = match target.target() {
+                Ok(t) => {
+                    spaces
+                        .cloud_connect(t, make_default, ttl_hours, Some(options))
+                        .await
+                }
+                Err(e) => Err(e),
+            };
             link_event(
                 "connect",
                 &provider,
@@ -649,7 +673,7 @@ pub async fn run(
             return Ok(code);
         }
         CloudCmd::Test { target } => {
-            let r = spaces.cloud_test(target.target()).await?;
+            let r = spaces.cloud_test(target.target()?).await?;
             if json {
                 json_line(
                     out,
@@ -819,41 +843,7 @@ pub async fn run(
             let r = spaces
                 .cloud_sweep(provider.map(|p| p.to_ascii_lowercase()), !delete, all)
                 .await?;
-            if json {
-                json_line(
-                    out,
-                    serde_json::json!({
-                        "dry_run": r.dry_run,
-                        "resources": r.resources.iter().map(|i| {
-                            let mut v = resource_json(&i.resource);
-                            v["action"] = i.action.clone().into();
-                            v["reason"] = i.reason.clone().into();
-                            v
-                        }).collect::<Vec<_>>(),
-                    }),
-                );
-                return Ok(0);
-            }
-            if r.resources.is_empty() {
-                line(out, "Nothing to clean up.");
-            }
-            for i in &r.resources {
-                line(
-                    out,
-                    format!(
-                        "{:<8} {}  ({})",
-                        i.action,
-                        resource_line(&i.resource).trim_start(),
-                        i.reason
-                    ),
-                );
-            }
-            if r.dry_run && r.resources.iter().any(|i| i.action == "delete") {
-                line(out, "Dry run: add --delete to delete these.");
-            }
-            if r.resources.iter().any(|i| i.action == "failed") {
-                return Ok(1);
-            }
+            return Ok(print_sweep(out, &r, json));
         }
         CloudCmd::Plan(a) => {
             let p = spaces
@@ -1048,6 +1038,45 @@ pub async fn run(
         }
     }
     Ok(0)
+}
+
+/// Prints a sweep and returns its exit code, the same with `--json`: 1 when
+/// something it was to delete is still there (and may still cost money).
+fn print_sweep(out: &mut dyn Write, r: &cua_sdk::CloudSweepReport, json: bool) -> i32 {
+    let code = i32::from(r.resources.iter().any(|i| i.action == "failed"));
+    if json {
+        json_line(
+            out,
+            serde_json::json!({
+                "dry_run": r.dry_run,
+                "resources": r.resources.iter().map(|i| {
+                    let mut v = resource_json(&i.resource);
+                    v["action"] = i.action.clone().into();
+                    v["reason"] = i.reason.clone().into();
+                    v
+                }).collect::<Vec<_>>(),
+            }),
+        );
+        return code;
+    }
+    if r.resources.is_empty() {
+        line(out, "Nothing to clean up.");
+    }
+    for i in &r.resources {
+        line(
+            out,
+            format!(
+                "{:<8} {}  ({})",
+                i.action,
+                resource_line(&i.resource).trim_start(),
+                i.reason
+            ),
+        );
+    }
+    if r.dry_run && r.resources.iter().any(|i| i.action == "delete") {
+        line(out, "Dry run: add --delete to delete these.");
+    }
+    code
 }
 
 fn provider_line(p: &cua_sdk::CloudProvider) -> String {
@@ -1510,6 +1539,23 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// `--token-stdin` that cannot be read never turns into "no token", which
+    /// would use the cloud's own sign-in instead.
+    #[test]
+    fn a_token_that_cannot_be_read_is_an_error() {
+        let CloudCmd::Test { target } = parse(&["test", "modal", "--token-stdin"]) else {
+            panic!("not a test");
+        };
+        let read = |b: &[u8]| {
+            target
+                .target_with(|| crate::providers::secret_line(b))
+                .map(|t| t.token)
+        };
+        assert_eq!(read(b" tok\n").unwrap().as_deref(), Some("tok"));
+        assert!(read(b"\xff\xfe").is_err());
+        assert!(read(&vec![b'a'; 1 << 20]).is_err());
+    }
+
     #[derive(Parser)]
     struct T {
         #[command(subcommand)]
@@ -1546,6 +1592,44 @@ mod tests {
             "{l}"
         );
         assert_eq!(audit_json(&e)["actor"], "auto-sweep");
+    }
+
+    #[test]
+    fn a_missing_stdin_token_never_falls_back_to_another() {
+        let CloudCmd::Connect { target, .. } = parse(&["connect", "hetzner", "--token-stdin"])
+        else {
+            panic!("connect");
+        };
+        let token = |s: &str| target.target_with(|| Ok(s.into())).map(|t| t.token);
+        assert_eq!(token(" tok\n").unwrap().as_deref(), Some("tok"));
+        for empty in ["", " \n"] {
+            assert!(
+                matches!(token(empty), Err(CuaError::InvalidArgument(_))),
+                "{empty:?}"
+            );
+        }
+        let unreadable = target.target_with(|| Err(CuaError::Internal("stdin".into())));
+        assert!(unreadable.is_err());
+    }
+
+    #[test]
+    fn a_sweep_that_left_something_fails() {
+        let report = |actions: &[&str]| cua_sdk::CloudSweepReport {
+            dry_run: false,
+            resources: actions
+                .iter()
+                .map(|a| cua_sdk::CloudSweepItem {
+                    resource: Default::default(),
+                    action: a.to_string(),
+                    reason: String::new(),
+                })
+                .collect(),
+        };
+        for json in [false, true] {
+            let code = |r| print_sweep(&mut Vec::new(), &r, json);
+            assert_eq!(code(report(&["deleted", "keep"])), 0, "json: {json}");
+            assert_eq!(code(report(&["deleted", "failed"])), 1, "json: {json}");
+        }
     }
 
     #[test]
@@ -1785,7 +1869,7 @@ mod tests {
                 ttl_hours,
                 ..
             } => {
-                assert_eq!(target.target().provider, "aws");
+                assert_eq!(target.target().unwrap().provider, "aws");
                 assert_eq!(target.region.as_deref(), Some("us-west-2"));
                 assert!(make_default);
                 assert_eq!(ttl_hours, None);
@@ -1831,6 +1915,15 @@ mod tests {
             CloudCmd::Add { cloud: AddCloud::Aws(a) } if a.down && a.name.as_deref() == Some("aws-3")
         ));
         assert!(parse_err(&["add", "aws", "--list", "--down"]));
+        assert!(matches!(
+            parse(&["add", "aws", "--down", "--all", "-y"]),
+            CloudCmd::Add { cloud: AddCloud::Aws(a) } if a.down && a.all && a.yes && a.name.is_none()
+        ));
+        assert!(parse_err(&[
+            "add", "aws", "--down", "--all", "--name", "aws-3"
+        ]));
+        assert!(parse_err(&["add", "aws", "--all"]));
+        assert!(parse_err(&["add", "aws", "--yes"]));
         assert!(matches!(
             parse(&["disconnect", "AWS"]),
             CloudCmd::Disconnect { provider, delete: false } if provider == "AWS"
@@ -1878,13 +1971,13 @@ mod tests {
         match parse(&["connect", "hetzner"]) {
             CloudCmd::Connect { target, .. } => {
                 assert!(!target.token_stdin);
-                assert_eq!(target.target().token, None);
+                assert_eq!(target.target().unwrap().token, None);
             }
             other => panic!("{other:?}"),
         }
         assert!(matches!(
             parse(&["test", "MODAL", "--environment", "e"]),
-            CloudCmd::Test { target } if target.target().provider == "modal"
+            CloudCmd::Test { target } if target.target().unwrap().provider == "modal"
         ));
     }
 
@@ -1933,5 +2026,26 @@ mod tests {
         };
         assert_eq!(cost_table(&empty), vec!["Nothing ran since 2026-10-01."]);
         assert_eq!(cost_json(&r)["rows"][0]["key"], "research");
+    }
+
+    #[test]
+    fn a_token_that_did_not_arrive_never_falls_back_to_another_sign_in() {
+        let t = TargetArgs {
+            provider: "hetzner".into(),
+            token_stdin: true,
+            ..Default::default()
+        };
+        let e = t.target_with(|| Ok("\n".into())).unwrap_err();
+        assert!(e.to_string().contains("no API token on stdin"), "{e}");
+        let broken = || Err(CuaError::Internal("the pipe broke".into()));
+        let e = t.target_with(broken).unwrap_err();
+        assert!(e.to_string().contains("the pipe broke"), "{e}");
+        // Without the flag stdin is left alone.
+        let t = TargetArgs {
+            token_stdin: false,
+            ..t
+        };
+        let unread = || panic!("stdin was read without --token-stdin");
+        assert_eq!(t.target_with(unread).unwrap().token, None);
     }
 }

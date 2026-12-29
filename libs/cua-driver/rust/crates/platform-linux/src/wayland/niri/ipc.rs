@@ -4,7 +4,7 @@
 //! The niri IPC transport: socket attestation, requests and the serde subset of
 //! niri's replies.
 
-use super::super::compositor_peer::wayland_socket_with_timeout;
+use super::super::compositor_peer::{session, wayland_socket_with_timeout};
 use super::*;
 
 pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -25,9 +25,8 @@ fn socket_path(deadline: Instant) -> Option<PathBuf> {
 
     // A failed Wayland connection can be transient. Cache the lookup only
     // once we know the peer, so other desktops pay for one probe.
-    static DISCOVERED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    if let Some(path) = DISCOVERED.get() {
-        return path.clone();
+    if let Some(known) = session().niri_socket.clone() {
+        return known;
     }
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
     if !runtime.is_absolute() {
@@ -37,13 +36,11 @@ fn socket_path(deadline: Instant) -> Option<PathBuf> {
     let name = display.file_name()?.to_string_lossy();
     let socket = wayland_socket_with_timeout(Niri.remaining(deadline).ok()?).ok()?;
     let pid = peer_pid(socket.as_raw_fd()).ok()?;
-    DISCOVERED
-        .get_or_init(|| {
-            let path = runtime.join(format!("niri.{name}.{pid}.sock"));
-            let metadata = path.symlink_metadata().ok()?;
-            metadata.file_type().is_socket().then_some(path)
-        })
-        .clone()
+    let path = runtime.join(format!("niri.{name}.{pid}.sock"));
+    let found = path.symlink_metadata();
+    let is_socket = found.is_ok_and(|found| found.file_type().is_socket());
+    let path = is_socket.then_some(path);
+    session().niri_socket.get_or_insert(path).clone()
 }
 
 fn connect(deadline: Instant) -> Result<UnixStream> {
@@ -496,21 +493,22 @@ mod tests {
         if let Ok(expected) = std::env::var("CUA_TEST_NIRI_EXPECTED") {
             assert_eq!(is_session(), expected == "niri");
             if expected == "niri" {
-                let tools = crate::tools::build_registry();
+                let tools = crate::registry::build_registry();
                 let empty = tools.invoke("list_windows", json!({})).await;
                 assert_ne!(empty.is_error, Some(true), "{empty:?}");
                 assert_eq!(
                     empty.structured_content,
-                    Some(json!({"windows":[]})),
+                    Some(json!({"windows": [], "current_space_id": null})),
                     "{empty:?}"
                 );
                 let failed = tools.invoke("list_windows", json!({})).await;
                 assert_eq!(failed.is_error, Some(true), "{failed:?}");
-                assert!(failed.structured_content.is_none());
-                assert_eq!(
-                    serde_json::to_value(failed).unwrap()["content"][0]["text"],
-                    "niri window enumeration unavailable: niri refused Windows: unavailable"
-                );
+                let failed = serde_json::to_value(failed).unwrap();
+                assert_eq!(failed["structuredContent"]["code"], "operation_failed");
+                let said = failed["content"][0]["text"].as_str().unwrap();
+                let cause =
+                    "niri window enumeration unavailable: niri refused Windows: unavailable";
+                assert!(said.contains(cause), "{said}");
             }
             return;
         }
@@ -519,33 +517,16 @@ mod tests {
         let _display = UnixListener::bind(runtime.join("wayland-7")).unwrap();
         let _decoy = UnixListener::bind(runtime.join("niri.wayland-7.0.sock")).unwrap();
         let run = |expected: &str, explicit: Option<&str>, extra: &[(&str, &str)]| {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let test = "wayland::niri::ipc::tests::niri_socket_discovery_and_window_enumeration";
+            let mut child = crate::test_env::child(test, runtime);
             child
-                .args([
-                    "--exact",
-                    "wayland::niri::ipc::tests::niri_socket_discovery_and_window_enumeration",
-                ])
-                .env_clear()
-                .env("HOME", runtime)
                 .env("CUA_TEST_NIRI_EXPECTED", expected)
                 .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
-                .env("WAYLAND_DISPLAY", "wayland-7")
-                .env("XDG_RUNTIME_DIR", runtime);
-            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-                child.env("LD_LIBRARY_PATH", ld_library_path);
-            }
+                .env("WAYLAND_DISPLAY", "wayland-7");
             if let Some(name) = explicit {
                 child.env("NIRI_SOCKET", runtime.join(name));
             }
-            for (key, value) in extra {
-                child.env(key, value);
-            }
-            let result = child.output().unwrap();
-            assert!(result.status.success(), "{result:?}");
-            assert!(
-                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{result:?}"
-            );
+            crate::test_env::assert_passes(child.envs(extra.iter().copied()));
         };
         run("other", None, &[]);
         let ipc =

@@ -119,7 +119,9 @@ pub mod chrome {
         ("History", true),
         ("Preferences", false),
         ("Bookmarks", false),
-        ("Web Data", false),
+        // The browser's sign-in refresh tokens (which outlive its cookies),
+        // autofill and saved cards.
+        ("Web Data", true),
     ];
 
     /// Curated directories copied recursively for a full-profile transfer.
@@ -332,7 +334,8 @@ pub mod firefox {
         ("permissions.sqlite", false),
         ("webappsstore.sqlite", false),
         ("prefs.js", false),
-        ("sessionstore.jsonlz4", false),
+        // Session cookies and typed form data, next to the open tabs.
+        ("sessionstore.jsonlz4", true),
         ("extensions.json", false),
         ("addonStartup.json.lz4", false),
         ("extension-preferences.json", false),
@@ -345,7 +348,7 @@ pub mod firefox {
     /// Curated profile directories copied recursively.
     pub const PROFILE_DIRS: &[(&str, bool)] = &[
         ("storage", false),
-        ("sessionstore-backups", false),
+        ("sessionstore-backups", true),
         ("extensions", false),
         ("browser-extension-data", false),
     ];
@@ -454,6 +457,11 @@ pub mod electron {
         /// (macOS `~/Library/Application Support/<dir>`, Linux `~/.config/<dir>`,
         /// Windows `%APPDATA%/<dir>`).
         pub support_dir: &'static str,
+        /// The program that starts the app on Linux (`code` for Visual Studio
+        /// Code): often not its display name.
+        pub linux_program: &'static str,
+        /// The program that starts the app on Windows.
+        pub windows_program: &'static str,
         /// macOS login-Keychain services this app's session depends on. Usually the
         /// "<App> Safe Storage" key that decrypts its cookies; some apps (Unity Hub)
         /// ALSO keep the actual auth token in a separate service (e.g. "unity" /
@@ -485,6 +493,8 @@ pub mod electron {
         display: "Slack",
         app_ids: &["com.tinyspeck.slackmacgap", "slack", "Slack"],
         support_dir: "Slack",
+        linux_program: "slack",
+        windows_program: "Slack.exe",
         keychain_services: &["Slack Safe Storage"],
         extra: &["storage"],
         home_extra: &[],
@@ -496,6 +506,8 @@ pub mod electron {
         display: "Discord",
         app_ids: &["com.hnc.Discord", "discord", "Discord"],
         support_dir: "discord",
+        linux_program: "discord",
+        windows_program: "Discord.exe",
         // Discord names its Keychain item with a lowercase 'd'.
         keychain_services: &["discord Safe Storage"],
         extra: &[],
@@ -515,6 +527,8 @@ pub mod electron {
             "Visual Studio Code",
         ],
         support_dir: "Code",
+        linux_program: "code",
+        windows_program: "Code.exe",
         keychain_services: &["Code Safe Storage"],
         extra: &[],
         home_extra: &[],
@@ -526,6 +540,8 @@ pub mod electron {
         display: "Notion",
         app_ids: &["notion.id", "notion", "Notion"],
         support_dir: "Notion",
+        linux_program: "notion",
+        windows_program: "Notion.exe",
         keychain_services: &["Notion Safe Storage"],
         extra: &[],
         home_extra: &[],
@@ -548,6 +564,8 @@ pub mod electron {
         display: "Unity Hub",
         app_ids: &["com.unity3d.unityhub", "unityhub", "unity-hub", "Unity Hub"],
         support_dir: "UnityHub",
+        linux_program: "unityhub",
+        windows_program: "Unity Hub.exe",
         keychain_services: &["UnityHub Safe Storage", "unity"],
         extra: &[
             "accounts.db",
@@ -584,6 +602,20 @@ pub mod electron {
     /// The built-in Electron app with provider id `id`.
     pub fn app(id: &str) -> Option<ElectronApp> {
         APPS.iter().copied().find(|app| app.id == id)
+    }
+
+    /// The built-in Electron app shown as `display`.
+    fn app_shown_as(display: &str) -> Option<&'static ElectronApp> {
+        APPS.iter().find(|app| app.display == display)
+    }
+
+    /// The program that starts the app shown as `display` on Linux. An app not
+    /// in [`APPS`] is taken to be named like its program.
+    fn linux_program(display: &str) -> String {
+        app_shown_as(display).map_or_else(
+            || display.to_lowercase(),
+            |app| app.linux_program.to_string(),
+        )
     }
 
     /// Standard Chromium profile files that carry the logged-in session. The
@@ -658,7 +690,7 @@ pub mod electron {
     pub fn process_pattern(platform: Platform, display: &str) -> Option<String> {
         match platform {
             Platform::MacOS => Some(format!("{display}.app/Contents/MacOS/")),
-            Platform::Linux => Some(display.to_lowercase()),
+            Platform::Linux => Some(linux_program(display)),
             Platform::Windows => None,
         }
     }
@@ -668,8 +700,14 @@ pub mod electron {
     pub fn launch_spec_for(platform: Platform, display: &str) -> LaunchSpec {
         match platform {
             Platform::MacOS => plain_launch("open", vec!["-a".to_string(), display.to_string()]),
-            Platform::Linux => plain_launch(display.to_lowercase(), Vec::new()),
-            Platform::Windows => plain_launch(format!("{display}.exe"), Vec::new()),
+            Platform::Linux => plain_launch(linux_program(display), Vec::new()),
+            Platform::Windows => plain_launch(
+                app_shown_as(display).map_or_else(
+                    || format!("{display}.exe"),
+                    |app| app.windows_program.to_string(),
+                ),
+                Vec::new(),
+            ),
         }
     }
 }
@@ -830,21 +868,24 @@ pub mod claude_code {
 
     /// A launch spec that opens a terminal running `claude` on the guest
     /// desktop (`DISPLAY=:1`), preferring `xfce4-terminal` over `xterm`. The
-    /// launcher installs Claude Code on demand and runs under `--hold`, so a
-    /// failed install or launch stays visible instead of flashing shut.
+    /// launcher says how to install a missing Claude Code and runs under
+    /// `--hold`, so a failed launch stays visible instead of flashing shut.
+    ///
+    /// The launcher is passed to the terminal as an argument. It is never
+    /// written to a shared directory, where another account on the guest could
+    /// swap it before it runs.
     pub fn launch_terminal_spec() -> LaunchSpec {
-        let script = "cat > /tmp/cua-claude-launch.sh <<'EOS'\n\
-#!/bin/bash\n\
-export PATH=\"$HOME/.cua/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\n\
-if ! command -v claude >/dev/null 2>&1; then\n\
-  echo 'Claude Code is not installed in this sandbox. The sender installs it (pinned, verified) before teleport; or run: cua agent ensure <sandbox> claude-code'\n\
-  exec bash\n\
-fi\n\
-exec claude\n\
-EOS\n\
-chmod +x /tmp/cua-claude-launch.sh\n\
-xfce4-terminal --hold --title='Claude Code' -e /tmp/cua-claude-launch.sh \
-        || xterm -hold -title 'Claude Code' -e /tmp/cua-claude-launch.sh";
+        // No single quotes inside: the whole launcher is one quoted word.
+        let script = r#"launcher='
+export PATH="$HOME/.cua/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+if ! command -v claude >/dev/null 2>&1; then
+  echo "Claude Code is not installed in this sandbox. The sender installs it (pinned, verified) before teleport; or run: cua agent ensure <sandbox> claude-code"
+  exec bash
+fi
+exec claude
+'
+xfce4-terminal --hold --title="Claude Code" -x bash -c "$launcher" \
+  || xterm -hold -title "Claude Code" -e bash -c "$launcher""#;
         LaunchSpec {
             program: "bash".to_string(),
             args: vec!["-lc".to_string(), script.to_string()],
@@ -1066,6 +1107,30 @@ mod tests {
         assert_eq!(hub.macos_app(), "/Applications/Unity Hub.app");
     }
 
+    /// Two apps are not started by the name they are shown under.
+    #[test]
+    fn every_electron_app_is_started_by_its_own_program() {
+        let program = |platform, app: &electron::ElectronApp| {
+            electron::launch_spec_for(platform, app.display).program
+        };
+        let got: Vec<_> = electron::APPS
+            .iter()
+            .map(|a| (program(Platform::Linux, a), program(Platform::Windows, a)))
+            .collect();
+        let want = [
+            ("slack", "Slack.exe"),
+            ("discord", "Discord.exe"),
+            ("code", "Code.exe"),
+            ("notion", "Notion.exe"),
+            ("unityhub", "Unity Hub.exe"),
+        ];
+        assert_eq!(got, want.map(|(l, w)| (l.to_string(), w.to_string())));
+        assert_eq!(
+            electron::process_pattern(Platform::Linux, "Unity Hub").as_deref(),
+            Some("unityhub")
+        );
+    }
+
     #[test]
     fn steam_whatsapp_and_claude_remaps() {
         assert_eq!(
@@ -1095,5 +1160,14 @@ mod tests {
             claude_code::launch_terminal_spec().env,
             [("DISPLAY".to_string(), ":1".to_string())]
         );
+        // The launcher is an argument, never a file in a shared directory.
+        let spec = claude_code::launch_terminal_spec();
+        assert_eq!((spec.program.as_str(), spec.args.len()), ("bash", 2));
+        let script = &spec.args[1];
+        for shared in ["/tmp", "cat >", "chmod"] {
+            assert!(!script.contains(shared), "{shared} in {script}");
+        }
+        assert_eq!(script.matches('\'').count(), 2, "one quoted launcher");
+        assert_eq!(script.matches("bash -c \"$launcher\"").count(), 2);
     }
 }

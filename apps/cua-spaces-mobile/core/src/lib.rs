@@ -133,7 +133,7 @@ mod tests {
         assert!(err.is_null());
         let text = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_string();
         unsafe { cua_core_free(out) };
-        assert!(text.contains("Reaching 1 machine"), "{text}");
+        assert!(text.contains("Reaching 1 computer"), "{text}");
     }
 
     #[test]

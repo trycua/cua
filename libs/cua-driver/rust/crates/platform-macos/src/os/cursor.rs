@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Session-owned agent cursor controls.
+
+use super::State;
+use crate::ax::{
+    bindings::{element_screen_rect, finite_screen_center, AXUIElementRef},
+    snapshot::RetainedElement,
+};
+use cursor_overlay::{OverlayCommand, OVERLAY};
+
+/// Resolve the cursor identity from the current session. The removed
+/// `cursor_id` alias is intentionally not accepted by the new contract.
+pub(crate) fn resolve_cursor_key(call: &cua_driver_core::command::Call) -> String {
+    call.cursor_key(cua_driver_contract::Platform::Macos)
+}
+
+async fn element_rect(element: &RetainedElement) -> Option<[f64; 4]> {
+    let retained = element.clone();
+    cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
+        element_screen_rect(retained.as_ptr() as AXUIElementRef)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(super) async fn position_element_cursor(
+    state: &State,
+    call: &cua_driver_core::command::Call,
+    window_id: u32,
+    element: &RetainedElement,
+) {
+    let key = resolve_cursor_key(call);
+    if !cursor_overlay::draws_cursor(&key) {
+        return;
+    }
+    let frame = element_rect(element).await;
+    let Some((x, y)) = frame.and_then(finite_screen_center) else {
+        return;
+    };
+    OVERLAY.send(&key, OverlayCommand::PinAbove(window_id.into()));
+    state.cursor_registry.aim(&key, x, y);
+}
+
+/// Place and reveal a named session's cursor before keyboard input: at the element's centre, else
+/// where it was, else at the window's centre. Never affects the input.
+pub(crate) async fn position_keyboard_cursor(
+    state: &State,
+    call: &cua_driver_core::command::Call,
+    window_id: Option<u32>,
+    element: Option<&RetainedElement>,
+) {
+    position_keyboard_cursor_with_bounds(state, call, window_id, element, None).await;
+}
+
+/// Like [`position_keyboard_cursor`], with bounds that are already known.
+pub(crate) async fn position_keyboard_cursor_with_bounds(
+    state: &State,
+    call: &cua_driver_core::command::Call,
+    window_id: Option<u32>,
+    element: Option<&RetainedElement>,
+    known_bounds: Option<crate::windows::WindowBounds>,
+) {
+    let Some(cursor_key) = call.named_cursor() else {
+        return;
+    };
+    let explicit = match element {
+        Some(element) => element_rect(element).await.and_then(finite_screen_center),
+        None => None,
+    };
+    let remembered = state.cursor_registry.position(cursor_key);
+    let (window_center, pointer) =
+        if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
+            let bounds_center = |bounds: crate::windows::WindowBounds| {
+                (bounds.width > 0.0 && bounds.height > 0.0).then_some((
+                    bounds.x + bounds.width / 2.0,
+                    bounds.y + bounds.height / 2.0,
+                ))
+            };
+            if let Some(center) = known_bounds.and_then(bounds_center) {
+                (Some(center), None)
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let center = window_id
+                        .and_then(crate::windows::window_bounds_by_id)
+                        .and_then(bounds_center);
+                    let pointer = center.is_none().then(pointer_location).flatten();
+                    (center, pointer)
+                })
+                .await
+                .unwrap_or((None, None))
+            }
+        } else {
+            (None, None)
+        };
+    let Some((x, y)) =
+        cursor_overlay::keyboard_cursor_target(explicit, remembered, window_center, pointer)
+    else {
+        return;
+    };
+    if let Some(wid) = window_id {
+        OVERLAY.send(cursor_key, OverlayCommand::PinAbove(u64::from(wid)));
+    }
+    state.cursor_registry.aim(cursor_key, x, y);
+}
+
+/// Place a named session's cursor before desktop-scope keys: at the frontmost app's focused window.
+pub(crate) async fn position_desktop_keyboard_cursor(
+    state: &State,
+    call: &cua_driver_core::command::Call,
+) {
+    if call.named_cursor().is_none() {
+        return;
+    }
+    let window_id = tokio::task::spawn_blocking(|| {
+        let pid = crate::apps::frontmost_pid()?;
+        crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root)
+    })
+    .await
+    .ok()
+    .flatten();
+    position_keyboard_cursor(state, call, window_id, None).await;
+}
+
+/// Current hardware pointer location in global display points.
+pub(crate) fn pointer_location() -> Option<(f64, f64)> {
+    use core_graphics::event::CGEvent;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;
+    let location = CGEvent::new(source).ok()?.location();
+    Some((location.x, location.y))
+}
+
+pub(super) fn controls(state: &State) -> cursor_overlay::tools::SessionCursors {
+    cursor_overlay::tools::SessionCursors {
+        disabled: state.cursor_overlay_unavailable_reason,
+        platform: cua_driver_contract::Platform::Macos,
+        registry: state.cursor_registry.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn get_agent_cursor_state_refuses_human_origin_sessions() {
+        use crate::os::State;
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+        use cua_driver_core::wire::Operation;
+
+        let state = std::sync::Arc::new(State::new(true, true, None));
+        let session = "macos-cursor-state-human-origin";
+        set_input_origin(session, InputOrigin::Human);
+        let query = state
+            .tool(Operation::CursorState)
+            .invoke(json!({"session":session}))
+            .await;
+        let enable = state
+            .tool(Operation::SetCursor)
+            .invoke(json!({"session":session,"enabled":true}))
+            .await;
+        forget_input_origin(session);
+
+        assert_eq!(query.is_error, Some(true));
+        let refusal = query.structured_content.as_ref().unwrap();
+        assert_eq!(refusal["code"], "facility_unavailable");
+        assert_eq!(refusal["reason"], "suppressed_for_session");
+        assert_eq!(query.structured_content, enable.structured_content);
+        assert!(state.cursor_registry.get(session).is_none());
+    }
+}

@@ -435,6 +435,64 @@ describe("clipboard sync hardening", () => {
     expect(errors).toEqual(["clipboard: denied"]);
   });
 
+  it("moves nothing after stop: not an answer on its way, nor an open offer", async () => {
+    vi.useFakeTimers();
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const late = deferred<{ generation: bigint; content: { text?: string } }>();
+      const getClipboard = vi.fn()
+        .mockResolvedValueOnce({ generation: 1n, content: { text: "before" } })
+        .mockReturnValueOnce(late.promise);
+      const following = new ClipboardSync({ api: { computer: { getClipboard } } as unknown as Api, mode: "on" });
+      following.start();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(getClipboard).toHaveBeenCalledTimes(2);
+      following.stop();
+      late.resolve({ generation: 2n, content: { text: "guest" } });
+      await flushMicrotasks();
+      expect(writeText).not.toHaveBeenCalled();
+
+      const setClipboard = vi.fn().mockResolvedValue({ generation: 1n });
+      const offers: ClipboardOffer[] = [];
+      const onOfferCleared = vi.fn();
+      const asking = new ClipboardSync({
+        api: { computer: { setClipboard, getClipboard: vi.fn() } } as unknown as Api,
+        mode: "ask",
+        isViewing: () => true,
+        onPrompt: (offer) => offers.push(offer),
+        onOfferCleared,
+      });
+      await asking.fromPasteEvent(makePasteEvent("secret"));
+      asking.stop();
+      expect(onOfferCleared).toHaveBeenCalledTimes(1);
+      await expect(offers[0]!.answer("once")).resolves.toBe(false);
+      expect(setClipboard).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      if (origClipboard) Object.defineProperty(navigator, "clipboard", origClipboard);
+      else delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
+
+  it("does not paste stale guest content for an image that is too large to send", async () => {
+    const setClipboard = vi.fn().mockResolvedValue({ generation: 1n });
+    const errors: string[] = [];
+    const sync = new ClipboardSync({
+      api: { computer: { setClipboard, getClipboard: vi.fn() } } as unknown as Api,
+      mode: "on",
+      onError: (message) => errors.push(message),
+    });
+    const large = new Uint8Array(16 * 1024 * 1024 + 1);
+    await expect(sync.fromPasteEvent(makePasteEvent("", large))).resolves.toBe(false);
+    expect(setClipboard).not.toHaveBeenCalled();
+    // Its text still goes.
+    await expect(sync.fromPasteEvent(makePasteEvent("caption", large))).resolves.toBe(true);
+    expect(setClipboard).toHaveBeenCalledTimes(1);
+    expect(errors).toEqual(Array(2).fill("clipboard image over 16 MiB was not sent"));
+  });
+
   it("enforces clipboard=off, isViewing=false, and clipboard=ask gating in fromPasteEvent", async () => {
     const setClipboard = vi.fn().mockResolvedValue({ generation: 1n });
     const prompts: ClipboardOffer[] = [];

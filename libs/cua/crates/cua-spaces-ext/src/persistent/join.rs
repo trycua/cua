@@ -619,6 +619,7 @@ impl Persistent {
                 env: Default::default(),
                 created_ms: now,
                 paused: false,
+                pausing: false,
                 space_state: Default::default(),
                 recreate: None,
                 run_id: None,
@@ -628,6 +629,7 @@ impl Persistent {
                 saved_ms: 0,
                 last_error: None,
                 home_offline: false,
+                home_route: None,
                 notified_error: None,
                 sessions: 1,
                 policy: super::Policy {
@@ -804,10 +806,7 @@ impl Persistent {
     /// Forgets an external member's record (its key stops at once).
     fn drop_external(&self, rec: &AgentRecord) -> Result<()> {
         let _ = self.fail_open_tasks(rec, &format!("{} was removed", rec.name));
-        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-            all.retain(|a| a.name != rec.name)
-        })?;
-        Ok(())
+        self.forget_record(rec)
     }
 
     /// A `member_removed` note for `rec`, removed by `by`.
@@ -876,6 +875,19 @@ impl Persistent {
             removed.push(r.name);
         }
         Ok(json!({"removed": removed}))
+    }
+
+    /// This machine's owner was `prev` and is `next`. When another account
+    /// signed in (or `prev` signed out), what `prev` let in ends with it: the
+    /// agents it connected are removed and the admins of its teams are admins
+    /// here no longer (the next account's are read on their own). The same
+    /// account under a new name keeps everything. Returns the removed handles.
+    pub async fn owner_changed(&self, prev: &Author, next: &Author) -> Result<Vec<String>> {
+        if prev.id == next.id || prev.id == Author::owner().id {
+            return Ok(vec![]);
+        }
+        self.set_team_admins(Default::default());
+        self.drop_members_of(prev).await
     }
 
     /// Removes every connected member `account` owns (it signed out of

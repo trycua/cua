@@ -96,11 +96,10 @@ It erases:
 - the account's machines (record, live tunnel, team entries, mesh nodes), and
   its id and `email`s from other people's allowlists and viewers;
 - live streams and outstanding tickets (cut; the tickets stay refused for their
-  lifetime by a hash of the id, never the id). The mesh refuses the account
-  while the erasure runs, and account tokens issued before it afterwards;
+  lifetime by a hash of the id, never the id);
 - its devices (deleted, not revoked), device sessions, and its whole audit
   chain (other accounts' chains are separate and still verify), its phones' push
-  registrations and alert preferences, pairing codes;
+  registrations and alert preferences, pairing codes, public TCP shares;
 - teams: it leaves every team, a team it solely owns is deleted, a team it owns
   with other members passes to the longest-standing admin (else member),
   invites addressed to its emails or created by it are revoked, and its name
@@ -108,6 +107,14 @@ It erases:
 - who-reached-what rows (`grants`), usage and queued analytics events, the
   cached plan and its snapshot, cached team-access answers, mesh pairings and
   the account's pool (memory and `<state>.pool/<hash>/`).
+
+The account is locked out while the erasure runs: its tokens, computers, pairing
+codes, tickets and share sessions are refused (`401`, or `403` for a ticket) on
+every route, and requests it had in progress are ended before anything is
+erased, so none of them writes afterwards. Account tokens issued before the
+erasure finished, or that do not say when they were issued, stay refused.
+Someone who signs up again with the same id gets in with a new token. This does
+not depend on device enrollment.
 
 Idempotent: a repeat, or an unknown account, answers the same 200 with zero
 counts. Resumable: a failed write answers `500` with `"complete": false` and a
@@ -117,7 +124,7 @@ account under (`relay_` and 16 hex of SHA-256 of the id), so the caller can
 delete that person in PostHog. The relay logs the account by a short hash only.
 
 ```json
-{"machines":1,"shares_removed":1,"devices":1,"pairing_codes":1,"sessions_cut":2,
+{"machines":1,"shares_removed":1,"devices":1,"pairing_codes":1,"tcp_shares":0,"sessions_cut":2,
  "mesh_nodes":2,"push":true,"usage":true,"plan_cache":false,"pool":true,"teams":4,"grants":3,
  "posthog_distinct_id":"relay_0123456789abcdef","complete":true}
 ```

@@ -38,6 +38,44 @@ fn codec_type(codec: VideoCodec) -> Result<u32> {
     }
 }
 
+/// A pixel buffer locked for CPU access, unlocked on drop. Its memory may
+/// only be touched while it is locked.
+struct LockedPixels {
+    buffer: *mut c_void,
+    flags: u64,
+}
+
+impl LockedPixels {
+    /// Locks `buffer` (a valid `CVPixelBufferRef` that outlives the lock), or
+    /// returns the CoreVideo status.
+    fn new(buffer: *mut c_void, flags: u64) -> std::result::Result<Self, i32> {
+        match unsafe { CVPixelBufferLockBaseAddress(buffer, flags) } {
+            0 => Ok(Self { buffer, flags }),
+            status => Err(status),
+        }
+    }
+}
+
+impl Drop for LockedPixels {
+    fn drop(&mut self) {
+        unsafe { CVPixelBufferUnlockBaseAddress(self.buffer, self.flags) };
+    }
+}
+
+fn lock_for_writing(buffer: *mut c_void) -> Result<LockedPixels> {
+    LockedPixels::new(buffer, 0).map_err(|status| {
+        CodecError::backend(BACKEND, format!("locking a pixel buffer returned {status}"))
+    })
+}
+
+/// The base address of a locked plane.
+fn mapped(base: *mut c_void) -> Result<*mut u8> {
+    if base.is_null() {
+        return Err(CodecError::backend(BACKEND, "a pixel buffer has no memory"));
+    }
+    Ok(base.cast())
+}
+
 struct PendingFrame {
     pts_us: u64,
     started: Instant,
@@ -300,6 +338,8 @@ impl VtEncoder {
         Ok(self.epoch.restart())
     }
 
+    /// The frame as a pixel buffer. The copies below rely on
+    /// [`VideoFrame::validate`] having passed.
     fn pixel_buffer_for(&self, frame: &VideoFrame<'_>) -> Result<CfOwned> {
         let (w, h) = (frame.width as usize, frame.height as usize);
         match frame.data {
@@ -331,14 +371,9 @@ impl VtEncoder {
                     ));
                 }
                 let owned = CfOwned(pb);
-                if data.len() < stride * (h - 1) + w * 4 {
-                    return Err(CodecError::InvalidArgument(
-                        "BGRA buffer smaller than its geometry".into(),
-                    ));
-                }
+                let locked = lock_for_writing(pb)?;
                 unsafe {
-                    CVPixelBufferLockBaseAddress(pb, 0);
-                    let base = CVPixelBufferGetBaseAddress(pb).cast::<u8>();
+                    let base = mapped(CVPixelBufferGetBaseAddress(pb))?;
                     let dst_stride = CVPixelBufferGetBytesPerRow(pb);
                     for row in 0..h {
                         std::ptr::copy_nonoverlapping(
@@ -347,8 +382,8 @@ impl VtEncoder {
                             w * 4,
                         );
                     }
-                    CVPixelBufferUnlockBaseAddress(pb, 0);
                 }
+                drop(locked);
                 Ok(owned)
             }
             FrameData::Nv12 { .. } | FrameData::I420 { .. } => {
@@ -400,13 +435,13 @@ impl VtEncoder {
                     ));
                 }
                 let owned = CfOwned(pb);
+                let locked = lock_for_writing(pb)?;
                 unsafe {
-                    CVPixelBufferLockBaseAddress(pb, 0);
                     for (plane, src, src_stride, rows, row_bytes) in [
                         (0usize, y, y_stride, h, w),
                         (1usize, uv, uv_stride, h.div_ceil(2), w.div_ceil(2) * 2),
                     ] {
-                        let base = CVPixelBufferGetBaseAddressOfPlane(pb, plane).cast::<u8>();
+                        let base = mapped(CVPixelBufferGetBaseAddressOfPlane(pb, plane))?;
                         let dst_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane);
                         for row in 0..rows {
                             std::ptr::copy_nonoverlapping(
@@ -416,8 +451,8 @@ impl VtEncoder {
                             );
                         }
                     }
-                    CVPixelBufferUnlockBaseAddress(pb, 0);
                 }
+                drop(locked);
                 Ok(owned)
             }
             FrameData::DmaBuf(_) => Err(CodecError::Unsupported(
@@ -469,6 +504,7 @@ impl VideoEncoder for VtEncoder {
     }
 
     fn encode(&mut self, frame: &VideoFrame<'_>) -> Result<Vec<AccessUnit>> {
+        frame.validate()?;
         if frame.width != self.config.width || frame.height != self.config.height {
             let mut next = self.config.clone();
             next.width = frame.width;
@@ -476,8 +512,7 @@ impl VideoEncoder for VtEncoder {
             self.restart(&next)?;
         }
         let pixel_buffer = self.pixel_buffer_for(frame)?;
-        let force = std::mem::take(&mut self.epoch.force_keyframe);
-        let props = force.then(|| unsafe {
+        let props = self.epoch.force_keyframe.then(|| unsafe {
             cf_dict(&[(kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue)])
         });
         let pending = Box::into_raw(Box::new(PendingFrame {
@@ -500,7 +535,6 @@ impl VideoEncoder for VtEncoder {
         };
         if status != 0 {
             unsafe { drop(Box::from_raw(pending)) };
-            self.epoch.force_keyframe |= force;
             return Err(CodecError::backend(
                 BACKEND,
                 format!("VTCompressionSessionEncodeFrame returned {status}"),
@@ -523,7 +557,7 @@ impl VideoEncoder for VtEncoder {
         }
         let units = std::mem::take(&mut out.units);
         drop(out);
-        Ok(units
+        let units: Vec<AccessUnit> = units
             .into_iter()
             .map(|(pts_us, started, data, keyframe)| AccessUnit {
                 data,
@@ -537,7 +571,9 @@ impl VideoEncoder for VtEncoder {
                     .unwrap_or(u32::MAX),
                 backend: BACKEND,
             })
-            .collect())
+            .collect();
+        self.epoch.emitted(&units);
+        Ok(units)
     }
 }
 
@@ -871,6 +907,11 @@ impl VideoDecoder for VtDecoder {
             ));
         }
         let sample = CfOwned(sample);
+        // What an earlier call that failed left behind is not this frame's.
+        *self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = DecodeOutput::default();
         let mut info = 0u32;
         let status = unsafe {
             VTDecompressionSessionDecodeFrame(
@@ -934,8 +975,14 @@ unsafe extern "C" fn decompression_output(
     if image.is_null() {
         return;
     }
+    let locked = match LockedPixels::new(image, kCVPixelBufferLock_ReadOnly) {
+        Ok(locked) => locked,
+        Err(status) => {
+            out.error = Some(status);
+            return;
+        }
+    };
     unsafe {
-        CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
         let w = CVPixelBufferGetWidth(image);
         let h = CVPixelBufferGetHeight(image);
         let y_ptr = CVPixelBufferGetBaseAddressOfPlane(image, 0).cast::<u8>();
@@ -955,8 +1002,8 @@ unsafe extern "C" fn decompression_output(
                 pts_us: 0,
             });
         }
-        CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
     }
+    drop(locked);
 }
 
 /// Real test encode used by the probe. Returns whether the session used the
@@ -986,4 +1033,24 @@ pub fn hardware_decode_supported(codec: VideoCodec) -> bool {
         VideoCodec::Av1 => u32::from_be_bytes(*b"av01"),
     };
     unsafe { VTIsHardwareDecodeSupported(ty) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_does_not_answer_for_an_earlier_failure() {
+        let cfg = EncoderConfig::new(VideoCodec::H264, 320, 240, 30).with_bitrate_kbps(500);
+        let Ok(mut enc) = VtEncoder::new(&cfg) else {
+            eprintln!("skipped: no VideoToolbox encoder here");
+            return;
+        };
+        let pixels = vec![0x80u8; 320 * 240 * 4];
+        let units = enc.encode(&VideoFrame::bgra(320, 240, 0, &pixels)).unwrap();
+        let mut dec = VtDecoder::new(VideoCodec::H264).unwrap();
+        dec.output.lock().unwrap().error = Some(-12909);
+        let frame = dec.decode(&units[0].data, 7).unwrap().expect("a picture");
+        assert_eq!((frame.width, frame.height, frame.pts_us), (320, 240, 7));
+    }
 }

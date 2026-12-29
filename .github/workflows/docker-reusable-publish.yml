@@ -5,11 +5,11 @@ on:
   workflow_call:
     inputs:
       image_name:
-        description: "Name of the Docker image (e.g. cua-ubuntu, cua-xfce)"
+        description: "Name of the Docker image (e.g. cua-qemu-linux)"
         required: true
         type: string
       context_dir:
-        description: "Directory containing the Dockerfile relative to workspace root (e.g. libs/kasm, libs/xfce)"
+        description: "Directory containing the Dockerfile relative to workspace root (e.g. libs/qemu-docker/linux)"
         required: true
         type: string
       dockerfile_path:
@@ -18,7 +18,7 @@ on:
         type: string
         default: "Dockerfile"
       tag_prefix:
-        description: "Prefix for semantic version tags (e.g. docker-kasm-v, docker-xfce-v)"
+        description: "Prefix for semantic version tags (e.g. docker-qemu-linux-v)"
         required: true
         type: string
       docker_hub_org:
@@ -57,7 +57,7 @@ jobs:
           df -h /
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Prepare platform tag
         id: platform
@@ -99,7 +99,6 @@ jobs:
       - name: Build & push digest (main)
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'trycua/cua'
         id: build-main
-        continue-on-error: true
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: ./${{ inputs.context_dir }}
@@ -127,7 +126,6 @@ jobs:
       - name: Build & push digest (semver)
         if: startsWith(github.ref, format('refs/tags/{0}', inputs.tag_prefix)) && github.repository == 'trycua/cua'
         id: build-semver
-        continue-on-error: true
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: ./${{ inputs.context_dir }}
@@ -159,7 +157,7 @@ jobs:
 
       - name: Upload digest artifact (unique per platform)
         if: steps.export-digest.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: digests-${{ steps.platform.outputs.tag }}
           path: /tmp/digests/*.txt
@@ -169,8 +167,9 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - build-and-push
-    # Skip on PRs and off trycua/cua; run on push/tag even if some builds failed.
-    if: github.event_name != 'pull_request' && github.repository == 'trycua/cua' && (success() || failure())
+    # Skip on PRs and off trycua/cua. Every platform must build: a manifest made
+    # from the ones that did would drop a platform from the published tags.
+    if: github.event_name != 'pull_request' && github.repository == 'trycua/cua'
 
     steps:
       - name: Set up Docker Buildx
@@ -202,7 +201,7 @@ jobs:
             type=raw,value=latest
 
       - name: Download all digest artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: digests-*
           path: /tmp/digests
@@ -226,8 +225,11 @@ jobs:
           done
 
       - name: Create & push multi-arch manifest
+        env:
+          INPUT_DOCKER_HUB_ORG: ${{ inputs.docker_hub_org }}
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
         run: |
-          IMAGE="${{ inputs.docker_hub_org }}/${{ inputs.image_name }}"
+          IMAGE="${INPUT_DOCKER_HUB_ORG}/${INPUT_IMAGE_NAME}"
 
           DIGEST_ARGS=""
           for f in $(find /tmp/digests -type f -name "*.txt"); do
@@ -245,8 +247,11 @@ jobs:
           done
 
       - name: Inspect pushed manifests
+        env:
+          INPUT_DOCKER_HUB_ORG: ${{ inputs.docker_hub_org }}
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
         run: |
-          IMAGE="${{ inputs.docker_hub_org }}/${{ inputs.image_name }}"
+          IMAGE="${INPUT_DOCKER_HUB_ORG}/${INPUT_IMAGE_NAME}"
           echo "Inspecting manifests:"
 
           echo "${DOCKER_METADATA_OUTPUT_JSON}" | jq -r '.tags[]' | while read FULL_TAG; do

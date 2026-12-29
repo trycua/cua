@@ -214,8 +214,26 @@ fn wait_signals(fd: libc::c_int, timeout: Option<Duration>) -> Vec<libc::c_int> 
     out
 }
 
+/// Logs to standard error, or not at all. PID 1 must outlive its log: whoever
+/// reads it may be gone (a write fails, and `eprintln!` would panic) or have
+/// stopped reading (a write blocks, and no signal would be forwarded and no
+/// child reaped until it goes on).
 fn say(msg: impl std::fmt::Display) {
-    eprintln!("cua-spacesd supervise: {msg}");
+    let mut line = format!("cua-spacesd supervise: {msg}").into_bytes();
+    // A pipe that polls writable takes this much without blocking.
+    line.truncate(libc::PIPE_BUF - 1);
+    line.push(b'\n');
+    let mut stderr = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, and a buffer that outlives the write.
+    unsafe {
+        if libc::poll(&mut stderr, 1, 0) > 0 {
+            let _ = libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+        }
+    }
 }
 
 /// The exit code a wait status stands for (`128 + n` for a signal).
@@ -229,16 +247,34 @@ pub fn decode_status(status: libc::c_int) -> i32 {
     }
 }
 
+/// Whether a standard stream of this kind is given to the command's user: a
+/// pipe, socket, file or terminal belongs to the command, while any other
+/// device is the whole Space's. Whoever owns `/dev/null` can close it to
+/// everybody else, root's services included.
+fn is_handed_over(mode: libc::mode_t, terminal: bool) -> bool {
+    match mode & libc::S_IFMT {
+        libc::S_IFCHR => terminal,
+        libc::S_IFBLK => false,
+        _ => true,
+    }
+}
+
 /// Drops to `id` between fork and exec: supplementary groups, gid, uid.
 ///
 /// The standard streams are handed to the user first, as a container
 /// runtime does for a command that runs as a user: images log to
 /// `/dev/stdout` and `/dev/stderr` (nginx, for one), which the user could
-/// not open while the pipes behind them belong to root.
+/// not open while the pipes behind them belong to root. A device such as
+/// `/dev/null` is not theirs alone (see [`is_handed_over`]).
 fn drop_to(id: &user::Identity, name: Option<&CString>) -> io::Result<()> {
     unsafe {
         for fd in 0..3 {
-            libc::fchown(fd, id.uid as _, id.gid as _);
+            let mut stat: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut stat) == 0
+                && is_handed_over(stat.st_mode, libc::isatty(fd) == 1)
+            {
+                libc::fchown(fd, id.uid as _, id.gid as _);
+            }
         }
         let ok = match name {
             Some(n) => libc::initgroups(n.as_ptr(), id.gid as _) == 0,
@@ -270,7 +306,10 @@ fn spawn_workload(w: &Workload) -> io::Result<u32> {
             if let Some(h) = &id.home {
                 cmd.env("HOME", h);
             }
-            let name = id.name.as_ref().and_then(|n| CString::new(n.as_str()).ok());
+            let name = id
+                .groups_of
+                .as_ref()
+                .and_then(|n| CString::new(n.as_str()).ok());
             unsafe {
                 cmd.pre_exec(move || drop_to(&id, name.as_ref()));
             }
@@ -489,6 +528,18 @@ mod tests {
     fn the_server_restart_backoff_grows_to_five_seconds() {
         let ms: Vec<u128> = (1..=7).map(|n| backoff(n).as_millis()).collect();
         assert_eq!(ms, [250, 500, 1000, 2000, 4000, 5000, 5000]);
+    }
+
+    #[test]
+    fn shared_devices_are_not_handed_to_the_commands_user() {
+        use std::os::unix::fs::MetadataExt;
+        let null = std::fs::metadata("/dev/null").unwrap().mode() as libc::mode_t;
+        assert!(!is_handed_over(null, false));
+        assert!(!is_handed_over(libc::S_IFBLK | 0o600, false));
+        assert!(is_handed_over(libc::S_IFCHR | 0o620, true), "a terminal");
+        for kind in [libc::S_IFIFO, libc::S_IFSOCK, libc::S_IFREG] {
+            assert!(is_handed_over(kind | 0o600, false));
+        }
     }
 
     #[test]

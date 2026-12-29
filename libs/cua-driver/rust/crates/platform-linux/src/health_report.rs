@@ -312,7 +312,7 @@ fn wayland_x11_fallback_entry(root: X11RootRead) -> Option<CheckEntry> {
             NAME_SCREEN_CAPTURE_CAPABILITY,
             format!(
                 "{NO_ROUTE}; each frame has {}.",
-                crate::capture_action_frame::X11_WINDOWS_ONLY_NOTE
+                cua_driver_core::wire::X11_WINDOWS_ONLY
             ),
         )),
         X11RootRead::Unreachable => None,
@@ -870,7 +870,7 @@ fn arch_label() -> &'static str {
 mod tests {
     use super::*;
     use cua_driver_core::health_report::{CheckStatus, HealthReportTool};
-    use cua_driver_core::tool::Tool;
+
     use std::sync::Arc;
 
     fn kwin_message(entry: KwinEntry) -> String {

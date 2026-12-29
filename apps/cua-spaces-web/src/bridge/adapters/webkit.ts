@@ -75,7 +75,7 @@ import { webkitKeyvaultSetupOps } from "../ops/keyvault-setup";
 import { webkitSettingsOps } from "../ops/settings";
 import { startupFromHost, webkitStartupOps } from "../ops/startup";
 import { webkitTelemetryNoticeOps } from "../ops/telemetry";
-import { unsupportedStreamOps, type StreamTicket } from "../ops/stream";
+import { unsupportedStreamOps, type PasteClipboardResult, type StreamTicket } from "../ops/stream";
 import type { RelayUsage } from "../ops/relay-usage";
 import type { DefaultSpace, SpacesSettings } from "../ops/spaces-settings";
 import type { RiskyRequest } from "../ops/nudges";
@@ -617,7 +617,10 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
   const page: Pick<SettingsValues, "theme" | "hotkey"> = { theme: DEFAULT_SETTINGS.theme, hotkey: DEFAULT_SETTINGS.hotkey };
 
   /** `wait`: how long to wait for the answer (ms), null for as long as it
-   * takes (a create answers when the Space is ready). */
+   * takes: a create answers when the Space is ready, and a call that asks a
+   * person (Touch ID, a password, a file, an approval in the browser) when
+   * they answered. Giving up on one shows a failure while its prompt is still
+   * up, and loses the answer. */
   function request<T>(method: HostMethod, args: Record<string, unknown> = {}, wait: number | null = timeoutMs): Promise<T> {
     const message: WebkitRequest = { id: `${prefix}-${++seq}`, method, args };
     return new Promise<T>((resolve, reject) => {
@@ -800,19 +803,21 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     "keyvault.overview": async () => toKeyvaultOverview(await request<WkKeyvault>("keyvault.get")),
     "keyvault.unlock": async ({ passphrase }) => {
       if (passphrase) throw new HostError("Cua Spaces asks for the passphrase in its own prompt", "native_only");
-      await request("keyvault.unlockVault");
+      await request("keyvault.unlockVault", {}, null);
       return null;
     },
     "keyvault.setUnattended": async ({ itemIds, unattended }) => {
-      const k = await request<WkKeyvault>(unattended ? "keyvault.unlock" : "keyvault.lock", { ids: itemIds });
+      const k = unattended
+        ? await request<WkKeyvault>("keyvault.unlock", { ids: itemIds }, null)
+        : await request<WkKeyvault>("keyvault.lock", { ids: itemIds });
       const wanted = new Set(itemIds);
       return toKeyvaultOverview(k).items.filter((i) => wanted.has(i.id));
     },
     "keyvault.setDisabled": async ({ disabled }) => {
-      await request("keyvault.setDisabled", { disabled });
+      await request("keyvault.setDisabled", { disabled }, null);
       return null;
     },
-    "keyvault.approve": async ({ requestId, items }) => snake(await request("keyvault.approve", { requestId, items: items ?? null })) as KvGrant,
+    "keyvault.approve": async ({ requestId, items }) => snake(await request("keyvault.approve", { requestId, items: items ?? null }, null)) as KvGrant,
     "keyvault.deny": async ({ requestId }) => {
       await request("keyvault.deny", { requestId });
       return null;
@@ -857,7 +862,7 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     },
     "agents.setup": async () => list(await request("agents.setup")) as AgentSetupRow[],
     "agents.configure": async ({ agents }) => list(await request("agents.configure", { agents: agents ?? null })) as AgentSetupRow[],
-    "agents.signIn": async ({ agent }) => list(await request("agents.signIn", { agent })) as AgentSetupRow[],
+    "agents.signIn": async ({ agent }) => list(await request("agents.signIn", { agent }, null)) as AgentSetupRow[],
     "agents.status": ({ refresh }) => request<ConnectionReport>("agents.status", { refresh: refresh ?? false }),
     "agents.connect": async ({ agents, signIn, skills, mcp, driver }) =>
       // No timeout: Claude Code's sign-in waits for its one browser approval.
@@ -872,7 +877,7 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
         ...(mcp === undefined ? {} : { mcp }),
       }),
     "agents.signInStart": ({ agent }) => request<OpResult<"agents.signInStart">>("agents.signInStart", { agent }),
-    "agents.signInWait": ({ id }) => request<OpResult<"agents.signInWait">>("agents.signInWait", { id }),
+    "agents.signInWait": ({ id }) => request<OpResult<"agents.signInWait">>("agents.signInWait", { id }, null),
     "session.openExternal": async ({ url }) => {
       win.open?.(url, "_blank", "noopener");
       return null;
@@ -892,7 +897,10 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     // Electron draws a Space's video in the page, on a ticket from the
     // host; the Mac app draws it natively.
     ...(electron
-      ? { "spaces.openStream": (target: OpArgs<"spaces.openStream">) => request<StreamTicket>("spaces.openStream", { ...target }) }
+      ? {
+          "spaces.openStream": (target: OpArgs<"spaces.openStream">) => request<StreamTicket>("spaces.openStream", { ...target }),
+          "spaces.pasteClipboard": (args: OpArgs<"spaces.pasteClipboard">) => request<PasteClipboardResult>("spaces.pasteClipboard", { ...args }),
+        }
       : unsupportedStreamOps("webkit")),
     "relay.usage": () => request<RelayUsage | null>("relay.usage"),
     "nudges.pending": () => request<RiskyRequest[]>("nudges.pending"),
@@ -903,7 +911,8 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
       return null;
     },
     "machines.checkHealth": async () => {
-      await request("machines.checkHealth");
+      // The host bounds each computer's check; how long they take together depends on how many there are.
+      await request("machines.checkHealth", {}, null);
       return null;
     },
     "machines.remove": async ({ machine, device, deleteSpaces }) => {

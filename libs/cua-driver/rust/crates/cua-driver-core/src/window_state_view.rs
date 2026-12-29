@@ -162,10 +162,8 @@ pub fn extend_input_schema(mut schema: Value) -> Value {
 
 impl ViewOptions {
     /// Whether the public response keeps the advisory background input report.
-    pub fn retains_background_input(&self, structured: &Value) -> bool {
-        self.full_output
-            || self.verbose
-            || structured.get("degraded").and_then(Value::as_bool) == Some(true)
+    pub fn retains_background_input(&self, degraded: bool) -> bool {
+        self.full_output || self.verbose || degraded
     }
 
     pub fn from_args(args: &Value) -> Result<Self, ToolResult> {
@@ -776,7 +774,8 @@ fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
     if opts.verbose {
         return;
     }
-    let keep_report = opts.retains_background_input(structured);
+    let degraded = structured["degraded"] == true;
+    let keep_report = opts.retains_background_input(degraded);
     if let Some(obj) = structured.as_object_mut() {
         obj.remove("_note");
         // Linux restates the pixel-coordinate convention on every read; the
@@ -1270,11 +1269,10 @@ mod tests {
     #[test]
     fn background_input_is_only_needed_when_retained() {
         let normal = opts(json!({}));
-        assert!(!normal.retains_background_input(&json!({})));
-        assert!(!normal.retains_background_input(&json!({"degraded": false})));
-        assert!(normal.retains_background_input(&json!({"degraded": true})));
-        assert!(opts(json!({"verbose": true})).retains_background_input(&json!({})));
-        assert!(opts(json!({"full_output": true})).retains_background_input(&json!({})));
+        assert!(!normal.retains_background_input(false));
+        assert!(normal.retains_background_input(true));
+        assert!(opts(json!({"verbose": true})).retains_background_input(false));
+        assert!(opts(json!({"full_output": true})).retains_background_input(false));
     }
 
     #[test]

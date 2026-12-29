@@ -203,6 +203,9 @@ import Testing
         XCTAssertEqual(pool.first?.name, "hetzner-1")
         let budget = try await connection.cloud.budget()                     // cloud_budget
         XCTAssertEqual(budget.hosts, 1)
+        let capped = try await connection.cloud.budget(
+            ElasticBudgetUpdate(maxUsdPerHour: 1.5))                         // cloud_budget_set
+        XCTAssertEqual(capped.maxUsdPerHour, 1.5)
         let plan = try await connection.cloud.plan(ElasticPlanRequest(count: 32)) // cloud_plan
         XCTAssertEqual(plan.newHosts.first?.typeName, "cax41")
         let added = try await connection.cloud.addHost(
@@ -257,8 +260,8 @@ import Testing
         XCTAssertEqual(events.nextSeq, 1)
         try await connection.drive.resolveConflict("public/a.md")        // volume_sync_resolve
         _ = try await connection.drive.cacheStats()                      // volume_cache_stats
-        let capped = try await connection.drive.setCacheCapacity(1 << 30) // volume_cache_set
-        XCTAssertEqual(capped.capacityBytes, 1 << 30)
+        let cache = try await connection.drive.setCacheCapacity(1 << 30) // volume_cache_set
+        XCTAssertEqual(cache.capacityBytes, 1 << 30)
         _ = try await connection.drive.clearCache()                      // volume_cache_clear
 
         let reached = Set(await backend.calls)

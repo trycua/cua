@@ -59,18 +59,24 @@ public struct CastRecording: Sendable {
     }
 
     public init(text: String) throws {
-        var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        // Split the bytes: as a `Character`, the "\r\n" of a file saved on
+        // Windows is not a "\n".
+        var lines = text.utf8.split(separator: UInt8(ascii: "\n"))
         guard !lines.isEmpty else { throw TranscriptError.malformedCast("empty file") }
         let headerLine = lines.removeFirst()
 
-        guard let headerData = headerLine.data(using: .utf8),
-              let raw = try JSONSerialization.jsonObject(with: headerData) as? [String: Any],
+        guard let raw = try JSONSerialization.jsonObject(with: Data(headerLine)) as? [String: Any],
               let version = raw["version"] as? Int,
               let width = raw["width"] as? Int,
               let height = raw["height"] as? Int
         else { throw TranscriptError.malformedCast("header is not an asciinema v2 header") }
         guard version == 2 else {
             throw TranscriptError.malformedCast("unsupported cast version \(version)")
+        }
+        guard ScreenBuffer.supports(columns: width, rows: height) else {
+            throw TranscriptError.malformedCast(
+                "terminal size \(width)x\(height) is not supported "
+                + "(at most \(ScreenBuffer.maxSide) columns or rows and \(ScreenBuffer.maxCells) cells)")
         }
 
         header = Header(version: version,
@@ -87,8 +93,7 @@ public struct CastRecording: Sendable {
         var parsed: [Event] = []
         parsed.reserveCapacity(lines.count)
         for line in lines {
-            guard let data = line.data(using: .utf8),
-                  let array = try? JSONSerialization.jsonObject(with: data) as? [Any],
+            guard let array = try? JSONSerialization.jsonObject(with: Data(line)) as? [Any],
                   array.count >= 3,
                   let time = (array[0] as? NSNumber)?.doubleValue,
                   let kindRaw = array[1] as? String,

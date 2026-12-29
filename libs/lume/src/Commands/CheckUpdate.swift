@@ -109,31 +109,29 @@ struct Update: AsyncParsableCommand {
 
         let applyStartedAt = Date()
         TelemetryClient.shared.recordUpdateApplyStarted(targetVersion: latest)
-        let status: Int32
         do {
-            status = try LumeVersionCheck.runInstallScript(version: latest)
+            try LumeVersionCheck.applyUpdate(version: latest)
         } catch {
+            let applyError = error as? UpdateApplyError
             TelemetryClient.shared.recordUpdateApplyCompleted(
                 targetVersion: latest,
                 success: false,
-                failureClass: "installer_launch",
+                failureClass: applyError?.telemetryFailureClass ?? "installer_launch",
                 elapsed: Date().timeIntervalSince(applyStartedAt)
             )
-            throw error
+            guard let applyError else { throw error }
+            if !json {
+                print(applyError.description)
+                print("You can retry manually: \(LumeVersionCheck.manualInstallCommand())")
+            }
+            throw ExitCode(applyError.exitStatus)
         }
         TelemetryClient.shared.recordUpdateApplyCompleted(
             targetVersion: latest,
-            success: status == 0,
-            failureClass: status == 0 ? "none" : "installer_exit",
+            success: true,
+            failureClass: "none",
             elapsed: Date().timeIntervalSince(applyStartedAt)
         )
-        guard status == 0 else {
-            if !json {
-                print("Installer failed with exit status \(status).")
-                print("You can retry manually: \(LumeVersionCheck.manualInstallCommand())")
-            }
-            throw ExitCode(status)
-        }
 
         if !json {
             print("Lume \(latest) installed.")

@@ -102,7 +102,7 @@ fn minimized_window_is_listed_and_bring_to_front_restores_it() {
             serde_json::json!({"pid": pid as i64, "window_id": window_id}),
         );
         assert!(!restored.is_error(), "restore failed: {}", restored.text());
-        assert_eq!(restored.structured()["restored"].as_bool(), Some(true));
+        assert_eq!(restored.structured()["unminimized"].as_bool(), Some(true));
         wait_until(Duration::from_secs(2), "Electron window restored", || {
             !unsafe { IsIconic(hwnd) }.as_bool()
         });

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import ast
 import json
+import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -20,14 +23,33 @@ class Step:
 @dataclass
 class Episode:
     trajectory_id: str
+    # The instruction the agent received.
     task_description: str
     steps: list[Step]
     terminal_reward: float
+    # Same for every rollout of one task variant, different between variants.
+    task_key: str
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+# cua-bench records the task as ``repr(Task(...))``; the description is its first field.
+_TASK_REPR = re.compile(
+    r"""\w+\(description=('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")[,)]""", re.DOTALL
+)
+
+
+def _description_of(task: str) -> str:
+    """Return the instruction in a recorded task.
+
+    The rest of the repr (metadata, sandbox setup) was never shown to the agent and
+    may hold the expected answer, so it must not reach the training prompt.
+    """
+    match = _TASK_REPR.match(task)
+    return ast.literal_eval(match.group(1)) if match else task
 
 
 def _extract_action_text(output_items: list[dict]) -> str:
@@ -84,8 +106,9 @@ def load_episode(trace_dir: str | Path) -> Optional[Episode]:
     """Load a single task trace directory into an Episode.
 
     Returns ``None`` if the trace is missing the ``evaluate`` event (i.e. the
-    task did not finish cleanly).
+    task did not finish cleanly) or its result holds no finite reward.
     """
+    from cua_bench.runner.episode import EpisodeError, reward_of
     from datasets import load_from_disk
 
     ds = load_from_disk(str(trace_dir))
@@ -98,19 +121,23 @@ def load_episode(trace_dir: str | Path) -> Optional[Episode]:
     if "evaluate" not in by_event:
         return None
 
-    raw_result = json.loads(by_event["evaluate"][0]["data_json"]).get("result", 0.0)
-    # result may be a list (e.g. [0.0]) or a scalar
-    if isinstance(raw_result, list):
-        terminal_reward = float(raw_result[0]) if raw_result else 0.0
-    else:
-        terminal_reward = float(raw_result)
+    # A grader without a finite result says nothing about the model, so the episode has
+    # no reward: counting it as 0 (or NaN) would skew the whole group's advantages.
+    raw_result = json.loads(by_event["evaluate"][0]["data_json"]).get("result")
+    try:
+        terminal_reward = reward_of(raw_result)
+    except EpisodeError:
+        terminal_reward = None
+    if terminal_reward is None or not math.isfinite(terminal_reward):
+        print(f"[traces] Warning: no reward in {trace_dir}: {raw_result!r}")
+        return None
 
     # Task description comes from the reset event.
-    task_description = ""
+    task = ""
     reset_screenshot: Optional[Image.Image] = None
     for reset_row in by_event.get("reset", []):
         reset_data = json.loads(reset_row["data_json"])
-        task_description = reset_data.get("task", "")
+        task = reset_data.get("task", "")
         images = reset_row.get("data_images") or []
         if images:
             reset_screenshot = _as_pil(images[0])
@@ -149,9 +176,10 @@ def load_episode(trace_dir: str | Path) -> Optional[Episode]:
 
     return Episode(
         trajectory_id=trajectory_id,
-        task_description=task_description,
+        task_description=_description_of(task),
         steps=steps,
         terminal_reward=terminal_reward,
+        task_key=task,
     )
 
 

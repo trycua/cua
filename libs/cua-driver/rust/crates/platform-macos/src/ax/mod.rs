@@ -9,7 +9,7 @@
 //! and is passed to `click`, `type_text`, etc. to identify the target element
 //! without requiring pixel coordinates.
 //!
-//! # Tree format (treeMarkdown)
+//! # Tree format
 //! ```text
 //!   - [0] AXButton "OK" [actions=[press]]
 //!     - AXStaticText = "OK"
@@ -29,6 +29,8 @@ pub(crate) mod main_thread;
 pub(crate) mod menu_reads;
 pub(crate) mod popup_host;
 pub mod responsiveness;
+#[cfg(test)]
+mod row_tests;
 pub mod snapshot;
 pub mod tree;
 pub(crate) mod web_effect;

@@ -15,10 +15,7 @@ pub fn cache_for(home: &Path) -> RepoCache {
         Settings::load_with(home.join("config.toml"), |k| std::env::var(k).ok())
             .map(|s| s.repo_cache())
             .unwrap_or((true, None));
-    RepoCache::new(
-        home.join("job-cache").join("repos"),
-        Config { enabled, cap_bytes },
-    )
+    RepoCache::in_home(home, Config { enabled, cap_bytes })
 }
 
 /// Saves `--repo-cache` and `--repo-cache-size` (a missing one keeps its

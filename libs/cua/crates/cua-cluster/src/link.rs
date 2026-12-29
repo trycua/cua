@@ -200,6 +200,10 @@ pub struct GrpcLink {
 /// How long a dispatch, a lookup and a cancel may take.
 const CALL: Duration = Duration::from_secs(30);
 
+/// How long a call waits for the connection to its host (made by it or by
+/// another call of the same link).
+const CONNECT: Duration = Duration::from_secs(30);
+
 impl GrpcLink {
     /// A link to `target` with the host's env token.
     pub fn new(target: Target, token: impl Into<String>) -> Self {
@@ -236,7 +240,19 @@ impl GrpcLink {
         &self.target
     }
 
+    /// The connection, made when there is none. A host that takes the
+    /// connection and never answers holds up no call past [`CONNECT`].
     async fn client(&self) -> Result<SpacesdClient, LinkError> {
+        tokio::time::timeout(CONNECT, self.connected())
+            .await
+            .unwrap_or_else(|_| {
+                Err(LinkError::Unreachable(format!(
+                    "no connection within {CONNECT:?}"
+                )))
+            })
+    }
+
+    async fn connected(&self) -> Result<SpacesdClient, LinkError> {
         let mut g = self.client.lock().await;
         if let Some(c) = g.as_ref() {
             return Ok(c.clone());
@@ -319,15 +335,20 @@ impl GrpcLink {
         use cua_spacesd_client::old_host;
         const WHAT: &str = "cluster jobs";
         let c = self.client().await?;
-        if self.probe
-            && let Ok(caps) = c.capabilities().await
-            && let Some(old) = old_host::too_old(&caps)
-        {
-            return Err(LinkError::Refused(old_host::message(
-                &self.describe(),
-                Some(&old),
-                WHAT,
-            )));
+        if self.probe {
+            let Ok(caps) = tokio::time::timeout(CALL, c.capabilities()).await else {
+                self.forget().await;
+                return Err(LinkError::Unreachable(format!("no answer within {CALL:?}")));
+            };
+            if let Ok(caps) = caps
+                && let Some(old) = old_host::too_old(&caps)
+            {
+                return Err(LinkError::Refused(old_host::message(
+                    &self.describe(),
+                    Some(&old),
+                    WHAT,
+                )));
+            }
         }
         self.call(timeout, f).await.map_err(|e| match e {
             LinkError::Refused(m)
@@ -559,8 +580,16 @@ impl NodeLink for FailoverLink {
 
     async fn create_space(
         &self,
-        req: pb::CreateHostSpaceRequest,
+        mut req: pb::CreateHostSpaceRequest,
     ) -> Result<pb::HostSpace, LinkError> {
+        // A way can fail after the host got the request. Asked again another
+        // way under one key, the host answers with the Space it made; without
+        // a key it would make a second one that nobody knows of.
+        let keyed = !req.create_key.trim().is_empty()
+            || (req.attach.as_ref()).is_some_and(|a| !a.machine_id.trim().is_empty());
+        if !keyed {
+            req.create_key = format!("link-{:032x}", rand::random::<u128>());
+        }
         self.each(|l| {
             let req = req.clone();
             async move { l.create_space(req).await }
@@ -654,20 +683,7 @@ impl NodeLink for LocalLink {
         &self,
         req: pb::ListHostJobsRequest,
     ) -> Result<pb::ListHostJobsResponse, LinkError> {
-        let wait = Duration::from_millis(u64::from(req.wait_ms));
-        self.jobs.release(self.owner.as_deref(), &req.release);
-        Ok(match &self.owner {
-            Some(o) => {
-                self.jobs
-                    .list_for(o, req.after_seq, req.limit, wait, !req.without_output)
-                    .await
-            }
-            None => {
-                self.jobs
-                    .list(req.after_seq, req.limit, wait, !req.without_output)
-                    .await
-            }
-        })
+        Ok(self.jobs.feed(self.owner.as_deref(), &req).await)
     }
 
     async fn cancel(
@@ -769,17 +785,8 @@ impl pb::host_jobs_service_server::HostJobsService for JobsService {
         &self,
         req: tonic::Request<pb::ListHostJobsRequest>,
     ) -> Result<tonic::Response<pb::ListHostJobsResponse>, tonic::Status> {
-        let r = req.into_inner();
-        self.0.release(None, &r.release);
         Ok(tonic::Response::new(
-            self.0
-                .list(
-                    r.after_seq,
-                    r.limit,
-                    Duration::from_millis(u64::from(r.wait_ms)),
-                    !r.without_output,
-                )
-                .await,
+            self.0.feed(None, &req.into_inner()).await,
         ))
     }
 
@@ -804,6 +811,8 @@ mod tests {
         name: &'static str,
         up: std::sync::atomic::AtomicBool,
         calls: std::sync::atomic::AtomicUsize,
+        /// The keys of the creates it was asked for.
+        creates: std::sync::Mutex<Vec<String>>,
     }
 
     impl Way {
@@ -812,6 +821,7 @@ mod tests {
                 name,
                 up: up.into(),
                 calls: 0.into(),
+                creates: Default::default(),
             })
         }
         fn calls(&self) -> usize {
@@ -856,9 +866,14 @@ mod tests {
         }
         async fn create_space(
             &self,
-            _: pb::CreateHostSpaceRequest,
+            req: pb::CreateHostSpaceRequest,
         ) -> Result<pb::HostSpace, LinkError> {
-            Err(LinkError::Unreachable("x".into()))
+            self.creates.lock().unwrap().push(req.create_key);
+            if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(pb::HostSpace::default())
+            } else {
+                Err(LinkError::Unreachable("the answer was lost".into()))
+            }
         }
         async fn delete_space(&self, _: &str) -> Result<String, LinkError> {
             Err(LinkError::Unreachable("x".into()))
@@ -893,6 +908,28 @@ mod tests {
         assert_eq!(mesh.calls(), before);
     }
 
+    /// A create asked again another way is the same create to the host, and
+    /// two creates are never one.
+    #[tokio::test]
+    async fn a_create_sent_two_ways_has_one_key() {
+        let (direct, relay) = (Way::new("direct", false), Way::new("relay", true));
+        let link = FailoverLink::new(vec![direct.clone(), relay.clone()]);
+        link.create_space(Default::default()).await.unwrap();
+        let sent = |w: &Way| w.creates.lock().unwrap().clone();
+        assert_eq!(sent(&direct).len(), 1);
+        assert_eq!(sent(&direct), sent(&relay));
+        assert!(!sent(&relay)[0].is_empty());
+        link.create_space(Default::default()).await.unwrap();
+        assert_ne!(sent(&relay)[0], sent(&relay)[1]);
+        // The caller's own key stays.
+        let req = pb::CreateHostSpaceRequest {
+            create_key: "mine".into(),
+            ..Default::default()
+        };
+        link.create_space(req).await.unwrap();
+        assert_eq!(sent(&relay)[2], "mine");
+    }
+
     #[test]
     fn targets_are_spacesd_urls() {
         assert_eq!(
@@ -916,5 +953,21 @@ mod tests {
             machine: "abcd1234".into(),
         };
         assert_eq!(t.url(), "https://relay.example/m/abcd1234");
+    }
+
+    /// A connection that never comes about ends every call waiting for it,
+    /// the one making it and the ones behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_hangs_ends_the_calls_waiting_for_it() {
+        let link = GrpcLink::with_connector(
+            Arc::new(|| Box::pin(std::future::pending())),
+            "a host that hangs",
+        );
+        let calls = async { tokio::join!(link.host(), link.get("j")) };
+        let (a, b) = tokio::time::timeout(Duration::from_secs(300), calls)
+            .await
+            .expect("still waiting after 5 minutes");
+        assert!(matches!(a, Err(LinkError::Unreachable(_))), "{a:?}");
+        assert!(matches!(b, Err(LinkError::Unreachable(_))), "{b:?}");
     }
 }

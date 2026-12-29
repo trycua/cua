@@ -41,6 +41,8 @@ export interface Dictation {
   pressOut(): void;
   /** One press for people who cannot hold (VoiceOver): starts, or stops while listening. */
   toggle(): void;
+  /** The box was sent: listening ends, and what is still heard is not written into the emptied box. */
+  finish(): void;
   /** The notice's action: open Settings, or try again. */
   act(action: "open-settings" | "retry"): void;
   dismissError(): void;
@@ -64,6 +66,12 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
   const base = useRef<DictationBox | null>(null);
   const held = useRef(false);
   const starting = useRef<Promise<void> | null>(null);
+  /** The recognizer's session: open from its start until its last words are in, which is after the release. */
+  const session = useRef<{ ended: Promise<void>; end(): void } | null>(null);
+  const endSession = () => {
+    session.current?.end();
+    session.current = null;
+  };
   const listeningNow = useRef(false);
   listeningNow.current = listening;
 
@@ -94,12 +102,27 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
       native.addListener("onEnd", () => {
         setListening(false);
         base.current = null;
+        endSession();
         void refresh();
       }),
-      native.addListener("onError", (e) => setError(e.kind)),
+      native.addListener("onError", (e) => {
+        setError(e.kind);
+        endSession();
+      }),
     ];
     return () => subs.forEach((s) => s.remove());
   }, [native, write, refresh]);
+
+  // The microphone never outlives the box it writes into: leaving the thread, or the lock screen over it, ends listening.
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      if (native && base.current) void native.stop().catch(() => {});
+      base.current = null;
+    };
+  }, [native]);
 
   const start = useCallback(async () => {
     if (!native) return;
@@ -116,12 +139,21 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
       return;
     }
     if (perm.microphone !== "granted" || perm.speech !== "granted") return;
+    // Pressed again before the last words of the press before are in: the recognizer takes no second session until
+    // then, and those words belong in the box this one starts from.
+    while (session.current) await session.current.ended;
+    if (gone.current) return;
     base.current = read();
+    let end!: () => void;
+    session.current = { ended: new Promise<void>((r) => (end = r)), end };
     try {
       await native.start(null);
+      // Left while it was starting: the stop above came too early to end it.
+      if (gone.current) return void (await native.stop());
       setListening(true);
     } catch {
       base.current = null;
+      endSession();
       setError("other");
       void refresh();
     }
@@ -136,6 +168,13 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     }
   }, [native]);
 
+  const begin = () => {
+    const p = start().finally(() => {
+      if (starting.current === p) starting.current = null;
+    });
+    starting.current = p;
+  };
+
   const view = native
     ? voiceView({ microphone: perm.microphone, speech: perm.speech, recognizerAvailable: perm.recognizer, onDevice: perm.onDevice, listening, error })
     : null;
@@ -146,10 +185,7 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     listening,
     pressIn() {
       held.current = true;
-      const p = start().finally(() => {
-        if (starting.current === p) starting.current = null;
-      });
-      starting.current = p;
+      begin();
     },
     pressOut() {
       held.current = false;
@@ -160,13 +196,20 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     },
     toggle() {
       if (listening) void stop();
-      else void start();
+      else begin();
+    },
+    finish() {
+      base.current = null;
+      held.current = false;
+      const p = starting.current;
+      if (p) void p.then(stop);
+      else if (listeningNow.current) void stop();
     },
     act(action) {
       if (action === "open-settings") void Linking.openSettings();
       else {
         setError(null);
-        void start();
+        begin();
       }
     },
     dismissError: () => setError(null),

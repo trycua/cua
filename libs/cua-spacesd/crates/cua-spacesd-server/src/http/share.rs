@@ -43,7 +43,7 @@ use crate::context::ServerContext;
 pub const SHARE_PATH: &str = "/share";
 /// Prefix of public (token) shares.
 pub const PUBLIC_PREFIX: &str = "/share/pub/";
-/// The verified caller, as JSON, for the gateway.
+/// The verified caller, as ASCII-only JSON, for the gateway.
 pub const CALLER_HEADER: &str = "x-cua-share-caller";
 
 /// The verified caller the gateway receives.
@@ -108,6 +108,45 @@ pub fn redact(path: &str) -> String {
 
 fn refuse(status: StatusCode, message: &'static str) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], message).into_response()
+}
+
+/// `value` as JSON in printable ASCII only: every other character becomes a
+/// `\uXXXX` escape (a surrogate pair above U+FFFF), which any JSON parser
+/// reads back as the same text. In compact JSON such characters occur only
+/// inside strings, so escaping them never touches the structure.
+#[cfg(unix)]
+fn ascii_json(value: &impl Serialize) -> serde_json::Result<String> {
+    let json = serde_json::to_string(value)?;
+    let mut out = String::with_capacity(json.len());
+    let mut units = [0u16; 2];
+    for c in json.chars() {
+        if matches!(c, ' '..='~') {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The [`CALLER_HEADER`] value for `caller`. A caller that cannot be written
+/// is an error of this machine: sent on without the header, the gateway would
+/// take a signed-in account for an anonymous one.
+#[cfg(unix)]
+#[allow(clippy::result_large_err)]
+fn caller_header(caller: &impl Serialize) -> Result<HeaderValue, Response> {
+    ascii_json(caller)
+        .ok()
+        .and_then(|json| HeaderValue::from_str(&json).ok())
+        .ok_or_else(|| {
+            tracing::error!("could not write the verified share caller as a header");
+            refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not pass your account to the share gateway",
+            )
+        })
 }
 
 /// `ANY /share` and `/share/{*rest}`.
@@ -221,11 +260,10 @@ async fn proxy(
         }
     }
     if let Some(caller) = &caller {
-        if let Ok(json) = serde_json::to_string(caller) {
-            if let Ok(v) = HeaderValue::from_str(&json) {
-                headers.insert(HeaderName::from_static(CALLER_HEADER), v);
-            }
-        }
+        match caller_header(caller) {
+            Ok(v) => headers.insert(HeaderName::from_static(CALLER_HEADER), v),
+            Err(response) => return response,
+        };
     }
     let path_and_query = parts
         .uri
@@ -314,5 +352,86 @@ mod tests {
             redact("/share/0123456789abcdef/"),
             "/share/0123456789abcdef/"
         );
+    }
+
+    #[cfg(unix)]
+    fn named(name: &str) -> ShareCaller {
+        ShareCaller {
+            account: "ada".into(),
+            email: None,
+            name: Some(name.into()),
+            role: "owner".into(),
+            teams: vec!["t1".into()],
+            via: "relay",
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn any_name_becomes_a_printable_ascii_header() {
+        for (name, wire) in [
+            ("Ada \"A\" \\ Byron", r#"Ada \"A\" \\ Byron"#),
+            ("Zo\u{eb}", r"Zo\u00eb"),
+            ("Fran\u{e7}ois", r"Fran\u00e7ois"),
+            ("\u{7530}\u{4e2d}", r"\u7530\u4e2d"),
+            // Above U+FFFF: an emoji and a CJK extension B character.
+            ("\u{1f980}\u{20bb7}", r"\ud83e\udd80\ud842\udfb7"),
+            // The edges of one and two UTF-16 units.
+            (
+                "\u{ffff}\u{10000}\u{10ffff}",
+                r"\uffff\ud800\udc00\udbff\udfff",
+            ),
+            // JSON leaves DEL and the C1 controls alone; a header may not.
+            (
+                "\0\t\r\n\u{1f}\u{7f}\u{80}",
+                r"\u0000\t\r\n\u001f\u007f\u0080",
+            ),
+        ] {
+            let caller = named(name);
+            let value = caller_header(&caller).expect("a header");
+            // `to_str` is how the gateway reads it.
+            let text = value.to_str().expect("visible ASCII");
+            assert_eq!(
+                text,
+                format!(
+                    r#"{{"account":"ada","name":"{wire}","role":"owner","teams":["t1"],"via":"relay"}}"#
+                )
+            );
+            assert!(text.bytes().all(|b| (0x20..0x7f).contains(&b)), "{text}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).unwrap(),
+                serde_json::to_value(&caller).unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_field_is_escaped() {
+        let caller = ShareCaller {
+            account: "\u{e9}1".into(),
+            email: Some("zo\u{eb}@example.com".into()),
+            name: None,
+            role: "shared".into(),
+            teams: vec!["\u{7530}".into()],
+            via: "relay",
+        };
+        assert_eq!(
+            caller_header(&caller).unwrap(),
+            r#"{"account":"\u00e91","email":"zo\u00eb@example.com","role":"shared","teams":["\u7530"],"via":"relay"}"#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_that_cannot_be_written_is_an_error() {
+        struct Unwritable;
+        impl Serialize for Unwritable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("unwritable"))
+            }
+        }
+        let response = caller_header(&Unwritable).unwrap_err();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

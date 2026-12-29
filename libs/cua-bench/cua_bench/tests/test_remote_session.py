@@ -115,7 +115,7 @@ async def test_actions_map_to_sandbox_interfaces(fake_sdk):
     await session.execute_action(HotkeyAction(keys=["ctrl", "c"]))
     sb.keyboard.keypress.assert_awaited_once_with(["ctrl", "c"])
     await session.execute_action(ScrollAction(direction="up", amount=300))
-    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=-3)
+    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=3)
 
 
 @pytest.mark.asyncio
@@ -174,7 +174,7 @@ async def test_scroll_convenience_method(fake_sdk):
     _, sb = fake_sdk
     session = remote.RemoteDesktopSession(api_url="http://h:3211")
     await session.scroll("down", 200)
-    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=2)
+    sb.mouse.scroll.assert_awaited_once_with(960, 540, scroll_x=0, scroll_y=-2)
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,9 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tarfile
 import unittest
@@ -46,15 +48,15 @@ def chunks(b: bytes, n: int = 700):
 
 
 class FakeProc:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, returncode: int = 0):
         self.stdout = io.BytesIO(data)
-        self.returncode = 0
+        self.returncode = returncode
 
     def kill(self):
         pass
 
     def wait(self):
-        return 0
+        return self.returncode
 
 
 CATALOG = """{
@@ -109,6 +111,22 @@ class ImageSizesTest(unittest.TestCase):
         }
         got = self.m.measure_platform("r", "d", manifest, stream=lambda _r, d: FakeProc(blobs[d]))
         self.assertEqual(got, (len(blobs[D1]) + len(b), len(a) + len(b), len(a) + len(b)))
+
+    def test_a_failed_layer_download_is_not_measured(self):
+        # crane fails halfway through the top layer: the disk may be in the rest.
+        for media in ("tar", "tar+gzip"):
+            with self.subTest(media):
+                manifest = {"layers": [{"mediaType": f"application/vnd.oci.image.layer.v1.{media}", "digest": D1, "size": 10}]}
+                tries = iter([FakeProc(b"", 1), FakeProc(gzip.compress(b"rest"))])  # a second download would work
+                with self.assertRaisesRegex(RuntimeError, "crane blob"):
+                    self.m.measure_platform("r", "d", manifest, stream=lambda _r, _d: next(tries))
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_a_damaged_zstd_layer_is_not_measured(self):
+        whole = subprocess.run(["zstd", "-c"], input=os.urandom(1 << 16), stdout=subprocess.PIPE, check=True).stdout
+        with self.assertRaisesRegex(RuntimeError, "zstd failed"):
+            for _ in self.m.decompressed("application/vnd.oci.image.layer.v1.tar+zstd", iter([whole[: len(whole) // 2]])):
+                pass
 
     def test_lume_skips_zero_chunks(self):
         size = 4096

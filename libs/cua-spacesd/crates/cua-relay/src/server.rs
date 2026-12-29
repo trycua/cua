@@ -46,6 +46,8 @@ use crate::assertion::{self, AssertionClaims, RelayKey, ASSERTION_HEADER};
 use crate::auth_log::{self, Reason, Route};
 use crate::devices::{DevicePolicy, DeviceStore, DEVICE_SESSION_HEADER};
 use crate::directory::{Directory, DirectoryError, MachineRecord, MACHINE_TOKEN_PREFIX};
+use crate::erasure::SyncHold;
+use crate::join_limit::{Share, Throttled};
 use crate::meter::{Meter, MeterStream};
 use crate::mux::{self, Counted, Counters, MuxHandle};
 use crate::oidc::{Identity, OidcValidator};
@@ -160,7 +162,9 @@ pub struct RelayConfig {
     /// Maximum machines connected per registration token.
     pub max_machines_per_token: usize,
     /// Machine joins admitted per second once the burst is used; the rest are
-    /// refused with 503 and a `Retry-After`. 0: no limit. See [`crate::join_limit`].
+    /// refused with 503 and a `Retry-After`. Each account and static token is
+    /// also held to a share of it, sized to the machines it may have.
+    /// 0: no limit. See [`crate::join_limit`].
     pub join_rate_per_sec: f64,
     /// Machine joins admitted at once.
     pub join_burst: u32,
@@ -215,9 +219,9 @@ pub struct RelayConfig {
     /// one user's worth of machines and slow readers cannot, by itself,
     /// exhaust the pod and drop every other machine's connection with it.
     pub max_global_streams: u64,
-    /// yamux's own per-machine-connection stream cap (a hard ceiling under
-    /// `max_streams_per_machine`, which is the friendlier, app-level check
-    /// in `proxy()`). Must satisfy `machine_window_bytes >= machine_max_streams * 256 KiB`.
+    /// yamux's own per-machine-connection stream cap, the machine's own
+    /// streams included: clients get at most [`mux::max_outbound`] of them,
+    /// whatever `max_streams_per_machine` says. Must satisfy `machine_window_bytes >= machine_max_streams * 256 KiB`.
     pub machine_max_streams: usize,
     /// yamux's per-machine connection receive window: the most one
     /// machine's connection buffers across all of its streams (S7).
@@ -283,8 +287,8 @@ impl Default for RelayConfig {
             join_burst: crate::join_limit::DEFAULT_JOIN_BURST,
             // Down from an earlier 1000 (S7): yamux's own per-connection
             // cap (machine_max_streams) is now the smaller crate::mux::
-            // MAX_STREAMS, so this app-level check (which answers with a
-            // friendlier error) should not be looser than it.
+            // MAX_STREAMS, so this app-level check should not be looser than
+            // it. `mux::max_outbound` refuses a little earlier.
             max_streams_per_machine: crate::mux::MAX_STREAMS as u32,
             machine_idle_timeout: Duration::from_secs(90),
             host_domain: None,
@@ -330,7 +334,7 @@ impl Default for RelayConfig {
 }
 
 /// Who registered a connected machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Registrant {
     /// A static relay token (its index).
     Static(usize),
@@ -514,6 +518,13 @@ impl Machine {
         }
     }
 
+    /// Forgets that `user` used this machine: nothing is metered as them any
+    /// more.
+    #[cfg(feature = "hosted")]
+    pub(crate) fn forget_client(&self, user: &str) {
+        self.clients.lock().expect("clients").remove(user);
+    }
+
     /// The account user who most recently used this machine (within the
     /// presence linger): who a machine-minted ticket (a viewer's media
     /// WebSocket) most likely belongs to, for metering only.
@@ -566,6 +577,8 @@ pub struct Relay {
     /// Plans from the Spaces API's entitlements, when that is the source.
     #[cfg(feature = "hosted")]
     pub(crate) plans: Option<crate::plan_source::EntitlementPlans>,
+    /// Accounts being erased, and the requests that hold accounts.
+    pub(crate) erasures: Arc<crate::erasure::Erasures>,
     /// Who reached each machine, and whose access was revoked (tickets).
     pub(crate) grants: Arc<crate::grants::Grants>,
     /// Pairing codes ("add a machine" by link or QR).
@@ -591,7 +604,7 @@ pub struct Relay {
     /// Connection outcome counters (`cua_relay_connections_total`).
     pub(crate) conns: Arc<crate::conn_metrics::ConnMetrics>,
     /// Admission control for machine joins (a reconnect storm after a restart).
-    join_limiter: Arc<Mutex<crate::join_limit::JoinLimiter>>,
+    join_admission: Arc<Mutex<crate::join_limit::JoinAdmission<Registrant>>>,
     /// When this relay started (the reconnect grace counts from it).
     started: Instant,
     /// Set on SIGTERM: no new machine tunnels or mesh connections.
@@ -781,7 +794,7 @@ impl Relay {
             )?)),
             None => None,
         };
-        let join_limiter = Arc::new(Mutex::new(crate::join_limit::JoinLimiter::new(
+        let join_admission = Arc::new(Mutex::new(crate::join_limit::JoinAdmission::new(
             config.join_rate_per_sec,
             config.join_burst,
             Instant::now(),
@@ -796,6 +809,7 @@ impl Relay {
             org,
             #[cfg(feature = "hosted")]
             plans,
+            erasures: Arc::default(),
             grants: Arc::new(grants),
             pairing: Arc::new(pairing),
             spaces: Arc::new(spaces),
@@ -808,7 +822,7 @@ impl Relay {
             storage,
             meter,
             conns: Arc::default(),
-            join_limiter,
+            join_admission,
             started: Instant::now(),
             draining: Arc::default(),
             share: Arc::default(),
@@ -864,6 +878,12 @@ impl Relay {
             } else {
                 Router::new()
             })
+            // Every route above; `proxy` has its own scope. Outside one no
+            // account credential is good.
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                erasure_scope,
+            ))
             .fallback(proxy)
             .layer(axum::middleware::from_fn_with_state(self.clone(), cors))
             .layer(axum::middleware::from_fn_with_state(
@@ -957,7 +977,7 @@ impl Relay {
     /// including the owner, keeps their sessions (CUA-1416, CUA-1417).
     pub(crate) fn reauthorize(&self, machines: Option<&[String]>) {
         use crate::grants::rank;
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => {
@@ -1020,7 +1040,14 @@ impl Relay {
 
     /// Revokes account user `user` on machine `id` (it had role rank
     /// `before`, now `now`): cuts its streams and refuses its older tickets.
-    pub(crate) fn revoke_user(&self, id: &str, user: &str, before: u8, now: Option<u8>, at: u64) {
+    pub(crate) fn revoke_user(
+        &self,
+        id: &str,
+        user: &str,
+        before: u8,
+        now: Option<u8>,
+        at: crate::grants::Stamp,
+    ) {
         self.grants.revoke(id, user, before, now, at);
         if let Some(m) = self.machine(id) {
             m.cut_user(user);
@@ -1040,7 +1067,7 @@ impl Relay {
     }
 
     pub(crate) fn cut_account(&self, account: &str, machines: Option<&[String]>) {
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => self.grants.machines(),
@@ -1083,8 +1110,9 @@ impl Relay {
         if ticket.user.is_empty() {
             return true;
         }
-        // An account deleted since the ticket was minted (CUA-1950).
-        if self.grants.erased_since(&ticket.user, ticket.issued) {
+        // An account deleted since the ticket was minted, or being deleted
+        // (CUA-1950).
+        if self.admit_ticket(ticket).is_err() {
             return false;
         }
         let (seen, mark) = self.grants.lookup(id, &ticket.user);
@@ -1096,10 +1124,41 @@ impl Relay {
             .map(|(role, _)| rank(role));
         if now.is_none_or(|n| n < s.role) {
             // A change the relay hasn't acted on yet: act on it now.
-            self.revoke_user(id, &ticket.user, s.role, now, crate::grants::now_ms());
+            self.revoke_user(id, &ticket.user, s.role, now, self.grants.revoke_stamp());
             return false;
         }
         crate::grants::ticket_allowed(ticket, Some(&s), mark, now)
+    }
+
+    /// Whether a file link signed for `link`'s account may still be used:
+    /// [`Self::ticket_allowed`], and the relay must know the account on this
+    /// machine. One it never let in (it may have come over the mesh) has no
+    /// revoke mark to find, so only a role it has by its id alone counts.
+    fn link_allowed(
+        &self,
+        id: &str,
+        record: &crate::directory::MachineRecord,
+        link: &crate::grants::TicketInfo,
+    ) -> bool {
+        if !self.ticket_allowed(id, record, link) {
+            return false;
+        }
+        if link.user.is_empty() || self.grants.lookup(id, &link.user).0.is_some() {
+            return true;
+        }
+        let who = Identity {
+            user: link.user.clone(),
+            account: link.user.clone(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        self.machine_role(record, &who)
+            .is_some_and(|(role, _)| role != crate::directory::Role::Viewer)
     }
 
     /// The public base URL for a request (config, else `Host`).
@@ -1175,6 +1234,16 @@ impl Relay {
         id: &str,
         credential: &JoinCredential,
     ) -> Result<(), JoinRefusal> {
+        // The request that presented the token is over once the socket is
+        // upgraded, so an erasure does not end it.
+        if let Registrant::Account(owner) = &credential.registrant {
+            if self.erasures.is_erasing(owner) {
+                return Err(JoinRefusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    crate::erasure::ERASED,
+                ));
+            }
+        }
         let record = self.directory.get(id);
         match (&credential.registrant, record) {
             (Registrant::Static(_), Some(_)) => {
@@ -1241,6 +1310,19 @@ impl Relay {
         Ok(())
     }
 
+    /// Holds `who`, the [`Machine::recent_client`] a stream without an account
+    /// is metered as, until it is. `None` when they are being erased, or were
+    /// since `machine` named them.
+    fn hold_recent_client(&self, machine: &Machine, who: &Identity) -> Option<SyncHold<'_>> {
+        let hold = self.erasures.try_hold_sync(&[&who.account, &who.user])?;
+        machine
+            .clients
+            .lock()
+            .expect("clients")
+            .contains_key(&who.user)
+            .then_some(hold)
+    }
+
     /// How the mesh registry names `registrant`. A static token goes by a
     /// keyed tag, not its place in the configuration: the registry outlives
     /// the process, and the next one may be given other tokens.
@@ -1291,6 +1373,15 @@ impl Relay {
                 return Err(DirectoryError::Conflict(
                     "computer id is connected with a relay token".into(),
                 ));
+            }
+            // A machine on a static token has no record, so the directory
+            // cannot see that it uses the label this id would get.
+            if self.directory.get(id).is_none() {
+                if let Some(label) = crate::share_web::derived_label(id) {
+                    if !static_ids_with_label(&machines, &label).is_empty() {
+                        return Err(crate::directory::share_label_conflict());
+                    }
+                }
             }
             self.directory
                 .begin_register(who, id, name, allow, confirmed)?
@@ -1351,6 +1442,16 @@ impl Relay {
         self.mesh.drop_devices(account, |id| {
             self.devices.get(id).is_none_or(|d| d.revoked_at.is_some())
         });
+    }
+
+    /// The machine connected with a static relay token whose id derives
+    /// share label `label`, when exactly one does.
+    pub(crate) fn static_id_for_share_label(&self, label: &str) -> Option<String> {
+        let machines = self.machines.lock().expect("machines");
+        match static_ids_with_label(&machines, label)[..] {
+            [id] => Some(id.to_owned()),
+            _ => None,
+        }
     }
 
     /// Connected machine ids.
@@ -1985,7 +2086,7 @@ async fn machine_connect_inner(
     } else {
         let record = bearer(&headers, header::AUTHORIZATION.as_str())
             .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX))
-            .and_then(|t| relay.directory.machine_for_token(t));
+            .and_then(|t| relay.machine_for_token(t));
         match record {
             Some(record) if record.id == id && relay.directory.is_detached(&record) => {
                 return text(StatusCode::FORBIDDEN, crate::api::DETACHED_MESSAGE)
@@ -2015,22 +2116,37 @@ async fn machine_connect_inner(
     // (removed, rotated) is refused with a 401 that holds no state and takes no
     // slot, so a crowd of stale tokens cannot starve real machines of joins.
     // A reconnect storm (every machine back at once after a restart) is let
-    // in at a steady rate; the rest are told when to come back.
-    let admitted = relay
-        .join_limiter
-        .lock()
-        .expect("join limiter")
-        .admit(Instant::now());
-    if let Err(wait) = admitted {
+    // in at a steady rate; the rest are told when to come back. The
+    // registrant's own share comes first, so one that reconnects in a loop is
+    // refused without spending what the others need.
+    let (rate, burst) = (relay.config.join_rate_per_sec, relay.config.join_burst);
+    let share = match &credential.registrant {
+        Registrant::Account(_) => {
+            Share::account(relay.config.max_machines_per_account, rate, burst)
+        }
+        Registrant::Static(_) => {
+            Share::static_token(relay.config.max_machines_per_token, rate, burst)
+        }
+    };
+    let admitted = relay.join_admission.lock().expect("join admission").admit(
+        &credential.registrant,
+        share,
+        Instant::now(),
+    );
+    if let Err(throttled) = admitted {
+        let (wait, message) = match throttled {
+            Throttled::Registrant(wait) => (
+                wait,
+                "too many joins for this account or token; try again shortly",
+            ),
+            Throttled::Relay(wait) => (wait, "the relay is busy; try again shortly"),
+        };
         let unit = {
             use rand::Rng as _;
             rand::thread_rng().gen::<f64>()
         };
         let secs = crate::join_limit::retry_after_secs(wait, Duration::from_secs(5), unit);
-        let mut response = text(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the relay is busy; try again shortly",
-        );
+        let mut response = text(StatusCode::SERVICE_UNAVAILABLE, message);
         if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
             response.headers_mut().insert(header::RETRY_AFTER, v);
         }
@@ -2065,7 +2181,8 @@ async fn machine_connect_inner(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(relay.key.jwks().to_string())
     });
     let mut response = upgrade
-        .max_message_size(64 * 1024 * 1024)
+        .max_message_size(mux::MAX_MESSAGE_BYTES)
+        .max_frame_size(mux::MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             // Joins, registrations, removals and a drain can all happen while
             // the upgrade completes, so the join is checked again under the
@@ -2446,7 +2563,7 @@ fn route_ex(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Option<Routed> {
 /// Where a browser that opened a path-mode share link
 /// (`<relay>/m/<id>/share/<key>/…`, `…/share/pub/<token>/…`) on a relay that
 /// now has a host domain and keeps path mode should go instead: the same
-/// path on the share's own origin, `<s|p><key>-<id prefix>.<domain>`.
+/// path on the share's own origin, `<s|p><key>-<share label>.<domain>`.
 ///
 /// Only requests without an account credential header are redirected (a
 /// browser never sends one; a tool that does keeps getting path mode), and
@@ -2467,8 +2584,11 @@ fn legacy_share_redirect(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Optio
         crate::share_web::ShareKind::Public => ('p', format!("/share/pub/{sid}")),
         crate::share_web::ShareKind::Private => ('s', format!("/share/{sid}")),
     };
-    let id_prefix: String = id.chars().take(16).collect();
-    let label = format!("{letter}{sid}-{id_prefix}");
+    let machine = match relay.directory.get(id) {
+        Some(record) => record.share_label,
+        None => crate::share_web::derived_label(id)?,
+    };
+    let label = format!("{letter}{sid}-{machine}");
     crate::share_web::parse_label(&label)?;
     let path = tail.strip_prefix(&base)?;
     let path = if path.is_empty() { "/" } else { path };
@@ -2556,6 +2676,50 @@ pub(crate) async fn security_headers(request: Request, next: axum::middleware::N
         }
     }
     response
+}
+
+async fn erasure_scope(
+    State(relay): State<Relay>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    in_erasure_scope(&relay, request, |request| next.run(request)).await
+}
+
+/// Runs `handle`, which may hold the accounts it acts for or on, and answers
+/// for it when one of them is erased meanwhile ([`crate::erasure`]).
+async fn in_erasure_scope<F>(
+    relay: &Relay,
+    request: Request,
+    handle: impl FnOnce(Request) -> F,
+) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    let json = is_json_api_path(request.uri().path());
+    let mut asked = HeaderMap::new();
+    if let Some(v) = request.headers().get(header::CONTENT_TYPE) {
+        asked.insert(header::CONTENT_TYPE, v.clone());
+    }
+    let (status, code, message) = match relay.erasures.run(handle(request)).await {
+        Ok(response) => return response,
+        Err(crate::erasure::Holds::Caller) => (
+            StatusCode::UNAUTHORIZED,
+            GrpcCode::Unauthenticated,
+            crate::erasure::ERASED,
+        ),
+        // The caller's own sign-in is fine: only the computer is gone.
+        Err(crate::erasure::Holds::Owner) => (
+            StatusCode::NOT_FOUND,
+            GrpcCode::NotFound,
+            "no such computer",
+        ),
+    };
+    if json {
+        crate::api::error(status, message)
+    } else {
+        refuse(&asked, status, code, message)
+    }
 }
 
 fn is_json_api_path(path: &str) -> bool {
@@ -2955,6 +3119,9 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// With phone support on: the most a request's headers may take (hyper's buffer for them).
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 
+/// The refusal of a client stream past what a computer's tunnel carries.
+const TOO_MANY_STREAMS: &str = "too many concurrent streams for this computer";
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -3008,8 +3175,24 @@ pub(crate) struct Authorized {
     /// The account a machine-minted ticket was issued to, when the request
     /// carries one instead: its streams are cut with that account's.
     pub(crate) ticket_user: Option<String>,
-    /// When the request was authorized (ms).
-    pub(crate) at: u64,
+    /// When the request was authorized.
+    pub(crate) at: crate::grants::Stamp,
+}
+
+/// Ids of the `machines` connected with a static relay token that derive
+/// share label `label`.
+fn static_ids_with_label<'a>(
+    machines: &'a HashMap<String, Arc<Machine>>,
+    label: &str,
+) -> Vec<&'a str> {
+    machines
+        .iter()
+        .filter(|(id, m)| {
+            matches!(m.registrant, Registrant::Static(_))
+                && crate::share_web::derived_label(id).as_deref() == Some(label)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect()
 }
 
 /// A machine nobody owns or shares, standing in for an id that does not exist
@@ -3035,7 +3218,7 @@ async fn authorize_account_client(
 ) -> Result<Authorized, Response> {
     // Taken before the role is computed: a revoke racing this request
     // counts as later (see `Grants::record`).
-    let authorized_at = crate::grants::now_ms();
+    let authorized_at = relay.grants.authorize_stamp();
     let headers = request.headers();
     let record = match relay.directory.get(id) {
         Some(record) => Some(record),
@@ -3045,7 +3228,7 @@ async fn authorize_account_client(
         None if relay.config.push.is_some() => Some(absent_machine(id)),
         None => None,
     };
-    let Some(record) = record else {
+    let Some(mut record) = record else {
         return Err(refuse(
             headers,
             StatusCode::BAD_GATEWAY,
@@ -3058,16 +3241,19 @@ async fn authorize_account_client(
         // A signed-in browser on a private share origin: the relay verified
         // its cookie already (machine, share and host bound).
         _ if share_session.is_some() => share_session.clone(),
-        (Some(token), Some(oidc)) => match oidc.validate(token).await {
+        (Some(token), Some(oidc)) => match relay.account_for_token(oidc, token).await {
             Ok(identity) => Some(identity),
+            // A ticket next to the token does not stand in for it when its
+            // account was erased.
             Err(e)
-                if !has_forwardable_credential(
-                    relay.config.push.is_some(),
-                    request.method(),
-                    request.uri(),
-                    headers,
-                    forwarded,
-                ) =>
+                if e.reason == Reason::AccountErased
+                    || !has_forwardable_credential(
+                        relay.config.push.is_some(),
+                        request.method(),
+                        request.uri(),
+                        headers,
+                        forwarded,
+                    ) =>
             {
                 auth_log::rejected(headers, Route::Proxy, e.reason, Some(&e.facts));
                 return Err(refuse(
@@ -3081,6 +3267,49 @@ async fn authorize_account_client(
         },
         _ => None,
     };
+    // Nobody registered it, or its owner's account is being erased, or was
+    // since the lookup: the same answers for each. An erasure removes the
+    // record before it disconnects the computer, so one without a record may
+    // still be connected.
+    let absent = record.owner.id.is_empty() || !relay.hold_owner(&record);
+    if absent {
+        if relay.config.push.is_none() {
+            return Err(refuse(
+                headers,
+                StatusCode::BAD_GATEWAY,
+                GrpcCode::Unavailable,
+                format!("computer {id:?} is not registered"),
+            ));
+        }
+        // A thread call is refused as on a computer that is not shared with
+        // the caller and does not provide the Space, even when the Space's
+        // record still names this one: nothing is granted or written here.
+        if let Some(who) = &identity {
+            return Err(match thread_grant(relay, id, forwarded, headers, who) {
+                ThreadGrant::NotAsked => refuse(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    "this computer is not shared with your account",
+                ),
+                ThreadGrant::Refused(message) => refuse_as(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    message,
+                    Some(THREAD_GRANT_REFUSED),
+                ),
+                ThreadGrant::Granted { space, .. } => refuse_as(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    format!("relay:{space} is not a Space this computer provides"),
+                    Some(THREAD_GRANT_REFUSED),
+                ),
+            });
+        }
+        record = absent_machine(id);
+    }
     if !record.sharing && !is_health {
         return Err(refuse(
             headers,
@@ -3108,6 +3337,30 @@ async fn authorize_account_client(
     let mut ticket_phone = false;
     let mut gate = None;
     let mut ticket_user = None;
+    // A signed file link names the account it was signed for: refused when
+    // that account's access changed since, whoever presents it.
+    let link = match crate::grants::parse_link(forwarded) {
+        Ok(link) => link,
+        Err(why) => {
+            return Err(refuse(
+                headers,
+                StatusCode::BAD_REQUEST,
+                GrpcCode::InvalidArgument,
+                why,
+            ))
+        }
+    };
+    if let Some(link) = &link {
+        if !relay.link_allowed(id, &record, link) {
+            auth_log::rejected(headers, Route::Proxy, Reason::TicketRevoked, None);
+            return Err(refuse(
+                headers,
+                StatusCode::FORBIDDEN,
+                GrpcCode::PermissionDenied,
+                crate::grants::LINK_REVOKED,
+            ));
+        }
+    }
     let assertion = match &identity {
         Some(who) => {
             use crate::org_access::{OrgDecision, TeamsSource};
@@ -3349,6 +3602,7 @@ async fn authorize_account_client(
                 dcls: phone_device
                     .as_ref()
                     .map(|_| crate::phone::CLASS_MOBILE.to_owned()),
+                auth_time: who.auth_time,
             };
             Some(relay.key.sign(&claims))
         }
@@ -3367,7 +3621,7 @@ async fn authorize_account_client(
         ) || (relay.config.push.is_none() && viewer_page(request.method(), forwarded)) =>
         {
             let tickets = crate::grants::tickets_in(request.uri(), headers);
-            if tickets.len() > 1 {
+            if tickets.len() + usize::from(link.is_some()) > 1 {
                 return Err(refuse(
                     headers,
                     StatusCode::BAD_REQUEST,
@@ -3399,6 +3653,10 @@ async fn authorize_account_client(
                     ticket_user = Some(ticket.user);
                 }
             }
+            // A transfer over a link is its account's: a revoke cuts it.
+            if let Some(link) = link.filter(|l| !l.user.is_empty()) {
+                ticket_user = Some(link.user);
+            }
             None
         }
         None => {
@@ -3421,6 +3679,11 @@ async fn authorize_account_client(
             ));
         }
     };
+    // A ticket gets this far for an absent computer too. It may still be
+    // connected, but nothing is forwarded to it any more.
+    if absent {
+        return Err(refuse_offline(headers, id));
+    }
     let headers = request.headers_mut();
     // A viewer's own ticket is the credential of a call that carries no
     // account (the relay checked it above); the machine validates it, so it
@@ -3522,7 +3785,8 @@ fn thread_grant(
             "relay:{space} is not shared with your account, so its thread is not either"
         ))
     };
-    let Some(record) = relay.directory.get(space) else {
+    // The Space's owner need not be the computer's: theirs is held too.
+    let Some(record) = relay.machine_record(space) else {
         return not_shared();
     };
     if record.host.as_deref() != Some(host) {
@@ -3548,8 +3812,11 @@ fn thread_grant(
     }
 }
 
-async fn proxy(state: State<Relay>, request: Request) -> Response {
-    let mut response = proxy_inner(state, request).await;
+async fn proxy(State(relay): State<Relay>, request: Request) -> Response {
+    let mut response = in_erasure_scope(&relay, request, |request| {
+        proxy_inner(State(relay.clone()), request)
+    })
+    .await;
     response
         .extensions_mut()
         .insert(crate::conn_metrics::Kind::Client);
@@ -3708,7 +3975,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
                 for name in CLIENT_CREDENTIAL_HEADERS {
                     headers.remove(*name);
                 }
-                let record = relay.directory.get(&id);
+                let record = relay.machine_record(&id);
                 if !edge && !record.is_some_and(|r| r.sharing) {
                     return refuse(
                         request.headers(),
@@ -3771,16 +4038,11 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         && !public_share
         && account_token(request.headers()).is_none()
         // A ticket in a header, the query (`ticket=`, `sig=`) or a WebSocket
-        // subprotocol: one account of failures per client and machine, so
-        // one client's forged tickets for one machine cannot lock out anyone
-        // else, or the same client's other machines.
+        // subprotocol: one account of failures per client and machine.
         && (!crate::grants::tickets_in(request.uri(), request.headers()).is_empty()
             || request.uri().query().is_some_and(|q| q.split('&').any(|p| p.starts_with("sig=")))))
     .then(|| {
-        format!(
-            "{}|{id}",
-            client_ip(&relay.config.trusted_proxies, &request)
-        )
+        crate::viewer::ticket_client(&client_ip(&relay.config.trusted_proxies, &request), &id)
     });
     if let Some(client) = &ticket_client {
         if let Some(wait) = relay.viewer_limits().ticket_blocked(client) {
@@ -3799,7 +4061,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let mut identity = None;
     let mut phone_call = false;
     let mut ticket_user = None;
-    let mut authorized_at = 0;
+    let mut authorized_at = crate::grants::Stamp::default();
     let mut grace = false;
     if public_share {
         // Anonymous by design: no identity, no assertion.
@@ -3887,7 +4149,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             request.headers(),
             StatusCode::SERVICE_UNAVAILABLE,
             GrpcCode::ResourceExhausted,
-            "too many concurrent streams for this computer",
+            TOO_MANY_STREAMS,
         );
     }
     // The global memory budget (S7): checked in addition to the per-machine
@@ -3929,13 +4191,17 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     // a header the client turns into an upgrade prompt (CUA-1360).
     // A ticketed WebSocket (a viewer's media stream) carries no account:
     // it is metered as the account that last used the machine.
+    let mut metering = None;
     let metered_as = match &identity {
         Some(who) => Some(who.clone()),
         None if account_machine
             && !public_share
             && request.headers().contains_key(header::UPGRADE) =>
         {
-            machine.recent_client()
+            machine.recent_client().filter(|who| {
+                metering = relay.hold_recent_client(&machine, who);
+                metering.is_some()
+            })
         }
         None => None,
     };
@@ -3978,6 +4244,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         Some(who) => relay.meter.enter(who, &id),
         None => None,
     };
+    drop(metering);
     let allowance = metered.as_ref().and_then(|(_, over)| {
         crate::meter::allowance_header(*over, &relay.meter.config().upgrade_url)
     });
@@ -4005,6 +4272,15 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     }
     let stream = match machine.handle.open().await {
         Ok(s) => s,
+        // The tunnel is full: as past `max_streams_per_machine`.
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return refuse(
+                request.headers(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                GrpcCode::ResourceExhausted,
+                TOO_MANY_STREAMS,
+            )
+        }
         Err(e) => {
             return refuse(
                 request.headers(),
@@ -4190,6 +4466,53 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
 /// navigate to.
 const KNOWN_VIEWER_PATH: &str = "/viewer";
 
+/// The policy of every machine response outside the viewer, whatever the
+/// machine sent: no script, no subresource, no frame, and an opaque origin.
+const MACHINE_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
+
+/// Whether a browser could run script from a response with these headers by
+/// opening it: HTML, any XML (XHTML and SVG included, and XML may name an
+/// XSLT stylesheet), or a multipart stream whose parts may be either.
+///
+/// Every `Content-Type` value counts, comma-joined ones too, since browsers
+/// differ in which one they take. One that is not readable text counts as
+/// active.
+fn is_active_document(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CONTENT_TYPE).iter().any(|value| {
+        let Ok(value) = value.to_str() else {
+            return true;
+        };
+        value.split(',').any(|one| {
+            // Browsers end the type at a space or `(` as well as at `;`.
+            let essence = one
+                .trim()
+                .split([';', ' ', '\t', '('])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            matches!(
+                essence.as_str(),
+                "text/html" | "text/xsl" | "multipart/x-mixed-replace"
+            ) || essence.ends_with("/xml")
+                || essence.ends_with("+xml")
+        })
+    })
+}
+
+/// Whether the machine already sent exactly one `Content-Disposition`, an
+/// `attachment` (which may name the file).
+fn is_attachment(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+}
+
 /// Hardens a machine's response before it reaches the client (S6). Every
 /// account machine shares the relay's own origin (path mode) and, in host
 /// mode, its parent registrable domain (until machines move to a separate
@@ -4285,44 +4608,50 @@ fn harden_machine_response(headers: &mut HeaderMap, forwarded_path: &str, phone:
             .to_owned();
         // Whatever the machine wrote about `sandbox` is dropped (a word in a
         // report-uri or a lax `sandbox allow-same-origin` must not count): the
-        // relay's own directive is the only one.
-        let mut directives: Vec<&str> = csp
-            .split(';')
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .filter(|d| {
-                !d.split_ascii_whitespace()
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+        // relay's own directive is the only one. A comma starts another policy
+        // in the same header, so each is read on its own; otherwise a
+        // `sandbox` after a comma would be missed, and would win as the first
+        // of its policy.
+        let policies: Vec<String> = csp
+            .split(',')
+            .map(|policy| {
+                let mut directives: Vec<&str> = policy
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .filter(|d| {
+                        !d.split_ascii_whitespace()
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+                    })
+                    .collect();
+                directives.push("sandbox allow-scripts");
+                directives.join("; ")
             })
             .collect();
-        directives.push("sandbox allow-scripts");
-        if let Ok(v) = HeaderValue::from_str(&directives.join("; ")) {
+        if let Ok(v) = HeaderValue::from_str(&policies.join(", ")) {
             headers.insert(header::CONTENT_SECURITY_POLICY, v);
         }
     } else {
-        let is_html = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
-        if is_html {
+        if is_active_document(headers) {
             // Never let a browser render an arbitrary machine response as a
             // page outside the one path meant to serve one.
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
             );
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment"),
-            );
+            if !is_attachment(headers) {
+                headers.insert(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment"),
+                );
+            }
         }
-        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-            headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-            );
-        }
+        // Replaces every policy the machine sent: it has no say in this one.
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(MACHINE_CSP),
+        );
     }
     // Belt and suspenders against MIME-sniffing a crafted response into
     // something a browser executes or renders. The known viewer already
@@ -4591,6 +4920,31 @@ mod tests {
                 &h
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_non_hex_machine_redirects_to_its_issued_share_label() {
+        const ID: &str = "space-0123456789abcdef";
+        let r = kept("m.share.example");
+        let h = HeaderMap::new();
+        let token = "a".repeat(40);
+        let go = |path: &str| legacy_share_redirect(&r, &path.parse().unwrap(), &h);
+        assert_eq!(crate::share_web::derived_label(ID), None);
+        assert_eq!(go(&format!("/m/{ID}/share/aaaa1111bbbb2222/")), None);
+        let (record, _) = r
+            .register_machine(&person("ada"), ID, None, None, true)
+            .await
+            .unwrap();
+        let label = &record.share_label;
+        assert!(crate::share_web::is_machine_label(label));
+        assert_eq!(
+            go(&format!("/m/{ID}/share/aaaa1111bbbb2222/app?v=1")).as_deref(),
+            Some(format!("https://saaaa1111bbbb2222-{label}.m.share.example/app?v=1").as_str())
+        );
+        assert_eq!(
+            go(&format!("/m/{ID}/share/pub/{token}")).as_deref(),
+            Some(format!("https://p{token}-{label}.m.share.example/").as_str())
         );
     }
 
@@ -4944,6 +5298,443 @@ mod tests {
         driver.abort();
     }
 
+    fn idle_machine(id: &str, registrant: Registrant) -> Arc<Machine> {
+        machine_over(tokio::io::duplex(64).0, id, registrant)
+    }
+
+    /// Connects a computer of `owner`, and returns the streams that reach it.
+    fn connect(
+        relay: &Relay,
+        id: &str,
+        owner: &str,
+    ) -> tokio::sync::mpsc::Receiver<mux::MuxStream> {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (tx, reached) = tokio::sync::mpsc::channel(16);
+        mux::spawn(
+            theirs.compat(),
+            yamux::Mode::Server,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        let machine = machine_over(ours, id, Registrant::Account(owner.into()));
+        relay.machines.lock().unwrap().insert(id.into(), machine);
+        reached
+    }
+
+    fn machine_over(a: tokio::io::DuplexStream, id: &str, registrant: Registrant) -> Arc<Machine> {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        Arc::new(Machine {
+            id: id.into(),
+            registrant,
+            token_sha256: None,
+            version: "0.0.0".into(),
+            phone_support: false,
+            connected_at: SystemTime::now(),
+            generation: 1,
+            handle,
+            counters: Arc::default(),
+            active: AtomicU32::new(0),
+            last_heartbeat: Mutex::new(Instant::now()),
+            abort: driver.abort_handle(),
+            clients_cut: Mutex::default(),
+            user_cuts: Mutex::default(),
+            clients: Mutex::default(),
+        })
+    }
+
+    fn person(user: &str) -> Identity {
+        Identity {
+            user: user.into(),
+            account: user.into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_an_account_is_not_metered_as_an_erased_one() {
+        let relay = relay(None);
+        let machine = idle_machine("machine-0001", Registrant::Account("ada".into()));
+        machine.client_enter(&person("bob"));
+
+        let who = machine.recent_client().unwrap();
+        assert_eq!(who.user, "bob");
+        let hold = relay.hold_recent_client(&machine, &who).unwrap();
+        // The erasure waits until the stream is in the meter.
+        let erasing = relay.begin_erase("bob");
+        {
+            let done = erasing.requests_done();
+            tokio::pin!(done);
+            assert!(futures_util::poll!(done.as_mut()).is_pending());
+            drop(hold);
+            assert!(futures_util::poll!(done.as_mut()).is_ready());
+        }
+        assert!(relay.hold_recent_client(&machine, &who).is_none());
+        // It forgets them on the machine before it ends.
+        machine.clients.lock().unwrap().remove("bob");
+        drop(erasing);
+        assert!(relay.hold_recent_client(&machine, &who).is_none());
+    }
+
+    const COMPUTER: &str = "machine-0001";
+    const SPACE: &str = "space-0001";
+
+    /// Ada's computer, shared with bob when `computer_shared`, provides
+    /// carol's Space, always shared with him. Also returns his token.
+    async fn a_shared_computer(computer_shared: bool) -> (Relay, String) {
+        let issuer = crate::oidc::testing::FakeIssuer::new("https://auth.test/realms/cua");
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(cua_push::PushHub::new(
+            cua_push::Registry::open(dir.path().join("push.json")).unwrap(),
+            Arc::new(cua_push::MockProvider::new()),
+        ));
+        let relay = Relay::new(RelayConfig {
+            oidc: Some(Arc::new(OidcValidator::with_jwks(
+                crate::oidc::OidcConfig::new("https://auth.test/realms/cua"),
+                issuer.jwks(),
+            ))),
+            device_enrollment: false,
+            push: Some(crate::push_api::PushConfig::new(hub)),
+            ..RelayConfig::default()
+        });
+        let bob = ["bob".to_owned()];
+        let allow = computer_shared.then_some(&bob[..]);
+        for (owner, id, allow) in [("ada", COMPUTER, allow), ("carol", SPACE, Some(&bob[..]))] {
+            relay
+                .register_machine(&person(owner), id, None, allow, true)
+                .await
+                .unwrap();
+        }
+        relay
+            .directory
+            .set_host(SPACE, Some(COMPUTER))
+            .await
+            .unwrap();
+        (relay, issuer.token("bob", None, "cua-relay", 600))
+    }
+
+    fn ask(path: &str) -> http::request::Builder {
+        axum::http::Request::builder().uri(format!("/m/{COMPUTER}{path}"))
+    }
+
+    /// Bob's call for the thread of carol's Space.
+    fn ask_thread(token: &str) -> http::request::Builder {
+        ask(THREAD_GRANT_PATHS[0])
+            .method("POST")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(THREAD_SPACE_HEADER, SPACE)
+    }
+
+    /// The relay's answer, or `None` when the request reached the computer
+    /// (which never answers).
+    async fn refusal(
+        relay: &Relay,
+        reached: &mut tokio::sync::mpsc::Receiver<mux::MuxStream>,
+        request: http::request::Builder,
+    ) -> Option<StatusCode> {
+        use tower::ServiceExt as _;
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                stream = reached.recv() => {
+                    assert!(stream.is_some(), "the computer disconnected");
+                    None
+                }
+                answer = relay.router().oneshot(request) => Some(answer.unwrap().status()),
+            }
+        })
+        .await
+        .expect("neither refused nor forwarded")
+    }
+
+    /// An erasure removes a computer's record before it disconnects it.
+    #[tokio::test]
+    async fn a_connected_computer_without_a_record_is_not_reached() {
+        use base64::Engine as _;
+        let claims = serde_json::json!({
+            "s": "viewer", "r": "sess", "p": "bob", "n": "abc",
+            "e": (assertion::now_secs() + 600) * 1000,
+        });
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let ticket = format!("/media?ticket=v1.{claims}.c2ln");
+        for (removed, erasing) in [(true, false), (true, true), (false, true)] {
+            let what = format!("removed: {removed}, erasing: {erasing}");
+            // Not shared with bob for the thread call: his role on the
+            // computer would answer it before the Space's does.
+            let (shared, _) = a_shared_computer(true).await;
+            let (relay, bob) = a_shared_computer(false).await;
+            let mut at_shared = connect(&shared, COMPUTER, "ada");
+            let mut at_relay = connect(&relay, COMPUTER, "ada");
+            for path in ["/media?sig=abc", &ticket] {
+                let reached = refusal(&shared, &mut at_shared, ask(path)).await;
+                assert_eq!(reached, None, "{path}");
+            }
+            let reached = refusal(&relay, &mut at_relay, ask_thread(&bob)).await;
+            assert_eq!(reached, None, "thread");
+            let audited = relay.audit_kinds("ada");
+
+            let _erasing = erasing.then(|| (shared.begin_erase("ada"), relay.begin_erase("ada")));
+            if removed {
+                shared.directory.remove(COMPUTER).await.unwrap();
+                relay.directory.remove(COMPUTER).await.unwrap();
+            }
+            for path in ["/media?sig=abc", &ticket] {
+                let refused = refusal(&shared, &mut at_shared, ask(path)).await;
+                assert_eq!(refused, Some(StatusCode::BAD_GATEWAY), "{what}: {path}");
+            }
+            let refused = refusal(&relay, &mut at_relay, ask_thread(&bob)).await;
+            assert_eq!(refused, Some(StatusCode::FORBIDDEN), "{what}: thread");
+            for relay in [&shared, &relay] {
+                assert!(relay.machine(COMPUTER).is_some(), "{what}: disconnected");
+                assert!(relay.audit_kinds("").is_empty(), "{what}: audit log");
+            }
+            assert_eq!(relay.audit_kinds("ada"), audited, "{what}: audit log");
+        }
+    }
+
+    /// A caller cannot find out which computers exist, or are being erased,
+    /// by asking them for a thread.
+    #[tokio::test]
+    async fn a_thread_call_is_refused_alike_whether_the_computer_exists() {
+        use tower::ServiceExt as _;
+        const UNSHARED_COMPUTER: &str = "machine-0002";
+        const UNKNOWN_COMPUTER: &str = "machine-0003";
+        const OTHER_HOST: &str = "machine-0004";
+        const UNSHARED_SPACE: &str = "space-0002";
+        const UNKNOWN_SPACE: &str = "space-0003";
+
+        let (relay, bob) = a_shared_computer(false).await;
+        for (owner, id) in [
+            ("dave", UNSHARED_COMPUTER),
+            ("dave", OTHER_HOST),
+            ("carol", UNSHARED_SPACE),
+        ] {
+            relay
+                .register_machine(&person(owner), id, None, None, true)
+                .await
+                .unwrap();
+        }
+        relay
+            .directory
+            .set_host(UNSHARED_SPACE, Some(OTHER_HOST))
+            .await
+            .unwrap();
+        let mut reached = connect(&relay, COMPUTER, "ada");
+        // The shared Space's thread is reached until the erasure starts.
+        let answer = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(answer, None);
+        let audited = || ["", "ada", "bob", "carol", "dave"].map(|a| relay.audit_kinds(a));
+        let before = audited();
+        let _erasing = relay.begin_erase("ada");
+
+        let ask = |computer: &str, path: &str, grpc: bool, space: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .uri(format!("/m/{computer}{path}"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {bob}"));
+            if grpc {
+                request = request.header(header::CONTENT_TYPE, "application/grpc");
+            }
+            if let Some(space) = space {
+                request = request.header(THREAD_SPACE_HEADER, space);
+            }
+            let answer = relay
+                .router()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap());
+            async {
+                let (head, body) = tokio::time::timeout(Duration::from_secs(10), answer)
+                    .await
+                    .expect("forwarded")
+                    .unwrap()
+                    .into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                // Every header, `x-cua-relay-error` and the gRPC ones included.
+                (head.status, head.headers, body)
+            }
+        };
+        let thread = THREAD_GRANT_PATHS[0];
+        let not_provided = |space| format!("relay:{space} is not a Space this computer provides");
+        let cases = [
+            (thread, Some(SPACE), not_provided(SPACE)),
+            (thread, Some(UNSHARED_SPACE), not_provided(UNSHARED_SPACE)),
+            (
+                thread,
+                Some(UNKNOWN_SPACE),
+                format!(
+                    "relay:{UNKNOWN_SPACE} is not shared with your account, so its thread is \
+                     not either"
+                ),
+            ),
+            (
+                "/other",
+                Some(SPACE),
+                format!(
+                    "this computer is not shared with your account; relay:{SPACE} being shared \
+                     with you reaches only its thread here, not /other"
+                ),
+            ),
+            (
+                thread,
+                None,
+                "this computer is not shared with your account".to_owned(),
+            ),
+        ];
+        // First with the erased computer's record, then without it.
+        for removed in [false, true] {
+            if removed {
+                relay.directory.remove(COMPUTER).await.unwrap();
+            }
+            for (path, space, message) in &cases {
+                for grpc in [false, true] {
+                    let what = format!("removed: {removed}, {path}, {space:?}, grpc: {grpc}");
+                    let unshared = ask(UNSHARED_COMPUTER, path, grpc, *space).await;
+                    if grpc {
+                        assert_eq!(unshared.0, StatusCode::OK, "{what}");
+                        assert_eq!(unshared.1["grpc-status"], "7", "{what}");
+                    } else {
+                        assert_eq!(unshared.0, StatusCode::FORBIDDEN, "{what}");
+                        assert_eq!(unshared.2, message.as_bytes(), "{what}");
+                    }
+                    let unknown = ask(UNKNOWN_COMPUTER, path, grpc, *space).await;
+                    assert_eq!(unknown, unshared, "{what}: unknown");
+                    let erasing = ask(COMPUTER, path, grpc, *space).await;
+                    assert_eq!(erasing, unshared, "{what}: erasing");
+                }
+            }
+        }
+        assert!(reached.try_recv().is_err(), "forwarded");
+        assert_eq!(audited(), before, "audit log");
+        assert!(relay.grants.machines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_space_whose_owner_is_erased_grants_no_thread() {
+        let (relay, bob) = a_shared_computer(false).await;
+        let mut reached = connect(&relay, COMPUTER, "ada");
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, None);
+        let erasing = relay.begin_erase("carol");
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, Some(StatusCode::FORBIDDEN));
+        // An erasure that gave up lets go of the Space.
+        drop(erasing);
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, None);
+    }
+
+    /// The upgrade outlives the request that presented the machine token.
+    #[tokio::test]
+    async fn a_computer_does_not_join_while_its_owner_is_erased() {
+        let relay = relay(None);
+        let id = "machine-0001";
+        let (_, token) = relay
+            .register_machine(&person("ada"), id, None, None, true)
+            .await
+            .unwrap();
+        let credential = JoinCredential {
+            registrant: Registrant::Account("ada".into()),
+            token_sha256: Some(crate::directory::hash_token(&token)),
+        };
+        let join = || {
+            let machines = relay.machines.lock().unwrap();
+            relay
+                .check_join(&machines, id, &credential)
+                .map_err(|r| (r.status, r.message))
+        };
+        assert_eq!(join(), Ok(()));
+        let erasing = relay.begin_erase("ada");
+        let refused = (StatusCode::UNAUTHORIZED, crate::erasure::ERASED);
+        assert_eq!(join(), Err(refused));
+        drop(erasing);
+        assert_eq!(join(), Ok(()));
+    }
+
+    /// A machine on a static token has no directory record, yet its share
+    /// links keep naming it.
+    #[tokio::test]
+    async fn a_static_machine_keeps_the_share_label_it_uses() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        const LABEL: &str = "0123456789abcdef";
+        let relay = relay(Some("m.share.example"));
+        let id = format!("{LABEL}0000");
+        let (a, _b) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        relay.machines.lock().unwrap().insert(
+            id.clone(),
+            Arc::new(Machine {
+                id: id.clone(),
+                registrant: Registrant::Static(0),
+                token_sha256: None,
+                version: "0.0.0".into(),
+                phone_support: false,
+                connected_at: SystemTime::now(),
+                generation: 1,
+                handle,
+                counters: Arc::default(),
+                active: AtomicU32::new(0),
+                last_heartbeat: Mutex::new(Instant::now()),
+                abort: driver.abort_handle(),
+                clients_cut: Mutex::default(),
+                user_cuts: Mutex::default(),
+                clients: Mutex::default(),
+            }),
+        );
+        let ada = Identity {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        let other = format!("{LABEL}ffff");
+        let host = format!("saaaa1111bbbb2222-{LABEL}.m.share.example");
+        let serves = || relay.share_origin(&host).map(|(_, id)| id);
+        assert_eq!(serves().as_ref(), Some(&id));
+        assert!(matches!(
+            relay.register_machine(&ada, &other, None, None, true).await,
+            Err(DirectoryError::Conflict(_))
+        ));
+        assert_eq!(serves().as_ref(), Some(&id));
+
+        // Once it is gone the label can be registered, and the record wins
+        // over a static machine that derives the same one.
+        let machine = relay.machines.lock().unwrap().remove(&id).unwrap();
+        assert_eq!(serves(), None);
+        relay
+            .register_machine(&ada, &other, None, None, true)
+            .await
+            .unwrap();
+        relay.machines.lock().unwrap().insert(id, machine);
+        assert_eq!(serves(), Some(other));
+    }
+
     /// A static join that lands after the registration route's early check:
     /// the registration itself must refuse, and leave no record.
     #[tokio::test]
@@ -5100,6 +5891,77 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_cannot_replace_the_relays_policy() {
+        for path in ["/files/a.json", "/cua.env.v1.X/Y", "/viewership"] {
+            for phone in [false, true] {
+                let mut h = HeaderMap::new();
+                h.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                for lax in ["default-src * 'unsafe-inline'", "script-src *"] {
+                    h.append(header::CONTENT_SECURITY_POLICY, lax.parse().unwrap());
+                }
+                harden_machine_response(&mut h, path, phone);
+                let sent: Vec<_> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().collect();
+                assert_eq!(sent, [MACHINE_CSP]);
+                // Data keeps its type and is not turned into a download.
+                assert_eq!(h[header::CONTENT_TYPE], "application/json");
+                assert!(!h.contains_key(header::CONTENT_DISPOSITION));
+            }
+        }
+    }
+
+    #[test]
+    fn documents_that_can_run_script_become_downloads() {
+        let harden = |types: &[&str], disposition: Option<&str>| {
+            let mut h = HeaderMap::new();
+            for t in types {
+                h.append(header::CONTENT_TYPE, t.parse().unwrap());
+            }
+            if let Some(d) = disposition {
+                h.insert(header::CONTENT_DISPOSITION, d.parse().unwrap());
+            }
+            harden_machine_response(&mut h, "/files/x", false);
+            h
+        };
+        for active in [
+            &["text/html"][..],
+            &["TEXT/HTML ; charset=utf-8"],
+            &["text/html (comment)"],
+            &["application/xhtml+xml"],
+            &["image/svg+xml; charset=utf-8"],
+            &["text/xml"],
+            &["Application/XML"],
+            &["application/xslt+xml"],
+            &["text/xsl"],
+            &["multipart/x-mixed-replace; boundary=b"],
+            &["application/json, text/html"],
+            &["application/json", "image/svg+xml"],
+        ] {
+            let h = harden(active, Some("inline"));
+            let types: Vec<_> = h.get_all(header::CONTENT_TYPE).iter().collect();
+            assert_eq!(types, ["application/octet-stream"], "{active:?}");
+            assert_eq!(h[header::CONTENT_DISPOSITION], "attachment", "{active:?}");
+            assert_eq!(h[header::CONTENT_SECURITY_POLICY], MACHINE_CSP);
+            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+        // A download keeps the file name the machine gave it.
+        let named = "attachment; filename*=UTF-8''logo.svg";
+        let h = harden(&["image/svg+xml"], Some(named));
+        assert_eq!(h[header::CONTENT_DISPOSITION], named);
+        for data in [
+            "application/json",
+            "application/grpc-web+proto",
+            "application/octet-stream",
+            "image/png",
+            "text/plain; charset=utf-8",
+            "video/mp4",
+        ] {
+            let h = harden(&[data], None);
+            assert_eq!(h[header::CONTENT_TYPE], data);
+            assert!(!h.contains_key(header::CONTENT_DISPOSITION), "{data}");
+        }
+    }
+
+    #[test]
     fn only_the_known_viewer_may_answer_with_html() {
         let mut h = HeaderMap::new();
         h.insert(
@@ -5145,6 +6007,8 @@ mod tests {
             "default-src 'self'; sandbox allow-same-origin allow-scripts allow-top-navigation",
             "Sandbox allow-same-origin; script-src 'self'",
             "sandbox",
+            "default-src 'self', sandbox allow-same-origin allow-scripts",
+            "img-src *,sandbox allow-same-origin; script-src *, Sandbox allow-popups",
         ] {
             let mut h = HeaderMap::new();
             h.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
@@ -5155,12 +6019,14 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap();
-            let sandboxes: Vec<&str> = csp
-                .split(';')
-                .map(str::trim)
-                .filter(|d| d.to_ascii_lowercase().starts_with("sandbox"))
-                .collect();
-            assert_eq!(sandboxes, ["sandbox allow-scripts"], "{hostile} -> {csp}");
+            for policy in csp.split(',') {
+                let sandboxes: Vec<&str> = policy
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|d| d.to_ascii_lowercase().starts_with("sandbox"))
+                    .collect();
+                assert_eq!(sandboxes, ["sandbox allow-scripts"], "{hostile} -> {csp}");
+            }
         }
         assert_eq!(
             phone_viewer.get(header::CONTENT_SECURITY_POLICY).unwrap(),

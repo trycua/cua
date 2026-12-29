@@ -147,7 +147,7 @@ jobs:
           Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -like '*Cua*' } | ForEach-Object { throw "uninstall registry key remains: $($_.DisplayName)" }
           Write-Host 'uninstall clean'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: gh-windows
@@ -164,7 +164,7 @@ jobs:
     timeout-minutes: 25
     steps:
       # A local action needs the repo on disk; this job has no other checkout.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: .github/actions
           persist-credentials: false
@@ -182,7 +182,7 @@ jobs:
         run: |
           ls -la dl
           sudo apt-get install -y ./dl/cua-spaces_*_amd64.deb
-          test -x /usr/bin/cua-spaces
+          test -x /usr/bin/cua-spaces-app
           test -f /usr/share/applications/cua-spaces.desktop
           ls -la "/opt/Cua Spaces/chrome-sandbox" || true
 
@@ -207,23 +207,23 @@ jobs:
           sleep 8
           xprop -id "$wid" WM_CLASS _NET_WM_NAME | tee out/$label-wm.txt
           wmctrl -l | tee out/$label-wmctrl.txt
-          pgrep -a -x cua-spaces | head -5
+          pgrep -a -x cua-spaces-app | head -5
           import -window root out/gh-linux-$label.png
           tail -30 out/$label.log
-          pkill -x cua-spaces; pkill -x openbox; sleep 2
+          pkill -x cua-spaces-app; pkill -x openbox; sleep 2
           SH
           sed -i 's/^          //' launch.sh; chmod +x launch.sh
           Xvfb :99 -screen 0 1440x900x24 -nolisten tcp >/dev/null 2>&1 &
           sleep 2
           # Stock Ubuntu 24.04 restricts unprivileged user namespaces, so the
           # non-setuid chrome-sandbox may need --no-sandbox. Record both.
-          if ./launch.sh deb-sandbox cua-spaces; then echo "deb starts with sandbox: yes"; else echo "deb starts with sandbox: NO"; pkill -x cua-spaces || true; sleep 2; ./launch.sh deb cua-spaces --no-sandbox; fi
+          if ./launch.sh deb-sandbox cua-spaces-app; then echo "deb starts with sandbox: yes"; else echo "deb starts with sandbox: NO"; pkill -x cua-spaces-app || true; sleep 2; ./launch.sh deb cua-spaces-app --no-sandbox; fi
 
       - name: Remove the .deb
         run: |
           sudo apt-get remove -y cua-spaces
-          test ! -e /usr/bin/cua-spaces
-          test ! -e "/opt/Cua Spaces/cua-spaces"
+          test ! -e /usr/bin/cua-spaces-app
+          test ! -e "/opt/Cua Spaces/cua-spaces-app"
           test ! -f /usr/share/applications/cua-spaces.desktop
           echo 'remove clean'
 
@@ -236,7 +236,7 @@ jobs:
           sleep 2
           ./launch.sh appimage /tmp/app.AppImage --no-sandbox
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: gh-linux

@@ -578,6 +578,89 @@ async fn the_mailbox_carries_requests_to_the_holder_and_answers_back() {
     assert_eq!(v["epoch"], 0);
 }
 
+/// An account whose holder does not take, or takes and does not read, is
+/// refused past its bytes; what a sender that hung up had queued is free at
+/// once, and the largest request still goes through.
+#[tokio::test]
+async fn the_mailbox_holds_a_limited_number_of_bytes() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let holder = device(&issuer, &base, "ada").await;
+    keys(&base, &holder, &[&holder]).await;
+    let (_, v) = holder.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+
+    let request = |path: &str, body: Vec<u8>| {
+        reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .bearer_auth(&holder.token)
+            .header("x-cua-device-session", &holder.session)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let mut large = sealed(1);
+    large["c"] = json!("A".repeat(63 << 20));
+    let large = json!({"method": "submit", "params": {"sealed": large}}).to_string();
+    let send = || tokio::spawn(request("/v1/pool/rpc", large.clone().into_bytes()));
+    let waiting = |n: u64| {
+        let (holder, base) = (&holder, &base);
+        async move {
+            for _ in 0..600 {
+                let (_, v) = holder.get(base, "/v1/pool").await;
+                if v["waiting_requests"] == n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("never {n} requests waiting");
+        }
+    };
+
+    let first = send();
+    waiting(1).await;
+    let second = send();
+    waiting(2).await;
+    let r = send().await.unwrap().unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.headers().contains_key("retry-after"));
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "busy");
+
+    // One sender hangs up: its request goes, and there is room again.
+    first.abort();
+    waiting(1).await;
+    let third = send();
+    waiting(2).await;
+
+    // The holder takes them, one at a time, and reads neither.
+    let take = || {
+        let body = json!({"epoch": e, "wait_ms": 0}).to_string();
+        request("/v1/pool/rpc/take", body.into_bytes())
+    };
+    let unread = take().await.unwrap();
+    waiting(1).await;
+    let read = take().await.unwrap();
+    waiting(0).await;
+    let r = send().await.unwrap().unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Read, a request is whole and its bytes are free.
+    let v: Value = read.json().await.unwrap();
+    assert_eq!(v["requests"].as_array().unwrap().len(), 1);
+    let got = &v["requests"][0];
+    assert_eq!(got["method"], "submit");
+    assert_eq!(got["caller"]["account"], "ada");
+    let c = got["params"]["sealed"]["c"].as_str().unwrap();
+    assert_eq!(c.len(), 63 << 20);
+    let fourth = send();
+    waiting(1).await;
+    drop(unread);
+    for t in [second, third, fourth] {
+        t.abort();
+    }
+    waiting(0).await;
+}
+
 #[tokio::test]
 async fn an_unenrolled_caller_is_refused() {
     let issuer = FakeIssuer::new(ISSUER);

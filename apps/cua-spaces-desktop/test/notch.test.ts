@@ -186,6 +186,23 @@ describe("the notch end to end (fake helper)", () => {
     await vi.waitFor(() => expect(again.received.map((m) => m.type)).toEqual(["hello", "state", "thumbnail"]));
   });
 
+  it("clears a dropped thumbnail in the helper, and a restarted helper does not get it back", async () => {
+    const { notch, children, clock } = setup();
+    const c = children[0]!;
+    c.say({ type: "stage", open: true });
+    await vi.waitFor(() => expect(c.received.some((m) => m.type === "thumbnail")).toBe(true));
+    c.say({ type: "stage", open: false });
+    notch.dropThumbnail("local:aurora");
+    await vi.waitFor(() => expect(c.received.at(-1)).toEqual({ type: "thumbnail", id: "local:aurora" }));
+    c.exitCode = 1;
+    c.emit("exit", 1, null);
+    clock.advance(500);
+    const again = children[1]!;
+    await vi.waitFor(() => expect(again.received.map((m) => m.type)).toContain("state"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(again.received.some((m) => m.type === "thumbnail")).toBe(false);
+  });
+
   // The recheck on a Mac without a notch: the setting taken over from the
   // SwiftUI app hides the notch at launch, the helper reports a screen with
   // no notch, and turning the setting on shows it with a layout for that

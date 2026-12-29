@@ -20,7 +20,8 @@ async-trait = "0.1"
 base64 = { workspace = true }
 uuid = { workspace = true }
 ring = "0.17"
-sha2 = { workspace = true }
+# Visual identity for full frames and target crops.
+blake3 = "1"
 image = { workspace = true }
 # Use image's existing decoder on a borrowed JPEG header in the frame worker.
 zune-jpeg = "0.5.5"

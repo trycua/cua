@@ -14,7 +14,7 @@ function request(overrides = {}) {
     cwd: "/work",
     shell: ["bash", "-c"],
     requestId: undefined,
-    epoch: 0,
+    epoch: 1,
     spillTo: undefined,
     append: async () => {},
     running: new Set(),
@@ -41,7 +41,7 @@ test("a string command runs through the shell with the key, epoch and working di
   assert.equal(command.cwd, "/work")
   assert.equal(command.requestId, "7:call-1:0@3")
   assert.equal(command.epoch, 3n)
-  assert.equal(command.tag, "pi:7:call-1:0@3")
+  assert.equal(command.tag, "pi:7:call-1:0@3#3")
   assert.equal(command.env.get("A"), "1")
   assert.deepEqual(chunks, [["stdout", "hi\n"]])
 })
@@ -114,7 +114,7 @@ test("aborting kills the command's process group", async () => {
   assert.equal(result.error.code, "aborted")
   assert.deepEqual(spacesd.calls[0], [
     "ProcessService/SignalProcess",
-    { process: { tag: "pi:r1" }, signal: "SIGNAL_KILL", processGroup: true },
+    { process: { tag: "pi:r1#1" }, signal: "SIGNAL_KILL", processGroup: true },
   ])
 })
 
@@ -146,4 +146,92 @@ test("without inherited environment the command runs under env -i", async () => 
   assert.equal(command.program, "env")
   assert.deepEqual(command.args, ["-i", "ONLY=this", "printenv"])
   assert.equal(command.env.size, 0)
+})
+
+test("a spill file that cannot be written neither crashes the driver nor fails the command; the lost output is reported", async () => {
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on("unhandledRejection", onUnhandled)
+  try {
+    for (const failing of ["create", "append"]) {
+      const guest = new FakeProcess([out("a\n"), out("b\n")])
+      const full = async () => {
+        throw new Error("ENOSPC: no space left on device")
+      }
+      const seen = []
+      let appends = 0
+      const running = execOnSpacesd(
+        new FakeSpacesd(() => guest),
+        request({
+          options: { spill: { afterBytes: 100, afterLines: 1 }, onOutput: (text, _c, { stream }) => seen.push([stream, text]) },
+          spillTo: failing === "create" ? full : async () => "/tmp/pi-output-1.log",
+          append: async () => {
+            appends++
+            await full()
+          },
+        }),
+        context,
+      )
+      // The command goes on for a while after the write failed.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      guest.push(out("c\n"))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      guest.push(exit({ code: 0 }))
+      assert.deepEqual(await running, { ok: true, value: { exitCode: 0 } }, "no spillPath: the file is incomplete")
+      assert.equal(seen.filter(([stream]) => stream === "stdout").map(([, text]) => text).join(""), "a\nb\nc\n")
+      assert.match(seen.at(-1)[1], /full output could not be saved: ENOSPC/)
+      assert.ok(appends <= 1, "nothing is appended after the failure")
+    }
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off("unhandledRejection", onUnhandled)
+  }
+})
+
+test("a command without a positive epoch is a caller's bug, not an unfenced command", async () => {
+  for (const epoch of [0, -1, 1.5, undefined, Number.NaN]) {
+    const spacesd = new FakeSpacesd(() => [exit({ code: 0 })])
+    await assert.rejects(execOnSpacesd(spacesd, request({ epoch }), context), /positive fencing epoch/)
+    assert.equal(spacesd.spawned.length, 0)
+  }
+})
+
+test("an abort while the command is being spawned still kills it", async () => {
+  const process = new FakeProcess([])
+  const { controller, context: aborting } = abortable()
+  const spacesd = new FakeSpacesd(() => {
+    controller.abort()
+    setTimeout(() => process.push(exit({ code: 0 })), 10)
+    return process
+  })
+  const result = await execOnSpacesd(spacesd, request({ requestId: "r1" }), aborting)
+  assert.equal(result.error?.code, "aborted")
+  assert.equal(spacesd.calls[0]?.[0], "ProcessService/SignalProcess")
+})
+
+test("output waits in the guest while the spill file is slow", async () => {
+  const chunk = out("x".repeat(1 << 20))
+  let read = 0
+  const process = new FakeProcess([])
+  process.nextEvent = async () => (++read <= 64 ? chunk : exit({ code: 0 }))
+  let release
+  const slow = new Promise((resolve) => (release = resolve))
+  let written = 0
+  const running = execOnSpacesd(
+    new FakeSpacesd(() => process),
+    request({
+      options: { spill: { afterBytes: 1, afterLines: 1 } },
+      spillTo: async () => "/tmp/pi-output-1.log",
+      append: async (_path, bytes) => {
+        await slow
+        written += bytes.length
+      },
+    }),
+    context,
+  )
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(read < 16, `${read} MiB were read ahead of the spill file`)
+  release()
+  assert.equal((await running).value.spillPath, "/tmp/pi-output-1.log")
+  assert.equal(written, 64 << 20)
 })

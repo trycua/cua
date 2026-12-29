@@ -601,18 +601,20 @@ message GetServiceEndpointRequest {
 // Response for `SandboxService.GetServiceEndpoint`.
 message GetServiceEndpointResponse {
   // Base URL, for example
-  // "http://127.0.0.1:52011/v1/sandboxes/dev/svc/mcp". Append the path.
+  // "http://127.0.0.1:52011/v1/sandboxes/local:dev/svc/mcp". Append the path.
   string url = 1;
-  // Headers every request needs (the daemon's loopback bearer).
+  // Headers every request needs: a bearer for this service only, good until
+  // the sandbox stops, is suspended or is deleted. Ask again then.
   repeated HttpHeader headers = 2;
 }
 
 // Response for `SandboxService.GetEnvEndpoint`.
 message GetEnvEndpointResponse {
   // Loopback passthrough base URL, for example
-  // "http://127.0.0.1:52011/v1/sandboxes/dev/env". Append the gRPC path.
+  // "http://127.0.0.1:52011/v1/sandboxes/local:dev/env". Append the gRPC path.
   string url = 1;
-  // Bearer token for the passthrough (the daemon's loopback token).
+  // Bearer for `url`: opens this env only, until the sandbox stops, is
+  // suspended or is deleted. Ask again then.
   string token = 2;
   // spacesd version reported by the probe.
   string spacesd_version = 3;

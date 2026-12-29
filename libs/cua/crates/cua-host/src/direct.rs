@@ -80,6 +80,10 @@ pub fn lan_ip() -> Option<IpAddr> {
     s.local_addr().ok().map(|a| a.ip())
 }
 
+/// How long the `tailscale` CLI may take: it asks its daemon, and one that is
+/// stuck never answers.
+const TAILSCALE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// This machine's Tailscale IPv4 address, when the `tailscale` CLI is
 /// installed and answers (`tailscale ip -4`).
 pub fn tailscale_ip() -> Option<IpAddr> {
@@ -88,12 +92,10 @@ pub fn tailscale_ip() -> Option<IpAddr> {
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ];
     for bin in candidates {
-        let Ok(out) = crate::service::no_window(&mut std::process::Command::new(bin))
-            .args(["ip", "-4"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
+        let Ok(out) = crate::service::output_within(
+            std::process::Command::new(bin).args(["ip", "-4"]),
+            TAILSCALE_TIMEOUT,
+        ) else {
             continue;
         };
         if !out.status.success() {
@@ -143,12 +145,10 @@ pub fn tailnet_login() -> Option<String> {
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ];
     for bin in candidates {
-        let Ok(out) = crate::service::no_window(&mut std::process::Command::new(bin))
-            .args(["status", "--json"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-        else {
+        let Ok(out) = crate::service::output_within(
+            std::process::Command::new(bin).args(["status", "--json"]),
+            TAILSCALE_TIMEOUT,
+        ) else {
             continue;
         };
         if out.status.success() {

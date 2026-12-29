@@ -289,11 +289,37 @@ fn glob_match(pat: &str, name: &str) -> bool {
     }
 }
 
-fn walk(dir: &Path, depth: u32, exclude: &[String], base: &Path, out: &mut Vec<(PathBuf, u64)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
+/// `Ok(None)` for what is not there; any other failure is one, since what
+/// cannot be read must not count as empty.
+fn present<T>(path: &Path, r: std::io::Result<T>) -> Result<Option<T>, String> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The entries of `dir`; none when it is not there.
+fn entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
+    let all = std::fs::read_dir(dir).and_then(Iterator::collect);
+    Ok(present(dir, all)?.unwrap_or_default())
+}
+
+/// Lists what is under `dir` into `out`, and the directories it could not
+/// read into `errors`.
+fn walk(
+    dir: &Path,
+    depth: u32,
+    exclude: &[String],
+    base: &Path,
+    out: &mut Vec<(PathBuf, u64)>,
+    errors: &mut Vec<String>,
+) {
+    let found = entries(dir).unwrap_or_else(|e| {
+        errors.push(e);
+        vec![]
+    });
+    for e in found {
         let name = e.file_name().to_string_lossy().to_string();
         if exclude.iter().any(|p| glob_match(p, &name)) {
             continue;
@@ -306,7 +332,7 @@ fn walk(dir: &Path, depth: u32, exclude: &[String], base: &Path, out: &mut Vec<(
                 md.map_or(0, |m| m.len()),
             ));
         } else if md.as_ref().is_some_and(|m| m.is_dir()) {
-            walk(&p, depth - 1, exclude, base, out);
+            walk(&p, depth - 1, exclude, base, out, errors);
         } else {
             out.push((
                 p.strip_prefix(base).unwrap_or(&p).to_path_buf(),
@@ -375,6 +401,55 @@ fn matched(
         out.push((pid, kind.clone(), args));
     }
     Ok(out)
+}
+
+/// Pages of one list before giving up (50 items each).
+const PAGES_MAX: u64 = 200;
+
+/// Every item under `key` of a Hetzner list, page by page: the API answers
+/// with at most 50 and names the next page.
+fn all_pages(
+    key: &str,
+    mut get: impl FnMut(u64) -> Result<Value, String>,
+) -> Result<Vec<Value>, String> {
+    let mut items = Vec::new();
+    let mut page = 1;
+    for _ in 0..PAGES_MAX {
+        let mut v = get(page)?;
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            return Err(format!("hetzner {key}: {err}"));
+        }
+        match v[key].take() {
+            Value::Array(xs) => items.extend(xs),
+            _ => return Err(format!("hetzner {key}: no list in the answer")),
+        }
+        match v["meta"]["pagination"]["next_page"].as_u64() {
+            Some(next) => page = next,
+            None => return Ok(items),
+        }
+    }
+    Err(format!("hetzner {key}: more than {PAGES_MAX} pages"))
+}
+
+fn hetzner_get(token: &str, path: &str, selector: &str, page: u64) -> Result<Value, String> {
+    use std::io::Write;
+    let url = format!(
+        "https://api.hetzner.cloud/v1/{path}?label_selector={}&per_page=50&page={page}",
+        selector.replace('=', "%3D")
+    );
+    // The token goes through curl's stdin config, never argv.
+    let mut child = Command::new("curl")
+        .args(["-sS", "--max-time", "30", "-K", "-", &url])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    {
+        let mut si = child.stdin.take().ok_or("curl stdin")?;
+        let _ = writeln!(si, "header = \"Authorization: Bearer {token}\"");
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("hetzner {path}: {e}"))
 }
 
 fn collect_one(src: &Source, inv: &mut Inventory) -> Result<(), String> {
@@ -476,12 +551,10 @@ fn collect_one(src: &Source, inv: &mut Inventory) -> Result<(), String> {
             }
         }
         Source::Spaces { home } => {
-            if let Ok(rd) = std::fs::read_dir(Path::new(home).join("sandboxes")) {
-                for e in rd.flatten() {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    if let Some(stem) = n.strip_suffix(".json") {
-                        inv.add(Item::new("space", stem));
-                    }
+            for e in entries(&Path::new(home).join("sandboxes"))? {
+                let n = e.file_name().to_string_lossy().to_string();
+                if let Some(stem) = n.strip_suffix(".json") {
+                    inv.add(Item::new("space", stem));
                 }
             }
         }
@@ -523,13 +596,16 @@ fn collect_one(src: &Source, inv: &mut Inventory) -> Result<(), String> {
             exclude,
         } => {
             let base = PathBuf::from(dir);
-            let mut found = Vec::new();
-            walk(&base, *depth, exclude, &base, &mut found);
+            let (mut found, mut errors) = (Vec::new(), Vec::new());
+            walk(&base, *depth, exclude, &base, &mut found, &mut errors);
             for (p, size) in found {
                 inv.add(
                     Item::new(&format!("file:{kind}"), &p.to_string_lossy())
                         .detail(format!("{size} bytes")),
                 );
+            }
+            if !errors.is_empty() {
+                return Err(errors.join("; "));
             }
         }
         Source::Json {
@@ -538,15 +614,15 @@ fn collect_one(src: &Source, inv: &mut Inventory) -> Result<(), String> {
             pointer,
             id_field,
             owner_field,
-        } => match std::fs::read_to_string(file) {
-            Ok(t) if !t.trim().is_empty() => {
+        } => {
+            // A missing state file is an empty record set.
+            let t = present(Path::new(file), std::fs::read_to_string(file))?.unwrap_or_default();
+            if !t.trim().is_empty() {
                 for i in records(kind, &t, pointer, id_field, owner_field)? {
                     inv.add(i);
                 }
             }
-            // A missing state file is an empty record set.
-            _ => {}
-        },
+        }
         Source::Command {
             kind,
             argv,
@@ -673,38 +749,16 @@ fn collect_one(src: &Source, inv: &mut Inventory) -> Result<(), String> {
                 .map_err(|e| format!("{token_file}: {e}"))?
                 .trim()
                 .to_string();
-            for (path, key, kind) in [
-                ("servers", "servers", "hetzner:server"),
-                ("volumes", "volumes", "hetzner:volume"),
-                ("floating_ips", "floating_ips", "hetzner:floating-ip"),
-                ("firewalls", "firewalls", "hetzner:firewall"),
-                ("ssh_keys", "ssh_keys", "hetzner:ssh-key"),
-                ("networks", "networks", "hetzner:network"),
-                ("primary_ips", "primary_ips", "hetzner:primary-ip"),
+            for (key, kind) in [
+                ("servers", "hetzner:server"),
+                ("volumes", "hetzner:volume"),
+                ("floating_ips", "hetzner:floating-ip"),
+                ("firewalls", "hetzner:firewall"),
+                ("ssh_keys", "hetzner:ssh-key"),
+                ("networks", "hetzner:network"),
+                ("primary_ips", "hetzner:primary-ip"),
             ] {
-                let url = format!(
-                    "https://api.hetzner.cloud/v1/{path}?label_selector={}&per_page=50",
-                    label_selector.replace('=', "%3D")
-                );
-                // The token goes through curl's stdin config, never argv.
-                let mut child = Command::new("curl")
-                    .args(["-sS", "--max-time", "30", "-K", "-", &url])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("curl: {e}"))?;
-                {
-                    use std::io::Write;
-                    let mut si = child.stdin.take().ok_or("curl stdin")?;
-                    let _ = writeln!(si, "header = \"Authorization: Bearer {token}\"");
-                }
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                let v: Value = serde_json::from_slice(&out.stdout)
-                    .map_err(|e| format!("hetzner {path}: {e}"))?;
-                if let Some(err) = v.get("error") {
-                    return Err(format!("hetzner {path}: {err}"));
-                }
-                for x in v[key].as_array().into_iter().flatten() {
+                for x in all_pages(key, |page| hetzner_get(&token, key, label_selector, page))? {
                     inv.add(
                         Item::new(kind, &x["id"].to_string())
                             .detail(x["name"].as_str().unwrap_or("").to_string()),
@@ -770,6 +824,53 @@ mod tests {
         };
         let inv = collect("t", "x", &s);
         assert_eq!(inv.ids("file:vmm"), ["vm1/disk.img".to_string()].into());
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_a_warning_and_what_is_not_there_is_empty() {
+        let d = tempfile::tempdir().unwrap();
+        // A directory where a file belongs, a file where directories do.
+        std::fs::create_dir_all(d.path().join("state.json")).unwrap();
+        std::fs::write(d.path().join("sandboxes"), b"x").unwrap();
+        let at = |p: &str| d.path().join(p).to_string_lossy().to_string();
+        let sources = |json: &str, home: &str, dir: &str| Sources {
+            sources: vec![
+                Source::Json {
+                    kind: "record".into(),
+                    file: at(json),
+                    pointer: String::new(),
+                    id_field: None,
+                    owner_field: None,
+                },
+                Source::Spaces { home: at(home) },
+                Source::Dir {
+                    kind: "vmm".into(),
+                    dir: at(dir),
+                    depth: 2,
+                    exclude: vec![],
+                },
+            ],
+        };
+        let inv = collect("t", "x", &sources("state.json", "", "sandboxes"));
+        assert_eq!(inv.warnings.len(), 3, "{:?}", inv.warnings);
+        let inv = collect("t", "x", &sources("none.json", "none", "none"));
+        assert_eq!(inv.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_page_of_a_cloud_list_is_read() {
+        let page = |n: u64, next: Option<u64>| {
+            serde_json::json!({
+                "servers": [{"id": n}],
+                "meta": {"pagination": {"next_page": next}},
+            })
+        };
+        let got = all_pages("servers", |n| Ok(page(n, (n < 3).then_some(n + 1)))).unwrap();
+        let ids: Vec<_> = got.iter().map(|s| s["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        // Neither an endless list nor an answer without one reads as clean.
+        assert!(all_pages("servers", |n| Ok(page(n, Some(n)))).is_err());
+        assert!(all_pages("servers", |_| Ok(serde_json::json!({}))).is_err());
     }
 
     #[test]

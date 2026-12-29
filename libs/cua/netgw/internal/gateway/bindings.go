@@ -12,6 +12,7 @@ package gateway
 
 import (
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 )
@@ -44,16 +45,25 @@ func (b *bindings) add(ip netip.Addr, name string, ttl time.Duration) {
 	names := b.m[ip]
 	if names == nil {
 		if len(b.m) >= maxBoundAddrs {
-			b.pruneLocked(now)
-			if len(b.m) >= maxBoundAddrs {
-				return
-			}
+			b.makeRoomLocked(now)
 		}
 		names = map[string]time.Time{}
 		b.m[ip] = names
 	}
 	if _, ok := names[name]; !ok && len(names) >= maxNamesPerAddr {
-		return
+		// The expired and the next to expire give way: an address many
+		// names share (a CDN's) must keep taking new ones.
+		first := ""
+		for n, until := range names {
+			if !until.After(now) {
+				delete(names, n)
+			} else if first == "" || until.Before(names[first]) {
+				first = n
+			}
+		}
+		if len(names) >= maxNamesPerAddr {
+			delete(names, first)
+		}
 	}
 	names[name] = now.Add(ttl)
 }
@@ -72,15 +82,35 @@ func (b *bindings) names(ip netip.Addr) []string {
 	return out
 }
 
-func (b *bindings) pruneLocked(now time.Time) {
+// makeRoomLocked drops the expired bindings, and when that is not enough,
+// the eighth of the addresses that would expire first (so a full table is
+// not searched for every new address).
+func (b *bindings) makeRoomLocked(now time.Time) {
+	type bound struct {
+		ip    netip.Addr
+		until time.Time
+	}
+	live := make([]bound, 0, len(b.m))
 	for ip, names := range b.m {
+		var last time.Time
 		for name, until := range names {
 			if !until.After(now) {
 				delete(names, name)
+			} else if until.After(last) {
+				last = until
 			}
 		}
 		if len(names) == 0 {
 			delete(b.m, ip)
+		} else {
+			live = append(live, bound{ip, last})
 		}
+	}
+	if len(live) < maxBoundAddrs {
+		return
+	}
+	slices.SortFunc(live, func(x, y bound) int { return x.until.Compare(y.until) })
+	for _, x := range live[:maxBoundAddrs/8] {
+		delete(b.m, x.ip)
 	}
 }

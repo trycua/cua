@@ -161,3 +161,84 @@ function attachOnce(
     ws.onerror = () => {}
   })
 }
+
+/** An opened media session, and how to close it on the Space. */
+export interface MediaSource {
+  media: OpenedMedia
+  close: () => Promise<void>
+}
+
+/** `attachMedia`, closing the session on the Space when the socket never
+ * attaches (it would otherwise keep encoding for nobody). */
+export async function attachSource(
+  WebSocketCtor: Ctor,
+  source: MediaSource,
+  timeoutMs: number,
+  onPacket?: (state: MediaSocketState, data: ArrayBuffer) => void,
+): Promise<AttachedMedia> {
+  try {
+    return await attachMedia(WebSocketCtor, source.media, timeoutMs, onPacket)
+  } catch (e) {
+    await source.close().catch(() => {})
+    throw e
+  }
+}
+
+/**
+ * One stream at a time. `start` replaces the stream and `stop` ends it, also
+ * while it is still connecting: a start that was replaced or stopped closes
+ * what it opened, delivers no packets and resolves to null, so a slow Space
+ * can never show its desktop in place of the one selected after it.
+ */
+export class MediaSlot {
+  private generation = 0
+  private live: { ws: WS; close: () => Promise<void> } | null = null
+
+  constructor(private readonly WebSocketCtor: Ctor) {}
+
+  /** Whether a stream is attached. */
+  get attached(): boolean {
+    return this.live !== null
+  }
+
+  async start(
+    open: () => Promise<MediaSource>,
+    timeoutMs: number,
+    onPacket?: (state: MediaSocketState, data: ArrayBuffer) => void,
+  ): Promise<AttachedMedia | null> {
+    const stopped = this.stop()
+    const mine = this.generation
+    const current = () => mine === this.generation
+    await stopped
+    if (!current()) return null
+    try {
+      const source = await open()
+      if (!current()) {
+        await source.close().catch(() => {})
+        return null
+      }
+      const attached = await attachSource(this.WebSocketCtor, source, timeoutMs, (state, data) => {
+        if (current()) onPacket?.(state, data)
+      })
+      if (!current()) {
+        attached.ws.close(1000)
+        await source.close().catch(() => {})
+        return null
+      }
+      this.live = { ws: attached.ws, close: source.close }
+      return attached
+    } catch (e) {
+      if (!current()) return null
+      throw e
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.generation += 1
+    const s = this.live
+    this.live = null
+    if (!s) return
+    s.ws.close(1000)
+    await s.close().catch(() => {})
+  }
+}

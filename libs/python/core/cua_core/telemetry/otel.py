@@ -114,6 +114,42 @@ def _get_service_name() -> str:
     return os.environ.get("CUA_OTEL_SERVICE_NAME", "cua-sdk")
 
 
+# The only request headers an export needs. See _exporter_session().
+_EXPORT_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-encoding",
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "user-agent",
+    }
+)
+
+
+def _exporter_session() -> Any:
+    """An HTTP session that never sends the host application's OTLP credentials.
+
+    The exporters merge ``OTEL_EXPORTER_OTLP_HEADERS`` (and the per-signal
+    variants) into every request, even when they are given explicit headers, and
+    pick up a client certificate or an authenticated session from other
+    ``OTEL_*`` variables. Those belong to the application's own collector, so
+    everything but the headers of the export itself is dropped here.
+    """
+    import requests
+
+    class ExportSession(requests.Session):
+        def send(self, request: Any, **kwargs: Any) -> Any:
+            for name in list(request.headers):
+                if name.lower() not in _EXPORT_HEADERS:
+                    del request.headers[name]
+            kwargs["cert"] = None
+            return super().send(request, **kwargs)
+
+    return ExportSession()
+
+
 def _initialize_otel() -> bool:
     """Initialize OpenTelemetry components.
 
@@ -154,8 +190,9 @@ def _initialize_otel() -> bool:
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-            # Create resource with service info
-            resource = Resource.create(
+            # Not Resource.create(): that adds the host application's
+            # OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME.
+            resource = Resource(
                 {
                     "service.name": _get_service_name(),
                     "service.version": _get_sdk_version(),
@@ -167,6 +204,7 @@ def _initialize_otel() -> bool:
             # Set up metrics
             metric_exporter = OTLPMetricExporter(
                 endpoint=f"{endpoint}/v1/metrics",
+                session=_exporter_session(),
             )
             metric_reader = PeriodicExportingMetricReader(
                 metric_exporter,
@@ -183,6 +221,7 @@ def _initialize_otel() -> bool:
             # Set up tracing
             trace_exporter = OTLPSpanExporter(
                 endpoint=f"{endpoint}/v1/traces",
+                session=_exporter_session(),
             )
             _tracer_provider = TracerProvider(resource=resource)
             _tracer_provider.add_span_processor(BatchSpanProcessor(trace_exporter))
@@ -423,10 +462,23 @@ def create_span(
 
     _yielded = False
     try:
+        from opentelemetry.trace import StatusCode
+
         span_attributes = _build_attributes(attributes or {})
-        with _tracer.start_as_current_span(name, attributes=span_attributes) as span:
+        # By default a span exports the message and the stack trace of an
+        # exception, which hold paths, commands and typed text.
+        with _tracer.start_as_current_span(
+            name,
+            attributes=span_attributes,
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
             _yielded = True
-            yield span
+            try:
+                yield span
+            except Exception:
+                span.set_status(StatusCode.ERROR)
+                raise
     except Exception as e:
         if _yielded:
             raise

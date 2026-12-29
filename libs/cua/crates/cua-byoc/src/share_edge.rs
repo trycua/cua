@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bootstrap::sh_quote;
 use crate::model::tag;
 
 /// The `cua-role` of a share edge's parts.
@@ -71,7 +72,7 @@ pub struct Ingress {
 }
 
 /// Everything a share edge is, before it exists.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgePlan {
     /// The cloud word.
     pub provider: String,
@@ -98,6 +99,26 @@ pub struct EdgePlan {
     /// The computer's first-boot script (holds the tunnel token: never logged).
     #[serde(skip)]
     pub user_data: String,
+}
+
+/// Without the first-boot script, which holds the tunnel token.
+impl std::fmt::Debug for EdgePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgePlan")
+            .field("provider", &self.provider)
+            .field("region", &self.region)
+            .field("name", &self.name)
+            .field("machine_type", &self.machine_type)
+            .field("arch", &self.arch)
+            .field("disk_gb", &self.disk_gb)
+            .field("ingress", &self.ingress)
+            .field("ports", &self.ports)
+            .field("tags", &self.tags)
+            .field("expires", &self.expires)
+            .field("image", &self.image)
+            .field("user_data", &"<redacted>")
+            .finish()
+    }
 }
 
 /// What a deployed edge is.
@@ -132,7 +153,7 @@ impl EdgeDeployed {
 }
 
 /// The inputs of a plan.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EdgeInputs<'a> {
     /// The cloud word.
     pub provider: &'a str,
@@ -146,6 +167,20 @@ pub struct EdgeInputs<'a> {
     pub version: &'a str,
     /// Unix seconds now.
     pub now: u64,
+}
+
+/// Without the tunnel token.
+impl std::fmt::Debug for EdgeInputs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeInputs")
+            .field("provider", &self.provider)
+            .field("region", &self.region)
+            .field("owner", &self.owner)
+            .field("token", &"<redacted>")
+            .field("version", &self.version)
+            .field("now", &self.now)
+            .finish()
+    }
 }
 
 /// The smallest machine type the edge runs on, per cloud.
@@ -208,10 +243,6 @@ pub fn plan(inp: &EdgeInputs<'_>) -> EdgePlan {
         image,
         user_data,
     }
-}
-
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// The edge's first-boot script: unattended upgrades, Docker, Caddy in
@@ -347,5 +378,13 @@ mod tests {
         let u = user_data("img'; rm -rf /", "t'x", (1, 2));
         assert!(u.contains(r"'img'\''; rm -rf /'"));
         assert!(u.contains(r"'t'\''x'"));
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_tunnel_token() {
+        let i = inputs();
+        for shown in [format!("{i:?}"), format!("{:?}", plan(&i))] {
+            assert!(!shown.contains(i.token), "{shown}");
+        }
     }
 }

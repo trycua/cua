@@ -152,13 +152,14 @@ driver_url="$base/driver/install.sh"
 
 mkdir -p "$work/qemu" "$work/host-bin"
 for f in $(printf '%s' "$PATH" | tr ':' '\n' | sed 's#$#/*#'); do
-    case "${f##*/}" in qemu* | docker) continue ;; esac
+    case "${f##*/}" in qemu* | docker | cosign | minisign) continue ;; esac
     [ -x "$f" ] && [ ! -e "$work/host-bin/${f##*/}" ] && ln -s "$f" "$work/host-bin/${f##*/}"
 done
 host_path="$work/host-bin"
 for t in qemu-img "qemu-system-$(uname -m)"; do printf '#!/bin/sh\n' >"$work/qemu/$t"; done
 chmod +x "$work/qemu"/*
-PATH="$work/qemu:$PATH"
+# Only the tests that add a fake cosign or minisign have one, on every host.
+PATH="$work/qemu:$host_path"
 
 # ------------------------------------------------------------ harness
 
@@ -211,15 +212,15 @@ check "VM runtime present: no runtime setup" sh -c "grep -q 'VM runtime ok' '$wo
 inst -- --yes --no-onboarding --prefix "$work/q1"
 check "quiet default: no cua-install: lines" sh -c "[ $status = 0 ] && ! grep -q '^cua-install:' '$work/out'"
 check "quiet default: one 'Installing' line per step" sh -c "[ \"\$(grep -c '^Installing ' '$work/out')\" = 2 ] && grep -q '^Installing the command-line tools to ' '$work/out' && grep -q '^Installing the Cua Spaces app to ' '$work/out'"
-check "quiet default: closes with what was installed" has_out "^Installed the command-line tools and the Cua Spaces app (downloads checked)\\.\$"
-check "quiet default: no signature, checksum or manifest jargon" sh -c "! grep -qi 'cosign\|minisign\|sha256\|checksum\|manifest' '$work/out'"
+check "quiet default: closes with what was installed" has_out "^Installed the command-line tools and the Cua Spaces app (checksums verified, signatures not checked)\\.\$"
+check "quiet default: no signature tool or manifest jargon" sh -c "! grep -qi 'cosign\|minisign\|sha256\|manifest' '$work/out'"
 check "quiet default: the PATH hint comes last" sh -c "tail -4 '$work/out' | grep -q 'is not on your PATH'"
 inst CUA_INSTALL_VERBOSE=1 -- --yes --no-onboarding --cli-only --prefix "$work/q2"
 check "CUA_INSTALL_VERBOSE=1 is --verbose" has_out "^cua-install: platform "
 inst -- --yes --no-onboarding --cli-only --prefix "$work/q3"
-check "--cli-only: summary points at sign-in, agents and hosting" sh -c "grep -q '^Installed the command-line tools (downloads checked)' '$work/out' && grep -q '^Next: run \"cua auth login\" to sign in, then \"cua agents setup\" to connect your AI agents.' '$work/out' && grep -q 'No web browser on this computer? Run \"cua auth login --remote\"' '$work/out' && grep -q 'To add this computer to your account, run \"cua host setup\" after signing in.' '$work/out'"
+check "--cli-only: summary points at sign-in, agents and hosting" sh -c "grep -q '^Installed the command-line tools (checksums verified, signatures not checked)' '$work/out' && grep -q '^Next: run \"cua auth login\" to sign in, then \"cua agents setup\" to connect your AI agents.' '$work/out' && grep -q 'No web browser on this computer? Run \"cua auth login --remote\"' '$work/out' && grep -q 'To add this computer to your account, run \"cua host setup\" after signing in.' '$work/out'"
 inst -- --yes --no-onboarding --app-only --prefix "$work/q4"
-check "--app-only: summary names the app, not the CLI" sh -c "grep -q '^Installed the Cua Spaces app (downloads checked)' '$work/out' && ! grep -q 'cua auth login' '$work/out'"
+check "--app-only: summary names the app, not the CLI" sh -c "grep -q '^Installed the Cua Spaces app (checksums verified, signatures not checked)' '$work/out' && ! grep -q 'cua auth login' '$work/out'"
 inst -- --no-onboarding --cli-only --prefix "$work/q5"
 check "no terminal and no --yes: says it uses the defaults, once" sh -c "[ $status = 0 ] && [ \"\$(grep -c 'ask you questions here' '$work/out')\" = 1 ]"
 inst -- --yes --no-onboarding --cli-only --prefix "$work/q6"
@@ -458,7 +459,15 @@ check "unsupported arch fails" sh -c "[ $status != 0 ] && grep -q 'unsupported C
 inst CUA_INSTALL_OS=MINGW64_NT-10.0 -- --yes
 check "Windows shells point at install.ps1" sh -c "[ $status != 0 ] && grep -q install.ps1 '$work/out'"
 
-inst CUA_INSTALL_OS=Darwin CUA_INSTALL_ARCH=arm64 -- --yes --no-onboarding --cli-only --prefix "$work/mvz"
+# Cua's signature cannot be made here: a codesign that finds none refuses the
+# tools, and a fake one accepts them.
+mkdir -p "$work/fakebin-unsigned" "$work/fakebin-signed"
+printf '#!/bin/sh\necho "code object is not signed at all" >&2\nexit 1\n' >"$work/fakebin-unsigned/codesign"
+printf '#!/bin/sh\necho TeamIdentifier=YCK386LBJ7\n' >"$work/fakebin-signed/codesign"
+chmod +x "$work/fakebin-unsigned/codesign" "$work/fakebin-signed/codesign"
+inst PATH="$work/fakebin-unsigned:$PATH" CUA_INSTALL_OS=Darwin CUA_INSTALL_ARCH=arm64 -- --yes --no-onboarding --cli-only --prefix "$work/mvu"
+check "darwin arm64: refuses unsigned command-line tools and installs nothing" sh -c "[ $status != 0 ] && grep -q 'code signature of cua is missing or not valid' '$work/out' && [ ! -e '$work/mvu/bin' ]"
+inst PATH="$work/fakebin-signed:$PATH" CUA_INSTALL_OS=Darwin CUA_INSTALL_ARCH=arm64 -- --yes --no-onboarding --cli-only --prefix "$work/mvz"
 check "darwin arm64: cua-vz, its network gateway, the microVM guest init and the static cua-spacesd land next to cua" sh -c "[ $status = 0 ] && [ -x '$work/mvz/bin/cua' ] && [ -x '$work/mvz/bin/cua-vz' ] && [ -x '$work/mvz/bin/cua-netgw' ] && [ -x '$work/mvz/bin/cua-microvm-init' ] && [ -x '$work/mvz/bin/cua-spacesd-linux-aarch64' ]"
 inst -- --yes --no-onboarding --cli-only --prefix "$work/nvz"
 check "linux: no microVM monitor in the archive, none installed" sh -c "[ $status = 0 ] && [ -e '$work/nvz/bin/cua' ] && [ ! -e '$work/nvz/bin/cua-vz' ]"
@@ -647,7 +656,7 @@ python3 "$manifest_tool" --component app --version "$version" --dir "$sig2" --me
 inst CUA_INSTALL_MANIFEST_URL="$base/sig2/release-artifacts.json" -- --yes --no-onboarding --verbose --select spaces --prefix "$work/sg1"
 check "unverifiable signatures: one --verbose info line, no warning" sh -c "[ $status = 0 ] && [ \"\$(grep -c 'release signatures were not checked' '$work/out')\" = 1 ] && ! grep -qi 'warning.*minisign' '$work/out'"
 inst CUA_INSTALL_MANIFEST_URL="$base/sig2/release-artifacts.json" -- --yes --no-onboarding --select spaces --prefix "$work/sg3"
-check "unverifiable signatures, default output: plain checksum line only" sh -c "[ $status = 0 ] && grep -q '(downloads checked)' '$work/out' && ! grep -qi 'cosign\|minisign\|signatures were not\|checksum' '$work/out'"
+check "unverifiable signatures, default output: the closing line says so" sh -c "[ $status = 0 ] && grep -q '(checksums verified, signatures not checked)' '$work/out' && ! grep -qi 'cosign\|minisign\|signatures were not' '$work/out'"
 inst CUA_INSTALL_MANIFEST_URL="$base/sig2/release-artifacts.json" -- --yes --no-onboarding --select spaces --require-signature --prefix "$work/sg2"
 check "--require-signature still fails without minisign or cosign" sh -c "[ $status != 0 ] && grep -q 'no verifiable signature' '$work/out'"
 
@@ -884,6 +893,22 @@ if [ "$(uname -s)" = Darwin ]; then
     chmod +x "$work/fakebin-macos26/sw_vers" "$work/fakebin-macos14/sw_vers"
     inst PATH="$work/fakebin-macos14:$PATH" CUA_INSTALL_OS= CUA_INSTALL_ARCH= -- --yes --app-only --prefix "$work/p15a"
     check "macOS 14: skips the app (needs macOS 26)" sh -c "[ $status = 0 ] && grep -q 'needs macOS 26 or later' '$work/out' && [ ! -e '$work/p15a/Applications/Cua Spaces.app' ]"
+    # The real codesign: the test app is unsigned, then signed by no team.
+    inst PATH="$work/fakebin-macos26:$PATH" CUA_INSTALL_OS= CUA_INSTALL_ARCH= -- --yes --app-only --prefix "$work/p15u"
+    check "macOS: refuses an unsigned app and leaves nothing behind" sh -c "[ $status != 0 ] && grep -q 'code signature of Cua Spaces.app is missing or not valid' '$work/out' && [ -z \"\$(ls -A '$work/p15u/Applications')\" ] && ! hdiutil info | grep -q '$work'"
+    adhoc="$release/adhoc"
+    mkdir -p "$adhoc"
+    printf '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>cua-spaces</string><key>CFBundleIdentifier</key><string>com.trycua.spaces.macos</string></dict></plist>\n' \
+        >"$work/dmgsrc/Cua Spaces.app/Contents/Info.plist"
+    codesign --force --sign - "$work/dmgsrc/Cua Spaces.app" 2>/dev/null
+    hdiutil create -quiet -volname "Cua Spaces" -srcfolder "$work/dmgsrc" -ov -format UDZO "$adhoc/cua-spaces-$version-darwin-universal.dmg"
+    python3 "$manifest_tool" --component app --version "$version" --dir "$adhoc" --out "$adhoc/release-artifacts.json"
+    inst PATH="$work/fakebin-macos26:$PATH" CUA_INSTALL_OS= CUA_INSTALL_ARCH= CUA_INSTALL_MANIFEST_URL="$base/adhoc/release-artifacts.json" -- --yes --app-only --prefix "$work/p15v"
+    check "macOS: refuses a valid signature from another signer" sh -c "[ $status != 0 ] && grep -q 'is not from Cua AI, Inc.' '$work/out' && [ -z \"\$(ls -A '$work/p15v/Applications')\" ]"
+    # Cua's signature cannot be made here: fakes accept the app from now on.
+    printf '#!/bin/sh\necho TeamIdentifier=YCK386LBJ7\n' >"$work/fakebin-macos26/codesign"
+    printf '#!/bin/sh\n' >"$work/fakebin-macos26/spctl"
+    chmod +x "$work/fakebin-macos26/codesign" "$work/fakebin-macos26/spctl"
     inst PATH="$work/fakebin-macos26:$PATH" CUA_INSTALL_OS= CUA_INSTALL_ARCH= -- --yes --app-only --prefix "$work/p15"
     check "macOS: mounts the dmg and copies the app into --prefix/Applications" exists "$work/p15/Applications/Cua Spaces.app/Contents/MacOS/cua-spaces"
     check "macOS: detaches the dmg" sh -c "! hdiutil info | grep -q '$work'"

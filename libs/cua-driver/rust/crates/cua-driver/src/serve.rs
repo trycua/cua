@@ -42,7 +42,38 @@ use std::time::Duration;
 pub use claim::INHERITED_SOCKET_LOCK_FD_ENV;
 pub use claim::{claim_socket_for_launch, PidFile};
 #[cfg(target_os = "macos")]
-pub use connection::{set_permission_gate_pending, settle_permission_gate};
+/// Mark whether the macOS first-launch gate is still waiting for TCC grants.
+/// The daemon socket and lifecycle diagnostics remain reachable, but the
+/// runtime refuses every tool call with `permissions_pending` until fresh
+/// child-process probes confirm grants.
+pub fn set_permission_gate_pending(driver: &cua_driver_sdk::CuaDriver, pending: bool) {
+    driver.set_awaiting_permissions(pending);
+}
+
+#[cfg(target_os = "macos")]
+/// Settle the gate after its interactive phase. A pass opens tool calls now.
+/// A timeout keeps them gated while `wait_after_timeout` keeps polling on its
+/// own thread, so a later grant opens them without a restart.
+pub fn settle_permission_gate(
+    driver: Arc<cua_driver_sdk::CuaDriver>,
+    gate_passed: bool,
+    wait_after_timeout: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    if gate_passed {
+        set_permission_gate_pending(&driver, false);
+        return None;
+    }
+    let poll = std::thread::Builder::new()
+        .name("cua-permissions-poll".into())
+        .spawn(move || {
+            if wait_after_timeout().is_ok() {
+                set_permission_gate_pending(&driver, false);
+            }
+        })
+        .expect("spawn permissions poll thread");
+    Some(poll)
+}
+
 pub(crate) use control::{ask_or_exit, wait_for_release};
 pub use control::{run_revoke_cmd, run_sessions_list_cmd, run_status_cmd, run_stop_cmd};
 pub use cua_driver_core::daemon::{
@@ -125,7 +156,7 @@ async fn serve_claimed_socket(
     socket_lock: Option<std::fs::File>,
     termination: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    cua_driver_core::authorization::validate_startup_authorization()?;
+    cua_driver_core::restrictions::validate_startup_authorization()?;
 
     #[cfg(target_os = "linux")]
     platform_linux::recover_orphaned_mpx_devices();
@@ -158,6 +189,15 @@ async fn serve_claimed_socket(
     }
 
     let (service, shutdown_requested) = connection::Service::new(sdk.clone());
+    #[cfg(target_os = "macos")]
+    let service = {
+        let display_frame_root =
+            display_frame_root_for_socket(socket_path, listener.is_default_endpoint());
+        if display_frame_root.is_some() {
+            platform_macos::capture::prewarm_visible_frame();
+        }
+        service.with_display_frame_root(display_frame_root)
+    };
     let shutdown_reason = async {
         tokio::select! {
             _ = shutdown_requested => "Cua Driver daemon shutting down.",
@@ -204,6 +244,21 @@ async fn serve_claimed_socket(
         .await
         .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
     result
+}
+
+#[cfg(target_os = "macos")]
+fn display_frame_root_for_socket(
+    socket_path: &str,
+    is_default_endpoint: bool,
+) -> Option<std::path::PathBuf> {
+    (!is_default_endpoint)
+        .then(|| {
+            std::path::Path::new(socket_path)
+                .parent()
+                .filter(|parent| parent.is_absolute())
+                .map(std::path::Path::to_path_buf)
+        })
+        .flatten()
 }
 
 fn reap_finished_connections(connection_tasks: &mut tokio::task::JoinSet<()>) {
@@ -433,5 +488,35 @@ mod connection_reaping_tests {
         }
         reap_finished_connections(&mut tasks);
         assert!(tasks.is_empty());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod display_frame_root_tests {
+    use super::display_frame_root_for_socket;
+    use std::path::PathBuf;
+
+    #[test]
+    fn requires_non_default_absolute_socket_parent() {
+        assert_eq!(
+            display_frame_root_for_socket("/var/tmp/sockdir/cua-driver.sock", false),
+            Some(PathBuf::from("/var/tmp/sockdir"))
+        );
+        assert_eq!(
+            display_frame_root_for_socket("/var/tmp/sockdir/cua-driver.sock", true),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("cua-driver.sock", false),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("./cua-driver.sock", false),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("relative/dir/cua-driver.sock", false),
+            None
+        );
     }
 }

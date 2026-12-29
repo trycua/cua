@@ -5,7 +5,9 @@ import { Monitor, Send, StopCircle } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import type { Computer, Model, ModelProvider, VM } from '../../types';
-import { isVM } from '../../types';
+import { getComputerId, isVM } from '../../types';
+import { parseHttpUrl } from '../../utils/endpointUrl';
+import { isSendKey } from '../../utils/keyboard';
 import { ComputerSelector } from './ComputerSelector';
 import { ModelSelector } from './ModelSelector';
 import { MobileInputBar } from './MobileInputBar';
@@ -141,7 +143,11 @@ export function ChatInput({
 }: ChatInputProps) {
   // Lock model/computer selection after first message, but only if they're set
   const isModelLocked = hasMessages && !!selectedModel;
-  const isComputerLocked = hasMessages && !!selectedComputer;
+  // A chat whose sandbox was removed can only continue in another one
+  const isComputerLocked =
+    hasMessages &&
+    !!selectedComputer &&
+    computers.some((c) => getComputerId(c) === getComputerId(selectedComputer));
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     onInputChange(e.target.value);
@@ -150,19 +156,21 @@ export function ChatInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (isSendKey(e)) {
       e.preventDefault();
-      onSendMessage();
+      if (!sendDisabled) onSendMessage();
     }
   };
 
+  const rawVncUrl =
+    selectedComputer && isVM(selectedComputer)
+      ? customVncUrl || (selectedComputer as VM).vncUrl
+      : null;
+  const parsedVncUrl = rawVncUrl ? parseHttpUrl(rawVncUrl) : null;
+
   const handleOpenVnc = () => {
-    if (selectedComputer && isVM(selectedComputer)) {
-      const vm = selectedComputer as VM;
-      const vncUrl = customVncUrl || vm.vncUrl;
-      if (vncUrl) {
-        window.open(vncUrl, '_blank');
-      }
+    if (parsedVncUrl) {
+      window.open(parsedVncUrl.href, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -253,24 +261,23 @@ export function ChatInput({
         />
 
         {/* Open VM button */}
-        {selectedComputer &&
-          isVM(selectedComputer) &&
-          ((selectedComputer as VM).vncUrl || customVncUrl) && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  onClick={handleOpenVnc}
-                  className="flex h-8 w-8 items-center justify-center text-neutral-600 transition-colors hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white"
-                >
-                  <Monitor className="h-4 w-4" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>
-                <p>Open VNC in new tab</p>
-              </TooltipContent>
-            </Tooltip>
-          )}
+        {parsedVncUrl && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="Open VNC in new tab"
+                onClick={handleOpenVnc}
+                className="flex h-8 w-8 items-center justify-center text-neutral-600 transition-colors hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-white"
+              >
+                <Monitor className="h-4 w-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>Open VNC in new tab</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
 
         {/* Send/Stop button */}
         {isGenerating ? (

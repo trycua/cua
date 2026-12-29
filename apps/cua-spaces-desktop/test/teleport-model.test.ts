@@ -160,18 +160,17 @@ describe("the cache between steps", () => {
     expect(c.entry(`x${MAX_ENTRIES + 4}`)).toBeDefined();
   });
 
-  it("keeps one plan per Space and drops it only when it is the one that ran", () => {
+  it("keeps one plan per Space, and gives it out once", () => {
     const c = new TeleportCache();
     const a = { json: "A", plan: plan(entry("a", "A"), "A"), providerId: "a" };
     const b = { json: "B", plan: plan(entry("b", "B"), "B"), providerId: "b" };
-    c.keepPlan("s1", a);
-    c.keepPlan("s2", b);
-    c.keepPlan("s1", b);
+    c.startPlan("s1")(a);
+    c.startPlan("s2")(b);
+    c.startPlan("s1")(b);
     expect(c.planCount).toBe(2);
-    c.dropPlan("s1", "A");
-    expect(c.plan("s1")?.json).toBe("B");
-    c.dropPlan("s1", "B");
-    expect(c.plan("s1")).toBeUndefined();
+    expect(c.takePlan("s1", "A")).toBeUndefined();
+    expect(c.takePlan("s1", "B")).toBe(b);
+    expect(c.takePlan("s1", "B")).toBeUndefined();
     expect(c.planCount).toBe(1);
   });
 });

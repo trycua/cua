@@ -417,7 +417,7 @@ pub fn verify_pair_proof(
     proof: &str,
     now: u64,
 ) -> bool {
-    if ts + PAIR_PROOF_TTL_SECS < now || ts > now + 60 {
+    if ts.saturating_add(PAIR_PROOF_TTL_SECS) < now || ts > now.saturating_add(60) {
         return false;
     }
     let Ok(proof) = hex::decode(proof) else {
@@ -522,6 +522,16 @@ mod tests {
             now,
             &p,
             now + PAIR_PROOF_TTL_SECS + 1
+        ));
+        // A time from the far future is refused, not a panic.
+        let p = pair_proof("env-token", "machine-1", &client, u64::MAX);
+        assert!(!verify_pair_proof(
+            "env-token",
+            "machine-1",
+            &client,
+            u64::MAX,
+            &p,
+            now
         ));
     }
 

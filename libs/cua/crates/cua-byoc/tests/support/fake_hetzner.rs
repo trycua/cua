@@ -28,6 +28,10 @@ pub struct Fake {
     /// Types that answer "resource unavailable" on create.
     pub sold_out: Vec<String>,
     pub creates: Vec<Value>,
+    /// Answer every listing with a success whose body is cut off.
+    pub cut_off: bool,
+    /// Accept stops and deletes, and never do them.
+    pub stuck: bool,
 }
 
 pub type S = Arc<Mutex<Fake>>;
@@ -167,6 +171,12 @@ pub async fn handle(
         );
     }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if f.cut_off && method == Method::GET && parts.len() == 2 {
+        return (StatusCode::OK, "{\"servers\": [{\"id\": 1001, \"na").into_response();
+    }
+    if f.stuck && (method == Method::DELETE || parts.get(3) == Some(&"actions")) {
+        return ok(json!({"action": {}}));
+    }
     let sel = query(&q, "label_selector").unwrap_or_default();
     match (method.as_str(), parts.as_slice()) {
         ("GET", ["v1", "locations"]) => {

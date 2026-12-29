@@ -24,7 +24,7 @@ def test_compatible_pr_jobs_share_the_queue_and_recipe():
     groups = set()
     toolchains = set()
     jobs = {"ci-check-docs": "native-reference", "smoke-cua-driver-live": "windows",
-            "e2e-rust-windows": "desktop-build"}
+            "e2e-rust-windows": "desktop-driver"}
     for workflow, key in jobs.items():
         wf = yaml.safe_load((GITHUB / "workflows" / f"{workflow}.yml").read_text())
         job = wf["jobs"][key]
@@ -36,9 +36,10 @@ def test_compatible_pr_jobs_share_the_queue_and_recipe():
         groups.add(" ".join(group[group.index("github.event_name"):].split()))
         call, = [s for s in job["steps"] if s.get("uses") == "./.github/actions/windows-fast-driver"]
         toolchains.add(next(s["uses"] for s in job["steps"] if s.get("uses", "").startswith("dtolnay/")))
-        if key == "desktop-build":
-            assert "matrix.part == 'driver'" in group
-            assert call["if"] == "matrix.part == 'driver' && github.event_name == 'pull_request'"
+        if key == "desktop-driver":
+            assert "matrix" not in group
+            assert call["if"] == "github.event_name == 'pull_request'"
+            assert "windows-fast-driver" not in str(wf["jobs"]["desktop-tests"])
             assert "CUA_E2E_PR_DRIVER" in str(job["steps"])
         if key == "native-reference":
             assert call["if"] in group

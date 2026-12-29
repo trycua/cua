@@ -1,7 +1,8 @@
 import asyncio
+import hmac
 import json
 import os
-import random
+import re
 import socket
 import sys
 import threading
@@ -11,20 +12,86 @@ from typing import Optional
 import webview
 from aiohttp import web
 
-
-def _get_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 
 
-def _start_http_server(
-    window: webview.Window,
-    port: int,
-    ready_event: threading.Event,
-    html_content: str | None = None,
-    folder_path: str | None = None,
-):
+def _listen() -> socket.socket:
+    """A listening loopback socket.
+
+    It stays open until the server takes it, so no other process can get the
+    port in between and receive the token.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Whether a ``Host`` header names this machine's loopback, with or without a port."""
+    host = host.lower()
+    return any(
+        host == name or re.fullmatch(re.escape(name) + r":[0-9]{1,5}", host)
+        for name in _LOOPBACK_HOSTS
+    )
+
+
+@web.middleware
+async def _require_loopback_host(request: web.Request, handler):
+    # A web page can point its own domain at 127.0.0.1 (DNS rebinding).
+    hosts = request.headers.getall("Host", [])
+    if len(hosts) != 1 or not _is_loopback_host(hosts[0]):
+        return web.json_response({"error": "forbidden_host"}, status=403)
+    return await handler(request)
+
+
+def _require_control_access(token: str):
+    if not token:
+        raise ValueError("the control server needs a token")
+    expected = f"Bearer {token}".encode("utf-8")
+
+    @web.middleware
+    async def middleware(request: web.Request, handler):
+        own_origin = f"http://{request.headers['Host']}".lower()
+        if any(o.lower() != own_origin for o in request.headers.getall("Origin", [])):
+            return web.json_response({"error": "forbidden_origin"}, status=403)
+        given = request.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
+        if not hmac.compare_digest(given, expected):
+            return web.json_response(
+                {"error": "unauthorized"}, status=401, headers={"WWW-Authenticate": "Bearer"}
+            )
+        return await handler(request)
+
+    return middleware
+
+
+def _content_app(html_content: str | None = None, folder_path: str | None = None):
+    """What the window shows. It is untrusted, so it has its own server and origin."""
+    app = web.Application(middlewares=[_require_loopback_host])
+    if folder_path:
+        app.router.add_static("/", folder_path, show_index=True)
+    else:
+
+        async def index_handler(request: web.Request):
+            return web.Response(text=html_content or "", content_type="text/html")
+
+        app.router.add_get("/", index_handler)
+    return app
+
+
+def _control_app(window: webview.Window, ready_event: threading.Event, token: str):
+    """``/rect`` and ``/eval``, only for callers that have ``token``.
+
+    Calls into the window block until the page answers, which can be never, so
+    they run in threads (pywebview allows that) and not on the server's loop.
+    """
+
     async def rect_handler(request: web.Request):
         try:
             data = await request.json()
@@ -38,13 +105,13 @@ def _start_http_server(
         # Ensure window content is loaded
         if not ready_event.is_set():
             # give it a short chance to finish loading
-            ready_event.wait(timeout=2.0)
+            await asyncio.to_thread(ready_event.wait, 2.0)
         if not ready_event.is_set():
             return web.json_response({"error": "window_not_ready"}, status=409)
 
         # Safely embed selector into JS
         selector_js = json.dumps(selector)
-        origin = _client_origin(window) if space == "screen" else None
+        origin = await asyncio.to_thread(_client_origin, window) if space == "screen" else None
         if origin is not None:
             # The toolkit knows where the page's client area is on screen;
             # window.screenX/screenY are the frame's origin (decorations
@@ -84,8 +151,7 @@ def _start_http_server(
                 "})()"
             )
         try:
-            # Evaluate JS on the target window; this call is thread-safe in pywebview
-            result = window.evaluate_js(js)
+            result = await asyncio.to_thread(window.evaluate_js, js)
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
         return web.json_response({"rect": result})
@@ -100,39 +166,31 @@ def _start_http_server(
             return web.json_response({"error": "javascript_required"}, status=400)
 
         if not ready_event.is_set():
-            ready_event.wait(timeout=2.0)
+            await asyncio.to_thread(ready_event.wait, 2.0)
         if not ready_event.is_set():
             return web.json_response({"error": "window_not_ready"}, status=409)
 
         try:
-            result = window.evaluate_js(code)
+            result = await asyncio.to_thread(window.evaluate_js, code)
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
         return web.json_response({"result": result})
 
-    async def index_handler(request: web.Request):
-        if html_content is None:
-            return web.json_response({"status": "ok", "message": "bench-ui control server"})
-        return web.Response(text=html_content, content_type="text/html")
-
-    app = web.Application()
-
-    # If serving a folder, add static file routes
-    if folder_path:
-        app.router.add_static("/", folder_path, show_index=True)
-    else:
-        app.router.add_get("/", index_handler)
-
+    app = web.Application(middlewares=[_require_loopback_host, _require_control_access(token)])
     app.router.add_post("/rect", rect_handler)
     app.router.add_post("/eval", eval_handler)
+    return app
 
+
+def _serve(app: web.Application, sock: socket.socket) -> None:
+    """Serve ``app`` on ``sock`` from a thread of its own."""
     loop = asyncio.new_event_loop()
 
     def run_loop():
         asyncio.set_event_loop(loop)
         runner = web.AppRunner(app)
         loop.run_until_complete(runner.setup())
-        site = web.TCPSite(runner, "127.0.0.1", port)
+        site = web.SockSite(runner, sock)
         loop.run_until_complete(site.start())
         loop.run_forever()
 
@@ -185,6 +243,7 @@ def main():
 
     cfg_path = Path(sys.argv[1])
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    token: str = cfg["token"]
 
     html: Optional[str] = cfg.get("html") or ""
     url: Optional[str] = cfg.get("url")
@@ -198,8 +257,16 @@ def main():
     use_inner_size: bool = bool(cfg.get("use_inner_size", False))
     title_bar_style: str = cfg.get("title_bar_style", "default")
 
-    # Choose port early so we can point the window to it when serving inline HTML or folder
-    port = _get_free_port()
+    # Track when the page is loaded so JS execution succeeds
+    window_ready = threading.Event()
+
+    control_socket = _listen()
+
+    # Inline HTML and folders get a server of their own; the window points to it
+    if not url:
+        content_socket = _listen()
+        content_url = f"http://127.0.0.1:{content_socket.getsockname()[1]}/"
+        _serve(_content_app(html_content=html, folder_path=folder), content_socket)
 
     # Create window
     if url:
@@ -214,11 +281,8 @@ def main():
             text_select=True,
             background_color="#FFFFFF",
         )
-        html_for_server = None
-        folder_for_server = None
     elif folder:
-        # Serve static folder at control server root and point window to index.html
-        resolved_url = f"http://127.0.0.1:{port}/index.html"
+        resolved_url = f"{content_url}index.html"
         window = webview.create_window(
             title,
             url=resolved_url,
@@ -230,14 +294,10 @@ def main():
             text_select=True,
             background_color="#FFFFFF",
         )
-        html_for_server = None
-        folder_for_server = folder
     else:
-        # Serve inline HTML at control server root and point window to it
-        resolved_url = f"http://127.0.0.1:{port}/"
         window = webview.create_window(
             title,
-            url=resolved_url,
+            url=content_url,
             width=width,
             height=height,
             x=x,
@@ -246,23 +306,16 @@ def main():
             text_select=True,
             background_color="#FFFFFF",
         )
-        html_for_server = html
-        folder_for_server = None
-
-    # Track when the page is loaded so JS execution succeeds
-    window_ready = threading.Event()
 
     def _on_loaded():
         window_ready.set()
 
     window.events.loaded += _on_loaded  # type: ignore[attr-defined]
 
-    # Start HTTP server for control (and optionally serve inline HTML or static folder)
-    _start_http_server(
-        window, port, window_ready, html_content=html_for_server, folder_path=folder_for_server
-    )
+    _serve(_control_app(window, window_ready, token), control_socket)
 
     # Print startup info for parent to read
+    port = control_socket.getsockname()[1]
     print(json.dumps({"pid": os.getpid(), "port": port}), flush=True)
 
     # Start GUI (blocking)

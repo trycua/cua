@@ -7,7 +7,7 @@
 
 use super::machine::{initialized, isolated, unpoisoned, DesktopSnapshot, State};
 use super::{desktop, DesktopMode, DesktopState, Dispatch, Event, Window};
-use crate::tool::DesktopLease;
+use crate::lanes::DesktopLease;
 use anyhow::{bail, ensure, Result};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -472,20 +472,6 @@ impl Dispatch {
     /// across calls. This observation never substitutes for validation.
     pub fn focus_guard(&self) -> Option<(Mode, Window)> {
         self.on_loan(|loan| (loan.mode, loan.target))
-    }
-
-    /// True when an enclosing worker in this dispatch is actively holding a
-    /// validated foreground guard on `target_id` (e.g. an element-focus click
-    /// fallback running inside an already-guarded foreground keyboard call).
-    pub fn has_active_foreground_worker(&self, target_id: u64) -> bool {
-        let holds = |loan: &mut Loan| {
-            loan.busy
-                && loan.phase == Phase::Holding
-                && loan.mode != Mode::Background
-                && loan.target.id == target_id
-        };
-        let owner = self.owner.as_ref();
-        owner.and_then(|owner| owner.with_loan(holds)) == Some(true)
     }
 
     /// Check cancellation without extending the native input idle deadline.
@@ -1081,7 +1067,11 @@ mod tests {
         // Even a detached child explicitly opting back into background
         // delivery cannot create a new loan after its request has finished.
         dispatch
-            .for_tool("click", &serde_json::json!({"delivery_mode":"background"}))
+            .for_session_tool(
+                "click",
+                Some(crate::action_record::RequestedDelivery::Background),
+                "test",
+            )
             .run(|| {
                 assert!(
                     Worker::begin(TARGET, PRIOR, Mode::Background, |_| panic!("no loan")).is_err()
@@ -1091,18 +1081,23 @@ mod tests {
 
     #[tokio::test]
     async fn host_and_tool_mode_propagate_to_native_workers_without_leaking() {
-        let args = serde_json::json!({"delivery_mode":"foreground"});
+        let delivery = Some(crate::action_record::RequestedDelivery::Foreground);
         assert_eq!(
-            Dispatch::current().for_tool("click", &args).mode,
+            Dispatch::current()
+                .for_session_tool("click", delivery, "test")
+                .mode,
             DesktopMode::Background
         );
         DesktopMode::Foreground
             .scope(async {
-                let direct = Dispatch::current().for_tool("click", &args);
+                let direct = Dispatch::current().for_session_tool("click", delivery, "test");
                 assert_eq!(direct.mode, DesktopMode::Foreground);
                 assert!(spawn_blocking(DesktopMode::foreground).await.unwrap());
-                let isolated =
-                    direct.for_tool("click", &serde_json::json!({"delivery_mode":"background"}));
+                let isolated = direct.for_session_tool(
+                    "click",
+                    Some(crate::action_record::RequestedDelivery::Background),
+                    "test",
+                );
                 assert_eq!(isolated.mode, DesktopMode::Background);
                 isolated
                     .scope(async {
@@ -1129,18 +1124,18 @@ mod tests {
     fn foreground_cursor_is_scoped_to_a_live_opt_in() {
         use crate::agent_cursor::{forget_input_origin, overlay_suppressed, set_explicit_cursor};
         let key = "test.explicit.foreground.cursor";
-        let args = serde_json::json!({"_session_id":key});
+        let args = serde_json::json!({"session":key});
         let visible = || {
             Dispatch {
                 mode: DesktopMode::Foreground,
                 ..Default::default()
             }
-            .for_tool("click", &args)
+            .for_session_tool("click", None, key)
             .run(|| {
                 use cua_driver_contract::Platform::{Linux, Macos, Windows};
                 let visible = !overlay_suppressed(key);
                 for platform in [Linux, Macos, Windows] {
-                    let id = crate::call::Call::parse(&args).cursor_key(platform);
+                    let id = crate::command::Call::parse(&args).cursor_key(platform);
                     assert_eq!(id, if visible { key } else { "" });
                 }
                 visible

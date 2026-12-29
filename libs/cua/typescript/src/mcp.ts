@@ -4,8 +4,9 @@
  *
  * cua does not implement MCP: `sandbox.mcpConfig(service)` returns the
  * endpoint URL and the headers its route needs (nothing locally; a
- * provider's access headers; the daemon bearer through `cua daemon`), and `connectMcp` hands that to the SDK's streamable-HTTP
- * transport, so every protocol revision and content block works unchanged.
+ * provider's access headers; a token for that service through `cua daemon`),
+ * and `connectMcp` hands that to the SDK's streamable-HTTP transport, so
+ * every protocol revision and content block works unchanged.
  *
  * ```ts
  * const client = await connectMcp(await sb.mcpConfig("mcp", undefined))
@@ -28,8 +29,17 @@ export function mcpHeaders(config: McpEndpointConfig): Record<string, string> {
 }
 
 /**
+ * `fetch` that fails on a redirect. The MCP endpoint is whatever runs in the
+ * sandbox, and `fetch` would repeat the endpoint's headers and the request
+ * body wherever a redirect leads on the same origin.
+ */
+const fetchWithoutRedirects = (url: string | URL, init?: RequestInit): Promise<Response> =>
+  fetch(url, { ...init, redirect: "error" })
+
+/**
  * Connects the official SDK's `Client` to `config` over streamable HTTP.
  * A provider's headers may be short-lived: fetch a fresh config per connection.
+ * A redirect from the endpoint is an error, never followed.
  */
 export async function connectMcp(
   config: McpEndpointConfig,
@@ -46,6 +56,7 @@ export async function connectMcp(
   }
   const transport = new sdk.StreamableHTTPClientTransport(new URL(config.url), {
     requestInit: { headers: mcpHeaders(config) },
+    fetch: fetchWithoutRedirects,
   })
   const client = new sdk.Client(clientInfo)
   await client.connect(transport)

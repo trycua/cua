@@ -17,6 +17,13 @@ use tokio::sync::watch;
 
 pub const ENTRY_TAG: &str = "modal-entry";
 
+/// Why a sandbox that was ended while it was being made does not start.
+const ENDED_EARLY: &str = "the sandbox was ended before it started";
+
+/// The longest an ending sandbox waits for its last volume changes: a guest
+/// that stopped answering does not keep its Space forever.
+pub const FINAL_PUSH: Duration = Duration::from_secs(30 * 60);
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SbState {
@@ -117,8 +124,8 @@ impl std::fmt::Debug for SandboxRec {
             .field("started_at", &self.started_at)
             .field("finished_at", &self.finished_at)
             .field("result", &self.result)
-            .field("definition", &self.definition)
-            .field("env", &self.env)
+            // The definition carries environment values too.
+            .field("env", &self.env.keys())
             .field("error", &self.error)
             .field("tunnels", &self.tunnels)
             .field("restored", &self.restored)
@@ -200,7 +207,7 @@ pub fn tunnel_pb(t: &TunnelRec) -> api::TunnelData {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SnapshotRec {
     pub id: String,
     pub key_id: String,
@@ -212,6 +219,18 @@ pub struct SnapshotRec {
     pub env: BTreeMap<String, String>,
     pub tags: Tags,
     pub created_at: f64,
+}
+
+impl std::fmt::Debug for SnapshotRec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotRec")
+            .field("id", &self.id)
+            .field("key_id", &self.key_id)
+            .field("sandbox_id", &self.sandbox_id)
+            .field("checkpoint", &self.checkpoint)
+            .field("env", &self.env.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Generic statuses (`GenericResult.GenericStatus`).
@@ -233,6 +252,27 @@ pub struct ExecReq {
     pub pty: Option<(u32, u32)>,
     pub stdin: bool,
     pub tag: Option<String>,
+}
+
+/// Fails when another running sandbox of `rec`'s app has the name `name`.
+pub fn name_is_free(
+    d: &crate::modal::db::Data,
+    rec: &SandboxRec,
+    name: &str,
+) -> Result<(), tonic::Status> {
+    let taken = d.sandboxes.values().any(|s| {
+        s.id != rec.id
+            && s.key_id == rec.key_id
+            && s.app_id == rec.app_id
+            && s.running()
+            && s.name.as_deref() == Some(name)
+    });
+    if taken {
+        return Err(errors::exists(format!(
+            "Sandbox with name '{name}' already exists in this app"
+        )));
+    }
+    Ok(())
 }
 
 /// The sandbox's entrypoint argv: the image's ENTRYPOINT then the
@@ -258,6 +298,16 @@ impl Modal {
             Some(r) if r.key_id == caller.key_id() => Ok(r),
             _ => Err(errors::not_found(format!("Sandbox {id} not found"))),
         }
+    }
+
+    pub fn secret_of_key(&self, key_id: &str, id: &str) -> Option<crate::modal::db::SecretRec> {
+        self.db
+            .read(|d| d.secrets.get(id).filter(|s| s.key_id == key_id).cloned())
+    }
+
+    pub fn mount_of_key(&self, key_id: &str, id: &str) -> Option<crate::modal::db::MountRec> {
+        self.db
+            .read(|d| d.mounts.get(id).filter(|m| m.key_id == key_id).cloned())
     }
 
     pub fn update_sandbox<R>(&self, id: &str, f: impl FnOnce(&mut SandboxRec) -> R) -> Option<R> {
@@ -330,21 +380,6 @@ impl Modal {
             crate::modal::ids::new_id("sb")
         };
         let name = def.name.clone().filter(|n| !n.is_empty());
-        if let Some(n) = &name {
-            let taken = self.db.read(|d| {
-                d.sandboxes.values().any(|s| {
-                    s.key_id == caller.key_id()
-                        && s.app_id == app_id
-                        && s.running()
-                        && s.name.as_deref() == Some(n)
-                })
-            });
-            if taken {
-                return Err(errors::exists(format!(
-                    "Sandbox with name '{n}' already exists in this app"
-                )));
-            }
-        }
         let rec = SandboxRec {
             id: id.clone(),
             key_id: caller.key_id(),
@@ -379,8 +414,12 @@ impl Modal {
         rec.env = extra_env;
         rec.bucket_credentials = bucket_credentials;
         self.db.write(|d| {
+            if let Some(n) = &rec.name {
+                name_is_free(d, &rec, n)?;
+            }
             d.sandboxes.insert(id.clone(), rec.clone());
-        });
+            Ok::<_, tonic::Status>(())
+        })?;
         let me = self.clone();
         let sid = id.clone();
         tokio::spawn(async move {
@@ -470,6 +509,10 @@ impl Modal {
                 self.backend_forget(id, &name).await;
             }
             self.update_sandbox(id, |s| {
+                if s.state == SbState::Finished {
+                    // It was ended while it was being made: that is its result.
+                    return;
+                }
                 s.error = Some(e.clone());
                 s.state = SbState::Finished;
                 s.finished_at = now_s();
@@ -516,7 +559,7 @@ impl Modal {
         // The environment: the image, secrets, the sandbox's own.
         let mut env: BTreeMap<String, String> = built.env.clone();
         for sid in &def.secret_ids {
-            if let Some(s) = self.db.read(|d| d.secrets.get(sid).cloned()) {
+            if let Some(s) = self.secret_of_key(&rec.key_id, sid) {
                 env.extend(s.env);
             }
         }
@@ -547,13 +590,17 @@ impl Modal {
             )
             .await
             .map_err(|e| e.to_string())?;
-        self.update_sandbox(id, |s| {
+        let wanted = self.update_sandbox(id, |s| {
             s.cua_name = Some(created.name.clone());
             // Secrets given at create (`secret_sources`) win over the image's.
             let given = std::mem::take(&mut s.env);
             s.env = env;
             s.env.extend(given);
+            s.state != SbState::Finished
         });
+        if wanted != Some(true) {
+            return Err(ENDED_EARLY.into());
+        }
         if built.reboot {
             // A filesystem snapshot: boot its disk afresh, so processes
             // start new and the memory of the snapshotted machine is not
@@ -585,12 +632,19 @@ impl Modal {
         self.prepare_guest(&rec, &def, &client, &built).await?;
         // Tunnels.
         let tunnels = self.open_tunnels(&rec, &def).await?;
-        self.update_sandbox(id, |s| {
+        let runs = self.update_sandbox(id, |s| {
+            if s.state == SbState::Finished {
+                return false;
+            }
             s.tunnels = tunnels;
             s.state = SbState::Running;
             s.started_at = now_s();
             s.restored = from.is_some();
+            true
         });
+        if runs != Some(true) {
+            return Err(ENDED_EARLY.into());
+        }
         self.touch(id).await;
         // The entrypoint.
         let argv = entrypoint_argv(&def, &built);
@@ -668,10 +722,15 @@ impl Modal {
     /// After a gateway restart: reattaches the entrypoint of a sandbox that
     /// is still running and supervises it again.
     pub async fn resume_supervision(self: &Arc<Self>, rec: &SandboxRec) {
-        let Ok(client) = self.spacesd(rec).await else {
-            return;
+        // A guest that does not answer is supervised all the same: its
+        // timeout still ends it.
+        let entry = match self.spacesd(rec).await {
+            Ok(client) => self.attach_entrypoint(rec, &client).await,
+            Err(e) => {
+                tracing::warn!("compat: reaching modal sandbox {}: {e}", rec.id);
+                None
+            }
         };
-        let entry = self.attach_entrypoint(rec, &client).await;
         if let Some(e) = &entry {
             self.live
                 .entrypoints
@@ -777,7 +836,7 @@ impl Modal {
         let _ = (linux, built);
         // Local files of `add_local_*` (not copied at build time).
         for mid in &def.mount_ids {
-            if let Some(m) = self.db.read(|d| d.mounts.get(mid).cloned()) {
+            if let Some(m) = self.mount_of_key(&rec.key_id, mid) {
                 for f in &m.files {
                     let data = self.blobs.get_sha(&f.sha256).ok_or_else(|| {
                         format!(
@@ -838,8 +897,11 @@ impl Modal {
         let Some(rec) = self.sandbox(&id) else { return };
         let def = rec.def();
         let started = tokio::time::Instant::now();
-        let deadline = (def.timeout_secs > 0)
-            .then(|| started + Duration::from_secs(u64::from(def.timeout_secs)));
+        // Counted from the start of the sandbox, not of this gateway.
+        let ran = Duration::try_from_secs_f64(now_s() - rec.started_at).unwrap_or_default();
+        let deadline = (def.timeout_secs > 0).then(|| {
+            started + Duration::from_secs(u64::from(def.timeout_secs)).saturating_sub(ran)
+        });
         let idle = def
             .idle_timeout_secs
             .filter(|s| *s > 0)
@@ -896,8 +958,14 @@ impl Modal {
         }
     }
 
-    /// Ends a sandbox with `result`: the Space is deleted, waiters wake.
+    /// Ends a sandbox with `result`: the Space is deleted, waiters wake. Once
+    /// begun it runs to the end, also when the caller goes away.
     pub async fn finish(self: &Arc<Self>, id: &str, result: ResultRec) {
+        let (me, id) = (self.clone(), id.to_string());
+        crate::detached(async move { me.finish_now(&id, result).await }).await
+    }
+
+    async fn finish_now(self: &Arc<Self>, id: &str, result: ResultRec) {
         let was = self.update_sandbox(id, |s| {
             if s.state == SbState::Finished {
                 return None;

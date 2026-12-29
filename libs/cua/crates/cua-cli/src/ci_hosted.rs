@@ -725,14 +725,8 @@ pub async fn install_progress(
         account: account.to_string(),
         started_ms: now,
     };
-    if let Some(d) = file.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    std::fs::write(
-        &file,
-        serde_json::to_string(&pending).map_err(|e| CuaError::Internal(e.to_string()))?,
-    )
-    .map_err(|e| CuaError::Internal(format!("{}: {e}", file.display())))?;
+    // The session id finishes the install: the owner's only.
+    crate::util::write_private(&file, &serde_json::to_vec(&pending)?)?;
     Ok(InstallProgress::Waiting { url: session.url })
 }
 
@@ -1106,9 +1100,30 @@ pub async fn logs(
             }
         }
     }
+    print_log(
+        async |after| api.logs(&job, after, LOG_PAGE).await.map_err(err),
+        follow,
+        json,
+        out,
+    )
+    .await?;
+    Ok(0)
+}
+
+/// Lines asked for at a time.
+const LOG_PAGE: u32 = 500;
+
+/// Prints a job's log, page by page (`fetch` takes the last seq it had), up
+/// to the last line there is now; with `follow`, until the job is over.
+async fn print_log(
+    fetch: impl AsyncFn(u64) -> Result<cua_ci::service_api::LogPage, CuaError>,
+    follow: bool,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CuaError> {
     let mut after = 0u64;
     loop {
-        let page = api.logs(&job, after, 500).await.map_err(err)?;
+        let page = fetch(after).await?;
         for l in &page.lines {
             if json {
                 line(out, serde_json::to_string(l).unwrap_or_default());
@@ -1117,9 +1132,17 @@ pub async fn logs(
             }
         }
         let _ = out.flush();
-        after = page.next_seq;
-        if page.complete || !follow {
-            return Ok(0);
+        if page.complete {
+            return Ok(());
+        }
+        // More may be waiting behind a page that had lines.
+        let more = !page.lines.is_empty() && page.next_seq > after;
+        after = after.max(page.next_seq);
+        if more {
+            continue;
+        }
+        if !follow {
+            return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -1211,6 +1234,26 @@ pub fn apply_config(
     allow: &mut AllowList,
     c: &ConfigChange,
 ) -> Result<Vec<String>, String> {
+    if c.repo.is_some() {
+        // Asked for one repository, these would change every other one too.
+        let wide = [
+            ("--max-macos-jobs", c.max_macos_jobs.is_some()),
+            ("--max-job-minutes", c.max_job_minutes.is_some()),
+            ("--queue-timeout", c.queue_timeout.is_some()),
+            ("--budget", c.budget.is_some()),
+            ("--on-budget-limit", c.on_budget_limit.is_some()),
+            ("--budget-scope", c.budget_scope.is_some()),
+            ("--egress", c.egress.is_some()),
+        ];
+        let wide: Vec<&str> = wide.iter().filter(|w| w.1).map(|w| w.0).collect();
+        if !wide.is_empty() {
+            return Err(format!(
+                "{} can only be set for the whole account, not with --repo (which goes with \
+                 --fork-prs and --max-jobs)",
+                wide.join(", ")
+            ));
+        }
+    }
     let mut said = Vec::new();
     for r in &c.allow {
         let n = parse_repo(r, c.allow_org_wide)?;
@@ -2224,5 +2267,79 @@ mod tests {
         assert!(t.contains("Fork pull requests    restricted"), "{t}");
         assert!(t.contains("Network for jobs      deny-private"), "{t}");
         assert!(t.contains("Monthly budget        none"), "{t}");
+    }
+
+    #[test]
+    fn one_repositorys_settings_never_change_the_account() {
+        let v = || Some("1".to_string());
+        let changes = [
+            ConfigChange {
+                max_macos_jobs: v(),
+                ..Default::default()
+            },
+            ConfigChange {
+                max_job_minutes: v(),
+                ..Default::default()
+            },
+            ConfigChange {
+                queue_timeout: Some("15m".into()),
+                ..Default::default()
+            },
+            ConfigChange {
+                budget: v(),
+                ..Default::default()
+            },
+            ConfigChange {
+                on_budget_limit: Some("warn".into()),
+                ..Default::default()
+            },
+            ConfigChange {
+                budget_scope: Some("all".into()),
+                ..Default::default()
+            },
+            ConfigChange {
+                egress: Some("off".into()),
+                yes: true,
+                ..Default::default()
+            },
+        ];
+        for c in changes {
+            let c = ConfigChange {
+                repo: Some("acme/app".into()),
+                max_jobs: v(),
+                ..c
+            };
+            let (mut s, mut a) = base();
+            let e = apply_config(&mut s, &mut a, &c).unwrap_err();
+            assert!(e.contains("whole account"), "{c:?}: {e}");
+            assert_eq!(s, Settings::default());
+            assert!(a.overrides.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_log_is_printed_to_its_end() {
+        use cua_ci::service_api::{LogLine, LogPage};
+        // 1,201 lines, 500 a page; a running job's last page is not complete.
+        for complete in [true, false] {
+            let fetch = async |after: u64| {
+                let to = (after + 500).min(1201);
+                Ok(LogPage {
+                    lines: (after + 1..=to)
+                        .map(|n| LogLine {
+                            text: format!("line {n}"),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    next_seq: to,
+                    complete: complete && to == 1201,
+                })
+            };
+            let mut out = Vec::new();
+            print_log(fetch, false, false, &mut out).await.unwrap();
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(out.lines().count(), 1201);
+            assert!(out.trim_end().ends_with("line 1201"));
+        }
     }
 }

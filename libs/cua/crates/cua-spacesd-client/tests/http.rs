@@ -159,3 +159,41 @@ async fn times_out() {
     assert!(matches!(err, Error::Timeout(_)), "{err:?}");
     hold.abort();
 }
+
+/// A client whose gateway credentials never come.
+async fn client_with_stalled_credentials() -> SpacesdClient {
+    let options = ConnectOptions::parse("http://127.0.0.1:9")
+        .unwrap()
+        .probe(false)
+        .gateway(std::sync::Arc::new(|_refresh: bool| std::future::pending()));
+    SpacesdClient::connect(options).await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_timeout_covers_fetching_the_credentials() {
+    let env = client_with_stalled_credentials().await;
+    let call = env.http(HttpCall {
+        method: "GET".into(),
+        path: "/mcp".into(),
+        timeout: Some(Duration::from_millis(200)),
+        ..Default::default()
+    });
+    let err = tokio::time::timeout(Duration::from_secs(60), call)
+        .await
+        .expect("the call's own timeout ends it")
+        .unwrap_err();
+    assert!(matches!(err, Error::Timeout(_)), "{err:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_websocket_deadline_covers_fetching_the_credentials() {
+    let env = client_with_stalled_credentials().await;
+    let opened = tokio::time::timeout(Duration::from_secs(60), env.open_websocket("/media"))
+        .await
+        .expect("the setup deadline ends it");
+    let err = opened.map(|_| ()).unwrap_err();
+    assert!(
+        matches!(&err, Error::Transport(m) if m.contains("timed out")),
+        "{err:?}"
+    );
+}

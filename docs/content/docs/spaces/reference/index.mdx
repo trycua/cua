@@ -9,7 +9,7 @@ description: "Every Spaces tool by category, with parameters, results, errors an
   Source: libs/cua/spaces-contract/manifest.json
 */}
 
-The Spaces contract: 123 tools with the same names and schemas on every surface: `cua mcp`, `cua daemon mcp` and the Spaces SDKs. Contract 0.9.0, MCP protocol revision 2025-06-18, transports `mcp_stdio` and `mcp_streamable_http`. Experimental: names and shapes can change between minor versions.
+The Spaces contract: 124 tools with the same names and schemas on every surface: `cua mcp`, `cua daemon mcp` and the Spaces SDKs. Contract 0.9.0, MCP protocol revision 2025-06-18, transports `mcp_stdio` and `mcp_streamable_http`. Experimental: names and shapes can change between minor versions.
 
 ## Tools
 
@@ -42,7 +42,7 @@ Run shell commands and move files in and out of a Space.
 | [`space_write`](/spaces/reference/spaces#space_write) | Write literal text to a path inside the Space. | destructive |
 | [`upload`](/spaces/reference/spaces#upload) | Send a local file or folder into the Space. | destructive |
 | [`send_file`](/spaces/reference/spaces#send_file) | Send a host file or folder into the Space's Downloads, verified by sha256 on arrival. | destructive |
-| [`download`](/spaces/reference/spaces#download) | Fetch a file or folder out of the Space. | read-only, idempotent |
+| [`download`](/spaces/reference/spaces#download) | Fetch a file or folder out of the Space. | destructive |
 
 ### [Streams and display](/spaces/reference/spaces#streams-and-display)
 
@@ -81,7 +81,7 @@ Run coding agents inside a Space.
 | [`agent_stop`](/spaces/reference/agents#agent_stop) | Stop an agent run. | destructive |
 | [`agent_list`](/spaces/reference/agents#agent_list) | List agent runs in the Space. | read-only, idempotent |
 | [`agent_capabilities`](/spaces/reference/agents#agent_capabilities) | Report what the agent harnesses support. | read-only, idempotent |
-| [`agent_sign_in`](/spaces/reference/agents#agent_sign_in) | Sign a coding agent in on the Space's computer, the agent's own way. | read-only, idempotent |
+| [`agent_sign_in`](/spaces/reference/agents#agent_sign_in) | Sign a coding agent in on the Space's computer, the agent's own way. | destructive |
 | [`agent_threads`](/spaces/reference/agents#agent_threads) | List the recent Claude Code, Codex and Hermes chats on this computer. For a person only. | read-only, idempotent |
 | [`agent_thread_read`](/spaces/reference/agents#agent_thread_read) | Read one of the recent Claude Code, Codex or Hermes chats on this computer. For a person only. | read-only, idempotent |
 
@@ -219,7 +219,8 @@ Create Spaces in your own AWS, Google Cloud, Hetzner or Modal account: connect i
 | [`cloud_hosts`](/spaces/reference/sharing-and-clouds#cloud_hosts) | List the hosts the elastic pool added in your clouds. | read-only, idempotent |
 | [`cloud_add_host`](/spaces/reference/sharing-and-clouds#cloud_add_host) | Add hosts to your pool in a linked cloud. | destructive |
 | [`cloud_remove_host`](/spaces/reference/sharing-and-clouds#cloud_remove_host) | Remove hosts this home added to your pool. | destructive |
-| [`cloud_budget`](/spaces/reference/sharing-and-clouds#cloud_budget) | Read or set the elastic pool's budget and autoscale switch. | mutating, idempotent |
+| [`cloud_budget`](/spaces/reference/sharing-and-clouds#cloud_budget) | Read the elastic pool's budget, its autoscale switch and what it spent. | read-only, idempotent |
+| [`cloud_budget_set`](/spaces/reference/sharing-and-clouds#cloud_budget_set) | Set the elastic pool's budget and switches. For a person only. | mutating, idempotent |
 | [`cloud_reconcile`](/spaces/reference/sharing-and-clouds#cloud_reconcile) | Run the elastic pool's scale-in pass now. | destructive |
 | [`prewarm`](/spaces/reference/sharing-and-clouds#prewarm) | Keep Spaces of one shape ready where the elastic pool puts them, so the next creates start in a fraction of a second. | destructive |
 | [`prewarm_list`](/spaces/reference/sharing-and-clouds#prewarm_list) | List the prewarms and how many Spaces each keeps ready. | read-only, idempotent |
@@ -270,7 +271,7 @@ Branch on `kind`; the message is for people. Every tool can return `invalid_argu
 | [`host_capability_missing`](#host_capability_missing) | A prerequisite on this computer is missing: a local runtime, an operator display or app-session providers. |
 | [`wrong_provider`](#wrong_provider) | The operation does not apply to this kind of Space. |
 | [`unauthenticated`](#unauthenticated) | The Space's spacesd or the cua.ai relay rejected the token. |
-| [`permission_denied`](#permission_denied) | The signed-in account may not reach that relay computer. |
+| [`permission_denied`](#permission_denied) | The signed-in account may not reach that relay computer, or the call needs a permission the agent was not given. |
 | [`ambiguous_host`](#ambiguous_host) | The computer name given to on="host:&lt;name&gt;" fits several of your computers equally well; the message lists them. |
 | [`limit_exceeded`](#limit_exceeded) | The host is at a capacity limit: two macOS VMs per Mac (Apple's macOS license, enforced by Apple Virtualization) or the host's own Space limit. |
 | [`host_capacity`](#host_capacity) | The machine has no room for another Space now: its VMs are at their memory limit (shared snapshot memory counted once) or CPU limit, or it is low on memory. Nothing was started; the message says which limit and by how much. |
@@ -307,7 +308,7 @@ An argument is missing, malformed or out of range.
 
 Fix: Check the call against the tool's input schema; the message names the argument.
 
-Listed by [`network_show`](/spaces/reference/spaces#network_show), [`network_set`](/spaces/reference/spaces#network_set), [`resize_space`](/spaces/reference/spaces#resize_space), [`space_service`](/spaces/reference/spaces#space_service), [`agent_thread_read`](/spaces/reference/agents#agent_thread_read), [`thread_join`](/spaces/reference/threads#thread_join), [`thread_join_code_create`](/spaces/reference/threads#thread_join_code_create), [`thread_join_code_cancel`](/spaces/reference/threads#thread_join_code_cancel), [`volume_storage_set`](/spaces/reference/agents#volume_storage_set), [`volume_cache_set`](/spaces/reference/agents#volume_cache_set), [`relay_unregister_space`](/spaces/reference/sharing-and-clouds#relay_unregister_space), [`cloud_connect`](/spaces/reference/sharing-and-clouds#cloud_connect), [`cloud_approve`](/spaces/reference/sharing-and-clouds#cloud_approve), [`cloud_add_host`](/spaces/reference/sharing-and-clouds#cloud_add_host), [`cloud_budget`](/spaces/reference/sharing-and-clouds#cloud_budget), [`prewarm`](/spaces/reference/sharing-and-clouds#prewarm).
+Listed by [`network_show`](/spaces/reference/spaces#network_show), [`network_set`](/spaces/reference/spaces#network_set), [`resize_space`](/spaces/reference/spaces#resize_space), [`space_service`](/spaces/reference/spaces#space_service), [`agent_thread_read`](/spaces/reference/agents#agent_thread_read), [`thread_join`](/spaces/reference/threads#thread_join), [`thread_join_code_create`](/spaces/reference/threads#thread_join_code_create), [`thread_join_code_cancel`](/spaces/reference/threads#thread_join_code_cancel), [`volume_storage_set`](/spaces/reference/agents#volume_storage_set), [`volume_cache_set`](/spaces/reference/agents#volume_cache_set), [`relay_unregister_space`](/spaces/reference/sharing-and-clouds#relay_unregister_space), [`cloud_connect`](/spaces/reference/sharing-and-clouds#cloud_connect), [`cloud_approve`](/spaces/reference/sharing-and-clouds#cloud_approve), [`cloud_add_host`](/spaces/reference/sharing-and-clouds#cloud_add_host), [`cloud_budget`](/spaces/reference/sharing-and-clouds#cloud_budget), [`cloud_budget_set`](/spaces/reference/sharing-and-clouds#cloud_budget_set), [`prewarm`](/spaces/reference/sharing-and-clouds#prewarm).
 
 #### not_found
 
@@ -355,11 +356,11 @@ Listed by [`add_space`](/spaces/reference/spaces#add_space), [`list_spaces`](/sp
 
 #### permission_denied
 
-The signed-in account may not reach that relay computer.
+The signed-in account may not reach that relay computer, or the call needs a permission the agent was not given.
 
-Fix: Sign in with the account that owns the computer.
+Fix: Sign in with the account that owns the computer, or grant the permission the message names.
 
-Listed by [`stop_space`](/spaces/reference/spaces#stop_space), [`start_space`](/spaces/reference/spaces#start_space), [`agent_threads`](/spaces/reference/agents#agent_threads), [`agent_thread_read`](/spaces/reference/agents#agent_thread_read), [`thread_import`](/spaces/reference/threads#thread_import), [`agent_set_rights`](/spaces/reference/threads#agent_set_rights), [`thread_join`](/spaces/reference/threads#thread_join), [`thread_join_code_create`](/spaces/reference/threads#thread_join_code_create), [`thread_join_code_cancel`](/spaces/reference/threads#thread_join_code_cancel), [`thread_join_redeem`](/spaces/reference/threads#thread_join_redeem), [`thread_settings`](/spaces/reference/threads#thread_settings), [`thread_device_revoke`](/spaces/reference/threads#thread_device_revoke), [`share_space`](/spaces/reference/sharing-and-clouds#share_space), [`unshare_space`](/spaces/reference/sharing-and-clouds#unshare_space), [`relay_unregister_space`](/spaces/reference/sharing-and-clouds#relay_unregister_space).
+Listed by [`stop_space`](/spaces/reference/spaces#stop_space), [`start_space`](/spaces/reference/spaces#start_space), [`agent_threads`](/spaces/reference/agents#agent_threads), [`agent_thread_read`](/spaces/reference/agents#agent_thread_read), [`thread_import`](/spaces/reference/threads#thread_import), [`agent_set_rights`](/spaces/reference/threads#agent_set_rights), [`thread_join`](/spaces/reference/threads#thread_join), [`thread_join_code_create`](/spaces/reference/threads#thread_join_code_create), [`thread_join_code_cancel`](/spaces/reference/threads#thread_join_code_cancel), [`thread_join_redeem`](/spaces/reference/threads#thread_join_redeem), [`thread_settings`](/spaces/reference/threads#thread_settings), [`thread_device_revoke`](/spaces/reference/threads#thread_device_revoke), [`share_space`](/spaces/reference/sharing-and-clouds#share_space), [`unshare_space`](/spaces/reference/sharing-and-clouds#unshare_space), [`relay_unregister_space`](/spaces/reference/sharing-and-clouds#relay_unregister_space), [`cloud_budget_set`](/spaces/reference/sharing-and-clouds#cloud_budget_set).
 
 #### ambiguous_host
 

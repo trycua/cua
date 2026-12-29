@@ -143,3 +143,68 @@ describe("keyboard mapping", () => {
     expect(events).toEqual(["control:down", "alt:down", "delete:down", "delete:up", "alt:up", "control:up"]);
   });
 });
+
+describe("held keys and buttons", () => {
+  function controller(wholeCommandChords = false) {
+    const surface = document.createElement("div");
+    const sent: string[] = [];
+    const input = new InputController({
+      surface,
+      screen: () => surface,
+      emit: (e) => {
+        if (e.kind === "key") sent.push(`${e.key}:${e.state}`);
+        else if (e.kind === "pointer" && e.phase !== "move") sent.push(`${e.button}:${e.phase}`);
+      },
+      keyOptions: () => ({ metaAsControl: true }),
+      wholeCommandChords,
+    });
+    const press = (type: string, init: KeyboardEventInit) => input.textarea.dispatchEvent(new KeyboardEvent(type, { cancelable: true, ...init }));
+    const mouse = (type: string, button: number, buttons: number) => {
+      const event = new MouseEvent(type, { button, buttons, cancelable: true });
+      Object.defineProperties(event, { pointerType: { value: "mouse" }, pointerId: { value: 1 } });
+      surface.dispatchEvent(event);
+    };
+    return { input, sent, press, mouse };
+  }
+
+  it("releases a Cmd chord whose keyup never comes", () => {
+    const { input, sent, press } = controller(true);
+    press("keydown", { key: "Meta", code: "MetaLeft", metaKey: true });
+    press("keydown", { key: "s", code: "KeyS", metaKey: true });
+    // Chromium on macOS fires no keyup for S here.
+    press("keyup", { key: "Meta", code: "MetaLeft" });
+    expect(sent).toEqual(["control:down", "s:down", "s:up", "control:up"]);
+    input.dispose();
+    expect(sent).toHaveLength(4);
+  });
+
+  it("releases a key pressed before Cmd and let go while it was held", () => {
+    const { input, sent, press } = controller(true);
+    press("keydown", { key: "ArrowDown", code: "ArrowDown" });
+    press("keydown", { key: "Meta", code: "MetaLeft", metaKey: true });
+    press("keyup", { key: "Meta", code: "MetaLeft" });
+    expect(sent).toEqual(["arrowdown:down", "control:down", "arrowdown:up", "control:up"]);
+    input.dispose();
+  });
+
+  it("follows a second button pressed and let go during a press", () => {
+    const { input, sent, mouse } = controller();
+    mouse("pointerdown", 0, 1);
+    mouse("pointermove", 2, 3);
+    mouse("pointermove", 0, 2); // the left one is let go first
+    mouse("pointerup", 2, 0);
+    expect(sent).toEqual(["left:down", "right:down", "left:up", "right:up"]);
+    input.dispose();
+    expect(sent).toHaveLength(4);
+  });
+
+  it("lets go of the buttons when the press is taken away or the viewer closes", () => {
+    const { input, sent, mouse } = controller();
+    mouse("pointerdown", 0, 1);
+    mouse("pointercancel", 0, 0);
+    expect(sent).toEqual(["left:down", "left:cancel"]);
+    mouse("pointerdown", 2, 2);
+    input.dispose();
+    expect(sent).toEqual(["left:down", "left:cancel", "right:down", "right:cancel"]);
+  });
+});

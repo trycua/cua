@@ -213,7 +213,7 @@ impl From<cua_host::DefaultSpace> for DefaultSpace {
 
 /// A one-time code that adds a machine to the account ("Add a machine"
 /// by link or QR code).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PairingCode {
     /// `pc_…` (to revoke it).
     pub id: String,
@@ -238,6 +238,27 @@ pub struct PairingCode {
     pub used_at: Option<u64>,
     /// The machine it added (relay machine id).
     pub machine: Option<String>,
+}
+
+/// Hand-written so that the code, and the link and commands that carry it,
+/// never reach a log or an error text: whoever has it can add a machine.
+impl std::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |v: &Option<String>| v.as_ref().map(|_| "<redacted>");
+        f.debug_struct("PairingCode")
+            .field("id", &self.id)
+            .field("code", &redacted(&self.code))
+            .field("url", &redacted(&self.url))
+            .field("install_sh", &redacted(&self.install_sh))
+            .field("install_powershell", &redacted(&self.install_powershell))
+            .field("state", &self.state)
+            .field("team", &self.team)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("used_at", &self.used_at)
+            .field("machine", &self.machine)
+            .finish()
+    }
 }
 
 impl PairingCode {
@@ -1120,7 +1141,7 @@ pub struct DevicesSnapshot {
 }
 
 /// `Devices.enroll`'s result.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceEnrollment {
     /// This device.
     pub device: RelayDevice,
@@ -1128,6 +1149,18 @@ pub struct DeviceEnrollment {
     pub enrolled: bool,
     /// The one-time code to approve from an enrolled device otherwise.
     pub code: Option<String>,
+}
+
+/// Hand-written so that the code never reaches a log or an error text:
+/// whoever has it can ask for this device to be approved.
+impl std::fmt::Debug for DeviceEnrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceEnrollment")
+            .field("device", &self.device)
+            .field("enrolled", &self.enrolled)
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// The session as `cua-host` account tokens.
@@ -1491,6 +1524,27 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_code_is_not_printed() {
+        let e = DeviceEnrollment {
+            device: RelayDevice {
+                id: "dev_1".into(),
+                name: "Laptop".into(),
+                state: "pending".into(),
+                platform: "macos".into(),
+                created_at: 0,
+                enrolled_until: None,
+                last_seen: None,
+                current: true,
+            },
+            enrolled: false,
+            code: Some("SECRET".into()),
+        };
+        let shown = format!("{e:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(shown.contains("dev_1"), "{shown}");
+    }
 
     /// A direct host the caller gives no address listens on the channel's
     /// spacesd port: Cua Spaces Local's is not Stable's 3211.

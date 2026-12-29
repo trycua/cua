@@ -8,6 +8,12 @@ use cua_sandbox_core::{McpClient, McpConfig, ServiceEndpoint};
 use cua_spacesd_client::{SpacesdClient, pb};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+#[cfg(any(
+    feature = "spaces-hotspot",
+    feature = "spaces-volume",
+    feature = "spaces-spawn"
+))]
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig};
 
 /// The spacesd pseudo-feature every spacesd primitive needs; a Space
 /// without cua-spacesd reports it missing.
@@ -71,10 +77,17 @@ pub fn unreported_feature_limitation(version: &str, feature: &str) -> String {
 pub enum ServiceSource {
     /// A sandbox service (local loopback or any other sandbox route).
     Sandbox(Box<cua_sandbox_core::Service>),
-    /// A fixed URL and headers (a Space added by its MCP URL, or a `cua
-    /// daemon` passthrough).
+    /// A fixed URL and headers (a Space added by its MCP URL).
     Url(ServiceEndpoint),
+    /// Asked for each time a connection opens: a `cua daemon` passthrough,
+    /// whose credential ends when the Space stops.
+    Issued(IssueEndpoint),
 }
+
+/// Says where a service is now ([`ServiceSource::Issued`]).
+pub type IssueEndpoint = Arc<
+    dyn Fn() -> futures_util::future::BoxFuture<'static, Result<ServiceEndpoint>> + Send + Sync,
+>;
 
 /// A service a Space declares (an MCP server, a web app, ...), reachable
 /// through a protocol-transparent pipe: loopback locally, or a URL.
@@ -100,6 +113,7 @@ impl SpaceService {
         match &self.source {
             ServiceSource::Sandbox(s) => Ok(s.endpoint().await?),
             ServiceSource::Url(e) => Ok(e.clone()),
+            ServiceSource::Issued(ask) => ask().await,
         }
     }
 
@@ -653,6 +667,41 @@ impl Space {
     pub fn websocket_url(&self, ws_path: &str) -> Result<String> {
         Ok(self.spacesd()?.endpoint().ws_url(ws_path))
     }
+
+    /// Opens the WebSocket a guest's ticket names (`ws_path`), with this
+    /// Space's gateway headers. It is routed like the Space's RPCs and its
+    /// whole setup is bounded by their connect timeout: a guest that takes
+    /// the connection and never answers the upgrade is an error, not a wait
+    /// without end. `what` names the socket in that error.
+    #[cfg(any(
+        feature = "spaces-hotspot",
+        feature = "spaces-volume",
+        feature = "spaces-spawn"
+    ))]
+    pub(crate) async fn open_websocket(
+        &self,
+        what: &str,
+        ws_path: &str,
+        config: Option<WebSocketConfig>,
+    ) -> Result<cua_spacesd_client::RoutedWebSocket> {
+        let mut request = self
+            .websocket_url(ws_path)?
+            .into_client_request()
+            .map_err(|e| Error::Stream(format!("{what} socket: {e}")))?;
+        for (k, v) in self.websocket_headers().await? {
+            if let (Ok(k), Ok(v)) = (
+                http::HeaderName::from_bytes(k.as_bytes()),
+                http::HeaderValue::from_str(&v),
+            ) {
+                request.headers_mut().insert(k, v);
+            }
+        }
+        let timeout = self.spacesd()?.connect_timeout();
+        let (ws, _) = cua_spacesd_client::connect_websocket(request, config, timeout)
+            .await
+            .map_err(|e| Error::Stream(format!("{what} socket: {e}")))?;
+        Ok(ws)
+    }
 }
 
 /// A registered Space as listed, whether or not it is connected.
@@ -859,12 +908,7 @@ impl SpaceInfo {
             kind: record.kind.clone(),
             arch: record.arch.clone(),
             services: record.services.clone(),
-            added_at: record.added_at.as_ref().map(|t| {
-                let secs = t.seconds.max(0) as u64;
-                let at =
-                    std::time::UNIX_EPOCH + std::time::Duration::new(secs, t.nanos.max(0) as u32);
-                humantime_rfc3339(at)
-            }),
+            added_at: record.added_at.as_ref().and_then(|t| rfc3339(t.seconds)),
             host: record.host.clone(),
             host_name: record.host_name.clone(),
             power: record.power.clone(),
@@ -972,8 +1016,16 @@ impl SpacePower {
     }
 }
 
-fn humantime_rfc3339(at: std::time::SystemTime) -> String {
-    humantime::format_rfc3339_seconds(at).to_string()
+/// A timestamp another machine sent, as RFC 3339 (UTC, whole seconds).
+/// `None` past the year 9999: RFC 3339 cannot write it, and formatting it
+/// anyway panics.
+pub(crate) fn rfc3339(seconds: i64) -> Option<String> {
+    const YEAR_10000: u64 = 253_402_300_800;
+    let seconds = seconds.max(0) as u64;
+    (seconds < YEAR_10000).then(|| {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        humantime::format_rfc3339_seconds(at).to_string()
+    })
 }
 
 #[cfg(test)]
@@ -1039,12 +1091,13 @@ mod tests {
 
     #[test]
     fn rfc3339_formats_known_instants() {
-        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_758_300_000);
-        assert_eq!(super::humantime_rfc3339(at), "2025-09-19T16:40:00Z");
-        assert_eq!(
-            super::humantime_rfc3339(std::time::UNIX_EPOCH),
-            "1970-01-01T00:00:00Z"
-        );
+        let at = |seconds| super::rfc3339(seconds);
+        assert_eq!(at(1_758_300_000).as_deref(), Some("2025-09-19T16:40:00Z"));
+        assert_eq!(at(0).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(at(-5).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(at(253_402_300_799).as_deref(), Some("9999-12-31T23:59:59Z"));
+        assert_eq!(at(253_402_300_800), None);
+        assert_eq!(at(i64::MAX), None);
     }
 }
 

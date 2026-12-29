@@ -19,12 +19,14 @@
 //! synchronous and never waits on the network; when an answer arrives that
 //! changes someone's plan, the meter is told to re-resolve them.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::meter::{Assignment, Membership, PlanSource, TeamPlan, DEFAULT_PLAN};
 use crate::org_access::{OrgAccess, TOKEN_REFUSED};
@@ -158,13 +160,22 @@ pub struct PlanCounters {
     pub restored: AtomicU64,
 }
 
+/// A lookup in [`Inner::inflight`].
+struct Running {
+    id: u64,
+    /// Cancelled when the lookup ends, however it does.
+    ended: CancellationToken,
+}
+
 type OnChange = Box<dyn Fn(&str) + Send + Sync>;
 
 struct Inner {
     org: Arc<OrgAccess>,
     ttl: Duration,
     cache: Mutex<HashMap<String, Cached>>,
-    inflight: Mutex<HashSet<String>>,
+    /// The lookup running for each user. Forgetting a user drops theirs, and
+    /// its answer is then not kept.
+    inflight: Mutex<HashMap<String, Running>>,
     on_change: OnceLock<OnChange>,
     counters: PlanCounters,
     permits: tokio::sync::Semaphore,
@@ -252,13 +263,15 @@ impl EntitlementPlans {
     /// snapshot without them (now, not throttled). True when they were
     /// cached. Idempotent; the snapshot is rewritten every call.
     pub async fn forget(&self, user: &str) -> std::io::Result<bool> {
-        let existed = self
-            .inner
-            .cache
-            .lock()
-            .expect("plan cache")
-            .remove(user)
-            .is_some();
+        let existed = {
+            let mut cache = self.inner.cache.lock().expect("plan cache");
+            self.inner
+                .inflight
+                .lock()
+                .expect("plan inflight")
+                .remove(user);
+            cache.remove(user).is_some()
+        };
         self.inner.write_snapshot().await?;
         Ok(existed)
     }
@@ -348,44 +361,99 @@ impl EntitlementPlans {
         out
     }
 
-    /// Starts a background lookup of `user` (one at a time per user).
+    /// Starts a background lookup of `user` (one at a time per user). It is
+    /// registered before this returns, so forgetting the user from then on
+    /// drops its answer even when the task has not run yet.
     fn spawn_refresh(&self, user: &str) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let inner = self.inner.clone();
-        let user = user.to_owned();
-        rt.spawn(async move { inner.refresh(user).await });
+        if let Ok(running) = self.inner.clone().begin_lookup(user.to_owned()) {
+            rt.spawn(running.run());
+        }
+    }
+}
+
+/// A lookup registered in [`Inner::inflight`] until it is dropped.
+struct Lookup {
+    inner: Arc<Inner>,
+    user: String,
+    id: u64,
+    ended: CancellationToken,
+}
+
+impl Lookup {
+    /// False once the user was forgotten.
+    fn is_current(&self) -> bool {
+        let inflight = self.inner.inflight.lock().expect("plan inflight");
+        inflight.get(&self.user).is_some_and(|r| r.id == self.id)
+    }
+
+    async fn run(self) {
+        let answer = self.inner.fetch_with_retry(&self.user).await;
+        self.inner.store(&self, answer);
+    }
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        let mut inflight = self.inner.inflight.lock().expect("plan inflight");
+        if inflight.get(&self.user).is_some_and(|r| r.id == self.id) {
+            inflight.remove(&self.user);
+        }
+        drop(inflight);
+        self.ended.cancel();
     }
 }
 
 impl Inner {
-    async fn refresh(self: Arc<Self>, user: String) {
-        if !self
+    /// Registers a lookup of `user`, or returns when the one already running
+    /// ends.
+    fn begin_lookup(self: Arc<Self>, user: String) -> Result<Lookup, CancellationToken> {
+        let ended = CancellationToken::new();
+        let id = match self
             .inflight
             .lock()
             .expect("plan inflight")
-            .insert(user.clone())
+            .entry(user.clone())
         {
-            return;
-        }
-        struct Done<'a>(&'a Inner, &'a str);
-        impl Drop for Done<'_> {
-            fn drop(&mut self) {
-                self.0
-                    .inflight
-                    .lock()
-                    .expect("plan inflight")
-                    .remove(self.1);
+            Entry::Occupied(running) => return Err(running.get().ended.clone()),
+            Entry::Vacant(free) => {
+                let id = self.counters.lookups.fetch_add(1, Ordering::Relaxed);
+                free.insert(Running {
+                    id,
+                    ended: ended.clone(),
+                });
+                id
             }
+        };
+        Ok(Lookup {
+            inner: self,
+            user,
+            id,
+            ended,
+        })
+    }
+
+    /// Looks `user` up, or waits for the lookup already running.
+    async fn refresh(self: Arc<Self>, user: String) {
+        match self.begin_lookup(user) {
+            Ok(running) => running.run().await,
+            Err(ended) => ended.cancelled().await,
         }
-        let _done = Done(&self, &user);
-        self.counters.lookups.fetch_add(1, Ordering::Relaxed);
-        let answer = self.fetch_with_retry(&user).await;
+    }
+
+    /// Keeps the answer of `running`, unless its user was forgotten.
+    fn store(&self, running: &Lookup, answer: Result<Assignment, String>) {
+        let user = &running.user;
         let now = Instant::now();
         let changed = {
             let mut cache = self.cache.lock().expect("plan cache");
-            if cache.len() >= MAX_ENTRIES && !cache.contains_key(&user) {
+            // Forgotten while it was asked about.
+            if !running.is_current() {
+                return;
+            }
+            if cache.len() >= MAX_ENTRIES && !cache.contains_key(user) {
                 let cutoff = now.checked_sub(self.ttl * 10).unwrap_or(now);
                 cache.retain(|_, c| c.used >= cutoff);
                 if cache.len() >= MAX_ENTRIES {
@@ -426,7 +494,7 @@ impl Inner {
             self.persist();
             self.counters.changes.fetch_add(1, Ordering::Relaxed);
             if let Some(f) = self.on_change.get() {
-                f(&user);
+                f(user);
             }
         }
     }
@@ -449,15 +517,16 @@ impl Inner {
         self.write_snapshot().detach();
     }
 
-    /// Queues the snapshot as the cache holds it now (nothing without one).
+    /// Queues the snapshot as the cache holds it now (nothing without one),
+    /// under the cache lock, so snapshots reach the disk in the order of the
+    /// changes and none taken before a user was forgotten follows the one
+    /// without them.
     fn write_snapshot(&self) -> crate::persist::Durable {
         if !self.snapshot.is_persisted() {
             return crate::persist::Durable::ready();
         }
-        let known: HashMap<String, Assignment> = self
-            .cache
-            .lock()
-            .expect("plan cache")
+        let cache = self.cache.lock().expect("plan cache");
+        let known: HashMap<String, Assignment> = cache
             .iter()
             .filter_map(|(u, c)| c.assignment.clone().map(|a| (u.clone(), a)))
             .collect();
@@ -671,6 +740,110 @@ mod tests {
         let plans = EntitlementPlans::new(Arc::new(org), None);
         let got = plans.inner.fetch_with_retry("ada").await;
         assert!(got.is_ok(), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_a_forgotten_user_is_not_kept() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let org = OrgAccess::new(crate::org_access::OrgAccessConfig {
+            api_url: Some(format!("http://{addr}")),
+            ..Default::default()
+        });
+        let plans = EntitlementPlans::new(Arc::new(org), None);
+        let lookup = tokio::spawn(plans.inner.clone().refresh("ada".into()));
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut asked, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        assert!(asked.read(&mut buf).await.unwrap() > 0);
+        assert!(!plans.forget("ada").await.unwrap());
+        asked
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"orgs\":[]}")
+            .await
+            .unwrap();
+        lookup.await.unwrap();
+        assert!(plans.inner.cache.lock().unwrap().is_empty());
+        assert!(plans.inner.inflight.lock().unwrap().is_empty());
+    }
+
+    /// The test's one thread does not run the lookup before `forget` has
+    /// dropped the user.
+    #[tokio::test]
+    async fn a_lookup_that_has_not_started_does_not_bring_a_forgotten_user_back() {
+        let app = axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let org = OrgAccess::new(crate::org_access::OrgAccessConfig {
+            api_url: Some(format!("http://{addr}")),
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.plans.json");
+        std::fs::write(&path, r#"{"ada":{"plan":"pro","team":null}}"#).unwrap();
+        let plans = EntitlementPlans::with_snapshot(Arc::new(org), None, Some(path.clone()));
+        assert_eq!(plans.counters().restored.load(Ordering::Relaxed), 1);
+
+        plans.spawn_refresh("ada");
+        assert!(plans.inner.inflight.lock().unwrap().contains_key("ada"));
+        assert!(plans.forget("ada").await.unwrap());
+        // The lookup keeps the source alive until it is done.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&plans.inner) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the lookup never ended");
+        assert!(plans.inner.cache.lock().unwrap().is_empty());
+        assert!(plans.inner.inflight.lock().unwrap().is_empty());
+        assert!(plans.flush_blocking(Duration::from_secs(10)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    /// A snapshot being taken while a user is forgotten must not reach the
+    /// disk after the one without them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_snapshot_taken_meanwhile_does_not_bring_a_forgotten_user_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.plans.json");
+        let saved = r#"{"ada":{"plan":"pro","team":null}}"#;
+        for round in 0..60 {
+            std::fs::write(&path, saved).unwrap();
+            let plans = EntitlementPlans::with_snapshot(
+                Arc::new(OrgAccess::default()),
+                None,
+                Some(path.clone()),
+            );
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let writers: Vec<_> = (0..3)
+                .map(|_| {
+                    let (inner, start) = (plans.inner.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for _ in 0..20 {
+                            inner.write_snapshot().detach();
+                            // Stops at the first one without her: a later one
+                            // would put the file right again.
+                            if inner.cache.lock().unwrap().is_empty() {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            start.wait();
+            assert!(plans.forget("ada").await.unwrap());
+            for w in writers {
+                w.join().unwrap();
+            }
+            assert!(plans.flush_blocking(Duration::from_secs(10)));
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "{}",
+                "round {round}"
+            );
+        }
     }
 
     #[tokio::test]

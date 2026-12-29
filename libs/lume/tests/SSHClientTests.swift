@@ -45,6 +45,22 @@ func childPromiseIsCreatedAfterHandlerLookup() throws {
     #expect(!initializerCalled.withLockedValue { $0 })
 }
 
+@Test("An exit status the guest makes up is a failure, not a crash",
+      arguments: [0, 37, 255, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF])
+func guestChosenExitStatus(status: Int) throws {
+    let channel = EmbeddedChannel()
+    let promise = channel.eventLoop.makePromise(of: SSHResult.self)
+    let handler = CommandExecHandler(
+        command: "true", resultState: CommandResultState(promise: promise))
+    try channel.pipeline.syncOperations.addHandler(handler)
+    channel.pipeline.fireUserInboundEventTriggered(
+        SSHChannelRequestEvent.ExitStatus(exitStatus: status))
+    channel.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
+    let result = try promise.futureResult.wait()
+    #expect(UInt32(bitPattern: result.exitCode) == UInt32(status))
+    #expect((result.exitCode == 0) == (status == 0))
+}
+
 @Test("SSH command escaping preserves spaces, empty strings, and special characters")
 func sshCommandEscaping() {
     // Basic tokens that require no escaping
@@ -177,4 +193,36 @@ func executeFailsWhenPeerClosesBeforeHandshake() async throws {
             return
         }
     }
+}
+
+@Test("Input that ended is reported once instead of keeping a CPU busy", .timeLimit(.minutes(5)))
+func endedInputStopsTheSource() async throws {
+    var fds: [Int32] = [-1, -1]
+    try #require(pipe(&fds) == 0)
+    defer { close(fds[0]) }
+    let received = NIOLockedValueBox(Data())
+    let ends = NIOLockedValueBox(0)
+    let queueLabel = NIOLockedValueBox("")
+    let (stopped, stop) = AsyncStream.makeStream(of: Void.self)
+    let source = SSHInput.forward(
+        fds[0],
+        onData: { data in received.withLockedValue { $0.append(data) } },
+        onEnd: {
+            queueLabel.withLockedValue { $0 = String(cString: __dispatch_queue_get_label(nil)) }
+            let count = ends.withLockedValue { $0 += 1; return $0 }
+            if count > 1 { stop.finish() }
+        })
+    // Runs once the source has stopped for good, so every end was counted by then.
+    source.setCancelHandler { stop.finish() }
+    defer { source.cancel() }
+
+    #expect(write(fds[1], "exit\n", 5) == 5)
+    close(fds[1])
+    // No deadline of its own: a busy machine may take long to get here.
+    for await _ in stopped {}
+
+    #expect(ends.withLockedValue { $0 } == 1)
+    #expect(received.withLockedValue { $0 } == Data("exit\n".utf8))
+    // Blocked work on the shared global queues would hold up the input.
+    #expect(!queueLabel.withLockedValue { $0 }.hasPrefix("com.apple.root."))
 }

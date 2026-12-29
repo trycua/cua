@@ -38,8 +38,7 @@ def _cua(*args: str) -> subprocess.CompletedProcess:
 
 def _ls_names() -> list[str]:
     r = _cua("sb", "ls", "--all", "--json")
-    if r.returncode != 0:
-        return []
+    assert r.returncode == 0, f"`cua sb ls` failed:\n{r.stderr}"
     return [s["name"] for s in json.loads(r.stdout)]
 
 
@@ -49,9 +48,9 @@ async def test_macos_local_vm():
     assert result.returncode == 0, f"launch failed:\n{result.stderr}"
     name = json.loads(result.stdout)["name"]
 
-    assert name in _ls_names(), f"'{name}' not found in `cua sb ls --all` after launch"
-
     try:
+        assert name in _ls_names(), f"'{name}' not found in `cua sb ls --all` after launch"
+
         async with Sandbox.connect(name, local=True) as sb:
             out = await sb.shell.run("sw_vers")
             assert out.success

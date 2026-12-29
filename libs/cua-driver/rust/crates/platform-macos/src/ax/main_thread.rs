@@ -29,6 +29,9 @@ static DRIVER_OWNED_NSAPP: AtomicBool = AtomicBool::new(false);
 /// Number of active driver-owned run loops (AppKit or `CFRunLoopGetMain()`) on
 /// the main thread.
 static ACTIVE_DRIVER_LOOPS: AtomicUsize = AtomicUsize::new(0);
+/// Number of active driver-owned AppKit `[NSApp run]` event loops on the main
+/// thread (excludes bare `CFRunLoopGetMain()` loops and modal panels).
+static ACTIVE_APPKIT_LOOPS: AtomicUsize = AtomicUsize::new(0);
 /// Count of timed-out queued requests whose callbacks have not yet drained from
 /// `_dispatch_main_q`. While non-zero, later callers fail fast without queueing
 /// more work behind a stalled main thread.
@@ -70,20 +73,41 @@ pub(crate) fn claim_driver_nsapp() {
 /// driver-owned main-thread loop (`NSApp.run`, `runModalForWindow:`, or
 /// [`run_main_runloop`]) executes.
 pub(crate) struct MainLoopGuard {
+    appkit: bool,
     _not_send: PhantomData<*mut ()>,
 }
 
-/// Enter a driver-owned main-thread run loop. Drop the returned guard as soon
-/// as the loop exits so workers stop queueing onto an unpumped main queue.
+/// Enter a driver-owned main-thread run loop (`CFRunLoopGetMain()` or
+/// `runModalForWindow:`). Drop the returned guard as soon as the loop exits so
+/// workers stop queueing onto an unpumped main queue.
 pub(crate) fn enter_main_loop() -> MainLoopGuard {
     ACTIVE_DRIVER_LOOPS.fetch_add(1, Ordering::AcqRel);
     MainLoopGuard {
+        appkit: false,
+        _not_send: PhantomData,
+    }
+}
+
+/// Enter a driver-owned AppKit `[NSApp run]` event loop on the main thread.
+///
+/// Marks both the main dispatch queue as actively drained and AppKit's event
+/// loop as running so AppKit-dispatched notifications such as
+/// `NSApplicationDidChangeScreenParametersNotification` are delivered. Bare
+/// `CFRunLoopRun` loops and modal panels must use [`enter_main_loop`] instead.
+pub(crate) fn enter_appkit_main_loop() -> MainLoopGuard {
+    ACTIVE_DRIVER_LOOPS.fetch_add(1, Ordering::AcqRel);
+    ACTIVE_APPKIT_LOOPS.fetch_add(1, Ordering::AcqRel);
+    MainLoopGuard {
+        appkit: true,
         _not_send: PhantomData,
     }
 }
 
 impl Drop for MainLoopGuard {
     fn drop(&mut self) {
+        if self.appkit {
+            ACTIVE_APPKIT_LOOPS.fetch_sub(1, Ordering::AcqRel);
+        }
         ACTIVE_DRIVER_LOOPS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -167,7 +191,10 @@ fn main_queue_pumped_for(
     active_driver_loops > 0 || (!driver_owned_nsapp && ns_app_present)
 }
 
-fn main_queue_pumped() -> bool {
+/// Whether `_dispatch_main_q` is actively drained by a driver-owned run loop
+/// or an embedding host's `NSApp` (independent of whether an earlier queued
+/// request is transiently stalled behind thread 0).
+pub(crate) fn main_queue_pumped() -> bool {
     let active_loops = ACTIVE_DRIVER_LOOPS.load(Ordering::Acquire);
     if active_loops > 0 {
         return true;
@@ -187,6 +214,49 @@ fn main_queue_pumped() -> bool {
 /// behind an earlier timed-out request.
 pub(crate) fn main_queue_available() -> bool {
     STALLED_IN_FLIGHT.load(Ordering::Acquire) == 0 && main_queue_pumped()
+}
+
+pub(crate) fn appkit_event_loop_running_for(
+    driver_owned_nsapp: bool,
+    active_driver_loops: usize,
+    active_appkit_loops: usize,
+    ns_app_present: bool,
+    stalled: usize,
+) -> bool {
+    if !ns_app_present || stalled > 0 {
+        return false;
+    }
+    if active_appkit_loops > 0 {
+        return active_driver_loops == active_appkit_loops;
+    }
+    !driver_owned_nsapp && active_driver_loops == 0
+}
+
+/// Whether an active driver-owned AppKit `[NSApp run]` loop or a host-owned
+/// `NSApp` event loop is currently running and the main dispatch queue is not
+/// stalled behind an earlier timed-out request.
+///
+/// Unlike [`main_queue_available`], returns `false` while running a bare
+/// `CFRunLoopRun` (`run_main_runloop`, e.g. `--no-overlay`) or a modal panel
+/// (`runModalForWindow:`), even when `NSApp` was already initialized.
+pub(crate) fn appkit_event_loop_running() -> bool {
+    let stalled = STALLED_IN_FLIGHT.load(Ordering::Acquire);
+    if stalled > 0 {
+        return false;
+    }
+    let ns_app = ns_app_initialized();
+    if !ns_app {
+        return false;
+    }
+    // Order the `NSApp` read strictly before `DRIVER_OWNED_NSAPP` so a worker
+    // cannot observe a driver-created `NSApp` with `driver_owned == false`, and
+    // read `ACTIVE_APPKIT_LOOPS` before `ACTIVE_DRIVER_LOOPS` to avoid false
+    // positives across guard entry/drop.
+    fence(Ordering::SeqCst);
+    let driver_owned = DRIVER_OWNED_NSAPP.load(Ordering::Acquire);
+    let active_appkit = ACTIVE_APPKIT_LOOPS.load(Ordering::Acquire);
+    let active_driver = ACTIVE_DRIVER_LOOPS.load(Ordering::Acquire);
+    appkit_event_loop_running_for(driver_owned, active_driver, active_appkit, ns_app, stalled)
 }
 
 fn can_run_appkit_for(on_main_thread: bool, ns_app_present: bool, queue_available: bool) -> bool {
@@ -440,6 +510,24 @@ mod tests {
         assert!(!can_run_appkit_for(false, false, true));
         assert!(!can_run_appkit_for(false, true, false));
         assert!(can_run_appkit_for(false, true, true));
+
+        // Active AppKit event loop detection distinguishes `[NSApp run]` and
+        // host-owned `NSApp` from bare `CFRunLoopRun` and modal loops.
+        assert!(!appkit_event_loop_running_for(false, 0, 0, false, 0));
+        assert!(!appkit_event_loop_running_for(false, 1, 0, false, 0));
+        // `--no-overlay` bare `CFRunLoopRun` after a modal permissions panel initialized `NSApp`.
+        assert!(!appkit_event_loop_running_for(true, 1, 0, true, 0));
+        // Bare `CFRunLoopRun` even if `NSApp` was initialized without `claim_driver_nsapp`.
+        assert!(!appkit_event_loop_running_for(false, 1, 0, true, 0));
+        // Driver initialized `NSApp` (e.g. before `run` or after modal exit) with no active loop.
+        assert!(!appkit_event_loop_running_for(true, 0, 0, true, 0));
+        // Driver-owned `[NSApp run]`.
+        assert!(appkit_event_loop_running_for(true, 1, 1, true, 0));
+        assert!(!appkit_event_loop_running_for(true, 1, 1, true, 1));
+        assert!(!appkit_event_loop_running_for(true, 2, 1, true, 0));
+        // Embedding host owns `NSApp` (no driver-owned loop active).
+        assert!(appkit_event_loop_running_for(false, 0, 0, true, 0));
+        assert!(!appkit_event_loop_running_for(false, 0, 0, true, 1));
     }
 
     #[test]

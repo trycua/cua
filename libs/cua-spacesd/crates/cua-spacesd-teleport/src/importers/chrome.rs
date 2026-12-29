@@ -20,13 +20,13 @@ use cua_teleport_bundle::local_storage::LOCAL_STORAGE_ENTRY;
 use cua_teleport_bundle::logins::LOGINS_ENTRY;
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::write_entry;
+use super::{tab_urls, write_entry};
 use crate::host::{default_host, HostEffects};
 use crate::{ImportProvider, ImportRecord, Result};
 
-/// `pgrep -f` pattern for every process of the destination's Google Chrome
-/// (the main process and its helpers all live inside the bundle).
-const MACOS_PROCESS_PATTERN: &str = "Google Chrome.app/Contents/";
+/// Part of the executable path of every process of the destination's Google
+/// Chrome (the main process and its helpers all live inside the bundle).
+const MACOS_EXECUTABLES: &str = "/Google Chrome.app/Contents/";
 
 /// Where, relative to the home, an import leaves a note that a signed-in
 /// browser is available, for agents and people to find.
@@ -138,21 +138,70 @@ pub(crate) fn write_local_storage(
         return Ok(());
     }
     let store = cua_chromium_storage::store_dir(profile_dir);
+    record.guard(&store)?;
     let existed = store.is_dir();
-    if !existed {
+    if existed {
+        for entry in std::fs::read_dir(&store)? {
+            record.guard(&entry?.path())?;
+        }
+    } else {
         record.create_dir_all(&store)?;
+        // It stands for the whole store: an import that is cut off while the
+        // store is written takes every file of it away again.
+        record.file_created(&store.join("CURRENT"))?;
     }
-    let written = cua_chromium_storage::write(&store, items, crate::cookies::chrome_now_utc())
-        .map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
-    record.local_storage_written(&store, &written);
+    // What is overwritten goes into the ledger, so a wipe puts it back.
+    let before = if existed {
+        cua_chromium_storage::read(&store)
+            .map_err(|e| crate::TeleportError::Provider(e.to_string()))?
+    } else {
+        Vec::new()
+    };
+    let now = crate::cookies::chrome_now_utc();
+    // In the journal before the store holds them: they are the session itself.
+    let mut names = storage_keys(items, now)?;
+    // An origin that has values has its own `META:`, or gets one below.
+    names.meta_keys.retain(|meta| {
+        let mut before = before.iter();
+        !before.any(|old| meta.strip_prefix(b"META:") == Some(old.origin.as_bytes()))
+    });
+    record.writing_local_storage(&store, items, before, &names)?;
+    let written = cua_chromium_storage::write(&store, items, now);
     if !existed {
-        if let Ok(entries) = std::fs::read_dir(&store) {
-            for e in entries.flatten() {
-                record.file_written(&e.path());
-            }
+        // Also after a failed write, so what it left is undone.
+        for entry in std::fs::read_dir(&store)? {
+            record.file_created(&entry?.path())?;
         }
     }
-    Ok(())
+    let mut written = written.map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
+    written
+        .meta_keys
+        .retain(|meta| !names.meta_keys.contains(meta));
+    written.keys.clear();
+    Ok(record.writing_local_storage(&store, &[], Vec::new(), &written)?)
+}
+
+/// The keys that writing `items` into an empty store makes, from doing so in a
+/// scratch store without the values.
+fn storage_keys(
+    items: &[cua_teleport_bundle::local_storage::LocalStorageItem],
+    now: i64,
+) -> Result<cua_chromium_storage::Written> {
+    let names: Vec<_> = items
+        .iter()
+        .map(
+            |item| cua_teleport_bundle::local_storage::LocalStorageItem {
+                origin: item.origin.clone(),
+                key: item.key.clone(),
+                value: String::new(),
+                key_raw: item.key_raw.clone(),
+                value_raw: None,
+            },
+        )
+        .collect();
+    let scratch = tempfile::tempdir()?;
+    cua_chromium_storage::write(scratch.path(), &names, now)
+        .map_err(|e| crate::TeleportError::Provider(e.to_string()))
 }
 
 /// Records "a signed-in browser is available: chromium, profile Default" in
@@ -175,11 +224,15 @@ fn note_signed_in_browser(
         "launch": format!("{} --user-data-dir={:?}", target.program, user_data_dir.display().to_string()),
     });
     let path = dest_home.join(SIGNED_IN_BROWSER_NOTE);
+    // Readable by the agents and people it is for, directories included.
     if let Some(dir) = path.parent() {
-        record.create_dir_all(dir)?;
+        record.create_shared_dir_all(dir)?;
     }
-    std::fs::write(&path, serde_json::to_vec_pretty(&note).unwrap_or_default())?;
-    record.file_written(&path);
+    record.write_file(
+        &path,
+        0o644,
+        &serde_json::to_vec_pretty(&note).unwrap_or_default(),
+    )?;
     record.notices.push(format!(
         "Signed-in browser available: {}, profile Default ({}). Details in ~/{SIGNED_IN_BROWSER_NOTE}.",
         target.name,
@@ -213,18 +266,20 @@ impl ImportProvider for ChromeImporter {
         // an app that is already running. Quitting it makes the teleport land,
         // and the relaunch read the key this import installed.
         if platform == Platform::MacOS {
-            super::terminate_running(&*self.host, MACOS_PROCESS_PATTERN);
+            super::terminate_running(&*self.host, dest_home, &|p| {
+                p.executable.contains(MACOS_EXECUTABLES)
+            });
         }
         let target = self.target(platform);
         let mut source_profile: Option<String> = None;
-        let mut tab_urls: Vec<String> = Vec::new();
+        let mut tabs: Vec<String> = Vec::new();
         let mut cookies_entry: Option<Vec<u8>> = None;
         let mut local_storage_entry: Option<Vec<u8>> = None;
         let mut logins_entry: Option<Vec<u8>> = None;
 
         while let Some(entry) = reader.next_entry()? {
             if entry.rel_path == TABS_JSON {
-                tab_urls = serde_json::from_slice(&entry.bytes).unwrap_or_default();
+                tabs = tab_urls(&entry.bytes, record);
                 continue;
             }
             // Decrypted cookies (from the Keyvault): re-encrypted under this
@@ -256,7 +311,7 @@ impl ImportProvider for ChromeImporter {
                 source_profile = profile.map(str::to_string);
             }
             let dest = dest_home.join(landed);
-            write_entry(&dest, &entry, false, record)?;
+            write_entry(&dest, &entry, record)?;
         }
 
         let user_data_dir = dest_home.join(target.user_data_dir);
@@ -306,10 +361,10 @@ impl ImportProvider for ChromeImporter {
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
         ];
-        if tab_urls.is_empty() {
+        if tabs.is_empty() {
             args.push("--restore-last-session".to_string());
         } else {
-            args.extend(tab_urls.iter().cloned());
+            args.extend(tabs.iter().cloned());
         }
 
         note_signed_in_browser(
@@ -326,7 +381,7 @@ impl ImportProvider for ChromeImporter {
             cwd: None,
             restore_windows: vec![WindowRestore {
                 title: None,
-                urls: tab_urls,
+                urls: tabs,
             }],
         })
     }
@@ -508,9 +563,7 @@ mod tests {
             record.notices
         );
         // The note is ledgered, so a wipe removes it.
-        assert!(record
-            .files
-            .contains(&dest.path().join(SIGNED_IN_BROWSER_NOTE)));
+        assert!(record.wrote(&dest.path().join(SIGNED_IN_BROWSER_NOTE)));
         // Neither the note nor the notice carries a cookie value.
         assert!(
             !std::fs::read_to_string(dest.path().join(SIGNED_IN_BROWSER_NOTE))
@@ -780,6 +833,67 @@ mod tests {
         // A second wipe finds nothing to remove.
         let again = crate::ledger::wipe(&ledger, dest.path(), &crate::host::FakeHost::new());
         assert_eq!(again.local_storage_keys_removed, 0);
+    }
+
+    fn token() -> cua_teleport_bundle::local_storage::LocalStorageItem {
+        cua_teleport_bundle::local_storage::LocalStorageItem {
+            origin: "https://app.example".into(),
+            key: "token".into(),
+            value: "theirs".into(),
+            key_raw: None,
+            value_raw: None,
+        }
+    }
+
+    /// Nothing reaches the browser's store that the journal cannot name first:
+    /// an import cut off in between would leave the session behind.
+    #[test]
+    fn local_storage_that_cannot_be_journaled_is_not_written() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let profile = home.path().join("Default");
+        let store = cua_chromium_storage::store_dir(&profile);
+        let mut own = token();
+        own.value = "mine".into();
+        cua_chromium_storage::write(&store, &[own], 1).unwrap();
+        let ledgers = crate::ledger::LedgerStore::new(state.path().join("ledger"));
+        let mut record = ledgers.begin(home.path(), "i", ID).unwrap();
+        let journal = crate::backups::journal_path(&ledgers.root().join("backups"), record.seq);
+        std::fs::create_dir_all(&journal).unwrap();
+
+        assert!(write_local_storage(&profile, &[token()], &mut record).is_err());
+        let left = cua_chromium_storage::read(&store).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].value, "mine");
+    }
+
+    /// Cut off right after the new store was written: all of it goes.
+    #[test]
+    fn a_new_local_storage_store_of_an_import_that_was_cut_off_is_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let profile = home.path().join("Default");
+        let ledgers = crate::ledger::LedgerStore::new(state.path().join("ledger"));
+        let mut record = ledgers.begin(home.path(), "i", ID).unwrap();
+        write_local_storage(&profile, &[token()], &mut record).unwrap();
+        let journal = crate::backups::journal_path(&ledgers.root().join("backups"), record.seq);
+        drop(record);
+        // The files LevelDB made are only known once it is done. What names the
+        // store and its keys comes before them.
+        let text = std::fs::read_to_string(&journal).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let made = |line: &&str| line.starts_with("{\"file\"") && !line.contains("CURRENT");
+        let written = lines.iter().position(made).unwrap();
+        let before = &lines[..written];
+        assert!(before.iter().any(|l| l.contains("CURRENT")), "{before:?}");
+        assert!(before.iter().any(|l| l.contains("storage")), "{before:?}");
+        std::fs::write(&journal, before.join("\n") + "\n").unwrap();
+
+        let host = crate::host::FakeHost::new();
+        let (wiped, unreadable) = ledgers.sweep_expired(0, home.path(), &host);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(wiped.len(), 1);
+        assert!(!profile.exists(), "{:?}", wiped[0].report);
     }
 
     /// A fresh destination (Chrome never launched) gets a new store, and a

@@ -395,11 +395,25 @@ public final class DevicesModel {
     /// last allowance (another account's, or none).
     public var signedIn = false {
         didSet {
-            guard signedIn != oldValue else { return }
-            relayUsageGeneration += 1
-            relayUsage = nil
-            relayUsageReadAt = nil
+            if signedIn != oldValue { forgetAccount() }
         }
+    }
+
+    /// Another account, or none: drops everything read for the last one, and
+    /// what is still being read for it.
+    func forgetAccount() {
+        accountGeneration += 1
+        relayUsage = nil
+        relayUsageReadAt = nil
+        snapshot = nil
+        refreshedAt = nil
+        error = nil
+        pendingCode = nil
+        approval = nil
+        confirming = nil
+        announced = []
+        dismissed = []
+        refusal = nil
     }
     /// Runs the interactive sign-in; true once signed in again.
     public var signIn: (() async -> Bool)?
@@ -422,7 +436,7 @@ public final class DevicesModel {
     public private(set) var relayUsage: AppRelayUsage?
     var relayUsageReadAt: Date?
     /// Bumped on every account change: an older read's answer is dropped.
-    var relayUsageGeneration = 0
+    private var accountGeneration = 0
     /// Where a dismissed notice is remembered (the core's `dismissKey`).
     let defaults: UserDefaults
     static let relayNoticeDismissedKey = "cua.relayAllowance.dismissed"
@@ -526,16 +540,29 @@ public final class DevicesModel {
         Dictionary((snapshot?.devices ?? []).map { ($0.id, $0.state) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Refreshes asked so far, and the newest one whose answer is shown.
+    @ObservationIgnored private var refreshesAsked: UInt64 = 0
+    @ObservationIgnored private var refreshApplied: UInt64 = 0
+
     public func refresh() async {
         guard signedIn, let devices else {
             snapshot = nil
             return
         }
+        let generation = accountGeneration
+        refreshesAsked += 1
+        let turn = refreshesAsked
         do {
-            snapshot = try await devices.snapshot()
+            let read = try await devices.snapshot()
+            // A refresh asked later has answered already: this one is older.
+            guard generation == accountGeneration, turn > refreshApplied else { return }
+            refreshApplied = turn
+            snapshot = read
             refreshedAt = clock()
             error = nil
         } catch {
+            guard generation == accountGeneration, turn > refreshApplied else { return }
+            refreshApplied = turn
             self.error = LiveSpacesBackend.words(error)
             return
         }
@@ -640,10 +667,10 @@ public final class DevicesModel {
         }
         if maxAge > 0, let at = relayUsageReadAt, clock().timeIntervalSince(at) < maxAge { return }
         relayUsageReadAt = clock()
-        let generation = relayUsageGeneration
+        let generation = accountGeneration
         do {
             let usage = try await devices.relayUsage()
-            guard generation == relayUsageGeneration else { return }
+            guard generation == accountGeneration else { return }
             relayUsage = usage?.metered == true ? usage : nil
         } catch {
             return
@@ -684,8 +711,11 @@ public final class DevicesModel {
             sendEnroll(.signedIn)
         }
         guard enroll?.phase == .registering, let devices else { return }
+        let generation = accountGeneration
         do {
             let r = try await devices.enroll()
+            // Its code is for an account that is no longer this one.
+            guard generation == accountGeneration else { return closeEnroll() }
             sendEnroll(.registered(enrolled: r.enrolled, code: r.code))
             pendingCode = r.enrolled ? nil : r.code
         } catch {
@@ -743,12 +773,14 @@ public final class DevicesModel {
             try await presence.confirm(reason: appApproveView(state: next, devices: deviceList).presenceReason)
             try await devices.approve(code: request.code, deviceId: request.deviceId)
         } catch {
-            if let cur = approval {
+            // Only the sheet it was asked from says why.
+            if let cur = approval, cur.deviceId == s.deviceId {
                 approval = appApproveReduce(state: cur, action: .failed(error: LiveSpacesBackend.words(error)), devices: deviceList)
             }
             return
         }
-        approval = nil
+        // Another device's prompt may have replaced it meanwhile.
+        if approval?.deviceId == s.deviceId { approval = nil }
         await refresh()
     }
 

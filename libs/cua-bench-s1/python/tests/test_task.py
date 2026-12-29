@@ -2,6 +2,7 @@
 validation of malformed tasks."""
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -194,6 +195,27 @@ def test_resolve_screenshot_uses_the_dataset_root_without_rewriting_the_task(tmp
     assert dataset_hash([t]) == before
 
 
+def test_resolve_screenshot_prefers_the_dataset_over_the_working_directory(tmp_path, monkeypatch):
+    """Task ids repeat across datasets, so a same-named image in the working
+    directory can belong to another task."""
+    from cua_bench_s1.task import resolve_screenshot
+
+    dataset, cwd = tmp_path / "dataset", tmp_path / "cwd"
+    for folder in (dataset, cwd):
+        folder.mkdir()
+        (folder / "a.png").write_bytes(b"png")
+    monkeypatch.chdir(cwd)
+    t = _make_task("t1")
+    t.screenshot = "a.png"
+    assert resolve_screenshot(t, dataset) == dataset / "a.png"
+
+    # Some converters store `out_dir / name`, relative to where they ran.
+    (cwd / "out").mkdir()
+    (cwd / "out" / "b.png").write_bytes(b"png")
+    t.screenshot = "out/b.png"
+    assert resolve_screenshot(t, cwd / "out").samefile(cwd / "out" / "b.png")
+
+
 def test_stable_digest_is_identical_in_a_fresh_interpreter():
     """`stable_digest` must not depend on PYTHONHASHSEED, which is what the
     built-in `hash()` does for strings. Anything seeding a generator or
@@ -248,3 +270,22 @@ def test_generated_dataset_hash_reproduces_across_processes(tmp_path):
     assert seen[0]["ids"] == seen[1]["ids"] == seen[2]["ids"], "task ids are not deterministic"
     assert seen[0]["hash"] == seen[1]["hash"] == seen[2]["hash"], (
         f"dataset_hash is not reproducible across processes: {[s['hash'] for s in seen]}")
+
+
+def test_jsonl_keeps_unicode_line_separators_inside_a_record(tmp_path):
+    from cua_bench_s1.datagen.external_bench_import import load_external_bench_jsonl
+
+    text = "first\u2028second\u2029third\x85fourth"
+    task = _make_task()
+    task.ax_tree = text
+    path = tmp_path / "tasks.jsonl"
+    save_jsonl([task], path)
+    assert load_jsonl(path)[0].ax_tree == text
+
+    record = {
+        "id": "r1", "state": text, "labels": ["yes", "no"], "expected": "yes",
+        "question": {"instructions": "Pick one", "criteria": {}},
+    }
+    external = tmp_path / "external.jsonl"
+    external.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    assert text in load_external_bench_jsonl(external)[0].ax_tree

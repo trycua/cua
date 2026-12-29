@@ -18,18 +18,22 @@
 //! delivered screenshot dimensions (and inspects the exact `capture_id`'s
 //! encoded dimensions when one is supplied), validates and strips
 //! `coordinate_space` at dispatch, and scales each axis from the caller's
-//! declared space into the driver's returned screenshot space before
-//! `desktop_capture_scale` and the platform adapter apply their own
-//! screenshot-to-native scaling.
+//! declared space. Desktop and cropped images map straight to native input
+//! units. Explicit capture ids always go through atomic admission in their
+//! own encoded grid, independent of the latest delivered image.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
-use crate::capture_runtime::CaptureService;
 use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
-use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
+use crate::{
+    capture_runtime::{CaptureService, CaptureTarget},
+    command::{Call, Pixels},
+    region::Region,
+};
+
 use crate::protocol::ToolResult;
 
 /// The optional per-call action argument naming the pixel dimensions of the
@@ -50,70 +54,300 @@ pub struct CoordinateSpace {
     pub height: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct RecordedWindowFrame {
-    width: f64,
-    height: f64,
-    window_size: Option<(f64, f64)>,
-    seq: u64,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Frame {
+    pub size: (f64, f64),
+    pub native: (u32, u32),
+    pub region: Option<Region>,
+}
+impl Frame {
+    fn read(data: &Value, desktop: bool) -> Option<Self> {
+        if data["screenshot_original_width"].is_null()
+            != data["screenshot_original_height"].is_null()
+            || data["screenshot_frame_valid"] == false
+        {
+            return None;
+        }
+        let side = |axis: &str| {
+            let delivered = positive_f64(data.get(format!("screenshot_{axis}")))?;
+            let original = match data.get(format!("screenshot_original_{axis}")) {
+                None | Some(Value::Null) => delivered,
+                other => positive_f64(other)?,
+            };
+            let native = if desktop && data["platform"] != "windows" {
+                positive_f64(data.get(format!("screen_{axis}"))).unwrap_or(original)
+            } else {
+                original
+            };
+            Some((delivered, native as u32))
+        };
+        let ((width, w), (height, h)) = (side("width")?, side("height")?);
+        let region = data
+            .get("screenshot_region")
+            .and_then(|r| serde_json::from_value(r.clone()).ok());
+        Some(Self {
+            size: (width, height),
+            native: (w, h),
+            region,
+        })
+    }
 }
 
 #[derive(Default)]
 struct SessionFrames {
-    next_seq: u64,
+    desktop: Option<Frame>,
     windows: HashMap<(i64, u64), RecordedWindowFrame>,
-    desktop: Option<(f64, f64)>,
+    next_seq: u64,
+}
+struct RecordedWindowFrame {
+    image: Frame,
+    window_size: Option<(f64, f64)>,
+    seq: u64,
 }
 
 impl SessionFrames {
-    fn next_seq(&mut self) -> u64 {
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.next_seq
-    }
-
-    fn insert_window(
-        &mut self,
-        pid: i64,
-        window_id: u64,
-        width: f64,
-        height: f64,
-        window_size: Option<(f64, f64)>,
-    ) {
-        let key = (pid, window_id);
-        if !self.windows.contains_key(&key) && self.windows.len() >= MAX_WINDOWS_PER_SESSION {
-            if let Some(oldest) = self
-                .windows
-                .iter()
-                .min_by_key(|(_, frame)| frame.seq)
-                .map(|(k, _)| *k)
+    fn record_window(&mut self, args: &Value, data: &Value) {
+        let pid = data["pid"].as_i64().or_else(|| args["pid"].as_i64());
+        let window = data["window_id"]
+            .as_u64()
+            .or_else(|| args["window_id"].as_u64());
+        let Some(key) = pid.zip(window) else { return };
+        let window_size = window_bounds_size(data);
+        if let Some(image) = Frame::read(data, false) {
+            if !self.windows.contains_key(&key) && self.windows.len() >= MAX_WINDOWS_PER_SESSION {
+                if let Some(oldest) = self
+                    .windows
+                    .iter()
+                    .min_by_key(|(_, f)| f.seq)
+                    .map(|(id, _)| *id)
+                {
+                    self.windows.remove(&oldest);
+                }
+            }
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.windows.insert(
+                key,
+                RecordedWindowFrame {
+                    image,
+                    window_size,
+                    seq: self.next_seq,
+                },
+            );
+        } else {
+            let old = self.windows.get(&key).and_then(|f| f.window_size);
+            let changed = old
+                .zip(window_size)
+                .is_some_and(|((w, h), (x, y))| (w - x).abs() >= 0.5 || (h - y).abs() >= 0.5);
+            if changed
+                || data.get("screenshot_error").is_some()
+                || data["screenshot_frame_valid"] == false
             {
-                self.windows.remove(&oldest);
+                self.windows.remove(&key);
             }
         }
-        let seq = self.next_seq();
-        self.windows.insert(
-            key,
-            RecordedWindowFrame {
-                width,
-                height,
-                window_size,
-                seq,
-            },
-        );
+    }
+    fn image(&self, args: &Value, desktop: bool) -> Option<Frame> {
+        if desktop {
+            return self.desktop;
+        }
+        let (pid, window) = (args["pid"].as_i64(), args["window_id"].as_u64());
+        if let Some(key) = pid.zip(window) {
+            return self.windows.get(&key).map(|f| f.image);
+        }
+        if pid.is_none() && window.is_none() {
+            return None;
+        }
+        let mut matches = self.windows.iter().filter_map(|(&(p, w), f)| {
+            (pid.is_none_or(|id| id == p) && window.is_none_or(|id| id == w)).then_some(f.image)
+        });
+        let image = matches.next()?;
+        matches
+            .all(|f| {
+                window.is_none()
+                    && f.size == image.size
+                    && image.region.is_none()
+                    && f.region.is_none()
+            })
+            .then_some(image)
+    }
+}
+#[derive(Default)]
+pub(crate) struct Frames {
+    inner: Mutex<SessionFrames>,
+}
+impl Frames {
+    pub fn clear(&self) {
+        *self.inner.lock().unwrap() = SessionFrames::default()
+    }
+    pub fn remember(&self, tool: &str, args: &Value, result: Option<&Value>) {
+        if is_observation_only(args, result) {
+            return;
+        }
+        let mut frames = self.inner.lock().unwrap();
+        match tool {
+            "get_window_state" => {
+                if let Some(data) = result {
+                    frames.record_window(args, data)
+                }
+            }
+            "get_desktop_state" if args.get("metadata_only").is_none() => {
+                frames.desktop = result.and_then(|data| Frame::read(data, true));
+            }
+            _ => {}
+        }
     }
 
-    fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.desktop.is_none()
+    pub(crate) fn frame(&self, args: &Value, desktop: bool) -> Option<Frame> {
+        self.inner.lock().unwrap().image(args, desktop)
+    }
+    pub fn map(
+        &self,
+        tool: &str,
+        args: &mut Value,
+        id: &str,
+        captures: &CaptureService,
+        call: &mut Call,
+    ) -> Result<(), ToolResult> {
+        if !accepts(tool) || call.pixels == Pixels::Native {
+            return Ok(());
+        }
+        let source = parse(tool, args)?;
+        if let Some(object) = args.as_object_mut() {
+            object.remove(COORDINATE_SPACE_ARG);
+        }
+        if tool != "drag" && !(args["x"].is_number() && args["y"].is_number()) {
+            return Ok(());
+        }
+        if let Some(value) = args.get("capture_id") {
+            if source.is_some() {
+                let capture = value
+                    .as_str()
+                    .ok_or_else(|| invalid_arguments(tool, "capture_id must be a string"))?;
+                // Unknown, expired and cross-session ids are refused at
+                // admission with the same error as an unscaled action.
+                if let Some(frame) = named_frame(captures, Some(id), capture, None) {
+                    map_args(
+                        tool,
+                        args,
+                        source,
+                        Frame {
+                            region: None,
+                            ..frame
+                        },
+                        false,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        let Some(frame) = self.frame(args, call.desktop_frame) else {
+            if source.is_none() {
+                return Ok(());
+            }
+            let reason = if call.desktop_frame {
+                "desktop_never_read"
+            } else {
+                "window_never_read"
+            };
+            return Err(missing_context(
+                format!("{tool}: no unambiguous screenshot for coordinate_space. Read the target first. {SESSION_SCOPED_SNAPSHOTS}"),
+                reason, args["pid"].as_i64(),args["window_id"].as_u64(),
+            ));
+        };
+        let native = call.desktop_frame || frame.region.is_some();
+        if native || source.is_some() {
+            map_args(tool, args, source, frame, native)?;
+        }
+        if native {
+            call.pixels = Pixels::Native;
+        }
+        Ok(())
     }
 }
 
-fn store() -> &'static Mutex<HashMap<String, SessionFrames>> {
-    static STORE: OnceLock<Mutex<HashMap<String, SessionFrames>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Read-only, even for one-shot captures. The eventual action still admits
+/// the id atomically against the live target and full native size.
+pub(crate) fn named_frame(
+    service: &CaptureService,
+    session: Option<&str>,
+    id: &str,
+    target: Option<&CaptureTarget>,
+) -> Option<Frame> {
+    let binding = service.session_binding(session).ok()?;
+    let image = service
+        .read_for_perception(id.parse().ok()?, &binding)
+        .ok()?;
+    if target.is_some_and(|expected| expected != image.target()) {
+        return None;
+    }
+    let dims = image.encoded_dimensions();
+    let size = (f64::from(dims.width()), f64::from(dims.height()));
+    let transform = image.screenshot_to_action();
+    Some(Frame {
+        size,
+        native: image.native_size(),
+        region: Some(Region::projected(
+            transform.apply(0., 0.),
+            transform.apply(size.0, size.1),
+        )),
+    })
 }
-
-fn session_key(args: &Value) -> Option<&str> {
-    args.get("_session_id").and_then(Value::as_str)
+fn map_args(
+    tool: &str,
+    args: &mut Value,
+    source: Option<CoordinateSpace>,
+    frame: Frame,
+    native: bool,
+) -> Result<(), ToolResult> {
+    let (width, height) = source.map_or(frame.size, |s| (s.width, s.height));
+    let dest = if native {
+        frame.region.unwrap_or_else(|| Region::full(frame.native))
+    } else {
+        Region {
+            x: 0.,
+            y: 0.,
+            width: frame.size.0,
+            height: frame.size.1,
+        }
+    };
+    let bound = frame.region.is_some() || args.get("capture_id").is_some();
+    let map = |x: f64, y: f64| -> Result<_, ToolResult> {
+        let axis = |point: f64, side: f64, start: f64, span: f64| {
+            let n = point.mul_add(span / side, start);
+            if !n.is_finite() || frame.region.is_some() && !(0.0..side).contains(&point) {
+                return Err(invalid_arguments(
+                    tool,
+                    "point lies outside the screenshot region",
+                ));
+            }
+            Ok(if bound && point >= 0. && point < side {
+                n.min((start + span).next_down())
+            } else {
+                n
+            })
+        };
+        Ok((
+            axis(x, width, dest.x, dest.width)?,
+            axis(y, height, dest.y, dest.height)?,
+        ))
+    };
+    for (a, b) in [("x", "y"), ("from_x", "from_y"), ("to_x", "to_y")] {
+        if let Some((x, y)) = args[a].as_f64().zip(args[b].as_f64()) {
+            let (nx, ny) = map(x, y)?;
+            args[a] = json!(nx);
+            args[b] = json!(ny);
+        }
+    }
+    if let Some(path) = args.get_mut("path").and_then(Value::as_array_mut) {
+        for pair in path {
+            if pair.as_array().is_some_and(|p| p.len() == 2) {
+                if let Some((x, y)) = pair[0].as_f64().zip(pair[1].as_f64()) {
+                    *pair = json!(map(x, y)?);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn positive_f64(value: Option<&Value>) -> Option<f64> {
@@ -229,1449 +463,122 @@ pub fn parse(tool: &str, args: &Value) -> Result<Option<CoordinateSpace>, ToolRe
     Ok(Some(CoordinateSpace { width, height }))
 }
 
-/// Record (or clear) the calling session's delivered screenshot dimensions
-/// after a successful tool call.
-///
-/// Mirrors [`crate::desktop_capture_scale::record_desktop_state`]: checks
-/// [`crate::session::is_session_ended`] atomically inside the lock so a call
-/// finishing after session teardown cannot resurrect retired state.
-pub fn record_tool_result(tool: &str, args: &Value, structured: Option<&Value>) {
-    if !matches!(tool, "get_window_state" | "get_desktop_state") {
-        return;
-    }
-    let Some(key) = session_key(args) else {
-        return;
-    };
-    let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
-    if crate::session::is_session_ended(key) {
-        map.remove(key);
-        return;
-    }
-    match tool {
-        "get_window_state" => record_window_state(&mut map, key, args, structured),
-        "get_desktop_state" => record_desktop_state(&mut map, key, args, structured),
-        _ => {}
-    }
-    if map.get(key).is_some_and(SessionFrames::is_empty) {
-        map.remove(key);
-    }
-}
-
 /// Whether a read only shows pixels: it never becomes the frame an action's
 /// coordinates are measured in.
 fn is_observation_only(args: &Value, structured: Option<&Value>) -> bool {
     let flag = |value: &Value, key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
-    flag(args, "display_only")
-        || flag(args, "_observation_only")
-        || structured.is_some_and(|s| flag(s, "display_only"))
-}
-
-fn record_window_state(
-    map: &mut HashMap<String, SessionFrames>,
-    session: &str,
-    args: &Value,
-    structured: Option<&Value>,
-) {
-    if is_observation_only(args, structured) {
-        return;
-    }
-    let Some(structured) = structured else {
-        return;
-    };
-    let pid = structured
-        .get("pid")
-        .and_then(Value::as_i64)
-        .or_else(|| args.get("pid").and_then(Value::as_i64));
-    let window_id = structured
-        .get("window_id")
-        .and_then(Value::as_u64)
-        .or_else(|| args.get("window_id").and_then(Value::as_u64));
-    let (Some(pid), Some(window_id)) = (pid, window_id) else {
-        return;
-    };
-    let window_size = window_bounds_size(structured);
-    let shot = positive_f64(structured.get("screenshot_width"))
-        .zip(positive_f64(structured.get("screenshot_height")));
-    if let Some((width, height)) = shot {
-        let entry = map.entry(session.to_owned()).or_default();
-        entry.insert_window(pid, window_id, width, height, window_size);
-        return;
-    }
-    let Some(entry) = map.get_mut(session) else {
-        return;
-    };
-    let screenshot_failed = structured.get("screenshot_error").is_some()
-        || structured.get("screenshot_frame_valid") == Some(&Value::Bool(false));
-    if screenshot_failed {
-        entry.windows.remove(&(pid, window_id));
-        return;
-    }
-    // Keep the prior screenshot frame across reads that omitted a screenshot
-    // (explicit `include_screenshot: false` or a cheap `since` re-read) only
-    // while the window size did not change (if the backend's Observations
-    // dropped it, the backend itself refuses with screenshot_context_missing).
-    if let Some(now) = window_size {
-        if let Some(previous) = entry.windows.get(&(pid, window_id)) {
-            if let Some(then) = previous.window_size {
-                if (then.0 - now.0).abs() >= 0.5 || (then.1 - now.1).abs() >= 0.5 {
-                    entry.windows.remove(&(pid, window_id));
-                }
-            }
-        }
-    }
-}
-
-fn record_desktop_state(
-    map: &mut HashMap<String, SessionFrames>,
-    session: &str,
-    args: &Value,
-    structured: Option<&Value>,
-) {
-    if is_observation_only(args, structured) {
-        return;
-    }
-    let dims = structured.and_then(|s| {
-        positive_f64(s.get("screenshot_width")).zip(positive_f64(s.get("screenshot_height")))
-    });
-    match dims {
-        Some(dims) => {
-            map.entry(session.to_owned()).or_default().desktop = Some(dims);
-        }
-        None => {
-            if let Some(entry) = map.get_mut(session) {
-                entry.desktop = None;
-            }
-        }
-    }
-}
-
-/// Forget a session's recorded screenshot frames (the session ended).
-pub fn forget_session(session: &str) {
-    store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(session);
-}
-
-fn coordinate_pairs(tool: &str) -> &'static [(&'static str, &'static str)] {
-    match tool {
-        "drag" => &[("from_x", "from_y"), ("to_x", "to_y")],
-        _ => &[("x", "y")],
-    }
-}
-
-/// Scale `args`'s coordinates from `source` (the caller's rescaled image
-/// dimensions) into the driver's delivered screenshot dimensions for the
-/// action's target.
-///
-/// Must run before [`crate::desktop_capture_scale::map_desktop_args`] so a
-/// host-rescaled, driver-capped desktop capture composes
-/// `source -> delivered -> uncapped`. Must run after
-/// `normalize_argument_aliases` and `normalize_action_target`.
-pub fn map_args(
-    tool: &str,
-    args: &mut Value,
-    capture_service: &CaptureService,
-    source: CoordinateSpace,
-) -> Result<(), ToolResult> {
-    if let Some(object) = args.as_object_mut() {
-        object.remove(COORDINATE_SPACE_ARG);
-    }
-    if args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&Value::Bool(true)) {
-        return Ok(());
-    }
-    let pairs = coordinate_pairs(tool);
-    let present: Vec<(&str, &str, f64, f64)> = pairs
-        .iter()
-        .filter_map(|&(xk, yk)| {
-            let x = args.get(xk).and_then(Value::as_f64)?;
-            let y = args.get(yk).and_then(Value::as_f64)?;
-            Some((xk, yk, x, y))
-        })
-        .collect();
-    if present.is_empty() {
-        // Element-token actions (no pixel coordinates) and calls missing one
-        // axis leave coordinate validation to the tool itself.
-        return Ok(());
-    }
-
-    let has_capture_id = args.get("capture_id").is_some_and(|v| !v.is_null());
-
-    let Some((target_w, target_h)) =
-        resolve_target_dimensions(tool, args, capture_service, has_capture_id)?
-    else {
-        // Invalid, unknown, or expired capture_id: defer to the platform
-        // adapter so it emits its exact canonical capture refusal without
-        // dispatching.
-        return Ok(());
-    };
-
-    if source.width == target_w && source.height == target_h {
-        return Ok(());
-    }
-    let scale_x = target_w / source.width;
-    let scale_y = target_h / source.height;
-    if !scale_x.is_finite() || !scale_y.is_finite() {
-        return Err(invalid_arguments(
-            tool,
-            "coordinate_space scale factor is not finite for the target screenshot",
-        ));
-    }
-
-    let mut mapped = Vec::with_capacity(present.len());
-    for (xk, yk, x, y) in present {
-        let mut nx = x * scale_x;
-        let mut ny = y * scale_y;
-        if !nx.is_finite() || !ny.is_finite() {
-            return Err(invalid_arguments(
-                tool,
-                format!("mapped coordinate ({xk}, {yk}) is not finite"),
-            ));
-        }
-        // `CaptureService::admit_action` requires strict `< encoded_dimensions`.
-        // Prevent IEEE-754 rounding from nudging an in-bounds edge point in the
-        // rescaled image onto the exclusive upper bound, while leaving truly
-        // out-of-bounds points (`x >= source.width` or `x < 0`) out of bounds.
-        if has_capture_id {
-            if x >= 0.0 && x < source.width && nx >= target_w {
-                nx = target_w.next_down();
-            }
-            if y >= 0.0 && y < source.height && ny >= target_h {
-                ny = target_h.next_down();
-            }
-        }
-        mapped.push((xk, yk, nx, ny));
-    }
-
-    for (xk, yk, nx, ny) in mapped {
-        args[xk] = json!(nx);
-        args[yk] = json!(ny);
-    }
-    Ok(())
-}
-
-/// Returns `Ok(Some((w, h)))` for the resolved delivered screenshot space,
-/// `Ok(None)` when a string `capture_id` is invalid/unresolvable (so the adapter
-/// emits its canonical capture refusal), or `Err(refusal)` when `capture_id` is
-/// malformed (non-string) or no screenshot frame is available to map against.
-fn resolve_target_dimensions(
-    tool: &str,
-    args: &Value,
-    capture_service: &CaptureService,
-    has_capture_id: bool,
-) -> Result<Option<(f64, f64)>, ToolResult> {
-    if has_capture_id {
-        let Some(raw_id) = args.get("capture_id").and_then(Value::as_str) else {
-            return Err(invalid_arguments(tool, "capture_id must be a string"));
-        };
-        let Ok(id) = capture_service.parse_capture_id(raw_id) else {
-            return Ok(None);
-        };
-        let Ok(binding) = capture_service.session_binding(session_key(args)) else {
-            return Ok(None);
-        };
-        let Ok(capture) = capture_service.read_for_perception(id, &binding) else {
-            return Ok(None);
-        };
-        let dims = capture.encoded_dimensions();
-        return Ok(Some((f64::from(dims.width()), f64::from(dims.height()))));
-    }
-
-    let pid = args.get("pid").and_then(Value::as_i64);
-    let window_id = args.get("window_id").and_then(Value::as_u64);
-    let desktop = args.get("scope").and_then(Value::as_str) == Some("desktop")
-        || args.get("coordinate_frame").and_then(Value::as_str) == Some("desktop");
-
-    let Some(key) = session_key(args) else {
-        return Err(missing_context(
-            format!(
-                "{tool}: coordinate_space cannot be mapped without a session screenshot frame. \
-                 Call get_window_state or get_desktop_state first. {SESSION_SCOPED_SNAPSHOTS}"
-            ),
-            "session_missing",
-            pid,
-            window_id,
-        ));
-    };
-
-    let map = store().lock().unwrap_or_else(|e| e.into_inner());
-    let session = map.get(key);
-
-    if desktop {
-        return match session.and_then(|s| s.desktop) {
-            Some(dims) => Ok(Some(dims)),
-            None => Err(missing_context(
-                format!(
-                    "{tool}: no get_desktop_state screenshot in this session to map \
-                     coordinate_space against. Call get_desktop_state first with the same session. \
-                     {SESSION_SCOPED_SNAPSHOTS}"
-                ),
-                "desktop_never_read",
-                None,
-                None,
-            )),
-        };
-    }
-
-    match (pid, window_id) {
-        (Some(p), Some(w)) => {
-            if let Some(frame) = session.and_then(|s| s.windows.get(&(p, w))) {
-                Ok(Some((frame.width, frame.height)))
-            } else {
-                Err(missing_context(
-                    format!(
-                        "{tool}: no screenshot of window {w} in this session to map \
-                         coordinate_space against. Call get_window_state(pid:{p}, window_id:{w}) \
-                         first with the same session. {SESSION_SCOPED_SNAPSHOTS}"
-                    ),
-                    "window_never_read",
-                    Some(p),
-                    Some(w),
-                ))
-            }
-        }
-        (None, Some(w)) => {
-            let mut matches = session.into_iter().flat_map(|s| {
-                s.windows.iter().filter_map(move |(&(_, wid), frame)| {
-                    (wid == w).then_some((frame.width, frame.height))
-                })
-            });
-            match (matches.next(), matches.next()) {
-                (Some(dims), None) => Ok(Some(dims)),
-                _ => Err(missing_context(
-                    format!(
-                        "{tool}: no unique screenshot of window {w} in this session to map \
-                         coordinate_space against. Call get_window_state(pid, window_id:{w}) \
-                         first with the same session. {SESSION_SCOPED_SNAPSHOTS}"
-                    ),
-                    "window_never_read",
-                    None,
-                    Some(w),
-                )),
-            }
-        }
-        (Some(p), None) => {
-            let matching: Vec<(f64, f64)> = session
-                .map(|s| {
-                    s.windows
-                        .iter()
-                        .filter_map(|(&(wp, _), frame)| {
-                            (wp == p).then_some((frame.width, frame.height))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let Some(&first) = matching.first() else {
-                return Err(missing_context(
-                    format!(
-                        "{tool}: no screenshot of pid {p} in this session to map coordinate_space \
-                         against. Call get_window_state(pid:{p}, window_id) first. \
-                         {SESSION_SCOPED_SNAPSHOTS}"
-                    ),
-                    "window_never_read",
-                    Some(p),
-                    None,
-                ));
-            };
-            if matching
-                .iter()
-                .all(|&(w, h)| (w - first.0).abs() < 1e-9 && (h - first.1).abs() < 1e-9)
-            {
-                Ok(Some(first))
-            } else {
-                Err(missing_context(
-                    format!(
-                        "{tool}: pid {p} has multiple windows with different screenshot sizes, so \
-                         coordinate_space is ambiguous. Pass window_id alongside coordinate_space."
-                    ),
-                    "ambiguous_window",
-                    Some(p),
-                    None,
-                ))
-            }
-        }
-        (None, None) => Err(missing_context(
-            format!(
-                "{tool}: coordinate_space requires a window target (pid and window_id), \
-                 scope:\"desktop\", or capture_id."
-            ),
-            "window_never_read",
-            None,
-            None,
-        )),
-    }
+    flag(args, "display_only") || structured.is_some_and(|s| flag(s, "display_only"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authorization::PermissionMode;
-    use crate::capture_runtime::{
-        CapturePublication, CaptureTarget, EncodedScreenshotDimensions, NativeActionDimensions,
-        ScreenshotToActionTransform,
-    };
-    use crate::session::{
-        end_sessions_for_owner, evict_idle_with_prefix, fire_session_end,
-        forget_ended_sessions_with_prefix, SessionEndReason,
-    };
-    use crate::session_authorization::{
-        EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
-    };
-    use crate::tool::{
-        advertised_runtime_input_schema, Tool, ToolDef, ToolRegistry, TrustedInvocationEvidence,
-    };
-    use async_trait::async_trait;
-    use std::sync::{Arc, Barrier, Mutex as StdMutex};
-    use std::time::Duration;
+    use crate::command::Call;
+    #[test]
+    fn rescaled_desktop_frame_is_scoped_and_composes_with_native_pixels() {
+        let frames = Frames::default();
+        let other = Frames::default();
+        let service = CaptureService::default();
+        let screenshot = json!({"screenshot_width":1000,"screenshot_height":500,
+                              "screenshot_original_width":2000,"screenshot_original_height":1500});
+        frames.remember("get_desktop_state", &json!({}), Some(&screenshot));
+        let point =
+            json!({"scope":"desktop","x":25,"y":10,"coordinate_space":{"width":500,"height":250}});
+        let map = |ring: &Frames| {
+            let mut args = point.clone();
+            let mut call = Call::parse(&args);
+            ring.map("click", &mut args, "test", &service, &mut call)?;
+            Ok::<_, ToolResult>(args)
+        };
+        let mapped = map(&frames).unwrap();
+        assert_eq!(
+            (mapped["x"].as_f64(), mapped["y"].as_f64()),
+            (Some(100.), Some(60.))
+        );
+        assert!(mapped.get("coordinate_space").is_none());
+        assert!(map(&other).is_err());
+        frames.clear();
+        assert!(map(&frames).is_err());
+    }
+    #[test]
+    fn desktop_drag_maps_each_waypoint_once_and_skips_capture_bound_pixels() {
+        let frames = Frames::default();
+        let captures = CaptureService::default();
+        let drag = json!({"scope":"desktop", "path":[[10,20],[15,25],[30,40]]});
+        let map = |mut args: Value| {
+            let mut call = Call::parse(&args);
+            frames
+                .map("drag", &mut args, "test", &captures, &mut call)
+                .unwrap();
+            (args, call.pixels)
+        };
+        assert_eq!(map(drag.clone()), (drag.clone(), Pixels::Screenshot));
+        // A Retina desktop's native *input* is measured in points.
+        frames.remember(
+            "get_desktop_state",
+            &json!({}),
+            Some(&json!({
+               "platform":"macos","screenshot_width":500,"screenshot_height":400,
+               "screenshot_original_width":2000,"screenshot_original_height":1600,
+               "screen_width":1000,"screen_height":800
+            })),
+        );
+        let mut bound = drag.clone();
+        bound["capture_id"] = json!("capture");
+        assert_eq!(map(bound.clone()), (bound, Pixels::Screenshot));
+        let (mapped, pixels) = map(drag);
+        assert_eq!(pixels, Pixels::Native);
+        assert_eq!(
+            mapped["path"],
+            json!([[20.0, 40.0], [30.0, 50.0], [60.0, 80.0]])
+        );
+    }
 
-    fn png(width: u32, height: u32) -> Vec<u8> {
-        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(image)
-            .write_to(&mut bytes, image::ImageFormat::Png)
+    #[test]
+    fn native_pixels_never_inherit_the_screenshot_scale() {
+        let frames = Frames::default();
+        frames.remember(
+            "get_window_state",
+            &json!({"pid":5,"window_id":7}),
+            Some(&json!({"screenshot_width":800,"screenshot_height":400})),
+        );
+        let mut args = json!({"pid":5,"window_id":7,"x":5,"y":11,"coordinate_space":{"width":400,"height":200}});
+        let mut call = Call::parse(&args);
+        call.pixels = crate::command::Pixels::Native;
+        let service = CaptureService::default();
+        frames
+            .map("click", &mut args, "test", &service, &mut call)
             .unwrap();
-        bytes.into_inner()
-    }
-
-    fn unrestricted_context() -> Arc<EffectiveAuthorizationContext> {
-        let ceiling = SessionModeCeiling::for_trusted_sessions(
-            [PermissionMode::Unrestricted],
-            true,
-            Duration::from_secs(60),
-            Duration::from_secs(30),
-        )
-        .unwrap();
-        SessionAuthorizationRegistry::with_ceiling(ceiling)
-            .compatibility_context(PermissionMode::Unrestricted, None)
-            .unwrap()
-    }
-
-    fn runtime_prefix(context: &EffectiveAuthorizationContext) -> String {
-        format!("__cua_runtime_{}:", context.runtime_scope_key())
-    }
-
-    async fn call_with_transport(
-        registry: &ToolRegistry,
-        context: &Arc<EffectiveAuthorizationContext>,
-        transport: &str,
-        tool: &str,
-        mut args: Value,
-    ) -> ToolResult {
-        args["_transport_session_id"] = json!(transport);
-        let evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
-        registry
-            .invoke_with_context_and_evidence(tool, args, context.clone(), evidence)
-            .await
-    }
-
-    fn has_session(session: &str) -> bool {
-        store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(session)
-    }
-
-    fn approx(a: f64, b: f64) {
-        assert!((a - b).abs() < 1e-6, "expected {b}, got {a}");
-    }
-
-    struct StubTool {
-        def: ToolDef,
-        response: StdMutex<Value>,
-        last_args: Arc<StdMutex<Option<Value>>>,
-    }
-
-    impl StubTool {
-        fn new(
-            name: &str,
-            properties: Value,
-            response: Value,
-            last_args: Arc<StdMutex<Option<Value>>>,
-        ) -> Self {
-            Self {
-                def: ToolDef {
-                    name: name.into(),
-                    description: format!("stub {name}"),
-                    input_schema: json!({
-                        "type": "object",
-                        "properties": properties,
-                        "additionalProperties": false,
-                    }),
-                    read_only: matches!(name, "get_window_state" | "get_desktop_state"),
-                    destructive: false,
-                    idempotent: false,
-                    open_world: false,
-                },
-                response: StdMutex::new(response),
-                last_args,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl Tool for StubTool {
-        fn def(&self) -> &ToolDef {
-            &self.def
-        }
-
-        async fn invoke(&self, args: Value) -> ToolResult {
-            *self.last_args.lock().unwrap() = Some(args);
-            let resp = self.response.lock().unwrap().clone();
-            ToolResult::text("ok").with_structured(resp)
-        }
+        assert_eq!(args["x"], 5);
+        call.pixels = crate::command::Pixels::Screenshot;
+        frames
+            .map("click", &mut args, "test", &service, &mut call)
+            .unwrap();
+        assert_eq!(args["x"].as_f64(), Some(10.));
+        assert_eq!(args["y"].as_f64(), Some(22.));
     }
 
     #[test]
-    fn rescaled_window_click_eliminates_host_resize_drift_issue_6138() {
-        // Issue #6138: native 2880x1824, driver returned 1099x696, host further
-        // downscaled to 1005x636 (~640k px budget). Caller reads (150, 495).
-        let sid = "cs-test-6138";
+    fn drag_maps_every_waypoint_in_the_owning_window_frame() {
+        let frames = Frames::default();
         let captures = CaptureService::default();
-        record_tool_result(
+        frames.remember(
             "get_window_state",
-            &json!({"_session_id": sid, "pid": 42376, "window_id": 7}),
-            Some(&json!({
-                "pid": 42376,
-                "window_id": 7,
-                "screenshot_width": 1099,
-                "screenshot_height": 696,
-                "window_bounds": {"x": 0, "y": 0, "width": 2880, "height": 1824},
-            })),
+            &json!({"pid":11,"window_id":22}),
+            Some(&json!({"screenshot_width":1000,"screenshot_height":600})),
         );
-        let mut click = json!({
-            "_session_id": sid,
-            "pid": 42376,
-            "window_id": 7,
-            "x": 150.0,
-            "y": 495.0,
-            "coordinate_space": {"width": 1005, "height": 636},
-        });
-        let space = parse("click", &click).unwrap().unwrap();
-        map_args("click", &mut click, &captures, space).unwrap();
-        assert!(click.get("coordinate_space").is_none());
-
-        let mapped_x = click["x"].as_f64().unwrap();
-        let mapped_y = click["y"].as_f64().unwrap();
-        approx(mapped_x, 150.0 * (1099.0 / 1005.0));
-        approx(mapped_y, 495.0 * (696.0 / 636.0));
-
-        // Applying the platform adapter's native/delivered ratio lands on the
-        // true native target (~430, ~1420), not the drifted (393, 1297).
-        let native_scale = 2880.0 / 1099.0;
-        let native_x = mapped_x * native_scale;
-        let native_y = mapped_y * native_scale;
-        approx(native_x, 150.0 * (2880.0 / 1005.0));
-        assert!((native_y - 495.0 * (1824.0 / 636.0)).abs() < 0.2);
-
-        forget_session(sid);
-    }
-
-    #[test]
-    fn identity_coordinate_space_preserves_exact_coordinates() {
-        let sid = "cs-test-identity";
-        let captures = CaptureService::default();
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 1, "window_id": 2}),
-            Some(
-                &json!({"pid": 1, "window_id": 2, "screenshot_width": 800, "screenshot_height": 600}),
-            ),
-        );
-        let mut click = json!({
-            "_session_id": sid,
-            "pid": 1,
-            "window_id": 2,
-            "x": 123,
-            "y": 456,
-            "coordinate_space": {"width": 800, "height": 600},
-        });
-        let space = parse("click", &click).unwrap().unwrap();
-        map_args("click", &mut click, &captures, space).unwrap();
-        assert_eq!(click["x"], 123);
-        assert_eq!(click["y"], 456);
-        forget_session(sid);
-    }
-
-    #[test]
-    fn parse_rejects_invalid_coordinate_space_values() {
-        assert_eq!(parse("click", &json!({})).unwrap(), None);
-        for bad in [
-            json!(null),
-            json!(100),
-            json!("1005x636"),
-            json!([]),
-            json!({}),
-            json!({"width": 100}),
-            json!({"height": 100}),
-            json!({"width": 0, "height": 100}),
-            json!({"width": 100, "height": 0}),
-            json!({"width": -10, "height": 100}),
-            json!({"width": "100", "height": 100}),
-            json!({"width": 100, "height": 100, "extra": 1}),
-        ] {
-            let err = parse("click", &json!({"coordinate_space": bad})).unwrap_err();
-            assert_eq!(err.is_error, Some(true), "{bad}");
-            assert_eq!(
-                err.structured_content.unwrap()["code"],
-                "invalid_arguments",
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn overflow_scale_factor_is_refused() {
-        let sid = "cs-test-overflow";
-        let captures = CaptureService::default();
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 1, "window_id": 2}),
-            Some(
-                &json!({"pid": 1, "window_id": 2, "screenshot_width": 1000, "screenshot_height": 1000}),
-            ),
-        );
-        let mut click = json!({
-            "_session_id": sid,
-            "pid": 1,
-            "window_id": 2,
-            "x": 1.0,
-            "y": 1.0,
-            "coordinate_space": {"width": 1e-320, "height": 1000.0},
-        });
-        let space = parse("click", &click).unwrap().unwrap();
-        let err = map_args("click", &mut click, &captures, space).unwrap_err();
-        assert_eq!(err.structured_content.unwrap()["code"], "invalid_arguments");
-        forget_session(sid);
-    }
-
-    #[test]
-    fn display_only_and_observation_only_reads_do_not_overwrite_action_frame() {
-        let sid = "cs-test-display-only";
-        let captures = CaptureService::default();
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 10, "window_id": 20}),
-            Some(
-                &json!({"pid": 10, "window_id": 20, "screenshot_width": 1000, "screenshot_height": 500}),
-            ),
-        );
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 10, "window_id": 20, "display_only": true}),
-            Some(
-                &json!({"pid": 10, "window_id": 20, "screenshot_width": 400, "screenshot_height": 200, "display_only": true}),
-            ),
-        );
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 10, "window_id": 20, "_observation_only": true}),
-            Some(
-                &json!({"pid": 10, "window_id": 20, "screenshot_width": 300, "screenshot_height": 150}),
-            ),
-        );
-        let mut click = json!({
-            "_session_id": sid,
-            "pid": 10,
-            "window_id": 20,
-            "x": 50.0,
-            "y": 25.0,
-            "coordinate_space": {"width": 500, "height": 250},
-        });
-        map_args(
-            "click",
-            &mut click,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 250.0,
-            },
-        )
-        .unwrap();
-        approx(click["x"].as_f64().unwrap(), 100.0);
-        approx(click["y"].as_f64().unwrap(), 50.0);
-        forget_session(sid);
-    }
-
-    #[test]
-    fn display_only_desktop_reads_never_touch_the_desktop_frame() {
-        let sid = "cs-test-desktop-display-only";
-        let desktop = || {
-            let map = store().lock().unwrap_or_else(|e| e.into_inner());
-            map.get(sid).and_then(|frames| frames.desktop)
-        };
-        let read = |extra: Value, structured: Option<Value>| {
-            let mut args = json!({"_session_id": sid});
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            record_tool_result("get_desktop_state", &args, structured.as_ref());
-        };
-        let shot = |w: u32, h: u32| json!({"screenshot_width": w, "screenshot_height": h});
-        let mut marked = shot(400, 200);
-        marked["display_only"] = json!(true);
-        let previews = [
-            (json!({"display_only": true}), Some(shot(400, 200))),
-            (json!({"_observation_only": true}), Some(shot(400, 200))),
-            (json!({}), Some(marked)),
-            (json!({"display_only": true}), None),
-            (json!({"_observation_only": true}), None),
-        ];
-
-        // A preview before any capture does not establish a frame.
-        for (args, structured) in previews.clone() {
-            read(args, structured);
-            assert_eq!(desktop(), None);
-        }
-        // A preview after a capture neither replaces nor clears its frame. A
-        // JPEG that is not a preview does define the frame.
-        let mut jpeg = shot(1000, 500);
-        jpeg["screenshot_mime_type"] = json!("image/jpeg");
-        read(json!({"screenshot_format": "jpeg"}), Some(jpeg));
-        for (args, structured) in previews {
-            read(args, structured);
-            assert_eq!(desktop(), Some((1000.0, 500.0)));
-        }
-        read(json!({"display_only": false}), Some(shot(800, 400)));
-        assert_eq!(desktop(), Some((800.0, 400.0)));
-        forget_session(sid);
-    }
-
-    #[test]
-    fn tree_only_read_keeps_frame_at_same_size_and_clears_on_resize_or_error() {
-        let sid = "cs-test-tree-only";
-        let captures = CaptureService::default();
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 5, "window_id": 9}),
-            Some(&json!({
-                "pid": 5, "window_id": 9,
-                "screenshot_width": 1000, "screenshot_height": 800,
-                "window_bounds": {"x": 0, "y": 0, "width": 500, "height": 400},
-            })),
-        );
-        // Tree-only read without bounds (macOS) preserves the frame.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 5, "window_id": 9, "include_screenshot": false}),
-            Some(&json!({"pid": 5, "window_id": 9})),
-        );
-        // Tree-only read with matching bounds preserves the frame.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 5, "window_id": 9, "include_screenshot": false}),
-            Some(&json!({
-                "pid": 5, "window_id": 9,
-                "window_bounds": {"x": 10, "y": 20, "width": 500, "height": 400},
-            })),
-        );
-        let mut click = json!({"_session_id": sid, "pid": 5, "window_id": 9, "x": 10.0, "y": 20.0});
-        map_args(
-            "click",
-            &mut click,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 400.0,
-            },
-        )
-        .unwrap();
-        approx(click["x"].as_f64().unwrap(), 20.0);
-        approx(click["y"].as_f64().unwrap(), 40.0);
-
-        // Tree-only read after a resize clears the frame.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 5, "window_id": 9, "include_screenshot": false}),
-            Some(&json!({
-                "pid": 5, "window_id": 9,
-                "window_bounds": {"x": 0, "y": 0, "width": 600, "height": 400},
-            })),
-        );
-        let mut click = json!({"_session_id": sid, "pid": 5, "window_id": 9, "x": 10.0, "y": 20.0});
-        let err = map_args(
-            "click",
-            &mut click,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 400.0,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "screenshot_context_missing"
-        );
-
-        // Re-record, then verify a failed screenshot read clears the frame.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 5, "window_id": 9}),
-            Some(
-                &json!({"pid": 5, "window_id": 9, "screenshot_width": 1000, "screenshot_height": 800}),
-            ),
-        );
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 5, "window_id": 9}),
-            Some(&json!({"pid": 5, "window_id": 9, "screenshot_error": "minimized"})),
-        );
-        let mut click = json!({"_session_id": sid, "pid": 5, "window_id": 9, "x": 10.0, "y": 20.0});
-        assert!(map_args(
-            "click",
-            &mut click,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 400.0
-            },
-        )
-        .is_err());
-        forget_session(sid);
-    }
-
-    #[test]
-    fn missing_and_ambiguous_window_contexts_refuse_and_sessions_stay_isolated() {
-        let captures = CaptureService::default();
-        let mut click =
-            json!({"_session_id": "cs-a", "pid": 7, "window_id": 1, "x": 10.0, "y": 10.0});
-        let err = map_args(
-            "click",
-            &mut click,
-            &captures,
-            CoordinateSpace {
-                width: 100.0,
-                height: 100.0,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "screenshot_context_missing"
-        );
-
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": "cs-a", "pid": 7, "window_id": 1}),
-            Some(
-                &json!({"pid": 7, "window_id": 1, "screenshot_width": 1000, "screenshot_height": 500}),
-            ),
-        );
-        // Another session cannot read cs-a's frame.
-        let mut foreign =
-            json!({"_session_id": "cs-b", "pid": 7, "window_id": 1, "x": 10.0, "y": 10.0});
-        assert!(map_args(
-            "click",
-            &mut foreign,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 250.0
-            },
-        )
-        .is_err());
-
-        // Second window with the same size: omitting window_id still resolves.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": "cs-a", "pid": 7, "window_id": 2}),
-            Some(
-                &json!({"pid": 7, "window_id": 2, "screenshot_width": 1000, "screenshot_height": 500}),
-            ),
-        );
-        let mut no_wid = json!({"_session_id": "cs-a", "pid": 7, "x": 10.0, "y": 10.0});
-        map_args(
-            "click",
-            &mut no_wid,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 250.0,
-            },
-        )
-        .unwrap();
-        approx(no_wid["x"].as_f64().unwrap(), 20.0);
-
-        // Second window changes size: omitting window_id is now ambiguous.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": "cs-a", "pid": 7, "window_id": 2}),
-            Some(
-                &json!({"pid": 7, "window_id": 2, "screenshot_width": 800, "screenshot_height": 600}),
-            ),
-        );
-        let mut ambiguous = json!({"_session_id": "cs-a", "pid": 7, "x": 10.0, "y": 10.0});
-        let err = map_args(
-            "click",
-            &mut ambiguous,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 250.0,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["reason"],
-            "ambiguous_window"
-        );
-
-        // Passing the exact window_id resolves cleanly.
-        let mut exact =
-            json!({"_session_id": "cs-a", "pid": 7, "window_id": 2, "x": 100.0, "y": 100.0});
-        map_args(
-            "click",
-            &mut exact,
-            &captures,
-            CoordinateSpace {
-                width: 400.0,
-                height: 300.0,
-            },
-        )
-        .unwrap();
-        approx(exact["x"].as_f64().unwrap(), 200.0);
-        approx(exact["y"].as_f64().unwrap(), 200.0);
-
-        forget_session("cs-a");
-    }
-
-    #[test]
-    fn capture_id_uses_exact_encoded_dimensions_and_preserves_edge_bounds() {
-        let sid = "cs-test-capture";
-        let captures = CaptureService::default();
-        let binding = captures.session_binding(Some(sid)).unwrap();
-        let capture_id = captures
-            .publish(CapturePublication {
-                png_bytes: png(10, 6),
-                target: CaptureTarget::Window {
-                    pid: 9,
-                    window_id: 3,
-                },
-                encoded_dimensions: EncodedScreenshotDimensions::new(10, 6).unwrap(),
-                native_action_dimensions: NativeActionDimensions::new(20, 12).unwrap(),
-                screenshot_to_action: ScreenshotToActionTransform::new(
-                    2.0, 0.0, 0.0, 2.0, 0.0, 0.0,
-                )
-                .unwrap(),
-                session_id: binding.session_id().into(),
-                session_generation: binding.session_generation(),
-            })
-            .unwrap()
-            .to_string();
-
-        // Even if the session's latest get_window_state has different size, the
-        // capture_id's own encoded dimensions govern.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 9, "window_id": 3}),
-            Some(
-                &json!({"pid": 9, "window_id": 3, "screenshot_width": 999, "screenshot_height": 999}),
-            ),
-        );
-
-        let mut click = json!({
-            "_session_id": sid,
-            "pid": 9,
-            "window_id": 3,
-            "capture_id": capture_id,
-            "x": 2.5,
-            "y": 1.5,
-        });
-        map_args(
-            "click",
-            &mut click,
-            &captures,
-            CoordinateSpace {
-                width: 5.0,
-                height: 3.0,
-            },
-        )
-        .unwrap();
-        approx(click["x"].as_f64().unwrap(), 5.0);
-        approx(click["y"].as_f64().unwrap(), 3.0);
-        // Mapping must not consume the capture before adapter admission.
-        assert!(captures
-            .read_for_perception(capture_id.parse().unwrap(), &binding)
-            .is_ok());
-
-        // An in-bounds point right below source.width stays strictly below 10.0.
-        let mut edge = json!({
-            "_session_id": sid,
-            "capture_id": capture_id,
-            "x": 5.0_f64.next_down(),
-            "y": 1.0,
-        });
-        map_args(
-            "click",
-            &mut edge,
-            &captures,
-            CoordinateSpace {
-                width: 5.0,
-                height: 3.0,
-            },
-        )
-        .unwrap();
-        assert!(edge["x"].as_f64().unwrap() < 10.0);
-
-        // A truly out-of-bounds point stays >= 10.0 so admit_action refuses it.
-        let mut oob = json!({
-            "_session_id": sid,
-            "capture_id": capture_id,
-            "x": 5.0,
-            "y": 1.0,
-        });
-        map_args(
-            "click",
-            &mut oob,
-            &captures,
-            CoordinateSpace {
-                width: 5.0,
-                height: 3.0,
-            },
-        )
-        .unwrap();
-        assert!(oob["x"].as_f64().unwrap() >= 10.0);
-
-        // Unknown capture_id defers cleanly to the adapter without mutating coords.
-        let mut unknown = json!({
-            "_session_id": sid,
-            "capture_id": "capture_00000000000000000000000000000000_0000000000000001",
-            "x": 2.0,
-            "y": 1.0,
-        });
-        map_args(
-            "click",
-            &mut unknown,
-            &captures,
-            CoordinateSpace {
-                width: 5.0,
-                height: 3.0,
-            },
-        )
-        .unwrap();
-        assert_eq!(unknown["x"], 2.0);
-        forget_session(sid);
-    }
-
-    #[test]
-    fn drag_and_element_token_paths() {
-        let sid = "cs-test-tools";
-        let captures = CaptureService::default();
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 11, "window_id": 22}),
-            Some(
-                &json!({"pid": 11, "window_id": 22, "screenshot_width": 1000, "screenshot_height": 600}),
-            ),
-        );
-
-        // drag scales both endpoints.
         let mut drag = json!({
-            "_session_id": sid, "pid": 11, "window_id": 22,
-            "from_x": 50.0, "from_y": 30.0, "to_x": 200.0, "to_y": 150.0,
+            "pid":11, "window_id":22, "coordinate_space":{"width":500,"height":300},
+            "path":[[50,30],[100,90],[200,150]]
         });
-        map_args(
-            "drag",
-            &mut drag,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 300.0,
-            },
-        )
-        .unwrap();
-        approx(drag["from_x"].as_f64().unwrap(), 100.0);
-        approx(drag["from_y"].as_f64().unwrap(), 60.0);
-        approx(drag["to_x"].as_f64().unwrap(), 400.0);
-        approx(drag["to_y"].as_f64().unwrap(), 300.0);
-
-        // Element-token call with coordinate_space strips it and succeeds.
-        let mut token_click = json!({
-            "_session_id": sid,
-            "element_token": "s00000001:3",
-            "coordinate_space": {"width": 500, "height": 300},
-        });
-        map_args(
-            "click",
-            &mut token_click,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 300.0,
-            },
-        )
-        .unwrap();
-        assert!(token_click.get("coordinate_space").is_none());
-
-        // Native window pixels marker is never rescaled.
-        let mut native = json!({
-            "_session_id": sid, "pid": 11, "window_id": 22,
-            "_native_window_pixels": true, "x": 12.0, "y": 34.0,
-        });
-        map_args(
-            "click",
-            &mut native,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 300.0,
-            },
-        )
-        .unwrap();
-        assert_eq!(native["x"], 12.0);
-        assert_eq!(native["y"], 34.0);
-
-        forget_session(sid);
-    }
-
-    #[tokio::test]
-    async fn registry_dispatch_maps_window_and_desktop_coordinates_and_cleans_up_session() {
-        let last_click = Arc::new(StdMutex::new(None));
-        let last_other = Arc::new(StdMutex::new(None));
-        let mut registry = ToolRegistry::new();
-        registry.register(Box::new(StubTool::new(
-            "get_window_state",
-            json!({
-                "session": {"type": "string"},
-                "pid": {"type": "integer"},
-                "window_id": {"type": "integer"},
-            }),
-            json!({
-                "pid": 42,
-                "window_id": 7,
-                "screenshot_width": 1099,
-                "screenshot_height": 696,
-            }),
-            last_other.clone(),
-        )));
-        registry.register(Box::new(StubTool::new(
-            "get_desktop_state",
-            json!({"session": {"type": "string"}}),
-            json!({
-                "platform": "macos",
-                "display": "primary",
-                "screenshot_width": 1366,
-                "screenshot_height": 911,
-                "screenshot_original_width": 2880,
-                "screenshot_original_height": 1920,
-                "screen_width": 1440,
-                "screen_height": 960,
-                "scale_factor": 2.0,
-                "screenshot_mime_type": "image/png",
-            }),
-            last_other,
-        )));
-        registry.register(Box::new(StubTool::new(
-            "click",
-            json!({
-                "session": {"type": "string"},
-                "scope": {"type": "string"},
-                "pid": {"type": "integer"},
-                "window_id": {"type": "integer"},
-                "x": {"type": "number"},
-                "y": {"type": "number"},
-            }),
-            json!({}),
-            last_click.clone(),
-        )));
-        registry.register_session_tools();
-
-        // Advertised schema includes coordinate_space on every listed tool.
-        let base_schema =
-            json!({"type": "object", "properties": {}, "additionalProperties": false});
-        for tool in COORDINATE_SPACE_TOOLS {
-            let advertised = advertised_runtime_input_schema(tool, &base_schema);
-            assert!(
-                advertised["properties"].get(COORDINATE_SPACE_ARG).is_some(),
-                "{tool}"
-            );
-        }
-
-        let context = unrestricted_context();
-        let prefix = runtime_prefix(&context);
-        let runtime_id = context.runtime_session_key("cs-reg");
-
-        // Invalid coordinate_space is refused before calling the tool.
-        let bad = call_with_transport(
-            &registry,
-            &context,
-            "t-cs",
-            "click",
-            json!({"session": "cs-reg", "pid": 42, "window_id": 7, "x": 10, "y": 20, "coordinate_space": {"width": 0, "height": 10}}),
-        )
-        .await;
-        assert_eq!(bad.is_error, Some(true));
-        assert!(last_click.lock().unwrap().is_none());
-
-        // Window read followed by host-rescaled click.
-        let res = call_with_transport(
-            &registry,
-            &context,
-            "t-cs",
-            "get_window_state",
-            json!({"session": "cs-reg", "pid": 42, "window_id": 7}),
-        )
-        .await;
-        assert_ne!(res.is_error, Some(true), "{res:?}");
-        assert!(has_session(&runtime_id));
-
-        let res = call_with_transport(
-            &registry,
-            &context,
-            "t-cs",
-            "click",
-            json!({
-                "session": "cs-reg",
-                "pid": 42,
-                "window_id": 7,
-                "x": 150,
-                "y": 495,
-                "coordinate_space": {"width": 1005, "height": 636},
-            }),
-        )
-        .await;
-        assert_ne!(res.is_error, Some(true), "{res:?}");
-        let seen = last_click.lock().unwrap().take().unwrap();
-        assert!(seen.get("coordinate_space").is_none());
-        approx(seen["x"].as_f64().unwrap(), 150.0 * (1099.0 / 1005.0));
-        approx(seen["y"].as_f64().unwrap(), 495.0 * (696.0 / 636.0));
-
-        // Desktop read (driver-capped 2880x1920 -> 1366x911), then host-rescaled
-        // click (1366x911 -> 979x653): composes with desktop_capture_scale.
-        let res = call_with_transport(
-            &registry,
-            &context,
-            "t-cs",
-            "get_desktop_state",
-            json!({"session": "cs-reg"}),
-        )
-        .await;
-        assert_ne!(res.is_error, Some(true), "{res:?}");
-        let res = call_with_transport(
-            &registry,
-            &context,
-            "t-cs",
-            "click",
-            json!({
-                "session": "cs-reg",
-                "scope": "desktop",
-                "x": 100,
-                "y": 200,
-                "coordinate_space": {"width": 979, "height": 653},
-            }),
-        )
-        .await;
-        assert_ne!(res.is_error, Some(true), "{res:?}");
-        let seen = last_click.lock().unwrap().take().unwrap();
-        approx(seen["x"].as_f64().unwrap(), 100.0 * (2880.0 / 979.0));
-        approx(seen["y"].as_f64().unwrap(), 200.0 * (1920.0 / 653.0));
-
-        // Idle eviction clears recorded frames.
-        let evicted = evict_idle_with_prefix(Duration::ZERO, &prefix);
-        assert!(evicted.contains(&runtime_id), "{evicted:?}");
-        assert!(!has_session(&runtime_id));
-
-        // Transport disconnect also clears recorded frames.
-        let _ = call_with_transport(
-            &registry,
-            &context,
-            "t-cs-2",
-            "get_window_state",
-            json!({"session": "cs-reg-2", "pid": 42, "window_id": 7}),
-        )
-        .await;
-        let runtime_id_2 = context.runtime_session_key("cs-reg-2");
-        assert!(has_session(&runtime_id_2));
-        let _ = end_sessions_for_owner(
-            &context.runtime_session_key("t-cs-2"),
-            SessionEndReason::ProcessExit,
+        let mut call = Call::parse(&drag);
+        frames
+            .map("drag", &mut drag, "test", &captures, &mut call)
+            .unwrap();
+        assert_eq!(
+            drag["path"],
+            json!([[100.0, 60.0], [200.0, 180.0], [400.0, 300.0]])
         );
-        assert!(!has_session(&runtime_id_2));
-
-        forget_ended_sessions_with_prefix(&prefix);
-    }
-
-    #[test]
-    fn late_and_concurrent_records_never_resurrect_ended_session() {
-        let _registry = ToolRegistry::new();
-        let prefix = format!("cs-race-{}-", std::process::id());
-        let ended = format!("{prefix}ended");
-        assert!(fire_session_end(&ended));
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": ended, "pid": 1, "window_id": 1}),
-            Some(
-                &json!({"pid": 1, "window_id": 1, "screenshot_width": 100, "screenshot_height": 100}),
-            ),
-        );
-        assert!(!has_session(&ended));
-
-        for i in 0..200 {
-            let sid = format!("{prefix}{i}");
-            let barrier = Arc::new(Barrier::new(2));
-            let b1 = barrier.clone();
-            let s1 = sid.clone();
-            let t1 = std::thread::spawn(move || {
-                b1.wait();
-                record_tool_result(
-                    "get_window_state",
-                    &json!({"_session_id": s1, "pid": 1, "window_id": 1}),
-                    Some(
-                        &json!({"pid": 1, "window_id": 1, "screenshot_width": 100, "screenshot_height": 100}),
-                    ),
-                );
-            });
-            let b2 = barrier.clone();
-            let s2 = sid.clone();
-            let t2 = std::thread::spawn(move || {
-                b2.wait();
-                fire_session_end(&s2);
-            });
-            t1.join().unwrap();
-            t2.join().unwrap();
-            assert!(!has_session(&sid), "iteration {i}: stale frame leaked");
-        }
-        forget_ended_sessions_with_prefix(&prefix);
-    }
-
-    #[test]
-    fn null_capture_id_scales_normally_and_non_string_is_rejected() {
-        let sid = "cs-test-capture-id-null";
-        let captures = CaptureService::default();
-        let half = |w: f64, h: f64| CoordinateSpace {
-            width: w,
-            height: h,
-        };
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 4, "window_id": 8}),
-            Some(
-                &json!({"pid": 4, "window_id": 8, "screenshot_width": 1000, "screenshot_height": 500}),
-            ),
-        );
-        record_tool_result(
-            "get_desktop_state",
-            &json!({"_session_id": sid}),
-            Some(&json!({"screenshot_width": 2000, "screenshot_height": 1000})),
-        );
-
-        let mut win_click = json!({
-            "_session_id": sid,
-            "pid": 4,
-            "window_id": 8,
-            "capture_id": null,
-            "x": 50.0,
-            "y": 25.0,
-        });
-        map_args("click", &mut win_click, &captures, half(500.0, 250.0)).unwrap();
-        approx(win_click["x"].as_f64().unwrap(), 100.0);
-        approx(win_click["y"].as_f64().unwrap(), 50.0);
-
-        let mut desk_click = json!({
-            "_session_id": sid,
-            "scope": "desktop",
-            "capture_id": null,
-            "x": 100.0,
-            "y": 50.0,
-        });
-        map_args("click", &mut desk_click, &captures, half(1000.0, 500.0)).unwrap();
-        approx(desk_click["x"].as_f64().unwrap(), 200.0);
-        approx(desk_click["y"].as_f64().unwrap(), 100.0);
-
-        for bad in [json!(123), json!(true), json!([]), json!({})] {
-            let mut click = json!({
-                "_session_id": sid,
-                "pid": 4,
-                "window_id": 8,
-                "capture_id": bad,
-                "x": 50.0,
-                "y": 25.0,
-                "coordinate_space": {"width": 500, "height": 250},
-            });
-            let err = map_args("click", &mut click, &captures, half(500.0, 250.0)).unwrap_err();
-            assert_eq!(err.is_error, Some(true), "{bad}");
-            assert_eq!(
-                err.structured_content.unwrap()["code"],
-                "invalid_arguments",
-                "{bad}"
-            );
-            assert_eq!(click["x"], 50.0, "{bad}");
-            assert_eq!(click["y"], 25.0, "{bad}");
-        }
-
-        forget_session(sid);
-    }
-
-    #[test]
-    fn fast_path_reread_preserves_frame_until_error_invalid_or_resize() {
-        let sid = "cs-test-fast-path-reread";
-        let captures = CaptureService::default();
-        let space = CoordinateSpace {
-            width: 500.0,
-            height: 400.0,
-        };
-        let seed = || {
-            record_tool_result(
-                "get_window_state",
-                &json!({"_session_id": sid, "pid": 15, "window_id": 25}),
-                Some(&json!({
-                    "pid": 15,
-                    "window_id": 25,
-                    "screenshot_width": 1000,
-                    "screenshot_height": 800,
-                    "window_bounds": {"x": 0, "y": 0, "width": 500, "height": 400},
-                })),
-            );
-        };
-
-        seed();
-        // `since: "latest"` with omitted `include_screenshot` and no bounds preserves the frame.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 15, "window_id": 25, "since": "latest"}),
-            Some(&json!({"pid": 15, "window_id": 25})),
-        );
-        // Unchanged bounds (moved origin only) also preserves the frame.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 15, "window_id": 25, "since": "latest"}),
-            Some(&json!({
-                "pid": 15,
-                "window_id": 25,
-                "window_bounds": {"x": 40, "y": 50, "width": 500, "height": 400},
-            })),
-        );
-        let mut click =
-            json!({"_session_id": sid, "pid": 15, "window_id": 25, "x": 10.0, "y": 20.0});
-        map_args("click", &mut click, &captures, space).unwrap();
-        approx(click["x"].as_f64().unwrap(), 20.0);
-        approx(click["y"].as_f64().unwrap(), 40.0);
-
-        for evicting_structured in [
-            json!({"pid": 15, "window_id": 25, "screenshot_error": "minimized"}),
-            json!({"pid": 15, "window_id": 25, "screenshot_frame_valid": false}),
-            json!({
-                "pid": 15,
-                "window_id": 25,
-                "window_bounds": {"x": 0, "y": 0, "width": 600, "height": 400},
-            }),
-        ] {
-            seed();
-            record_tool_result(
-                "get_window_state",
-                &json!({"_session_id": sid, "pid": 15, "window_id": 25, "since": "latest"}),
-                Some(&evicting_structured),
-            );
-            let mut click =
-                json!({"_session_id": sid, "pid": 15, "window_id": 25, "x": 10.0, "y": 20.0});
-            let err = map_args("click", &mut click, &captures, space).unwrap_err();
-            assert_eq!(
-                err.structured_content.unwrap()["code"],
-                "screenshot_context_missing",
-                "{evicting_structured}"
-            );
-        }
-
-        forget_session(sid);
+        assert!(drag.get("coordinate_space").is_none());
     }
 }

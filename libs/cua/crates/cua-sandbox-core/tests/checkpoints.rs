@@ -31,6 +31,15 @@ struct Runtime {
     live_status: Mutex<Option<InstanceStatus>>,
     /// Live endpoints returned by `endpoints` (if `Some`).
     live_endpoints: Mutex<Option<LocalEndpoints>>,
+    /// Pinning waits for a permit (`None`: it does not).
+    pin_gate: Option<tokio::sync::Semaphore>,
+    /// Deleting a checkpoint waits for a permit (`None`: it does not).
+    delete_gate: Option<tokio::sync::Semaphore>,
+    /// Makes the record this path names impossible to write, once the
+    /// engine has made the checkpoint or started the fork.
+    unwritable: Option<std::path::PathBuf>,
+    /// Forks start.
+    forks: bool,
     calls: Mutex<Vec<String>>,
 }
 
@@ -41,6 +50,13 @@ impl Runtime {
 
     fn log(&self, s: String) {
         self.calls.lock().unwrap().push(s);
+    }
+
+    /// A folder where the record would be: the rename onto it fails.
+    fn block_record(&self) {
+        if let Some(path) = &self.unwritable {
+            std::fs::create_dir_all(path.join("in the way")).unwrap();
+        }
     }
 }
 
@@ -70,7 +86,31 @@ impl LocalRuntime for Runtime {
         if let Some(err) = self.fail_checkpoint.lock().unwrap().clone() {
             return Err(RuntimeError::Other(err));
         }
+        self.block_record();
         Ok(())
+    }
+
+    async fn fork_on(&self, _: &str, source: &str, new_name: &str) -> RuntimeResult<()> {
+        self.log(format!("fork {source} {new_name}"));
+        if self.forks {
+            Ok(())
+        } else {
+            Err(RuntimeError::Other("no fork here".into()))
+        }
+    }
+
+    async fn start_fork(&self, _: &str, spec: &LocalStartSpec) -> RuntimeResult<LocalInstance> {
+        self.block_record();
+        Ok(LocalInstance {
+            name: spec.name.clone(),
+            backend: "qemu".into(),
+            status: InstanceStatus::Running,
+            endpoints: LocalEndpoints::default(),
+        })
+    }
+
+    fn copies_network_to_forks(&self, _: &str) -> bool {
+        true
     }
 
     async fn checkpoint_shared(&self, name: &str, checkpoint: &str) -> RuntimeResult<bool> {
@@ -85,6 +125,9 @@ impl LocalRuntime for Runtime {
         pinned: bool,
     ) -> RuntimeResult<()> {
         self.log(format!("pin {runtime_type} {checkpoint} {pinned}"));
+        if let Some(gate) = &self.pin_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.vanished.iter().any(|n| n == checkpoint) {
             return Err(RuntimeError::NotFound(checkpoint.into()));
         }
@@ -93,6 +136,9 @@ impl LocalRuntime for Runtime {
 
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         self.log(format!("delete {runtime_type} {checkpoint}"));
+        if let Some(gate) = &self.delete_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.vanished.iter().any(|n| n == checkpoint) {
             return Err(RuntimeError::NotFound(checkpoint.into()));
         }
@@ -115,7 +161,8 @@ impl LocalRuntime for Runtime {
     }
 
     async fn status(&self, name: &str) -> RuntimeResult<InstanceStatus> {
-        if self.only_bake && name != "bake" {
+        let forked = |c: &String| c.starts_with("fork ") && c.ends_with(&format!(" {name}"));
+        if self.only_bake && name != "bake" && !(self.forks && self.calls().iter().any(forked)) {
             return Err(RuntimeError::NotFound(name.into()));
         }
         Ok(self
@@ -467,4 +514,168 @@ async fn checkpoint_reconciles_rotated_endpoints_and_stopped_status() {
         Some(cua_sandbox_core::PowerState::Stopped)
     );
     assert_eq!(sbx.state().load("bake").unwrap().status(), "stopped");
+}
+
+/// A fork that runs but cannot be recorded would be listed by nothing: it is
+/// deleted, and its hold on the checkpoint released.
+#[tokio::test]
+async fn a_fork_that_cannot_be_recorded_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime {
+        only_bake: true,
+        forks: true,
+        ..Default::default()
+    });
+    let sbx = manager(rt, &dir);
+    let rec = sbx.checkpoint_for_forks("bake").await.unwrap();
+    let rt = Arc::new(Runtime {
+        only_bake: true,
+        forks: true,
+        unwritable: Some(dir.path().join("f1.json")),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    let forked = sbx.fork(&rec.name, "f1").await;
+    assert!(matches!(forked, Err(Error::Io(_))), "{:?}", forked.err());
+    let calls = rt.calls();
+    assert!(calls.contains(&"delete-instance f1".into()), "{calls:?}");
+    assert!(sbx.checkpoint_record(&rec.name).is_none(), "{calls:?}");
+}
+
+/// The same for a checkpoint: none is left in the engine without a record.
+#[tokio::test]
+async fn a_checkpoint_that_cannot_be_recorded_is_deleted() {
+    for pin in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(Runtime {
+            unwritable: Some(
+                dir.path()
+                    .join(cua_sandbox_core::CHECKPOINT_DIR)
+                    .join("world.json"),
+            ),
+            ..Default::default()
+        });
+        let sbx = manager(rt.clone(), &dir);
+        let made = sbx.checkpoint_with("bake", "world", pin).await;
+        assert!(matches!(made, Err(Error::Io(_))), "{made:?}");
+        let calls = rt.calls();
+        assert_eq!(calls.last().unwrap(), "delete qemu world", "{calls:?}");
+        // The engine refuses to delete a pinned one.
+        assert_eq!(calls.contains(&"pin qemu world false".into()), pin);
+    }
+}
+
+/// A fork that takes hold of a checkpoint while it is being pinned is still
+/// a holder afterwards.
+#[tokio::test]
+async fn pinning_keeps_the_hold_of_a_fork_started_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime {
+        only_bake: true,
+        forks: true,
+        pin_gate: Some(tokio::sync::Semaphore::new(0)),
+        live_endpoints: Mutex::new(Some(LocalEndpoints::default())),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    let rec = sbx.checkpoint_for_forks("bake").await.unwrap();
+    let pin = async {
+        let pinned = sbx.pin_checkpoint(&rec.name, true).await;
+        assert!(pinned.unwrap().pinned);
+    };
+    let fork = async {
+        // The pin has read the record and waits in the engine.
+        while !rt.calls().iter().any(|c| c.starts_with("pin ")) {
+            tokio::task::yield_now().await;
+        }
+        let forked = sbx.fork(&rec.name, "f1");
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            rt.pin_gate.as_ref().unwrap().add_permits(1);
+        };
+        let (forked, ()) = tokio::join!(forked, release);
+        forked.map(|_| ()).unwrap();
+    };
+    tokio::join!(pin, fork);
+    let now = sbx.checkpoint_record(&rec.name).unwrap();
+    assert!(now.pinned);
+    assert!(now.holders.contains("f1"), "{:?}", now.holders);
+}
+
+/// Waits until the engine is asked to delete a checkpoint.
+async fn deleting(rt: &Runtime) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !rt.calls().iter().any(|c| c.starts_with("delete ")) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the engine is asked to delete");
+}
+
+/// A pin that succeeds keeps the checkpoint: one made while a delete is under
+/// way must not say it pinned what is then deleted.
+#[tokio::test]
+async fn a_checkpoint_is_not_pinned_while_it_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime {
+        delete_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    sbx.checkpoint("bake", "world").await.unwrap();
+    let delete = tokio::spawn({
+        let sbx = sbx.clone();
+        async move { sbx.delete_checkpoint("world").await }
+    });
+    deleting(&rt).await;
+    let pin = tokio::spawn({
+        let sbx = sbx.clone();
+        async move { sbx.pin_checkpoint("world", true).await }
+    });
+    // Time for a pin that does not wait for the delete to go through.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    rt.delete_gate.as_ref().unwrap().add_permits(1);
+    delete.await.unwrap().unwrap();
+    let pinned = pin.await.unwrap();
+    assert!(
+        matches!(pinned, Err(Error::NotFound(_))),
+        "a deleted checkpoint was pinned: {pinned:?}"
+    );
+    assert!(sbx.checkpoint_record("world").is_none());
+}
+
+/// Prune reads its list once: a checkpoint a fork takes hold of while an
+/// earlier one is deleted is kept.
+#[tokio::test]
+async fn prune_keeps_a_checkpoint_a_fork_takes_hold_of_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime {
+        only_bake: true,
+        forks: true,
+        delete_gate: Some(tokio::sync::Semaphore::new(0)),
+        live_endpoints: Mutex::new(Some(LocalEndpoints::default())),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    sbx.checkpoint("bake", "older").await.unwrap();
+    // Later in the list, which is by creation time.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let source = sbx.checkpoint_for_forks("bake").await.unwrap().name;
+    let prune = tokio::spawn({
+        let sbx = sbx.clone();
+        async move { sbx.prune_checkpoints().await }
+    });
+    deleting(&rt).await;
+    let fork = tokio::spawn({
+        let (sbx, source) = (sbx.clone(), source.clone());
+        async move { sbx.fork(&source, "f1").await }
+    });
+    // Time for the fork to take hold, or to be next to.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    rt.delete_gate.as_ref().unwrap().add_permits(10);
+    assert_eq!(prune.await.unwrap().unwrap(), ["older"]);
+    fork.await.unwrap().unwrap();
+    let kept = sbx.checkpoint_record(&source).expect("its fork holds it");
+    assert!(kept.holders.contains("f1"));
 }

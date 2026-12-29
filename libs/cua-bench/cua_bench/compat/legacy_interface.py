@@ -592,6 +592,7 @@ async def _cmd_open(iface: SandboxInterface, p: Dict) -> Dict:
 
 
 async def _scroll(iface: SandboxInterface, dy: int) -> Dict:
+    # A positive scroll_y scrolls up (cua_sandbox.interfaces.mouse).
     width, height = await iface._sb.screen.size()
     await iface._sb.mouse.scroll(int(width) // 2, int(height) // 2, scroll_x=0, scroll_y=dy)
     return {}
@@ -681,8 +682,8 @@ _SANDBOX_COMMANDS = {
     "double_click": _mouse("double_click"),
     "move_cursor": _cmd_move,
     "drag_to": _cmd_drag_to,
-    "scroll_down": lambda iface, p: _scroll(iface, int(p.get("clicks", 1))),
-    "scroll_up": lambda iface, p: _scroll(iface, -int(p.get("clicks", 1))),
+    "scroll_down": lambda iface, p: _scroll(iface, -int(p.get("clicks", 1))),
+    "scroll_up": lambda iface, p: _scroll(iface, int(p.get("clicks", 1))),
     "type_text": _cmd_type,
     "press_key": _cmd_key,
     "hotkey": _cmd_keys,

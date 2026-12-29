@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
-    os_backend::DeliveryOutcome,
+    os::{notes, DeliveryOutcome},
     typed_text::ReadbackVerdict,
 };
 
@@ -31,11 +31,9 @@ const READBACK_SNIPPET_CHARS: usize = 200;
 
 /// Context describing an AT-SPI `type_text` call when formatting its outcome.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct AxTypeContext<'a> {
+pub(crate) struct AxTypeContext {
     pub chromium_embedder: bool,
     pub element_index: Option<usize>,
-    pub text_len: usize,
-    pub route: &'a str,
     pub foreground: bool,
 }
 
@@ -73,139 +71,79 @@ pub(crate) fn readback_text_range(
 /// What an accepted AT-SPI `EditableText` write did, from its read-back
 /// `verdict`.
 ///
-/// The summary carries the full outcome (including any mismatch), because it
-/// is all of the text that clients of the published result see. A mismatch is
-/// a suspected no-op (with a foreground escalation when not already in
-/// foreground mode), never a plain `"Typed N character(s)"` and never a
-/// refusal (the write was dispatched and must not be replayed blindly). A
-/// write nothing confirms carries no escalation: it caused models to re-type
-/// text that had already landed.
+/// A mismatch is a suspected no-op (with a foreground escalation when not
+/// already in foreground mode), never a refusal (the write was dispatched and
+/// must not be replayed blindly). A write nothing confirms carries no
+/// escalation: it caused models to re-type text that had already landed.
 pub(crate) fn type_text_verdict_result(
-    ctx: AxTypeContext<'_>,
+    ctx: AxTypeContext,
     verdict: ReadbackVerdict,
 ) -> DeliveryOutcome {
-    let AxTypeContext {
-        chromium_embedder,
-        element_index,
-        text_len,
-        route,
-        foreground,
-    } = ctx;
-    let sent = |summary: String| {
-        let mode = if foreground {
-            ActualDelivery::Foreground
-        } else {
-            ActualDelivery::Background
-        };
-        DeliveryOutcome::sent(ActionTransport::LinuxAtSpiValue, mode, summary)
+    let mode = if ctx.foreground {
+        ActualDelivery::Foreground
+    } else {
+        ActualDelivery::Background
     };
-    if chromium_embedder {
+    let sent = DeliveryOutcome::sent(ActionTransport::LinuxAtSpiValue, mode);
+    if ctx.chromium_embedder {
         // The a11y bridge can accept and echo the write while the renderer
         // never observes it, so a matching read-back proves nothing here.
-        return sent(format!(
-            "📨 Sent (unverified) {text_len} character(s) ({route}). — Electron/web \
-             surface: the AX layer accepts and echoes the write but the renderer may \
-             not have observed it, so the driver cannot confirm via AX. Verify via the \
-             screenshot; if it didn't land, re-type with the px form (pass x,y to \
-             pixel-focus the field)."
-        ))
-        .escalate(
-            EscalationKind::RetryWithPixelTarget,
-            "Electron/web surface: the renderer may not have observed the AX write",
-        );
+        return sent
+            .note("The page may show text that its own code never saw.")
+            .escalate(
+                EscalationKind::RetryWithPixelTarget,
+                "Electron/web surface: the renderer may not have observed the AX write",
+            );
     }
-    let target = match element_index {
+    let target = match ctx.element_index {
         Some(idx) => format!("element [{idx}]"),
         None => "the target element".to_owned(),
     };
-    match verdict {
-        ReadbackVerdict::Confirmed { seen } => {
-            let into = match element_index {
-                Some(_) => format!(" into {target}"),
-                None => String::new(),
-            };
-            confirmed(
-                sent(format!(
-                    "Typed {text_len} character(s){into} ({route}); it reads back '{}'.",
-                    snippet(&seen)
-                )),
-                &target,
-            )
-        }
-        ReadbackVerdict::Mismatch { seen, unchanged } => {
-            let detail = mismatch(&target, &seen, unchanged, "the write");
-            let retry_hint = if foreground {
-                "Confirm with get_window_state before retrying."
-            } else {
-                "Confirm with get_window_state before retrying; if it did not land, retry with delivery_mode:\"foreground\"."
-            };
-            let outcome = sent(format!(
-                "AT-SPI accepted {text_len} character(s) ({route}), but {detail}. {retry_hint}"
-            ))
-            .effect(ActionEffect::SuspectedNoop)
-            .evidence(EvidenceKind::ValueReadback, detail);
-            if foreground {
-                return outcome;
-            }
-            outcome.escalate(
-                EscalationKind::RetryWithForegroundDelivery,
-                "AT-SPI accepted the write, but read-back did not confirm it",
-            )
-        }
-        ReadbackVerdict::Unverifiable => sent(format!(
-            "Sent (unverified) {text_len} character(s) ({route}); the element value could not \
-             be read back. Confirm with get_window_state before retrying."
-        )),
+    let outcome = judged(sent, &target, "the write", verdict);
+    if ctx.foreground || outcome.record.effect != ActionEffect::SuspectedNoop {
+        return outcome;
     }
+    outcome.escalate(
+        EscalationKind::RetryWithForegroundDelivery,
+        "AT-SPI accepted the write, but read-back did not confirm it",
+    )
 }
 
 /// What foreground key events did to the focused editable on KWin, from the
 /// AT-SPI read-back `verdict` taken after them.
-pub(crate) fn type_text_key_events_verdict_result(
-    text_len: usize,
-    via: &str,
+pub(crate) fn type_text_key_events_verdict_result(verdict: ReadbackVerdict) -> DeliveryOutcome {
+    let (transport, mode) = (ActionTransport::LinuxLibei, ActualDelivery::Foreground);
+    let sent = DeliveryOutcome::sent(transport, mode);
+    judged(sent, "the focused editable", "typing", verdict)
+}
+
+fn judged(
+    sent: DeliveryOutcome,
+    target: &str,
+    after: &str,
     verdict: ReadbackVerdict,
 ) -> DeliveryOutcome {
-    const TARGET: &str = "the focused editable";
-    let sent = |summary: String| {
-        let (transport, mode) = (ActionTransport::LinuxLibei, ActualDelivery::Foreground);
-        DeliveryOutcome::sent(transport, mode, summary)
-    };
     match verdict {
-        ReadbackVerdict::Confirmed { seen } => confirmed(
-            sent(format!(
-                "Typed {text_len} character(s){via}; it reads back '{}'.",
-                snippet(&seen)
-            )),
-            TARGET,
-        ),
-        ReadbackVerdict::Mismatch { seen, unchanged } => {
-            let detail = mismatch(TARGET, &seen, unchanged, "typing");
-            sent(format!(
-                "Sent {text_len} character(s){via}, but {detail}. Confirm with get_window_state \
-                 before retrying."
-            ))
+        ReadbackVerdict::Confirmed { seen } => sent
+            .verified(EvidenceKind::AccessibilityReadback, "")
+            .evidence(
+                EvidenceKind::ValueReadback,
+                format!("{target} reads back the typed text"),
+            )
+            .note(notes::reads_back(&snippet(&seen))),
+        ReadbackVerdict::Mismatch { seen, unchanged } => sent
             .effect(ActionEffect::SuspectedNoop)
-            .evidence(EvidenceKind::ValueReadback, detail)
-        }
-        ReadbackVerdict::Unverifiable => sent(format!(
-            "Sent (unverified) {text_len} character(s){via}; the target value could not be \
-             read back. Confirm with get_window_state before retrying."
-        )),
+            .evidence(
+                EvidenceKind::ValueReadback,
+                mismatch(target, &seen, unchanged, after),
+            )
+            .note(notes::reads_back(&snippet(&seen))),
+        ReadbackVerdict::Unverifiable => sent,
     }
 }
 
 fn snippet(seen: &str) -> String {
     seen.chars().take(READBACK_SNIPPET_CHARS).collect()
-}
-
-fn confirmed(outcome: DeliveryOutcome, target: &str) -> DeliveryOutcome {
-    outcome
-        .verified(EvidenceKind::AccessibilityReadback, "")
-        .evidence(
-            EvidenceKind::ValueReadback,
-            format!("{target} reads back the typed text"),
-        )
 }
 
 fn mismatch(target: &str, seen: &str, unchanged: bool, after: &str) -> String {
@@ -220,27 +158,33 @@ fn mismatch(target: &str, seen: &str, unchanged: bool, after: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::protocol::ToolResult;
     use serde_json::{json, Value};
 
     /// The action result an outcome publishes, checked against the contract.
     fn published(outcome: &DeliveryOutcome) -> Value {
-        let result = ToolResult::from(outcome.clone());
-        let public = result.action_record.unwrap().public_result().unwrap();
+        let public = outcome.record.public_result().unwrap();
         public.validate_invariants().unwrap();
         let value = serde_json::to_value(public).unwrap();
         cua_driver_contract::validate_success_output("type_text", value.clone()).unwrap();
         value
     }
 
-    fn base_ctx(element_index: Option<usize>, text_len: usize, route: &str) -> AxTypeContext<'_> {
+    fn ctx(element_index: Option<usize>, foreground: bool) -> AxTypeContext {
         AxTypeContext {
             chromium_embedder: false,
             element_index,
-            text_len,
-            route,
-            foreground: false,
+            foreground,
         }
+    }
+
+    fn seen(text: &str) -> ReadbackVerdict {
+        let seen = text.into();
+        ReadbackVerdict::Confirmed { seen }
+    }
+
+    fn missed(text: &str, unchanged: bool) -> ReadbackVerdict {
+        let seen = text.into();
+        ReadbackVerdict::Mismatch { seen, unchanged }
     }
 
     #[test]
@@ -290,18 +234,8 @@ mod tests {
     }
 
     #[test]
-    fn mismatch_reports_suspected_noop_and_never_claims_typed_in_primary_text() {
-        let outcome = type_text_verdict_result(
-            base_ctx(None, 12, "via AT-SPI"),
-            ReadbackVerdict::Mismatch {
-                seen: String::new(),
-                unchanged: true,
-            },
-        );
-        let text = &outcome.summary;
-        assert!(!text.contains("Typed 12 character(s)"), "{text}");
-        assert!(text.contains("stayed unchanged ('')"), "{text}");
-        assert!(text.contains("delivery_mode:\"foreground\""), "{text}");
+    fn a_write_that_does_not_read_back_is_a_suspected_noop() {
+        let outcome = type_text_verdict_result(ctx(None, false), missed("", true));
         assert_eq!(
             published(&outcome),
             json!({
@@ -315,20 +249,20 @@ mod tests {
                 "escalation": {"target": "foreground", "reason": "suspected_noop"},
             })
         );
+        // There is no other delivery to escalate to from the foreground.
+        let outcome = type_text_verdict_result(ctx(Some(2), true), missed("zz", false));
+        let public = published(&outcome);
+        assert_eq!(public["effect"], "suspected_noop");
+        assert_eq!(public["delivery"]["mode"], "foreground");
+        assert!(public.get("escalation").is_none());
+        let detail = public["evidence"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains("element [2] reads back 'zz'"), "{detail}");
     }
 
     #[test]
-    fn confirmed_unverifiable_foreground_and_chromium_results_match_contract() {
-        let confirmed = type_text_verdict_result(
-            base_ctx(Some(3), 3, "via targeted AT-SPI"),
-            ReadbackVerdict::Confirmed {
-                seen: "-40.0".into(),
-            },
-        );
-        assert_eq!(
-            confirmed.summary,
-            "Typed 3 character(s) into element [3] (via targeted AT-SPI); it reads back '-40.0'."
-        );
+    fn a_read_back_confirms_a_native_write_and_no_web_one() {
+        let confirmed = type_text_verdict_result(ctx(Some(3), false), seen("-40.0"));
+        assert_eq!(confirmed.notes, [notes::reads_back("-40.0")]);
         assert_eq!(
             published(&confirmed),
             json!({
@@ -342,46 +276,16 @@ mod tests {
             })
         );
 
-        // Foreground mismatch omits the foreground escalation.
-        let mismatch = type_text_verdict_result(
-            AxTypeContext {
-                foreground: true,
-                ..base_ctx(Some(2), 2, "via targeted AT-SPI")
-            },
-            ReadbackVerdict::Mismatch {
-                seen: "zz".into(),
-                unchanged: false,
-            },
-        );
-        assert!(!mismatch.summary.contains("delivery_mode:\"foreground\""));
-        assert!(mismatch.summary.contains("element [2] reads back 'zz'"));
-        let public = published(&mismatch);
-        assert_eq!(public["effect"], "suspected_noop");
-        assert_eq!(public["delivery"]["mode"], "foreground");
-        assert!(public.get("escalation").is_none());
-
-        // Unverifiable does not say "Typed" and carries no escalation.
-        let blind = type_text_verdict_result(
-            base_ctx(None, 5, "via AT-SPI"),
-            ReadbackVerdict::Unverifiable,
-        );
-        assert!(!blind.summary.contains("Typed 5 character(s)"));
-        assert!(blind.summary.contains("Sent (unverified)"));
+        let blind = type_text_verdict_result(ctx(None, false), ReadbackVerdict::Unverifiable);
         let public = published(&blind);
         assert_eq!(public["effect"], "unverifiable");
         assert!(public.get("escalation").is_none());
 
-        // Chromium embedder stays unverifiable with px escalation even on Confirmed verdict.
-        let chromium = type_text_verdict_result(
-            AxTypeContext {
-                chromium_embedder: true,
-                ..base_ctx(Some(1), 4, "via AT-SPI")
-            },
-            ReadbackVerdict::Confirmed {
-                seen: "echo".into(),
-            },
-        );
-        let public = published(&chromium);
+        let web = AxTypeContext {
+            chromium_embedder: true,
+            ..ctx(Some(1), false)
+        };
+        let public = published(&type_text_verdict_result(web, seen("echo")));
         assert_eq!(public["effect"], "unverifiable");
         assert_eq!(
             public["escalation"],
@@ -390,41 +294,21 @@ mod tests {
     }
 
     #[test]
-    fn mismatch_readback_snippet_is_capped_at_200_chars() {
-        let outcome = type_text_verdict_result(
-            base_ctx(None, 1, "via AT-SPI"),
-            ReadbackVerdict::Mismatch {
-                seen: "é".repeat(350),
-                unchanged: false,
-            },
-        );
-        assert_eq!(outcome.summary.matches('é').count(), READBACK_SNIPPET_CHARS);
+    fn a_long_read_back_is_cut() {
+        let long = "é".repeat(350);
+        let outcome = type_text_verdict_result(ctx(None, false), missed(&long, false));
+        let shown = &outcome.record.evidence[0].detail;
+        assert_eq!(shown.matches('é').count(), READBACK_SNIPPET_CHARS);
     }
 
     #[test]
-    fn key_events_verdict_results_match_action_result_contract() {
-        let typed = |verdict| type_text_key_events_verdict_result(3, " (via libei)", verdict);
-        let confirmed = typed(ReadbackVerdict::Confirmed {
-            seen: "base:A0-R3-".into(),
-        });
-        assert!(confirmed
-            .summary
-            .contains("Typed 3 character(s) (via libei)"));
-        let mismatch = typed(ReadbackVerdict::Mismatch {
-            seen: "base:A0-".into(),
-            unchanged: true,
-        });
-        assert!(mismatch.summary.contains("stayed unchanged ('base:A0-')"));
-        let unverifiable = typed(ReadbackVerdict::Unverifiable);
-        assert!(unverifiable.summary.contains("Sent (unverified)"));
-        for (outcome, effect) in [
-            (confirmed, "confirmed"),
-            (mismatch, "suspected_noop"),
-            (unverifiable, "unverifiable"),
+    fn key_events_publish_what_the_read_back_showed() {
+        for (verdict, effect) in [
+            (seen("base:A0-R3-"), "confirmed"),
+            (missed("base:A0-", true), "suspected_noop"),
+            (ReadbackVerdict::Unverifiable, "unverifiable"),
         ] {
-            let claims = outcome.summary.contains("Typed 3 character(s)");
-            assert_eq!(claims, effect == "confirmed", "{}", outcome.summary);
-            let public = published(&outcome);
+            let public = published(&type_text_key_events_verdict_result(verdict));
             assert_eq!(public["effect"], effect);
             assert_eq!(public["route"], "global_input");
             assert_eq!(public["delivery"]["mode"], "foreground");

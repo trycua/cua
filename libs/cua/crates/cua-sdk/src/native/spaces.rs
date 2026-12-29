@@ -12,6 +12,7 @@
 //! identical records. [`SPACES_TOOL_METHODS`] maps every contract tool to
 //! the SDK method that covers it (checked by a test).
 
+use super::env_access::{EnvAccess, EnvToken, retrying};
 use super::teleport_types::TeleportManifest;
 use super::{AudioSink, Backend, CheckpointSummary, FrameSink, MediaEvent, run};
 use crate::{CuaError, Result};
@@ -151,6 +152,7 @@ pub const SPACES_TOOL_METHODS: &[(&str, &str)] = &[
     ("cloud_add_host", "Spaces.cloud_add_host"),
     ("cloud_remove_host", "Spaces.cloud_remove_host"),
     ("cloud_budget", "Spaces.cloud_budget"),
+    ("cloud_budget_set", "Spaces.cloud_budget"),
     ("cloud_reconcile", "Spaces.cloud_reconcile"),
     ("prewarm", "Spaces.prewarm"),
     ("prewarm_list", "Spaces.prewarms"),
@@ -923,11 +925,7 @@ impl From<dpb::Space> for SpaceInfo {
             .map(|id| id.provider().as_str().to_string())
             .unwrap_or_default();
         SpaceInfo {
-            added_at: s.added_at.as_ref().map(|t| {
-                let at = std::time::UNIX_EPOCH
-                    + Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32);
-                humantime_rfc3339(at)
-            }),
+            added_at: s.added_at.as_ref().and_then(|t| super::rfc3339(t.seconds)),
             id: s.id,
             name: s.name,
             display_name: s.display_name,
@@ -1040,35 +1038,9 @@ impl From<cua_spaces::SpaceInfo> for SpaceInfo {
     }
 }
 
-fn humantime_rfc3339(at: std::time::SystemTime) -> String {
-    let secs = at
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    // Civil-from-days (Howard Hinnant), UTC.
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
 /// Options for [`Spaces::create`]: the same location / kind / runtime model
 /// as sandboxes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct SpaceCreateOptions {
     /// Image (default: the canonical Linux image). `checkpoint:<name>`
     /// starts a fork of that checkpoint, on whichever of your machines
@@ -1229,6 +1201,84 @@ pub struct SpaceCreateOptions {
     /// `None`: off. Only a Space the machine of the runtime runs itself.
     #[uniffi(default = None)]
     pub children: Option<bool>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceCreateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            image,
+            on,
+            kind,
+            runtime,
+            name,
+            cpus,
+            memory_mb,
+            disk_gb,
+            timeout_ms,
+            wait,
+            reuse,
+            command,
+            env,
+            services,
+            spacesd,
+            gpu,
+            create_id,
+            durable,
+            profile,
+            headless,
+            forkable,
+            files,
+            build,
+            volumes,
+            network,
+            labels,
+            egress,
+            network_settings,
+            parent,
+            widen,
+            instance_type,
+            region,
+            children,
+        } = self;
+        f.debug_struct("SpaceCreateOptions")
+            .field("image", image)
+            .field("on", on)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("name", name)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("disk_gb", disk_gb)
+            .field("timeout_ms", timeout_ms)
+            .field("wait", wait)
+            .field("reuse", reuse)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("services", services)
+            .field("spacesd", spacesd)
+            .field("gpu", gpu)
+            .field("create_id", create_id)
+            .field("durable", durable)
+            .field("profile", profile)
+            .field("headless", headless)
+            .field("forkable", forkable)
+            .field("files", files)
+            .field("build", build)
+            .field("volumes", volumes)
+            .field("network", network)
+            .field("labels", labels)
+            .field("egress", egress)
+            .field("network_settings", network_settings)
+            .field("parent", parent)
+            .field("widen", widen)
+            .field("instance_type", instance_type)
+            .field("region", region)
+            .field("children", children)
+            .finish()
+    }
 }
 
 impl SpaceCreateOptions {
@@ -1634,7 +1684,7 @@ pub struct SpaceOrphan {
 }
 
 /// A command a Space keeps running ([`Space::put_service`]).
-#[derive(Debug, Clone, Default, PartialEq, uniffi::Record, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, uniffi::Record, Serialize, Deserialize)]
 pub struct SpaceServiceDef {
     /// Name: lowercase letters, digits, `-`, `_`, `.` (1 to 63).
     pub name: String,
@@ -1661,6 +1711,32 @@ pub struct SpaceServiceDef {
     #[uniffi(default = None)]
     #[serde(default)]
     pub start_on_boot: Option<bool>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceServiceDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            command,
+            env,
+            cwd,
+            restart,
+            probe,
+            start_on_boot,
+        } = self;
+        f.debug_struct("SpaceServiceDef")
+            .field("name", name)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("cwd", cwd)
+            .field("restart", restart)
+            .field("probe", probe)
+            .field("start_on_boot", start_on_boot)
+            .finish()
+    }
 }
 
 /// A health check: exactly one of `http`, `tcp`, `command`.
@@ -2140,7 +2216,7 @@ struct StreamTicketJson {
 }
 
 /// A minted media session.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpaceStreamTicket {
     /// Space id.
     pub space: String,
@@ -2164,6 +2240,24 @@ pub struct SpaceStreamTicket {
     /// Attaching needs [`Space::websocket_headers`] (a gateway or the daemon
     /// passthrough).
     pub needs_headers: bool,
+}
+
+/// Hand-written so that the ticket never reaches a log or an error text.
+impl std::fmt::Debug for SpaceStreamTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceStreamTicket")
+            .field("space", &self.space)
+            .field("media_session_id", &self.media_session_id)
+            .field("ws_url", &"<redacted>")
+            .field("ticket", &"<redacted>")
+            .field("ticket_expires_at", &self.ticket_expires_at)
+            .field("codec", &self.codec)
+            .field("wire_version", &self.wire_version)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("needs_headers", &self.needs_headers)
+            .finish()
+    }
 }
 
 /// Delivery counters of a [`SpaceStreamSession`].
@@ -3007,7 +3101,7 @@ pub struct SiteLoginReport {
 }
 
 /// Options for [`Space::agent_start`] beyond the harness and prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct SpaceAgentOptions {
     /// Provider key variables forwarded from the Spaces host's environment.
     #[uniffi(default)]
@@ -3034,6 +3128,36 @@ pub struct SpaceAgentOptions {
     /// first and saved after every turn (see `Spaces.persistent_agent_send`).
     #[uniffi(default = None)]
     pub home: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceAgentOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            env_from_host,
+            env,
+            repo,
+            branch,
+            cwd,
+            model,
+            base_url,
+            exit_when_idle,
+            home,
+        } = self;
+        f.debug_struct("SpaceAgentOptions")
+            .field("env_from_host", env_from_host)
+            .field("env", &crate::types::sorted_names(env))
+            .field("repo", repo)
+            .field("branch", branch)
+            .field("cwd", cwd)
+            .field("model", model)
+            .field("base_url", base_url)
+            .field("exit_when_idle", exit_when_idle)
+            .field("home", home)
+            .finish()
+    }
 }
 
 /// Result of [`Space::agent_message`] / [`Space::agent_stop`].
@@ -3102,6 +3226,42 @@ fn refused(e: cua_spaces::Error) -> CuaError {
         cua_spaces::Error::InvalidArgument(m) => CuaError::InvalidArgument(m),
         other => other.into(),
     }
+}
+
+/// Asks the daemon where `service` of `space` is, with the token it takes
+/// now: a handle outlives the run of the Space a token is good for.
+fn daemon_service(
+    daemon: DaemonClient,
+    space: String,
+    service: String,
+) -> cua_spaces::IssueEndpoint {
+    Arc::new(move || {
+        let (daemon, space, service) = (daemon.clone(), space.clone(), service.clone());
+        Box::pin(async move {
+            let failed = |e: String| cua_spaces::Error::Mcp(format!("service {service:?}: {e}"));
+            let r = daemon
+                .spaces()
+                .connect_space(dpb::ConnectSpaceRequest { space })
+                .await
+                .map_err(|e| failed(e.message().into()))?
+                .into_inner();
+            let svc = r
+                .services
+                .into_iter()
+                .find(|s| s.name == service)
+                .ok_or_else(|| failed("the Space does not declare it any more".into()))?;
+            // A daemon from before service tokens takes its own bearer.
+            let token = if svc.token.is_empty() {
+                r.token
+            } else {
+                svc.token
+            };
+            Ok(cua_sandbox_core::ServiceEndpoint {
+                url: svc.url,
+                headers: vec![("authorization".into(), format!("Bearer {token}"))],
+            })
+        })
+    })
 }
 
 fn daemon_err(s: tonic::Status) -> CuaError {
@@ -3308,6 +3468,13 @@ impl Host {
     }
 
     async fn tool(&self, name: &str, arguments: Value) -> Result<ToolOut> {
+        // A coding agent's shell is known here, in the process that calls,
+        // and not in the daemon.
+        if cua_spaces::contract::canonical(name) == "cloud_budget_set" {
+            cua_spaces::elastic::refuse_budget_change_by_agent(
+                cua_sandbox_core::byoc::caller_agent().as_deref(),
+            )?;
+        }
         match self {
             Host::Embedded(spaces) => {
                 let o = match cua_spaces::agents::keys::is_app_method(name) {
@@ -3619,6 +3786,16 @@ impl Host {
     }
 
     async fn connect(&self, space: &str) -> Result<(SpaceInfo, cua_spaces::Space)> {
+        self.connect_with(space, &Arc::default()).await
+    }
+
+    /// [`Self::connect`] for a handle whose clients share `token`, which is
+    /// set to the one the daemon takes now.
+    async fn connect_with(
+        &self,
+        space: &str,
+        token: &Arc<EnvToken>,
+    ) -> Result<(SpaceInfo, cua_spaces::Space)> {
         match self {
             Host::Embedded(s) => {
                 let handle = s.space(space).await?;
@@ -3653,21 +3830,16 @@ impl Host {
                     Some(c) => h.with_image_config(c),
                     None => h,
                 };
-                let bearer = vec![("authorization".to_string(), format!("Bearer {}", r.token))];
                 // Declared services through the daemon's service passthrough.
                 let services = r
                     .services
                     .iter()
                     .map(|svc| {
+                        let source = daemon_service(d.clone(), record.id.clone(), svc.name.clone());
                         (
                             svc.name.clone(),
                             cua_spaces::SpaceService {
-                                source: cua_spaces::ServiceSource::Url(
-                                    cua_sandbox_core::ServiceEndpoint {
-                                        url: svc.url.clone(),
-                                        headers: bearer.clone(),
-                                    },
-                                ),
+                                source: cua_spaces::ServiceSource::Issued(source),
                                 mcp_path: svc.mcp_path.clone(),
                             },
                         )
@@ -3681,10 +3853,8 @@ impl Host {
                     ));
                     return Ok((record.into(), handle));
                 }
-                let mut o = cua_spacesd_client::ConnectOptions::parse(&r.env_url)?
-                    .transport(cua_spacesd_client::TransportPreference::Native)
-                    .probe(false);
-                o.token = Some(r.token.clone());
+                token.set(r.token);
+                let o = token.connect_options(&r.env_url)?;
                 let env = cua_spacesd_client::SpacesdClient::connect(o).await?;
                 // The daemon's machine shares a disk with a Linux VM Space:
                 // when this process is on that machine, large files go
@@ -3694,7 +3864,7 @@ impl Host {
                 }
                 let on_daemon_machine = runs_on_daemon_machine(&id);
                 let mut handle =
-                    cua_spaces::Space::attach(id, record.name.clone(), env, caps, bearer)
+                    cua_spaces::Space::attach(id, record.name.clone(), env, caps, token.headers())
                         .with_services(services);
                 if !on_daemon_machine {
                     // Presence would dial the QUIC datagram channel at the
@@ -3899,6 +4069,12 @@ mod require_fields_tests {
             "role_arn",
             "check",
             "agent",
+            "project_number",
+            "service_account",
+            "subscription_id",
+            "tenant_id",
+            "client_id",
+            "resource_group",
         ];
         assert!(missing_fields(&ours, "cloud_connect", &all).is_empty());
     }
@@ -4498,6 +4674,9 @@ impl Spaces {
                             region: text(&options.region),
                             tree: None,
                             relay: None,
+                            // Only a host create for another account sets these.
+                            create_new: false,
+                            public_image: false,
                         })
                         .await?;
                     if options.children == Some(true)
@@ -4637,7 +4816,8 @@ fn daemon_applied(
 }
 
 /// Deletes the Space a daemon made without `what` (never a reused one) and
-/// says the daemon is too old to enforce it.
+/// says the daemon is too old to enforce it. A Space it could not delete is
+/// still there with outbound network: the error says so, and why.
 async fn refuse_daemon_create(
     d: &DaemonClient,
     r: &dpb::CreateSpaceResponse,
@@ -4655,14 +4835,21 @@ async fn refuse_daemon_create(
                 .cancel_create_space(dpb::CancelCreateSpaceRequest { space: id.clone() })
                 .await;
         }
-        let _ = d
+        let r = d
             .spaces()
             .delete_space(dpb::DeleteSpaceRequest {
                 space: id.clone(),
                 keep_children: false,
             })
             .await;
-        format!(", so the Space it made ({id}) was deleted")
+        match r {
+            Err(e) if e.code() != tonic::Code::NotFound => format!(
+                ", and the Space it made ({id}) could not be deleted ({}): it may still be \
+                 running with outbound network, so delete it",
+                e.message()
+            ),
+            _ => format!(", so the Space it made ({id}) was deleted"),
+        }
     };
     let version = d
         .info()
@@ -5575,7 +5762,8 @@ impl Spaces {
         let host = self.host.clone();
         let backend = self.backend.clone();
         run(async move {
-            let (mut info, inner) = host.connect(&space).await?;
+            let token = Arc::<EnvToken>::default();
+            let (mut info, inner) = host.connect_with(&space, &token).await?;
             // Relay discovery has no OS fields. Use the handshake already
             // fetched by either topology, without registering the machine.
             if let Some((family, name, pretty_name)) = inner.reported_os() {
@@ -5583,11 +5771,17 @@ impl Spaces {
                 info.os_name = name.into();
                 info.os_pretty_name = pretty_name.into();
             }
+            let link = Arc::new(SpaceLink {
+                host: host.clone(),
+                id: info.id.clone(),
+                token,
+                handle: std::sync::RwLock::new(inner),
+            });
             Ok(Arc::new(Space {
                 host,
                 backend,
                 info,
-                inner,
+                link,
             }))
         })
         .await
@@ -5687,13 +5881,62 @@ pub struct Space {
     /// The sandbox API of the same runtime (checkpoints and forks).
     backend: Backend,
     info: SpaceInfo,
-    inner: cua_spaces::Space,
+    link: Arc<SpaceLink>,
+}
+
+/// A [`Space`]'s connection. The one through a daemon is made again when the
+/// daemon refuses its token: the Space was stopped and started since.
+struct SpaceLink {
+    host: Host,
+    id: String,
+    token: Arc<EnvToken>,
+    handle: std::sync::RwLock<cua_spaces::Space>,
+}
+
+impl SpaceLink {
+    fn handle(&self) -> cua_spaces::Space {
+        self.handle.read().unwrap().clone()
+    }
+}
+
+impl EnvAccess for SpaceLink {
+    fn token(&self) -> &EnvToken {
+        &self.token
+    }
+
+    fn ask(&self) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            let (_, handle) = self.host.connect_with(&self.id, &self.token).await?;
+            // Started again, but its cua-spacesd does not answer yet.
+            if !handle.has_spacesd() {
+                return Err(CuaError::SpacesdNotAvailable(format!(
+                    "{} is starting; try again in a few seconds",
+                    self.id
+                )));
+            }
+            *self.handle.write().unwrap() = handle;
+            Ok(())
+        })
+    }
 }
 
 impl Space {
-    /// Rust hosts: the `cua_spaces::Space` handle.
-    pub fn handle(&self) -> &cua_spaces::Space {
-        &self.inner
+    /// Rust hosts: the `cua_spaces::Space` handle, as connected now.
+    pub fn handle(&self) -> cua_spaces::Space {
+        self.link.handle()
+    }
+
+    /// Runs `call` on the current handle with `args`, again when the Space
+    /// was restarted since the last call ([`retrying`]).
+    async fn on<A, T, F, Fut>(&self, args: A, call: F) -> Result<T>
+    where
+        A: Clone + Send + Sync + 'static,
+        T: Send + 'static,
+        F: Fn(cua_spaces::Space, A) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        let link = self.link.clone();
+        run(async move { retrying(&*link, || call(link.handle(), args.clone())).await }).await
     }
 
     /// Runs a Space-scoped contract tool (`upload`, `send_file`, ...; see
@@ -5705,11 +5948,25 @@ impl Space {
         tool: &str,
         arguments: Value,
     ) -> cua_spaces::mcp::ToolOutcome {
-        let s = self.inner.clone();
-        let tool = tool.to_string();
-        run(async move { Ok(cua_spaces::mcp::call_on(&s, &tool, arguments).await) })
+        let call = |s, (tool, arguments): (String, Value)| async move {
+            let out = cua_spaces::mcp::call_on(&s, &tool, arguments).await;
+            // Refused by the daemon: an error here, so that `on` sees it.
+            let error = out.structured.as_ref().map(|v| &v["error"]);
+            match error.filter(|e| e["kind"] == "unauthenticated") {
+                Some(e) => Err(CuaError::Unauthenticated(
+                    e["message"].as_str().unwrap_or_default().into(),
+                )),
+                None => Ok(out),
+            }
+        };
+        self.on((tool.to_string(), arguments), call)
             .await
-            .unwrap_or_else(|e| cua_spaces::mcp::ToolOutcome::error_message("env", e.to_string()))
+            .unwrap_or_else(|e| match e {
+                CuaError::Unauthenticated(m) => {
+                    cua_spaces::mcp::ToolOutcome::error_message("unauthenticated", m)
+                }
+                e => cua_spaces::mcp::ToolOutcome::error_message("env", e.to_string()),
+            })
     }
 }
 
@@ -5814,30 +6071,31 @@ impl Space {
 
     /// Whether the spacesd supports `feature`.
     pub fn supports(&self, feature: String) -> bool {
-        self.inner.supports(&feature)
+        self.handle().supports(&feature)
     }
 
     /// `GetCapabilities` of the spacesd, as proto3 JSON.
     pub fn capabilities_json(&self) -> Result<String> {
-        Ok(serde_json::to_string(self.inner.capabilities())?)
+        Ok(serde_json::to_string(self.handle().capabilities())?)
     }
 
     /// The cua-spacesd client over the connection this Space authenticated.
     pub fn spacesd(&self) -> Result<Arc<super::spacesd::SpacesdClient>> {
-        let client = self.inner.spacesd()?.clone();
-        let s = self.inner.clone();
+        let client = self.handle().spacesd()?.clone();
+        let link = self.link.clone();
         let refresh: super::spacesd::WsHeaderRefresh = Arc::new(move || {
-            let s = s.clone();
+            let s = link.handle();
             Box::pin(async move { Ok(s.websocket_headers().await?) })
         });
-        let (host, space) = (self.host.clone(), self.inner.clone());
+        let (host, space) = (self.host.clone(), self.handle());
         let route: super::spacesd::RouteSource = Arc::new(move || {
             let (host, space) = (host.clone(), space.clone());
             Box::pin(async move { host.route(&space).await })
         });
         Ok(Arc::new(
             super::spacesd::SpacesdClient::new(client, vec![])
-                .at(self.inner.provider().as_str())
+                .at(self.handle().provider().as_str())
+                .with_access(self.link.clone())
                 .with_ws_refresh(refresh)
                 .with_route(route),
         ))
@@ -5848,7 +6106,7 @@ impl Space {
     /// `mesh relayed` or `cloud`; empty when the Space runs no cua-spacesd.
     /// In daemon mode it is the daemon's connection to the Space.
     pub async fn route(&self) -> Result<String> {
-        let (host, space) = (self.host.clone(), self.inner.clone());
+        let (host, space) = (self.host.clone(), self.handle());
         run(async move { host.route(&space).await }).await
     }
 
@@ -5857,7 +6115,7 @@ impl Space {
     /// `fallback_reason` when the mesh was wanted), or `local`, `direct`,
     /// `cloud`. In daemon mode it is the daemon's connection to the Space.
     pub async fn transport(&self) -> Result<SpaceTransport> {
-        let (host, space) = (self.host.clone(), self.inner.clone());
+        let (host, space) = (self.host.clone(), self.handle());
         run(async move { host.transport(&space).await }).await
     }
 
@@ -5876,8 +6134,7 @@ impl Space {
         port: u16,
         bind: Option<String>,
     ) -> Result<Arc<super::sandbox::PortForward>> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on((port, bind), |s, (port, bind)| async move {
             s.require(cua_spacesd_client::TUNNEL_FORWARD_FEATURE)?;
             let mut opts = cua_spacesd_client::ForwardOptions::new(port);
             if let Some(b) = bind.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
@@ -5895,8 +6152,7 @@ impl Space {
 
     /// Headers a media WebSocket to this Space needs besides its ticket.
     pub async fn websocket_headers(&self) -> Result<Vec<super::HttpHeader>> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on((), |s, ()| async move {
             Ok(s.websocket_headers()
                 .await?
                 .into_iter()
@@ -5910,27 +6166,32 @@ impl Space {
 
     /// Runs a shell command (`/bin/sh -c`, `cmd /C` on Windows).
     pub async fn bash(&self, command: String, timeout_ms: Option<u64>) -> Result<SpaceBashResult> {
-        let s = self.inner.clone();
-        run(async move {
-            let t = Duration::from_millis(timeout_ms.unwrap_or(60_000).clamp(1, 86_400_000));
-            let o = s.bash(&command, t).await?;
-            Ok(SpaceBashResult {
-                rendered: o.render(),
-                stdout: o.stdout,
-                stderr: o.stderr,
-                exit_code: o.exit_code,
-                signal: o.signal,
-                timed_out: o.timed_out,
-                error: o.error,
-            })
-        })
+        self.on(
+            (command, timeout_ms),
+            |s, (command, timeout_ms)| async move {
+                let t = Duration::from_millis(timeout_ms.unwrap_or(60_000).clamp(1, 86_400_000));
+                let o = s.bash(&command, t).await?;
+                Ok(SpaceBashResult {
+                    rendered: o.render(),
+                    stdout: o.stdout,
+                    stderr: o.stderr,
+                    exit_code: o.exit_code,
+                    signal: o.signal,
+                    timed_out: o.timed_out,
+                    error: o.error,
+                })
+            },
+        )
         .await
     }
 
     /// Writes bytes to a guest path (parents created, verified by SHA-256).
     pub async fn write(&self, path: String, content: Vec<u8>) -> Result<SpaceWriteReport> {
-        let s = self.inner.clone();
-        run(async move { via_json(&s.write(&path, content).await?) }).await
+        let content = bytes::Bytes::from(content);
+        self.on((path, content), |s, (path, content)| async move {
+            via_json(&s.write(&path, content).await?)
+        })
+        .await
     }
 
     // ---- keep running
@@ -5939,20 +6200,24 @@ impl Space {
     /// name): restarted by its policy when it ends or fails its health
     /// check, started when the Space boots, its output kept in a log file.
     pub async fn put_service(&self, def: SpaceServiceDef) -> Result<SpaceServiceInfo> {
-        let s = self.inner.clone();
-        run(async move { via_json(&s.put_service(&def.core()?).await?) }).await
+        self.on(def, |s, def| async move {
+            via_json(&s.put_service(&def.core()?).await?)
+        })
+        .await
     }
 
     /// This Space's services.
     pub async fn kept_services(&self) -> Result<Vec<SpaceServiceInfo>> {
-        let s = self.inner.clone();
-        run(async move { via_json(&s.kept_services().await?) }).await
+        self.on(
+            (),
+            |s, ()| async move { via_json(&s.kept_services().await?) },
+        )
+        .await
     }
 
     /// Starts a stopped service.
     pub async fn start_service(&self, name: String) -> Result<SpaceServiceInfo> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on(name, |s, name| async move {
             via_json(
                 &s.control_service(&name, cua_spaces::keep::ServiceControl::Start)
                     .await?,
@@ -5963,8 +6228,7 @@ impl Space {
 
     /// Stops a service and keeps it stopped (also across a reboot).
     pub async fn stop_service(&self, name: String) -> Result<SpaceServiceInfo> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on(name, |s, name| async move {
             via_json(
                 &s.control_service(&name, cua_spaces::keep::ServiceControl::Stop)
                     .await?,
@@ -5975,8 +6239,7 @@ impl Space {
 
     /// Restarts a service.
     pub async fn restart_service(&self, name: String) -> Result<SpaceServiceInfo> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on(name, |s, name| async move {
             via_json(
                 &s.control_service(&name, cua_spaces::keep::ServiceControl::Restart)
                     .await?,
@@ -5987,20 +6250,25 @@ impl Space {
 
     /// Stops a service and forgets it (its logs go too).
     pub async fn delete_service(&self, name: String) -> Result<()> {
-        let s = self.inner.clone();
-        run(async move { Ok(s.delete_service(&name).await?) }).await
+        self.on(
+            name,
+            |s, name| async move { Ok(s.delete_service(&name).await?) },
+        )
+        .await
     }
 
     /// The end of a service's log (`tail_bytes` `None`: 64 KiB).
     pub async fn service_logs(&self, name: String, tail_bytes: Option<u64>) -> Result<String> {
-        let s = self.inner.clone();
-        run(async move { Ok(s.service_logs(&name, tail_bytes.unwrap_or(0)).await?) }).await
+        self.on((name, tail_bytes), |s, (name, tail_bytes)| async move {
+            Ok(s.service_logs(&name, tail_bytes.unwrap_or(0)).await?)
+        })
+        .await
     }
 
     /// The Space user's home directory.
     pub async fn home(&self) -> Result<String> {
-        let s = self.inner.clone();
-        run(async move { Ok(s.home().await?) }).await
+        self.on((), |s, ()| async move { Ok(s.home().await?) })
+            .await
     }
 
     // ---- files
@@ -6012,8 +6280,7 @@ impl Space {
         local_path: String,
         dest: Option<String>,
     ) -> Result<SpaceTransferReport> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on((local_path, dest), |s, (local_path, dest)| async move {
             via_json(
                 &s.upload(std::path::Path::new(&local_path), dest.as_deref())
                     .await?,
@@ -6031,13 +6298,15 @@ impl Space {
         remote_path: String,
         dest_dir: String,
     ) -> Result<SpaceTransferReport> {
-        let s = self.inner.clone();
-        run(async move {
-            via_json(
-                &s.download(&remote_path, std::path::Path::new(&dest_dir))
-                    .await?,
-            )
-        })
+        self.on(
+            (remote_path, dest_dir),
+            |s, (remote_path, dest_dir)| async move {
+                via_json(
+                    &s.download(&remote_path, std::path::Path::new(&dest_dir))
+                        .await?,
+                )
+            },
+        )
         .await
     }
 
@@ -6048,32 +6317,36 @@ impl Space {
         local_path: String,
         options: SpaceSendFileOptions,
     ) -> Result<SpaceSendFileReport> {
-        let s = self.inner.clone();
-        run(async move {
-            use cua_spaces::files::{SendFileOptions, downloads_subdir};
-            let needs_home = options
-                .target_directory
-                .as_deref()
-                .is_some_and(|t| t.starts_with('/'));
-            let home = if needs_home {
-                s.home().await.ok()
-            } else {
-                None
-            };
-            let subdir = downloads_subdir(options.target_directory.as_deref(), home.as_deref())?;
-            let conflict = parse_conflict(options.conflict.as_deref())?;
-            via_json(
-                &s.send_file(
-                    std::path::Path::new(&local_path),
-                    SendFileOptions {
-                        subdir,
-                        respect_ignore_files: options.respect_ignore_files,
-                        conflict,
-                    },
+        self.on(
+            (local_path, options),
+            |s, (local_path, options)| async move {
+                use cua_spaces::files::{SendFileOptions, downloads_subdir};
+                let needs_home = options
+                    .target_directory
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with('/'));
+                let home = if needs_home {
+                    s.home().await.ok()
+                } else {
+                    None
+                };
+                let subdir =
+                    downloads_subdir(options.target_directory.as_deref(), home.as_deref())?;
+                let conflict = parse_conflict(options.conflict.as_deref())?;
+                via_json(
+                    &s.send_file(
+                        std::path::Path::new(&local_path),
+                        SendFileOptions {
+                            subdir,
+                            respect_ignore_files: options.respect_ignore_files,
+                            conflict,
+                            ..Default::default()
+                        },
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        })
+            },
+        )
         .await
     }
 
@@ -6083,13 +6356,12 @@ impl Space {
     /// the tool registry, then every declared service (reached over generic
     /// MCP; no spacesd needed).
     pub fn services(&self) -> Vec<String> {
-        self.inner.services()
+        self.handle().services()
     }
 
     /// Tools of the Space's MCP service (`driver`, the default).
     pub async fn list_tools(&self, service: Option<String>) -> Result<Vec<SpaceToolInfo>> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on(service, |s, service| async move {
             let (tools, _) = s.list_tools(service.as_deref()).await?;
             Ok(tools
                 .into_iter()
@@ -6113,9 +6385,8 @@ impl Space {
         &self,
         options: Option<crate::types::ScreenshotOptions>,
     ) -> Result<crate::types::Screenshot> {
-        let s = self.inner.clone();
         let request = super::spacesd::screenshot_request(options);
-        run(async move {
+        self.on(request, |s, request| async move {
             let shot = s.spacesd()?.screenshot(request).await?;
             Ok(super::spacesd::screenshot_reply(shot))
         })
@@ -6165,7 +6436,9 @@ impl Space {
                     let captured_at_ms = r
                         .captured_at
                         .map(|t| {
-                            (t.seconds.max(0) as u64) * 1000 + (t.nanos.max(0) as u64) / 1_000_000
+                            (t.seconds.max(0) as u64)
+                                .saturating_mul(1000)
+                                .saturating_add((t.nanos.max(0) as u64) / 1_000_000)
                         })
                         .unwrap_or(0);
                     crate::types::SpaceThumbnail {
@@ -6189,34 +6462,36 @@ impl Space {
         service: Option<String>,
         timeout_ms: Option<u64>,
     ) -> Result<SpaceToolResult> {
-        let s = self.inner.clone();
-        run(async move {
-            let args = match arguments_json.as_deref().map(str::trim) {
-                None | Some("") => serde_json::Map::new(),
-                Some(j) => match serde_json::from_str::<Value>(j)? {
-                    Value::Object(m) => m,
-                    _ => {
-                        return Err(CuaError::InvalidArgument(
-                            "arguments_json must be a JSON object".into(),
-                        ));
-                    }
-                },
-            };
-            let r = s
-                .call_tool(
-                    service.as_deref(),
-                    &tool,
-                    args,
-                    timeout_ms.map(Duration::from_millis),
-                )
-                .await?;
-            Ok(SpaceToolResult::with_meta(
-                r.content,
-                r.structured,
-                r.is_error,
-                r.meta,
-            ))
-        })
+        self.on(
+            (tool, arguments_json, service, timeout_ms),
+            |s, (tool, arguments_json, service, timeout_ms)| async move {
+                let args = match arguments_json.as_deref().map(str::trim) {
+                    None | Some("") => serde_json::Map::new(),
+                    Some(j) => match serde_json::from_str::<Value>(j)? {
+                        Value::Object(m) => m,
+                        _ => {
+                            return Err(CuaError::InvalidArgument(
+                                "arguments_json must be a JSON object".into(),
+                            ));
+                        }
+                    },
+                };
+                let r = s
+                    .call_tool(
+                        service.as_deref(),
+                        &tool,
+                        args,
+                        timeout_ms.map(Duration::from_millis),
+                    )
+                    .await?;
+                Ok(SpaceToolResult::with_meta(
+                    r.content,
+                    r.structured,
+                    r.is_error,
+                    r.meta,
+                ))
+            },
+        )
         .await
     }
 
@@ -6224,9 +6499,8 @@ impl Space {
 
     /// Streamable windows, optionally of one app.
     pub async fn windows(&self, app: Option<String>) -> Result<Vec<SpaceWindow>> {
-        let s = self.inner.clone();
         let host = self.host.clone();
-        run(async move {
+        self.on((host, app), |s, (host, app)| async move {
             let mut rows: Vec<SpaceWindow> = via_json(&s.windows(app.as_deref()).await?)?;
             // The windows other Spaces show here.
             let wanted = app.as_deref().map(str::to_lowercase);
@@ -6255,22 +6529,27 @@ impl Space {
         epoch: u64,
         max_dimension: u32,
     ) -> Result<Option<Vec<u8>>> {
-        let s = self.inner.clone();
-        run(async move { Ok(s.window_thumbnail(&window_id, epoch, max_dimension).await?) }).await
+        self.on(
+            (window_id, epoch, max_dimension),
+            |s, (window_id, epoch, max_dimension)| async move {
+                Ok(s.window_thumbnail(&window_id, epoch, max_dimension).await?)
+            },
+        )
+        .await
     }
 
     /// Processor, memory and storage use now (cheap: poll it at a low rate
     /// while a detail is visible).
     pub async fn usage(&self) -> Result<SpaceUsage> {
-        let s = self.inner.clone();
-        run(async move { via_json(&s.usage().await?) }).await
+        self.on((), |s, ()| async move { via_json(&s.usage().await?) })
+            .await
     }
 
     /// The Space's displays, primary first, with their resolution in
     /// physical pixels.
     pub async fn displays(&self) -> Result<Vec<SpaceDisplay>> {
-        let s = self.inner.clone();
-        run(async move { via_json(&s.displays().await?) }).await
+        self.on((), |s, ()| async move { via_json(&s.displays().await?) })
+            .await
     }
 
     /// The icon the guest desktop shows for a window's app (pass the
@@ -6305,8 +6584,7 @@ impl Space {
         &self,
         requests: Vec<SpaceAppIconRequest>,
     ) -> Result<Vec<Option<SpaceAppIcon>>> {
-        let s = self.inner.clone();
-        run(async move {
+        self.on(requests, |s, requests| async move {
             let requests: Vec<cua_spaces::IconRequest> = requests
                 .into_iter()
                 .map(|r| cua_spaces::IconRequest {
@@ -6327,56 +6605,60 @@ impl Space {
     /// Mints a media session (ticket + WebSocket URL) for another client
     /// to attach to.
     pub async fn open_stream(&self, options: SpaceStreamOptions) -> Result<SpaceStreamTicket> {
-        let s = self.inner.clone();
         let daemon = matches!(self.host, Host::Daemon(_));
         let host = self.host.clone();
-        let parent = self.inner.id().to_string();
-        run(async move {
-            // A window another Space shows here: the route is decided now.
-            // The viewer who may reach the origin connects straight to it
-            // (a ticket of the origin, scoped to that window); the others are
-            // served by the runtime that holds it.
-            if let Some(w) = options
-                .window_id
-                .as_deref()
-                .filter(|w| cua_spaces::stream_registry::entry_of_window_id(w).is_some())
-            {
-                return host.open_entry_stream(w, &parent, &options).await;
-            }
-            let target = stream_target(&s, &options).await?;
-            let t = s.open_stream(target, stream_options(&options)?).await?;
-            Ok(SpaceStreamTicket {
-                space: t.space,
-                media_session_id: t.media_session_id,
-                ws_url: t.ws_url,
-                ticket: t.ticket,
-                ticket_expires_at: t.ticket_expires_at,
-                codec: t.codec,
-                wire_version: t.wire_version,
-                width: t.frame_size[0],
-                height: t.frame_size[1],
-                needs_headers: t.needs_gateway_headers || daemon,
-            })
-        })
+        let parent = self.info.id.clone();
+        self.on(
+            (host, parent, options),
+            move |s, (host, parent, options)| async move {
+                // A window another Space shows here: the route is decided now.
+                // The viewer who may reach the origin connects straight to it
+                // (a ticket of the origin, scoped to that window); the others are
+                // served by the runtime that holds it.
+                if let Some(w) = options
+                    .window_id
+                    .as_deref()
+                    .filter(|w| cua_spaces::stream_registry::entry_of_window_id(w).is_some())
+                {
+                    return host.open_entry_stream(w, &parent, &options).await;
+                }
+                let target = stream_target(&s, &options).await?;
+                let t = s.open_stream(target, stream_options(&options)?).await?;
+                Ok(SpaceStreamTicket {
+                    space: t.space,
+                    media_session_id: t.media_session_id,
+                    ws_url: t.ws_url,
+                    ticket: t.ticket,
+                    ticket_expires_at: t.ticket_expires_at,
+                    codec: t.codec,
+                    wire_version: t.wire_version,
+                    width: t.frame_size[0],
+                    height: t.frame_size[1],
+                    needs_headers: t.needs_gateway_headers || daemon,
+                })
+            },
+        )
         .await
     }
 
     /// Closes a media session opened with [`Space::open_stream`].
     pub async fn close_stream(&self, media_session_id: String) -> Result<()> {
-        let s = self.inner.clone();
         let host = self.host.clone();
-        run(async move {
-            // A window another Space shows here was minted by that Space.
-            if let Some(origin) = take_origin_session(&media_session_id) {
-                // A viewer with no handle on the origin was served through the
-                // daemon's bridge: that session ends with its socket.
-                return match host.connect(&origin).await {
-                    Ok((_, handle)) => Ok(handle.close_stream(&media_session_id).await?),
-                    Err(_) => Ok(()),
-                };
-            }
-            Ok(s.close_stream(&media_session_id).await?)
-        })
+        self.on(
+            (host, media_session_id),
+            |s, (host, media_session_id)| async move {
+                // A window another Space shows here was minted by that Space.
+                if let Some(origin) = take_origin_session(&media_session_id) {
+                    // A viewer with no handle on the origin was served through the
+                    // daemon's bridge: that session ends with its socket.
+                    return match host.connect(&origin).await {
+                        Ok((_, handle)) => Ok(handle.close_stream(&media_session_id).await?),
+                        Err(_) => Ok(()),
+                    };
+                }
+                Ok(s.close_stream(&media_session_id).await?)
+            },
+        )
         .await
     }
 
@@ -6392,7 +6674,7 @@ impl Space {
         frames: Arc<dyn FrameSink>,
         audio: Option<Arc<dyn AudioSink>>,
     ) -> Result<Arc<super::MediaSession>> {
-        let s = self.inner.clone();
+        let s = self.handle();
         let host = self.host.clone();
         let own = s.id().to_string();
         let ticket_space = ticket.space.clone();
@@ -6428,41 +6710,43 @@ impl Space {
         frames: Arc<dyn FrameSink>,
         audio: Option<Arc<dyn AudioSink>>,
     ) -> Result<Arc<SpaceStreamSession>> {
-        let s = self.inner.clone();
         let host = self.host.clone();
-        run(async move {
-            // A window another Space shows here streams from its origin.
-            let (s, options) = match options
-                .window_id
-                .as_deref()
-                .filter(|w| cua_spaces::stream_registry::entry_of_window_id(w).is_some())
-            {
-                Some(w) => {
-                    let (origin, window) = host.entry_origin(w).await?;
-                    let (_, handle) = host.connect(&origin).await?;
-                    (
-                        handle,
-                        SpaceStreamOptions {
-                            window_id: Some(window),
-                            ..options
-                        },
-                    )
-                }
-                None => (s, options),
-            };
-            let target = stream_target(&s, &options).await?;
-            let frames: Arc<dyn cua_spaces::stream::FrameSink> = Arc::new(FrameAdapter(frames));
-            let audio =
-                audio.map(|a| Arc::new(AudioAdapter(a)) as Arc<dyn cua_spaces::stream::AudioSink>);
-            let session = s
-                .stream_session(target, stream_options(&options)?, frames, audio)
-                .await?;
-            Ok(Arc::new(SpaceStreamSession {
-                media_session_id: session.media_session_id().to_string(),
-                codec: session.codec().to_string(),
-                inner: tokio::sync::Mutex::new(Some(session)),
-            }))
-        })
+        self.on(
+            (host, options, frames, audio),
+            |s, (host, options, frames, audio)| async move {
+                // A window another Space shows here streams from its origin.
+                let (s, options) = match options
+                    .window_id
+                    .as_deref()
+                    .filter(|w| cua_spaces::stream_registry::entry_of_window_id(w).is_some())
+                {
+                    Some(w) => {
+                        let (origin, window) = host.entry_origin(w).await?;
+                        let (_, handle) = host.connect(&origin).await?;
+                        (
+                            handle,
+                            SpaceStreamOptions {
+                                window_id: Some(window),
+                                ..options
+                            },
+                        )
+                    }
+                    None => (s, options),
+                };
+                let target = stream_target(&s, &options).await?;
+                let frames: Arc<dyn cua_spaces::stream::FrameSink> = Arc::new(FrameAdapter(frames));
+                let audio = audio
+                    .map(|a| Arc::new(AudioAdapter(a)) as Arc<dyn cua_spaces::stream::AudioSink>);
+                let session = s
+                    .stream_session(target, stream_options(&options)?, frames, audio)
+                    .await?;
+                Ok(Arc::new(SpaceStreamSession {
+                    media_session_id: session.media_session_id().to_string(),
+                    codec: session.codec().to_string(),
+                    inner: tokio::sync::Mutex::new(Some(session)),
+                }))
+            },
+        )
         .await
     }
 
@@ -6491,54 +6775,57 @@ impl Space {
         identity: PresenceIdentity,
         timeout_ms: Option<u64>,
     ) -> Result<Arc<SpacePresence>> {
-        let s = self.inner.clone();
         let host = self.host.clone();
         let started = std::time::Instant::now();
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000));
-        let r = run(async move {
-            let who = cua_spaces::presence::Identity {
-                id: identity.id,
-                display_name: identity.display_name,
-                color: identity.color,
-                agent: identity.agent,
-            };
-            let entry = window_id
-                .as_deref()
-                .filter(|w| cua_spaces::stream_registry::entry_of_window_id(w).is_some());
-            if let Some(w) = entry {
-                let route = host.entry_route(w).await?;
-                // Only a direct attach has a second channel; a proxied
-                // stream is the parent's own.
-                if route.direct {
-                    let (_, origin) = host.connect(&route.origin_space).await?;
-                    let primary = origin.join_presence(who.clone(), timeout).await?;
-                    let secondary = s.join_presence(who, timeout).await?;
-                    let dual = cua_spaces::presence::DualPresence::new(primary, secondary);
-                    let peak = dual.roster().len() as u64;
-                    return Ok(Arc::new(SpacePresence {
-                        sender: PresenceSender::Fanout(dual.sender()),
-                        datagrams: dual.uses_datagrams(),
-                        view_seed: dual.view(),
-                        inner: Arc::new(tokio::sync::Mutex::new(Some(PresenceChannels::Dual(
-                            Box::new(dual),
+        let r = self
+            .on(
+                (host, window_id, identity),
+                move |s, (host, window_id, identity)| async move {
+                    let who = cua_spaces::presence::Identity {
+                        id: identity.id,
+                        display_name: identity.display_name,
+                        color: identity.color,
+                        agent: identity.agent,
+                    };
+                    let entry = window_id
+                        .as_deref()
+                        .filter(|w| cua_spaces::stream_registry::entry_of_window_id(w).is_some());
+                    if let Some(w) = entry {
+                        let route = host.entry_route(w).await?;
+                        // Only a direct attach has a second channel; a proxied
+                        // stream is the parent's own.
+                        if route.direct {
+                            let (_, origin) = host.connect(&route.origin_space).await?;
+                            let primary = origin.join_presence(who.clone(), timeout).await?;
+                            let secondary = s.join_presence(who, timeout).await?;
+                            let dual = cua_spaces::presence::DualPresence::new(primary, secondary);
+                            let peak = dual.roster().len() as u64;
+                            return Ok(Arc::new(SpacePresence {
+                                sender: PresenceSender::Fanout(dual.sender()),
+                                datagrams: dual.uses_datagrams(),
+                                view_seed: dual.view(),
+                                inner: Arc::new(tokio::sync::Mutex::new(Some(
+                                    PresenceChannels::Dual(Box::new(dual)),
+                                ))),
+                                stats: PresenceStats::new(peak),
+                            }));
+                        }
+                    }
+                    let session = s.join_presence(who, timeout).await?;
+                    let peak = session.roster().len() as u64;
+                    Ok(Arc::new(SpacePresence {
+                        sender: PresenceSender::Single(session.sender()),
+                        datagrams: session.uses_datagrams(),
+                        view_seed: session.view(),
+                        inner: Arc::new(tokio::sync::Mutex::new(Some(PresenceChannels::Single(
+                            Box::new(session),
                         )))),
                         stats: PresenceStats::new(peak),
-                    }));
-                }
-            }
-            let session = s.join_presence(who, timeout).await?;
-            let peak = session.roster().len() as u64;
-            Ok(Arc::new(SpacePresence {
-                sender: PresenceSender::Single(session.sender()),
-                datagrams: session.uses_datagrams(),
-                view_seed: session.view(),
-                inner: Arc::new(tokio::sync::Mutex::new(Some(PresenceChannels::Single(
-                    Box::new(session),
-                )))),
-                stats: PresenceStats::new(peak),
-            }))
-        })
-        .await;
+                    }))
+                },
+            )
+            .await;
         if r.is_err() {
             // A join that failed: counted as a session with nobody in it.
             cua_telemetry::capture(cua_telemetry::events::presence_session(
@@ -6556,8 +6843,10 @@ impl Space {
     /// leaves it unchanged.
     #[uniffi::method(default(cursor_probe = None))]
     pub async fn set_presence_settings(&self, cursor_probe: Option<bool>) -> Result<()> {
-        let s = self.inner.clone();
-        run(async move { Ok(s.set_presence_settings(cursor_probe).await?) }).await
+        self.on(cursor_probe, |s, cursor_probe| async move {
+            Ok(s.set_presence_settings(cursor_probe).await?)
+        })
+        .await
     }
 
     // ---- teleport (host effects: run where the Spaces runtime lives)
@@ -7655,9 +7944,35 @@ mod tests {
     }
 
     #[test]
-    fn rfc3339_matches_known_instants() {
-        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_758_300_000);
-        assert_eq!(humantime_rfc3339(at), "2025-09-19T16:40:00Z");
+    fn a_time_no_calendar_holds_is_left_out() {
+        let added = |seconds, nanos| {
+            SpaceInfo::from(dpb::Space {
+                added_at: Some(pbjson_types::Timestamp { seconds, nanos }),
+                ..Default::default()
+            })
+            .added_at
+        };
+        assert_eq!(
+            added(1_758_300_000, 0).as_deref(),
+            Some("2025-09-19T16:40:00Z")
+        );
+        assert_eq!(added(i64::MAX, i32::MAX), None);
+        let checkpoint = crate::CheckpointSummary::from(dpb::Checkpoint {
+            created_at: Some(pbjson_types::Timestamp {
+                seconds: i64::MAX,
+                nanos: 0,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(checkpoint.created_at, "");
+        let file = crate::FileEntry::from(cua_spacesd_client::pb::EntryInfo {
+            modified_at: Some(pbjson_types::Timestamp {
+                seconds: i64::MAX,
+                nanos: 0,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(file.modified_ms, Some(i64::MAX));
     }
 }
 

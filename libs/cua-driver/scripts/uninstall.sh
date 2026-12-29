@@ -962,8 +962,8 @@ uninstall_driver() {
     # --- Agent skill symlinks ---
     # Only remove when the link is a symlink — never clobber a real
     # directory (a dev user with a hand-managed skills dir is safe).
-    # We don't check the target here because older
-    # releases' `cua-driver skills install` wrote platform-dependent targets (the local copy under $HOME_DIR/
+    # We don't check the target here because `cua-driver skills install`
+    # writes platform-dependent targets (the local copy under $HOME_DIR/
     # skills/cua-driver-rs/). The [[ -L ]] check is the load-bearing
     # safety bar.
     if [[ "$RUST_INSTALL_PRESENT" == "1" ]]; then

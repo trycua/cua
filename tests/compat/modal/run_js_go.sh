@@ -5,8 +5,11 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/cua-modal-sdks.XXXXXX")"
 which=("$@"); [ ${#which[@]} -eq 0 ] && which=(js go)
+for sdk in "${which[@]}"; do
+    case "$sdk" in js|go) ;; *) echo "unknown SDK $sdk (js or go)" >&2; exit 2 ;; esac
+done
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/cua-modal-sdks.XXXXXX")"
 (cd "$REPO/libs/cua" && cargo build --locked -q -p cua-compat --features testing --example mock_gateway)
 GW="$REPO/libs/cua/target/debug/examples/mock_gateway"
 

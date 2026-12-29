@@ -31,5 +31,6 @@ grep -q "Clients export" "$WORK/gateway.out" || { cat "$WORK/gateway.log"; exit 
 DIRECT="$BENCH"
 for i in "${!SERVE[@]}"; do case "${SERVE[$i]}" in --on|--kind|--image|--cpus|--memory-mb) DIRECT="$DIRECT ${SERVE[$i]} ${SERVE[$((i+1))]}";; esac; done
 PY="${PERF_PYTHON:-python3}"
-exec "$PY" "$ROOT/e2b/perf/overhead.py" --direct "$DIRECT" --env "$WORK/env.json" \
+# Not `exec`: the EXIT trap has to stop the gateway.
+"$PY" "$ROOT/e2b/perf/overhead.py" --direct "$DIRECT" --env "$WORK/env.json" \
   --n "${PERF_N:-100}" --mib "${PERF_MIB:-64}" --rounds "${PERF_ROUNDS:-3}" "${MODE[@]}"

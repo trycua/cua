@@ -118,7 +118,7 @@ import type {
 } from "../ops/thread";
 import type { PresenceCursorWire, PresenceJoinInfo, PresenceParticipantWire } from "../ops/presence";
 import type { StartupState } from "../ops/startup";
-import type { StreamTicket } from "../ops/stream";
+import type { PasteClipboardResult, StreamTicket } from "../ops/stream";
 import type {
   AgentMenuPrefs,
   AppTarget,
@@ -1753,6 +1753,7 @@ export const OP_SHAPES: Record<OpName, Schema> = {
   "spaces.setSettings": nullable(SpacesSettingsShape),
   "spaces.resolveDefault": nullable(DefaultSpaceShape),
   "spaces.openStream": obj<StreamTicket>()({ wsUrl: str, expiresAt: nullable(str) }),
+  "spaces.pasteClipboard": obj<PasteClipboardResult>()({ sent: bool }),
   "nudges.pending": list(obj<RiskyRequest>()({ id: str, agent: str, action: str, atMs: num, expiresMs: num })),
   "agents.recentThreads": list(RecentThreadShape),
   "agents.computerSignIn": obj<ComputerSignInState>()({

@@ -20,212 +20,161 @@ fn run_policy(home: &Path, args: &[&str]) -> Output {
         .expect("run cua-driver policy")
 }
 
+fn write(dir: &Path, name: &str, contents: &str) -> String {
+    let path = dir.join(name);
+    fs::write(&path, contents).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn stdout(output: Output) -> String {
+    String::from_utf8(output.stdout).unwrap()
+}
+
 #[test]
-fn policy_check_validates_yaml_and_rejects_invalid_or_missing_files() {
+fn policy_check_validates_a_file_and_rejects_invalid_or_missing_ones() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let valid_path = dir.path().join("policy.yaml");
-    fs::write(
-        &valid_path,
+    let valid = write(
+        dir.path(),
+        "policy.yaml",
         r#"
 allow:
-  tools: [browser_navigate, hotkey]
+  tools: [type_text, press_key]
+ask: [launch_app]
 deny:
-  tools: [shell_execute]
+  tools: [clipboard_read]
   rules:
-    - tool: browser_navigate
-      reason: "local file URLs are blocked"
+    - tool: type_text
       constraints:
-        url: { pattern: "^file://" }
+        text: { pattern: "sudo" }
 "#,
-    )
-    .unwrap();
-
-    let ok = run_policy(
-        dir.path(),
-        &["policy", "check", valid_path.to_str().unwrap()],
     );
-    assert_eq!(ok.status.code(), Some(0), "{:?}", ok);
-    let stdout = String::from_utf8(ok.stdout).unwrap();
-    assert!(stdout.contains("VALID yaml policy"), "{stdout}");
-    assert!(stdout.contains("allow: 2 tools, 0 rules"), "{stdout}");
-    assert!(stdout.contains("deny:  1 tools, 1 rules"), "{stdout}");
 
-    let ok_json = run_policy(
-        dir.path(),
-        &["policy", "check", valid_path.to_str().unwrap(), "--json"],
-    );
+    let ok = run_policy(dir.path(), &["policy", "check", &valid]);
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    let text = stdout(ok);
+    for line in [
+        "VALID user policy (sha256: ",
+        "  allow: 2 tools, 0 rules\n",
+        "  ask:   1 tools, 0 rules\n",
+        "  deny:  1 tools, 1 rules\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+
+    let ok_json = run_policy(dir.path(), &["policy", "check", &valid, "--json"]);
     assert_eq!(ok_json.status.code(), Some(0));
     let parsed: serde_json::Value = serde_json::from_slice(&ok_json.stdout).unwrap();
     assert_eq!(parsed["status"], "valid");
-    assert_eq!(parsed["layers"][0]["format"], "yaml");
-    assert_eq!(parsed["layers"][0]["allow_tools"], 2);
-    assert_eq!(parsed["layers"][0]["deny_tools"], 1);
-    assert_eq!(parsed["layers"][0]["deny_rules"], 1);
+    let layer = &parsed["layers"][0];
+    assert_eq!(layer["layer"], "user");
+    assert_eq!(layer["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(layer["deny"], serde_json::json!({ "tools": 1, "rules": 1 }));
 
-    // Invalid YAML (empty constraints on a deny rule) exits 1 with clear error.
-    let invalid_path = dir.path().join("invalid.yaml");
-    fs::write(
-        &invalid_path,
-        r#"
-allow:
-  tools: [browser_navigate]
-deny:
-  rules:
-    - tool: browser_navigate
-"#,
-    )
-    .unwrap();
-    let bad = run_policy(
+    let empty_constraint = write(
         dir.path(),
-        &["policy", "check", invalid_path.to_str().unwrap()],
+        "invalid.yaml",
+        "allow: [type_text]\ndeny:\n  rules:\n    - tool: type_text\n      constraints: { text: {} }\n",
     );
-    assert_eq!(bad.status.code(), Some(1));
-    let stderr = String::from_utf8(bad.stderr).unwrap();
-    assert!(
-        stderr.contains("must define at least one constraint"),
-        "{stderr}"
-    );
-
-    // Missing file exits 1 with clear error.
+    let rego = write(dir.path(), "policy.rego", "package cua.policy\n");
     let missing = dir.path().join("does-not-exist.yaml");
-    let missing_out = run_policy(dir.path(), &["policy", "check", missing.to_str().unwrap()]);
-    assert_eq!(missing_out.status.code(), Some(1));
-    let missing_stderr = String::from_utf8(missing_out.stderr).unwrap();
-    assert!(
-        missing_stderr.contains("does not exist"),
-        "{missing_stderr}"
-    );
+    for (path, reason) in [
+        (
+            empty_constraint.as_str(),
+            "invalid policy rule or constraint",
+        ),
+        (rego.as_str(), "expected a YAML or JSON policy file"),
+        (missing.to_str().unwrap(), "does not exist"),
+    ] {
+        let bad = run_policy(dir.path(), &["policy", "check", path]);
+        assert_eq!(bad.status.code(), Some(1), "{path}");
+        let stderr = String::from_utf8(bad.stderr).unwrap();
+        assert!(stderr.contains(reason), "{reason}: {stderr}");
+    }
 }
 
 #[test]
 fn policy_check_evaluates_deny_rules_and_managed_intersection() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let managed = dir.path().join("managed.yaml");
-    let user = dir.path().join("user.yaml");
-
-    fs::write(
-        &managed,
-        r#"
-allow:
-  tools: [browser_navigate, hotkey, launch_app]
-deny:
-  rules:
-    - tool: browser_navigate
-      reason: "local file URLs are blocked by managed policy"
-      constraints:
-        url: { pattern: "^file://" }
-"#,
-    )
-    .unwrap();
-
-    fs::write(
-        &user,
-        r#"
-allow:
-  tools: [browser_navigate, hotkey]
-deny:
-  rules:
-    - tool: hotkey
-      reason: "quit shortcut is disabled"
-      constraints:
-        keys:
-          allowed:
-            - [cmd, q]
-"#,
-    )
-    .unwrap();
-
-    // Allowed navigation passes both layers (exit 0).
-    let allow = run_policy(
+    let managed = write(
         dir.path(),
-        &[
-            "policy",
-            "check",
-            user.to_str().unwrap(),
-            "--managed",
-            managed.to_str().unwrap(),
-            "--tool",
-            "browser_navigate",
-            "--args",
-            r#"{"url":"https://docs.cua.ai"}"#,
-        ],
+        "managed.yaml",
+        r#"
+allow: [type_text, press_key, launch_app]
+deny:
+  rules:
+    - tool: type_text
+      constraints:
+        text: { pattern: "sudo" }
+"#,
     );
+    let user = write(
+        dir.path(),
+        "user.yaml",
+        r#"
+allow: [type_text, press_key]
+ask: [launch_app]
+deny:
+  rules:
+    - tool: press_key
+      constraints:
+        key: { allowed: [delete] }
+"#,
+    );
+    let check = |managed: Option<&str>, tool: &str, args: &str, json: bool| {
+        let mut argv = vec!["policy", "check", &user, "--tool", tool, "--args", args];
+        if let Some(managed) = managed {
+            argv.extend(["--managed", managed]);
+        }
+        if json {
+            argv.push("--json");
+        }
+        run_policy(dir.path(), &argv)
+    };
+
+    let allow = check(Some(&managed), "type_text", r#"{"text":"hello"}"#, false);
     assert_eq!(allow.status.code(), Some(0));
-    let allow_stdout = String::from_utf8(allow.stdout).unwrap();
-    assert!(allow_stdout.starts_with("ALLOW\n"), "{allow_stdout}");
-    assert!(allow_stdout.contains("managed: ALLOW"), "{allow_stdout}");
-    assert!(allow_stdout.contains("user:    ALLOW"), "{allow_stdout}");
+    assert_eq!(stdout(allow), "ALLOW\n  managed: ALLOW\n  user:    ALLOW\n");
 
-    // Managed deny rule blocks file:// even though user allows browser_navigate (exit 1).
-    let managed_deny = run_policy(
-        dir.path(),
-        &[
-            "policy",
-            "check",
-            user.to_str().unwrap(),
-            "--managed",
-            managed.to_str().unwrap(),
-            "--tool",
-            "browser_navigate",
-            "--args",
-            r#"{"url":"file:///etc/passwd"}"#,
-            "--json",
-        ],
-    );
-    assert_eq!(managed_deny.status.code(), Some(1));
-    let report: serde_json::Value = serde_json::from_slice(&managed_deny.stdout).unwrap();
-    assert_eq!(report["allowed"], false);
-    assert_eq!(report["decision"]["outcome"], "deny");
-    assert!(report["decision"]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("managed policy: local file URLs are blocked by managed policy"));
-    assert_eq!(report["layer_results"][0]["layer"], "managed");
-    assert_eq!(report["layer_results"][0]["allowed"], false);
-    assert_eq!(report["layer_results"][1]["layer"], "user");
-    assert_eq!(report["layer_results"][1]["allowed"], true);
-
-    // User deny rule blocks ["cmd", "q"] while allowing ["cmd", "c"].
-    let user_deny = run_policy(
-        dir.path(),
-        &[
-            "policy",
-            "check",
-            user.to_str().unwrap(),
-            "--tool",
-            "hotkey",
-            "--args",
-            r#"{"keys":["cmd","q"]}"#,
-        ],
-    );
-    assert_eq!(user_deny.status.code(), Some(1));
-    let deny_stdout = String::from_utf8(user_deny.stdout).unwrap();
-    assert_eq!(deny_stdout.trim(), "DENY: quit shortcut is disabled");
-
-    let user_allow = run_policy(
-        dir.path(),
-        &[
-            "policy",
-            "check",
-            user.to_str().unwrap(),
-            "--tool",
-            "hotkey",
-            "--args",
-            r#"{"keys":["cmd","c"]}"#,
-        ],
-    );
-    assert_eq!(user_allow.status.code(), Some(0));
+    // The managed deny rule wins although the user policy allows the tool.
+    let denied = check(Some(&managed), "type_text", r#"{"text":"sudo ls"}"#, true);
+    assert_eq!(denied.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+    let reason = "Permission denied: tool 'type_text' denied by policy";
     assert_eq!(
-        String::from_utf8(user_allow.stdout).unwrap().trim(),
-        "ALLOW"
+        report,
+        serde_json::json!({
+            "tool": "type_text",
+            "allowed": false,
+            "decision": { "outcome": "deny", "reason": reason },
+            "layer_results": [
+                { "layer": "managed", "decision": { "outcome": "deny", "reason": reason } },
+                { "layer": "user", "decision": { "outcome": "allow" } },
+            ],
+        })
     );
+
+    for (tool, args, code, expected) in [
+        ("press_key", r#"{"key":"return"}"#, 0, "ALLOW\n"),
+        (
+            "press_key",
+            r#"{"key":"delete"}"#,
+            1,
+            "DENY: Permission denied: tool 'press_key' denied by policy\n",
+        ),
+        // A call that needs approval is not an allowed call.
+        ("launch_app", r#"{"name":"Safari"}"#, 1, "ASK\n"),
+    ] {
+        let output = check(None, tool, args, false);
+        assert_eq!(output.status.code(), Some(code), "{tool} {args}");
+        assert_eq!(stdout(output), expected, "{tool} {args}");
+    }
 }
 
 #[test]
 fn policy_check_usage_errors_exit_64() {
     let dir = tempfile::tempdir().expect("temp dir");
     let policy = dir.path().join("policy.yaml");
-    fs::write(&policy, "allow:\n  tools: [wait]\n").unwrap();
+    fs::write(&policy, "allow:\n  tools: [click]\n").unwrap();
 
     for argv in [
         &["policy"][..],
@@ -237,7 +186,7 @@ fn policy_check_usage_errors_exit_64() {
             "check",
             policy.to_str().unwrap(),
             "--tool",
-            "wait",
+            "click",
             "--args",
             "not-json",
         ][..],
@@ -246,7 +195,7 @@ fn policy_check_usage_errors_exit_64() {
             "check",
             policy.to_str().unwrap(),
             "--tool",
-            "wait",
+            "click",
             "--args",
             "[1,2]",
         ][..],

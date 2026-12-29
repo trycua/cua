@@ -13,10 +13,8 @@
 //! layer-shell prompts are not yet enumerated and are therefore not detected by
 //! this guard.
 
-use cua_driver_core::security_prompt::{
-    self, LinuxProcessIdentity, PromptTarget, SecurityPromptGuardTool,
-};
-use serde_json::Value;
+use cua_driver_core::command::Target;
+use cua_driver_core::security_prompt::{self, LinuxProcessIdentity};
 
 use crate::x11::WindowInfo;
 
@@ -78,25 +76,10 @@ fn prompt_owner_for_window(win: &WindowInfo) -> Option<String> {
     prompt_owner_for(win.pid, Some(win.app_name.as_str()))
 }
 
-fn targeted_window_ids(args: &Value) -> Vec<u64> {
-    let mut ids = Vec::new();
-    if let Some(wid) = args.get("window_id").and_then(Value::as_u64) {
-        ids.push(wid);
-    }
-    if let Some(drags) = args.get("drags").and_then(Value::as_array) {
-        for drag in drags {
-            if let Some(wid) = drag.get("window_id").and_then(Value::as_u64) {
-                ids.push(wid);
-            }
-        }
-    }
-    ids
-}
-
 /// Every input is refused while a prompt is visible on screen: that stops
 /// keyboard grabs, overlapping prompts, and pid- or window-scoped bypasses. So
 /// is a call that names an off-screen prompt window.
-fn owner_among(args: &Value, windows: anyhow::Result<Vec<WindowInfo>>) -> Option<String> {
+fn owner_among(target: &Target, windows: anyhow::Result<Vec<WindowInfo>>) -> Option<String> {
     let windows = match windows {
         Ok(windows) => windows,
         Err(error) => {
@@ -104,22 +87,24 @@ fn owner_among(args: &Value, windows: anyhow::Result<Vec<WindowInfo>>) -> Option
             return Some(ENUMERATION_UNAVAILABLE_OWNER.to_owned());
         }
     };
-    let targets = targeted_window_ids(args);
     let on_screen = windows.iter().filter(|window| window.is_on_screen);
     let targeted = windows
         .iter()
-        .filter(|window| targets.contains(&window.xid));
+        .filter(|window| target.addresses_window(window.xid));
     on_screen.chain(targeted).find_map(prompt_owner_for_window)
 }
 
-pub(crate) fn guard<T: PromptTarget>(tool: T) -> SecurityPromptGuardTool<T> {
-    SecurityPromptGuardTool::new(
-        tool,
-        |pid| prompt_owner_for(Some(pid), None),
-        |args| owner_among(args, crate::wayland::list_windows_checked(None)),
-    )
+pub(crate) fn check(target: &Target) -> Result<(), cua_driver_core::os::Refusal> {
+    let owner = target
+        .pid
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(|p| prompt_owner_for(Some(p), None))
+        .or_else(|| owner_among(target, crate::wayland::list_windows_checked(None)));
+    if let Some(owner) = owner {
+        return Err(security_prompt::refusal(&owner));
+    }
+    Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,7 +147,7 @@ mod tests {
             sample_window(42, "kitty", 0, 0, true),
             sample_window(43, "io.elementary.desktop.appcenter", 100, 100, true),
         ];
-        assert!(owner_among(&args, Ok(windows)).is_none());
+        assert!(owner_among(&Target::from_args(&args), Ok(windows)).is_none());
     }
 
     #[test]
@@ -172,13 +157,16 @@ mod tests {
             sample_window(42, "kitty", 0, 0, true),
             sample_window(77, "polkit-gnome-authentication-agent-1", 500, 300, false),
         ];
-        assert!(owner_among(&args, Ok(windows)).is_none());
+        assert!(owner_among(&Target::from_args(&args), Ok(windows)).is_none());
     }
 
     #[test]
     fn fails_closed_when_window_enumeration_errors() {
         let args = json!({"pid": 1234, "window_id": 9, "x": 10, "y": 10});
-        let refused = owner_among(&args, Err(anyhow::anyhow!("ipc timeout")));
+        let refused = owner_among(
+            &Target::from_args(&args),
+            Err(anyhow::anyhow!("ipc timeout")),
+        );
         assert_eq!(refused.as_deref(), Some(ENUMERATION_UNAVAILABLE_OWNER));
     }
 
@@ -189,7 +177,7 @@ mod tests {
             sample_window(42, "kitty", 0, 0, true),
             sample_window(77, "polkit-gnome-authentication-agent-1", 500, 300, true),
         ];
-        let refused = owner_among(&args, Ok(windows));
+        let refused = owner_among(&Target::from_args(&args), Ok(windows));
         assert_eq!(
             refused.as_deref(),
             Some("polkit-gnome-authentication-agent-1")
@@ -200,7 +188,7 @@ mod tests {
     fn refuses_desktop_input_when_prompt_is_on_screen_elsewhere() {
         let win = sample_window(55, "pinentry-qt", -1850, 50, true);
         let args = json!({"scope": "desktop", "x": 120, "y": 100});
-        let refused = owner_among(&args, Ok(vec![win]));
+        let refused = owner_among(&Target::from_args(&args), Ok(vec![win]));
         assert_eq!(refused.as_deref(), Some("pinentry-qt"));
     }
 
@@ -208,7 +196,7 @@ mod tests {
     fn refuses_window_id_targeting_offscreen_prompt() {
         let win = sample_window(88, "polkit-kde-authentication-agent-1", 0, 0, false);
         let args = json!({"window_id": 88, "text": "secret"});
-        let refused = owner_among(&args, Ok(vec![win]));
+        let refused = owner_among(&Target::from_args(&args), Ok(vec![win]));
         assert_eq!(
             refused.as_deref(),
             Some("polkit-kde-authentication-agent-1")
@@ -228,7 +216,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            owner_among(&targeting_prompt, Ok(windows.clone())).as_deref(),
+            owner_among(&Target::from_args(&targeting_prompt), Ok(windows.clone())).as_deref(),
             Some("polkit-kde-authentication-agent-1")
         );
 
@@ -238,6 +226,6 @@ mod tests {
                 {"session": "b", "window_id": 42, "from_x": 3, "from_y": 3, "to_x": 4, "to_y": 4},
             ]
         });
-        assert!(owner_among(&targeting_normal, Ok(windows)).is_none());
+        assert!(owner_among(&Target::from_args(&targeting_normal), Ok(windows)).is_none());
     }
 }

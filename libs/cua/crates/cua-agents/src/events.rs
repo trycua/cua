@@ -127,6 +127,12 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
+/// A turn as this crate counts them; one past the range stays the last, not
+/// an early one.
+fn turn_number(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 fn content_text(v: &Value) -> Option<String> {
     match v.get("content") {
         Some(Value::Object(c)) => c.get("text").and_then(Value::as_str).map(str::to_string),
@@ -152,7 +158,7 @@ impl AgentEvent {
         let mut e = AgentEvent {
             seq: raw.get("seq").and_then(Value::as_u64).unwrap_or(0),
             ts_ms: raw.get("ts").and_then(Value::as_u64).unwrap_or(0),
-            turn: raw.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32,
+            turn: turn_number(raw.get("turn").and_then(Value::as_u64).unwrap_or(0)),
             kind: "other",
             text: None,
             tool_id: None,
@@ -275,7 +281,7 @@ impl AgentEvent {
         let mut e = AgentEvent {
             seq: n("seq"),
             ts_ms: n("ts_ms"),
-            turn: n("turn") as u32,
+            turn: turn_number(n("turn")),
             kind: KINDS
                 .iter()
                 .copied()
@@ -399,6 +405,7 @@ impl AgentEvent {
                     format!("Plan: {}", entries.join("; "))
                 }
             }
+            "permission" if self.refused() => format!("Refused {}", tool()),
             "permission" => match &self.text {
                 Some(c) => format!("Allowed {} ({c})", tool()),
                 None => format!("Permission for {}", tool()),
@@ -417,6 +424,12 @@ impl AgentEvent {
             _ => return None,
         };
         Some(one_line(&line, SUMMARY_MAX))
+    }
+
+    /// Whether a `permission` event is the runner's refusal of the call (a
+    /// durable run's repeat, or an intent that was not saved in time).
+    fn refused(&self) -> bool {
+        self.raw["action"] == "deny"
     }
 
     /// One human-readable line (CLI logs, the MCP `output_tail`).
@@ -469,6 +482,7 @@ impl AgentEvent {
                     .unwrap_or_default();
                 format!("[plan] {entries}")
             }
+            "permission" if self.refused() => format!("[refused] {}", t(&self.tool_title)),
             "permission" => format!("[approved {}] {}", t(&self.text), t(&self.tool_title)),
             "install" => format!("[install] {}", t(&self.text)),
             "error" => format!("[error] {}", t(&self.text)),
@@ -606,6 +620,25 @@ mod tests {
         assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
     }
 
+    /// A durable run refuses a repeat of a call that may have run, and records
+    /// the reject option it chose: that is not an approval.
+    #[test]
+    fn a_refused_tool_call_does_not_read_as_allowed() {
+        let line = |chosen: &str, action: &str| {
+            format!(
+                r#"{{"seq":1,"type":"permission","toolCall":{{"toolCallId":"t","title":"rm x"}},"chosen":{chosen},"action":"{action}"}}"#
+            )
+        };
+        for chosen in [r#""reject""#, "null"] {
+            let e = AgentEvent::parse(&line(chosen, "deny")).unwrap();
+            assert_eq!(e.summary.as_deref(), Some("Refused rm x"));
+            assert_eq!(e.render().unwrap(), "[refused] rm x");
+        }
+        let e = AgentEvent::parse(&line(r#""allow""#, "approve")).unwrap();
+        assert_eq!(e.summary.as_deref(), Some("Allowed rm x (allow)"));
+        assert_eq!(e.render().unwrap(), "[approved allow] rm x");
+    }
+
     #[test]
     fn a_partial_last_line_is_left_for_next_time() {
         let a = b"{\"seq\":1,\"type\":\"notice\",\"message\":\"a\"}\n{\"seq\":2,\"ty";
@@ -677,5 +710,18 @@ mod tests {
         let p = read_page(read, p.cursor, 500, 200).await.unwrap();
         assert_eq!(p.events.len(), 1);
         assert!(p.caught_up);
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_past_the_range_does_not_read_as_an_early_one() {
+        let line = r#"{"seq":1,"turn":4294967297,"type":"turn_ended"}"#;
+        assert_eq!(AgentEvent::parse(line).unwrap().turn, u32::MAX);
+        let v = serde_json::json!({"kind": "turn_ended", "turn": 4294967297u64});
+        assert_eq!(AgentEvent::from_value(&v).unwrap().turn, u32::MAX);
     }
 }

@@ -27,8 +27,9 @@ Use `cua-driver recording` to capture a trajectory. See the
 Each batch takes a single-use `view` and up to 12 ordered actions. A live
 window watch checks identity, geometry and surface safety before each action.
 
-`--legacy-mcp`, `--socket`, `--text-only` and embedded hosts advertise the
-full individual tool surface below.
+`cua-driver mcp --socket <path>` also serves the packed surface by default.
+`--legacy-mcp` (including with `--socket`), `--text-only` and embedded hosts
+advertise the full individual tool surface below.
 
 ## Observe: tree and pixels together
 
@@ -180,8 +181,9 @@ Driver opens no network port.
 ## Permissions sit below every transport
 
 CLI, MCP, SDK, and daemon calls all pass the same authorization check inside
-the runtime. The launcher fixes the mode, manifest, and grants at startup; an
-agent cannot widen them. See [Set permissions](/cua-driver/guides/permissions).
+the runtime. The launcher fixes the mode and manifest at startup. Browser grants
+come from the launcher or from a local operator at a terminal; an agent cannot
+widen any of them. See [Set permissions](/cua-driver/guides/permissions).
 
 ## The optional perception extension
 

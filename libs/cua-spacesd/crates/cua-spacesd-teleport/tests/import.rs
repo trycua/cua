@@ -14,7 +14,10 @@ use std::sync::Arc;
 
 use cua_spacesd_teleport::bundle::BundleWriter;
 use cua_spacesd_teleport::host::HostOutput;
-use cua_spacesd_teleport::{EffectKind, FakeHost, ImportError, Receiver, TransferScope};
+use cua_spacesd_teleport::{
+    Delivery, EffectKind, FakeHost, ImportError, ImportOutcome, LedgerStore, Receiver,
+    TransferScope,
+};
 
 fn fake_receiver(dest: &Path) -> (Arc<FakeHost>, Receiver) {
     // Every host command "succeeds" (`open` returns 0), nothing real runs, and
@@ -29,6 +32,21 @@ fn fake_receiver(dest: &Path) -> (Arc<FakeHost>, Receiver) {
     }));
     let receiver = Receiver::with_host(dest.to_path_buf(), host.clone());
     (host, receiver)
+}
+
+fn import(
+    receiver: &Receiver,
+    bytes: &[u8],
+    app: &str,
+    launch: bool,
+) -> Result<ImportOutcome, ImportError> {
+    let state = tempfile::tempdir().unwrap();
+    let delivery = Delivery {
+        ledgers: &LedgerStore::new(state.path()),
+        import_id: "import",
+        expires_at_ms: 0,
+    };
+    receiver.import_bytes(bytes, app, launch, &delivery)
 }
 
 fn chrome_bundle() -> Vec<u8> {
@@ -59,9 +77,7 @@ fn chrome_bundle() -> Vec<u8> {
 fn import_lands_files_and_launches_through_the_fake_host() {
     let dest = tempfile::tempdir().unwrap();
     let (host, receiver) = fake_receiver(dest.path());
-    let outcome = receiver
-        .import_bytes(&chrome_bundle(), "chrome", true)
-        .unwrap();
+    let outcome = import(&receiver, &chrome_bundle(), "chrome", true).unwrap();
     assert_eq!(outcome.provider_id, "chrome");
     assert!(outcome.launched, "{:?}", outcome.launch_error);
     assert!(outcome.launch_error.is_none());
@@ -124,9 +140,7 @@ fn a_failed_launch_is_reported_and_the_import_still_succeeds() {
         })
     }));
     let receiver = Receiver::with_host(dest.path().to_path_buf(), host);
-    let outcome = receiver
-        .import_bytes(&chrome_bundle(), "chrome", true)
-        .unwrap();
+    let outcome = import(&receiver, &chrome_bundle(), "chrome", true).unwrap();
     assert!(!outcome.launched);
     let why = outcome.launch_error.expect("reason");
     assert!(why.contains("cannot be opened"), "{why}");
@@ -136,7 +150,7 @@ fn a_failed_launch_is_reported_and_the_import_still_succeeds() {
 fn import_without_launch_records_nothing() {
     let dest = tempfile::tempdir().unwrap();
     let (host, receiver) = fake_receiver(dest.path());
-    let outcome = receiver.import_bytes(&chrome_bundle(), "", false).unwrap();
+    let outcome = import(&receiver, &chrome_bundle(), "", false).unwrap();
     assert!(!outcome.launched);
     // Only the look for a running Chrome (to quit before its profile is
     // replaced): nothing is launched, killed, or written to the Keychain.
@@ -154,18 +168,18 @@ fn app_mismatch_unknown_provider_and_garbage_are_refused() {
     let dest = tempfile::tempdir().unwrap();
     let (host, receiver) = fake_receiver(dest.path());
     assert!(matches!(
-        receiver.import_bytes(&chrome_bundle(), "firefox", true),
+        import(&receiver, &chrome_bundle(), "firefox", true),
         Err(ImportError::AppMismatch { .. })
     ));
     assert!(matches!(
-        receiver.import_bytes(b"not a tar", "", false),
+        import(&receiver, b"not a tar", "", false),
         Err(ImportError::InvalidBundle(_))
     ));
     let unknown = BundleWriter::new(Vec::new(), "blender", "Blender", TransferScope::TabsOnly)
         .finish()
         .unwrap();
     assert!(matches!(
-        receiver.import_bytes(&unknown, "", true),
+        import(&receiver, &unknown, "", true),
         Err(ImportError::UnknownProvider(_))
     ));
     assert!(host.calls_of(EffectKind::AppLaunch).is_empty());

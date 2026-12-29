@@ -24,11 +24,12 @@
 //!   containers, exec, checkpoints and published ports work as on any
 //!   engine. Ports published on the VM's 127.0.0.1 are forwarded to the
 //!   Mac's 127.0.0.1 by Lima.
-//! * **Host files: job members' only.** The VM shares (virtiofs) the
+//! * **Host files: job members' and the repo cache.** The VM shares (virtiofs) the
 //!   directories cua's job runner keeps a job member's files in
 //!   ([`JOB_SHARES`] under the cua home: its work directory, its run's
 //!   data, the caches and `uv`), at the same paths, so a job member's
-//!   container binds them like on any Linux host. Nothing else of the Mac
+//!   container binds them like on any Linux host. The host's repo cache is
+//!   shared too, read-only ([`REPO_CACHE_SHARE`]). Nothing else of the Mac
 //!   is in the VM. A VM that booted before it shared them (an older cua)
 //!   gets them at its next start: it is restarted at once when no Linux
 //!   Space runs, else a job member is refused until it stops by itself.
@@ -53,6 +54,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "managed_setup.rs"]
+pub mod setup;
+
 #[path = "managed_wsl.rs"]
 pub mod wsl;
 
@@ -75,7 +79,38 @@ pub const INSTANCE_NAME: &str = "colima-cua";
 /// directories, runs' data, the caches, `uv` for the guest).
 pub const JOB_SHARES: [&str; 4] = ["jobs", "job-data", "job-cache", "job-tools"];
 
-/// The host directories the VM shares ([`JOB_SHARES`] under the cua home).
+/// The host's repo cache under the cua home (`cua_repo_cache::DIR_NAME`),
+/// which the VM shares read-only: Spaces clone from it, and only the host
+/// writes to it.
+pub const REPO_CACHE_SHARE: &str = "repo-cache";
+
+/// A host directory the VM shares, at the same path in the VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+    /// The directory.
+    pub path: PathBuf,
+    /// The VM may write to it.
+    pub writable: bool,
+}
+
+/// Every host directory the VM shares: [`job_shares`], writable, and the
+/// repo cache, read-only.
+pub fn shares() -> Vec<Share> {
+    let mut out: Vec<Share> = job_shares()
+        .into_iter()
+        .map(|path| Share {
+            path,
+            writable: true,
+        })
+        .collect();
+    out.push(Share {
+        path: host::cua_home().join(REPO_CACHE_SHARE),
+        writable: false,
+    });
+    out
+}
+
+/// The job directories the VM shares ([`JOB_SHARES`] under the cua home).
 pub fn job_shares() -> Vec<PathBuf> {
     JOB_SHARES
         .iter()
@@ -85,7 +120,28 @@ pub fn job_shares() -> Vec<PathBuf> {
 
 /// Whether the host directory `path` is in the VM, at the same path.
 pub fn is_shared(path: &Path) -> bool {
-    job_shares().iter().any(|s| path.starts_with(s))
+    share_of(path).is_some()
+}
+
+/// The share `path` is in.
+fn share_of(path: &Path) -> Option<Share> {
+    shares().into_iter().find(|s| path.starts_with(&s.path))
+}
+
+/// Whether the VM can give `m` to a Space: its host directory is shared, and
+/// a read-only share is only mounted read-only.
+fn check_shared(m: &crate::Mount) -> Result<()> {
+    match share_of(&m.host) {
+        None => Err(VmmError::invalid(format!(
+            "the built-in Linux runtime shares only cua's job directories and repo cache, not {}",
+            m.host.display()
+        ))),
+        Some(s) if !s.writable && !m.read_only => Err(VmmError::invalid(format!(
+            "{} is mounted read-only",
+            m.host.display()
+        ))),
+        Some(_) => Ok(()),
+    }
 }
 
 /// The pinned Colima release.
@@ -317,23 +373,190 @@ fn instance_dir() -> PathBuf {
 /// The VM was created (it may be stopped).
 pub fn exists() -> bool {
     if cfg!(windows) {
-        return wsl::provisioned() || hyperv::provisioned();
+        return windows_runtime().is_some();
     }
     instance_dir().join("lima.yaml").is_file()
 }
 
-/// Whether the VM as it runs now shares every job directory (Lima's
-/// configuration of the running instance names each).
-pub fn shares_job_dirs() -> bool {
+/// The engine this home's runtime on Windows is on ([`hyperv::Backend::Wsl`] or
+/// [`hyperv::Backend::Hyperv`]), whichever version set it up; `None` when there
+/// is no runtime.
+pub fn windows_runtime() -> Option<hyperv::Backend> {
+    runtime_of(
+        active_engine(&root()),
+        hyperv::Backend::current(),
+        hyperv::state(),
+        wsl::state(),
+    )
+}
+
+/// The engine the runtime was last started on (`active`), while it is set up: the
+/// `setting` may have changed since, and applies at the next [`ensure`]. Without that
+/// record (an older cua set the runtime up), a finished setup counts before a disk
+/// nothing is known about, and the setting decides between two finished ones.
+fn runtime_of(
+    active: Option<hyperv::Backend>,
+    setting: hyperv::Backend,
+    hyperv: setup::State,
+    wsl: setup::State,
+) -> Option<hyperv::Backend> {
+    use hyperv::Backend;
+    use setup::State::{Complete, Unmarked};
+    match (active, hyperv, wsl) {
+        (Some(Backend::Hyperv), h, _) if h.exists() => Some(Backend::Hyperv),
+        (Some(Backend::Wsl), _, w) if w.exists() => Some(Backend::Wsl),
+        (_, Complete(_), Complete(_)) if setting == Backend::Wsl => Some(Backend::Wsl),
+        (_, Complete(_), _) => Some(Backend::Hyperv),
+        (_, _, Complete(_)) => Some(Backend::Wsl),
+        (_, Unmarked, _) => Some(Backend::Hyperv),
+        (_, _, Unmarked) => Some(Backend::Wsl),
+        _ => None,
+    }
+}
+
+/// Records which engine the runtime at `root` is on. Every process of this home
+/// reads it: the one that moves the runtime to the other engine may not be the one
+/// that serves its pipe.
+fn engine_file(root: &Path) -> PathBuf {
+    root.join("engine")
+}
+
+/// The engine the runtime at `root` was last started on; `None` when nothing
+/// recorded it.
+fn active_engine(root: &Path) -> Option<hyperv::Backend> {
+    let word = std::fs::read_to_string(engine_file(root)).ok()?;
+    hyperv::Backend::parse(&word).filter(|engine| *engine != hyperv::Backend::Auto)
+}
+
+/// Whether the runtime at `root` is recorded on another engine than `engine`.
+fn is_superseded(engine: hyperv::Backend, root: &Path) -> bool {
+    active_engine(root).is_some_and(|active| active != engine)
+}
+
+/// Returns once this home's runtime is on another engine than `engine`: what serves
+/// that one ends.
+async fn superseded(engine: hyperv::Backend) {
+    while !is_superseded(engine, &root()) {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+/// Moves the runtime at `root` to `engine`, which is set up and not started yet:
+/// `stop_other` stops the other engine when it is set up too (`other`), and then
+/// `engine` is recorded. A failure leaves the record as it was. Returns whether the
+/// other engine was stopped.
+#[cfg(feature = "lume")]
+async fn activate<Fut>(
+    root: &Path,
+    engine: hyperv::Backend,
+    other: setup::State,
+    stop_other: impl FnOnce() -> Fut,
+) -> Result<bool>
+where
+    Fut: Future<Output = Result<()>>,
+{
+    if active_engine(root) == Some(engine) {
+        return Ok(false);
+    }
+    let stops = other.exists();
+    if stops {
+        stop_other().await?;
+    }
+    host::write_durable(
+        &engine_file(root),
+        format!("{}\n", engine.as_str()).as_bytes(),
+    )?;
+    Ok(stops)
+}
+
+/// [`activate`] for this home. The pipe has one name for both engines, so the new one
+/// is not started before every process stopped serving the old one's.
+#[cfg(feature = "lume")]
+async fn activate_windows(engine: hyperv::Backend) -> Result<()> {
+    use hyperv::Backend;
+    let (other, state) = match engine {
+        Backend::Hyperv => (Backend::Wsl, wsl::state()),
+        _ => (Backend::Hyperv, hyperv::state()),
+    };
+    let stop_other = || async {
+        if other == Backend::Hyperv
+            && let hyperv::Probe::Unavailable(why) = hyperv::probe().await
+        {
+            // It may be why the runtime moves to WSL.
+            tracing::warn!("the runtime's Hyper-V virtual machine was not stopped: {why}");
+            disconnect_windows();
+            return Ok(());
+        }
+        let failed = |why: String| {
+            VmmError::other(format!(
+                "the built-in Linux runtime cannot move to {}: stopping it on {}: {why}",
+                engine.as_str(),
+                other.as_str()
+            ))
+        };
+        stop_windows_engine(other)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        // Ending a distribution reports no failure (WSL may be turned off by now).
+        if other == Backend::Wsl
+            && let Ok(running) = wsl::list(&wsl::WslExe, true).await
+            && running.contains(&wsl::distro())
+        {
+            return Err(failed(format!("{} still runs", wsl::distro())));
+        }
+        Ok(())
+    };
+    if !activate(&root(), engine, state, stop_other).await? {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while wsl::pipe_exists() {
+        if tokio::time::Instant::now() > deadline {
+            return Err(VmmError::other(format!(
+                "the built-in Linux runtime moved to {}, but another Cua process still serves \
+                 its engine on {}: quit the other Cua programs and try again",
+                engine.as_str(),
+                other.as_str()
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+/// Drops what this process holds of the engine: its pipe, its forwarded ports, its
+/// address and when it last answered.
+fn disconnect_windows() {
+    hyperv::disconnect();
+    *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Stops `engine` and the Spaces on it, and drops what this process holds of it.
+async fn stop_windows_engine(engine: hyperv::Backend) -> Result<()> {
+    if engine == hyperv::Backend::Hyperv {
+        *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // It logs in at the address once more before it drops it.
+        return hyperv::stop().await;
+    }
+    disconnect_windows();
+    wsl::terminate(&wsl::WslExe, &wsl::distro()).await;
+    Ok(())
+}
+
+/// Whether the VM as it runs now shares the host directory `path` (Lima's
+/// configuration of the running instance names the share it is in): one that
+/// booted under an older cua may lack a share this version has.
+pub fn shares_now(path: &Path) -> bool {
     if cfg!(windows) {
         return false;
     }
+    let Some(share) = share_of(path) else {
+        return false;
+    };
     let Ok(y) = std::fs::read_to_string(instance_dir().join("lima.yaml")) else {
         return false;
     };
-    job_shares()
-        .iter()
-        .all(|s| y.contains(&s.display().to_string()))
+    y.contains(&share.path.display().to_string())
 }
 
 /// The VM runs and its Docker engine answers on [`socket`].
@@ -341,7 +564,7 @@ pub fn running() -> bool {
     #[cfg(windows)]
     {
         if !wsl::pipe_exists() {
-            if hyperv::provisioned() {
+            if windows_runtime() == Some(hyperv::Backend::Hyperv) {
                 hyperv::reattach();
                 // A short-lived command (cua sb ls, cua sb exec) has no later
                 // call to find the pipe: wait for the reattach it just started
@@ -547,17 +770,20 @@ pub fn profile_yaml(arch: &str, cpus: u32, memory_gib: u32) -> String {
     profile_yaml_sharing(arch, cpus, memory_gib, &[])
 }
 
-/// [`profile_yaml`] sharing `shares` (host directories, writable, over
-/// virtiofs, at the same paths in the VM). None: no `mounts:` key at all
+/// [`profile_yaml`] sharing `shares` (over virtiofs, at the same paths in
+/// the VM; the host enforces a read-only one). None: no `mounts:` key at all
 /// (an empty list would make Colima mount the home directory).
-pub fn profile_yaml_sharing(arch: &str, cpus: u32, memory_gib: u32, shares: &[PathBuf]) -> String {
+pub fn profile_yaml_sharing(arch: &str, cpus: u32, memory_gib: u32, shares: &[Share]) -> String {
     let mut y = profile_base(arch, cpus, memory_gib);
     if !shares.is_empty() {
         y.push_str("mountType: virtiofs\nmounts:\n");
         for s in shares {
             // Lima's YAML takes a JSON string (paths with spaces, quotes).
-            let loc = serde_json::to_string(&s.display().to_string()).unwrap_or_default();
-            y.push_str(&format!("  - location: {loc}\n    writable: true\n"));
+            let loc = serde_json::to_string(&s.path.display().to_string()).unwrap_or_default();
+            y.push_str(&format!(
+                "  - location: {loc}\n    writable: {}\n",
+                s.writable
+            ));
         }
     }
     y
@@ -696,30 +922,113 @@ fn dedicated_size(host_cpus: u32, host_mem: Option<u32>) -> (u32, u32) {
 /// Gives the runtime VM most of this machine, for a spare machine that
 /// provides Spaces (`cua host setup --profile spare`): writes
 /// `[runtime] linux_cpus` and `linux_memory_gib` to `config` unless the
-/// owner already set either. Returns the size written, if any. It applies
-/// when the VM next starts.
+/// owner already set either, to whatever value. Returns the size written, if
+/// any. It applies when the VM next starts.
+///
+/// Everything else in `config` is kept. One that cannot be read or edited
+/// (not TOML, no permission, `runtime` is not a table) is an error and stays
+/// as it is.
 pub fn dedicate_to_spaces(config: &Path) -> Result<Option<(u32, u32)>> {
-    if size_from_config(config) != (None, None) {
+    let file = config_target(config)?;
+    let mut doc = read_config(&file)?;
+    let runtime = doc
+        .entry("runtime")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .ok_or_else(|| {
+            VmmError::Invalid(format!("{}: `runtime` is not a table", config.display()))
+        })?;
+    if runtime.contains_key("linux_cpus") || runtime.contains_key("linux_memory_gib") {
         return Ok(None);
     }
     let host_cpus = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(DEFAULT_CPUS);
     let (cpus, mem) = dedicated_size(host_cpus, host_memory_gib());
-    let mut doc = std::fs::read_to_string(config)
-        .ok()
-        .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
-        .unwrap_or_default();
-    if !doc.contains_table("runtime") {
-        doc["runtime"] = toml_edit::table();
-    }
-    doc["runtime"]["linux_cpus"] = toml_edit::value(i64::from(cpus));
-    doc["runtime"]["linux_memory_gib"] = toml_edit::value(i64::from(mem));
-    if let Some(dir) = config.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(config, doc.to_string())?;
+    runtime.insert("linux_cpus", toml_edit::value(i64::from(cpus)));
+    runtime.insert("linux_memory_gib", toml_edit::value(i64::from(mem)));
+    replace_config(&file, doc.to_string().as_bytes()).map_err(|e| config_error(&file, e))?;
     Ok(Some((cpus, mem)))
+}
+
+/// `e` with the config file it is about.
+fn config_error(path: &Path, e: std::io::Error) -> VmmError {
+    std::io::Error::new(e.kind(), format!("{}: {e}", path.display())).into()
+}
+
+/// The file `config` names: where it points when it is a symlink (a config
+/// kept in a dotfiles directory), so replacing the file keeps the link. A
+/// link to nothing is an error, not an empty config.
+fn config_target(config: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(config) {
+        Ok(m) if m.is_symlink() => {
+            std::fs::canonicalize(config).map_err(|e| config_error(config, e))
+        }
+        Ok(_) => Ok(config.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(config.to_path_buf()),
+        Err(e) => Err(config_error(config, e)),
+    }
+}
+
+/// The config file at `path` for editing. Only a missing file is an empty
+/// one: writing back a config that could not be read would erase it.
+fn read_config(path: &Path) -> Result<toml_edit::DocumentMut> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(config_error(path, e)),
+    };
+    text.parse()
+        .map_err(|e| VmmError::Invalid(format!("{}: {e}", path.display())))
+}
+
+/// Replaces the config file at `path` with `data` in one step: a synced
+/// temporary file beside it is renamed over it, so a reader, a crash or a
+/// full disk finds the old contents or the new ones, never a cut-off file.
+/// An existing file keeps its mode and owner, and a read-only one is refused;
+/// a new one is the owner's alone.
+fn replace_config(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    // Created exclusively under a random name (a planted file or link is
+    // never followed), and removed on drop unless it is renamed.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".config.toml.")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    tmp.write_all(data)?;
+    match std::fs::metadata(path) {
+        Ok(old) if old.permissions().readonly() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the file is read-only",
+            ));
+        }
+        Ok(old) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let new = tmp.as_file().metadata()?;
+                if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                    std::os::unix::fs::fchown(tmp.as_file(), Some(old.uid()), Some(old.gid()))?;
+                }
+            }
+            tmp.as_file().set_permissions(old.permissions())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    // Makes the rename itself durable. The new config is already in place, so
+    // a file system that cannot sync a directory is no failure.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// This Mac's memory in GiB (`hw.memsize`).
@@ -916,9 +1225,9 @@ pub async fn ensure() -> Result<String> {
     let profile_dir = vm_dir().join(PROFILE);
     std::fs::create_dir_all(&profile_dir)?;
     std::fs::create_dir_all(home())?;
-    // Job members' directories exist before the VM shares them.
-    let shares = job_shares();
-    for d in &shares {
+    // The directories exist before the VM shares them.
+    let shares = shares();
+    for d in shares.iter().map(|s| &s.path) {
         if !d.is_dir() {
             std::fs::create_dir_all(d)?;
             #[cfg(unix)]
@@ -964,22 +1273,44 @@ pub async fn ensure() -> Result<String> {
     Ok(endpoint())
 }
 
-/// When the Windows runtime's engine last answered a check.
-static WINDOWS_VERIFIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// When the Windows runtime last answered a check, and the engine it was on.
+static WINDOWS_VERIFIED: std::sync::Mutex<Option<(std::time::Instant, hyperv::Backend)>> =
+    std::sync::Mutex::new(None);
+
+/// Notes that the runtime answers on `engine` now.
+#[cfg(feature = "lume")]
+fn windows_verified(engine: hyperv::Backend) {
+    *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((std::time::Instant::now(), engine));
+}
+
+/// Whether the last check (`verified`) still stands: it is under 30 s old, the runtime
+/// at `root` has not moved to another engine since, and `setting` does not ask for
+/// another one.
+#[cfg(feature = "lume")]
+fn still_verified(
+    verified: Option<(std::time::Instant, hyperv::Backend)>,
+    setting: hyperv::Backend,
+    root: &Path,
+) -> bool {
+    verified.is_some_and(|(at, engine)| {
+        at.elapsed() < std::time::Duration::from_secs(30)
+            && (setting == hyperv::Backend::Auto || setting == engine)
+            && !is_superseded(engine, root)
+    })
+}
 
 /// [`ensure`] on Windows: this home's WSL 2 distribution is imported and
-/// set up when it is not ([`wsl::provision`]), Docker is started in it, and
+/// set up when it is not, or upgraded ([`wsl::set_up`]), Docker is started in it, and
 /// its pipe is served. Each step is skipped when it is already done, so
 /// calling it again is cheap and safe; the answer is checked at most every
-/// 30 s.
+/// 30 s, unless the engine changed ([`still_verified`]).
 #[cfg(feature = "lume")]
 async fn ensure_windows() -> Result<String> {
     use crate::progress::{Phase, Progress, report};
     let fresh_enough = || {
-        WINDOWS_VERIFIED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30))
+        let verified = *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+        still_verified(verified, hyperv::Backend::current(), &root())
     };
     if wsl::pipe_exists() && fresh_enough() {
         return Ok(endpoint());
@@ -988,6 +1319,7 @@ async fn ensure_windows() -> Result<String> {
     if wsl::pipe_exists() && fresh_enough() {
         return Ok(endpoint());
     }
+    let _alone = setup::lock(&root()).await?;
     let w = wsl::WslExe;
     let name = wsl::distro();
     let step = |text: &str, f: f64| {
@@ -1002,42 +1334,31 @@ async fn ensure_windows() -> Result<String> {
     if windows_engine(&wsl_probe).await? == hyperv::Backend::Hyperv {
         return ensure_windows_hyperv(&step).await;
     }
-    let registered = match wsl_probe {
-        wsl::Probe::Unavailable(why) => {
-            return Err(VmmError::other(format!(
-                "the built-in Linux runtime cannot run here: {why}"
-            )));
-        }
-        wsl::Probe::Available { distro } => distro,
-    };
-    if !registered || !wsl::provisioned() {
-        let started = std::time::Instant::now();
-        let pin = wsl::rootfs_pin();
-        std::fs::create_dir_all(root())?;
+    if let wsl::Probe::Unavailable(why) = wsl_probe {
+        return Err(VmmError::other(format!(
+            "the built-in Linux runtime cannot run here: {why}"
+        )));
+    }
+    let pin = wsl::rootfs_pin();
+    let file = root().join("downloads").join(format!(
+        "ubuntu-base-{}-{}.tar.gz",
+        wsl::BASE_VERSION,
+        &pin.sha256[..8]
+    ));
+    let rootfs = || async {
+        std::fs::create_dir_all(file.parent().expect("has a parent"))?;
         crate::disk::ensure_space(
             &root(),
             wsl::SETUP_DISK_BYTES,
             "set up the built-in Linux runtime",
         )?;
-        if registered {
-            // A setup that did not finish: start it over (this home's distribution only).
-            wsl::unregister(&w, &name).await;
-        }
-        let file = root().join("downloads").join(format!(
-            "ubuntu-base-{}-{}.tar.gz",
-            wsl::BASE_VERSION,
-            &pin.sha256[..8]
-        ));
-        std::fs::create_dir_all(file.parent().expect("has a parent"))?;
         let mut dl = Downloads::new(pin.size);
         download(pin, None, &file, &mut dl).await?;
-        wsl::provision(&w, &name, &wsl::install_dir(), &file, &|t, f| step(t, f)).await?;
-        let _ = std::fs::remove_file(&file);
-        tracing::info!(
-            secs = started.elapsed().as_secs_f64(),
-            "built-in Linux runtime (WSL) is set up"
-        );
-    }
+        Ok(file.clone())
+    };
+    wsl::set_up(&w, &name, &wsl::install_dir(), rootfs, &step).await?;
+    let _ = std::fs::remove_file(&file);
+    activate_windows(hyperv::Backend::Wsl).await?;
     step("starting Docker", 0.9);
     wsl::start_engine(&w, &name).await?;
     wsl::serve_pipe()?;
@@ -1051,7 +1372,7 @@ async fn ensure_windows() -> Result<String> {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let _ = std::fs::remove_file(stopped_names_file());
-    *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    windows_verified(hyperv::Backend::Wsl);
     if let Some(note) = wsl::low_space_note(&root()) {
         tracing::warn!("{note}");
     }
@@ -1077,9 +1398,9 @@ async fn windows_engine(wsl_probe: &wsl::Probe) -> Result<hyperv::Backend> {
             hyperv::Probe::Available { .. } => Backend::Hyperv,
         },
         Backend::Auto => {
-            if hyperv::provisioned() {
-                Backend::Hyperv
-            } else if wsl::provisioned() || matches!(wsl_probe, wsl::Probe::Available { .. }) {
+            if let Some(there) = windows_runtime() {
+                there
+            } else if matches!(wsl_probe, wsl::Probe::Available { .. }) {
                 Backend::Wsl
             } else if matches!(hyperv::probe().await, hyperv::Probe::Available { .. }) {
                 Backend::Hyperv
@@ -1091,7 +1412,7 @@ async fn windows_engine(wsl_probe: &wsl::Probe) -> Result<hyperv::Backend> {
 }
 
 /// [`ensure_windows`] on Hyper-V: this home's VM is made when it is not
-/// ([`hyperv::provision`]), started, and its pipe served.
+/// or upgraded ([`hyperv::set_up`]), started, and its pipe served.
 #[cfg(feature = "lume")]
 async fn ensure_windows_hyperv(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<String> {
     if let hyperv::Probe::Unavailable(why) = hyperv::probe().await {
@@ -1099,16 +1420,11 @@ async fn ensure_windows_hyperv(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Resu
             "the built-in Linux runtime cannot run here: {why}"
         )));
     }
-    if !hyperv::provisioned() {
-        let started = std::time::Instant::now();
-        std::fs::create_dir_all(root())?;
-        hyperv::provision(step).await?;
-        tracing::info!(
-            secs = started.elapsed().as_secs_f64(),
-            "built-in Linux runtime (Hyper-V) is set up"
-        );
-    }
-    hyperv::start_engine(step).await?;
+    let dir = hyperv::dir();
+    let fixed = || hyperv::fixed_disk(&dir, step);
+    let seed = hyperv::set_up(&hyperv::WindowsPowerShell, &dir, fixed, step).await?;
+    activate_windows(hyperv::Backend::Hyperv).await?;
+    hyperv::start_engine(seed.as_deref(), step).await?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while !wsl::pipe_exists() {
         if tokio::time::Instant::now() > deadline {
@@ -1119,7 +1435,7 @@ async fn ensure_windows_hyperv(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Resu
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let _ = std::fs::remove_file(stopped_names_file());
-    *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    windows_verified(hyperv::Backend::Hyperv);
     Ok(endpoint())
 }
 
@@ -1459,17 +1775,12 @@ async fn wait_engine() -> Result<()> {
 pub async fn stop(names: &[String]) -> Result<()> {
     if cfg!(windows) {
         let _one = SETUP.lock().await;
-        if !exists() {
+        let _alone = setup::lock(&root()).await?;
+        let Some(engine) = windows_runtime() else {
             return Ok(());
-        }
+        };
         std::fs::write(stopped_names_file(), serde_json::to_vec(names)?)?;
-        wsl::stop_serving();
-        *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if hyperv::provisioned() {
-            return hyperv::stop().await;
-        }
-        wsl::terminate(&wsl::WslExe, &wsl::distro()).await;
-        return Ok(());
+        return stop_windows_engine(engine).await;
     }
     let Some(tools) = installed_tools() else {
         return Ok(());
@@ -1486,15 +1797,25 @@ pub async fn stop(names: &[String]) -> Result<()> {
 /// A Colima, Lima or Docker of the user's is elsewhere and stays.
 pub async fn remove() -> Result<()> {
     let _one = SETUP.lock().await;
-    if cfg!(windows) {
-        wsl::stop_serving();
-        *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let _alone = if cfg!(windows) {
+        let alone = setup::lock(&root()).await?;
+        disconnect_windows();
         // This home's distribution and VM only; the user's own are never named.
-        wsl::unregister(&wsl::WslExe, &wsl::distro()).await;
-        if let Err(e) = hyperv::remove().await {
-            tracing::warn!("removing the built-in Linux runtime's Hyper-V VM: {e}");
+        // One that cannot be removed keeps its files: without them it would be
+        // registered and never start again.
+        let name = wsl::distro();
+        match wsl::registration(&wsl::WslExe, &name).await {
+            Ok(wsl::Registration::Absent) => {}
+            Ok(_) => wsl::unregister(&wsl::WslExe, &name).await?,
+            Err(e) if wsl::state() != setup::State::Empty => return Err(VmmError::other(e)),
+            // No WSL here, and nothing of cua's in it.
+            Err(_) => {}
         }
-    }
+        hyperv::remove().await?;
+        Some(alone)
+    } else {
+        None
+    };
     if let Some(tools) = installed_tools()
         && exists()
         && let Err(e) = run_colima(&tools, &["delete", "--force", "--data"], 180).await
@@ -1647,17 +1968,14 @@ async fn ensure_disk(dl: &mut Downloads) -> Result<PathBuf> {
 }
 
 /// A pull token for [`DISK_REPOSITORY`]: anonymous, or with the
-/// `CUA_REGISTRY_USERNAME`/`PASSWORD` credentials container pulls use.
+/// environment's registry credentials when they are for ghcr.io.
 #[cfg(feature = "lume")]
 async fn ghcr_token() -> Result<String> {
     let url =
         format!("https://ghcr.io/token?scope=repository:{DISK_REPOSITORY}:pull&service=ghcr.io");
     let mut req = http()?.get(url);
-    if let (Ok(u), Ok(p)) = (
-        std::env::var("CUA_REGISTRY_USERNAME"),
-        std::env::var("CUA_REGISTRY_PASSWORD"),
-    ) {
-        req = req.basic_auth(u, Some(p));
+    if let Some(c) = crate::registry_auth::env_credentials("ghcr.io") {
+        req = req.basic_auth(c.username, Some(c.password));
     }
     let res = req
         .send()
@@ -1912,7 +2230,8 @@ mod engine_impl {
 
         /// On Windows: cua's job directories (a job member's work, data, cache
         /// and tools) are mounted into the distribution with `drvfs`
-        /// (`/mnt/cua-host/<name>`), and the mounts of `spec` name them there.
+        /// (`/mnt/cua-host/<name>`), the repo cache read-only, and the mounts of
+        /// `spec` name them there.
         /// Nothing else of the PC's drives is reachable.
         #[cfg(windows)]
         async fn windows_job_mounts(&self, spec: &StartSpec) -> Result<StartSpec> {
@@ -1921,32 +2240,39 @@ mod engine_impl {
             let home = host::cua_home();
             let mut out = spec.clone();
             for m in &mut out.mounts {
-                let Some((name, rest)) = JOB_SHARES.iter().find_map(|n| {
+                check_shared(m)?;
+                let mut names = JOB_SHARES.iter().chain([&REPO_CACHE_SHARE]);
+                let Some((name, rest)) = names.find_map(|n| {
                     let root = home.join(n);
                     m.host
                         .strip_prefix(&root)
                         .ok()
                         .map(|r| (*n, r.to_path_buf()))
                 }) else {
-                    return Err(VmmError::invalid(format!(
-                        "the built-in Linux runtime shares only cua's job directories, not {}",
-                        m.host.display()
-                    )));
+                    continue;
                 };
                 let root = home.join(name);
                 let at = format!("{}{name}", crate::types::ENGINE_MOUNT_ROOT);
+                let rel = rest.to_string_lossy().replace('\\', "/");
+                let host = if rel.is_empty() {
+                    at.clone()
+                } else {
+                    format!("{at}/{rel}")
+                };
                 // The caches (uv's wheels and the environments built from them, the
                 // Hugging Face cache) are only used inside the Spaces: they live on the
                 // distribution's own disk, many times faster than a Windows folder for
                 // the thousands of small files of a PyTorch environment. The other
                 // directories the host reads and writes too.
                 let script = if name == "job-cache" {
-                    format!("mkdir -p '{at}' && chmod 777 '{at}'")
+                    let dir = host.replace('\'', "'\\''");
+                    format!("mkdir -p '{dir}' && chmod 777 '{dir}'")
                 } else {
                     std::fs::create_dir_all(&root)?;
+                    let access = if name == REPO_CACHE_SHARE { "ro," } else { "" };
                     format!(
                         "mountpoint -q '{at}' || {{ mkdir -p '{at}' && \
-                         mount -t drvfs '{}' '{at}' -o metadata,uid=0,gid=0,umask=000; }}",
+                         mount -t drvfs '{}' '{at}' -o {access}metadata,uid=0,gid=0,umask=000; }}",
                         root.display().to_string().replace('\'', "'\\''")
                     )
                 };
@@ -1960,12 +2286,7 @@ mod engine_impl {
                         r.stderr.trim()
                     )));
                 }
-                let rel = rest.to_string_lossy().replace('\\', "/");
-                m.host = if rel.is_empty() {
-                    PathBuf::from(&at)
-                } else {
-                    PathBuf::from(format!("{at}/{rel}"))
-                };
+                m.host = PathBuf::from(host);
             }
             Ok(out)
         }
@@ -1981,13 +2302,8 @@ mod engine_impl {
                 // [`windows_job_mounts`] before the Space is created.
                 return Ok(());
             }
-            if let Some(m) = spec.mounts.iter().find(|m| !is_shared(&m.host)) {
-                return Err(VmmError::invalid(format!(
-                    "the built-in Linux runtime shares only cua's job directories, not {}",
-                    m.host.display()
-                )));
-            }
-            if !running() || shares_job_dirs() {
+            spec.mounts.iter().try_for_each(check_shared)?;
+            if !running() || spec.mounts.iter().all(|m| shares_now(&m.host)) {
                 return Ok(());
             }
             // Booted before it shared them: restart it now if nothing runs
@@ -1997,7 +2313,7 @@ mod engine_impl {
                 return Ok(());
             }
             Err(VmmError::other(
-                "the built-in Linux runtime started before it shared job directories, and Linux \
+                "the built-in Linux runtime started before it shared these directories, and Linux \
                  Spaces run in it now: it shares them from its next start (it stops once no \
                  Linux Space runs)",
             ))
@@ -2261,6 +2577,11 @@ mod engine_impl {
             self.engine().await?.fork(source, new_name).await
         }
 
+        async fn fork_apart(&self, source: &str, new_name: &str) -> Result<()> {
+            let _busy = self.busy();
+            self.engine().await?.fork_apart(source, new_name).await
+        }
+
         async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo> {
             let _busy = self.busy();
             self.engine().await?.checkpoint(name, checkpoint).await
@@ -2412,6 +2733,141 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_older_windows_runtime_keeps_its_engine() {
+        use hyperv::Backend::{Hyperv, Wsl};
+        use setup::State::{Complete, Empty, Unfinished, Unmarked};
+        let of = |h, w| runtime_of(None, hyperv::Backend::Auto, h, w);
+        assert_eq!(of(Empty, Empty), None);
+        assert_eq!(of(Unfinished, Unfinished), None);
+        assert_eq!(of(Complete(Some(0)), Empty), Some(Hyperv));
+        assert_eq!(of(Unfinished, Complete(None)), Some(Wsl));
+        assert_eq!(of(Unmarked, Complete(Some(1))), Some(Wsl));
+        assert_eq!(of(Unmarked, Empty), Some(Hyperv));
+        assert_eq!(of(Empty, Unmarked), Some(Wsl));
+        // Both finished: only the setting tells them apart.
+        let both = |setting| runtime_of(None, setting, Complete(Some(2)), Complete(Some(3)));
+        assert_eq!(both(Wsl), Some(Wsl));
+        assert_eq!(both(Hyperv), Some(Hyperv));
+        assert_eq!(both(hyperv::Backend::Auto), Some(Hyperv));
+        // The setting never names an engine that is not set up.
+        assert_eq!(
+            runtime_of(None, Wsl, Complete(Some(2)), Unfinished),
+            Some(Hyperv)
+        );
+    }
+
+    #[test]
+    fn the_engine_that_was_started_counts_before_the_setting() {
+        use hyperv::Backend::{Auto, Hyperv, Wsl};
+        use setup::State::{Complete, Empty, Unfinished, Unmarked};
+        let done = Complete(Some(3));
+        for setting in [Auto, Hyperv, Wsl] {
+            assert_eq!(runtime_of(Some(Wsl), setting, done, done), Some(Wsl));
+            assert_eq!(runtime_of(Some(Hyperv), setting, done, done), Some(Hyperv));
+            assert_eq!(runtime_of(Some(Wsl), setting, done, Unmarked), Some(Wsl));
+            // A recorded engine that is gone is not the runtime's.
+            assert_eq!(runtime_of(Some(Wsl), setting, done, Empty), Some(Hyperv));
+            let gone = runtime_of(Some(Hyperv), setting, Unfinished, done);
+            assert_eq!(gone, Some(Wsl));
+            assert_eq!(runtime_of(Some(Wsl), setting, Empty, Empty), None);
+        }
+    }
+
+    #[test]
+    fn only_a_named_engine_is_an_active_one() {
+        use hyperv::Backend::{Hyperv, Wsl};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(active_engine(root), None);
+        assert!(!is_superseded(Wsl, root) && !is_superseded(Hyperv, root));
+        for unreadable in ["", "auto", "junk"] {
+            std::fs::write(engine_file(root), unreadable).unwrap();
+            assert_eq!(active_engine(root), None, "{unreadable}");
+            assert!(!is_superseded(Wsl, root), "{unreadable}");
+        }
+        std::fs::write(engine_file(root), "wsl\n").unwrap();
+        assert_eq!(active_engine(root), Some(Wsl));
+        assert!(!is_superseded(Wsl, root) && is_superseded(Hyperv, root));
+    }
+
+    #[cfg(feature = "lume")]
+    #[test]
+    fn a_check_stands_only_for_the_engine_it_was_made_on() {
+        use hyperv::Backend::{Auto, Hyperv, Wsl};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let now = std::time::Instant::now();
+        assert!(!still_verified(None, Auto, root));
+        for (engine, other) in [(Wsl, Hyperv), (Hyperv, Wsl)] {
+            let verified = Some((now, engine));
+            let _ = std::fs::remove_file(engine_file(root));
+            for recorded in [false, true] {
+                if recorded {
+                    std::fs::write(engine_file(root), engine.as_str()).unwrap();
+                }
+                assert!(still_verified(verified, Auto, root));
+                assert!(still_verified(verified, engine, root));
+                // The setting changed.
+                assert!(!still_verified(verified, other, root));
+            }
+            // Another process moved the runtime.
+            std::fs::write(engine_file(root), other.as_str()).unwrap();
+            for setting in [Auto, engine, other] {
+                assert!(!still_verified(verified, setting, root), "{setting:?}");
+            }
+        }
+        std::fs::write(engine_file(root), "wsl").unwrap();
+        if let Some(old) = now.checked_sub(std::time::Duration::from_secs(30)) {
+            assert!(!still_verified(Some((old, Wsl)), Wsl, root));
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn the_old_engine_stops_before_the_new_one_is_active() {
+        use hyperv::Backend::{Hyperv, Wsl};
+        use setup::State::{Complete, Empty, Unfinished};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let done = Complete(Some(3));
+        let never = || async { panic!("nothing to stop") };
+        for other in [Empty, Unfinished] {
+            let _ = std::fs::remove_file(engine_file(root));
+            assert!(!activate(root, Hyperv, other, never).await.unwrap());
+            assert_eq!(active_engine(root), Some(Hyperv));
+        }
+        // Already on it: a start does not stop anything.
+        assert!(!activate(root, Hyperv, done, never).await.unwrap());
+        // One that does not stop keeps the runtime.
+        let fails = || async { Err(VmmError::other("still running")) };
+        assert!(activate(root, Wsl, done, fails).await.is_err());
+        assert_eq!(active_engine(root), Some(Hyperv));
+        assert_eq!(
+            runtime_of(active_engine(root), Wsl, done, done),
+            Some(Hyperv)
+        );
+        let stops = || async {
+            assert_eq!(active_engine(root), Some(Hyperv));
+            Ok(())
+        };
+        assert!(activate(root, Wsl, done, stops).await.unwrap());
+        assert_eq!(active_engine(root), Some(Wsl));
+        assert_eq!(
+            runtime_of(active_engine(root), Hyperv, done, done),
+            Some(Wsl)
+        );
+        // An older cua recorded nothing: whichever of the two runs is stopped.
+        std::fs::remove_file(engine_file(root)).unwrap();
+        let stopped = std::cell::Cell::new(false);
+        let stop = || async {
+            stopped.set(true);
+            Ok(())
+        };
+        assert!(activate(root, Wsl, done, stop).await.unwrap());
+        assert!(stopped.get());
+    }
+
+    #[test]
     fn the_vm_size_defaults_to_4_cpus_and_the_memory_ceiling_within_the_host() {
         assert_eq!(clamp_size(None, None, 12, Some(96)), (4, 32));
         assert_eq!(clamp_size(None, None, 2, Some(8)), (2, 4));
@@ -2437,6 +2893,155 @@ mod tests {
         std::fs::write(&p, "[runtime]\nlinux_memory_gib = 8\n").unwrap();
         assert_eq!(dedicate_to_spaces(&p).unwrap(), None);
         assert_eq!(size_from_config(&p), (None, Some(8)));
+    }
+
+    /// The names in `dir`, sorted: a write leaves no temporary file behind.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn dedicating_never_replaces_a_config_it_cannot_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        for bytes in [
+            // One typo in a file full of settings.
+            &b"[default]\non = \"local\"\n\n[relay]\nspaces = tru\n"[..],
+            b"[default]\non = \"\xff\"\n",
+            b"runtime = \"builtin\"\n",
+            b"[[runtime]]\nlinux = \"builtin\"\n",
+        ] {
+            std::fs::write(&p, bytes).unwrap();
+            let e = dedicate_to_spaces(&p).unwrap_err().to_string();
+            assert!(e.contains("config.toml"), "{e}");
+            assert_eq!(std::fs::read(&p).unwrap(), bytes, "{e}");
+        }
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[test]
+    fn dedicating_keeps_every_other_setting_and_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        for (text, kept) in [
+            (
+                "# mine\n[default]\non = \"local\" # here\n\n[runtime]\nlinux = \"builtin\"\n",
+                &["# mine", "on = \"local\" # here", "linux = \"builtin\""][..],
+            ),
+            (
+                "runtime = { linux = \"builtin\", lume = \"system\" }\n",
+                &["linux = \"builtin\"", "lume = \"system\""],
+            ),
+            ("runtime.linux = \"builtin\"\n", &["linux = \"builtin\""]),
+            (
+                "[runtime.extra]\nkey = 1\n",
+                &["[runtime.extra]", "key = 1"],
+            ),
+        ] {
+            std::fs::write(&p, text).unwrap();
+            let (cpus, mem) = dedicate_to_spaces(&p).unwrap().expect("written");
+            let after = std::fs::read_to_string(&p).unwrap();
+            for k in kept {
+                assert!(after.contains(k), "{k} is gone from:\n{after}");
+            }
+            assert_eq!(size_from_config(&p), (Some(cpus), Some(mem)), "{after}");
+        }
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[test]
+    fn dedicating_keeps_a_size_the_owner_set_even_an_unusable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        for text in [
+            "[runtime]\nlinux_cpus = \"many\"\n",
+            "[runtime]\nlinux_memory_gib = 0\n",
+            "runtime = { linux_cpus = 2 }\n",
+        ] {
+            std::fs::write(&p, text).unwrap();
+            assert_eq!(dedicate_to_spaces(&p).unwrap(), None);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn dedicating_creates_a_missing_config_and_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("home/.cua/config.toml");
+        let (cpus, mem) = dedicate_to_spaces(&p).unwrap().expect("written");
+        assert_eq!(size_from_config(&p), (Some(cpus), Some(mem)));
+        assert_eq!(names_in(p.parent().unwrap()), ["config.toml"]);
+    }
+
+    #[test]
+    fn a_failed_config_write_changes_nothing_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the way: the rename over it fails.
+        let p = dir.path().join("config.toml");
+        std::fs::create_dir(&p).unwrap();
+        std::fs::write(p.join("inside"), "kept").unwrap();
+        assert!(replace_config(&p, b"new").is_err());
+        assert_eq!(std::fs::read_to_string(p.join("inside")).unwrap(), "kept");
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_write_replaces_the_file_whole_and_keeps_its_mode() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let old = "[default]\non = \"local\"\n";
+        for mode in [0o600, 0o640, 0o644] {
+            std::fs::write(&p, old).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            // A reader that opened the old file still reads all of it: it was
+            // replaced, not truncated and rewritten.
+            let mut reader = std::fs::File::open(&p).unwrap();
+            dedicate_to_spaces(&p).unwrap().expect("written");
+            let mut seen = String::new();
+            reader.read_to_string(&mut seen).unwrap();
+            assert_eq!(seen, old);
+            let now = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(now, mode, "{now:o}");
+        }
+        // Read-only: refused, although a rename could replace it.
+        std::fs::write(&p, old).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(dedicate_to_spaces(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), old);
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_is_edited_where_it_points() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, dotfiles) = (dir.path().join("home"), dir.path().join("dotfiles"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&dotfiles).unwrap();
+        let (link, real) = (home.join("config.toml"), dotfiles.join("cua.toml"));
+        symlink("../dotfiles/cua.toml", &link).unwrap();
+
+        // A link to nothing (an unmounted disk) is not an empty config.
+        assert!(dedicate_to_spaces(&link).is_err());
+        assert!(names_in(&dotfiles).is_empty());
+
+        std::fs::write(&real, "[default]\non = \"local\"\n").unwrap();
+        let (cpus, mem) = dedicate_to_spaces(&link).unwrap().expect("written");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let text = std::fs::read_to_string(&real).unwrap();
+        assert!(text.contains("on = \"local\""), "{text}");
+        assert_eq!(size_from_config(&real), (Some(cpus), Some(mem)));
+        assert_eq!(names_in(&home), ["config.toml"]);
+        assert_eq!(names_in(&dotfiles), ["cua.toml"]);
     }
 
     #[test]
@@ -2693,26 +3298,62 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_shares_only_the_job_directories_it_is_given() {
+    fn the_profile_shares_only_the_directories_it_is_given() {
+        let share = |path: &str, writable| Share {
+            path: path.into(),
+            writable,
+        };
         let shares = vec![
-            PathBuf::from("/Users/ada/.cua/jobs"),
-            PathBuf::from("/Users/ada/My Cua/job-data"),
+            share("/home/ada/.cua/jobs", true),
+            share("/home/ada/My Cua/job-data", true),
+            share("/home/ada/.cua/repo-cache", false),
         ];
         let y = profile_yaml_sharing("aarch64", 4, 4, &shares);
         assert!(y.contains("mountType: virtiofs\nmounts:\n"), "{y}");
         assert!(
-            y.contains("  - location: \"/Users/ada/.cua/jobs\"\n    writable: true\n"),
+            y.contains("  - location: \"/home/ada/.cua/jobs\"\n    writable: true\n"),
             "{y}"
         );
         assert!(
-            y.contains("  - location: \"/Users/ada/My Cua/job-data\"\n"),
+            y.contains("  - location: \"/home/ada/My Cua/job-data\"\n    writable: true\n"),
             "{y}"
         );
-        assert_eq!(y.matches("location:").count(), 2);
+        assert!(
+            y.contains("  - location: \"/home/ada/.cua/repo-cache\"\n    writable: false\n"),
+            "{y}"
+        );
+        assert_eq!(y.matches("location:").count(), 3);
         // Everything else is the same profile.
         assert!(y.starts_with(&profile_yaml("aarch64", 4, 4)));
         assert!(is_shared(&host::cua_home().join("jobs/cj-1-1/job")));
         assert!(!is_shared(&host::cua_home().join("host")));
+    }
+
+    #[test]
+    fn the_repo_cache_is_shared_read_only_and_apart_from_what_jobs_write() {
+        let shares = shares();
+        let (writable, read_only): (Vec<&Share>, Vec<&Share>) =
+            shares.iter().partition(|s| s.writable);
+        assert_eq!(writable.len(), JOB_SHARES.len());
+        let [cache] = read_only.as_slice() else {
+            panic!("{read_only:?}");
+        };
+        assert_eq!(cache.path, host::cua_home().join(REPO_CACHE_SHARE));
+        for w in writable {
+            assert!(!w.path.starts_with(&cache.path) && !cache.path.starts_with(&w.path));
+        }
+        let mount = |host: PathBuf, read_only| crate::Mount {
+            host,
+            guest: "/x".into(),
+            read_only,
+        };
+        assert!(check_shared(&mount(cache.path.clone(), true)).is_ok());
+        for inside in [cache.path.clone(), cache.path.join("m")] {
+            let e = check_shared(&mount(inside, false)).unwrap_err().to_string();
+            assert!(e.contains("mounted read-only"), "{e}");
+        }
+        assert!(check_shared(&mount(host::cua_home().join("job-cache/uv"), false)).is_ok());
+        assert!(check_shared(&mount(host::cua_home(), true)).is_err());
     }
 
     #[test]

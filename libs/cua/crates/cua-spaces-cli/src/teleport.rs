@@ -271,7 +271,7 @@ async fn push(
     match (&args.sandbox, &args.url) {
         (Some(name), _) => push_through_keyvault(host, name, &args, json, out).await,
         (None, Some(_)) if args.read_as_caller => {
-            eprintln!("{READ_AS_CALLER_WARNING}");
+            cua_cli::errln!("{READ_AS_CALLER_WARNING}");
             push_direct(cua, host, args, json, out).await
         }
         (None, Some(url)) => {
@@ -324,9 +324,10 @@ impl DestinationRegistry for cua_sdk::Spaces {
     }
 }
 
-/// The Space id a `--url` destination has once registered: the address
-/// (`host:port`) without scheme or path, as `direct:<authority>`; an id given
-/// as is stays as it is.
+/// The Space id a `--url` destination has once registered, read the way the
+/// registry reads it (default port, host spelling, `/m/<id>` relay addresses):
+/// any difference would take a Space the user already has for a new one. An
+/// address the registry refuses comes back as it is.
 pub fn destination_id(url: &str) -> String {
     let url = url.trim();
     if url.starts_with("space://")
@@ -334,19 +335,27 @@ pub fn destination_id(url: &str) -> String {
             .iter()
             .any(|p| url.starts_with(p))
     {
-        return url.to_string();
+        return cua_spaces::id::canonical_id(url);
     }
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split('/').next().unwrap_or(rest);
-    format!("direct:{authority}")
+    match cua_spacesd_client::Endpoint::parse(url) {
+        Ok(e) => match e.kind() {
+            cua_spacesd_client::EndpointKind::Relay { machine_id } => format!("relay:{machine_id}"),
+            _ => format!(
+                "direct:{}",
+                cua_sandbox_core::refs::authority(e.host(), e.port())
+            ),
+        },
+        Err(_) => url.to_string(),
+    }
 }
 
 /// Runs `push` against the destination `url` as a Space of the local daemon,
 /// so the read, the consent, the audit record and the wipe are the daemon's,
 /// as for `--sandbox`. A destination already registered is used as it is (its
 /// own token, and it stays). Otherwise it is registered for this push and
-/// forgotten after it, whether it worked or not; a destination that does not
-/// answer fails here, before anything is read or asked.
+/// forgotten after it, whether it worked, failed or was interrupted (its token
+/// must not stay behind); a destination that does not answer fails here, before
+/// anything is read or asked.
 pub async fn with_destination<R, F, Fut>(
     registry: &R,
     url: &str,
@@ -359,19 +368,59 @@ where
     Fut: std::future::Future<Output = Result<i32, CuaError>>,
 {
     let wanted = destination_id(url);
-    if registry.ids().await?.contains(&wanted) {
+    let known = registry.ids().await?;
+    if known.contains(&wanted) {
         return push(wanted).await;
     }
     let name = format!("teleport-destination-{}", std::process::id());
     let id = registry.add(url, token, &name).await.map_err(|e| match e {
         CuaError::PermissionDenied(_) | CuaError::InvalidArgument(_) => e,
         other => CuaError::Unsupported(format!(
-            "the destination {url} did not answer as a Cua Space, so nothing was read: {other}"
+            "the destination {wanted} did not answer as a Cua Space, so nothing was read: {other}"
         )),
     })?;
-    let result = push(id.clone()).await;
-    let _ = registry.remove(&id).await;
+    // From here on a signal must not end the process before the Space is
+    // forgotten. Polled first, so it is caught before the push starts.
+    let result = tokio::select! {
+        biased;
+        code = interrupted() => Ok(code),
+        r = push(id.clone()) => r,
+    };
+    if known.contains(&id) {
+        return result;
+    }
+    let forgotten = tokio::select! {
+        biased;
+        r = registry.remove(&id) => r.map_err(|e| e.to_string()),
+        _ = interrupted() => Err("interrupted".into()),
+    };
+    if let Err(e) = forgotten {
+        cua_cli::errln!(
+            "warning: {id} is still registered with its token ({e}); remove it with `cua spaces rm {id}`"
+        );
+    }
     result
+}
+
+/// Waits for Ctrl-C (or a request to stop); returns the exit code it means.
+async fn interrupted() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut stop) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                Ok(()) = tokio::signal::ctrl_c() => return 130,
+                Some(()) = stop.recv() => return 143,
+                else => {}
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    if tokio::signal::ctrl_c().await.is_ok() {
+        return 130;
+    }
+    // No signal can be caught here: only the push ends the command.
+    std::future::pending().await
 }
 
 /// `cua teleport push --sandbox NAME`: resolves the selection locally (the
@@ -417,13 +466,13 @@ async fn push_through_keyvault(
     let (_, selected, withheld) =
         cua_teleport::resolve_selection(&manifest, &selection).map_err(teleport_err)?;
     let paths: Vec<String> = selected.iter().map(|i| i.rel_path.clone()).collect();
-    eprintln!(
+    cua_cli::errln!(
         "teleporting {} to {sandbox}: {}",
         manifest.app_display_name,
         paths.join(", ")
     );
     if !withheld.is_empty() {
-        eprintln!(
+        cua_cli::errln!(
             "note: not sending {} (not selected); pass --include <item> to add it",
             withheld
                 .iter()
@@ -432,8 +481,14 @@ async fn push_through_keyvault(
                 .join(", ")
         );
     }
+    // A Chromium variant (Microsoft Edge) is captured from its own profile.
+    let app = if cua_teleport::layout::chrome::is_edge(&args.app.app) {
+        &args.app.app
+    } else {
+        &manifest.provider_id
+    };
     let spec = cua_keyvault::broker::ImportSpec {
-        app: manifest.provider_id.clone(),
+        app: app.clone(),
         profile: args.app.profile.clone(),
         sites: vec![],
         whole_app: true,
@@ -444,8 +499,13 @@ async fn push_through_keyvault(
         passwords: false,
         password_domains: None,
     };
+    let options = cua_keyvault::broker::DeliveryOptions {
+        close_running_app: false,
+        relay_plaintext_ack: args.relay_plaintext_ack,
+    };
+    let launch = !args.no_launch;
     let outcome = client
-        .import_and_teleport_launching(spec, sandbox.to_string(), false, !args.no_launch, |_| {})
+        .import_and_teleport_with_options(spec, sandbox.to_string(), false, launch, options, |_| {})
         .await
         .map_err(|e| CuaError::PermissionDenied(format!("{}: {e}", manifest.provider_id)))?;
     let delivery = outcome.deliveries.first().cloned().unwrap_or_default();
@@ -526,7 +586,7 @@ async fn push_direct(
     // the default selection left behind.
     let approval = Arc::new(|r: &ApprovalRequest<'_>| {
         let names: Vec<&str> = r.selected.iter().map(|i| i.rel_path.as_str()).collect();
-        eprintln!(
+        cua_cli::errln!(
             "teleporting {} to {}: {}",
             r.manifest.app_display_name,
             r.destination,
@@ -540,7 +600,7 @@ async fn push_direct(
             .map(|i| i.rel_path.as_str())
             .collect();
         if !left.is_empty() {
-            eprintln!(
+            cua_cli::errln!(
                 "note: not sending {} (not selected); pass --include <item> to add it",
                 left.join(", ")
             );
@@ -756,6 +816,21 @@ mod tests {
             "direct:box.example:443"
         );
         assert_eq!(destination_id("relay:abc"), "relay:abc");
+        // The registry's own spelling: default ports, host case, relay paths.
+        assert_eq!(
+            destination_id("http://box.example"),
+            "direct:box.example:80"
+        );
+        assert_eq!(
+            destination_id("https://Box.Example/"),
+            "direct:box.example:443"
+        );
+        assert_eq!(destination_id("box.example"), "direct:box.example:3211");
+        assert_eq!(destination_id("http://[::1]:3211"), "direct:[::1]:3211");
+        assert_eq!(
+            destination_id("https://relay.example/m/0123abcd4567ef89"),
+            "relay:0123abcd4567ef89"
+        );
         assert_eq!(destination_id("direct:h:1"), "direct:h:1");
     }
 
@@ -820,6 +895,57 @@ mod tests {
             Some("direct:10.0.0.5:3211")
         );
         assert!(reg.events.lock().unwrap().is_empty(), "no add, no remove");
+    }
+
+    /// A Space the user already has, named by a URL without its port or by its
+    /// relay address, keeps its record, its name and its token.
+    #[tokio::test]
+    async fn a_registered_space_named_by_another_spelling_is_not_replaced() {
+        for spelling in [
+            "http://Box.Example",
+            "https://relay.example/m/0123abcd4567ef89",
+        ] {
+            let endpoint = cua_spacesd_client::Endpoint::parse(spelling).unwrap();
+            let id = match endpoint.kind() {
+                cua_spacesd_client::EndpointKind::Relay { machine_id } => {
+                    format!("relay:{machine_id}")
+                }
+                _ => format!("direct:{}:{}", endpoint.host(), endpoint.port()),
+            };
+            let reg = FakeRegistry {
+                existing: vec![id.clone()],
+                ..Default::default()
+            };
+            let seen = std::sync::Mutex::new(None);
+            with_destination(&reg, spelling, None, |id| {
+                *seen.lock().unwrap() = Some(id);
+                async { Ok(0) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(seen.lock().unwrap().as_deref(), Some(id.as_str()));
+            assert!(reg.events.lock().unwrap().is_empty(), "no add, no remove");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupted_push_still_forgets_the_destination() {
+        for (signal, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+            let reg = FakeRegistry::default();
+            let got = with_destination(&reg, "10.0.0.5:3211", Some("t".into()), |_| async move {
+                // SAFETY: raises a signal in this process, which catches it.
+                unsafe { libc::raise(signal) };
+                std::future::pending().await
+            })
+            .await
+            .unwrap();
+            assert_eq!(got, code);
+            assert_eq!(
+                reg.events.lock().unwrap().last().unwrap(),
+                "remove direct:10.0.0.5:3211"
+            );
+        }
     }
 
     #[tokio::test]

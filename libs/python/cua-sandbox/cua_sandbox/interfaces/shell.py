@@ -47,7 +47,8 @@ class Shell:
             return CommandResult(
                 stdout=result.get("stdout", ""),
                 stderr=result.get("stderr", ""),
-                returncode=rc if rc is not None else 0,
+                # No exit status is not a success.
+                returncode=rc if rc is not None else -1,
             )
         # Some transports return a result object instead of a dict.
         return CommandResult(

@@ -8,13 +8,17 @@ import shutil
 import subprocess
 import threading
 import time
-from contextlib import AsyncExitStack
+from concurrent.futures import Future
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .schema import Element
 
 DeliveryMode = Literal["background", "foreground"]
+
+# The MCP client gives the server process a few seconds to exit, then kills it.
+_CLOSE_TIMEOUT_SECONDS = 10.0
 
 
 class DriverError(RuntimeError):
@@ -90,8 +94,13 @@ class WindowSnapshot:
                 details={"elements_complete": self.elements_complete},
             )
 
-    def element_for(self, element: Element) -> Element:
-        """Resolve the planned element in this snapshot without exposing raw state."""
+    def element_for(self, element: Element, planned: WindowSnapshot) -> Element:
+        """Resolve an element of the ``planned`` snapshot in this one.
+
+        Elements that share a role and label are told apart by their order, so
+        their number must not have changed since planning: an index alone may
+        belong to another field once the form has shifted.
+        """
 
         self.require_executable()
         matches = [candidate for candidate in self.elements if candidate.index == element.index]
@@ -101,31 +110,34 @@ class WindowSnapshot:
                 "The planned element is not unique in the fresh window snapshot",
                 details={"element_index": element.index, "matches": len(matches)},
             )
-        current = matches[0]
-        if current.role != element.role or current.label != element.label:
-            semantic_matches = [
-                candidate
-                for candidate in self.elements
-                if candidate.role == element.role and candidate.label == element.label
-            ]
-            if len(semantic_matches) != 1:
-                raise DriverError(
-                    "element_identity_changed",
-                    "The planned element could not be uniquely identified after re-observation",
-                    details={
-                        "element_index": element.index,
-                        "role": element.role,
-                        "label": element.label,
-                        "matches": len(semantic_matches),
-                    },
-                )
-            current = semantic_matches[0]
-        return current
+        peers = planned._same_role_and_label(element)
+        semantic_matches = self._same_role_and_label(element)
+        positions = [i for i, peer in enumerate(peers) if peer.index == element.index]
+        if len(positions) != 1 or len(semantic_matches) != len(peers):
+            raise DriverError(
+                "element_identity_changed",
+                "The planned element could not be uniquely identified after re-observation",
+                details={
+                    "element_index": element.index,
+                    "role": element.role,
+                    "label": element.label,
+                    "matches": len(semantic_matches),
+                    "planned_matches": len(peers),
+                },
+            )
+        return semantic_matches[positions[0]]
 
-    def token_for(self, element: Element) -> str:
+    def _same_role_and_label(self, element: Element) -> list[Element]:
+        return [
+            candidate
+            for candidate in self.elements
+            if candidate.role == element.role and candidate.label == element.label
+        ]
+
+    def token_for(self, element: Element, planned: WindowSnapshot) -> str:
         """Resolve an element only within this snapshot, never by bare index."""
 
-        current = self.element_for(element)
+        current = self.element_for(element, planned)
         if not current.element_token:
             raise DriverError(
                 "element_token_missing",
@@ -461,23 +473,43 @@ class McpDriver(BaseDriver):
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
         self._session: Any = None
-        self._stack: AsyncExitStack | None = None
+        self._server: asyncio.Task[None] | None = None
+        self._stopped = threading.Event()
+        ready: Future[None] = Future()
+        self._loop.call_soon_threadsafe(self._start, ready)
         try:
-            self._run(self._connect())
-        except Exception:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join(timeout=1)
+            ready.result(timeout=self.timeout_seconds)
+        except TimeoutError as exc:
+            self.close()
+            raise DriverError("driver_timeout", "Cua Driver MCP operation timed out") from exc
+        except BaseException:
+            self.close()
             raise
 
-    def _run(self, coroutine: Any) -> Any:
-        future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
-        try:
-            return future.result(timeout=self.timeout_seconds)
-        except TimeoutError as exc:
-            future.cancel()
-            raise DriverError("driver_timeout", "Cua Driver MCP operation timed out") from exc
+    def _start(self, ready: Future[None]) -> None:
+        self._server = self._loop.create_task(self._serve(ready))
 
-    async def _connect(self) -> None:
+    async def _serve(self, ready: Future[None]) -> None:
+        """Own the server process until cancelled.
+
+        One task both enters and exits the MCP contexts: their cancel scopes
+        cannot be exited from another task, which would leave the process behind.
+        """
+        try:
+            # Errors while the process shuts down have nobody left to report to.
+            with suppress(Exception):
+                async with AsyncExitStack() as stack:
+                    try:
+                        await self._connect(stack)
+                    except Exception as exc:
+                        ready.set_exception(exc)
+                        return
+                    ready.set_result(None)
+                    await asyncio.Event().wait()
+        finally:
+            self._stopped.set()
+
+    async def _connect(self, stack: AsyncExitStack) -> None:
         try:
             from mcp import ClientSession, StdioServerParameters
             from mcp.client.stdio import stdio_client
@@ -487,11 +519,10 @@ class McpDriver(BaseDriver):
                 "The MCP transport requires the optional 'mcp' dependency",
             ) from exc
 
-        self._stack = AsyncExitStack()
-        read, write = await self._stack.enter_async_context(
+        read, write = await stack.enter_async_context(
             stdio_client(StdioServerParameters(command=self.binary, args=["mcp"]))
         )
-        self._session = await self._stack.enter_async_context(ClientSession(read, write))
+        self._session = await stack.enter_async_context(ClientSession(read, write))
         await self._session.initialize()
         tools_result = await self._session.list_tools()
         self._available_tools = {
@@ -521,9 +552,17 @@ class McpDriver(BaseDriver):
         payload = {key: value for key, value in args.items() if value is not None}
         started = time.perf_counter()
         try:
-            data, is_error = self._run(self._call(tool, payload))
-        except DriverError:
-            raise
+            future = asyncio.run_coroutine_threadsafe(self._call(tool, payload), self._loop)
+            data, is_error = future.result(timeout=self.timeout_seconds)
+        except TimeoutError as exc:
+            future.cancel()
+            # The request was sent, so the driver may have acted on it.
+            raise DriverError(
+                "driver_timeout",
+                f"Cua Driver tool '{tool}' timed out",
+                tool=tool,
+                outcome_unknown=True,
+            ) from exc
         except Exception as exc:
             raise DriverError(
                 "driver_transport_failed",
@@ -546,13 +585,18 @@ class McpDriver(BaseDriver):
         return data
 
     def close(self) -> None:
-        if self._stack is not None:
-            try:
-                self._run(self._stack.aclose())
-            except Exception:
-                pass
+        if self._loop.is_closed():
+            return
+        self._loop.call_soon_threadsafe(self._cancel_server)
+        self._stopped.wait(timeout=_CLOSE_TIMEOUT_SECONDS)
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=1)
+        if not self._thread.is_alive():
+            self._loop.close()
+
+    def _cancel_server(self) -> None:
+        if self._server is not None:
+            self._server.cancel()
 
 
 def CuaDriver(

@@ -40,95 +40,156 @@ const defaultSerializer = (obj: unknown): unknown => {
   return obj;
 };
 
+// The Date fields of the stored items. Other strings stay strings even if they look like a date:
+// a message or command output can be nothing but a timestamp.
+const DATE_KEYS = ['created', 'updated'];
+
 // Default deserializer for objects with Date properties
 const defaultDeserializer = (obj: unknown): unknown => {
-  if (!obj || typeof obj !== 'object') return obj;
+  if (!isRecord(obj)) return obj;
 
-  if (Array.isArray(obj)) {
-    return obj.map(defaultDeserializer);
-  }
-
-  if (isRecord(obj)) {
-    const deserialized: Record<string, unknown> = {};
-
-    for (const [key, value] of Object.entries(obj)) {
-      if (typeof value === 'string' && isISODateString(value)) {
-        // Try to parse as Date if it looks like an ISO string
-        const date = new Date(value);
-        deserialized[key] = Number.isNaN(date.getTime()) ? value : date;
-      } else if (value && typeof value === 'object') {
-        deserialized[key] = defaultDeserializer(value);
-      } else {
-        deserialized[key] = value;
-      }
+  const deserialized = { ...obj };
+  for (const key of DATE_KEYS) {
+    const value = deserialized[key];
+    if (typeof value === 'string' && isISODateString(value)) {
+      const date = new Date(value);
+      if (!Number.isNaN(date.getTime())) deserialized[key] = date;
     }
-
-    return deserialized;
   }
-
-  return obj;
+  return deserialized;
 };
 
-// Save array of items to localStorage
-export const saveItemsToLocalStorage = <T>(items: T[], config: StorageConfig<T>): void => {
-  try {
-    if (typeof window === 'undefined') return;
-    const serializer = config.serialize || defaultSerializer;
-    const serializedItems = items.map(serializer);
-    localStorage.setItem(config.storageKey, JSON.stringify(serializedItems));
-  } catch (error) {
-    console.error(`Failed to save items to localStorage (${config.storageKey}):`, error);
+/** Stored data exists but cannot be read. It is left as it is and never overwritten. */
+export class StorageReadError extends Error {
+  override name = 'StorageReadError';
+
+  constructor(
+    readonly storageKey: string,
+    options?: ErrorOptions
+  ) {
+    super(
+      `Saved data in this browser ("${storageKey}") is damaged and could not be read. ` +
+        'It was left unchanged. Back up or remove that entry in your browser storage, then reload.',
+      options
+    );
   }
-};
+}
 
-// Load array of items from localStorage
-export const loadItemsFromLocalStorage = <T>(config: StorageConfig<T>): T[] => {
-  try {
-    if (typeof window === 'undefined') return [];
-    const stored = localStorage.getItem(config.storageKey);
-    if (!stored) return [];
+/** New data could not be stored. The previously stored data is still in place. */
+export class StorageWriteError extends Error {
+  override name = 'StorageWriteError';
 
-    const parsedItems: unknown = JSON.parse(stored);
-
-    if (!Array.isArray(parsedItems)) {
-      console.warn(`Expected array but got ${typeof parsedItems} from localStorage`);
-      return [];
-    }
-
-    const deserializer = config.deserialize || defaultDeserializer;
-    return parsedItems.map((item) => deserializer(item) as T);
-  } catch (error) {
-    console.error(`Failed to load items from localStorage (${config.storageKey}):`, error);
-    return [];
+  constructor(
+    readonly storageKey: string,
+    options?: ErrorOptions
+  ) {
+    super(
+      isQuotaExceeded(options?.cause)
+        ? 'Browser storage is full. Delete old chats to free up space.'
+        : `Could not save to browser storage ("${storageKey}").`,
+      options
+    );
   }
-};
+}
 
-// Save single item to localStorage
-export const saveItemToLocalStorage = <T>(item: T, config: StorageConfig<T>): void => {
+function isQuotaExceeded(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null | undefined)?.name;
+  return name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED';
+}
+
+// Null when there is no storage at all: on the server, or where the browser blocks access to it.
+function getStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
   try {
-    if (typeof window === 'undefined') return;
-    const serializer = config.serialize || defaultSerializer;
-    const serializedItem = serializer(item);
-    localStorage.setItem(config.storageKey, JSON.stringify(serializedItem));
-  } catch (error) {
-    console.error(`Failed to save item to localStorage (${config.storageKey}):`, error);
-  }
-};
-
-// Load single item from localStorage
-export const loadItemFromLocalStorage = <T>(config: StorageConfig<T>): T | null => {
-  try {
-    if (typeof window === 'undefined') return null;
-    const stored = localStorage.getItem(config.storageKey);
-    if (!stored) return null;
-
-    const parsedItem: unknown = JSON.parse(stored);
-    const deserializer = config.deserialize || defaultDeserializer;
-    return deserializer(parsedItem) as T;
-  } catch (error) {
-    console.error(`Failed to load item from localStorage (${config.storageKey}):`, error);
+    return localStorage ?? null;
+  } catch {
     return null;
   }
+}
+
+// Returns undefined only if nothing is stored. Throws StorageReadError if something is stored that
+// cannot be read, so callers never mistake damaged data for no data.
+function readStoredValue(storage: Storage, storageKey: string): unknown {
+  try {
+    const stored = storage.getItem(storageKey);
+    return stored ? JSON.parse(stored) : undefined;
+  } catch (error) {
+    throw new StorageReadError(storageKey, { cause: error });
+  }
+}
+
+function readStoredArray(storage: Storage, storageKey: string): unknown[] {
+  const value = readStoredValue(storage, storageKey);
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new StorageReadError(storageKey, {
+      cause: new TypeError(`Expected an array but got ${typeof value}`),
+    });
+  }
+  return value;
+}
+
+function writeStoredValue(storage: Storage, storageKey: string, value: unknown): void {
+  try {
+    // A failed setItem leaves the old value in place
+    storage.setItem(storageKey, JSON.stringify(value));
+  } catch (error) {
+    throw new StorageWriteError(storageKey, { cause: error });
+  }
+}
+
+/**
+ * Save an array of items to localStorage.
+ * @throws StorageReadError if the key holds unreadable data, which is not overwritten
+ * @throws StorageWriteError if the browser refuses the write, for example because storage is full
+ */
+export const saveItemsToLocalStorage = <T>(items: T[], config: StorageConfig<T>): void => {
+  const storage = getStorage();
+  if (!storage) return;
+  readStoredArray(storage, config.storageKey);
+  const serializer = config.serialize || defaultSerializer;
+  writeStoredValue(
+    storage,
+    config.storageKey,
+    items.map((item) => serializer(item))
+  );
+};
+
+/**
+ * Load an array of items from localStorage. Returns an empty array only if nothing is stored.
+ * @throws StorageReadError if the stored data is unreadable
+ */
+export const loadItemsFromLocalStorage = <T>(config: StorageConfig<T>): T[] => {
+  const storage = getStorage();
+  if (!storage) return [];
+  const deserializer = config.deserialize || defaultDeserializer;
+  return readStoredArray(storage, config.storageKey).map((item) => deserializer(item) as T);
+};
+
+/**
+ * Save a single item to localStorage.
+ * @throws StorageReadError if the key holds unreadable data, which is not overwritten
+ * @throws StorageWriteError if the browser refuses the write, for example because storage is full
+ */
+export const saveItemToLocalStorage = <T>(item: T, config: StorageConfig<T>): void => {
+  const storage = getStorage();
+  if (!storage) return;
+  readStoredValue(storage, config.storageKey);
+  const serializer = config.serialize || defaultSerializer;
+  writeStoredValue(storage, config.storageKey, serializer(item));
+};
+
+/**
+ * Load a single item from localStorage. Returns null if nothing is stored.
+ * @throws StorageReadError if the stored data is unreadable
+ */
+export const loadItemFromLocalStorage = <T>(config: StorageConfig<T>): T | null => {
+  const storage = getStorage();
+  if (!storage) return null;
+  const value = readStoredValue(storage, config.storageKey);
+  if (value === undefined) return null;
+  const deserializer = config.deserialize || defaultDeserializer;
+  return deserializer(value) as T;
 };
 
 // Clear items from localStorage

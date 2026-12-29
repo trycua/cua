@@ -85,7 +85,12 @@ impl Endpoint {
         if url.host_str().is_none_or(str::is_empty) {
             return Err(Error::InvalidEndpoint(format!("{input}: missing host")));
         }
-        if !input.contains("://") && url.port().is_none() {
+        // `h:80` parses as `http://h`, without a port: https, whose own port
+        // is another, tells it from a bare `h`.
+        if !input.contains("://")
+            && url.port().is_none()
+            && Url::parse(&format!("https://{input}")).is_ok_and(|u| u.port().is_none())
+        {
             let _ = url.set_port(Some(SPACESD_DEFAULT_PORT));
         }
         url.set_query(None);
@@ -139,14 +144,39 @@ impl Endpoint {
     }
 
     /// Absolute HTTP URL of `path` (which may carry a query) under this
-    /// endpoint's prefix.
+    /// endpoint's prefix. `path` may come from the guest and never leaves the
+    /// prefix (another machine's, on a relay, with this client's
+    /// credentials): its dot segments, plain or percent-encoded, its fragment
+    /// and control characters are dropped.
     pub fn http_url(&self, path: &str) -> String {
-        let path = if path.starts_with('/') {
-            path.to_string()
-        } else {
-            format!("/{path}")
+        let path: String = path
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_ascii_control())
+            .collect();
+        let (path, query) = match path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (path.as_str(), None),
         };
-        format!("{}{}{}", self.origin(), self.path_prefix(), path)
+        let mut url = format!("{}{}", self.origin(), self.path_prefix());
+        // URL parsers read a backslash as a slash.
+        let segments = path.strip_prefix(['/', '\\']).unwrap_or(path);
+        let mut empty = true;
+        for segment in segments.split(['/', '\\']).filter(|s| !climbs(s)) {
+            url.push('/');
+            url.push_str(segment);
+            empty = false;
+        }
+        if empty {
+            url.push('/');
+        }
+        if let Some(query) = query {
+            url.push('?');
+            url.push_str(query);
+        }
+        url
     }
 
     /// Absolute WebSocket URL (`ws`/`wss`) of `path` under this endpoint.
@@ -160,6 +190,16 @@ impl Endpoint {
             http
         }
     }
+}
+
+/// Whether a path segment is, or once decoded contains, `.` or `..`.
+fn climbs(segment: &str) -> bool {
+    let decoded = segment
+        .to_ascii_lowercase()
+        .replace("%2e", ".")
+        .replace("%2f", "/")
+        .replace("%5c", "/");
+    decoded.split('/').any(|part| matches!(part, "." | ".."))
 }
 
 fn classify(url: &Url) -> EndpointKind {
@@ -195,6 +235,21 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_host_keeps_port_80() {
+        for (input, origin) in [
+            ("10.0.0.5:80", "http://10.0.0.5"),
+            ("[::1]:80", "http://[::1]"),
+            ("sandbox.local:80/m/abc", "http://sandbox.local"),
+        ] {
+            let e = Endpoint::parse(input).unwrap();
+            assert_eq!(e.port(), 80, "{input}");
+            assert_eq!(e.origin(), origin, "{input}");
+        }
+        assert_eq!(Endpoint::parse("10.0.0.5:443").unwrap().port(), 443);
+        assert_eq!(Endpoint::parse("[::1]").unwrap().port(), 3211);
+    }
+
+    #[test]
     fn explicit_scheme_keeps_scheme_default_port() {
         let e = Endpoint::parse("https://env.example.com").unwrap();
         assert_eq!(e.port(), 443);
@@ -215,6 +270,48 @@ mod tests {
             }
         );
         assert_eq!(e.ws_url("/media"), "wss://relay.example/m/abc123/media");
+    }
+
+    #[test]
+    fn a_path_from_the_guest_stays_on_its_machine() {
+        let e = Endpoint::parse("https://relay.example/m/mine").unwrap();
+        for path in [
+            "/../theirs/media?ticket=a",
+            "../theirs/media?ticket=a",
+            "/x/../../theirs/media",
+            "/%2e%2E/theirs/media",
+            "/.%2e/theirs/media",
+            "/..%2ftheirs/media",
+            "/%2e%2e%5ctheirs/media",
+            "\\..\\theirs/media",
+            "/.\t./theirs/media",
+            "/..",
+            "/..?x=1",
+            "/media#/../../theirs",
+        ] {
+            for url in [e.http_url(path), e.ws_url(path)] {
+                let parsed = Url::parse(&url).unwrap();
+                assert!(parsed.path().starts_with("/m/mine/"), "{path}: {url}");
+                assert!(!parsed.path().to_lowercase().contains("%2e"), "{url}");
+                assert_eq!(parsed.host_str(), Some("relay.example"), "{url}");
+            }
+        }
+        // Everything else arrives as it is.
+        for path in [
+            "/",
+            "/media?ticket=a..b/../c",
+            "/files/a%20b/..hidden/v1.2/",
+            "/a//b",
+            "/a%2Fb",
+            "/?q=1",
+        ] {
+            assert_eq!(
+                e.http_url(path),
+                format!("https://relay.example/m/mine{path}")
+            );
+        }
+        assert_eq!(e.http_url("media"), "https://relay.example/m/mine/media");
+        assert_eq!(e.http_url(""), "https://relay.example/m/mine/");
     }
 
     #[test]

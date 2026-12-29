@@ -17,6 +17,8 @@
 pub mod agent_config;
 pub mod agent_setup;
 pub mod agents;
+#[cfg(test)]
+mod app_commands;
 pub mod app_core;
 pub mod auth;
 pub mod biometric;
@@ -28,9 +30,11 @@ pub mod devices;
 pub mod geometry;
 pub mod host;
 pub mod host_backend;
+pub mod hotspot;
 pub mod installer;
 pub mod keyvault;
 pub mod login_item;
+mod media_csp;
 pub mod persistent;
 pub mod presence;
 pub mod sf_symbol;
@@ -40,6 +44,8 @@ pub mod telemetry;
 pub mod tray;
 pub mod viewer_windows;
 pub mod webview_data;
+#[cfg(test)]
+mod window_access;
 pub mod window_drag;
 
 use std::sync::Mutex;
@@ -395,10 +401,15 @@ fn host_backend(core: &std::sync::Arc<core::AppCore>) -> std::sync::Arc<dyn host
     ))
 }
 
+/// The app's compiled configuration, assets and window permissions.
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let config = core::CoreConfig::from_env();
-    telemetry::init(&config.home);
+    let mut config = core::CoreConfig::from_env();
+    config.usage = Some(telemetry::init(&config.home));
     let core = core::AppCore::new(config);
 
     tauri::Builder::default()
@@ -472,6 +483,8 @@ pub fn run() {
             commands::launch_agent_terminal,
             commands::open_space_stream,
             commands::close_space_stream,
+            commands::space_clipboard_setting,
+            commands::set_space_clipboard,
             commands::teleport_manifest,
             commands::teleport_push,
             commands::teleport_catalog,
@@ -494,6 +507,8 @@ pub fn run() {
             viewer_windows::set_window_stream,
             viewer_windows::stream_remote_windows,
             viewer_windows::resize_stream_window,
+            viewer_windows::close_own_stream_window,
+            viewer_windows::set_own_stream_window_title,
             viewer_windows::open_teleport_picker,
             viewer_windows::close_teleport_picker,
             viewer_windows::teleport_picker_config,
@@ -669,7 +684,10 @@ pub fn run() {
 
             // Loopback control server: `cua daemon mcp` asks the app to pin,
             // open or window-stream a Space through it.
-            control::spawn(app.handle().clone(), core.clone());
+            app.manage(control::spawn(app.handle().clone(), core.clone()));
+
+            // `hotspot:changed`, also when the tunnel drops on its own.
+            commands::forward_hotspot(app.handle().clone(), core.clone());
 
             // Connect to (or start) `cua daemon` in the background, so CLI and
             // MCP clients share Spaces with the app. A failure is only logged.
@@ -774,7 +792,7 @@ pub fn run() {
                             files,
                         };
                         let state = handle.state::<viewer_windows::TeleportPickerState>();
-                        let _ = viewer_windows::open_teleport_picker(handle.clone(), state, request);
+                        let _ = viewer_windows::open_teleport_picker(handle.clone(), state, request).await;
                     });
                 }
                 // Captures: `switcher` expands the notch panel without the
@@ -866,10 +884,13 @@ pub fn run() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building Cua Spaces")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(server) = app.try_state::<control::ControlServer>() {
+                    server.shutdown();
+                }
                 // Flush queued usage events briefly; the rest are spooled.
                 telemetry::shutdown();
             }
@@ -888,7 +909,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod open_web_url_tests {
-    use super::{checked_support_mailto, checked_web_url};
+    use super::checked_web_url;
 
     #[test]
     fn only_plain_web_urls_reach_the_opener() {

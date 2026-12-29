@@ -5,12 +5,12 @@
 //! reports its seed and the exact command that replays it.
 
 use crate::collect::{Sources, collect};
-use crate::inject::{FaultTable, run_sh};
+use crate::inject::{End, FaultTable, run_child, run_sh};
 use crate::inventory::{Report, Wanted};
 use crate::plan::{Plan, Step, StepKind};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,52 +93,24 @@ fn exec_op(
         )
         .env("CHAOS_ACTOR", step.actor.to_string())
         .env("CHAOS_SEED", plan.seed.to_string())
-        .env("CHAOS_DIR", &cfg.dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("CHAOS_DIR", &cfg.dir);
     for (k, v) in env {
         c.env(k, v);
     }
-    let mut child = match c.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return StepResult {
-                index,
-                step: step.clone(),
-                outcome: "failed".into(),
-                output: format!("{exe}: {e}"),
-            };
-        }
+    // `kill_after_ms`: the client dies mid-operation, with no cleanup.
+    let kill_after = kill_after.map(Duration::from_millis);
+    let (outcome, output) = match run_child(&mut c, kill_after, cfg.step_timeout) {
+        Ok(done) => (
+            match done.end {
+                End::Exited(true) => "ok",
+                End::Exited(false) => "failed",
+                End::Killed => "killed",
+                End::TimedOut => "timeout",
+            },
+            (done.stdout + &done.stderr).chars().take(2000).collect(),
+        ),
+        Err(e) => ("failed", format!("{exe}: {e}")),
     };
-    let start = Instant::now();
-    let outcome = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break if st.success() { "ok" } else { "failed" },
-            Ok(None) => {
-                if kill_after.is_some_and(|k| start.elapsed() >= Duration::from_millis(k)) {
-                    // The client dies mid-operation: SIGKILL, no cleanup.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break "killed";
-                }
-                if start.elapsed() > cfg.step_timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break "timeout";
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break "failed",
-        }
-    };
-    let output = child
-        .wait_with_output()
-        .map(|o| {
-            let mut s = String::from_utf8_lossy(&o.stdout).to_string();
-            s.push_str(&String::from_utf8_lossy(&o.stderr));
-            s.chars().take(2000).collect()
-        })
-        .unwrap_or_default();
     StepResult {
         index,
         step: step.clone(),
@@ -193,36 +165,39 @@ pub fn run(cfg: &RunConfig, plan: &Plan, scope: &str) -> RunResult {
     }
     // Undo every fault, newest first, whatever happened.
     for a in applied.iter().rev() {
-        if let Some(u) = &a.undo {
-            let (ok, out) = run_sh(u, &base_env, Duration::from_secs(60));
-            if !ok {
-                fault_errors.push(format!("undo of {} failed: {}", a.name, out.trim()));
-            }
+        if let Some(u) = &a.undo
+            && let Err(out) = run_sh(u, &base_env, Duration::from_secs(60))
+        {
+            fault_errors.push(format!("undo of {} failed: {}", a.name, out.trim()));
         }
     }
-    if let Some(c) = &cfg.cleanup_cmd {
-        let (ok, out) = run_sh(c, &base_env, Duration::from_secs(600));
-        if !ok {
-            fault_errors.push(format!("cleanup failed: {}", out.trim()));
-        }
+    if let Some(c) = &cfg.cleanup_cmd
+        && let Err(out) = run_sh(c, &base_env, Duration::from_secs(600))
+    {
+        fault_errors.push(format!("cleanup failed: {}", out.trim()));
     }
     let settle_start = Instant::now();
-    let report = loop {
-        let wanted: Wanted = cfg
-            .wanted_cmd
-            .as_ref()
-            .and_then(|c| {
-                let (ok, out) = run_sh(c, &base_env, Duration::from_secs(60));
-                ok.then(|| serde_json::from_str(&out).ok()).flatten()
-            })
-            .unwrap_or_default();
+    let (report, wanted_error) = loop {
+        let wanted = match &cfg.wanted_cmd {
+            Some(c) => run_sh(c, &base_env, Duration::from_secs(60)).and_then(|out| {
+                serde_json::from_str::<Wanted>(&out).map_err(|e| format!("not a Wanted: {e}"))
+            }),
+            None => Ok(Wanted::default()),
+        };
+        let (wanted, error) = match wanted {
+            Ok(w) => (w, None),
+            Err(e) => (Wanted::default(), Some(e)),
+        };
         let after = collect(scope, "after", &cfg.sources);
         let r = after.leaks(&baseline, &wanted);
         if r.is_clean() || settle_start.elapsed() >= cfg.settle {
-            break r;
+            break (r, error);
         }
         std::thread::sleep(Duration::from_secs(2));
     };
+    if let Some(e) = wanted_error {
+        fault_errors.push(format!("wanted command failed: {}", e.trim()));
+    }
     let mut steps = results.lock().expect("results").clone();
     steps.sort_by_key(|s| s.index);
     RunResult {
@@ -318,6 +293,39 @@ mod tests {
             .insert("kill_after_ms".into(), serde_json::json!(50));
         let r = run(&c, &plan, "t");
         assert_eq!(r.killed(), 1);
+    }
+
+    #[test]
+    fn a_chatty_driver_and_the_daemon_it_starts_do_not_hold_the_run_up() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("state")).unwrap();
+        let mut c = cfg(d.path(), "sleep 8 & head -c 1000000 /dev/zero | tr '\\0' x");
+        c.step_timeout = Duration::from_secs(4);
+        let mut plan = small_plan(1);
+        plan.steps.retain(|s| s.kind == StepKind::Op);
+        plan.steps.truncate(1);
+        let start = Instant::now();
+        let r = run(&c, &plan, "t");
+        assert_eq!(r.steps[0].outcome, "ok");
+        assert_eq!(r.steps[0].output.len(), 2000);
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn the_cleanup_and_wanted_commands_follow_the_kill_rule() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("state")).unwrap();
+        let mut c = cfg(d.path(), "true");
+        // `false` first: were it run, nothing would be signalled.
+        c.cleanup_cmd = Some("false && kill -KILL -1".into());
+        c.wanted_cmd = Some("false && kill -KILL 0".into());
+        let mut plan = small_plan(1);
+        plan.steps.clear();
+        let r = run(&c, &plan, "t");
+        assert_eq!(r.fault_errors.len(), 2, "{:?}", r.fault_errors);
+        for e in &r.fault_errors {
+            assert!(e.contains("refusing"), "{e}");
+        }
     }
 
     #[test]

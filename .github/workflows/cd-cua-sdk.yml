@@ -101,13 +101,16 @@ jobs:
         run: .github/scripts/check_spacesd_published.sh "$CUA_RELEASE_REPOSITORY"
       - id: v
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/cua-sdk-v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/cua-sdk-v}"
             PUBLISH=true
           else
-            VERSION="${{ inputs.version }}"
-            PUBLISH="${{ inputs.publish }}"
+            VERSION="$INPUT_VERSION"
+            PUBLISH="$INPUT_PUBLISH"
           fi
           # Signed artifacts carry the workflow ref in their Sigstore
           # identity, and the installers accept only a release tag: publish
@@ -210,16 +213,14 @@ jobs:
             apt_bootstrap
             echo "apt mirror used: archive.debian.org (snapshot fallback)"
           fi
-          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 20 https://deb.nodesource.com/setup_22.x | bash -
-          apt_retry apt-get install -y nodejs
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: ${{ matrix.target }}
-      - uses: actions/setup-node@v4
-        if: matrix.container == ''
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
@@ -436,12 +437,12 @@ jobs:
           [ -f "$RUNNER_TEMP/signing.txt" ] || echo "${{ matrix.label }}: no OS code signing on Linux (Sigstore bundle only)" > "$RUNNER_TEMP/signing.txt"
           mkdir -p "$RUNNER_TEMP/signing" && cp "$RUNNER_TEMP/signing.txt" "$RUNNER_TEMP/signing/${{ matrix.label }}.txt"
           cat "$RUNNER_TEMP/signing.txt"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-${{ matrix.label }}
           path: libs/cua/native/${{ matrix.label }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: signing-${{ matrix.label }}
           path: ${{ runner.temp }}/signing/${{ matrix.label }}.txt
@@ -470,7 +471,7 @@ jobs:
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: native-*
           path: native
@@ -568,7 +569,7 @@ jobs:
       # from the CLI archives (libs/cua/python/cli/build_thin_wheel.py).
       - name: Drop the bundled cua-cli wheel
         run: rm libs/cua/python/dist/cua_cli-*.whl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wheel-${{ matrix.platform }}-${{ matrix.arch }}
           path: libs/cua/python/dist/*.whl
@@ -583,15 +584,16 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
           df -h /
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: wasm32-unknown-unknown
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: native-*
           path: ${{ runner.temp }}/downloads
@@ -623,7 +625,7 @@ jobs:
           .github/scripts/check_static_spacesd_packaged.sh "$RUNNER_TEMP/npm" | tee "$RUNNER_TEMP/spacesd-check.txt"
           # Both Linux native packages, not just whichever was packed.
           test "$(grep -c '^ok    npm trycua-cua-linux-' "$RUNNER_TEMP/spacesd-check.txt")" = 2
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm
           path: ${{ runner.temp }}/npm/*.tgz
@@ -651,8 +653,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: ${{ matrix.target }}
       - name: Build libcua_sdk.a (${{ matrix.target }})
         shell: bash
@@ -664,7 +667,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
           IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         run: libs/cua/swift/scripts/build-xcframework.sh --slice "${{ matrix.target }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: xcframework-slice-${{ matrix.target }}
           path: libs/cua/swift/build/slices/${{ matrix.target }}/libcua_sdk.a
@@ -676,7 +679,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: xcframework-slice-*
           path: ${{ runner.temp }}/slices
@@ -689,7 +692,7 @@ jobs:
             mv "$RUNNER_TEMP/slices/xcframework-slice-$t" "$RUNNER_TEMP/slices/$t"
           done
           libs/cua/swift/scripts/build-xcframework.sh --assemble "$RUNNER_TEMP/slices" --ios --zip | tee xcframework.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: xcframework
           path: |
@@ -708,7 +711,9 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - name: Install buf
         uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
         with:
@@ -727,7 +732,7 @@ jobs:
       # No protoc on purpose: the published cua-proto must build without one.
       - name: Package and verify the crates (cargo publish --dry-run)
         run: libs/cua/scripts/publish-crates.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: proto-tarball
           path: dist-proto/cua-proto-*.tar.gz
@@ -744,11 +749,11 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
       - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
@@ -984,7 +989,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - name: Publish cua-sdk and the crates it needs to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
@@ -1014,7 +1021,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: xcframework
           path: dist/xcframework
@@ -1059,7 +1066,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: |
             .github/scripts
@@ -1088,7 +1095,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: |
             .github/scripts

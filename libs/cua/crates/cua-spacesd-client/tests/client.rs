@@ -106,6 +106,9 @@ both_transports!(
     a_silent_start_times_out,
     spawn_reattach_by_tag_with_scrollback,
     stdin_roundtrip,
+    concurrent_writes_survive_a_retry_in_order,
+    a_failed_write_does_not_block_later_ones,
+    an_abandoned_write_does_not_block_later_ones,
     small_upload_download_and_typed_errors,
     computer_wrappers,
     open_media_returns_ws_url,
@@ -247,6 +250,73 @@ async fn stdin_roundtrip(t: Transport) {
     h.close_stdin().await.unwrap();
     let out = h.wait().await.unwrap();
     assert_eq!(out.stdout_str(), "hello stdin");
+}
+
+/// The first of two concurrent writes is retried: the second must wait for
+/// it, or the Space takes the retried chunk for a duplicate and drops it.
+async fn concurrent_writes_survive_a_retry_in_order(t: Transport) {
+    let srv = server().await;
+    // The second write starts well inside the first one's backoff.
+    let opts = ConnectOptions::parse(&srv.url())
+        .unwrap()
+        .token(TOKEN)
+        .transport(pref(t))
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(1),
+        });
+    let env = SpacesdClient::connect(opts).await.unwrap();
+    let h = env.spawn(Command::new("cat").stdin(true)).await.unwrap();
+    srv.state.fail_next_inputs([tonic::Code::Unavailable]);
+    let (first, second) = tokio::join!(h.write_stdin(Bytes::from_static(b"first ")), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        h.write_stdin(Bytes::from_static(b"second")).await
+    },);
+    first.unwrap();
+    second.unwrap();
+    h.close_stdin().await.unwrap();
+    let out = h.wait().await.unwrap();
+    assert_eq!(out.stdout_str(), "first second");
+}
+
+/// A write that failed must not leave a gap in the numbering, which would
+/// fail every later write to the process.
+async fn a_failed_write_does_not_block_later_ones(t: Transport) {
+    let srv = server().await;
+    let env = connect_to(&srv.url(), t).await;
+    let h = env.spawn(Command::new("cat").stdin(true)).await.unwrap();
+    h.write_stdin(Bytes::from_static(b"one ")).await.unwrap();
+    srv.state.fail_next_inputs([tonic::Code::InvalidArgument]);
+    h.write_stdin(Bytes::from_static(b"refused "))
+        .await
+        .unwrap_err();
+    h.write_stdin(Bytes::from_static(b"two ")).await.unwrap();
+    h.write_stdin(Bytes::from_static(b"three")).await.unwrap();
+    h.close_stdin().await.unwrap();
+    let out = h.wait().await.unwrap();
+    assert_eq!(out.stdout_str(), "one two three");
+}
+
+/// The same for a write whose caller stopped waiting while it was retried.
+async fn an_abandoned_write_does_not_block_later_ones(t: Transport) {
+    let srv = server().await;
+    let env = connect_to(&srv.url(), t).await;
+    let h = env.spawn(Command::new("cat").stdin(true)).await.unwrap();
+    h.write_stdin(Bytes::from_static(b"one ")).await.unwrap();
+    // More failures than fit in the wait, given the backoff.
+    srv.state.fail_next_inputs([tonic::Code::Unavailable; 8]);
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        h.write_stdin(Bytes::from_static(b"abandoned ")),
+    )
+    .await
+    .unwrap_err();
+    // Uses up the remaining failures.
+    h.write_stdin(Bytes::from_static(b"two")).await.unwrap();
+    h.close_stdin().await.unwrap();
+    let out = h.wait().await.unwrap();
+    assert_eq!(out.stdout_str(), "one two");
 }
 
 /// `run_as` and extended-attribute metadata through every typed file call
@@ -396,6 +466,39 @@ async fn small_upload_download_and_typed_errors(t: Transport) {
         .unwrap();
     assert_eq!(r.sha256, sha(&body[..1000]));
     assert_eq!(std::fs::read(&out).unwrap(), body[..1000].to_vec());
+
+    // A name as long as the filesystem allows still downloads.
+    let long = dir.path().join("n".repeat(255));
+    env.download_to_file("/tmp/b.bin", &long, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&long).unwrap(), body[..1000].to_vec());
+
+    // A new file is private, a replaced one keeps its mode, and a replaced
+    // link does not pass on its target's.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(p).unwrap();
+            assert!(meta.is_file());
+            meta.permissions().mode() & 0o7777
+        };
+        assert_eq!(mode(&out), 0o600);
+        for old in [0o600, 0o640, 0o755] {
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(old)).unwrap();
+            env.download_to_file("/tmp/b.bin", &out, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(mode(&out), old);
+        }
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&out, &link).unwrap();
+        env.download_to_file("/tmp/b.bin", &link, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(mode(&link), 0o600);
+    }
 
     // A failed download leaves an existing local file intact and no temp
     // file behind.
@@ -863,6 +966,9 @@ async fn desktop_readiness_follows_the_health_component() {
         .await
         .unwrap();
     assert!(r.ready && r.reported, "{r:?}");
+    // "No limit" is no overflow.
+    let r = env.wait_desktop_ready(Duration::MAX).await.unwrap();
+    assert!(r.ready, "{r:?}");
 }
 
 /// An agent that predates `run_as` and file metadata would ignore both
@@ -1081,4 +1187,90 @@ async fn a_list_of_runs_may_take_every_page_allowed() {
     *srv.state.agent_runs.lock().unwrap() = Some(runs.clone());
     let env = connect_to(&srv.url(), Transport::Native).await;
     assert_eq!(env.agent_run_records().await.unwrap(), Some(runs));
+}
+
+#[tokio::test]
+async fn download_under_never_leaves_the_folder_or_replaces_a_file() {
+    let srv = MockServer::start(MockAuth::default()).await;
+    srv.state.put_file("/f", b"guest".to_vec());
+    let env = connect_to(&srv.url(), Transport::Native).await;
+    let host = tempfile::tempdir().unwrap();
+    let root = host.path().join("root");
+    let outside = host.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let kind = |e: Error| match e {
+        Error::Io(e) => e.kind(),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let r = env
+        .download_under("/f", &root, "a/b.txt", Default::default())
+        .await
+        .unwrap();
+    assert_eq!(r.sha256, sha(b"guest"));
+    let landed = root.join("a").join("b.txt");
+    assert_eq!(std::fs::read(&landed).unwrap(), b"guest");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&landed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // A file already there stays as it is.
+    std::fs::write(&landed, b"mine").unwrap();
+    let e = env
+        .download_under("/f", &root, "a/b.txt", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(kind(e), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&landed).unwrap(), b"mine");
+
+    for bad in [
+        r"..\..\Startup\x.bat",
+        "../outside/x",
+        "/outside/x",
+        r"C:\evil.txt",
+        "C:evil.txt",
+        r"\\server\share\x",
+        "CON",
+        "a/NUL.txt",
+        "COM1",
+        "nul\0byte",
+        "",
+    ] {
+        let e = env
+            .download_under("/f", &root, bad, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(kind(e), std::io::ErrorKind::InvalidInput, "{bad:?}");
+    }
+
+    // Neither a linked folder nor a linked file (dangling or not) is
+    // written through.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        std::fs::write(outside.join("kept"), b"mine").unwrap();
+        symlink(&outside, root.join("dir")).unwrap();
+        symlink(outside.join("kept"), root.join("file")).unwrap();
+        symlink(outside.join("new"), root.join("dangling")).unwrap();
+        for rel in ["dir/x", "file", "dangling"] {
+            let e = env
+                .download_under("/f", &root, rel, Default::default())
+                .await
+                .unwrap_err();
+            assert_eq!(kind(e), std::io::ErrorKind::AlreadyExists, "{rel}");
+        }
+        assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"mine");
+    }
+    let left = std::fs::read_dir(&outside).unwrap().count();
+    assert_eq!(left, usize::from(cfg!(unix)));
+
+    // A failed download leaves nothing behind.
+    env.download_under("/nope", &root, "a/c.txt", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(std::fs::read_dir(root.join("a")).unwrap().count(), 1);
 }

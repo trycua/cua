@@ -40,6 +40,7 @@ cpal = "0.16"
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws", "http2"] }
 cua-proto = { path = "../cua-proto", default-features = false, features = ["client", "server"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-cf = { version = "0.9", features = ["cm"] }

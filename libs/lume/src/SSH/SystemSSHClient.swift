@@ -1,5 +1,4 @@
 import Foundation
-@preconcurrency import NIOConcurrencyHelpers
 
 enum RemoteDesktopCopyError: Error, LocalizedError {
     case noFilesSelected
@@ -141,13 +140,16 @@ final class CopyProcessController: @unchecked Sendable {
     }
 }
 
-private final class CommandTimeoutController: @unchecked Sendable {
+/// Stops a command on its timeout or on request: SIGTERM, then SIGKILL after
+/// the grace period.
+private final class CommandStopController: @unchecked Sendable {
     private let lock = NSLock()
     private let process: Process
     private let killGracePeriod: TimeInterval
     private var timeoutWorkItem: DispatchWorkItem?
     private var killWorkItem: DispatchWorkItem?
     private var finished = false
+    private var stopping = false
     private var didTimeOut = false
 
     init(process: Process, killGracePeriod: TimeInterval) {
@@ -158,7 +160,7 @@ private final class CommandTimeoutController: @unchecked Sendable {
     func start(timeout: TimeInterval) {
         guard timeout > 0 && timeout.isFinite else { return }
         let workItem = DispatchWorkItem { [weak self] in
-            self?.handleTimeout()
+            self?.stop(timedOut: true)
         }
         lock.lock()
         guard !finished else {
@@ -174,6 +176,7 @@ private final class CommandTimeoutController: @unchecked Sendable {
         )
     }
 
+    /// Returns whether the command was stopped because it timed out.
     @discardableResult
     func finish() -> Bool {
         lock.lock()
@@ -187,13 +190,14 @@ private final class CommandTimeoutController: @unchecked Sendable {
         return timedOut
     }
 
-    private func handleTimeout() {
+    func stop(timedOut: Bool = false) {
         lock.lock()
-        guard !finished, process.isRunning else {
+        guard !finished, !stopping, process.isRunning else {
             lock.unlock()
             return
         }
-        didTimeOut = true
+        stopping = true
+        didTimeOut = timedOut
         let gracePeriod =
             killGracePeriod > 0 && killGracePeriod.isFinite ? killGracePeriod : 0
         let killItem: DispatchWorkItem?
@@ -232,37 +236,139 @@ private final class CommandTimeoutController: @unchecked Sendable {
     }
 }
 
+/// Collects a command's stdout and stderr, up to `limit` bytes together.
+private final class CommandOutputCollector: @unchecked Sendable {
+    enum Stream { case stdout, stderr }
+
+    private let limit: Int
+    private let onLimit: @Sendable () -> Void
+    private let lock = NSLock()
+    private var stdout = Data()
+    private var stderr = Data()
+    private var stopped = false
+    private var exceeded = false
+    private var error: (any Error)?
+
+    init(limit: Int, onLimit: @escaping @Sendable () -> Void) {
+        self.limit = limit
+        self.onLimit = onLimit
+    }
+
+    /// Reads `fd` until its end, an error, the limit or `stop`. Polls, so that
+    /// `stop` works while a process outliving the command holds the pipe open,
+    /// and the descriptor is never closed under a blocked read.
+    func read(_ fd: Int32, into stream: Stream) {
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while !isStopped {
+            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&p, 1, 100)
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            let n = ready < 0 ? -1 : Darwin.read(fd, &buffer, buffer.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                fail(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                return
+            }
+            if n == 0 { return }
+            guard append(buffer[0..<n], to: stream) else {
+                onLimit()
+                return
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    func result() throws -> (stdout: Data, stderr: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        if exceeded { throw SSHError.outputLimitExceeded(limit) }
+        if let error { throw error }
+        return (stdout, stderr)
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func append(_ bytes: ArraySlice<UInt8>, to stream: Stream) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !exceeded else { return false }
+        guard stdout.count + stderr.count + bytes.count <= limit else {
+            exceeded = true
+            stopped = true
+            stdout = Data()
+            stderr = Data()
+            return false
+        }
+        switch stream {
+        case .stdout: stdout.append(contentsOf: bytes)
+        case .stderr: stderr.append(contentsOf: bytes)
+        }
+        return true
+    }
+
+    private func fail(_ error: any Error) {
+        lock.lock()
+        defer { lock.unlock() }
+        if self.error == nil { self.error = error }
+    }
+}
+
 /// SSH client that delegates to the system's /usr/bin/ssh binary.
 /// Used as a fallback when NIO SSH cannot establish a direct TCP connection
 /// (e.g., in sandboxed environments where only system-signed binaries can
 /// access certain network interfaces like vmnet).
 ///
-/// Uses SSH_ASKPASS to provide password authentication non-interactively.
+/// Uses SSH_ASKPASS to provide password authentication non-interactively. The
+/// askpass script holds no secret: it prints an environment variable that only
+/// the ssh or scp process gets, so nothing secret is left on disk when Lume is
+/// killed. No other user can read that environment, and with System Integrity
+/// Protection on nor can this user's other processes. (An inherited pipe
+/// cannot carry the password: ssh closes every descriptor above stderr when it
+/// starts, and its standard input belongs to the command.)
 public final class SystemSSHClient: Sendable {
     static let sshExecutablePath = "/usr/bin/ssh"
     static let scpExecutablePath = "/usr/bin/scp"
     static let defaultConnectTimeoutSeconds = 10
+    static let passwordVariable = "LUME_SSH_ASKPASS_PASSWORD"
 
     private let host: String
     private let port: Int
     private let user: String
     private let password: String
+    private let maxOutputBytes: Int
 
     public init(
         host: String,
         port: UInt16 = 22,
         user: String = "lume",
-        password: String = "lume"
+        password: String = "lume",
+        maxOutputBytes: Int = SSHResult.defaultMaxOutputBytes
     ) {
         self.host = host
         self.port = Int(port)
         self.user = user
         self.password = password
+        self.maxOutputBytes = maxOutputBytes
     }
 
     /// Execute a command on the remote host using Apple's `/usr/bin/ssh`.
-    public func execute(command: String, timeout: TimeInterval = 60) throws -> SSHResult {
-        let askpassPath = try createAskpassScript()
+    /// `standardInput` is sent to the command; a secret belongs there, not in
+    /// `command`, which other users can read in the process list.
+    /// Throws `SSHError.timeout` when the command is stopped by `timeout`, and
+    /// `SSHError.commandFailed` when its output passes `maxOutputBytes`.
+    public func execute(
+        command: String, standardInput: Data? = nil, timeout: TimeInterval = 60
+    ) throws -> SSHResult {
+        let askpassPath = try Self.createAskpassScript()
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = makeExecuteProcess(
@@ -271,16 +377,20 @@ public final class SystemSSHClient: Sendable {
             timeout: timeout
         )
 
-        return try Self.runCommand(process, timeout: timeout)
+        return try Self.runCommand(
+            process, standardInput: standardInput, timeout: timeout, maxOutputBytes: maxOutputBytes)
     }
 
     /// Execute a command on the remote host using `/usr/bin/ssh` without blocking
     /// the caller's executor.
-    public func executeAsync(command: String, timeout: TimeInterval = 60) async throws -> SSHResult {
+    public func executeAsync(
+        command: String, standardInput: Data? = nil, timeout: TimeInterval = 60
+    ) async throws -> SSHResult {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try self.execute(command: command, timeout: timeout)
+                    let result = try self.execute(
+                        command: command, standardInput: standardInput, timeout: timeout)
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
@@ -297,15 +407,11 @@ public final class SystemSSHClient: Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
         process.arguments = sshArguments(
-            extraArgs: ["\(user)@\(host)", command],
+            command: command,
             connectTimeout: Self.connectTimeoutSeconds(for: timeout)
         )
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["SSH_ASKPASS"] = askpassPath
-        environment["SSH_ASKPASS_REQUIRE"] = "force"
-        environment["DISPLAY"] = ":0"
-        process.environment = environment
+        process.environment = askpassEnvironment(askpassPath)
         return process
     }
 
@@ -318,9 +424,13 @@ public final class SystemSSHClient: Sendable {
     }
 
     /// Capture both streams while the child runs: either pipe can fill before it exits.
+    /// Throws `SSHError.timeout` when `timeout` stopped the child, and
+    /// `SSHError.commandFailed` when its output passed `maxOutputBytes`.
     static func runCommand(
         _ process: Process,
+        standardInput: Data? = nil,
         timeout: TimeInterval,
+        maxOutputBytes: Int = SSHResult.defaultMaxOutputBytes,
         killGracePeriod: TimeInterval = 2,
         outputDrainGracePeriod: TimeInterval = 0.5,
         onLaunch: (() -> Void)? = nil
@@ -337,85 +447,67 @@ public final class SystemSSHClient: Sendable {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         // Detach from controlling terminal so SSH_ASKPASS is used
-        process.standardInput = FileHandle.nullDevice
+        let input = standardInput.map { _ in Pipe() }
+        if let input {
+            // A child that exits without reading must not raise SIGPIPE here.
+            _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            process.standardInput = input
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
 
         try process.run()
-
-        let timeoutController = CommandTimeoutController(
-            process: process,
-            killGracePeriod: killGracePeriod
-        )
-        defer { timeoutController.finish() }
-
-        let stdoutData = NIOLockedValueBox(Data())
-        let stderrData = NIOLockedValueBox(Data())
-        let stdoutError = NIOLockedValueBox<(any Error)?>(nil)
-        let stderrError = NIOLockedValueBox<(any Error)?>(nil)
-        let readers = DispatchGroup()
-
-        readers.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { readers.leave() }
-            do {
-                let data = try stdoutHandle.readToEnd() ?? Data()
-                stdoutData.withLockedValue { $0 = data }
-            } catch {
-                stdoutError.withLockedValue { $0 = error }
+        if let standardInput, let input {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? input.fileHandleForWriting.write(contentsOf: standardInput)
+                try? input.fileHandleForWriting.close()
             }
         }
 
-        readers.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { readers.leave() }
-            do {
-                let data = try stderrHandle.readToEnd() ?? Data()
-                stderrData.withLockedValue { $0 = data }
-            } catch {
-                stderrError.withLockedValue { $0 = error }
+        let stopController = CommandStopController(
+            process: process,
+            killGracePeriod: killGracePeriod
+        )
+        defer { stopController.finish() }
+
+        let collector = CommandOutputCollector(limit: maxOutputBytes) { stopController.stop() }
+        let readers = DispatchGroup()
+        for (handle, stream) in [
+            (stdoutHandle, CommandOutputCollector.Stream.stdout), (stderrHandle, .stderr),
+        ] {
+            let fd = handle.fileDescriptor
+            DispatchQueue.global(qos: .userInitiated).async(group: readers) {
+                collector.read(fd, into: stream)
             }
         }
 
         onLaunch?()
         let hasTimeout = timeout > 0 && timeout.isFinite
         let deadline: DispatchTime? = hasTimeout ? .now() + timeout : nil
-        timeoutController.start(timeout: timeout)
+        stopController.start(timeout: timeout)
 
         process.waitUntilExit()
-        let timedOut = timeoutController.finish()
+        let timedOut = stopController.finish()
 
-        let drainGrace =
-            outputDrainGracePeriod > 0 && outputDrainGracePeriod.isFinite
-            ? outputDrainGracePeriod
-            : 0
-        let closedEarlyForDrain: Bool
         if timedOut {
-            closedEarlyForDrain = readers.wait(timeout: .now() + drainGrace) == .timedOut
+            collector.stop()
         } else if let deadline {
-            closedEarlyForDrain =
-                readers.wait(timeout: max(deadline, .now() + drainGrace)) == .timedOut
-        } else {
-            readers.wait()
-            closedEarlyForDrain = false
+            // A grandchild may keep a pipe open past the deadline.
+            let drainGrace =
+                outputDrainGracePeriod > 0 && outputDrainGracePeriod.isFinite
+                ? outputDrainGracePeriod
+                : 0
+            _ = readers.wait(timeout: max(deadline, .now() + drainGrace))
+            collector.stop()
         }
+        // The readers are done, stopped, or (without a timeout) still draining.
+        readers.wait()
 
-        if closedEarlyForDrain {
-            // Unblock readers if a grandchild kept a pipe descriptor open past the deadline.
-            try? stdoutHandle.close()
-            try? stderrHandle.close()
-            _ = readers.wait(timeout: .now() + 1)
-        } else if !timedOut {
-            if let error = stdoutError.withLockedValue({ $0 }) {
-                throw error
-            }
-            if let error = stderrError.withLockedValue({ $0 }) {
-                throw error
-            }
-        }
-
-        let rawStdout = stdoutData.withLockedValue { $0 }
-        let rawStderr = stderrData.withLockedValue { $0 }
-        let output = String(data: rawStdout, encoding: .utf8) ?? ""
-        let errorOutput = String(data: rawStderr, encoding: .utf8) ?? ""
+        if timedOut { throw SSHError.timeout }
+        let collected = try collector.result()
+        // Commands may print any bytes: one that is not UTF-8 must not cost the rest.
+        let output = String(decoding: collected.stdout, as: UTF8.self)
+        let errorOutput = String(decoding: collected.stderr, as: UTF8.self)
 
         // Filter out SSH warnings from stderr (known_hosts, etc.)
         let filteredError = errorOutput.components(separatedBy: "\n")
@@ -506,7 +598,7 @@ public final class SystemSSHClient: Sendable {
                 preparation.output.isEmpty ? nil : preparation.output
             )
         }
-        let askpassPath = try createAskpassScript()
+        let askpassPath = try Self.createAskpassScript()
         defer { try? fileManager.removeItem(atPath: askpassPath) }
 
         let process = Process()
@@ -516,11 +608,7 @@ public final class SystemSSHClient: Sendable {
             destinationDirectory: stagingDirectory
         )
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["SSH_ASKPASS"] = askpassPath
-        environment["SSH_ASKPASS_REQUIRE"] = "force"
-        environment["DISPLAY"] = ":0"
-        process.environment = environment
+        process.environment = askpassEnvironment(askpassPath)
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
 
@@ -536,15 +624,13 @@ public final class SystemSSHClient: Sendable {
         }
         controller.processDidStart(process)
         controller.scheduleTimeout(for: process, deadline: deadline)
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        try controller.finish(process)
+        let stderrData = try readOutput(of: process, from: stderrPipe, controller: controller)
 
         guard process.terminationStatus == 0 else {
-            let stderr = String(data: stderrData, encoding: .utf8)?
+            let stderr = String(decoding: stderrData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let message = stderr.flatMap { $0.isEmpty ? nil : $0 }
-                ?? "SCP exited with code \(process.terminationStatus)"
+            let message =
+                stderr.isEmpty ? "SCP exited with code \(process.terminationStatus)" : stderr
             throw RemoteDesktopCopyError.transferFailed(message)
         }
 
@@ -574,7 +660,8 @@ public final class SystemSSHClient: Sendable {
     ///   - remotePath: Path inside the guest.
     ///   - upload: `true` to copy host → guest, `false` to copy guest → host.
     ///   - recursive: Pass `-r` so directories are copied recursively.
-    ///   - timeout: Seconds before the transfer is aborted (`0` for no timeout).
+    ///   - timeout: Seconds before the transfer is aborted with
+    ///     `SSHError.timeout` (`0` for no timeout).
     public func copyFile(
         localPath: String,
         remotePath: String,
@@ -582,78 +669,41 @@ public final class SystemSSHClient: Sendable {
         recursive: Bool,
         timeout: TimeInterval = 600
     ) throws {
-        let remoteEndpoint = remoteScpEndpoint(path: remotePath)
-        let sources: [String]
-        let destination: String
-        if upload {
-            sources = [localPath]
-            destination = remoteEndpoint
-        } else {
-            sources = [remoteEndpoint]
-            destination = localPath
-        }
-
-        let askpassPath = try createAskpassScript()
+        let askpassPath = try Self.createAskpassScript()
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.scpExecutablePath)
         process.arguments = fileCopyArguments(
-            sources: sources,
-            destination: destination,
-            recursive: recursive
-        )
+            localPath: localPath, remotePath: remotePath, upload: upload, recursive: recursive)
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["SSH_ASKPASS"] = askpassPath
-        environment["SSH_ASKPASS_REQUIRE"] = "force"
-        environment["DISPLAY"] = ":0"
-        process.environment = environment
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
+        process.environment = askpassEnvironment(askpassPath)
 
-        let stderrPipe = Pipe()
-        process.standardError = stderrPipe
-
-        try process.run()
-
-        if timeout > 0 {
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if process.isRunning {
-                    process.terminate()
-                }
-            }
-        }
-
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0 else {
-            let stderr = Self.filteredSSHOutput(stderrData)
-            let message = stderr.isEmpty
-                ? "scp exited with code \(process.terminationStatus)"
-                : stderr
+        let result = try Self.runCommand(process, timeout: timeout, maxOutputBytes: maxOutputBytes)
+        guard result.exitCode == 0 else {
             throw SSHError.commandFailed(
-                exitCode: process.terminationStatus,
-                message: message
+                exitCode: result.exitCode,
+                message: result.output.isEmpty
+                    ? "scp exited with code \(result.exitCode)" : result.output
             )
         }
     }
 
-    /// Build the `user@host:path` endpoint for scp, quoting the remote path so
-    /// the guest shell preserves spaces and other special characters.
-    func remoteScpEndpoint(path: String) -> String {
-        "\(user)@\(host):\(Self.shellQuote(path))"
-    }
-
     /// Build scp arguments for a general host ↔ guest file transfer.
+    ///
+    /// `-s` selects the SFTP protocol, where no guest shell reads the remote
+    /// path: quotes would become part of the file's name. scp itself expands
+    /// patterns in a remote source, but not in a remote destination.
     func fileCopyArguments(
-        sources: [String],
-        destination: String,
+        localPath: String,
+        remotePath: String,
+        upload: Bool,
         recursive: Bool
     ) -> [String] {
+        let endpoint =
+            "\(user)@\(host):" + (upload ? remotePath : Self.escapingPattern(remotePath))
         var args = [
-            "-q",
+            "-q", "-s",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
@@ -671,25 +721,28 @@ public final class SystemSSHClient: Sendable {
         }
 
         args.append("--")
-        args.append(contentsOf: sources)
-        args.append(destination)
+        args += upload ? [localPath, endpoint] : [endpoint, localPath]
         return args
+    }
+
+    /// `path` as an scp pattern that matches only `path` itself.
+    private static func escapingPattern(_ path: String) -> String {
+        path.reduce(into: "") { pattern, character in
+            if "\\*?[]".contains(character) { pattern.append("\\") }
+            pattern.append(character)
+        }
     }
 
     /// Start an interactive SSH session using system ssh
     public func interactive() throws {
-        let askpassPath = try createAskpassScript()
+        let askpassPath = try Self.createAskpassScript()
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
-        process.arguments = sshArguments(extraArgs: ["-t", "\(user)@\(host)"])
+        process.arguments = sshArguments(options: ["-t"])
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["SSH_ASKPASS"] = askpassPath
-        environment["SSH_ASKPASS_REQUIRE"] = "force"
-        environment["DISPLAY"] = ":0"
-        process.environment = environment
+        process.environment = askpassEnvironment(askpassPath)
 
         // For interactive mode, pass through stdin/stdout/stderr
         process.standardInput = FileHandle.standardInput
@@ -708,8 +761,12 @@ public final class SystemSSHClient: Sendable {
 
     // MARK: - Private
 
-    private func sshArguments(
-        extraArgs: [String],
+    /// The arguments that run `command` on the guest, or a login shell without one.
+    /// The user name can come from a setup file or a request: `--` keeps ssh from
+    /// reading one such as `-oProxyCommand=...` as an option that runs on the host.
+    func sshArguments(
+        options: [String] = [],
+        command: String? = nil,
         connectTimeout: Int = defaultConnectTimeoutSeconds
     ) -> [String] {
         var args = [
@@ -723,7 +780,8 @@ public final class SystemSSHClient: Sendable {
             args += ["-p", "\(port)"]
         }
 
-        args += extraArgs
+        args += options + ["--", "\(user)@\(host)"]
+        if let command { args.append(command) }
         return args
     }
 
@@ -792,18 +850,14 @@ public final class SystemSSHClient: Sendable {
         deadline: Date,
         controller: CopyProcessController
     ) throws -> SSHResult {
-        let askpassPath = try createAskpassScript()
+        let askpassPath = try Self.createAskpassScript()
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
-        process.arguments = sshArguments(extraArgs: ["\(user)@\(host)", command])
+        process.arguments = sshArguments(command: command)
 
-        var environment = ProcessInfo.processInfo.environment
-        environment["SSH_ASKPASS"] = askpassPath
-        environment["SSH_ASKPASS_REQUIRE"] = "force"
-        environment["DISPLAY"] = ":0"
-        process.environment = environment
+        process.environment = askpassEnvironment(askpassPath)
 
         let outputPipe = Pipe()
         process.standardOutput = outputPipe
@@ -819,14 +873,24 @@ public final class SystemSSHClient: Sendable {
         }
         controller.processDidStart(process)
         controller.scheduleTimeout(for: process, deadline: deadline)
-        let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        try controller.finish(process)
+        let outputData = try readOutput(of: process, from: outputPipe, controller: controller)
 
         return SSHResult(
             exitCode: process.terminationStatus,
             output: Self.filteredSSHOutput(outputData)
         )
+    }
+
+    /// Everything `process` writes to `pipe`, once it exited. Stops it when
+    /// that passes `maxOutputBytes`.
+    private func readOutput(
+        of process: Process, from pipe: Pipe, controller: CopyProcessController
+    ) throws -> Data {
+        let collector = CommandOutputCollector(limit: maxOutputBytes) { process.terminate() }
+        collector.read(pipe.fileHandleForReading.fileDescriptor, into: .stdout)
+        process.waitUntilExit()
+        try controller.finish(process)
+        return try collector.result().stdout
     }
 
     private func cleanupStagingDirectory(_ stagingDirectory: String) {
@@ -843,7 +907,7 @@ public final class SystemSSHClient: Sendable {
     }
 
     private static func filteredSSHOutput(_ data: Data) -> String {
-        let output = String(data: data, encoding: .utf8) ?? ""
+        let output = String(decoding: data, as: UTF8.self)
         return output.components(separatedBy: "\n")
             .filter { line in
                 !line.contains("Warning: Permanently added")
@@ -853,24 +917,31 @@ public final class SystemSSHClient: Sendable {
             .joined(separator: "\n")
     }
 
-    /// Creates a temporary script that outputs the password for SSH_ASKPASS
-    private func createAskpassScript() throws -> String {
-        let tempDir = FileManager.default.temporaryDirectory
-        let scriptPath = tempDir.appendingPathComponent("lume-askpass-\(UUID().uuidString).sh").path
+    /// The environment that makes ssh and scp ask the script at `askpassPath`
+    /// for the password.
+    private func askpassEnvironment(_ askpassPath: String) -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        environment["SSH_ASKPASS"] = askpassPath
+        environment["SSH_ASKPASS_REQUIRE"] = "force"
+        environment["DISPLAY"] = ":0"
+        environment[Self.passwordVariable] = password
+        return environment
+    }
 
-        let scriptContent = """
-            #!/bin/sh
-            echo '\(password.replacingOccurrences(of: "'", with: "'\\''"))'
-            """
-
+    /// Creates a temporary SSH_ASKPASS script. ssh runs a program by path, so
+    /// there has to be a file; it only names the variable with the password.
+    static func createAskpassScript() throws -> String {
+        let scriptPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lume-askpass-\(UUID().uuidString).sh").path
+        // `printf` is a shell builtin: the password is in no process's arguments.
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$\(passwordVariable)\"\n"
         guard FileManager.default.createFile(
             atPath: scriptPath,
-            contents: scriptContent.data(using: .utf8),
+            contents: Data(script.utf8),
             attributes: [.posixPermissions: 0o700]
         ) else {
             throw SSHError.connectionFailed("Failed to create askpass script")
         }
-
         return scriptPath
     }
 }

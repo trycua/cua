@@ -25,40 +25,20 @@
 //!
 //! Kept free of Win32 types so the classification tests run on every host.
 
+/// A kind of input, as the toolkits tell them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Event {
+    Click,
+    Scroll,
+    Drag,
+    Key,
+    KeyCombo,
+    Text,
+}
+
 /// Maximum child-to-parent hops when verifying whether an HWND sits beneath a
 /// Chromium ancestor before reaching its owning top-level frame.
 const MAX_ANCESTOR_DEPTH: usize = 64;
-
-/// Family of synthetic input events. Used together with the target HWND
-/// to decide whether PostMessage will be silently dropped.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum EventKind {
-    /// `WM_LBUTTONDOWN/UP`, `WM_RBUTTONDOWN/UP`, `WM_MBUTTONDOWN/UP`.
-    MouseClick,
-    /// `WM_MOUSEMOVE` (also covers drag intermediate steps).
-    MouseMove,
-    /// `WM_VSCROLL` / `WM_HSCROLL`.
-    MouseScroll,
-    /// `WM_KEYDOWN/UP` with no modifiers — plain key tap.
-    Keystroke,
-    /// `WM_KEYDOWN/UP` with modifiers — accelerator candidate (Ctrl+S etc).
-    KeyCombo,
-    /// `WM_CHAR` text input.
-    TextInput,
-}
-
-impl EventKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::MouseClick => "mouse_click",
-            Self::MouseMove => "mouse_move",
-            Self::MouseScroll => "mouse_scroll",
-            Self::Keystroke => "keystroke",
-            Self::KeyCombo => "key_combo",
-            Self::TextInput => "text_input",
-        }
-    }
-}
 
 /// Return true when `class_name` belongs to a Chromium, Electron, CEF, or
 /// WebView2 window surface.
@@ -232,13 +212,13 @@ pub(crate) enum HybridEventDecision {
 /// - A Chromium/Electron top-level window drops every event kind (#1623).
 /// - A native window with no Chromium descendants defers straight to the host
 ///   toolkit without probing focus.
-/// - A hybrid native window preserves `Drop` for `MouseMove`/`MouseScroll` and
-///   `Allow` for `MouseClick`/`Keystroke`/`TextInput`. For `KeyCombo`, it
+/// - A hybrid native window preserves `Drop` for `Drag`/`Scroll` and
+///   `Allow` for `Click`/`Key`/`Text`. For `KeyCombo`, it
 ///   defers to the host toolkit only when keyboard focus is confirmed to be on
 ///   a native HWND (`HybridFocus::Native`); otherwise it fails closed with
 ///   `Drop`.
 pub(crate) fn chromium_delivery_decision(
-    kind: EventKind,
+    kind: Event,
     is_chromium_toplevel: bool,
     has_chromium_descendant: impl FnOnce() -> bool,
     probe_focus: impl FnOnce() -> HybridFocus,
@@ -250,11 +230,9 @@ pub(crate) fn chromium_delivery_decision(
         return HybridEventDecision::DeferToHost;
     }
     match kind {
-        EventKind::MouseMove | EventKind::MouseScroll => HybridEventDecision::Drop,
-        EventKind::MouseClick | EventKind::Keystroke | EventKind::TextInput => {
-            HybridEventDecision::Allow
-        }
-        EventKind::KeyCombo => match probe_focus() {
+        Event::Drag | Event::Scroll => HybridEventDecision::Drop,
+        Event::Click | Event::Key | Event::Text => HybridEventDecision::Allow,
+        Event::KeyCombo => match probe_focus() {
             HybridFocus::Native => HybridEventDecision::DeferToHost,
             HybridFocus::Chromium | HybridFocus::None | HybridFocus::Unknown => {
                 HybridEventDecision::Drop
@@ -324,13 +302,13 @@ mod tests {
     const SIBLING_EDIT: u64 = 0x711;
     const UNREADABLE_EXTERNAL: u64 = 0x720;
 
-    const ALL_KINDS: [EventKind; 6] = [
-        EventKind::MouseClick,
-        EventKind::MouseMove,
-        EventKind::MouseScroll,
-        EventKind::Keystroke,
-        EventKind::KeyCombo,
-        EventKind::TextInput,
+    const ALL_KINDS: [Event; 6] = [
+        Event::Click,
+        Event::Drag,
+        Event::Scroll,
+        Event::Key,
+        Event::KeyCombo,
+        Event::Text,
     ];
 
     fn class_of(hwnd: u64) -> Option<String> {
@@ -650,7 +628,7 @@ mod tests {
 
     #[test]
     fn hybrid_native_window_preserves_pointer_and_text_rules_and_gates_key_combo_on_focus() {
-        for kind in [EventKind::MouseMove, EventKind::MouseScroll] {
+        for kind in [Event::Drag, Event::Scroll] {
             let decision = chromium_delivery_decision(
                 kind,
                 false,
@@ -659,11 +637,7 @@ mod tests {
             );
             assert_eq!(decision, HybridEventDecision::Drop, "{kind:?}");
         }
-        for kind in [
-            EventKind::MouseClick,
-            EventKind::Keystroke,
-            EventKind::TextInput,
-        ] {
+        for kind in [Event::Click, Event::Key, Event::Text] {
             let decision = chromium_delivery_decision(
                 kind,
                 false,
@@ -675,7 +649,7 @@ mod tests {
 
         // KeyCombo defers to the host toolkit only when focus is confirmed native.
         assert_eq!(
-            chromium_delivery_decision(EventKind::KeyCombo, false, || true, || HybridFocus::Native),
+            chromium_delivery_decision(Event::KeyCombo, false, || true, || HybridFocus::Native),
             HybridEventDecision::DeferToHost
         );
         for focus in [
@@ -684,7 +658,7 @@ mod tests {
             HybridFocus::Unknown,
         ] {
             assert_eq!(
-                chromium_delivery_decision(EventKind::KeyCombo, false, || true, || focus),
+                chromium_delivery_decision(Event::KeyCombo, false, || true, || focus),
                 HybridEventDecision::Drop,
                 "{focus:?}"
             );
@@ -737,15 +711,5 @@ mod tests {
         assert!(element_targets_chromium(false, Some(true)));
         assert!(element_targets_chromium(false, None));
         assert!(!element_targets_chromium(false, Some(false)));
-    }
-
-    #[test]
-    fn event_kind_names_match_protocol_strings() {
-        assert_eq!(EventKind::MouseClick.name(), "mouse_click");
-        assert_eq!(EventKind::MouseMove.name(), "mouse_move");
-        assert_eq!(EventKind::MouseScroll.name(), "mouse_scroll");
-        assert_eq!(EventKind::Keystroke.name(), "keystroke");
-        assert_eq!(EventKind::KeyCombo.name(), "key_combo");
-        assert_eq!(EventKind::TextInput.name(), "text_input");
     }
 }

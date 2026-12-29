@@ -39,6 +39,7 @@ const RUNNERS: &[(&str, &str)] = &[
     ("cua-host/src/direct.rs", "tailnet_login"),
     ("cua-host/src/direct.rs", "tailscale_ip"),
     ("cua-host/src/preflight.rs", "check_permissions_output"),
+    ("cua-host/src/service.rs", "output_within"),
     ("cua-spaces-app-core/src/installer.rs", "cli_version"),
     ("cua-vmm/src/container/engine.rs", "bounded_output"),
     ("cua-vmm/src/host.rs", "run"),
@@ -210,7 +211,9 @@ fn runners_of_a_program_variable_start_it_without_a_window() {
         let text =
             std::fs::read_to_string(crates.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
         let body = fn_body(&text, name).unwrap_or_else(|| panic!("{rel}: no fn {name}"));
-        if !(body.contains("no_window") || body.contains("creation_flags")) {
+        // `output_within` is a runner of its own, listed above.
+        let hidden = ["no_window", "creation_flags", "service::output_within("];
+        if !hidden.iter().any(|h| body.contains(h)) {
             bad.push(format!("{rel}: fn {name}"));
         }
     }

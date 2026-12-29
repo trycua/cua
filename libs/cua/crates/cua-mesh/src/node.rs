@@ -152,60 +152,73 @@ pub fn hostname() -> String {
 #[derive(Debug, Default)]
 pub struct Approved {
     path: Option<PathBuf>,
-    keys: RwLock<BTreeSet<PublicKey>>,
+    keys: RwLock<Keys>,
+}
+
+#[derive(Debug, Default)]
+struct Keys {
+    set: BTreeSet<PublicKey>,
+    /// The file does not hold `set` (a save failed): the next change, or the
+    /// same one again, saves it.
+    unsaved: bool,
 }
 
 impl Approved {
-    /// Loads from `path` (missing: empty).
-    pub fn load(path: Option<PathBuf>) -> Self {
-        let keys = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|raw| serde_json::from_str::<Vec<PublicKey>>(&raw).ok())
-            .unwrap_or_default();
-        Self {
+    /// Loads from `path` (missing: empty). A file that is there but cannot be
+    /// read is an error: starting empty would overwrite it on the next
+    /// approval.
+    pub fn load(path: Option<PathBuf>) -> Result<Self> {
+        let set = match &path {
+            None => BTreeSet::new(),
+            Some(p) => match std::fs::read_to_string(p) {
+                Ok(raw) => serde_json::from_str(&raw)
+                    .map_err(|e| Error::Io(format!("{}: {e}", p.display())))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+                Err(e) => return Err(Error::Io(format!("{}: {e}", p.display()))),
+            },
+        };
+        Ok(Self {
             path,
-            keys: RwLock::new(keys.into_iter().collect()),
-        }
+            keys: RwLock::new(Keys {
+                set,
+                unsaved: false,
+            }),
+        })
     }
 
     /// Approved?
     pub fn contains(&self, k: &PublicKey) -> bool {
-        self.keys.read().expect("keys").contains(k)
+        self.keys.read().expect("keys").set.contains(k)
     }
 
-    /// Approves `k` (and saves).
-    pub fn add(&self, k: PublicKey) {
-        let snapshot: Vec<PublicKey> = {
-            let mut keys = self.keys.write().expect("keys");
-            if !keys.insert(k) {
-                return;
-            }
-            keys.iter().copied().collect()
-        };
-        if let Some(path) = &self.path
-            && let Ok(json) = serde_json::to_vec_pretty(&snapshot)
-            && let Err(e) = crate::key::write_private(path, &json)
-        {
-            tracing::warn!(error = %e, "cannot save approved mesh peers");
-        }
+    /// Approves `k` and saves. On an error `k` is approved until this node
+    /// stops.
+    pub fn add(&self, k: PublicKey) -> Result<()> {
+        self.change(|set| set.insert(k)).map(|_| ())
     }
 
-    /// Revokes `k`.
-    pub fn remove(&self, k: &PublicKey) -> bool {
-        let snapshot: Vec<PublicKey> = {
-            let mut keys = self.keys.write().expect("keys");
-            if !keys.remove(k) {
-                return false;
+    /// Revokes `k` and saves; returns whether it was approved. On an error
+    /// `k` is revoked until this node stops; call again to save.
+    pub fn remove(&self, k: &PublicKey) -> Result<bool> {
+        self.change(|set| set.remove(k))
+    }
+
+    /// Applies `f` (which returns whether it changed the set) and saves under
+    /// the same lock, so an older set never overwrites a newer one.
+    fn change(&self, f: impl FnOnce(&mut BTreeSet<PublicKey>) -> bool) -> Result<bool> {
+        let mut keys = self.keys.write().expect("keys");
+        let changed = f(&mut keys.set);
+        keys.unsaved |= changed;
+        if keys.unsaved {
+            if let Some(path) = &self.path {
+                let json =
+                    serde_json::to_vec_pretty(&keys.set).map_err(|e| Error::Io(e.to_string()))?;
+                crate::key::write_private(path, &json)
+                    .map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
             }
-            keys.iter().copied().collect()
-        };
-        if let Some(path) = &self.path
-            && let Ok(json) = serde_json::to_vec_pretty(&snapshot)
-        {
-            let _ = crate::key::write_private(path, &json);
+            keys.unsaved = false;
         }
-        true
+        Ok(changed)
     }
 }
 
@@ -341,12 +354,35 @@ struct Inner {
     /// The peer flows of every [`Mesh::serve_udp`] service.
     udp_flows: Mutex<Vec<UdpFlows>>,
     endpoints: Mutex<Vec<SocketAddr>>,
-    /// Connections peers opened to us, so a peer leaving the map is cut.
-    inbound: Mutex<Vec<(PublicKey, quinn::Connection)>>,
+    /// Connections peers opened to us, oldest first, so a peer that leaves
+    /// the map or whose access changes is cut.
+    inbound: Mutex<Vec<Inbound>>,
     connect_timeout: Duration,
     /// The last failed dial per peer: when, whether the map listed the
     /// peer online then, and why.
     failed_dials: Mutex<HashMap<PublicKey, (Instant, bool, String)>>,
+}
+
+/// Connections one peer may hold open to this node. A client uses one; the
+/// rest are ones it lost and that did not time out yet. Each may buffer up to
+/// its receive window here.
+const MAX_PEER_CONNECTIONS: usize = 16;
+
+/// A connection a peer opened to this node.
+struct Inbound {
+    peer: PublicKey,
+    access: Access,
+    conn: quinn::Connection,
+}
+
+/// What a peer may do here: the user, account and role of its grant (its
+/// display name and email may change without a reconnect).
+type Access = Option<(String, String, String)>;
+
+fn access_of(info: &PeerInfo) -> Access {
+    info.grant
+        .as_ref()
+        .map(|g| (g.user.clone(), g.account.clone(), g.role.clone()))
 }
 
 /// One node on the mesh. Cheap to clone.
@@ -382,7 +418,7 @@ impl Mesh {
         }
         let control = Control::new();
         let approved = match cfg.kind {
-            NodeKind::Machine => Some(Arc::new(Approved::load(cfg.approved_path.clone()))),
+            NodeKind::Machine => Some(Arc::new(Approved::load(cfg.approved_path.clone())?)),
             NodeKind::Client => None,
         };
         let sock = engine
@@ -422,6 +458,7 @@ impl Mesh {
                 approved,
                 ephemeral: cfg.identity_path.is_none(),
                 reconnect_speedup: cfg.reconnect_speedup.max(1),
+                write_timeout: coord::WRITE_TIMEOUT,
                 identity_path: cfg.identity_path.clone(),
             },
             control,
@@ -1015,17 +1052,18 @@ impl Mesh {
             .await
     }
 
-    /// Static mode, machines: forgets an approved client.
-    pub fn revoke(&self, client: &PublicKey) -> bool {
-        let removed = self
-            .inner
-            .approved
-            .as_ref()
-            .is_some_and(|a| a.remove(client));
-        if removed {
+    /// Static mode, machines: forgets an approved client and drops it now;
+    /// returns whether it was approved. An error means the client is dropped
+    /// but would be approved again after a restart: call again to save.
+    pub fn revoke(&self, client: &PublicKey) -> Result<bool> {
+        let Some(approved) = &self.inner.approved else {
+            return Ok(false);
+        };
+        let saved = approved.remove(client);
+        if !matches!(saved, Ok(false)) {
             self.inner.engine.remove_peer(client);
         }
-        removed
+        saved
     }
 
     /// Moves to new UDP ports (a network change) and re-discovers paths.
@@ -1061,14 +1099,9 @@ impl Mesh {
         self.inner.engine.prefer()
     }
 
-    /// Stops the node.
+    /// Stops the node. Dropping its last [`Mesh`] does too.
     pub fn shutdown(&self) {
-        self.inner.shutdown.cancel();
-        self.inner.endpoint.close(0u32.into(), b"shutdown");
-        self.inner.engine.shutdown();
-        for t in self.inner.udp_services.lock().expect("udp").drain(..) {
-            t.abort();
-        }
+        self.inner.stop();
     }
 }
 
@@ -1093,7 +1126,25 @@ fn stopping(e: &Error, shut_down: bool) -> bool {
     shut_down || matches!(e, Error::Unreachable(m) if m.contains("endpoint stopping"))
 }
 
+/// The coordinator connection runs on its own and would reconnect for good:
+/// a node nobody can use any more (a start that was given up, say) would keep
+/// taking the connection from the next one with the same identity.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl Inner {
+    fn stop(&self) {
+        self.shutdown.cancel();
+        self.endpoint.close(0u32.into(), b"shutdown");
+        self.engine.shutdown();
+        for t in self.udp_services.lock().expect("udp").drain(..) {
+            t.abort();
+        }
+    }
+
     fn control_endpoints(&self) -> Vec<SocketAddr> {
         self.endpoints.lock().expect("endpoints").clone()
     }
@@ -1202,9 +1253,28 @@ async fn accept_loop(
                     conn.close(1u32.into(), b"not a peer");
                     return;
                 };
-                let mut inbound = strong.inbound.lock().expect("inbound");
-                inbound.retain(|(_, c)| c.close_reason().is_none());
-                inbound.push((peer.key(), conn.clone()));
+                let (key, access) = {
+                    let info = peer.info.read().expect("info");
+                    (info.node_key, access_of(&info))
+                };
+                {
+                    let mut inbound = strong.inbound.lock().expect("inbound");
+                    inbound.retain(|i| i.conn.close_reason().is_none());
+                    if inbound.iter().filter(|i| i.peer == key).count() >= MAX_PEER_CONNECTIONS
+                        && let Some(oldest) = inbound.iter().position(|i| i.peer == key)
+                    {
+                        let old = inbound.remove(oldest);
+                        old.conn.close(4u32.into(), b"too many connections");
+                    }
+                    inbound.push(Inbound {
+                        peer: key,
+                        access,
+                        conn: conn.clone(),
+                    });
+                }
+                // The map may have changed just before the push, too early
+                // for `prune_loop` to see this connection.
+                cut_stale(&strong);
             }
             loop {
                 let Ok((send, mut recv)) = conn.accept_bi().await else {
@@ -1264,10 +1334,44 @@ async fn denial_loop(
         for (_, c) in inner.conns.lock().await.drain() {
             c.close(3u32.into(), b"device refused");
         }
-        for (_, c) in inner.inbound.lock().expect("inbound").drain(..) {
-            c.close(3u32.into(), b"device refused");
+        for i in inner.inbound.lock().expect("inbound").drain(..) {
+            i.conn.close(3u32.into(), b"device refused");
         }
     }
+}
+
+/// Ends the connections whose peer left the map (a share revoked, a device
+/// removed) or has other access by now (a role changed): a stream keeps the
+/// access it was opened with, so it is cut at once and the peer opens a new
+/// one with what it may do now.
+fn cut_stale(inner: &Inner) {
+    // Held first: every connection in it is older than the map read next.
+    let mut inbound = inner.inbound.lock().expect("inbound");
+    let current: HashMap<PublicKey, Access> = inner
+        .engine
+        .peers()
+        .iter()
+        .map(|p| {
+            let info = p.info.read().expect("info");
+            (info.node_key, access_of(&info))
+        })
+        .collect();
+    inbound.retain(|i| {
+        if i.conn.close_reason().is_some() {
+            return false;
+        }
+        match current.get(&i.peer) {
+            Some(access) if *access == i.access => true,
+            Some(_) => {
+                i.conn.close(5u32.into(), b"access changed");
+                false
+            }
+            None => {
+                i.conn.close(2u32.into(), b"peer removed");
+                false
+            }
+        }
+    });
 }
 
 async fn prune_loop(inner: std::sync::Weak<Inner>, mut rx: tokio::sync::watch::Receiver<u64>) {
@@ -1288,15 +1392,7 @@ async fn prune_loop(inner: std::sync::Weak<Inner>, mut rx: tokio::sync::watch::R
             .lock()
             .expect("connecting")
             .retain(|k, _| current.contains(k));
-        // Connections removed peers opened to us end too (a share revoked,
-        // a device removed: cut at once, not at the idle timeout).
-        inner.inbound.lock().expect("inbound").retain(|(k, c)| {
-            let keep = current.contains(k) && c.close_reason().is_none();
-            if !keep {
-                c.close(2u32.into(), b"peer removed");
-            }
-            keep
-        });
+        cut_stale(&inner);
     }
 }
 
@@ -1428,8 +1524,28 @@ async fn discovery_loop(inner: std::sync::Weak<Inner>) {
     }
 }
 
-/// UDP flows of a client forward: local source to its mesh socket.
-type Flows = HashMap<SocketAddr, (Arc<VSocket>, tokio::time::Instant)>;
+/// One local source of a client forward.
+struct ClientFlow {
+    sock: Arc<VSocket>,
+    /// When the source last sent.
+    last: tokio::time::Instant,
+    /// Its replies' task.
+    replies: tokio::task::AbortHandle,
+}
+
+impl Drop for ClientFlow {
+    fn drop(&mut self) {
+        self.replies.abort();
+    }
+}
+
+/// UDP flows of a client forward, by local source.
+type Flows = HashMap<SocketAddr, ClientFlow>;
+
+/// Flows one client forward holds: what the peer keeps for this node anyway
+/// ([`MAX_PEER_UDP_FLOWS`]). Each costs a mesh port, its queue and a task, and
+/// whoever reaches the forward only picks a source port.
+const MAX_FORWARD_FLOWS: usize = MAX_PEER_UDP_FLOWS;
 
 async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) {
     // One mesh socket per local source, so replies find their way back.
@@ -1456,21 +1572,26 @@ async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) 
         let dst = SocketAddrV6::new(info.addr(), mesh.inner.media_udp_port, 0, 0);
         let sock = {
             let mut f = flows.lock().expect("flows");
-            f.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(180));
+            f.retain(|_, flow| flow.last.elapsed() < Duration::from_secs(180));
             match f.get_mut(&src) {
-                Some((s, at)) => {
-                    *at = tokio::time::Instant::now();
-                    s.clone()
+                Some(flow) => {
+                    flow.last = tokio::time::Instant::now();
+                    flow.sock.clone()
                 }
                 None => {
+                    if f.len() >= MAX_FORWARD_FLOWS
+                        && let Some(idlest) =
+                            f.iter().min_by_key(|(_, flow)| flow.last).map(|(s, _)| *s)
+                    {
+                        f.remove(&idlest);
+                    }
                     let Ok(s) = mesh.inner.engine.vnet.bind(0) else {
                         continue;
                     };
-                    f.insert(src, (s.clone(), tokio::time::Instant::now()));
                     let back = local.clone();
                     let reader = s.clone();
                     let flows = flows.clone();
-                    readers.spawn(async move {
+                    let replies = readers.spawn(async move {
                         loop {
                             let r =
                                 tokio::time::timeout(Duration::from_secs(180), reader.recv_from())
@@ -1480,12 +1601,26 @@ async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) 
                                     let _ = back.send_to(&data, src).await;
                                 }
                                 _ => {
-                                    flows.lock().expect("flows").remove(&src);
+                                    // Only this flow, not one that replaced it.
+                                    let mut f = flows.lock().expect("flows");
+                                    if f.get(&src)
+                                        .is_some_and(|flow| Arc::ptr_eq(&flow.sock, &reader))
+                                    {
+                                        f.remove(&src);
+                                    }
                                     return;
                                 }
                             }
                         }
                     });
+                    f.insert(
+                        src,
+                        ClientFlow {
+                            sock: s.clone(),
+                            last: tokio::time::Instant::now(),
+                            replies,
+                        },
+                    );
                     s
                 }
             }
@@ -1499,6 +1634,35 @@ struct UdpFlow {
     local: Arc<UdpSocket>,
     /// When the peer last sent on it (ms since the service started).
     last_ms: AtomicU64,
+    /// Its replies' task.
+    replies: tokio::task::AbortHandle,
+}
+
+impl Drop for UdpFlow {
+    fn drop(&mut self) {
+        self.replies.abort();
+    }
+}
+
+/// Flows one peer may hold on a [`Mesh::serve_udp`] service. Each costs this
+/// machine a socket and a task, and the peer only picks a source port.
+const MAX_PEER_UDP_FLOWS: usize = 64;
+/// ... and all peers together.
+const MAX_UDP_FLOWS: usize = 512;
+
+/// Makes room for a new flow from `src`: at a limit, the peer's own longest
+/// idle flow goes. `false`: the service is full of other peers' flows.
+fn make_room(flows: &mut HashMap<SocketAddrV6, Arc<UdpFlow>>, src: &SocketAddrV6) -> bool {
+    let theirs = flows.keys().filter(|s| s.ip() == src.ip()).count();
+    if theirs < MAX_PEER_UDP_FLOWS && flows.len() < MAX_UDP_FLOWS {
+        return true;
+    }
+    let idlest = flows
+        .iter()
+        .filter(|(s, _)| s.ip() == src.ip())
+        .min_by_key(|(_, f)| f.last_ms.load(Ordering::Relaxed))
+        .map(|(s, _)| *s);
+    idlest.is_some_and(|s| flows.remove(&s).is_some())
 }
 
 /// A [`Mesh::serve_udp`] service's flows by peer address.
@@ -1511,7 +1675,10 @@ struct UdpFlows {
 async fn udp_server_forward(sock: Arc<VSocket>, target: SocketAddr, flows: UdpFlows) {
     let started = flows.started;
     let flows = flows.map;
+    // The flows' tasks end with the service, not when they are next idle.
+    let mut replies = tokio::task::JoinSet::new();
     loop {
+        while replies.try_join_next().is_some() {}
         let Ok((data, src)) = sock.recv_from().await else {
             return;
         };
@@ -1524,6 +1691,9 @@ async fn udp_server_forward(sock: Arc<VSocket>, target: SocketAddr, flows: UdpFl
                     f.local.clone()
                 }
                 None => {
+                    if !make_room(&mut flows.lock().expect("flows"), &src) {
+                        continue;
+                    }
                     let bind = if target.is_ipv4() {
                         "127.0.0.1:0"
                     } else {
@@ -1536,17 +1706,10 @@ async fn udp_server_forward(sock: Arc<VSocket>, target: SocketAddr, flows: UdpFl
                         continue;
                     }
                     let l = Arc::new(l);
-                    flows.lock().expect("flows").insert(
-                        src,
-                        Arc::new(UdpFlow {
-                            local: l.clone(),
-                            last_ms: AtomicU64::new(now_ms),
-                        }),
-                    );
                     let back = sock.clone();
                     let reader = l.clone();
-                    let flows = flows.clone();
-                    tokio::spawn(async move {
+                    let map = flows.clone();
+                    let replies = replies.spawn(async move {
                         let mut buf = vec![0u8; 65_535];
                         loop {
                             match tokio::time::timeout(
@@ -1559,12 +1722,24 @@ async fn udp_server_forward(sock: Arc<VSocket>, target: SocketAddr, flows: UdpFl
                                     let _ = back.send_to(&buf[..n], src);
                                 }
                                 _ => {
-                                    flows.lock().expect("flows").remove(&src);
+                                    // Only this flow, not one that replaced it.
+                                    let mut f = map.lock().expect("flows");
+                                    if f.get(&src).is_some_and(|f| Arc::ptr_eq(&f.local, &reader)) {
+                                        f.remove(&src);
+                                    }
                                     return;
                                 }
                             }
                         }
                     });
+                    flows.lock().expect("flows").insert(
+                        src,
+                        Arc::new(UdpFlow {
+                            local: l.clone(),
+                            last_ms: AtomicU64::new(now_ms),
+                            replies,
+                        }),
+                    );
                     l
                 }
             }
@@ -1576,6 +1751,131 @@ async fn udp_server_forward(sock: Arc<VSocket>, target: SocketAddr, flows: UdpFl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start that fails lets go of the UDP port it had bound.
+    #[tokio::test]
+    async fn a_failed_start_releases_its_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let approved = dir.path().join("approved.json");
+        std::fs::write(&approved, b"[\"cut off").unwrap();
+        let port = {
+            let free = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let mut cfg = MeshConfig::new(
+            "http://127.0.0.1:9",
+            NodeKind::Machine,
+            None,
+            crate::static_auth(Vec::new()),
+        );
+        cfg.listen_port = port;
+        cfg.approved_path = Some(approved);
+        Mesh::start(cfg).await.unwrap_err();
+        for _ in 0..50 {
+            if std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("port {port} is still bound");
+    }
+
+    #[test]
+    fn approvals_that_cannot_be_read_are_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approved.json");
+        assert!(Approved::load(Some(path.clone())).is_ok(), "missing: empty");
+        std::fs::write(&path, b"[\"cut off").unwrap();
+        assert!(Approved::load(Some(path.clone())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"[\"cut off");
+    }
+
+    #[test]
+    fn a_revocation_that_could_not_be_saved_says_so_and_can_be_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh/approved.json");
+        let approved = Approved::load(Some(path.clone())).unwrap();
+        let k = crate::key::SecretKey::generate().public();
+        approved.add(k).unwrap();
+        // The directory is replaced by a file: nothing can be saved.
+        std::fs::rename(dir.path().join("mesh"), dir.path().join("away")).unwrap();
+        std::fs::write(dir.path().join("mesh"), b"").unwrap();
+        assert!(approved.remove(&k).is_err());
+        assert!(!approved.contains(&k), "revoked in this process anyway");
+        std::fs::remove_file(dir.path().join("mesh")).unwrap();
+        std::fs::rename(dir.path().join("away"), dir.path().join("mesh")).unwrap();
+        assert!(!approved.remove(&k).unwrap());
+        assert!(!Approved::load(Some(path)).unwrap().contains(&k));
+    }
+
+    #[test]
+    fn concurrent_changes_never_bring_a_revoked_key_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approved.json");
+        let approved = Approved::load(Some(path.clone())).unwrap();
+        for round in 0..20 {
+            let keys: Vec<_> = (0..8)
+                .map(|_| crate::key::SecretKey::generate().public())
+                .collect();
+            for k in &keys {
+                approved.add(*k).unwrap();
+            }
+            // All revoked at the same moment.
+            let start = std::sync::Barrier::new(keys.len());
+            std::thread::scope(|s| {
+                for k in &keys {
+                    let (approved, start) = (&approved, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        approved.remove(k).unwrap();
+                    });
+                }
+            });
+            let saved = Approved::load(Some(path.clone())).unwrap();
+            let back = keys.iter().filter(|k| saved.contains(k)).count();
+            assert_eq!(back, 0, "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_cannot_open_udp_flows_without_end() {
+        let identity = NodeIdentity::generate().unwrap();
+        let addr = identity.addr();
+        let e = Engine::new(identity, 0, true).await.unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let flows = UdpFlows {
+            started: Instant::now(),
+            map: Arc::default(),
+        };
+        let sock = e.vnet.bind(MEDIA_UDP_PORT).unwrap();
+        let task = tokio::spawn(udp_server_forward(
+            sock,
+            target.local_addr().unwrap(),
+            flows.clone(),
+        ));
+        let peer = crate::key::SecretKey::generate().public().mesh_addr();
+        let me = SocketAddrV6::new(addr, MEDIA_UDP_PORT, 0, 0);
+        let mut buf = [0u8; 16];
+        for port in 1..=300u16 {
+            let from = SocketAddrV6::new(peer, port, 0, 0);
+            let packet = crate::packet::build_udp(from, me, b"hi").unwrap();
+            assert!(e.vnet.deliver(&packet));
+            // Every new flow still works.
+            tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(flows.map.lock().unwrap().len() <= 64);
+        assert!(
+            flows
+                .map
+                .lock()
+                .unwrap()
+                .contains_key(&SocketAddrV6::new(peer, 300, 0, 0))
+        );
+        task.abort();
+    }
 
     #[test]
     fn a_stopping_node_is_not_a_warning() {
@@ -1794,5 +2094,89 @@ mod tests {
             Error::Unsupported("the relay has no mesh coordinator".into())
         );
         mesh.shutdown();
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod limit_tests {
+    use super::*;
+    use crate::testing::FakeCoordinator;
+
+    async fn node(coord: &FakeCoordinator, kind: NodeKind) -> Mesh {
+        let headers = match kind {
+            NodeKind::Machine => vec![("x-cua-machine-id".to_owned(), "machine-m".to_owned())],
+            NodeKind::Client => Vec::new(),
+        };
+        let mut cfg = MeshConfig::new(coord.url.clone(), kind, None, crate::static_auth(headers));
+        cfg.relay_only = true;
+        let m = Mesh::start(cfg).await.unwrap();
+        m.wait_ready(Duration::from_secs(10)).await.unwrap();
+        m
+    }
+
+    async fn pair() -> (FakeCoordinator, Mesh, Mesh, PeerInfo) {
+        let coord = FakeCoordinator::start(proto::Mode::Account).await;
+        let machine = node(&coord, NodeKind::Machine).await;
+        let client = node(&coord, NodeKind::Client).await;
+        let info = client
+            .wait_machine("machine-m", Duration::from_secs(10))
+            .await
+            .unwrap();
+        (coord, machine, client, info)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_cannot_hold_connections_without_end() {
+        let (_coord, machine, client, info) = pair().await;
+        let mut held = Vec::new();
+        for _ in 0..24 {
+            let c = quic::connect(&client.inner.endpoint, info.addr(), &info.quic_pin)
+                .await
+                .unwrap();
+            // Accepted once a stream on it arrives.
+            let (mut send, recv) = c.open_bi().await.unwrap();
+            let header = StreamHeader {
+                service: "echo".into(),
+                session: None,
+            };
+            quic::write_header(&mut send, &header).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), machine.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            held.push((c, send, recv));
+        }
+        let open = || held.iter().filter(|h| h.0.close_reason().is_none()).count();
+        for _ in 0..100 {
+            if open() <= 16 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(open(), 16);
+        assert!(held[23].0.close_reason().is_none(), "the newest stays");
+        client.shutdown();
+        machine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forward_holds_a_bounded_number_of_udp_flows() {
+        let (_coord, machine, client, info) = pair().await;
+        let forward = client.forward(info.node_key, "echo", None).await.unwrap();
+        let before = client.inner.engine.vnet.bound();
+        let mut sources = Vec::new();
+        for _ in 0..150 {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.send_to(b"hi", forward.local).await.unwrap();
+            sources.push(s);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Every datagram read, and the ended flows' ports free again.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let flows = client.inner.engine.vnet.bound() - before;
+        assert!((1..=64).contains(&flows), "{flows} flows");
+        drop(forward);
+        client.shutdown();
+        machine.shutdown();
     }
 }

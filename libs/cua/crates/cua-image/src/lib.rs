@@ -9,6 +9,8 @@
 //!   `/disk/disk.img`) extract/pack, and a [`cua_vmm::DiskResolver`] so the
 //!   QEMU backend boots `ImageSource::Oci` refs.
 //! * [`detect`] — classify a reference (containerDisk, rootfs, Lume, other macOS).
+//! * [`public`] - which registries are on the public internet, and reading
+//!   them with nobody's login.
 //! * [`resolve`] — the one resolver: reference + backend + arch to a pinned
 //!   variant (`ResolvedImage`), used by every SDK and the daemon.
 //! * [`canonical`] — `ghcr.io/trycua/{linux,windows,macos}`, their tiers
@@ -21,6 +23,7 @@
 //!   [`cua_vmm::GuestExec`], pack as containerDisk and/or rootfs, push.
 //! * [`build`] — what a layered build on a registry base is
 //!   ([`build::BuildSpec`]) and the content-addressed names and recipes it gets.
+//! * [`pinned`] - the release files guests download, by version and SHA-256.
 //! * [`sidecar`] — extra containers next to a sandbox and the rules every
 //!   provider applies to them.
 
@@ -38,6 +41,8 @@ pub mod error;
 pub mod layout;
 pub mod manifest;
 pub mod media_types;
+pub mod pinned;
+pub mod public;
 pub mod publish;
 pub mod registry;
 pub mod resolve;
@@ -47,9 +52,10 @@ pub mod spec;
 pub mod testing;
 pub mod windows;
 
+pub use auth::{normalize_registry, registry_of};
 pub use cache::ImageCache;
 pub use containerdisk::ContainerDiskResolver;
-pub use cua_vmm::{GuestExec, RegistryCredentials, normalize_registry, registry_of};
+pub use cua_vmm::{GuestExec, RegistryCredentials};
 pub use error::{ImageError, InvalidArgument, Result};
 pub use layout::{PackedImage, push_multiarch};
 pub use registry::{ManifestSource, RegistryClient};

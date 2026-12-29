@@ -3,7 +3,7 @@
 
 //! Wayland/Hyprland capture backend for the RCDP CUA adapter.
 //!
-//! The sibling [`super::linux_capture`] backend targets a plain X11 server and
+//! The sibling [`super::linux_stream`] backend targets a plain X11 server and
 //! enumerates windows through the EWMH `_NET_CLIENT_LIST` property. That does
 //! not work on a Wayland session such as Omarchy's Hyprland: native application
 //! windows are Wayland surfaces with no X11 window id, and XWayland exposes no
@@ -31,7 +31,9 @@
 //! partially occluded captures whatever is drawn on top of it (unlike the X11
 //! backend's Composite-redirected backing store). For the foreground window
 //! that is being streamed this is correct; occluded-window fidelity is a follow-up
-//! (the `hyprland-toplevel-export` protocol captures a specific toplevel).
+//! (the `hyprland-toplevel-export` protocol captures a specific toplevel). A
+//! window the compositor is not drawing at all (on another workspace) is not
+//! captured: the stream is suspended until it is shown again.
 //!
 //! Input is not injected here: RCDP actions on Wayland go through the
 //! cua-driver tool registry, like macOS and Windows, and so does streaming
@@ -59,7 +61,7 @@ use serde_json::Value;
 use super::linux_capture::{
     clamp_dimension, downscale, fit_dimensions, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
-use super::{NativeTarget, NativeWindow};
+use super::{helper_process, NativeTarget, NativeWindow};
 
 /// Hard ceiling on the streamed frame rate with in-process screencopy.
 const MAX_CAPTURE_FPS: u16 = 30;
@@ -140,12 +142,27 @@ fn hyprctl_json(args: &[&str]) -> Option<Value> {
             return Some(value);
         }
     }
-    let output = Command::new("hyprctl").arg("-j").args(args).output().ok()?;
+    let output = helper_process::output(
+        Command::new("hyprctl").arg("-j").args(args),
+        HELPER_TIMEOUT,
+        MAX_IPC_REPLY,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
     serde_json::from_slice(&output.stdout).ok()
 }
+
+/// Bound on one helper command. All of them answer at once unless the
+/// compositor (or, for `wl-paste`, the app that owns the clipboard) hangs.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bound on one `grim` image (an 8K output is about 100 MB of RGB).
+const MAX_GRIM_IMAGE: usize = 256 * 1024 * 1024;
+
+/// Bound on clipboard text, which any app on the desktop chooses.
+const MAX_CLIPBOARD_TEXT: usize = 16 * 1024 * 1024;
 
 /// Bound on one IPC reply (a `clients` list of hundreds of windows is well
 /// under 1 MB).
@@ -207,8 +224,58 @@ struct WinRect {
     height: u32,
 }
 
-/// Read one client's current rectangle by address (fresh each frame so a moved
-/// or resized window keeps streaming its real pixels).
+/// Where the captured rectangle is, read around every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// The compositor is drawing it at this rectangle.
+    Visible(WinRect),
+    /// The window exists but is not drawn (another workspace, a background
+    /// tab of a group, unmapped). Hyprland still reports the rectangle it
+    /// would have, and that area of the output shows other windows.
+    Hidden,
+    /// The window is closed.
+    Gone,
+}
+
+/// The placement of the window at `address`, from `clients` and `monitors`
+/// payloads.
+fn placement(clients: &Value, monitors: &Value, address: &str) -> Placement {
+    let Some(client) = clients.as_array().and_then(|clients| {
+        clients
+            .iter()
+            .find(|c| c.get("address").and_then(Value::as_str) == Some(address))
+    }) else {
+        return Placement::Gone;
+    };
+    match client_rect(client) {
+        Some(rect) if client_drawn(client, monitors) => Placement::Visible(rect),
+        _ => Placement::Hidden,
+    }
+}
+
+/// Whether Hyprland draws a client now: mapped, not hidden, and pinned or on
+/// a workspace some monitor shows (its active or its special one). A client
+/// that names no workspace counts as shown.
+fn client_drawn(client: &Value, monitors: &Value) -> bool {
+    let flag = |name: &str| client.get(name).and_then(Value::as_bool);
+    if flag("mapped") == Some(false) || flag("hidden") == Some(true) {
+        return false;
+    }
+    let id = |value: &Value, name: &str| value.get(name)?.get("id")?.as_i64();
+    let Some(workspace) = id(client, "workspace") else {
+        return true;
+    };
+    flag("pinned") == Some(true)
+        || monitors.as_array().is_some_and(|monitors| {
+            monitors.iter().any(|monitor| {
+                ["activeWorkspace", "specialWorkspace"]
+                    .into_iter()
+                    .any(|name| id(monitor, name) == Some(workspace))
+            })
+        })
+}
+
+/// Read one client's current rectangle by address.
 fn window_rect(address: &str) -> Option<WinRect> {
     let clients = hyprctl_json(&["clients"])?;
     rect_from_clients(&clients, address)
@@ -455,11 +522,12 @@ pub(super) fn start(
         ));
     }
 
-    let rect = move || {
+    let place = move || {
         let clients = hyprctl_json(&["clients"]).ok_or("Hyprland did not answer `clients`")?;
-        Ok(rect_from_clients(&clients, &address))
+        let monitors = hyprctl_json(&["monitors"]).ok_or("Hyprland did not answer `monitors`")?;
+        Ok(placement(&clients, &monitors, &address))
     };
-    spawn_capture(Box::new(rect), config, sink, native_geometry)
+    spawn_capture(Box::new(place), config, sink, native_geometry)
 }
 
 /// Stream a fixed output region (a whole monitor, from [`displays`]) through
@@ -483,23 +551,22 @@ pub(super) fn start_region(
         height,
     };
     spawn_capture(
-        Box::new(move || Ok(Some(rect))),
+        Box::new(move || Ok(Placement::Visible(rect))),
         config,
         sink,
         Arc::new(|_, _| {}),
     )
 }
 
-/// The captured rectangle, re-read before every frame: `Ok(None)` means the
-/// window is gone, `Err` that Hyprland did not answer (the last rectangle is
-/// kept).
-type RectFn = Box<dyn FnMut() -> Result<Option<WinRect>, String> + Send>;
+/// Reads the captured rectangle's placement; `Err` means Hyprland did not
+/// answer (the last placement is kept).
+type PlaceFn = Box<dyn FnMut() -> Result<Placement, String> + Send>;
 
 /// Opens a pixel source of the given backend.
 type OpenFn = Box<dyn FnMut(Backend) -> Result<Box<dyn FrameSource>, String> + Send>;
 
 fn spawn_capture(
-    rect: RectFn,
+    place: PlaceFn,
     config: &CaptureConfig,
     sink: Arc<dyn CaptureSink>,
     native_geometry: Arc<dyn Fn(u32, u32) + Send + Sync>,
@@ -521,7 +588,7 @@ fn spawn_capture(
         .name("rcdp-wayland-capture".into())
         .spawn(move || {
             capture_loop(
-                rect,
+                place,
                 Box::new(open_source),
                 preferred_backend(),
                 &thread_control,
@@ -561,9 +628,12 @@ fn open_source(backend: Backend) -> Result<Box<dyn FrameSource>, String> {
 /// stop, pause and keyframe requests.
 const IDLE_TICK: Duration = Duration::from_millis(250);
 
+/// How often a window that is not drawn is checked again.
+const HIDDEN_TICK: Duration = Duration::from_millis(100);
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
-    mut rect_fn: RectFn,
+    mut place_fn: PlaceFn,
     mut open: OpenFn,
     preferred: Backend,
     control: &Control,
@@ -584,16 +654,19 @@ fn capture_loop(
             }
         }
     };
-    let mut rect: Option<WinRect> = None;
+    let mut placement: Option<Placement> = None;
     let mut last_timestamp_us = 0u64;
     let mut last_dims: Option<(u32, u32)> = None;
-    let mut last_publish = Instant::now() - Duration::from_secs(1);
+    // When a frame was last captured, sent or not: an unchanged frame costs as
+    // much as a changed one, so it counts against the frame rate too.
+    let mut last_capture = Instant::now() - Duration::from_secs(1);
     // The last captured pixels (to skip unchanged frames) and the last frame
     // sent (resent on a keyframe request).
     let mut last_source: Option<(Arc<[u8]>, u32, u32)> = None;
     let mut last_frame: Option<OwnedFrame> = None;
     let mut suspended = false;
     let mut was_paused = false;
+    let mut was_hidden = false;
     let mut stats = StreamStats::new();
 
     let suspend = |suspended: &mut bool, reason: String| {
@@ -614,21 +687,39 @@ fn capture_loop(
         }
         was_paused = false;
 
-        match rect_fn() {
-            Ok(Some(current)) => rect = Some(current),
-            Ok(None) => {
-                // Window gone (closed or moved off all workspaces): end the stream.
+        if !matches!(placement, Some(Placement::Visible(_))) {
+            match place_fn() {
+                Ok(current) => placement = Some(current),
+                Err(error) => {
+                    tracing::debug!(target: "cua_spacesd_client::linux_wayland", %error, "window geometry unavailable")
+                }
+            }
+        }
+        let current = match placement {
+            Some(Placement::Visible(rect)) => {
+                was_hidden = false;
+                rect
+            }
+            Some(Placement::Hidden) => {
+                // The window's area shows other windows: capture nothing until
+                // it is drawn again, then send whatever it shows first.
+                if !was_hidden {
+                    was_hidden = true;
+                    last_source = None;
+                    source.pause();
+                    suspend(&mut suspended, "window_unavailable".into());
+                }
+                std::thread::sleep(HIDDEN_TICK);
+                continue;
+            }
+            Some(Placement::Gone) => {
                 sink.on_event(CaptureEvent::Closed);
                 return;
             }
-            // Hyprland busy: keep the last rectangle.
-            Err(error) => {
-                tracing::debug!(target: "cua_spacesd_client::linux_wayland", %error, "window geometry unavailable")
+            None => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
             }
-        }
-        let Some(current) = rect else {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
         };
         if let Err(error) = source.set_rect(current) {
             suspend(&mut suspended, error);
@@ -641,7 +732,7 @@ fn capture_loop(
             .load(Ordering::Relaxed)
             .clamp(1, source.backend().max_fps());
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        let due = last_publish + interval;
+        let due = last_capture + interval;
         let give_up = Instant::now().max(due) + IDLE_TICK;
         let available = match source.wait(due, give_up) {
             Ok(available) => available,
@@ -662,6 +753,21 @@ fn capture_loop(
                 continue;
             }
         };
+        if available {
+            last_capture = Instant::now();
+        }
+        // Read the placement after the frame: a window that left the screen
+        // while the source waited is not what the frame shows. Hyprland busy:
+        // keep the last placement.
+        match place_fn() {
+            Ok(after) => placement = Some(after),
+            Err(error) => {
+                tracing::debug!(target: "cua_spacesd_client::linux_wayland", %error, "window geometry unavailable")
+            }
+        }
+        if !matches!(placement, Some(Placement::Visible(_))) {
+            continue;
+        }
         let keyframe = control.keyframe.swap(false, Ordering::AcqRel);
         let captured = if available { source.take() } else { None };
         stats.backend = source.backend();
@@ -714,10 +820,8 @@ fn capture_loop(
             last_dims = Some((dst_width, dst_height));
         }
 
-        let now = Instant::now();
-        last_publish = now;
         let capture_timestamp_us = {
-            let candidate = clock::to_media_us(now);
+            let candidate = clock::to_media_us(last_capture);
             last_timestamp_us = candidate.max(last_timestamp_us.saturating_add(1));
             last_timestamp_us
         };
@@ -918,10 +1022,12 @@ impl FrameSource for GrimSource {
 /// returning `(rgb, width_px, height_px)` at the output's real pixel size.
 fn grab_region(rect: &WinRect) -> Result<(Vec<u8>, u32, u32), String> {
     let geometry = format!("{},{} {}x{}", rect.x, rect.y, rect.width, rect.height);
-    let output = Command::new("grim")
-        .args(["-t", "ppm", "-g", &geometry, "-"])
-        .output()
-        .map_err(|error| format!("grim spawn failed: {error}"))?;
+    let output = helper_process::output(
+        Command::new("grim").args(["-t", "ppm", "-g", &geometry, "-"]),
+        HELPER_TIMEOUT,
+        MAX_GRIM_IMAGE,
+    )
+    .map_err(|error| format!("grim failed: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "grim exited {}: {}",
@@ -968,10 +1074,12 @@ fn niri_json(request: &str) -> Option<Value> {
     if let Some(value) = niri_ipc_json(request) {
         return Some(value);
     }
-    let output = Command::new("niri")
-        .args(["msg", "-j", &request.to_ascii_lowercase()])
-        .output()
-        .ok()?;
+    let output = helper_process::output(
+        Command::new("niri").args(["msg", "-j", &request.to_ascii_lowercase()]),
+        HELPER_TIMEOUT,
+        MAX_IPC_REPLY,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1182,11 +1290,12 @@ impl crate::grpc::tool_backend::WindowManager for HyprlandWindowManager {
 /// Omarchy 4 ships), else the legacy `dispatch <name> <args>` form.
 fn dispatch(lua: &str, legacy: &[String]) -> Result<(), String> {
     let run = |args: &[&str]| -> Result<String, String> {
-        let output = Command::new("hyprctl")
-            .arg("dispatch")
-            .args(args)
-            .output()
-            .map_err(|error| format!("hyprctl: {error}"))?;
+        let output = helper_process::output(
+            Command::new("hyprctl").arg("dispatch").args(args),
+            HELPER_TIMEOUT,
+            MAX_IPC_REPLY,
+        )
+        .map_err(|error| format!("hyprctl: {error}"))?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     };
     let first = run(&[lua])?;
@@ -1280,10 +1389,12 @@ pub(crate) struct WlClipboard;
 
 impl crate::grpc::tool_backend::TextClipboard for WlClipboard {
     fn get_text(&self) -> Result<Option<String>, String> {
-        let output = Command::new("wl-paste")
-            .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
-            .output()
-            .map_err(|error| format!("wl-paste: {error}"))?;
+        let output = helper_process::output(
+            Command::new("wl-paste").args(["--no-newline", "--type", "text/plain;charset=utf-8"]),
+            HELPER_TIMEOUT,
+            MAX_CLIPBOARD_TEXT,
+        )
+        .map_err(|error| format!("wl-paste: {error}"))?;
         if output.status.success() {
             return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
         }
@@ -1298,32 +1409,16 @@ impl crate::grpc::tool_backend::TextClipboard for WlClipboard {
     }
 
     fn set_text(&self, text: &str) -> Result<Option<String>, String> {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut child = if text.is_empty() {
-            Command::new("wl-copy")
-                .arg("--clear")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
+        let mut command = Command::new("wl-copy");
+        // wl-copy leaves a process behind that owns the selection.
+        let status = if text.is_empty() {
+            helper_process::output(command.arg("--clear"), HELPER_TIMEOUT, MAX_IPC_REPLY)
+                .map(|output| output.status)
         } else {
-            // wl-copy forks a server that owns the selection; keep its stdout
-            // and stderr off our pipes so waiting on the parent returns.
-            Command::new("wl-copy")
-                .args(["--type", "text/plain;charset=utf-8"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+            command.args(["--type", "text/plain;charset=utf-8"]);
+            helper_process::feed(&mut command, text, HELPER_TIMEOUT)
         }
         .map_err(|error| format!("wl-copy: {error}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|error| format!("wl-copy: {error}"))?;
-        }
-        let status = child.wait().map_err(|error| format!("wl-copy: {error}"))?;
         if status.success() {
             // `wl-copy --clear` clears the selection, so `wl-paste` returns `None`.
             Ok((!text.is_empty()).then(|| text.to_owned()))
@@ -1692,6 +1787,7 @@ mod tests {
         frame: Option<(Vec<u8>, u32, u32)>,
         rects: Arc<Mutex<Vec<WinRect>>>,
         pauses: Arc<AtomicU16>,
+        dues: Arc<Mutex<Vec<Instant>>>,
     }
 
     impl FrameSource for Scripted {
@@ -1702,7 +1798,8 @@ mod tests {
             self.rects.lock().unwrap().push(rect);
             Ok(())
         }
-        fn wait(&mut self, _due: Instant, _give_up: Instant) -> Result<bool, String> {
+        fn wait(&mut self, due: Instant, _give_up: Instant) -> Result<bool, String> {
+            self.dues.lock().unwrap().push(due);
             std::thread::sleep(Duration::from_millis(1));
             match self.script.lock().unwrap().pop_front() {
                 Some(Ok(Some(value))) => {
@@ -1727,6 +1824,8 @@ mod tests {
         opened: Arc<Mutex<Vec<Backend>>>,
         rects: Arc<Mutex<Vec<WinRect>>>,
         pauses: Arc<AtomicU16>,
+        /// The `due` of every `wait`.
+        dues: Arc<Mutex<Vec<Instant>>>,
     }
 
     const RECT: WinRect = WinRect {
@@ -1741,7 +1840,7 @@ mod tests {
     fn run(
         screencopy: Option<Vec<Result<Option<u8>, String>>>,
         grim: Vec<Result<Option<u8>, String>>,
-        rect_fn: RectFn,
+        place_fn: PlaceFn,
         between: impl Fn(&Harness),
         done: impl Fn(&Harness) -> bool,
     ) -> Harness {
@@ -1756,13 +1855,15 @@ mod tests {
             opened: Arc::default(),
             rects: Arc::default(),
             pauses: Arc::default(),
+            dues: Arc::default(),
         };
         let screencopy = screencopy.map(|s| Arc::new(Mutex::new(VecDeque::from(s))));
         let grim = Arc::new(Mutex::new(VecDeque::from(grim)));
-        let (opened, rects, pauses) = (
+        let (opened, rects, pauses, dues) = (
             harness.opened.clone(),
             harness.rects.clone(),
             harness.pauses.clone(),
+            harness.dues.clone(),
         );
         let open: OpenFn = Box::new(move |backend| {
             opened.lock().unwrap().push(backend);
@@ -1776,12 +1877,13 @@ mod tests {
                 frame: None,
                 rects: rects.clone(),
                 pauses: pauses.clone(),
+                dues: dues.clone(),
             }) as Box<dyn FrameSource>)
         });
         let (control, events) = (harness.control.clone(), harness.events.clone());
         let thread = std::thread::spawn(move || {
             capture_loop(
-                rect_fn,
+                place_fn,
                 open,
                 Backend::Screencopy,
                 &control,
@@ -1800,8 +1902,99 @@ mod tests {
         harness
     }
 
-    fn fixed_rect() -> RectFn {
-        Box::new(|| Ok(Some(RECT)))
+    fn fixed_rect() -> PlaceFn {
+        Box::new(|| Ok(Placement::Visible(RECT)))
+    }
+
+    /// Each capture is paced from the one before it, whether or not its
+    /// pixels changed: paced from the last frame sent, a static desktop ran
+    /// `grim` back to back.
+    #[test]
+    fn unchanged_frames_count_against_the_frame_rate() {
+        let h = run(
+            None,
+            vec![Ok(Some(1)); 5],
+            fixed_rect(),
+            |_| {},
+            |h| h.dues.lock().unwrap().len() >= 5,
+        );
+        assert_eq!(h.events.frames().len(), 1);
+        let dues = h.dues.lock().unwrap();
+        assert!(dues.len() >= 5, "{}", dues.len());
+        assert!(dues[..5].windows(2).all(|w| w[1] > w[0]), "{dues:?}");
+    }
+
+    /// While the window is on a workspace that is not shown, its rectangle
+    /// holds other windows: nothing is sent, not even a frame captured just
+    /// before the switch was seen, and the stream resumes with a frame even
+    /// when the window looks the same.
+    #[test]
+    fn a_window_that_is_not_drawn_streams_nothing() {
+        let mut reads = 0;
+        let place: PlaceFn = Box::new(move || {
+            // Visible for frame 1, then hidden while frame 2 is captured.
+            reads += 1;
+            Ok(if (3..6).contains(&reads) {
+                Placement::Hidden
+            } else {
+                Placement::Visible(RECT)
+            })
+        });
+        let h = run(
+            Some(vec![Ok(Some(1)), Ok(Some(2)), Ok(Some(1))]),
+            vec![],
+            place,
+            |_| {},
+            |h| h.events.frames().len() >= 2,
+        );
+        assert_eq!(
+            h.events.frames(),
+            vec![vec![1, 1, 1, 255], vec![1, 1, 1, 255]]
+        );
+        assert_eq!(h.pauses.load(Ordering::Relaxed), 1);
+        let suspended = |e: &CaptureEvent| matches!(e, CaptureEvent::Suspended(reason) if reason == "window_unavailable");
+        assert_eq!(h.events.count(suspended), 1);
+        assert_eq!(h.events.count(|e| matches!(e, CaptureEvent::Resumed)), 1);
+    }
+
+    #[test]
+    fn placement_follows_what_the_monitors_show() {
+        let client = |extra: Value| {
+            let mut client = json!({
+                "address": "0xaa", "at": [3, 4], "size": [12, 34],
+                "mapped": true, "hidden": false, "pinned": false,
+                "workspace": {"id": 2, "name": "2"}
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                client[key] = value.clone();
+            }
+            json!([client])
+        };
+        let monitors = |active: i64, special: i64| json!([{"activeWorkspace": {"id": active}, "specialWorkspace": {"id": special}}]);
+        let visible = Placement::Visible(WinRect {
+            x: 3,
+            y: 4,
+            width: 12,
+            height: 34,
+        });
+        let at = |extra: Value, active, special| {
+            placement(&client(extra), &monitors(active, special), "0xaa")
+        };
+        assert_eq!(at(json!({}), 2, 0), visible);
+        // On a workspace no monitor shows.
+        assert_eq!(at(json!({}), 1, 0), Placement::Hidden);
+        assert_eq!(at(json!({"pinned": true}), 1, 0), visible);
+        // The special workspace, open and closed.
+        let special = json!({"workspace": {"id": -98}});
+        assert_eq!(at(special.clone(), 1, -98), visible);
+        assert_eq!(at(special, 1, 0), Placement::Hidden);
+        // A background tab of a group, and an unmapped window.
+        assert_eq!(at(json!({"hidden": true}), 2, 0), Placement::Hidden);
+        assert_eq!(at(json!({"mapped": false}), 2, 0), Placement::Hidden);
+        assert_eq!(
+            placement(&client(json!({})), &monitors(2, 0), "0xbb"),
+            Placement::Gone
+        );
     }
 
     #[test]
@@ -1891,20 +2084,20 @@ mod tests {
     fn a_closed_window_ends_the_stream_but_an_ipc_hiccup_does_not() {
         let calls = Arc::new(AtomicU16::new(0));
         let counter = calls.clone();
-        let rect: RectFn = Box::new(move || match counter.fetch_add(1, Ordering::Relaxed) {
-            0 => Ok(Some(RECT)),
+        let place: PlaceFn = Box::new(move || match counter.fetch_add(1, Ordering::Relaxed) {
+            0 | 2 => Ok(Placement::Visible(RECT)),
             1 => Err("busy".into()),
-            _ => Ok(None),
+            _ => Ok(Placement::Gone),
         });
         let h = run(
             Some(vec![Ok(Some(1)), Ok(Some(2))]),
             vec![],
-            rect,
+            place,
             |_| {},
             |h| h.events.count(|e| matches!(e, CaptureEvent::Closed)) > 0,
         );
         assert_eq!(h.events.count(|e| matches!(e, CaptureEvent::Closed)), 1);
-        // The frame after the IPC hiccup still used the last rectangle.
+        // The frame read during the IPC hiccup still used the last rectangle.
         assert_eq!(
             h.events.frames(),
             vec![vec![1, 1, 1, 255], vec![2, 2, 2, 255]]

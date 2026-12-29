@@ -64,10 +64,16 @@ export function useSpaceList(): SpaceListState {
   const [cached, setCached] = useState<{ savedMs: number } | null>(null);
   const [syncedMs, setSyncedMs] = useState<number | null>(null);
   const live = useRef(false);
+  // Reads overlap (the poll, a pull to refresh): one that was asked before the newest answer is not shown over it.
+  const asked = useRef(0);
+  const answered = useRef(0);
 
   const load = useCallback(async () => {
+    const mine = ++asked.current;
     try {
       const l = await backend.listSpaces();
+      if (mine < answered.current) return;
+      answered.current = mine;
       live.current = true;
       setList(l);
       setCached(null);
@@ -77,6 +83,8 @@ export function useSpaceList(): SpaceListState {
       stores?.outbox.setOnline(true);
       void stores?.cache.saveSpaces(l);
     } catch (e) {
+      if (mine < answered.current) return;
+      answered.current = mine;
       setError(message(e));
       if (isNetworkError(e)) stores?.outbox.setOnline(false);
       // What was shown stays; only a first load that fails with nothing saved is an error screen.
@@ -99,6 +107,8 @@ export function useSpaceList(): SpaceListState {
     });
     return () => {
       alive = false;
+      // What is still being read was for this backend (or this screen), not the next.
+      answered.current = ++asked.current;
     };
   }, [backend, stores]);
 
@@ -186,8 +196,16 @@ export function useThread(spaceId: string | null): ThreadState {
   const [hasMoreBefore, setHasMoreBefore] = useState(false);
   const [cached, setCached] = useState<{ savedMs: number } | null>(null);
   const [syncedMs, setSyncedMs] = useState<number | null>(null);
+  /** Everything up to this seq is known (nothing missing in between). */
   const cursor = useRef(0);
   const synced = useRef(false);
+  /** Counts Try again on a thread that did not open: the reading loop starts over at once instead of waiting its turn. */
+  const [attempt, setAttempt] = useState(0);
+  /** The Space the entries below are of: they change one draw after `spaceId` does. */
+  const [shown, setShown] = useState(spaceId);
+  /** The Space on screen now, for answers that come back after it changed. */
+  const here = useRef(spaceId);
+  here.current = spaceId;
 
   const merge = useCallback((more: readonly ThreadEntry[]) => {
     if (!more.length) return;
@@ -201,6 +219,7 @@ export function useThread(spaceId: string | null): ThreadState {
   useEffect(() => {
     const m = spaceId ? memory.get(spaceId) : undefined;
     synced.current = false;
+    setShown(spaceId);
     setStatus(m ? "ready" : "loading");
     setEntries(m?.entries ?? []);
     setReadSeq(null);
@@ -212,13 +231,14 @@ export function useThread(spaceId: string | null): ThreadState {
     setOffline(false);
     setCached(null);
     setSyncedMs(null);
-    cursor.current = 0;
+    cursor.current = m?.entries.at(-1)?.seq ?? 0;
     // Not read in this launch: the copy saved on this phone is shown at once, labelled, until the machine answers.
     let alive = true;
     if (!m && spaceId && stores) {
       void stores.cache.loadThread(spaceId).then((c) => {
         if (!alive || !c || synced.current) return;
         setEntries(c.entries);
+        cursor.current = c.entries.at(-1)?.seq ?? 0;
         setMembers(c.members);
         setMe(c.me);
         setRole(c.role);
@@ -233,13 +253,40 @@ export function useThread(spaceId: string | null): ThreadState {
   }, [spaceId, stores]);
 
   useEffect(() => {
-    if (spaceId && entries.length) memory.set(spaceId, { entries: entries.slice(-200), members, me, role });
-  }, [spaceId, entries, members, me, role]);
+    if (spaceId && shown === spaceId && entries.length) memory.set(spaceId, { entries: entries.slice(-200), members, me, role });
+  }, [spaceId, shown, entries, members, me, role]);
 
   // What the machine confirmed is saved on this phone (sealed), for the next launch and for offline.
   useEffect(() => {
-    if (spaceId && stores && synced.current && !cached && entries.length) stores.cache.saveThread(spaceId, { entries, members, me, role, readSeq });
-  }, [spaceId, stores, entries, members, me, role, readSeq, cached]);
+    if (spaceId && shown === spaceId && stores && synced.current && !cached && entries.length)
+      stores.cache.saveThread(spaceId, { entries, members, me, role, readSeq });
+  }, [spaceId, shown, stores, entries, members, me, role, readSeq, cached]);
+
+  // Agents are read from several places at once: an answer asked for before the newest one shown is never put over it
+  // (an approval that was answered would wait on the reader again).
+  const asked = useRef(0);
+  const answered = useRef(0);
+  const readMembers = useCallback(
+    (id: string) => {
+      const mine = ++asked.current;
+      backend.members(id).then(
+        (m) => {
+          if (mine <= answered.current) return;
+          answered.current = mine;
+          setMembers(m);
+        },
+        () => {},
+      );
+    },
+    [backend],
+  );
+  // What is still being read was for this Space (or this backend), not the next.
+  useEffect(
+    () => () => {
+      answered.current = asked.current;
+    },
+    [backend, spaceId],
+  );
 
   useEffect(() => {
     if (!spaceId || !foreground) return;
@@ -253,6 +300,10 @@ export function useThread(spaceId: string | null): ThreadState {
           if (first) {
             const p = await backend.readThread(spaceId, { limit: FIRST_PAGE });
             if (!alive) return;
+            // More was said while away than one page holds: what was shown before the gap is let go, and scrolling up reads
+            // it again in order. Kept, the thread would read as whole with messages (and approvals) missing in the middle.
+            const oldest = p.entries[0]?.seq;
+            if (p.hasMoreBefore && oldest !== undefined && oldest > cursor.current + 1) setEntries((was) => was.filter((e) => e.seq >= oldest));
             cursor.current = p.cursor;
             liveKey = p.live.key;
             synced.current = true;
@@ -270,10 +321,7 @@ export function useThread(spaceId: string | null): ThreadState {
             outbox?.setOnline(true);
             first = false;
             void backend.readThread(spaceId, { after: Math.max(0, p.cursor - 1), limit: 1, markRead: true }).catch(() => {});
-            backend.members(spaceId).then(
-              (m) => alive && setMembers(m),
-              () => {},
-            );
+            readMembers(spaceId);
           } else {
             const p = await backend.readThread(spaceId, { after: cursor.current, followMs: FOLLOW_MS, liveAfter: liveKey, markRead: true });
             if (!alive) return;
@@ -287,11 +335,7 @@ export function useThread(spaceId: string | null): ThreadState {
             liveKey = p.live.key;
             setLive(p.live.agents);
             merge(p.entries);
-            if (p.entries.some((e) => e.kind !== "message") || moved)
-              backend.members(spaceId).then(
-                (m) => alive && setMembers(m),
-                () => {},
-              );
+            if (p.entries.some((e) => e.kind !== "message") || moved) readMembers(spaceId);
             if (!p.entries.length && !moved) await sleep(1_500);
           }
         } catch (e) {
@@ -310,7 +354,7 @@ export function useThread(spaceId: string | null): ThreadState {
     return () => {
       alive = false;
     };
-  }, [backend, spaceId, foreground, merge, outbox]);
+  }, [backend, spaceId, foreground, merge, outbox, attempt, readMembers]);
 
   // The machine took a message: its entry shows at once, before the next poll brings it.
   useEffect(() => {
@@ -319,9 +363,9 @@ export function useThread(spaceId: string | null): ThreadState {
       if (d.space !== spaceId) return;
       if (d.entry) merge([d.entry]);
       // What the message changed on the machine (an agent's queue, its status) shows at once.
-      backend.members(spaceId).then(setMembers, () => {});
+      readMembers(spaceId);
     });
-  }, [outbox, spaceId, merge, backend]);
+  }, [outbox, spaceId, merge, readMembers]);
 
   const post = useCallback(
     async (text: string, opts?: { view?: ThreadView | null; replyTo?: number | null; mode?: "send" | "queue" | "steer"; agent?: string | null }) => {
@@ -334,6 +378,7 @@ export function useThread(spaceId: string | null): ThreadState {
       }
       // Without an outbox (the app core is not linked here) the post is direct, and a failure is the caller's.
       const e = await backend.post(spaceId, text, { replyTo: opts?.replyTo, view: opts?.view, mode: opts?.mode, agent: opts?.agent });
+      if (here.current !== spaceId) return;
       if (e) merge([e]);
       setReadSeq(null);
     },
@@ -347,30 +392,59 @@ export function useThread(spaceId: string | null): ThreadState {
         return;
       }
       const e = await backend.answer(spaceId, approval, approve, { scope });
+      if (here.current !== spaceId) return;
       if (e) merge([e]);
-      backend.members(spaceId).then(setMembers, () => {});
+      readMembers(spaceId);
     },
-    [backend, spaceId, merge, outbox],
+    [backend, spaceId, merge, outbox, readMembers],
   );
+  /** The Space whose earlier page is being read. */
+  const earlier = useRef<string | null>(null);
   const loadEarlier = useCallback(async () => {
     const oldest = entries[0]?.seq;
-    if (!spaceId || !hasMoreBefore || oldest === undefined) return;
-    const p = await backend.readThread(spaceId, { before: oldest, limit: FIRST_PAGE });
-    merge(p.entries);
-    setHasMoreBefore(p.hasMoreBefore && p.entries.length > 0);
+    // The list asks each time the reader is near its start: one page at a time.
+    if (!spaceId || !hasMoreBefore || oldest === undefined || earlier.current === spaceId) return;
+    earlier.current = spaceId;
+    try {
+      const p = await backend.readThread(spaceId, { before: oldest, limit: FIRST_PAGE });
+      if (here.current !== spaceId) return;
+      merge(p.entries);
+      setHasMoreBefore(p.hasMoreBefore && p.entries.length > 0);
+    } catch {
+      /* the list has nobody to tell; scrolling up asks again */
+    } finally {
+      if (earlier.current === spaceId) earlier.current = null;
+    }
   }, [backend, spaceId, entries, hasMoreBefore, merge]);
   const retry = useCallback((id: string) => outbox?.retry(id), [outbox]);
   const discard = useCallback((id: string) => outbox?.discard(id), [outbox]);
   const refresh = useCallback(async () => {
     if (!spaceId) return;
-    const p = await backend.readThread(spaceId, { after: cursor.current });
-    merge(p.entries);
-    backend.members(spaceId).then(setMembers, () => {});
-  }, [backend, spaceId, merge]);
+    if (!synced.current) {
+      // Not opened yet: only the loop's first read opens it, and that may be half a minute from its next try.
+      setStatus((s) => (s === "error" ? "loading" : s));
+      setAttempt((n) => n + 1);
+      return;
+    }
+    try {
+      const p = await backend.readThread(spaceId, { after: cursor.current });
+      if (here.current !== spaceId) return;
+      merge(p.entries);
+      readMembers(spaceId);
+    } catch (e) {
+      // Shown where the thread says it: the pull to refresh and Try again have nobody to tell.
+      if (here.current === spaceId) setError(message(e));
+    }
+  }, [backend, spaceId, merge, readMembers]);
 
   const items = useMemo(() => foldThread(entries, { readSeq, me }), [entries, readSeq, me]);
   const view = outbox ? outbox.view(spaceId) : null;
   const pending = view?.rows ?? [];
+  // Somebody else answered first (or this phone's answer did get there): what still waits to answer it has nothing to do.
+  const answersWait = pending.some((p) => p.kind === "answer");
+  useEffect(() => {
+    if (answersWait && spaceId && shown === spaceId) outbox?.dropAnswered(spaceId, entries);
+  }, [answersWait, outbox, spaceId, shown, entries]);
   return {
     status,
     items,

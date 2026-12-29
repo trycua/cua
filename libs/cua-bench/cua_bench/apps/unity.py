@@ -3,12 +3,52 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Optional
+import shlex
+from typing import TYPE_CHECKING, Any, Optional
 
+from ._download import posix_install, run_install, windows_install
+from ._shell import posix_path, windows_arg
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
     from .registry import BoundApp
+
+_HUB_VERSION = "4.0.4"
+_HUB_CDN = f"https://public-cdn.cloud.unity3d.com/hub/prod/{_HUB_VERSION}"
+
+#: Unity Hub installers and their SHA-256, checked against the SHA-512 in
+#: Unity's latest.yml / latest-mac.yml when they were pinned.
+_HUB_WINDOWS = {
+    "x64": (
+        f"{_HUB_CDN}/UnityHubSetup-{_HUB_VERSION}-x64-msix-converter.exe",
+        "9ffe38308384af0e91968cabef4057b7830fc12b1ac557d4282d2f392e67faf4",
+    ),
+    "arm64": (
+        f"{_HUB_CDN}/UnityHubSetup-{_HUB_VERSION}-arm64-msix-converter.exe",
+        "fb85ef85f05247c03fa5fd5066e56db218409aaba4ebc5b76758d10f7d868f42",
+    ),
+}
+_HUB_MACOS = {
+    "x64": (
+        f"{_HUB_CDN}/UnityHubSetup-{_HUB_VERSION}-x64.dmg",
+        "4206d81d65f2797d44a32394856d351b57ceee42ec5d9b8011317b2c0dead84a",
+    ),
+    "arm64": (
+        f"{_HUB_CDN}/UnityHubSetup-{_HUB_VERSION}-arm64.dmg",
+        "b887609f33e7a055476c4691dab5d340b6108aea0798f8707ee9284f7a1b7906",
+    ),
+}
+
+#: The key that signs Unity's apt repository
+#: (fingerprint A08CA7CD4D006A4128EC2850BE3E6EA534E8243F).
+_APT_KEY_URL = "https://hub.unity3d.com/linux/keys/public"
+_APT_KEY_SHA256 = "50b6488eb573a02a96f897482fd190e965eaf58c60b7053aec31ab54bc63b726"
+
+
+async def _arch(session: Any, command: str) -> str:
+    """``arm64`` or ``x64``, from the machine name ``command`` prints."""
+    result = await session.run_command(command, check=False)
+    return "arm64" if "arm64" in result.get("stdout", "").lower() else "x64"
 
 
 class Unity(App):
@@ -46,37 +86,28 @@ class Unity(App):
 
         Unity is typically installed via Unity Hub which manages versions.
         """
-        # Install Unity Hub via .deb package
-        await self.session.run_command(
-            "wget -qO - https://hub.unity3d.com/linux/keys/public | sudo apt-key add - && "
-            'sudo sh -c \'echo "deb https://hub.unity3d.com/linux/repos/deb stable main" > '
-            "/etc/apt/sources.list.d/unityhub.list' && "
-            "sudo apt-get update && "
-            "sudo apt-get install -y unityhub",
-            check=False,
+        # apt checks every package against the repository's signature, so the
+        # pinned key is what makes the install trusted.
+        await run_install(
+            self.session,
+            posix_install(
+                _APT_KEY_URL,
+                _APT_KEY_SHA256,
+                'sudo install -D -m 0644 "$file" /usr/share/keyrings/unityhub.asc\n'
+                'echo "deb [signed-by=/usr/share/keyrings/unityhub.asc] '
+                'https://hub.unity3d.com/linux/repos/deb stable main" | '
+                "sudo tee /etc/apt/sources.list.d/unityhub.list >/dev/null\n"
+                "sudo apt-get update\n"
+                f"sudo apt-get install -y unityhub={_HUB_VERSION}",
+            ),
+            "Unity Hub",
         )
 
         if with_shortcut:
-            # Download Unity icon and create .desktop file
             await self.session.run_command(
-                "mkdir -p ~/.local/share/icons && "
-                "wget -q -O ~/.local/share/icons/unity-hub.png "
-                "'https://img.icons8.com/ios-filled/512/unity.png'",
-                check=False,
-            )
-
-            desktop_entry = """[Desktop Entry]
-Name=Unity Hub
-Comment=Unity Game Engine Hub
-Exec=/opt/unityhub/unityhub
-Icon=~/.local/share/icons/unity-hub.png
-Type=Application
-Categories=Development;IDE;
-Terminal=false
-"""
-            await self.session.run_command(
-                f"echo '{desktop_entry}' > ~/Desktop/UnityHub.desktop && "
-                f"chmod +x ~/Desktop/UnityHub.desktop",
+                "mkdir -p ~/Desktop && "
+                "cp /usr/share/applications/unityhub.desktop ~/Desktop/UnityHub.desktop && "
+                "chmod +x ~/Desktop/UnityHub.desktop",
                 check=False,
             )
 
@@ -95,7 +126,7 @@ Terminal=false
         cmd = "unityhub"
 
         if project_path:
-            cmd = f"unity-editor -projectPath {project_path}"
+            cmd = f"unity-editor -projectPath {posix_path(project_path)}"
             if create_project:
                 cmd += " -createProject"
             if batch_mode:
@@ -103,7 +134,7 @@ Terminal=false
             if quit:
                 cmd += " -quit"
             if execute_method:
-                cmd += f" -executeMethod {execute_method}"
+                cmd += f" -executeMethod {shlex.quote(execute_method)}"
 
         await self.session.run_command(f"{cmd} &", check=False)
         await asyncio.sleep(5)
@@ -127,27 +158,20 @@ Terminal=false
         with_shortcut: bool = True,
         version: str = "2022.3.0f1",
     ) -> None:
-        """Install Unity Hub on Windows.
-
-        Uses winget or direct download of Unity Hub installer.
-        """
-        # Try winget first
-        result = await self.session.run_command(
-            "winget install -e --id Unity.UnityHub --accept-package-agreements --accept-source-agreements",
-            check=False,
+        """Install Unity Hub on Windows."""
+        url, digest = _HUB_WINDOWS[await _arch(self.session, "echo %PROCESSOR_ARCHITECTURE%")]
+        await run_install(
+            self.session,
+            windows_install(
+                url,
+                digest,
+                "  $setup = Start-Process -FilePath $file -ArgumentList '/S' -Wait -PassThru\n"
+                "  if ($setup.ExitCode -ne 0) {\n"
+                '    throw "the Unity Hub installer exited with $($setup.ExitCode)"\n'
+                "  }",
+            ),
+            "Unity Hub",
         )
-
-        stdout = result.get("stdout", "") if isinstance(result, dict) else str(result)
-
-        # If winget fails, try direct download
-        if "error" in stdout.lower() or "failed" in stdout.lower():
-            await self.session.run_command(
-                'curl -L -o "%TEMP%\\UnityHubSetup.exe" '
-                '"https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup.exe" && '
-                '"%TEMP%\\UnityHubSetup.exe" /S',
-                check=False,
-            )
-            await asyncio.sleep(30)  # Wait for installation
 
     @launch("windows")
     async def launch_windows(
@@ -164,7 +188,7 @@ Terminal=false
             # Launch Unity Editor directly with project
             # Find Unity Editor path (default location)
             cmd = '"%ProgramFiles%\\Unity\\Hub\\Editor\\2022.3.0f1\\Editor\\Unity.exe"'
-            cmd += f' -projectPath "{project_path}"'
+            cmd += f" -projectPath {windows_arg(project_path)}"
 
             if create_project:
                 cmd += " -createProject"
@@ -173,7 +197,7 @@ Terminal=false
             if quit:
                 cmd += " -quit"
             if execute_method:
-                cmd += f" -executeMethod {execute_method}"
+                cmd += f" -executeMethod {windows_arg(execute_method)}"
 
             await self.session.run_command(f"start /B {cmd}", check=False)
         else:
@@ -205,15 +229,19 @@ Terminal=false
         version: str = "2022.3.0f1",
     ) -> None:
         """Install Unity Hub on macOS."""
-        # Download Unity Hub DMG
-        await self.session.run_command(
-            "curl -L -o ~/Downloads/UnityHubSetup.dmg "
-            '"https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup.dmg" && '
-            "hdiutil attach ~/Downloads/UnityHubSetup.dmg && "
-            'cp -R "/Volumes/Unity Hub/Unity Hub.app" /Applications/ && '
-            'hdiutil detach "/Volumes/Unity Hub" && '
-            "rm ~/Downloads/UnityHubSetup.dmg",
-            check=False,
+        url, digest = _HUB_MACOS[await _arch(self.session, "uname -m")]
+        await run_install(
+            self.session,
+            posix_install(
+                url,
+                digest,
+                'mkdir "$work/mnt"\n'
+                'hdiutil attach "$file" -readonly -nobrowse -mountpoint "$work/mnt"\n'
+                'cp -R "$work/mnt/Unity Hub.app" /Applications/',
+                cleanup='if [ -d "$work/mnt" ]; then '
+                'hdiutil detach "$work/mnt" || true; rmdir "$work/mnt"; fi',
+            ),
+            "Unity Hub",
         )
 
         if with_shortcut:
@@ -236,7 +264,7 @@ Terminal=false
         if project_path:
             # Launch Unity Editor with project
             cmd = 'open -a "/Applications/Unity/Hub/Editor/2022.3.0f1/Unity.app" --args'
-            cmd += f' -projectPath "{project_path}"'
+            cmd += f" -projectPath {posix_path(project_path)}"
 
             if create_project:
                 cmd += " -createProject"
@@ -245,7 +273,7 @@ Terminal=false
             if quit:
                 cmd += " -quit"
             if execute_method:
-                cmd += f" -executeMethod {execute_method}"
+                cmd += f" -executeMethod {shlex.quote(execute_method)}"
 
             await self.session.run_command(cmd, check=False)
         else:

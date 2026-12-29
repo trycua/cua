@@ -276,6 +276,7 @@ export class AppModel {
       },
       signedIn: (who) => this.signedIn(who),
       failed: (end) => this.signInFailed(end),
+      signedOut: () => (this.identity === null || this.signingOut) && this.signInPhase() !== "Starting" && this.signInPhase() !== "Waiting",
     });
     this.identity = d.account?.identity() ?? null;
     this.host.identity = this.identity;
@@ -415,9 +416,8 @@ export class AppModel {
 
   /** The live services are in: read the account again and show what the backend has. */
   attachLive(): void {
-    this.identity = this.account?.identity() ?? null;
-    this.host.identity = this.identity;
-    this.devices.signedIn = this.identity !== null;
+    const who = this.account?.identity() ?? null;
+    if (who !== this.identity) this.setIdentity(who);
     this.listWatchedSince = Date.now();
     this.changed("session");
     void (async () => {
@@ -505,8 +505,13 @@ export class AppModel {
     let stopped = false;
     void (async () => {
       while (!stopped) {
-        await this.refresh();
-        await this.checkListHealth();
+        try {
+          await this.refresh();
+          await this.checkListHealth();
+        } catch (error) {
+          // One failed round never ends the poll: nothing else would read the list again.
+          console.warn(`[cua-spaces] the list poll: ${words(error)}`);
+        }
         await sleep(intervalMs);
       }
     })();
@@ -530,9 +535,15 @@ export class AppModel {
     console.log(`[cua-spaces] reconnecting to the cua daemon (${reason})`);
     this.rowsInFlight = null;
     this.hostInFlight = null;
-    const ok = await this.reconnect();
-    this.listWatchedSince = Date.now();
-    this.reconnecting = false;
+    let ok = false;
+    try {
+      ok = await this.reconnect();
+    } catch (error) {
+      console.warn(`[cua-spaces] reconnect: ${words(error)}`);
+    } finally {
+      this.listWatchedSince = Date.now();
+      this.reconnecting = false;
+    }
     if (!ok) console.log("[cua-spaces] the reconnect did not make a new connection; trying again later");
     await this.refresh();
   }
@@ -640,6 +651,10 @@ export class AppModel {
         this.checklistReadAgents = true;
         void this.agents.persistent.load();
       }
+      // The previews of Spaces that are gone (deleted from another computer,
+      // no longer shared) go too, once the list is whole: a computer that
+      // did not answer has not lost its Spaces.
+      if (!list.incomplete && !list.stale && !list.notice) this.thumbnails.retain(new Set(this.spaces.map((s) => s.id)));
       // A preview for every running Space from the daemon's cache (it
       // survives restarts), before one is opened.
       void this.thumbnails.warm(this.streamableSpaceIds);
@@ -1120,13 +1135,18 @@ export class AppModel {
     await this.signIns.begin(opts);
   }
 
+  /** Who is signed in changed: what was read for the account before is forgotten, answers still on their way too. */
+  private setIdentity(who: string | null): void {
+    this.identity = who;
+    this.host.identity = who;
+    this.devices.reset(who !== null);
+    this.teams.reset();
+  }
+
   /** A session is stored (by a sign-in here or `cua auth login`). */
   private async signedIn(who: string | null): Promise<void> {
     if (!this.account) return;
-    this.identity = who ?? this.account.identity();
-    this.host.identity = this.identity;
-    this.devices.signedIn = this.identity !== null;
-    this.teams.reset();
+    this.setIdentity(who ?? this.account.identity());
     this.signInUrl = null;
     this.setSignIn(new this.native.AppSignInPhase.Idle());
     // Relay sharing paused while signed out comes back for its owner.
@@ -1134,6 +1154,8 @@ export class AppModel {
     await this.devices.refresh();
     this.changed("machines");
   }
+
+  private signingOut = false;
 
   /** The sign-in's phase (`Idle`, `Starting`, `Waiting`, `Failed`). */
   signInPhase(): string {
@@ -1169,20 +1191,25 @@ export class AppModel {
     this.setSignIn(new this.native.AppSignInPhase.Idle());
   }
 
+  /** Signs out. Throws when the session could not be removed: it is still stored, so the app still shows it. */
   async signOut(): Promise<void> {
+    // A sign-in still open in the browser is over, whatever comes of the rest.
+    const signedInSince = this.signIns.signOut();
+    this.signInUrl = null;
+    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    this.signingOut = true;
     try {
       await this.account?.signOut();
-    } catch (error) {
-      console.warn(`[cua-spaces] sign out: ${words(error)}`);
+    } finally {
+      this.signingOut = false;
     }
-    this.identity = null;
-    this.host.identity = null;
-    this.devices.signedIn = false;
-    this.teams.reset();
+    // Signed in again while it signed out.
+    if (signedInSince()) return;
+    this.setIdentity(null);
     // Signed out: relay sharing stops (the setup stays to resume).
     await this.host.reconcileAccount();
     await this.devices.refresh();
-    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    this.changed("session");
     this.changed("machines");
   }
 }

@@ -291,7 +291,7 @@ pub async fn start(
     if json && !a.follow {
         line(out, v.to_string());
     } else {
-        eprintln!(
+        crate::errln!(
             "{}",
             crate::util::hint(&format!(
                 "{name} started as a durable session (epoch {}); follow with: cua agent logs session:{name} -f",
@@ -301,7 +301,7 @@ pub async fn start(
         if a.on.as_deref() == Some("auto")
             && let Some(w) = storage_warning(cua).await
         {
-            eprintln!("{}", crate::util::hint(&w));
+            crate::errln!("{}", crate::util::hint(&w));
         }
     }
     if !a.follow {
@@ -506,7 +506,7 @@ pub async fn logs(
                 line(out, json!({"epoch": o["epoch"], "text": text}).to_string());
             }
         } else {
-            let _ = out.write_all(text.as_bytes());
+            crate::util::write_log(out, text.as_bytes());
             let _ = out.flush();
         }
         from = o["next"].as_u64().unwrap_or(from);

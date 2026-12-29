@@ -20,9 +20,9 @@
 
 import {
   CommandSides,
+  HeldButtons,
   modifiersOf,
   normalizePoint,
-  pointerButton,
   type InputModifier,
   type InteractiveInputEvent,
 } from "./core/mediaWire";
@@ -195,6 +195,10 @@ export interface InputControllerOptions {
   screen: () => HTMLElement;
   emit: Emit;
   keyOptions: () => KeyMapOptions;
+  /** Send a Cmd chord's press and release together (a Mac host): Chromium
+   * fires no keyup for a key let go while Cmd is held, and a press with no
+   * release is a stuck key in the guest. */
+  wholeCommandChords?: boolean;
   /** Ctrl/Cmd+V: the host clipboard is pushed first, then the keys sent (skipped when it returns false or throws). */
   onPaste?: (event: ClipboardEvent) => Promise<boolean | void> | boolean | void;
   /** After Ctrl/Cmd+C or X: the guest clipboard is about to change. */
@@ -221,6 +225,9 @@ export class InputController {
   private pasteEpoch = 0;
   private readonly heldKeys = new Map<string, InteractiveInputEvent>();
   private readonly commandSides = new CommandSides();
+  /** Mouse and pen buttons; touches are tracked by `touchMode`. */
+  private readonly heldButtons = new HeldButtons((event) => this.point(event));
+  private lastPoint = { x_normalized: 0, y_normalized: 0 };
   enabled = true;
 
   constructor(private readonly options: InputControllerOptions) {
@@ -242,6 +249,11 @@ export class InputController {
 
   dispose(): void {
     this.releaseAll();
+    this.cancelLongPress();
+    if (this.touchMode === "pointer") {
+      this.send({ kind: "pointer", phase: "cancel", button: "left", ...this.lastPoint, modifiers: [] });
+    }
+    this.sendAll(this.heldButtons.cancel());
     for (const off of this.off.splice(0)) off();
     this.textarea.remove();
   }
@@ -255,6 +267,20 @@ export class InputController {
     }
     this.heldKeys.clear();
     this.commandSides.reset();
+  }
+
+  /** Releases the held keys that are not modifiers: with Cmd held their keyup
+   * may never have come. One still pressed repeats, and goes down again. */
+  private releaseUnmodified(): void {
+    for (const [code, event] of this.heldKeys) {
+      if (event.kind !== "key" || ["shift", "control", "alt", "meta"].includes(event.key)) continue;
+      this.heldKeys.delete(code);
+      this.send({ ...event, state: "up", repeat: false });
+    }
+  }
+
+  private sendAll(events: InteractiveInputEvent[]): void {
+    for (const event of events) this.send(event);
   }
 
   private send(event: InteractiveInputEvent): void {
@@ -280,7 +306,8 @@ export class InputController {
   }
 
   private point(event: { clientX: number; clientY: number }) {
-    return normalizePoint(event.clientX, event.clientY, this.options.screen().getBoundingClientRect());
+    this.lastPoint = normalizePoint(event.clientX, event.clientY, this.options.screen().getBoundingClientRect());
+    return this.lastPoint;
   }
 
   private wire(): void {
@@ -301,14 +328,20 @@ export class InputController {
         return;
       }
       event.preventDefault();
-      if (mapped.kind === "key") this.heldKeys.set(event.code || mapped.key, mapped);
+      const whole = Boolean(this.options.wholeCommandChords) && event.metaKey && !MODIFIER_KEYS.has(event.key);
+      if (mapped.kind === "key" && !whole) this.heldKeys.set(event.code || mapped.key, mapped);
       this.send(mapped);
+      if (mapped.kind === "key" && whole) {
+        this.heldKeys.delete(event.code || mapped.key);
+        this.send({ ...mapped, state: "up", repeat: false });
+      }
       if (mapped.kind === "key" && (mapped.key === "c" || mapped.key === "x") && mapped.modifiers.length > 0) {
         this.options.onCopyShortcut?.();
       }
     });
     this.on(textarea, "keyup", (event) => {
       const asSuper = this.commandSides.rightOnly(event, "up");
+      if (event.key === "Meta" && this.options.wholeCommandChords) this.releaseUnmodified();
       // Release exactly what went down for this physical key, even if the
       // modifiers changed in between (Ctrl released before C).
       const held = this.heldKeys.get(event.code || event.key);
@@ -357,19 +390,14 @@ export class InputController {
         return;
       }
       surface.setPointerCapture?.(event.pointerId);
-      this.send({
-        kind: "pointer",
-        phase: "down",
-        button: pointerButton(event.button),
-        ...this.point(event),
-        modifiers: modifiersOf(event),
-      });
+      this.sendAll(this.heldButtons.down(event));
     });
     this.on(surface, "pointermove", (event) => {
       if (event.pointerType === "touch") {
         this.touchMove(event);
         return;
       }
+      this.sendAll(this.heldButtons.move(event));
       const now = performance.now();
       if (now - this.lastMove < MOVE_INTERVAL_MS) return;
       this.lastMove = now;
@@ -380,13 +408,7 @@ export class InputController {
         this.touchUp(event);
         return;
       }
-      this.send({
-        kind: "pointer",
-        phase: "up",
-        button: pointerButton(event.button),
-        ...this.point(event),
-        modifiers: modifiersOf(event),
-      });
+      this.sendAll(this.heldButtons.up(event));
     });
     this.on(surface, "pointercancel", (event) => {
       if (event.pointerType === "touch") {
@@ -396,7 +418,9 @@ export class InputController {
           this.send({ kind: "pointer", phase: "cancel", button: "left", ...this.point(event), modifiers: [] });
         }
         this.touchMode = "none";
+        return;
       }
+      this.sendAll(this.heldButtons.cancel());
     });
     this.on(surface, "contextmenu", (event) => event.preventDefault());
     this.on(

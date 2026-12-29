@@ -1,5 +1,110 @@
 # Changelog
 
+## [0.11.21](https://github.com/trycua/cua/compare/lume-v0.11.20...lume-v0.11.21) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume, qemu-docker:** start VMs on Macs without a logged-in user ([#11268](https://github.com/trycua/cua/issues/11268)) ([4491455](https://github.com/trycua/cua/commit/4491455ea846b450a5cc48e01c2c8e98e3acba80))
+
+## [0.11.20](https://github.com/trycua/cua/compare/lume-v0.11.19...lume-v0.11.20) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume, lumier, qemu-docker:** protect guest secrets and pin image downloads ([#11196](https://github.com/trycua/cua/issues/11196)) ([54e7bc7](https://github.com/trycua/cua/commit/54e7bc73be4f0dd9a33985eb420ce878dd9ae5c7))
+
+## [0.11.19](https://github.com/trycua/cua/compare/lume-v0.11.18...lume-v0.11.19) (2026-12-29)
+
+
+### Bug Fixes
+
+* **docs:** serve one hardened docs MCP, keep crawled code intact and catch dead links ([#11121](https://github.com/trycua/cua/issues/11121)) ([5daffc2](https://github.com/trycua/cua/commit/5daffc2ad27a8891ebbeb8b58c268f41fcf827f9))
+* **lume, cua-spaces:** keep guest names out of ssh options and suspended disks intact ([#11129](https://github.com/trycua/cua/issues/11129)) ([6a68319](https://github.com/trycua/cua/commit/6a683194793093f58fe4271c7c79c99bf61a764b))
+* **lume, installers:** keep running VMs' disks, refuse plain-HTTP downloads and stop false passes ([#11163](https://github.com/trycua/cua/issues/11163)) ([778cf21](https://github.com/trycua/cua/commit/778cf21b8f0aeb7d28a0fd8490c8470837d0fa02))
+
+## [0.11.18](https://github.com/trycua/cua/compare/lume-v0.11.17...lume-v0.11.18) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume:** copy files with cp, stop starting VMs and suspend the named VM ([#11103](https://github.com/trycua/cua/issues/11103)) ([f06a0ef](https://github.com/trycua/cua/commit/f06a0ef9296ff5d4c6eeae9d0479fb5a0fd62281))
+
+## [0.11.17](https://github.com/trycua/cua/compare/lume-v0.11.16...lume-v0.11.17) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** bound registry downloads and act on the VM that was named ([#11013](https://github.com/trycua/cua/issues/11013)) ([cb987f0](https://github.com/trycua/cua/commit/cb987f0a0efdbb91e28d926fcdef029374d4bc95))
+
+## [0.11.16](https://github.com/trycua/cua/compare/lume-v0.11.15...lume-v0.11.16) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** change registry settings under the settings lock ([#10979](https://github.com/trycua/cua/issues/10979)) ([49e3382](https://github.com/trycua/cua/commit/49e338265f7c86a26aff5890117efd4dbe3ab74d))
+
+## [0.11.15](https://github.com/trycua/cua/compare/lume-v0.11.14...lume-v0.11.15) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** keep settings, storage lookups and offline setup consistent ([#10974](https://github.com/trycua/cua/issues/10974)) ([82708fc](https://github.com/trycua/cua/commit/82708fcdddee4465e4da4d5c91536077cf92a7a7))
+* **lume:** limit HTTP connections and read daemon logs in bounded parts ([#10975](https://github.com/trycua/cua/issues/10975)) ([8e4ea39](https://github.com/trycua/cua/commit/8e4ea394d754ab6203524f0bc4481f2ac3eccb35))
+
+## [0.11.14](https://github.com/trycua/cua/compare/lume-v0.11.13...lume-v0.11.14) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** bound guest-facing connections and keep SSH passwords off disk ([#10958](https://github.com/trycua/cua/issues/10958)) ([654df43](https://github.com/trycua/cua/commit/654df43a1fae4dd2b5ecd030408652d7687f02f3))
+* **lume:** read passwords from stdin and reject bad create/run arguments ([#10961](https://github.com/trycua/cua/issues/10961)) ([43f821b](https://github.com/trycua/cua/commit/43f821b401dfa9d60743f14dbc9b40e4b2af8a8f))
+
+## [0.11.13](https://github.com/trycua/cua/compare/lume-v0.11.12...lume-v0.11.13) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** harden update --apply, size parsing and GCS API key input ([#10948](https://github.com/trycua/cua/issues/10948)) ([acada30](https://github.com/trycua/cua/commit/acada30db88541ef7b1498a3b9c762d0487ff115))
+* **lume:** keep private VM files out of GCS images and bound registry I/O ([#10944](https://github.com/trycua/cua/issues/10944)) ([ad1db71](https://github.com/trycua/cua/commit/ad1db71136ee4dcdf7e3e1b9b1ba4393582befe5))
+* **lume:** lock and identify VMs by directory for every operation ([#10950](https://github.com/trycua/cua/issues/10950)) ([e96fecf](https://github.com/trycua/cua/commit/e96fecf5d6845cbc112fac11e0cada1ef5dfdb2f))
+* **lume:** stop on failed disk detach, unsafe GPTs and failed setup commands ([#10946](https://github.com/trycua/cua/issues/10946)) ([09aad73](https://github.com/trycua/cua/commit/09aad733731ea4aada756501f425654892a862c8))
+
+## [0.11.12](https://github.com/trycua/cua/compare/lume-v0.11.11...lume-v0.11.12) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** keep pulled images on NAT and verify manifest digests ([#10905](https://github.com/trycua/cua/issues/10905)) ([d1d0521](https://github.com/trycua/cua/commit/d1d0521bccab89d0bdac259425e5d37e733724b1))
+
+## [0.11.11](https://github.com/trycua/cua/compare/lume-v0.11.10...lume-v0.11.11) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** install only complete images and lock the image cache ([#10853](https://github.com/trycua/cua/issues/10853)) ([de572b2](https://github.com/trycua/cua/commit/de572b23db8158ef8af919acc9b10ca41dae1c05))
+
+## [0.11.10](https://github.com/trycua/cua/compare/lume-v0.11.9...lume-v0.11.10) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** keep VNC on loopback, confine VM paths and verify installs ([#10840](https://github.com/trycua/cua/issues/10840)) ([812c4b1](https://github.com/trycua/cua/commit/812c4b1a7a6623efb14ca51f03a571f99545c707))
+
+## [0.11.9](https://github.com/trycua/cua/compare/lume-v0.11.8...lume-v0.11.9) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** require bearer auth on HTTP server and move daemon logs to private user directories ([#10796](https://github.com/trycua/cua/issues/10796)) ([f8189f9](https://github.com/trycua/cua/commit/f8189f949942bb3990f4668c1a326484d96cfce6))
+
+## [0.11.8](https://github.com/trycua/cua/compare/lume-v0.11.7...lume-v0.11.8) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** bind registry credentials to the host they belong to ([#10783](https://github.com/trycua/cua/issues/10783)) ([01f462e](https://github.com/trycua/cua/commit/01f462e07d19f2547e72699f30237e2bcf58f864))
+
 ## [0.11.7](https://github.com/trycua/cua/compare/lume-v0.11.6...lume-v0.11.7) (2026-12-26)
 
 

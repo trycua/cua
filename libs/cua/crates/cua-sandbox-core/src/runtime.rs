@@ -93,7 +93,7 @@ pub enum InstanceStatus {
 }
 
 /// What to start (subset of `cua_vmm::StartSpec`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalStartSpec {
     /// Instance name.
     pub name: String,
@@ -218,6 +218,78 @@ pub struct LocalStartSpec {
     /// this attempt created. `None` when reusing or starting an existing instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_id: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for LocalStartSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            image,
+            os,
+            cpus,
+            memory_mb,
+            disk_size_gb,
+            ports,
+            env,
+            command,
+            ready_timeout,
+            firmware,
+            sidecars,
+            registry_credentials,
+            container_runtime,
+            kind,
+            runtime,
+            restrict_network,
+            headless,
+            spacesd,
+            egress,
+            network,
+            tree,
+            gpu,
+            probes,
+            ephemeral,
+            warm,
+            mounts,
+            forkable,
+            keep_files,
+            create_id,
+        } = self;
+        f.debug_struct("LocalStartSpec")
+            .field("name", name)
+            .field("image", image)
+            .field("os", os)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("disk_size_gb", disk_size_gb)
+            .field("ports", ports)
+            .field("env", &env.keys().collect::<Vec<_>>())
+            .field("command", command)
+            .field("ready_timeout", ready_timeout)
+            .field("firmware", firmware)
+            .field("sidecars", sidecars)
+            .field("registry_credentials", registry_credentials)
+            .field("container_runtime", container_runtime)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("restrict_network", restrict_network)
+            .field("headless", headless)
+            .field("spacesd", spacesd)
+            .field("egress", egress)
+            .field("network", network)
+            .field("tree", tree)
+            .field("gpu", gpu)
+            .field("probes", probes)
+            .field("ephemeral", ephemeral)
+            .field("warm", warm)
+            .field("mounts", mounts)
+            .field("forkable", forkable)
+            .field("keep_files", keep_files)
+            .field("create_id", create_id)
+            .finish()
+    }
 }
 
 /// A readiness probe handed to the local backend.
@@ -568,6 +640,23 @@ pub trait LocalRuntime: Send + Sync {
         self.fork(source, new_name).await
     }
 
+    /// [`LocalRuntime::fork`] (or [`LocalRuntime::fork_on`] for a checkpoint
+    /// of the engine `runtime_type` names, when given) into a tree of its own,
+    /// whatever tree `source` is in: the fork is another account's. Default:
+    /// the plain fork, for a runtime whose forks never join their source's
+    /// tree.
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        match runtime_type {
+            Some(t) => self.fork_on(t, source, new_name).await,
+            None => self.fork(source, new_name).await,
+        }
+    }
+
     /// Deletes a checkpoint made on the engine `runtime_type` names.
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         let _ = runtime_type;
@@ -619,7 +708,8 @@ pub trait LocalRuntime: Send + Sync {
     }
 
     /// Starts an instance [`LocalRuntime::fork`] made, with `spec`'s
-    /// environment (its token), ports and probes. Default: resume it.
+    /// environment (its token), network settings (its source's), ports and
+    /// probes. Default: resume it.
     async fn start_fork(
         &self,
         runtime_type: &str,
@@ -772,6 +862,26 @@ pub trait LocalRuntime: Send + Sync {
         })
     }
 
+    /// The network settings an engine that does not give them to its forks
+    /// keeps beside instance `name`: what a sandbox recorded before its
+    /// state file held them is forked with. `None`: the engine copies them
+    /// itself. Settings that are missing or cannot be read are an error.
+    async fn kept_network(
+        &self,
+        runtime_type: &str,
+        name: &str,
+    ) -> RuntimeResult<Option<cua_vmm::network::NetworkSettings>> {
+        let _ = (runtime_type, name);
+        Ok(None)
+    }
+
+    /// Whether the engine gives a fork its source's network settings itself.
+    /// One that does not is never asked to fork without them.
+    fn copies_network_to_forks(&self, runtime_type: &str) -> bool {
+        let _ = runtime_type;
+        true
+    }
+
     /// Builds `spec` (image layers on the container image `spec.from`)
     /// into this machine's container engine and returns the reference to
     /// run (`container:<ref>`). Cached by the same content hash as remote
@@ -830,5 +940,21 @@ mod guest_display_tests {
             "{e}"
         );
         assert!(parse_files("forever").is_err());
+    }
+
+    #[test]
+    fn a_start_is_shown_without_environment_values() {
+        let spec: super::LocalStartSpec = serde_json::from_value(serde_json::json!({
+            "name": "a", "image": "img", "os": "linux", "cpus": 1, "memory_mb": 1,
+            "ports": [], "env": {"CUA_ENV_TOKEN": "s3cret"},
+            "ready_timeout": {"secs": 1, "nanos": 0},
+        }))
+        .unwrap();
+        let mut create = crate::CreateOptions::new(crate::ProviderKind::Local, "img");
+        create.env = spec.env.clone();
+        for shown in [format!("{spec:?}"), format!("{create:?}")] {
+            assert!(shown.contains("CUA_ENV_TOKEN"), "{shown}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
     }
 }

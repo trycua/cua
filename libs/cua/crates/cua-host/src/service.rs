@@ -438,6 +438,18 @@ pub trait ServiceManager: Send + Sync {
 
 // ------------------------------------------------------------- generators
 
+/// `s` with nothing systemd reads as a specifier (`%h`).
+fn systemd_no_specifiers(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
+/// [`systemd_quote`] for an argument in `ExecStart`, where systemd also puts
+/// in variables (`$NAME`), quoted or not. Not for the program itself, whose
+/// path it takes as it is.
+fn systemd_exec_arg(arg: &str) -> String {
+    systemd_quote(&arg.replace('$', "$$"))
+}
+
 fn systemd_quote(arg: &str) -> String {
     if !arg.is_empty()
         && arg
@@ -448,18 +460,15 @@ fn systemd_quote(arg: &str) -> String {
     } else {
         format!(
             "\"{}\"",
-            arg.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%")
+            systemd_no_specifiers(&arg.replace('\\', "\\\\").replace('"', "\\\""))
         )
     }
 }
 
 /// The systemd unit. `system` = a system unit (root), else a user unit.
 pub fn systemd_unit(spec: &ServiceSpec, system: bool) -> String {
-    let exec = std::iter::once(spec.program.to_string_lossy().into_owned())
-        .chain(spec.args.iter().cloned())
-        .map(|a| systemd_quote(&a))
+    let exec = std::iter::once(systemd_quote(&spec.program.to_string_lossy()))
+        .chain(spec.args.iter().map(|a| systemd_exec_arg(a)))
         .collect::<Vec<_>>()
         .join(" ");
     let mut env = String::new();
@@ -508,8 +517,9 @@ pub fn systemd_unit(spec: &ServiceSpec, system: bool) -> String {
          \n\
          [Install]\n\
          WantedBy={wanted}\n",
-        wd = systemd_quote(&spec.working_dir.to_string_lossy()),
-        log = spec.log_path.to_string_lossy(),
+        // Both are taken to the end of the line: quotes would be part of them.
+        wd = systemd_no_specifiers(&spec.working_dir.to_string_lossy()),
+        log = systemd_no_specifiers(&spec.log_path.to_string_lossy()),
     )
 }
 
@@ -579,8 +589,11 @@ pub fn launchd_plist(spec: &ServiceSpec, label: &str) -> String {
     )
 }
 
+/// Quotes `arg` for a Windows command line that may pass through `cmd.exe`,
+/// which gives `&|<>^()` a meaning outside quotes.
 fn windows_quote(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+    let special = [' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')'];
+    if !arg.is_empty() && !arg.contains(special) {
         return arg.to_string();
     }
     let mut out = String::from("\"");
@@ -738,6 +751,55 @@ fn run(cmd: &mut Command) -> Result<String> {
     } else {
         Err(Error::Service(format!("{shown} failed: {}", text.trim())))
     }
+}
+
+/// `cmd`'s exit status and standard output, killing it after `timeout`: for
+/// helpers that ask a daemon of their own and hang when it does.
+pub(crate) fn output_within(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = no_window(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Read aside: a child with more to say than a pipe holds waits for a
+    // reader before it exits.
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = out.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(read);
+        });
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let timed_out = || std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(timed_out());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    // What it printed is there by now, unless a child of its own holds the
+    // pipe open.
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let stdout = rx
+        .recv_timeout(left.max(std::time::Duration::from_millis(200)))
+        .map_err(|_| timed_out())??;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 fn write_file(path: &Path, content: &str) -> Result<()> {
@@ -1862,6 +1924,28 @@ mod windows_procs {
         (ticks != 0).then_some(ticks)
     }
 
+    /// When `pid` was created (`FILETIME` ticks), while it runs.
+    #[cfg(windows)]
+    pub fn creation_time_of(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: opens `pid`, asks two questions about it and closes it.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut code = 0u32;
+            let running =
+                GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE.cast_unsigned();
+            let created = process_creation_time(h);
+            CloseHandle(h);
+            created.filter(|_| running)
+        }
+    }
+
     #[cfg(windows)]
     fn for_each_matching_process(
         programs: &[PathBuf],
@@ -2090,12 +2174,104 @@ impl ProcessRunner {
     fn pid_path(&self) -> PathBuf {
         self.dir.join("driver.pid")
     }
+    /// The driver's pid, while the process that has it is the one `start`
+    /// started. The pidfile outlives a reboot, a restart of the container and
+    /// a crash of the driver, and by then the number is another program's:
+    /// signalling it stopped whatever that was. In a container it can be pid
+    /// 1, whose "group" is every process there is.
     fn pid(&self) -> Option<u32> {
-        std::fs::read_to_string(self.pid_path())
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        let file = std::fs::read_to_string(self.pid_path()).ok()?;
+        let mut lines = file.lines().map(str::trim);
+        let pid: u32 = lines.next()?.parse().ok()?;
+        if pid <= 1 || i32::try_from(pid).is_err() {
+            return None;
+        }
+        let ours = match lines.next().filter(|l| !l.is_empty()) {
+            Some(started) => process_identity(pid).as_deref() == Some(started),
+            // Written before the start time was: told by what it runs.
+            None => self
+                .spec()
+                .is_ok_and(|spec| process_runs(pid, &spec.program)),
+        };
+        ours.then_some(pid)
+    }
+
+    fn spec(&self) -> Result<ServiceSpec> {
+        serde_json::from_slice(&std::fs::read(self.spec_path())?)
+            .map_err(|e| Error::Service(format!("service.json: {e}")))
+    }
+}
+
+/// When the process `pid` started, as the system tells it: with the pid, it
+/// names one process for good. `None` when there is none.
+fn process_identity(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22, counted from the state (field 3) after the comm.
+        let ticks = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(19)?
+            .to_string();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        Some(format!("{ticks} {}", boot.trim()).trim().to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: all zeroes is a valid `proc_bsdinfo`, and the size passed
+        // is the buffer's.
+        let (n, info) = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let n = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            );
+            (n == size, info)
+        };
+        n.then(|| format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+    }
+    #[cfg(windows)]
+    {
+        windows_procs::creation_time_of(pid).map(|t| t.to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether the process `pid` was started as `program`.
+fn process_runs(pid: u32, program: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+            // The first two: a script runs as `<interpreter> <script>`.
+            line.split(|b| *b == 0)
+                .take(2)
+                .any(|arg| arg == program.as_os_str().as_bytes())
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        output_within(
+            Command::new("ps").args(["-ww", "-o", "command=", "-p", &pid.to_string()]),
+            std::time::Duration::from_secs(5),
+        )
+        .is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout).contains(program.to_string_lossy().as_ref())
+        })
+    }
+    #[cfg(windows)]
+    {
+        windows_procs::pids_of(program).contains(&pid)
     }
 }
 
@@ -2124,6 +2300,12 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// [`process_alive`], where it can tell; [`ProcessRunner::pid`] already found
+/// the process on Windows.
+fn process_running(pid: u32) -> bool {
+    cfg!(windows) || process_alive(pid)
+}
+
 impl ServiceManager for ProcessRunner {
     fn kind(&self) -> RunnerKind {
         RunnerKind::Process
@@ -2138,8 +2320,7 @@ impl ServiceManager for ProcessRunner {
     }
     fn start(&self) -> Result<()> {
         let _ = self.stop();
-        let spec: ServiceSpec = serde_json::from_slice(&std::fs::read(self.spec_path())?)
-            .map_err(|e| Error::Service(format!("service.json: {e}")))?;
+        let spec = self.spec()?;
         if let Some(parent) = spec.log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -2159,12 +2340,19 @@ impl ServiceManager for ProcessRunner {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| Error::Service(format!("start {}: {e}", spec.program.display())))?;
-        std::fs::write(self.pid_path(), child.id().to_string())?;
+        let id = process_identity(child.id()).unwrap_or_default();
+        if let Err(e) =
+            crate::host::write_secret(&self.pid_path(), &format!("{}\n{id}\n", child.id()))
+        {
+            // Without the pidfile nothing could stop it again.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
         // Reap it from a thread so it never lingers as a zombie of ours.
-        let mut child = child;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -2172,6 +2360,8 @@ impl ServiceManager for ProcessRunner {
     }
     fn stop(&self) -> Result<()> {
         let Some(pid) = self.pid() else {
+            // Gone, and what may have its number now is not ours.
+            let _ = std::fs::remove_file(self.pid_path());
             return Ok(());
         };
         #[cfg(unix)]
@@ -2227,7 +2417,7 @@ impl ServiceManager for ProcessRunner {
         let pid = self.pid();
         ServiceState {
             installed: self.spec_path().exists(),
-            running: pid.is_some_and(process_alive),
+            running: pid.is_some_and(process_running),
             kind: "process".into(),
             detail: pid.map(|p| format!("pid {p}")).unwrap_or_default(),
         }
@@ -3039,6 +3229,42 @@ mod tests {
     }
 
     #[test]
+    fn a_systemd_unit_takes_every_value_as_it_is() {
+        let mut s = spec();
+        s.program = "/opt/100%/cua-spacesd".into();
+        s.args = vec!["https://relay.example/$HOME?a=%h".into()];
+        s.env = vec![("CUA_HOME".into(), "/srv/$x".into())];
+        s.working_dir = "/srv/a b%h".into();
+        s.log_path = "/srv/a b%h/driver.log".into();
+        let u = systemd_unit(&s, false);
+        for line in [
+            "ExecStart=\"/opt/100%%/cua-spacesd\" \"https://relay.example/$$HOME?a=%%h\"\n",
+            "Environment=\"CUA_HOME=/srv/$x\"\n",
+            "WorkingDirectory=/srv/a b%%h\n",
+            "StandardOutput=append:/srv/a b%%h/driver.log\n",
+            "StandardError=append:/srv/a b%%h/driver.log\n",
+        ] {
+            assert!(u.contains(line), "{line}{u}");
+        }
+    }
+
+    #[test]
+    fn a_windows_command_line_keeps_what_cmd_would_act_on_in_quotes() {
+        let mut s = spec();
+        s.program = r"C:\Users\R&D\cua-spacesd.exe".into();
+        s.args = vec!["https://relay.example/?a=1&calc".into(), "a|b>c".into()];
+        s.log_path = r"C:\Users\R&D (x86)\driver.log".into();
+        let line = windows_cmd_line(&s);
+        assert!(
+            line.ends_with(concat!(
+                r#""C:\Users\R&D\cua-spacesd.exe" "https://relay.example/?a=1&calc" "a|b>c""#,
+                r#" >> "C:\Users\R&D (x86)\driver.log" 2>&1"#
+            )),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn launchd_plist_is_a_gui_agent() {
         let mut s = spec();
         s.args.push("<&>".into());
@@ -3735,6 +3961,96 @@ mod tests {
         runner.uninstall().unwrap();
         let state = runner.state();
         assert!(!state.installed && !state.running, "{state:?}");
+    }
+
+    /// A pidfile left from before a reboot or a container restart names a
+    /// process that is not the driver (or no real one): it is never
+    /// signalled and never reads as the host running.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_pidfile_never_stops_another_process() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ProcessRunner {
+            dir: dir.path().to_path_buf(),
+        };
+        runner
+            .install(&ServiceSpec {
+                program: "/opt/cua/cua-spacesd".into(),
+                working_dir: dir.path().into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Leads its own group, as a shell's job or a daemon does.
+        let mut bystander = Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = bystander.id();
+        for text in [format!("{pid}"), format!("{pid}\n1.000001\n")] {
+            std::fs::write(runner.pid_path(), &text).unwrap();
+            assert!(!runner.state().running, "{text:?}");
+            runner.stop().unwrap();
+            assert!(!runner.pid_path().exists());
+        }
+        let exited = bystander.try_wait().unwrap();
+        bystander.kill().unwrap();
+        bystander.wait().unwrap();
+        assert!(exited.is_none(), "another program was stopped");
+        // Numbers `kill` reads as "my group", "everything" and "a group":
+        // only asked about, in case this ever regresses.
+        for text in ["0", "1", "4294967295", "-1", ""] {
+            std::fs::write(runner.pid_path(), text).unwrap();
+            assert_eq!(runner.pid(), None, "{text:?}");
+        }
+    }
+
+    /// A driver started by a version that wrote only its pid is still
+    /// stopped by this one.
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_from_an_older_pidfile_is_still_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ProcessRunner {
+            dir: dir.path().to_path_buf(),
+        };
+        runner
+            .install(&ServiceSpec {
+                program: "/bin/sleep".into(),
+                args: vec!["60".into()],
+                log_path: dir.path().join("driver.log"),
+                working_dir: dir.path().into(),
+                ..Default::default()
+            })
+            .unwrap();
+        runner.start().unwrap();
+        let pid = runner.pid().expect("started");
+        std::fs::write(runner.pid_path(), pid.to_string()).unwrap();
+        assert!(runner.state().running);
+        runner.stop().unwrap();
+        assert!(!process_alive(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_hangs_is_given_up() {
+        let start = std::time::Instant::now();
+        let e = output_within(
+            Command::new("/bin/sleep").arg("30"),
+            std::time::Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        // More than a pipe holds, and all of it is read.
+        let out = output_within(
+            Command::new("/bin/sh").args(["-c", "head -c 300000 /dev/zero"]),
+            std::time::Duration::from_secs(20),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 300_000);
     }
 
     /// What the driver starts in its process group (the host's cua

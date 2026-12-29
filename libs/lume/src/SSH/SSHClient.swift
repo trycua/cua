@@ -6,12 +6,23 @@ import Foundation
 
 /// Result of an SSH command execution
 public struct SSHResult: Sendable {
+    /// The most output (stdout and stderr together) one command may produce
+    /// by default. The guest decides how much it sends, and all of it is held
+    /// in this process's memory. As much as cua-vmm collects from a command.
+    public static let defaultMaxOutputBytes = 64 << 20
+
     public let exitCode: Int32
     public let output: String
 
     public init(exitCode: Int32, output: String) {
         self.exitCode = exitCode
         self.output = output
+    }
+}
+
+extension SSHError {
+    static func outputLimitExceeded(_ limit: Int) -> SSHError {
+        .commandFailed(exitCode: -1, message: "The command's output exceeded \(limit) bytes")
     }
 }
 
@@ -22,6 +33,7 @@ public actor SSHClient {
     private let user: String
     private let password: String
     private let connectTimeout: TimeInterval
+    private let maxOutputBytes: Int
 
     /// Networking infrastructure has process lifetime, not client lifetime.
     private static let sharedEventLoopGroup = MultiThreadedEventLoopGroup.singleton
@@ -31,23 +43,31 @@ public actor SSHClient {
         port: UInt16 = 22,
         user: String = "lume",
         password: String = "lume",
-        connectTimeout: TimeInterval = 30
+        connectTimeout: TimeInterval = 30,
+        maxOutputBytes: Int = SSHResult.defaultMaxOutputBytes
     ) {
         self.host = host
         self.port = Int(port)
         self.user = user
         self.password = password
         self.connectTimeout = connectTimeout
+        self.maxOutputBytes = maxOutputBytes
     }
 
-    /// Execute a command on the remote host
-    public func execute(command: String, timeout: TimeInterval = 60) async throws -> SSHResult {
+    /// Execute a command on the remote host.
+    /// `standardInput` is sent to the command; a secret belongs there, not in
+    /// `command`, which every user of the remote host can read in the process list.
+    /// Fails, and closes the connection, once the output passes `maxOutputBytes`.
+    public func execute(
+        command: String, standardInput: Data? = nil, timeout: TimeInterval = 60
+    ) async throws -> SSHResult {
         let hasTimeout = timeout > 0 && timeout.isFinite
         let deadline: NIODeadline? = hasTimeout ? .now() + Self.timeAmount(for: timeout) : nil
         let effectiveConnectTimeout = Self.effectiveConnectTimeout(
             connectTimeout: connectTimeout,
             commandTimeout: timeout
         )
+        let maxOutputBytes = self.maxOutputBytes
         let connectFuture = connectChannelFuture(timeout: effectiveConnectTimeout)
         let eventLoop = connectFuture.eventLoop
 
@@ -125,6 +145,8 @@ public actor SSHClient {
                         return childChannel.eventLoop.makeCompletedFuture {
                             let execHandler = CommandExecHandler(
                                 command: command,
+                                standardInput: standardInput,
+                                maxOutputBytes: maxOutputBytes,
                                 resultState: resultState
                             )
                             try childChannel.pipeline.syncOperations.addHandler(execHandler)
@@ -343,7 +365,7 @@ private final class PasswordAuthDelegate: NIOSSHClientUserAuthenticationDelegate
 
 // MARK: - Command Execution Handler
 
-private final class CommandResultState: @unchecked Sendable {
+final class CommandResultState: @unchecked Sendable {
     private let promise: EventLoopPromise<SSHResult>
     private let completed = NIOLockedValueBox(false)
 
@@ -374,20 +396,28 @@ private final class CommandResultState: @unchecked Sendable {
 
 /// Handles command execution on an SSH channel
 /// Note: @unchecked Sendable is safe because this handler is only used on a single event loop
-private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendable {
+final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendable {
     typealias InboundIn = SSHChannelData
     typealias InboundOut = ByteBuffer
     typealias OutboundIn = ByteBuffer
     typealias OutboundOut = SSHChannelData
 
     private let command: String
+    private let standardInput: Data?
+    private let maxOutputBytes: Int
     private let resultState: CommandResultState
     private var outputBuffer: ByteBuffer
+    private var limitExceeded = false
     private var exitStatus: Int32?
     private var channelClosed = false
 
-    init(command: String, resultState: CommandResultState) {
+    init(
+        command: String, standardInput: Data? = nil,
+        maxOutputBytes: Int = SSHResult.defaultMaxOutputBytes, resultState: CommandResultState
+    ) {
         self.command = command
+        self.maxOutputBytes = maxOutputBytes
+        self.standardInput = standardInput
         self.resultState = resultState
         self.outputBuffer = ByteBuffer()
     }
@@ -408,6 +438,13 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
         context.triggerUserOutboundEvent(execRequest).whenFailure { [weak self] error in
             self?.failWithError(error, context: ctx)
         }
+        guard let standardInput else { return }
+        // A command may end without reading its input, so a failed write is no
+        // error: its exit status tells how it went.
+        let input = SSHChannelData(
+            type: .channel, data: .byteBuffer(context.channel.allocator.buffer(data: standardInput)))
+        context.writeAndFlush(wrapOutboundOut(input), promise: nil)
+        context.close(mode: .output, promise: nil)
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -415,6 +452,14 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
 
         switch channelData.data {
         case .byteBuffer(let buffer):
+            // Data may still arrive while the channel closes.
+            guard !limitExceeded else { return }
+            guard outputBuffer.readableBytes + buffer.readableBytes <= maxOutputBytes else {
+                limitExceeded = true
+                outputBuffer = ByteBuffer()
+                failWithError(SSHError.outputLimitExceeded(maxOutputBytes), context: context)
+                return
+            }
             // Collect all output (stdout and stderr)
             var mutableBuffer = buffer
             outputBuffer.writeBuffer(&mutableBuffer)
@@ -427,7 +472,8 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
         case let status as SSHChannelRequestEvent.ExitStatus:
-            exitStatus = Int32(status.exitStatus)
+            // The guest picks this 32-bit value; one above Int32.max must not trap.
+            exitStatus = Int32(truncatingIfNeeded: status.exitStatus)
             checkCompletion(context: context)
 
         case let channelEvent as ChannelEvent where channelEvent == .inputClosed:
@@ -488,6 +534,35 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
 
 // MARK: - Interactive Session Handler
 
+enum SSHInput {
+    /// Hands what `fd` delivers to `onData`, then calls `onEnd` once when it ends
+    /// or fails. A descriptor at its end stays readable, so the source has to stop
+    /// there: it would otherwise fire without pause for the rest of the session.
+    ///
+    /// The source has its own serial queue. The global queues share a limited set
+    /// of threads, so blocked work elsewhere in the process held up input there.
+    static func forward(
+        _ fd: Int32,
+        onData: @escaping @Sendable (Data) -> Void,
+        onEnd: @escaping @Sendable () -> Void
+    ) -> DispatchSourceRead {
+        let queue = DispatchQueue(label: "com.trycua.lume.ssh-input", qos: .userInitiated)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak source] in
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            let bytesRead = Darwin.read(fd, &buffer, buffer.count)
+            if bytesRead > 0 {
+                onData(Data(buffer[0..<bytesRead]))
+            } else if bytesRead == 0 || (errno != EINTR && errno != EAGAIN) {
+                source?.cancel()
+                onEnd()
+            }
+        }
+        source.resume()
+        return source
+    }
+}
+
 /// Handles interactive SSH sessions with stdin/stdout passthrough
 /// Note: @unchecked Sendable is safe because this handler is only used on a single event loop
 private final class InteractiveSessionHandler: ChannelDuplexHandler, @unchecked Sendable {
@@ -547,6 +622,9 @@ private final class InteractiveSessionHandler: ChannelDuplexHandler, @unchecked 
     }
 
     private func setupTerminalAndStdin(context: ChannelHandlerContext) {
+        // The session may have ended meanwhile, and nothing would clean up after it.
+        guard completePromise != nil else { return }
+
         // Save and set raw terminal mode
         var rawTermios = termios()
         if tcgetattr(stdinFD, &rawTermios) == 0 {
@@ -555,43 +633,24 @@ private final class InteractiveSessionHandler: ChannelDuplexHandler, @unchecked 
             tcsetattr(stdinFD, TCSANOW, &rawTermios)
         }
 
-        // Set up stdin reading
-        let source = DispatchSource.makeReadSource(fileDescriptor: stdinFD, queue: .global())
-        stdinSource = source
-
         // Capture channel and eventLoop directly (both are Sendable)
         // Don't use NIOLoopBound as accessing .value requires being on the event loop
         let channel = context.channel
         let eventLoop = context.eventLoop
-        let fd = stdinFD
-
-        source.setEventHandler { [weak self] in
-            guard self != nil else { return }
-
-            var buffer = [UInt8](repeating: 0, count: 1024)
-            let bytesRead = Darwin.read(fd, &buffer, buffer.count)
-
-            if bytesRead > 0 {
-                let data = Data(buffer[0..<bytesRead])
+        stdinSource = SSHInput.forward(
+            stdinFD,
+            onData: { data in
                 eventLoop.execute {
-                    var byteBuffer = channel.allocator.buffer(capacity: bytesRead)
-                    byteBuffer.writeBytes(data)
-                    let channelData = SSHChannelData(type: .channel, data: .byteBuffer(byteBuffer))
+                    let channelData = SSHChannelData(
+                        type: .channel, data: .byteBuffer(channel.allocator.buffer(data: data)))
                     channel.writeAndFlush(NIOAny(channelData), promise: nil)
                 }
-            } else if bytesRead == 0 {
-                // EOF on stdin
+            },
+            onEnd: {
                 eventLoop.execute {
                     channel.close(mode: .output, promise: nil)
                 }
-            }
-        }
-
-        source.setCancelHandler { [weak self] in
-            self?.restoreTerminal()
-        }
-
-        source.resume()
+            })
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {

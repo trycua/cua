@@ -119,6 +119,14 @@ pub trait Runtime: Send + Sync {
     /// or instance `source`, copy-on-write where the backend can.
     async fn fork(&self, source: &str, new_name: &str) -> Result<()>;
 
+    /// [`Runtime::fork`] into a tree of its own, whatever tree `source` is
+    /// in: the fork is another account's, so it shares no network with the
+    /// source's. Default: [`Runtime::fork`], for a backend whose forks never
+    /// join their source's tree.
+    async fn fork_apart(&self, source: &str, new_name: &str) -> Result<()> {
+        self.fork(source, new_name).await
+    }
+
     /// Capture the current state of `name` as `checkpoint`. The checkpoint can
     /// later be passed to [`Runtime::fork`].
     async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo>;

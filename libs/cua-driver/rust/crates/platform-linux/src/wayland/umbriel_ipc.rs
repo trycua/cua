@@ -11,7 +11,7 @@
 //! PID matches `WAYLAND_DISPLAY`, and finishes by its deadline.
 
 use super::capture::{exact_toplevel, screencopy_output};
-use super::compositor::{focused_pid, tree_transaction, Body, Focused, Listing, WaylandCompositor};
+use super::compositor::{focus_in_tree, focused_pid, Focused, Listing, WaylandCompositor};
 use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
 use super::geometry::Rect;
 use super::identity::windows as ids;
@@ -19,7 +19,7 @@ use super::windows::{apply_pid_filter, window_info};
 use crate::input::Request;
 use crate::routes::{Backend, Outcome};
 use cua_driver_core::desktop_state::foreground::operation_deadline;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::os::{Monitor, RawCapture};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -78,6 +78,16 @@ struct RawOutput {
     position: OutputPos,
     #[serde(default)]
     logical_size: OutputSize,
+}
+
+impl RawOutput {
+    fn scale(&self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -190,14 +200,15 @@ fn parse_windows_with_outputs(
 ) -> Result<Vec<Window>> {
     let raw_windows: Vec<RawWindow> =
         serde_json::from_value(windows_val).context("invalid Umbriel windows payload")?;
-    let output_rects: HashMap<String, Rect> = outputs_val
+    let outputs: HashMap<String, (Rect, f64)> = outputs_val
         .and_then(|v| serde_json::from_value::<Vec<RawOutput>>(v).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
         .map(|o| {
-            let (at, size) = (o.position, o.logical_size);
-            (o.name, layout_rect(at.x, at.y, size.width, size.height))
+            let (at, size, scale) = (o.position, o.logical_size, o.scale());
+            let rect = layout_rect(at.x, at.y, size.width, size.height);
+            (o.name, (rect, scale))
         })
         .collect();
 
@@ -214,9 +225,8 @@ fn parse_windows_with_outputs(
             continue;
         };
         let rect = layout_rect(raw.x, raw.y, raw.w, raw.h);
-        let in_output = output_rects
-            .get(&raw.output)
-            .is_none_or(|output| rect.intersects(output));
+        let output = outputs.get(&raw.output);
+        let in_output = output.is_none_or(|(output, _)| rect.intersects(output));
         let visible = raw.visible
             && !raw.minimized
             && !raw.tab_hidden
@@ -226,7 +236,10 @@ fn parse_windows_with_outputs(
             && in_output;
         out.push(Window {
             id,
-            surface: Surface::Umbriel { identifier: raw.id },
+            surface: Surface::Umbriel {
+                identifier: raw.id,
+                scale: output.map_or(1.0, |&(_, scale)| scale),
+            },
             pid,
             title: raw.title,
             app_id: raw.app_id,
@@ -262,13 +275,8 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<DesktopFrame>
         if width == 0 || height == 0 {
             continue;
         }
-        let out_scale = if raw.scale.is_finite() && raw.scale > 0.0 {
-            raw.scale
-        } else {
-            1.0
-        };
         outputs.push(FrameOutput {
-            scale: out_scale,
+            scale: raw.scale(),
             name: raw.name.clone(),
             x: raw.position.x,
             y: raw.position.y,
@@ -292,35 +300,28 @@ pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
 }
 
 /// The desktop frame plus the monitor list `get_desktop_state` reports.
-pub fn screen_report() -> Result<(DesktopFrame, Value)> {
+pub fn screen_report() -> Result<(DesktopFrame, Vec<Monitor>)> {
     let deadline = operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
-    let monitors: Vec<Value> = raw_outputs
+    let monitors = raw_outputs
         .iter()
         .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
-        .map(|o| {
-            let scale = if o.scale.is_finite() && o.scale > 0.0 {
+        .map(|o| Monitor {
+            name: o.name.clone(),
+            size: Some((o.logical_size.width as u32, o.logical_size.height as u32)),
+            scale: if o.scale.is_finite() && o.scale > 0.0 {
                 o.scale
             } else {
                 frame.scale
-            };
-            let mut report = serde_json::json!({
-                "name": o.name,
-                "width": o.logical_size.width,
-                "height": o.logical_size.height,
-                "scale": scale,
-                "powered": o.powered,
-            });
-            if o.powered {
-                let (x, y) = frame.from_layout(o.position.x, o.position.y);
-                report["frame_x"] = x.into();
-                report["frame_y"] = y.into();
-            }
-            report
+            },
+            powered: o.powered,
+            frame_origin: o
+                .powered
+                .then(|| frame.from_layout(o.position.x, o.position.y)),
         })
         .collect();
-    Ok((frame, Value::Array(monitors)))
+    Ok((frame, monitors))
 }
 
 fn query_windows(deadline: Instant) -> Result<Vec<Window>> {
@@ -384,7 +385,7 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
             window.pid
         );
     }
-    let Surface::Umbriel { identifier } = window.surface else {
+    let Surface::Umbriel { identifier, .. } = window.surface else {
         bail!("not an Umbriel window");
     };
     let payload = serde_json::json!({
@@ -399,6 +400,15 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
         bail!("Umbriel did not confirm focus on exact window {id}");
     }
     Ok(())
+}
+
+/// The logical size of a copied toplevel. Umbriel copies the window together
+/// with any popup that reaches past it, at the output scale rounded up, so this
+/// can be larger than the window.
+fn logical_size((width, height): (u32, u32), scale: f64) -> (u32, u32) {
+    // The tolerance keeps an inexact quotient from losing a whole pixel.
+    let logical = |pixels: u32| ((f64::from(pixels) / scale + 1e-3) as u32).max(1);
+    (logical(width), logical(height))
 }
 
 /// Umbriel as a [`WaylandCompositor`]: exact ids, layout and focus over IPC,
@@ -448,22 +458,21 @@ impl WaylandCompositor for Adapter {
         Outcome::when(is_session(), || activate(id, pid))
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         if !is_session() {
             return Outcome::NotApplicable;
         }
         let windows = list_windows().unwrap_or_default();
-        tree_transaction(req, target, &windows, focused, focus, body)
+        focus_in_tree(req, target, &windows, focused, focus)
     }
 
     /// Copy the toplevel through its ext-foreign-toplevel-list identifier,
     /// for the live, verified owner of the window only.
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window_pixels(&self, id: u64, pid: Option<u32>) -> Outcome<RawCapture> {
         if !is_session() {
             return Outcome::NotApplicable;
         }
@@ -483,12 +492,16 @@ impl WaylandCompositor for Adapter {
             if let Err(error) =
                 crate::foreign_toplevel_pid::verify_capture_ownership(pid, id, ownership)
             {
-                return exact_toplevel(id, Err(error));
+                return exact_toplevel(id, Err(error)).and_then(RawCapture::whole);
             }
         }
         match window.map(|window| window.surface) {
-            Some(Surface::Umbriel { identifier }) => {
-                exact_toplevel(id, super::ext_screencopy::screenshot_toplevel(&identifier))
+            Some(Surface::Umbriel { identifier, scale }) => {
+                let copy = super::ext_screencopy::screenshot_toplevel(&identifier);
+                exact_toplevel(id, copy).and_then(|image| {
+                    let native = logical_size(image.dimensions()?, scale);
+                    Ok(RawCapture { image, native })
+                })
             }
             _ => Outcome::NotApplicable,
         }
@@ -496,7 +509,7 @@ impl WaylandCompositor for Adapter {
 
     fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
         screencopy_output(Some(name))
-            .and_then(|(frame, _)| crate::capture::pixels(CapturedImage::Rgba(frame)))
+            .and_then(|(frame, _)| crate::capture::pixels(frame))
             .into()
     }
 
@@ -509,7 +522,7 @@ impl WaylandCompositor for Adapter {
         Ok((desktop_snapshot()?.frame, true))
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, Value)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<Monitor>)> {
         screen_report()
     }
 
@@ -724,5 +737,42 @@ mod tests {
         .expect("round trip");
         assert_eq!(val, json!([]));
         handle.join().expect("server thread");
+    }
+
+    /// The logical size of a copy of an 820x712 window on an output at `scale`.
+    fn copied(scale: f64, pixels: (u32, u32)) -> (u32, u32) {
+        let outputs = json!([{
+            "name": "eDP-1", "enabled": true, "scale": scale,
+            "logical_size": {"width": 1280, "height": 720}
+        }]);
+        let windows = json!([{
+            "id": "c40ed41387f0e7ced340116ce3340689", "pid": 101, "output": "eDP-1",
+            "x": 22, "y": 6, "w": 820, "h": 712, "visible": true
+        }]);
+        let parsed = parse_windows_with_outputs(windows, Some(outputs)).expect("parse");
+        let Surface::Umbriel { scale, .. } = parsed[0].surface else {
+            panic!("not an Umbriel window");
+        };
+        logical_size(pixels, scale)
+    }
+
+    #[test]
+    fn window_capture_is_measured_by_its_output_scale() {
+        // Umbriel rounds the scaled size up.
+        for (scale, physical) in [
+            (1.0, (820, 712)),
+            (1.25, (1025, 890)),
+            (1.5, (1230, 1068)),
+            (1.600000023841858, (1313, 1140)),
+        ] {
+            assert_eq!(copied(scale, physical), (820, 712), "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn popup_past_the_window_edge_counts_in_the_capture_size() {
+        // The same window with a menu that ends 100 pixels below it.
+        assert_eq!(copied(1.0, (820, 812)), (820, 812));
+        assert_eq!(copied(1.5, (1230, 1218)), (820, 812));
     }
 }

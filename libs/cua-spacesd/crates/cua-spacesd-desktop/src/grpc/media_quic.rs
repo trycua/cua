@@ -135,7 +135,12 @@ pub(crate) fn start_on(
                     }
                     return;
                 }
-                if let Err(error) = serve(state, connection, dropped).await {
+                let served = serve(state, connection.clone(), dropped).await;
+                // The reader tasks hold the connection too: without this it
+                // would live on after its session is over. A close with a
+                // reason has already happened and stands.
+                close(&connection, close_code::NORMAL);
+                if let Err(error) = served {
                     tracing::debug!(target: "cua_spacesd_client::media_quic", %error, "QUIC media connection ended");
                 }
             });
@@ -148,6 +153,16 @@ pub(crate) fn start_on(
 /// Video is queued only while the datagram buffer keeps room for audio.
 fn video_may_queue(buffer_space: usize, video_bytes: usize) -> bool {
     buffer_space >= video_bytes.saturating_add(AUDIO_RESERVE_BYTES)
+}
+
+/// Sends one reliable message, failing when the client left it unread for as
+/// long as an idle WebSocket is kept.
+async fn send_message(send: &mut quinn::SendStream, message: &[u8]) -> Result<(), String> {
+    let stalled = Duration::from_secs(v2::IDLE_TIMEOUT_SECS);
+    tokio::time::timeout(stalled, write_message(send, message))
+        .await
+        .map_err(|_| "the client stopped reading")?
+        .map_err(|error| error.to_string())
 }
 
 fn close(connection: &quinn::Connection, code: u16) {
@@ -232,16 +247,14 @@ async fn serve(
             outbound = viewer.next_outbound() => {
                 match outbound {
                     Outbound::Control(message) => {
-                        write_message(&mut send, encode_server_text(&message).as_bytes())
-                            .await
-                            .map_err(|error| error.to_string())?;
+                        send_message(&mut send, encode_server_text(&message).as_bytes()).await?;
                     }
                     Outbound::Audio(packet) => {
                         let fits = connection.max_datagram_size().is_some_and(|max| packet.len() <= max);
                         if fits {
                             let _ = connection.send_datagram(Bytes::from(packet.to_vec()));
                         } else {
-                            write_message(&mut send, &packet).await.map_err(|error| error.to_string())?;
+                            send_message(&mut send, &packet).await?;
                         }
                     }
                     Outbound::Video(packet) => {
@@ -279,7 +292,7 @@ async fn serve(
                         match decode_client_text(&String::from_utf8_lossy(&bytes)) {
                             Ok(message) => viewer.handle(message).await,
                             Err(error) => {
-                                let _ = write_message(
+                                let _ = send_message(
                                     &mut send,
                                     encode_server_text(&ServerMessage::error(ErrorCode::InvalidMessage, error)).as_bytes(),
                                 )
@@ -300,10 +313,6 @@ async fn serve(
         }
     }
 }
-
-// Keep the v2 module referenced for docs links.
-#[allow(dead_code)]
-const _ALPN: &[u8] = v2::QUIC_ALPN;
 
 #[cfg(test)]
 mod tests {

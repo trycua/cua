@@ -55,15 +55,18 @@ def test_external_collector_round_trip(recorded_trace):
 class ViewerContent(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.json_values = []
-        self.images = []
+        self.rows = []
+        self.in_row = False
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        if tag == "andypf-json-viewer":
-            self.json_values.append(json.loads(attrs["data"]))
-        if tag == "img" and attrs.get("class") == "trace-img":
-            self.images.append(attrs["src"])
+        self.in_row = tag == "script" and dict(attrs).get("class") == "trace-row"
+
+    def handle_data(self, data):
+        if self.in_row:
+            self.rows.append(json.loads(data))
+
+    def handle_endtag(self, tag):
+        self.in_row = False
 
 
 def test_external_collector_in_existing_viewer(recorded_trace, monkeypatch):
@@ -85,11 +88,12 @@ def test_external_collector_in_existing_viewer(recorded_trace, monkeypatch):
     content = ViewerContent()
     content.feed(pages[0])
     rows = list(load_from_disk(str(recorded_trace)))
-    assert content.json_values[::2] == [
+    assert [row["meta"] for row in content.rows] == [
         {key: row[key] for key in ("event_name", "timestamp", "trajectory_id")} for row in rows
     ]
-    assert content.json_values[1::2] == [json.loads(row["data_json"]) for row in rows]
-    assert len(content.images) == 1
-    assert content.images[0].startswith("data:image/png;base64,")
-    with Image.open(BytesIO(base64.b64decode(content.images[0].split(",", 1)[1]))) as image:
+    assert [row["data"] for row in content.rows] == [json.loads(row["data_json"]) for row in rows]
+    images = [src for row in content.rows for src in row["images"]]
+    assert len(images) == 1
+    assert images[0].startswith("data:image/png;base64,")
+    with Image.open(BytesIO(base64.b64decode(images[0].split(",", 1)[1]))) as image:
         assert image.size == (160, 90)

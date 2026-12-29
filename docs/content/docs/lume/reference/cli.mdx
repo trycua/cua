@@ -145,7 +145,8 @@ lume run [OPTIONS] <name>
 | <span id="lume-run--organization"></span>`--organization` |  | string | `trycua` | Organization to pull images from. |
 | <span id="lume-run--vnc"></span>`--vnc` |  | `enabled` \| `disabled` | `enabled` | VNC server policy. disabled starts the VM with no VNC listener and reports a null vncUrl. |
 | <span id="lume-run--vnc-port"></span>`--vnc-port` |  | integer | `0` | Port for the VNC server (0 picks a free port). |
-| <span id="lume-run--vnc-password"></span>`--vnc-password` |  | string |  | Password for the VNC server (default: a random passphrase). |
+| <span id="lume-run--vnc-password"></span>`--vnc-password` |  | string |  | Password for the VNC server (default: a random password). Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters. |
+| <span id="lume-run--vnc-listen"></span>`--vnc-listen` |  | `loopback` \| `all` | `loopback` | Who can reach the VNC server: loopback (this Mac only) or all (every network interface, including the guest, the LAN and VPNs). |
 | <span id="lume-run--recovery-mode"></span>`--recovery-mode` |  | boolean | `false` | For macOS VMs only, boot into recovery mode. |
 | <span id="lume-run--storage"></span>`--storage` |  | string |  | VM storage location name, or a direct path to the VM location. |
 | <span id="lume-run--disk-path"></span>`--disk-path` |  | string |  | Use this disk image instead of disk.img in the VM directory. |
@@ -254,9 +255,10 @@ lume shutdown [OPTIONS] <name>
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-shutdown--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-shutdown--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. |
+| <span id="lume-shutdown--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-shutdown--storage"></span>`--storage` |  | string |  | VM storage location to use. |
 | <span id="lume-shutdown--timeout"></span>`--timeout` | `-t` | integer | `30` | SSH command timeout in seconds. |
+| <span id="lume-shutdown--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 
 **Examples**
 
@@ -284,9 +286,10 @@ lume restart [OPTIONS] <name>
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-restart--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-restart--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. |
+| <span id="lume-restart--password"></span>`--password` | `-p` | string | `lume` | SSH and sudo password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-restart--storage"></span>`--storage` |  | string |  | VM storage location to use. |
 | <span id="lume-restart--timeout"></span>`--timeout` | `-t` | integer | `30` | SSH command timeout in seconds. |
+| <span id="lume-restart--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 
 **Examples**
 
@@ -473,7 +476,8 @@ lume pull [OPTIONS] <image> [<name>]
 | <span id="lume-pull--organization"></span>`--organization` | string | `trycua` | Organization to pull from. |
 | <span id="lume-pull--storage"></span>`--storage` | string |  | VM storage location name, or a direct path to the VM location. |
 | <span id="lume-pull--username"></span>`--username` | string |  | Registry username for authentication. |
-| <span id="lume-pull--password"></span>`--password` | string |  | Registry password for authentication. |
+| <span id="lume-pull--password"></span>`--password` | string |  | Registry password for authentication. Deprecated: other local users can read it; use --password-stdin. |
+| <span id="lume-pull--password-stdin"></span>`--password-stdin` | boolean | `false` | Read the registry password as one line from standard input; prompts without echo on a terminal. Requires --username. |
 | <span id="lume-pull--force"></span>`--force` | boolean | `false` | Download again even if the image is cached. |
 | <span id="lume-pull--verbose"></span>`--verbose` | boolean | `false` | Enable verbose logging. |
 
@@ -638,9 +642,10 @@ lume ssh [OPTIONS] <name> [<command>...]
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-ssh--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-ssh--password"></span>`--password` | `-p` | string | `lume` | SSH password. |
+| <span id="lume-ssh--password"></span>`--password` | `-p` | string | `lume` | SSH password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-ssh--storage"></span>`--storage` |  | string |  | Storage location name or path. |
 | <span id="lume-ssh--timeout"></span>`--timeout` | `-t` | integer | `60` | Command timeout in seconds (0 for no timeout). |
+| <span id="lume-ssh--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 
 **Examples**
 
@@ -673,9 +678,10 @@ lume cp [OPTIONS] <source> <destination>
 | Flag | Short | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | <span id="lume-cp--user"></span>`--user` | `-u` | string | `lume` | SSH username. |
-| <span id="lume-cp--password"></span>`--password` | `-p` | string | `lume` | SSH password. |
+| <span id="lume-cp--password"></span>`--password` | `-p` | string | `lume` | SSH password. Deprecated: other local users can read it; use --password-stdin. |
 | <span id="lume-cp--storage"></span>`--storage` |  | string |  | Storage location name or path. |
 | <span id="lume-cp--timeout"></span>`--timeout` | `-t` | integer | `600` | Transfer timeout in seconds (0 for no timeout). |
+| <span id="lume-cp--password-stdin"></span>`--password-stdin` |  | boolean | `false` | Read the guest password as one line from standard input; prompts without echo on a terminal. |
 | <span id="lume-cp--recursive"></span>`--recursive` | `-r` | boolean | `false` | Copy directories recursively. |
 
 **Examples**

@@ -33,10 +33,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use crate::{protocol::ToolResult, wire::ToolDef};
 
 // ── Canonical check names ────────────────────────────────────────────────────
 //
@@ -505,16 +502,17 @@ Stability: schema_version="1" is the contract. Future breaking changes will be `
     }
 }
 
-#[async_trait]
-impl Tool for HealthReportTool {
-    fn def(&self) -> &ToolDef {
+impl HealthReportTool {
+    pub fn def(&self) -> &ToolDef {
         &self.def
     }
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let include = parse_string_set(args.get("include"));
-        let skip = parse_string_set(args.get("skip"));
-
+    pub async fn invoke(&self, args: Value) -> ToolResult {
+        let report = self.report(HealthQuery::parse(&args)).await;
+        crate::wire::health_result(&report)
+    }
+    pub(crate) async fn report(&self, query: HealthQuery) -> Report {
+        let HealthQuery { include, skip } = query;
         let all = self.provider.check_names();
         let to_run = select_checks(all, &include, &skip);
 
@@ -544,7 +542,7 @@ impl Tool for HealthReportTool {
             .await;
 
         let capture_readiness = self.provider.capture_readiness();
-        let report = Report {
+        Report {
             schema_version: "1".to_owned(),
             platform: self.provider.platform().to_owned(),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -556,17 +554,7 @@ impl Tool for HealthReportTool {
                 .as_ref()
                 .and_then(|status| status.reason.clone()),
             capture_warmup_ms: capture_readiness.and_then(|status| status.warmup_ms),
-        };
-
-        let text = text_summary(&report);
-        let structured = serde_json::to_value(&report)
-            .unwrap_or_else(|_| json!({ "schema_version": "1", "error": "serialize_failed" }));
-
-        // health_report is the consumer's "what's broken?" probe — it
-        // must NEVER itself set isError, regardless of how degraded
-        // the report is, or consumers can't tell apart "tool broken"
-        // from "driver degraded".
-        ToolResult::text(text).with_structured(structured)
+        }
     }
 }
 
@@ -879,7 +867,7 @@ mod tests {
     /// sequential loop fails this: its high-water mark is 1), complete
     /// them in delay order rather than declaration order, and still
     /// report entries in canonical `check_names()` order.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn yielding_checks_overlap_and_report_in_canonical_order() {
         let provider = DelayedProvider::new(&["slow", "mid", "fast"], &[120, 60, 10]);
         let max_active = provider.max_active.clone();
@@ -931,7 +919,7 @@ mod tests {
     /// Cancelling the report mid-flight must drop every started check
     /// cleanly: the RAII guards release the active counter, nothing
     /// panics, and only the checks whose delays elapsed completed.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancellation_releases_started_checks() {
         let provider = DelayedProvider::new(&["fast", "slow_a", "slow_b"], &[5, 30_000, 30_000]);
         let active = provider.active.clone();
@@ -1021,5 +1009,19 @@ mod tests {
             ..Default::default()
         }
         .is_empty());
+    }
+}
+
+#[derive(Default)]
+pub struct HealthQuery {
+    pub include: BTreeSet<String>,
+    pub skip: BTreeSet<String>,
+}
+impl HealthQuery {
+    pub(crate) fn parse(args: &Value) -> Self {
+        Self {
+            include: parse_string_set(args.get("include")),
+            skip: parse_string_set(args.get("skip")),
+        }
     }
 }

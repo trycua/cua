@@ -1,5 +1,6 @@
-//! Which site a host belongs to: the grouping the Keyvault broker and the
-//! app core both use, in one place so the two can never disagree.
+//! Which site a host belongs to: the grouping the Keyvault broker, the
+//! browser readers of a teleport and the app core all use, in one place so
+//! they can never disagree.
 //!
 //! This is not a full Public Suffix List. It knows the shapes of a suffix
 //! many owners share (`com.mx`, `github.io`, `s3.eu-west-1.amazonaws.com`)
@@ -180,13 +181,55 @@ pub fn host_of(domain: &str) -> String {
     d.trim_matches('.').to_ascii_lowercase()
 }
 
+/// `scheme://host[:port]` of an http(s) URL, lower-cased, default port
+/// dropped; `None` otherwise, and for a URL with whitespace or control
+/// characters in its origin, which browsers do not agree on.
+pub fn origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    // A browser ends the host at a backslash too: in
+    // `https://evil.example\@github.com` it is `evil.example`.
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
+    if authority.is_empty() || authority.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let authority = authority.strip_suffix(default_port).unwrap_or(&authority);
+    Some(format!("{scheme}://{authority}"))
+}
+
+/// Whether `host` is an IP address: it has no parent domain.
+fn is_address(host: &str) -> bool {
+    host.contains(':') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Whether `host` (or a site name) is `site` or a subdomain of it. A suffix
+/// many owners share (`com`, `github.io`) is only itself: a request for it
+/// must not cover everyone under it. Both are names, not URLs: a caller that
+/// has a cookie domain or an origin takes its [`host_of`] first.
+pub fn host_in_site(host: &str, site: &str) -> bool {
+    let (h, s) = (
+        host.trim().to_ascii_lowercase(),
+        site.trim().to_ascii_lowercase(),
+    );
+    !s.is_empty()
+        && (h == s
+            || !is_address(&h)
+                && !is_public_suffix(&s)
+                && h.strip_suffix(&s).is_some_and(|sub| sub.ends_with('.')))
+}
+
 /// A conservative registrable domain for a cookie host, an origin or a host:
 /// the shortest parent of [`host_of`] that is not a shared suffix
 /// (`www.shop.com.mx` is `shop.com.mx`, `alice.github.io` is itself). A bare
 /// suffix and an IP address are their own site.
 pub fn site_of(domain: &str) -> String {
     let host = host_of(domain);
-    if host.contains(':') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if is_address(&host) {
         return host;
     }
     let mut site = host.as_str();
@@ -299,6 +342,20 @@ mod tests {
             ("www.info.fr", "info.fr"),
         ] {
             assert_eq!(site_of(host), site, "{host}");
+        }
+    }
+
+    #[test]
+    fn a_site_covers_its_subdomains_and_nothing_else() {
+        assert!(host_in_site("api.GitHub.com", "github.com"));
+        assert!(host_in_site("github.io", "github.io"));
+        for (host, site) in [
+            ("evilgithub.com", "github.com"),
+            ("alice.github.io", "github.io"),
+            ("127.0.0.1", "0.1"),
+            ("github.com", ""),
+        ] {
+            assert!(!host_in_site(host, site), "{host} in {site}");
         }
     }
 

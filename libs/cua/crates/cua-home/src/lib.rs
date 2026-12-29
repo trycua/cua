@@ -19,8 +19,8 @@
 //! - a test runner marks it: `cargo nextest` (`NEXTEST`), pytest
 //!   (`PYTEST_CURRENT_TEST`, the Python binding) or `node --test`
 //!   (`NODE_TEST_CONTEXT`, the TypeScript binding), or
-//! - its executable is a cargo test binary (`target/<profile>/deps/<name>-<hash>`,
-//!   every `cargo test` unit and integration test) or a Swift test bundle
+//! - its executable is a cargo test binary (every `cargo test` unit and
+//!   integration test, see [`is_cargo_test_binary`]) or a Swift test bundle
 //!   (`*.xctest`, `swift test`).
 //!
 //! Release binaries and `cargo run` are never test processes.
@@ -201,20 +201,28 @@ pub fn is_swift_test_binary(exe: &Path) -> bool {
             .is_some_and(|n| n == "xctest" || n == "swiftpm-testing-helper")
 }
 
-/// `target/<profile>/deps/<name>-<16 hex>` (with `.exe` on Windows).
+/// `<profile>/deps/<name>-<16 hex>`, or since Cargo 1.100
+/// `<profile>/build/<package>/<16 hex>/out/<name>-<16 hex>` (with `.exe` on
+/// Windows). There, only a test has a hash in its name: a build script and
+/// an ordinary binary have none.
 pub fn is_cargo_test_binary(exe: &Path) -> bool {
-    let in_deps = exe
-        .parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == "deps");
-    let stem = exe
+    let is_hash = |h: &str| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
+    let hashed = exe
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let hashed = stem
-        .rsplit_once('-')
-        .is_some_and(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    in_deps && hashed
+        .and_then(|s| s.to_str()?.rsplit_once('-'))
+        .is_some_and(|(_, h)| is_hash(h));
+    // The folders around it, innermost first.
+    let mut dirs = exe
+        .ancestors()
+        .skip(1)
+        .map(|d| d.file_name().and_then(|n| n.to_str()).unwrap_or_default());
+    let mut dir = || dirs.next().unwrap_or_default();
+    hashed
+        && match dir() {
+            "deps" => true,
+            "out" => is_hash(dir()) && !dir().is_empty() && dir() == "build",
+            _ => false,
+        }
 }
 
 /// Where a write at `path` would land: made absolute, with every `..` and
@@ -559,6 +567,21 @@ mod tests {
         assert!(is_cargo_test_binary(Path::new(
             "C:/w/target/debug/deps/cua_sdk-0123456789abcdef.exe"
         )));
+        // Cargo 1.100 and later.
+        assert!(is_cargo_test_binary(Path::new(
+            "/w/target/debug/build/cua-home/fedcba9876543210/out/cua_home-0123456789abcdef"
+        )));
+        assert!(is_cargo_test_binary(Path::new(
+            "C:/w/target/x86_64-pc-windows-msvc/debug/build/cua-sdk/fedcba9876543210/out/fail_closed-0123456789abcdef.exe"
+        )));
+        for other in [
+            "/w/target/debug/build/cua-cli/fedcba9876543210/out/cua",
+            "/w/target/debug/build/cua-cli/fedcba9876543210/out/build-script-build",
+            "/w/target/debug/build/cua-cli-fedcba9876543210/out/tool-0123456789abcdef",
+            "/srv/out/cua-0123456789abcdef",
+        ] {
+            assert!(!is_cargo_test_binary(Path::new(other)), "{other}");
+        }
         assert!(!is_cargo_test_binary(Path::new("/w/target/debug/cua")));
         assert!(!is_cargo_test_binary(Path::new("/usr/local/bin/cua")));
         assert!(!is_cargo_test_binary(Path::new(

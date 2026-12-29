@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::TeleportError;
+use crate::cookies::host_key_in_site;
 
 /// Largest icon kept (bytes).
 pub const MAX_ICON_BYTES: usize = 16 * 1024;
@@ -54,9 +55,9 @@ pub fn read_favicons(db: &Path, sites: &[String]) -> Result<Vec<Favicon>, Telepo
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         let mut stmt = conn.prepare(
-            "SELECT b.image_data FROM icon_mapping m \
+            "SELECT m.page_url, b.image_data FROM icon_mapping m \
              JOIN favicon_bitmaps b ON b.icon_id = m.icon_id \
-             WHERE m.page_url LIKE ?1 ESCAPE '\\' OR m.page_url LIKE ?2 ESCAPE '\\' \
+             WHERE m.page_url LIKE ?1 ESCAPE '\\' \
              ORDER BY ABS(b.width - 32) ASC, b.last_updated DESC",
         )?;
         let mut out = Vec::new();
@@ -65,11 +66,12 @@ pub fn read_favicons(db: &Path, sites: &[String]) -> Result<Vec<Favicon>, Telepo
                 .replace('\\', "\\\\")
                 .replace('%', "\\%")
                 .replace('_', "\\_");
-            let exact = format!("%://{esc}/%");
-            let sub = format!("%.{esc}/%");
-            let rows = stmt.query_map([exact, sub], |r| r.get::<_, Option<Vec<u8>>>(0))?;
-            for row in rows {
-                if let Some(png) = row?
+            let mut rows = stmt.query([format!("%{esc}%")])?;
+            while let Some(row) = rows.next()? {
+                // The site may also stand in the path of someone else's page.
+                let page: String = row.get(0)?;
+                if host_key_in_site(&page, site)
+                    && let Some(png) = row.get::<_, Option<Vec<u8>>>(1)?
                     && is_png(&png)
                     && png.len() <= MAX_ICON_BYTES
                 {
@@ -165,6 +167,28 @@ mod tests {
         // A look-alike never matches, and the live file is untouched.
         assert!(!out.iter().any(|f| f.png == png(9)));
         assert_eq!(std::fs::metadata(&db).unwrap().modified().unwrap(), before);
+    }
+
+    /// Another page that only mentions the site never lends it its icon.
+    #[test]
+    fn an_icon_comes_from_the_sites_own_host() {
+        let d = tempfile::tempdir().unwrap();
+        let db = favicons_db(d.path());
+        write_favicons_db_for_tests(
+            &db,
+            &[
+                ("https://evil.test/?u=https://github.com/", 32, &png(9)),
+                ("https://evil.test/x.github.com/", 32, &png(9)),
+                ("https://github.com/", 16, &png(1)),
+                ("https://alice.github.io/", 32, &png(9)),
+                ("http://localhost:3000/", 32, &png(2)),
+            ],
+        )
+        .unwrap();
+        let sites = ["github.com", "github.io", "localhost"].map(String::from);
+        let out = read_favicons(&db, &sites).unwrap();
+        let got: Vec<_> = out.iter().map(|f| (f.site.as_str(), &f.png)).collect();
+        assert_eq!(got, [("github.com", &png(1)), ("localhost", &png(2))]);
     }
 
     #[test]

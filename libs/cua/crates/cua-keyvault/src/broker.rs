@@ -17,6 +17,7 @@
 //! | list, describe, audit, grants, rules, pending, disable, revoke, deny, lock, delete, verify passphrase | first party |
 //! | init, import, approve, add rule, widen policy, enable, unlock (presence policy), interactive teleport | first party + user presence |
 
+use cua_home::site::host_in_site;
 use cua_telemetry::events::{KeyvaultAction, KeyvaultMethod};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -743,29 +744,7 @@ pub struct LoginOutcome {
     pub filled: LoginFilled,
 }
 
-/// `scheme://host[:port]` of an http(s) URL, lowercased, default port
-/// dropped; `None` otherwise, and for a URL with whitespace or control
-/// characters in its origin, which browsers do not agree on.
-pub fn origin_of(url: &str) -> Option<String> {
-    let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    // A browser ends the host at a backslash too: in
-    // `https://evil.example\@github.com` it is `evil.example`.
-    let authority = rest.split(['/', '\\', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
-    if authority.is_empty() || authority.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    let authority = authority
-        .strip_suffix(default_port)
-        .unwrap_or(&authority)
-        .to_string();
-    Some(format!("{scheme}://{authority}"))
-}
+pub use cua_home::site::origin_of;
 
 /// The host of an origin (`https://a.b:8443` -> `a.b`).
 pub fn origin_host(origin: &str) -> String {
@@ -774,18 +753,6 @@ pub fn origin_host(origin: &str) -> String {
         return rest.split(']').next().unwrap_or_default().to_string();
     }
     authority.split(':').next().unwrap_or_default().to_string()
-}
-
-/// Whether `host` (or a site name) is `site` or a subdomain of it. A suffix
-/// many owners share (`com`, `github.io`) is only itself: a request for it
-/// must not cover everyone under it.
-fn host_in_site(host: &str, site: &str) -> bool {
-    let (h, s) = (
-        host.trim().to_ascii_lowercase(),
-        site.trim().to_ascii_lowercase(),
-    );
-    !s.is_empty()
-        && (h == s || !cua_home::site::is_public_suffix(&s) && h.ends_with(&format!(".{s}")))
 }
 
 /// A request for access, from any caller.

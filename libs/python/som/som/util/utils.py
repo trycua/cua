@@ -139,22 +139,16 @@ def get_xywh(box):
     Convert a bounding box to xywh format (x, y, width, height).
 
     Args:
-        box: Bounding box coordinates (various formats supported)
+        box: Four numbers (already xywh), two corners, or a list of points
 
     Returns:
         Tuple of (x, y, width, height)
     """
     # Handle different input formats
     if len(box) == 4:
-        # If already in xywh format or xyxy format
         if isinstance(box[0], (int, float)) and isinstance(box[2], (int, float)):
-            if box[2] < box[0] or box[3] < box[1]:
-                # Already xyxy format, convert to xywh
-                x1, y1, x2, y2 = box
-                return x1, y1, x2 - x1, y2 - y1
-            else:
-                # Already in xywh format
-                return box
+            # Already in xywh format
+            return box
     elif len(box) == 2:
         # Format like [[x1,y1],[x2,y2]] from some OCR engines
         (x1, y1), (x2, y2) = box

@@ -300,6 +300,123 @@ esac
         self.assertIn("--strict", words)
 
 
+class MacosTiers(ScriptCase):
+    """tiers.sh deletes the VMs of its own run at exit, and no other."""
+
+    def tiers(self, *existing: str) -> subprocess.CompletedProcess[str]:
+        recipe = self.tmp / "libs/images/macos"
+        recipe.mkdir(parents=True)
+        for name in ("tiers.sh", "versions.env"):
+            shutil.copy(IMAGES / "macos" / name, recipe)
+        self.vms = self.tmp / "vms"
+        self.vms.mkdir()
+        for vm in existing:
+            (self.vms / vm).touch()
+        self.stub(
+            "lume",
+            LOG
+            + 'case "$1" in\n  get) [ -e "$TMP_DIR/vms/$2" ] ;;\n  delete) rm "$TMP_DIR/vms/$2" ;;\nesac\n',
+        )
+        # Like the real one: refuses a name in use, and --keep leaves a failed VM
+        build = recipe / "build.sh"
+        build.write_text(
+            "#!/usr/bin/env bash\n"
+            + LOG
+            + 'while [ "$1" != --name ]; do shift; done\n'
+            + '[ ! -e "$TMP_DIR/vms/$2" ] || exit 1\n'
+            + 'touch "$TMP_DIR/vms/$2"\nexit 1\n',
+            encoding="utf-8",
+        )
+        build.chmod(0o755)
+        return self.run_cmd(
+            "bash",
+            str(recipe / "tiers.sh"),
+            "--upto",
+            "full",
+            "--prefix",
+            "mine",
+            "--app",
+            "x.app",
+            "--out",
+            str(self.tmp / "out"),
+        )
+
+    def test_a_vm_of_an_earlier_run_is_not_deleted(self) -> None:
+        for vm in ("mine-slim", "mine-full"):
+            with self.subTest(vm):
+                shutil.rmtree(self.tmp / "libs", ignore_errors=True)
+                shutil.rmtree(self.tmp / "vms", ignore_errors=True)
+                (self.tmp / "log").unlink(missing_ok=True)
+                res = self.tiers(vm)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual([p.name for p in self.vms.iterdir()], [vm])
+                # Found before the hours of work on the tiers below it
+                self.assertNotIn("build.sh", self.log())
+                self.assertIn(f"{vm} already exists", res.stderr)
+
+    def test_the_vm_of_a_failed_tier_is_deleted(self) -> None:
+        res = self.tiers("mine-slim-2")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("lume delete mine-slim --force", self.log())
+        self.assertEqual([p.name for p in self.vms.iterdir()], ["mine-slim-2"])
+
+
+class WindowsBuild(ScriptCase):
+    """Blocks of windows-2022/build-image.sh, which as a whole needs KVM."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.text = (IMAGES / "windows-2022/build-image.sh").read_text(encoding="utf-8")
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+
+    def extract(self, digest: str, **env: str) -> subprocess.CompletedProcess[str]:
+        block = re.search(r'(?ms)^BASE_DIGEST=.*?^fi$', self.text)
+        assert block
+        self.stub(
+            "crane",
+            'case "$1" in\n  digest) echo "$DIGEST" ;;\n'
+            '  export) d="$(mktemp -d)"; mkdir "$d/disk"; echo "disk of $4" >"$d/disk/disk.img"\n'
+            '    tar -c -C "$d" disk/disk.img; [ -z "${CUT_OFF:-}" ] || exit 1 ;;\nesac\n',
+        )
+        code = "set -euo pipefail\nBASE=example.com/windows:2022\n" + block.group(0)
+        return self.run_cmd("bash", "-c", code, WORK=str(self.work), DIGEST=digest, **env)
+
+    def disk(self) -> str:
+        return (self.work / "base/disk/disk.img").read_text(encoding="utf-8").strip()
+
+    def test_the_disk_is_of_the_base_the_manifest_names(self) -> None:
+        for digest in ("sha256:one", "sha256:two"):
+            res = self.extract(digest)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(self.disk(), f"disk of example.com/windows@{digest}")
+
+    def test_a_base_that_was_cut_off_is_not_reused(self) -> None:
+        self.assertNotEqual(self.extract("sha256:one", CUT_OFF="1").returncode, 0)
+        (self.work / "base/disk/disk.img").write_text("half", encoding="utf-8")
+        self.assertEqual(self.extract("sha256:one").returncode, 0)
+        self.assertEqual(self.disk(), "disk of example.com/windows@sha256:one")
+
+    def test_a_complete_base_is_reused(self) -> None:
+        self.assertEqual(self.extract("sha256:one").returncode, 0)
+        (self.work / "base/disk/disk.img").write_text("kept", encoding="utf-8")
+        self.assertEqual(self.extract("sha256:one").returncode, 0)
+        self.assertEqual(self.disk(), "kept")
+
+    def test_the_work_directory_goes_also_when_qemu_has_ended(self) -> None:
+        block = re.search(r"(?ms)^cleanup\(\) \{$.*?^trap cleanup EXIT$", self.text)
+        assert block
+        # An ended child: bash keeps its PID, so no other process has it
+        code = (
+            "set -euo pipefail\nKEEP=0 HTTP_PID=\n"
+            + block.group(0)
+            + "\ntrue &\nQEMU_PID=$!\nwait $QEMU_PID\nexit 2\n"
+        )
+        res = self.run_cmd("bash", "-c", code, WORK=str(self.work))
+        self.assertFalse(self.work.exists())
+        self.assertEqual(res.returncode, 2)
+
+
 class SshKeys(ScriptCase):
     """The container entrypoints run as root in a home the user controls."""
 
@@ -471,6 +588,42 @@ class ContentLength(unittest.TestCase):
         module.Handler.log_message = lambda *a: None
         self.assertEqual(self.post(module.Handler, "/nothing", "-1"), 500)
         self.assertEqual(self.post(module.Handler, "/nothing", "0"), 404)
+
+
+class BenchWebOrigin(unittest.TestCase):
+    """The page in the benchmark's browser cannot use the API that drives it."""
+
+    def test_requests_of_web_pages_are_refused(self) -> None:
+        with unittest.mock.patch.dict(sys.modules, websocket=types.ModuleType("websocket")):
+            module = load(IMAGES / "bench/web/files/bench-web-ctl.py")
+        module.Handler.log_message = lambda *a: None
+        ran: list[str] = []
+        module.evaluate = lambda expression, await_promise: ran.append(expression) or {"value": 1}
+        module.state = lambda: ran.append("state") or {"url": "", "title": ""}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def request(method: str, path: str, **headers: str) -> int:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                body = '{"expression": "1"}' if method == "POST" else None
+                conn.request(method, path, body, headers)
+                return conn.getresponse().status
+            finally:
+                conn.close()
+
+        # What a browser sends for a form or a fetch without a CORS preflight
+        for origin in ("https://site.example", "null"):
+            page = {"Origin": origin, "Content-Type": "text/plain"}
+            self.assertEqual(request("POST", "/eval", **page), 403)
+            self.assertEqual(request("GET", "/state", **page), 403)
+        self.assertEqual(ran, [])
+        self.assertEqual(request("POST", "/eval"), 200)
+        self.assertEqual(request("GET", "/state"), 200)
+        self.assertEqual(ran, ["1", "state"])
 
 
 if __name__ == "__main__":

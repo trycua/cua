@@ -45,6 +45,13 @@ case "$UPTO" in slim) TIERS=(slim) ;; full) TIERS=(slim full) ;; xcode) TIERS=(s
 . "$HERE/versions.env"
 log() { echo "[macos-tiers $(date +%T)] $*" >&2; }
 
+# A VM that is already there (--prefix of an earlier --keep) is not ours to
+# replace, and the cleanup below deletes every VM this run builds.
+for tier in "${TIERS[@]}"; do
+    ! lume get "$PREFIX-$tier" --format json >/dev/null 2>&1 ||
+        { echo "$PREFIX-$tier already exists; delete it or use another --prefix" >&2; exit 2; }
+done
+
 built=()
 cleanup() {
     [ "$KEEP" = 1 ] && return 0

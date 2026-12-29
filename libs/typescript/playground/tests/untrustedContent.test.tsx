@@ -124,6 +124,30 @@ describe('malformed messages', () => {
   });
 });
 
+describe('tool calls', () => {
+  const action = (type: string) => ({
+    message: { type: 'computer_call', call_id: type, action: { type } },
+    screenshot: {
+      type: 'computer_call_output',
+      call_id: type,
+      output: { type: 'input_image', image_url: `data:image/png;base64,${type}` },
+    },
+  });
+  const reasoning = { message: { type: 'reasoning', summary: [] } };
+
+  it.each<[string, unknown[], string]>([
+    ['the only call', [action('wait')], 'wait'],
+    ['the first of several calls', [action('wait'), action('move')], 'wait'],
+    ['the first call after reasoning', [reasoning, reasoning, action('move')], 'move'],
+  ])('shows the screenshot of %s when opened', async (_name, toolCalls, shown) => {
+    await act(async () => root.render(<ToolCallsGroup toolCalls={toolCalls as never} />));
+    await act(async () => container.querySelector('button')!.click());
+    expect(container.querySelector('img')?.getAttribute('src')).toBe(
+      `data:image/png;base64,${shown}`
+    );
+  });
+});
+
 describe('agent reply', () => {
   const run = (response: Response) => {
     vi.stubGlobal(

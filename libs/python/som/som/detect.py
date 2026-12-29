@@ -397,7 +397,10 @@ def main():
         "--iou-threshold", type=float, default=0.1, help="IOU threshold (default: 0.1)"
     )
     parser.add_argument(
-        "--ocr", action="store_true", default=True, help="Enable OCR processing (default: True)"
+        "--ocr",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable OCR processing (default: True)",
     )
     parser.add_argument("--output", help="Output path for annotated image")
     args = parser.parse_args()

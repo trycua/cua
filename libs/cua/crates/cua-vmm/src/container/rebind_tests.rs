@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
 use super::*;
+use crate::egress::EgressPolicy;
 
 #[derive(Clone, Debug)]
 struct Box_ {
@@ -804,4 +805,108 @@ fn binds_and_volumes_are_carried_once() {
     assert_eq!(body.labels.unwrap()[LABEL_VOLUMES], "v1,v2");
     // Only what is labelled and mounted is removed with a container.
     assert_eq!(carried_volumes(&i), ["v1"]);
+}
+
+/// What a golden checkpoint is recorded from runs the Space's own command: it
+/// boots under the Space's network rules, apart from its tree, and leaves
+/// nothing behind.
+#[tokio::test]
+async fn a_golden_container_runs_under_the_spaces_network_rules() {
+    let mut l = lab();
+    l.rt.cfg.keep_files = false;
+    l.rt.oci_runtime = Mutex::new(Some("runsc".into()));
+    l.rt.snap = tokio::sync::OnceCell::new_with(Some(snapshot::Support {
+        memory: Ok(()),
+        store: "/store".into(),
+        runsc: "r1".into(),
+    }));
+    let mut s = spec("golden-src").label(LABEL_KIND, "build");
+    s.container_runtime = Some("runsc".into());
+    s.command = Some(vec!["fetch".into()]);
+    s.network = Some(crate::network::NetworkSettings::none());
+    s.tree = Some("family".into());
+    // Never ready: the recording ends as soon as it has booted.
+    s.ready_timeout = Duration::ZERO;
+    let plan = snapshot::GoldenPlan {
+        key: "rules".into(),
+        image_id: "sha256:image".into(),
+        ready_port: 1,
+        record: None,
+    };
+    l.rt.spawn_golden(&s, "alpine:3.20", plan).await;
+    let name = "cua-golden-rules";
+    let made = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let gone = l.engine.lock().unwrap().gone.first().cloned();
+            if let Some(b) = gone {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the golden container was made and removed");
+    assert_eq!((made.name.as_str(), made.runs), (name, 1));
+    assert_eq!(made.body["Entrypoint"], json!(["fetch"]));
+    let own = egress::tree_network(&home_tag(), name);
+    let on: Vec<&String> = made.body["NetworkingConfig"]["EndpointsConfig"]
+        .as_object()
+        .expect("a network of its own")
+        .keys()
+        .collect();
+    assert_eq!(on, [&own]);
+    assert_eq!(made.body["HostConfig"]["CapDrop"], json!(["NET_RAW"]));
+    let labels = &made.body["Labels"];
+    assert_eq!(labels[LABEL_KIND], "golden");
+    assert!(labels.get(LABEL_SANDBOX).is_none() && labels.get(LABEL_BACKEND).is_none());
+    // Its rules were on the engine host while it ran, and went after it.
+    let rules = format!("table inet {}", table(&made));
+    let removed = format!("delete {rules}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !l.tables().is_empty() || egress::kept(name).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("its rules and record are removed");
+    let host = l.engine.lock().unwrap().host.clone();
+    let end = host
+        .iter()
+        .position(|c| *c == format!("removed {}", made.id))
+        .unwrap();
+    assert!(host[..end].iter().any(|c| c.contains(&rules)), "{host:?}");
+    assert!(host[end..].iter().any(|c| c.contains(&removed)), "{host:?}");
+}
+
+/// A checkpoint recorded under other network rules is not this Space's.
+#[test]
+fn a_golden_checkpoint_is_keyed_by_the_network_rules() {
+    use crate::network::NetworkSettings;
+    let key = |policy: &EgressPolicy, network: Option<NetworkSettings>| {
+        snapshot::golden_key(
+            "sha256:x",
+            2,
+            2048,
+            &[],
+            &[],
+            &BTreeMap::new(),
+            None,
+            "r1",
+            policy,
+            network.as_ref(),
+        )
+    };
+    let open = EgressPolicy::default();
+    let deny = EgressPolicy {
+        deny: vec!["all".into()],
+        ..Default::default()
+    };
+    let none = NetworkSettings::none();
+    let widened = NetworkSettings {
+        widened_by: Some("user@2026-01-01T00:00:00Z".into()),
+        ..none.clone()
+    };
+    assert_ne!(key(&open, None), key(&deny, None));
+    assert_ne!(key(&open, None), key(&open, Some(none.clone())));
+    assert_eq!(key(&open, Some(none)), key(&open, Some(widened)));
 }

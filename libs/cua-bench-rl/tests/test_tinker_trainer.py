@@ -154,7 +154,13 @@ def episode(reward, *actions):
 
     screenshot = Image.new("RGB", (2, 2))
     steps = [Step(i, screenshot, action) for i, action in enumerate(actions, 1)]
-    return Episode(f"t{reward}", "T", steps, reward)
+    return Episode(f"t{reward}", "T", steps, reward, task_key="T")
+
+
+def recorded_task(**fields):
+    from cua_bench import Task
+
+    return repr(Task(**fields))
 
 
 def build(episodes, sampler=None):
@@ -186,6 +192,11 @@ class TestBatch:
         assert second.model_input.tokens == [ord("T"), -1, a, b, -1, -2]
         assert second.loss_fn_inputs["target_tokens"] == [0] * 5 + [c]
         assert third.loss_fn_inputs["advantages"] == [0.0, 0.0, -0.5]
+
+    def test_variants_with_the_same_instruction_have_their_own_baseline(self):
+        easy, hard = episode(1.0, "a"), episode(0.0, "b")
+        hard.task_key = "other variant"
+        assert build([easy, hard]) == []
 
     def test_equal_rewards_give_nothing_to_train_on(self):
         assert build([episode(1.0, "a"), episode(1.0, "b")]) == []
@@ -273,6 +284,27 @@ class TestTraceRewards:
     )
     def test_no_finite_reward_drops_the_episode(self, load, data):
         assert load(data) is None
+
+
+class TestTracePrompt:
+    @pytest.mark.parametrize(
+        "description", ["Click OK", 'It\'s "quoted"', "a\nb\\", "x', metadata={'a': 1}", ""]
+    )
+    def test_prompt_is_only_what_the_agent_was_told(self, monkeypatch, description):
+        """The recorded repr also holds the metadata, which may give the answer away."""
+        task = recorded_task(
+            description=description, metadata={"expected": "42"}, computer={"provider": "native"}
+        )
+        rows = [
+            {"event_name": name, "data_json": json.dumps(data), "trajectory_id": "t"}
+            for name, data in (("reset", {"task": task}), ("evaluate", {"result": 1.0}))
+        ]
+        fake_module(monkeypatch, "datasets", load_from_disk=lambda path: rows)
+        from cua_bench_rl.trainer.off_policy.tinker.traces import load_episode
+
+        loaded = load_episode("trace")
+        assert loaded.task_description == description
+        assert loaded.task_key == task
 
 
 class TestRolloutTimeout:

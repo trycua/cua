@@ -384,11 +384,7 @@ fn key_of(
         "restrict": spec.restrict_network,
         // What the recorded guest could reach: one that ran under other
         // rules is not this VM's.
-        "network": st.network.as_ref().map(|n| crate::network::NetworkSettings {
-            // Who widened it and when, not a rule.
-            widened_by: None,
-            ..n.clone()
-        }),
+        "network": st.network.as_ref().map(|n| n.rules_only()),
         "egress": st.egress,
         // A snapshot only loads into the device set it was written
         // from, so VMs with and without the bulk-lane disk need their

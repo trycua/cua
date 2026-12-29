@@ -2570,7 +2570,7 @@ impl MicroVmRuntime {
         let mut probe_ports: Vec<u16> = st.probes.iter().filter_map(Probe::port).collect();
         probe_ports.sort_unstable();
         let doc = json!({
-            "v": 4,
+            "v": 5,
             "base": st.base,
             "format": st.base_format,
             "cpus": st.cpus,
@@ -2579,6 +2579,9 @@ impl MicroVmRuntime {
             "boot": st.boot,
             "probes": probe_ports,
             "restrict": st.restrict_network,
+            // What the recorded guest could reach.
+            "network": st.network.as_ref().map(|n| n.rules_only()),
+            "egress": st.egress,
             "kernel": assets::KERNEL_VERSION,
             "vmm": self.cfg.vmm,
             "initrd": initrd.file_name().map(|n| n.to_string_lossy().into_owned()),
@@ -4860,6 +4863,13 @@ mod tests {
         assert_eq!(rt.golden_key(&st, &initrd), rt.golden_key(&other, &initrd));
         other.memory_mb = 2048;
         assert_ne!(rt.golden_key(&st, &initrd), rt.golden_key(&other, &initrd));
+        // One recorded with the internet is not for a VM without it.
+        let mut closed = st.clone();
+        closed.network = Some(crate::network::NetworkSettings::none());
+        assert_ne!(rt.golden_key(&st, &initrd), rt.golden_key(&closed, &initrd));
+        let key = rt.golden_key(&closed, &initrd);
+        closed.network.as_mut().unwrap().widened_by = Some("user@2026-01-01T00:00:00Z".into());
+        assert_eq!(rt.golden_key(&closed, &initrd), key);
         rt.delete("vm1").await.unwrap();
         assert!(rt.list().await.unwrap().is_empty());
     }

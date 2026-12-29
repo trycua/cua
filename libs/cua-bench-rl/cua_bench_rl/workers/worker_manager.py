@@ -9,7 +9,7 @@ Example:
         allowed_ips=["127.0.0.1"],
         task_roots=["./tasks"],
     )
-    # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
+    # A reset releases the worker's other envs, so 4 workers = 4 parallel episodes
 
     # Use workers... CBEnvWorkerClient on this machine finds each worker's token by
     # itself; elsewhere, pass WorkerHandle.token as "token" in its env_config.
@@ -179,7 +179,7 @@ async def create_workers(
             allowed_hosts=["trainer.example"],
             task_roots=["./tasks"],
         )
-        # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
+        # A reset releases the worker's other envs, so 4 workers = 4 parallel episodes
     """
     security.check_bind_host(host, allow_remote)
     roots = (

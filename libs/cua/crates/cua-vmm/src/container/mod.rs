@@ -428,7 +428,12 @@ impl ContainerRuntime {
                     ),
                 },
             })?;
-        Ok(Self {
+        Ok(Self::with(docker, endpoint, cfg))
+    }
+
+    /// The runtime of an engine it has a client for, with nothing asked yet.
+    fn with(docker: Docker, endpoint: EngineEndpoint, cfg: ContainerConfig) -> Self {
+        Self {
             docker,
             endpoint,
             cfg,
@@ -439,7 +444,21 @@ impl ContainerRuntime {
             runsc_files: tokio::sync::OnceCell::new(),
             podman_version: tokio::sync::OnceCell::new(),
             claimed_creates: std::sync::Mutex::new(HashMap::new()),
-        })
+        }
+    }
+
+    /// This runtime, with what it knows of its engine, for a task that
+    /// outlives the call that starts it.
+    async fn detached(&self) -> Self {
+        Self {
+            oci_runtime: Mutex::new(self.oci_runtime.lock().await.clone()),
+            engine_cpus: Mutex::new(*self.engine_cpus.lock().await),
+            snap: self.snap.clone(),
+            engine_caps: tokio::sync::Mutex::new(*self.engine_caps.lock().await),
+            runsc_files: self.runsc_files.clone(),
+            podman_version: self.podman_version.clone(),
+            ..Self::with(self.docker.clone(), self.endpoint.clone(), self.cfg.clone())
+        }
     }
 
     pub fn endpoint(&self) -> &EngineEndpoint {
@@ -3686,6 +3705,12 @@ fn create_body(
     // The caller's labels win (a build container sets `ai.cua.kind=build`,
     // an ephemeral sandbox `ai.cua.ephemeral=true`).
     labels.extend(spec.labels.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // What a golden checkpoint is recorded from is no sandbox: `list` and the
+    // disk view skip it.
+    if labels.get(LABEL_KIND).map(String::as_str) == Some(snapshot::KIND_GOLDEN) {
+        labels.remove(LABEL_BACKEND);
+        labels.remove(LABEL_SANDBOX);
+    }
     let mut bindings = HashMap::new();
     let mut exposed = Vec::new();
     // Sidecars share this container's network namespace, so their ports are

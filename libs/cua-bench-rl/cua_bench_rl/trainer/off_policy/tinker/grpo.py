@@ -38,10 +38,10 @@ class GRPOConfig:
 
 
 def _group_episodes_by_task(episodes: list["Episode"]) -> dict[str, list["Episode"]]:
-    """Group episodes by their task_description (the 'task' that was rolled out)."""
+    """Group the rollouts of each task variant."""
     groups: dict[str, list["Episode"]] = {}
     for ep in episodes:
-        groups.setdefault(ep.task_description, []).append(ep)
+        groups.setdefault(ep.task_key, []).append(ep)
     return groups
 
 

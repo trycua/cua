@@ -16,7 +16,7 @@
 //! ```
 
 use crate::sandbox::{Narrow, env_of};
-use crate::util::{ProgramState, line, program_status};
+use crate::util::{ProgramState, boxed, line, program_status};
 use clap::Subcommand;
 use cua_sdk::{AgentFile, AgentRun, AgentRunMcpServer, AgentRunOptions, Cua, CuaError};
 use std::collections::HashMap;
@@ -554,10 +554,8 @@ fn run_state(
 /// Settings → Connections and the server's environment), so `cua agent
 /// harnesses`, MCP and the app agree. Without a server: the static list.
 async fn harnesses(cua: &Arc<Cua>) -> serde_json::Value {
-    let caps = cua
-        .spaces()
-        .call_tool_json("agent_capabilities".into(), None)
-        .await;
+    let spaces = cua.spaces();
+    let caps = boxed(|| spaces.call_tool_json("agent_capabilities".into(), None)).await;
     if let Ok(r) = caps
         && !r.is_error
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.text)
@@ -740,18 +738,17 @@ async fn start(
 ) -> Result<i32, CuaError> {
     let sandbox = a.at.apply(&a.sandbox)?;
     let args = start_args(&a, &sandbox)?;
-    let r = cua
-        .spaces()
-        .call_tool_json("agent_start".into(), Some(args.to_string()))
-        .await?;
+    let spaces = cua.spaces();
+    let r = boxed(|| spaces.call_tool_json("agent_start".into(), Some(args.to_string()))).await?;
     if r.is_error {
         let e = tool_error(&r);
         // A direct sandbox the server does not know: its token is here.
+        let sandboxes = cua.sandboxes();
         if matches!(e, CuaError::NotFound(_))
-            && let Ok(info) = cua.sandboxes().get(sandbox.clone()).await
+            && let Ok(info) = boxed(|| sandboxes.get(sandbox.clone())).await
             && info.location == "direct"
         {
-            return start_direct(cua, a, &sandbox, json, out).await;
+            return boxed(|| start_direct(cua, a, &sandbox, json, out)).await;
         }
         return Err(e);
     }
@@ -786,19 +783,16 @@ async fn start(
     if !a.follow {
         return Ok(0);
     }
-    let run = env_of(cua, &sandbox)
-        .await?
-        .agents()
-        .await?
-        .get(run_id)
-        .await?;
-    finish(&run, json, out).await
+    let guest = boxed(|| env_of(cua, &sandbox)).await?;
+    let agents = boxed(|| guest.agents()).await?;
+    let run = boxed(|| agents.get(run_id)).await?;
+    boxed(|| finish(&run, json, out)).await
 }
 
 /// Follows `run` to the end of its turn; 1 when it failed.
 async fn finish(run: &AgentRun, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
-    follow(run, 0, true, false, json, out).await?;
-    let r = run.result().await?;
+    boxed(|| follow(run, 0, true, false, json, out)).await?;
+    let r = boxed(|| run.result()).await?;
     Ok(if r.error.is_some() || r.status == "failed" {
         1
     } else {
@@ -816,7 +810,8 @@ async fn start_direct(
     json: bool,
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
-    let agents = env_of(cua, sandbox).await?.agents().await?;
+    let guest = boxed(|| env_of(cua, sandbox)).await?;
+    let agents = boxed(|| guest.agents()).await?;
     let mut files = vec![];
     for p in &a.files {
         let bytes = std::fs::read(p)
@@ -846,7 +841,7 @@ async fn start_direct(
         exit_when_idle: a.exit_when_idle,
         label: a.label,
     };
-    let run = agents.run(a.harness, a.prompt, Some(opts)).await?;
+    let run = boxed(|| agents.run(a.harness, a.prompt, Some(opts))).await?;
     if json && !a.follow {
         line(
             out,
@@ -865,7 +860,7 @@ async fn start_direct(
         );
     }
     if a.follow {
-        return finish(&run, json, out).await;
+        return boxed(|| finish(&run, json, out)).await;
     }
     Ok(0)
 }
@@ -878,7 +873,7 @@ pub async fn run(
 ) -> Result<i32, CuaError> {
     let mut code = 0;
     for step in desugar(cmd)? {
-        code = run_one(cua, step, json, out).await?;
+        code = boxed(|| run_one(cua, step, json, out)).await?;
         if code != 0 {
             break;
         }
@@ -893,13 +888,13 @@ async fn run_one(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     if let AgentCmd::Persistent(p) = cmd {
-        return crate::persistent_cmd::run(cua, p, json, out).await;
+        return boxed(|| crate::persistent_cmd::run(cua, p, json, out)).await;
     }
     if let AgentCmd::Keys { cmd } = cmd {
-        return crate::agent_keys_cmd::run(cua, cmd, json, out).await;
+        return boxed(|| crate::agent_keys_cmd::run(cua, cmd, json, out)).await;
     }
     if let AgentCmd::Harnesses = cmd {
-        let v = harnesses(cua).await;
+        let v = boxed(|| harnesses(cua)).await;
         if json {
             line(out, serde_json::to_string_pretty(&v).unwrap_or_default());
         } else {
@@ -931,13 +926,13 @@ async fn run_one(
         return Ok(0);
     }
     if let AgentCmd::Sessions = cmd {
-        return crate::agent_session_cmd::sessions(json, out).await;
+        return boxed(|| crate::agent_session_cmd::sessions(json, out)).await;
     }
     if let AgentCmd::Run(a) = cmd {
         if a.durable {
-            return crate::agent_session_cmd::start(cua, *a, json, out).await;
+            return boxed(|| crate::agent_session_cmd::start(cua, *a, json, out)).await;
         }
-        return start(cua, *a, json, out).await;
+        return boxed(|| start(cua, *a, json, out)).await;
     }
     // `session:NAME` where a sandbox goes: a durable session.
     match &cmd {
@@ -949,13 +944,15 @@ async fn run_one(
                 let name = name.to_string();
                 return match &cmd {
                     AgentCmd::Logs { follow: f, .. } => {
-                        crate::agent_session_cmd::logs(&name, *f, json, out).await
+                        boxed(|| crate::agent_session_cmd::logs(&name, *f, json, out)).await
                     }
                     AgentCmd::Status { .. } => {
-                        crate::agent_session_cmd::status(&name, json, out).await
+                        boxed(|| crate::agent_session_cmd::status(&name, json, out)).await
                     }
-                    AgentCmd::Stop { .. } => crate::agent_session_cmd::stop(&name, json, out).await,
-                    _ => crate::agent_session_cmd::rm(&name, json, out).await,
+                    AgentCmd::Stop { .. } => {
+                        boxed(|| crate::agent_session_cmd::stop(&name, json, out)).await
+                    }
+                    _ => boxed(|| crate::agent_session_cmd::rm(&name, json, out)).await,
                 };
             }
         }
@@ -982,8 +979,9 @@ async fn run_one(
         | AgentCmd::Keys { .. }
         | AgentCmd::Persistent(_) => unreachable!("desugared or handled above"),
     };
-    let guest = env_of(cua, &at.apply(&sandbox)?).await?;
-    let agents = guest.agents().await?;
+    let sandbox = at.apply(&sandbox)?;
+    let guest = boxed(|| env_of(cua, &sandbox)).await?;
+    let agents = boxed(|| guest.agents()).await?;
     let info_line = |s: &cua_sdk::AgentRunInfo| {
         format!(
             "{}  {:<18} {:<8} {:<10} turn {}  {}",
@@ -1014,7 +1012,7 @@ async fn run_one(
     };
     match cmd {
         AgentCmd::Ls { .. } => {
-            let runs = agents.list().await?;
+            let runs = boxed(|| agents.list()).await?;
             if json {
                 let v: Vec<serde_json::Value> = runs
                     .iter()
@@ -1035,8 +1033,9 @@ async fn run_one(
             raw,
             ..
         } => {
-            let run = agents.get(need_run(run_id)?).await?;
-            follow(&run, 0, f, raw, json, out).await?;
+            let run_id = need_run(run_id)?;
+            let run = boxed(|| agents.get(run_id)).await?;
+            boxed(|| follow(&run, 0, f, raw, json, out)).await?;
         }
         AgentCmd::Send {
             run_id,
@@ -1046,28 +1045,32 @@ async fn run_one(
         } => {
             // `send NAME TEXT` (no third word) was desugared to `tell`.
             let text = text.unwrap_or_default();
-            let run = agents.get(run_id).await?;
-            let start = run.events(0, Some(1_000_000)).await?.cursor;
-            let s = run.send(text, None).await?;
+            let run = boxed(|| agents.get(run_id)).await?;
+            let start = boxed(|| run.events(0, Some(1_000_000))).await?.cursor;
+            let s = boxed(|| run.send(text, None)).await?;
             if !f {
                 line(out, info_line(&s));
             } else {
-                follow(&run, start, true, false, json, out).await?;
+                boxed(|| follow(&run, start, true, false, json, out)).await?;
             }
         }
         AgentCmd::Interrupt { run_id, .. } => {
-            let s = agents.get(run_id).await?.interrupt().await?;
+            let run = boxed(|| agents.get(run_id)).await?;
+            let s = boxed(|| run.interrupt()).await?;
             line(out, info_line(&s));
         }
         AgentCmd::Stop { run_id, .. } => {
-            let s = agents.get(need_run(run_id)?).await?.stop().await?;
+            let run_id = need_run(run_id)?;
+            let run = boxed(|| agents.get(run_id)).await?;
+            let s = boxed(|| run.stop()).await?;
             line(out, info_line(&s));
             return Ok(if s.alive == Some(false) { 0 } else { 1 });
         }
         AgentCmd::Status { run_id, .. } => {
-            let run = agents.get(need_run(run_id)?).await?;
-            let s = run.status().await?;
-            let r = run.result().await?;
+            let run_id = need_run(run_id)?;
+            let run = boxed(|| agents.get(run_id)).await?;
+            let s = boxed(|| run.status()).await?;
+            let r = boxed(|| run.result()).await?;
             if json {
                 line(
                     out,
@@ -1088,11 +1091,12 @@ async fn run_one(
         }
         AgentCmd::Rm { run_id, .. } => {
             let run_id = need_run(run_id)?;
-            agents.get(run_id.clone()).await?.remove().await?;
+            let run = boxed(|| agents.get(run_id.clone())).await?;
+            boxed(|| run.remove()).await?;
             line(out, format!("removed {run_id}"));
         }
         AgentCmd::Ensure { ids, .. } => {
-            for p in agents.ensure(ids).await? {
+            for p in boxed(|| agents.ensure(ids)).await? {
                 line(out, p);
             }
         }
@@ -1122,6 +1126,12 @@ mod tests {
         let mut v = vec!["agent"];
         v.extend_from_slice(argv);
         Cli::try_parse_from(v).map(|c| c.cmd)
+    }
+
+    #[test]
+    fn the_future_of_one_command_is_small() {
+        let size = crate::stack_tests::future_size(run_one);
+        assert!(size <= crate::stack_tests::MAX_FUTURE, "{size} bytes");
     }
 
     /// The commands a spelling runs, as text (the commands compare by it).

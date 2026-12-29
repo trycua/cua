@@ -21,6 +21,7 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::util::boxed;
 use cua_sdk::{Cua, CuaError};
 use cua_spaces::mcp::member::exit;
 use cua_spaces::mcp::{McpServer, ToolBackend, ToolOutcome};
@@ -475,12 +476,14 @@ pub async fn thread(
             member,
         } => {
             let mut m = pick(member.as_deref())?;
-            let r = match call(
-                cua,
-                "thread_join",
-                json!({"name": name, "harness": harness, "version": version, "icon": icon}),
-                Some(&m),
-            )
+            let r = match boxed(|| {
+                call(
+                    cua,
+                    "thread_join",
+                    json!({"name": name, "harness": harness, "version": version, "icon": icon}),
+                    Some(&m),
+                )
+            })
             .await?
             {
                 Ok(v) => v,
@@ -541,7 +544,9 @@ pub async fn thread(
                     format!(" waiting for @{} in {}…", m.handle, m.space_name),
                 );
             }
-            let r = match call(cua, "thread_inbox", json!({"wait_ms": wait_ms}), Some(&m)).await? {
+            let r = match boxed(|| call(cua, "thread_inbox", json!({"wait_ms": wait_ms}), Some(&m)))
+                .await?
+            {
                 Ok(v) => v,
                 Err(f) => return Ok(refuse(f)),
             };
@@ -584,7 +589,7 @@ pub async fn thread(
             if let Some(view) = view_arg(desktop, window, app, title) {
                 args["view"] = view;
             }
-            let r = match call(cua, "thread_post", args, Some(&m)).await? {
+            let r = match boxed(|| call(cua, "thread_post", args, Some(&m))).await? {
                 Ok(v) => v,
                 Err(f) => return Ok(refuse(f)),
             };
@@ -601,12 +606,14 @@ pub async fn thread(
             member,
         } => {
             let m = pick(member.as_deref())?;
-            let r = match call(
-                cua,
-                "thread_read",
-                json!({"after": after, "limit": limit}),
-                Some(&m),
-            )
+            let r = match boxed(|| {
+                call(
+                    cua,
+                    "thread_read",
+                    json!({"after": after, "limit": limit}),
+                    Some(&m),
+                )
+            })
             .await?
             {
                 Ok(v) => v,

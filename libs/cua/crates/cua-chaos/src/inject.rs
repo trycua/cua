@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// How a fault is applied and undone.
@@ -52,9 +53,10 @@ fn fill(tpl: &str, args: &BTreeMap<String, serde_json::Value>) -> String {
 /// The KILL RULE: a chaos script may signal only a PID it recorded when it
 /// started the target (`kill -KILL "$(cat "$CHAOS_ROOT/x.pid")"`). Pattern
 /// kills (`pkill`, `killall`, `pgrep`) and process-group or all-process
-/// signals (`kill 0`, `kill -1`) are refused, so a typo in a pattern can never
-/// signal a process the run did not start. (A broad `pkill -f x` once
-/// terminated most of a developer laptop's processes.)
+/// signals (`kill 0`, `kill -1`, `kill -- -N`) are refused, so a typo in a
+/// pattern can never signal a process the run did not start. (A broad
+/// `pkill -f x` once terminated most of a developer laptop's processes.)
+/// [`run_sh`] applies it to every script the runner executes.
 pub fn lint_script(script: &str) -> Result<(), String> {
     for word in ["pkill", "killall", "pgrep", "skill "] {
         if script.contains(word) {
@@ -63,68 +65,207 @@ pub fn lint_script(script: &str) -> Result<(), String> {
             ));
         }
     }
-    let toks: Vec<&str> = script
-        .split(|c: char| c.is_whitespace() || ";&|()".contains(c))
-        .filter(|t| !t.is_empty())
-        .collect();
-    for (i, t) in toks.iter().enumerate() {
-        if *t != "kill" {
-            continue;
-        }
-        // The targets after the signal option.
-        for (j, a) in toks[i + 1..].iter().take(3).enumerate() {
-            let a = a.trim_matches('"');
-            // `kill -0 PID` and `kill -KILL PID`: the first word is the signal.
-            if j == 0
-                && (a == "-0"
-                    || a.starts_with("-") && a[1..].starts_with(|c: char| c.is_ascii_alphabetic()))
-            {
-                continue;
-            }
-            if matches!(a, "0" | "-0" | "-1" | "1") {
-                return Err(format!("refusing 'kill {a}': broad signal"));
+    for words in commands(script) {
+        for (i, w) in words.iter().enumerate() {
+            if w.rsplit('/').next() == Some("kill") {
+                lint_kill(&words[i + 1..])?;
             }
         }
     }
     Ok(())
 }
 
-/// Runs a script with a deadline; returns (success, combined output).
-pub fn run_sh(script: &str, env: &[(String, String)], timeout: Duration) -> (bool, String) {
+/// The words of each simple command in `script`, quotes removed (a quoted
+/// script, `sh -c '...'`, is read like the rest). A command substitution is
+/// a command of its own, and stays one word of the command around it.
+fn commands(script: &str) -> Vec<Vec<String>> {
+    fn end_word(cur: &mut (Vec<String>, String)) {
+        if !cur.1.is_empty() {
+            cur.0.push(std::mem::take(&mut cur.1));
+        }
+    }
+    let script = script.replace("\\\n", " ");
+    let mut out = Vec::new();
+    let mut cur = (Vec::new(), String::new());
+    // The commands around the current substitution, and what closes it.
+    let mut outer: Vec<((Vec<String>, String), char)> = Vec::new();
+    for c in script.chars() {
+        let closes = outer.last().is_some_and(|(_, close)| *close == c);
+        match c {
+            '"' | '\'' | '\\' => {}
+            _ if closes => {
+                end_word(&mut cur);
+                out.push(std::mem::take(&mut cur.0));
+                if let Some((around, _)) = outer.pop() {
+                    cur = around;
+                }
+            }
+            '(' | '`' => {
+                // Something stands here, whatever the command prints.
+                cur.1.push('$');
+                let close = if c == '(' { ')' } else { '`' };
+                outer.push((std::mem::take(&mut cur), close));
+            }
+            ';' | '&' | '|' | ')' | '\n' => {
+                end_word(&mut cur);
+                out.push(std::mem::take(&mut cur.0));
+            }
+            c if c.is_whitespace() => end_word(&mut cur),
+            c => cur.1.push(c),
+        }
+    }
+    end_word(&mut cur);
+    out.push(cur.0);
+    for ((words, word), _) in outer {
+        let mut around = (words, word);
+        end_word(&mut around);
+        out.push(around.0);
+    }
+    out
+}
+
+/// Checks the arguments of one `kill`.
+fn lint_kill(args: &[String]) -> Result<(), String> {
+    let refuse = |a: &str| Err(format!("refusing 'kill {a}': broad signal"));
+    let mut targets = args;
+    if let Some((first, rest)) = args.split_first() {
+        let named = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic());
+        match first.strip_prefix('-') {
+            Some("l" | "L") => return Ok(()),
+            Some("s" | "n" | "-signal") => targets = rest.get(1..).unwrap_or_default(),
+            Some(sig) if named(sig) || sig.starts_with("-signal=") => targets = rest,
+            // `-9 PID`; alone, a number is a process group. `-1 PID` would
+            // be SIGHUP, but reads as every process: write `-HUP`.
+            Some(sig)
+                if sig.parse::<u32>().is_ok_and(|n| n != 1) && (sig == "0" || !rest.is_empty()) =>
+            {
+                targets = rest;
+            }
+            _ => {}
+        }
+    }
+    for a in targets {
+        if a == "--" {
+            continue;
+        }
+        if a.starts_with('-') || a.parse::<i64>().is_ok_and(|n| n <= 1) {
+            return refuse(a);
+        }
+    }
+    Ok(())
+}
+
+/// Bytes kept of each stream of a child; the rest is read and dropped.
+const OUTPUT_MAX: usize = 4 << 20;
+
+/// How long a finished child's streams may stay open: a daemon it started in
+/// the background inherits them and holds them for as long as it lives.
+const STREAMS_GRACE: Duration = Duration::from_millis(500);
+
+/// How a child ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// By itself; whether it succeeded.
+    Exited(bool),
+    /// Killed after `kill_after`.
+    Killed,
+    /// Killed at the deadline.
+    TimedOut,
+}
+
+/// A finished child.
+pub(crate) struct Finished {
+    pub(crate) end: End,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+/// Reads a stream to its end in the background, so that the child never
+/// waits for a reader; `done` is told at the end.
+fn drain(
+    mut from: impl std::io::Read + Send + 'static,
+    done: mpsc::Sender<()>,
+) -> Arc<Mutex<Vec<u8>>> {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let into = kept.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut v = into.lock().expect("output");
+                    let room = OUTPUT_MAX.saturating_sub(v.len());
+                    v.extend_from_slice(&buf[..n.min(room)]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+    kept
+}
+
+/// Runs `c` to its end, or kills it after `kill_after` (when the plan says
+/// so) or `timeout`.
+pub(crate) fn run_child(
+    c: &mut Command,
+    kill_after: Option<Duration>,
+    timeout: Duration,
+) -> std::io::Result<Finished> {
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (tx, rx) = mpsc::channel();
+    let streams = [
+        child.stdout.take().map(|s| drain(s, tx.clone())),
+        child.stderr.take().map(|s| drain(s, tx)),
+    ];
+    let start = Instant::now();
+    let end = loop {
+        if let Some(st) = child.try_wait()? {
+            break End::Exited(st.success());
+        }
+        let killed = if kill_after.is_some_and(|k| start.elapsed() >= k) {
+            End::Killed
+        } else if start.elapsed() > timeout {
+            End::TimedOut
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        child.kill()?;
+        child.wait()?;
+        break killed;
+    };
+    let grace = Instant::now() + STREAMS_GRACE;
+    for _ in &streams {
+        let _ = rx.recv_timeout(grace.saturating_duration_since(Instant::now()));
+    }
+    let [stdout, stderr] = streams.map(|s| {
+        s.map(|v| String::from_utf8_lossy(&v.lock().expect("output")).into_owned())
+            .unwrap_or_default()
+    });
+    Ok(Finished {
+        end,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs a script with a deadline; its standard output, or why it failed
+/// (with what it printed). A script the KILL RULE refuses never runs.
+pub fn run_sh(script: &str, env: &[(String, String)], timeout: Duration) -> Result<String, String> {
+    lint_script(script)?;
     let mut c = Command::new("sh");
     c.arg("-c").arg(script);
     for (k, v) in env {
         c.env(k, v);
     }
-    c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = match c.spawn() {
-        Ok(c) => c,
-        Err(e) => return (false, e.to_string()),
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                let out = child.wait_with_output().ok();
-                let text = out
-                    .map(|o| {
-                        format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&o.stdout),
-                            String::from_utf8_lossy(&o.stderr)
-                        )
-                    })
-                    .unwrap_or_default();
-                return (st.success(), text);
-            }
-            Ok(None) if start.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (false, "timed out".into());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return (false, e.to_string()),
-        }
+    let done = run_child(&mut c, None, timeout).map_err(|e| e.to_string())?;
+    match done.end {
+        End::Exited(true) => Ok(done.stdout),
+        End::Exited(false) => Err(format!("{}{}", done.stdout, done.stderr)),
+        End::Killed | End::TimedOut => Err("timed out".into()),
     }
 }
 
@@ -192,15 +333,14 @@ impl FaultTable {
             return Err(format!("no command for fault '{name}'"));
         };
         let script = fill(&cmd.apply, args);
-        lint_script(&script)?;
-        lint_script(&cmd.undo)?;
-        let (ok, out) = run_sh(&script, env, Duration::from_secs(120));
-        if !ok {
-            return Err(format!("fault '{name}' failed: {}", out.trim()));
-        }
+        // As it will run, and before the fault it would have to undo.
+        let undo = fill(&cmd.undo, args);
+        lint_script(&undo)?;
+        run_sh(&script, env, Duration::from_secs(120))
+            .map_err(|out| format!("fault '{name}' failed: {}", out.trim()))?;
         Ok(Applied {
             name: name.into(),
-            undo: (!cmd.undo.is_empty()).then(|| fill(&cmd.undo, args)),
+            undo: (!undo.is_empty()).then_some(undo),
         })
     }
 }
@@ -247,6 +387,19 @@ mod tests {
             "kill -KILL 0",
             "kill -KILL \"-1\"",
             "echo a; kill 1",
+            "kill -KILL -123",
+            "kill -123",
+            "kill -- -123",
+            "kill -9 -- -$PGID",
+            "kill -TERM -\"$(cat x.pid)\"",
+            "kill -s KILL -5",
+            "kill -KILL '-1'",
+            "/bin/kill -KILL -1",
+            "x=`kill -9 0`",
+            "sh -c 'kill -9 0'",
+            "kill -KILL $(cat a.pid) $(cat b.pid) $(cat c.pid) 0",
+            "kill -KILL \\\n -1",
+            "kill -KILL 00",
         ] {
             assert!(lint_script(bad).is_err(), "{bad}");
         }
@@ -254,6 +407,11 @@ mod tests {
             "kill -KILL \"$(cat \"$CHAOS_ROOT/gateway.pid\")\" || true",
             "kill -0 \"$pid\"",
             "rm -f x",
+            "kill -9 \"$pid\" 2>/dev/null; exit 0",
+            "kill -9 `cat x.pid` && echo 0",
+            "kill -s TERM 4242",
+            "kill -l",
+            "case \"$p\" in \"\"|0|1) ;; *) kill -KILL \"$p\";; esac",
         ] {
             assert!(lint_script(good).is_ok(), "{good}");
         }
@@ -274,8 +432,45 @@ mod tests {
 
     #[test]
     fn a_hung_command_times_out() {
-        let (ok, out) = run_sh("sleep 5", &[], Duration::from_millis(200));
-        assert!(!ok);
-        assert_eq!(out, "timed out");
+        let out = run_sh("sleep 5", &[], Duration::from_millis(200));
+        assert_eq!(out, Err("timed out".into()));
+    }
+
+    #[test]
+    fn an_undo_is_checked_as_it_will_run() {
+        let d = tempfile::tempdir().unwrap();
+        let applied = d.path().join("applied");
+        let mut t = FaultTable::default();
+        t.faults.insert(
+            "x".into(),
+            FaultCmd {
+                apply: format!("touch {}", applied.display()),
+                undo: "kill -KILL {pid}".into(),
+            },
+        );
+        for pid in ["0", "1", "-1", "-77"] {
+            let args = [("pid".to_string(), serde_json::json!(pid))].into();
+            let e = t.apply("x", &args, &[]).unwrap_err();
+            assert!(e.contains("refusing"), "{pid}: {e}");
+        }
+        assert!(!applied.exists(), "refused before the fault");
+    }
+
+    #[test]
+    fn a_script_that_prints_a_lot_is_not_stuck() {
+        let out = run_sh(
+            "head -c 1000000 /dev/zero | tr '\\0' x; echo; echo end",
+            &[],
+            Duration::from_secs(20),
+        );
+        assert!(out.is_ok_and(|o| o.len() > 1_000_000 && o.ends_with("end\n")));
+    }
+
+    #[test]
+    fn a_daemon_a_script_starts_does_not_hold_it_up() {
+        let start = Instant::now();
+        let out = run_sh("sleep 8 & echo started", &[], Duration::from_secs(20));
+        assert_eq!(out, Ok("started\n".into()));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

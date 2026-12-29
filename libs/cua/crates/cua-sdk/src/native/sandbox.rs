@@ -915,7 +915,7 @@ impl Default for ViewerOptions {
 }
 
 /// A link to the sandbox desktop in the cua-spacesd HTML5 viewer.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ViewerLink {
     /// Open this in any modern browser. The credential is in the fragment
     /// (`#ticket=`), which browsers never send to a server.
@@ -924,8 +924,19 @@ pub struct ViewerLink {
     pub expires_at_unix: i64,
 }
 
+/// Hand-written so that the link's ticket never reaches a log or an error
+/// text.
+impl std::fmt::Debug for ViewerLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewerLink")
+            .field("url", &"<redacted>")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
 /// A shareable URL of a sandbox service that expires.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PublicUrl {
     /// Id for `Sandbox.revoke_public_url`.
     pub id: String,
@@ -937,6 +948,20 @@ pub struct PublicUrl {
     pub service: String,
     /// Provider internals (local: upstream).
     pub provider_details: HashMap<String, String>,
+}
+
+/// Hand-written so that the URL, which is all anyone needs to open the
+/// service, never reaches a log or an error text.
+impl std::fmt::Debug for PublicUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicUrl")
+            .field("id", &self.id)
+            .field("url", &"<redacted>")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("service", &self.service)
+            .field("provider_details", &self.provider_details)
+            .finish()
+    }
 }
 
 impl From<cua_daemon_core::shares::PublicUrl> for PublicUrl {
@@ -2635,6 +2660,25 @@ impl Drop for PortForward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_that_grant_access_are_not_printed() {
+        let viewer = ViewerLink {
+            url: "https://viewer.example/#ticket=SECRET".into(),
+            expires_at_unix: 7,
+        };
+        let public = PublicUrl {
+            id: "share-1".into(),
+            url: "https://share.example/s/SECRET/".into(),
+            expires_at_unix: 7,
+            service: "web".into(),
+            provider_details: HashMap::new(),
+        };
+        for shown in [format!("{viewer:?}"), format!("{public:?}")] {
+            assert!(!shown.contains("SECRET"), "{shown}");
+            assert!(shown.contains("expires_at_unix: 7"), "{shown}");
+        }
+    }
 
     #[test]
     fn service_probes_resolve_against_declared_services() {

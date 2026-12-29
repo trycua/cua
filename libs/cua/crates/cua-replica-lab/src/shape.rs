@@ -90,6 +90,11 @@ pub struct Proxy {
 
 const MSS: usize = 1448;
 
+/// Packets one direction of a connection holds in flight (about 6 MB). When
+/// it is full the proxy stops reading, so the sender feels the slow path as
+/// it would a real one, and memory stays bounded.
+const IN_FLIGHT: usize = 4096;
+
 impl Proxy {
     /// Listens on `listen` (port 0 picks one) and forwards to `target`.
     pub async fn start(listen: SocketAddr, target: SocketAddr) -> std::io::Result<Proxy> {
@@ -233,7 +238,7 @@ async fn pump(
     up: bool,
     epoch: u64,
 ) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Instant, Vec<u8>)>(IN_FLIGHT);
     let sh2 = sh.clone();
     let writer = tokio::spawn(async move {
         while let Some((at, bytes)) = rx.recv().await {
@@ -306,7 +311,7 @@ async fn pump(
             *slot += extra;
         }
         let at = start + ser + latency + extra;
-        if tx.send((at, buf[..n].to_vec())).is_err() {
+        if tx.send((at, buf[..n].to_vec())).await.is_err() {
             break;
         }
     }
@@ -400,6 +405,31 @@ mod tests {
         p.sever(false);
         let mut c3 = TcpStream::connect(p.listen).await.unwrap();
         assert!(rt(&mut c3).await < Duration::from_millis(200));
+        p.stop();
+    }
+
+    #[tokio::test]
+    async fn a_slow_path_holds_its_sender_back() {
+        let target = echo().await;
+        let p = Proxy::start("127.0.0.1:0".parse().unwrap(), target)
+            .await
+            .unwrap();
+        p.set(Path::both(Shape {
+            bandwidth: 10_000,
+            ..Default::default()
+        }));
+        let mut c = TcpStream::connect(p.listen).await.unwrap();
+        let chunk = vec![7u8; 1 << 20];
+        let mut taken = 0;
+        while taken < 64
+            && let Ok(sent) =
+                tokio::time::timeout(Duration::from_secs(2), c.write_all(&chunk)).await
+        {
+            sent.unwrap();
+            taken += 1;
+        }
+        // Its queue and the sockets' buffers, not everything offered.
+        assert!(taken < 32, "a 10 kB/s path took {taken} MiB at once");
         p.stop();
     }
 

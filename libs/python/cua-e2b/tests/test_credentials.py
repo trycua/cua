@@ -221,6 +221,46 @@ def test_clone_pull_and_push_with_a_password(guest, remote):
     check_nothing_leaked(guest, repo)
 
 
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_push_with_a_password_sets_the_upstream(guest, remote, stored):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    if stored:  # credentials that no longer work: the given ones are used
+        config = ["git", "-C", str(repo), "config", "remote.origin.url"]
+        subprocess.run([*config, remote.url.replace("://", "://old:gone@")], check=True)
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), branch="topic", username=USER, password=PASSWORD))
+    status = do(git.status(str(repo)))
+    assert (status.current_branch, status.upstream) == ("topic", "origin/topic")
+    check_nothing_leaked(guest, repo)
+
+
+def test_a_push_with_a_password_goes_to_the_push_url_only(guest, remote):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    for key, url in (("url", "http://127.0.0.1:9/fetch.git"), ("pushurl", remote.url)):
+        subprocess.run(["git", "-C", str(repo), "config", f"remote.origin.{key}", url], check=True)
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), branch="topic", username=USER, password=PASSWORD))
+    assert (remote.path / "refs" / "heads" / "topic").exists()
+
+
+def test_status_reports_file_names_as_they_are(guest):
+    git, repo = guest.sb.git, guest.home / "n"
+    do(git.init(str(repo)))
+    names = ["\u65e5\u672c.txt", "a -> b.txt", 'q"uote.txt', "sp ace.txt"]
+    for name in names:
+        (repo / name).write_text(name)
+    assert sorted(f.name for f in do(git.status(str(repo))).file_status) == sorted(names)
+    do(git.add(str(repo)))
+    do(git.commit(str(repo), "one"))
+    (repo / names[0]).rename(repo / "\u672c.txt")
+    do(git.add(str(repo)))
+    [renamed] = do(git.status(str(repo))).file_status
+    assert (renamed.name, renamed.renamed_from) == ("\u672c.txt", names[0])
+    assert renamed.status == "renamed" and renamed.staged
+
+
 def test_credentials_in_the_clone_url_are_taken_out_of_it(guest, remote):
     url = remote.url.replace("://", f"://bot%40corp:{QUOTED}@")
     do(guest.sb.git.clone(url, cwd=str(guest.home)))

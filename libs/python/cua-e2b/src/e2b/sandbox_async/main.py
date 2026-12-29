@@ -862,6 +862,8 @@ class AsyncSandbox(SandboxApi):
                     template=self._template,
                     started_at=datetime.now(timezone.utc).isoformat(),
                     metadata=dict(self._metadata),
+                    allow_internet_access=self._allow_internet,
+                    egress=self._egress,
                 )
                 if self._lifecycle.get("mode") == "filesystem":
                     get_backend().annotate(sb.sandbox_id, resume="cold")

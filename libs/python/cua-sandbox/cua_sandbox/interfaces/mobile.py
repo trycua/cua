@@ -6,6 +6,7 @@ import asyncio
 import shlex
 from typing import Any
 
+from cua_sandbox.transport._adb import screen_size
 from cua_sandbox.transport.base import Transport
 
 
@@ -95,13 +96,8 @@ class Mobile:
     async def _get_screen_size(self) -> tuple[int, int]:
         """Return ``(width, height)`` in screen pixels via ``wm size``."""
         result = await self._t.send("shell", command="wm size")
-        output = result.get("stdout", "").strip()
-        for line in output.splitlines():
-            if "size" in line.lower():
-                dims = line.split(":")[-1].strip()
-                w, h = dims.split("x")
-                return int(w), int(h)
-        return 32768, 32768  # fallback: 1:1 mapping
+        # fallback: 1:1 mapping
+        return screen_size(result.get("stdout", "")) or (32768, 32768)
 
     async def gesture(
         self,

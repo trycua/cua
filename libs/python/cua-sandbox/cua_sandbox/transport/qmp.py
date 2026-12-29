@@ -108,8 +108,7 @@ _TEXT_KEYS: Dict[str, Tuple[str, bool]] = {
 #: Seconds QEMU may take to answer a command.
 _REPLY_TIMEOUT = 30.0
 
-# Mouse button mapping
-_BTN_MAP: Dict[str, int] = {"left": 0, "middle": 1, "right": 2}
+_BUTTONS = ("left", "middle", "right")
 
 
 class QMPTransport(Transport):
@@ -132,8 +131,8 @@ class QMPTransport(Transport):
         *,
         qmp_socket: Optional[str | Path] = None,
         guest_agent_port: Optional[int] = None,
-        screen_width: int = 1280,
-        screen_height: int = 720,
+        screen_width: Optional[int] = None,
+        screen_height: Optional[int] = None,
         environment: str = "linux",
     ):
         self._host = qmp_host
@@ -141,6 +140,7 @@ class QMPTransport(Transport):
         # A sandbox's number is looked up once: after the VM stops, it is just a free TCP port.
         self._socket = qmp_socket or _qmp.local_socket(qmp_host, qmp_port)
         self._ga_port = guest_agent_port
+        # Measured before the first pointer event when not given.
         self._screen_w = screen_width
         self._screen_h = screen_height
         self._environment = environment
@@ -230,8 +230,8 @@ class QMPTransport(Transport):
             f"Supported: {', '.join(sorted(_ACTION_DISPATCH.keys()))}"
         )
 
-    async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
-        """Capture a screenshot via QMP screendump → PPM → PNG."""
+    async def _screendump(self) -> bytes:
+        """The screen as a PPM file. Notes its size, which pointer events need."""
         # A private directory of its own: a concurrent screenshot does not overwrite
         # the file, and nothing is left when the transport is never closed.
         with tempfile.TemporaryDirectory(prefix="cua-qmp-") as directory:
@@ -242,23 +242,36 @@ class QMPTransport(Transport):
             if not ppm_file.exists():
                 raise RuntimeError(f"screendump failed — {ppm_file} not created")
             ppm_data = ppm_file.read_bytes()
-        png_bytes = _ppm_to_png(ppm_data)
-        # Update screen dimensions from the PPM
         w, h = _ppm_dimensions(ppm_data)
-        if w and h:
-            self._screen_w = w
-            self._screen_h = h
+        if not w or not h:
+            raise RuntimeError("screendump failed: QEMU wrote no PPM image")
+        self._screen_w, self._screen_h = w, h
+        return ppm_data
+
+    async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
+        """Capture a screenshot via QMP screendump → PPM → PNG."""
         from cua_sandbox.transport.base import convert_screenshot
 
-        return convert_screenshot(png_bytes, format, quality)
+        return convert_screenshot(_ppm_to_png(await self._screendump()), format, quality)
 
     async def get_screen_size(self) -> Dict[str, int]:
-        return {"width": self._screen_w, "height": self._screen_h}
+        w, h = _ppm_dimensions(await self._screendump())
+        return {"width": w, "height": h}
 
     async def get_environment(self) -> str:
         return self._environment
 
     # ── Mouse actions ─────────────────────────────────────────────────────
+
+    async def _position(self, x: int, y: int) -> List[Dict]:
+        """The events that put the pointer on the pixel (x, y)."""
+        if self._screen_w is None or self._screen_h is None:
+            await self._screendump()
+        assert self._screen_w is not None and self._screen_h is not None
+        return [
+            {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
+            {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
+        ]
 
     async def _mouse_move(self, x: int, y: int, **_: Any) -> None:
         """Move the mouse to absolute coordinates via input-send-event."""
@@ -266,23 +279,21 @@ class QMPTransport(Transport):
             "input-send-event",
             {
                 "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
+                    *await self._position(x, y),
                 ]
             },
         )
 
     async def _mouse_click(self, x: int, y: int, button: str = "left", **_: Any) -> None:
         """Move to (x,y) then press+release a mouse button."""
-        btn = _BTN_MAP.get(button, 0)
+        btn = _qmp_btn(button)
         await self._execute(
             "input-send-event",
             {
                 "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
-                    {"type": "btn", "data": {"down": True, "button": _qmp_btn(btn)}},
-                    {"type": "btn", "data": {"down": False, "button": _qmp_btn(btn)}},
+                    *await self._position(x, y),
+                    {"type": "btn", "data": {"down": True, "button": btn}},
+                    {"type": "btn", "data": {"down": False, "button": btn}},
                 ]
             },
         )
@@ -296,27 +307,25 @@ class QMPTransport(Transport):
         await self._mouse_click(x, y, "right")
 
     async def _mouse_down(self, x: int, y: int, button: str = "left", **_: Any) -> None:
-        btn = _BTN_MAP.get(button, 0)
+        btn = _qmp_btn(button)
         await self._execute(
             "input-send-event",
             {
                 "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
-                    {"type": "btn", "data": {"down": True, "button": _qmp_btn(btn)}},
+                    *await self._position(x, y),
+                    {"type": "btn", "data": {"down": True, "button": btn}},
                 ]
             },
         )
 
     async def _mouse_up(self, x: int, y: int, button: str = "left", **_: Any) -> None:
-        btn = _BTN_MAP.get(button, 0)
+        btn = _qmp_btn(button)
         await self._execute(
             "input-send-event",
             {
                 "events": [
-                    {"type": "abs", "data": {"axis": "x", "value": _abs_coord(x, self._screen_w)}},
-                    {"type": "abs", "data": {"axis": "y", "value": _abs_coord(y, self._screen_h)}},
-                    {"type": "btn", "data": {"down": False, "button": _qmp_btn(btn)}},
+                    *await self._position(x, y),
+                    {"type": "btn", "data": {"down": False, "button": btn}},
                 ]
             },
         )
@@ -324,17 +333,13 @@ class QMPTransport(Transport):
     async def _mouse_scroll(
         self, x: int, y: int, scroll_x: int = 0, scroll_y: int = 3, **_: Any
     ) -> None:
-        """Scroll via button 4/5 (up/down) presses."""
+        """Scroll by pressing the wheel buttons, once per notch: positive
+        ``scroll_y`` is up, positive ``scroll_x`` is right."""
         # Move to position first
         await self._mouse_move(x, y)
-        # QMP wheel: positive scroll_y = scroll up (button 4), negative = down (button 5)
-        if scroll_y > 0:
-            btn_name = "wheel-up"
-        elif scroll_y < 0:
-            btn_name = "wheel-down"
-        else:
-            return
-        for _ in range(abs(scroll_y)):
+        presses = ["wheel-up" if scroll_y > 0 else "wheel-down"] * _notches(scroll_y)
+        presses += ["wheel-right" if scroll_x > 0 else "wheel-left"] * _notches(scroll_x)
+        for btn_name in presses:
             await self._execute(
                 "input-send-event",
                 {
@@ -610,6 +615,13 @@ def _abs_coord(pixel: int | float, screen_max: int) -> int:
     return max(0, min(32767, int(pixel * 32767 // max(screen_max, 1))))
 
 
-def _qmp_btn(idx: int) -> str:
-    """Map button index to QMP button name."""
-    return {0: "left", 1: "middle", 2: "right"}.get(idx, "left")
+def _qmp_btn(button: str) -> str:
+    """``button``, or ``ValueError`` when the mouse has none of that name."""
+    if button not in _BUTTONS:
+        raise ValueError(f"Unknown mouse button {button!r}: use one of {', '.join(_BUTTONS)}")
+    return button
+
+
+def _notches(amount: int | float) -> int:
+    """How often the wheel turns for a scroll of ``amount``: at least once unless it is 0."""
+    return max(1, round(abs(amount))) if amount else 0

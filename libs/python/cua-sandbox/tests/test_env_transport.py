@@ -337,3 +337,23 @@ async def test_computer_server_ws_url_is_rejected_with_guidance():
 
     with pytest.raises(ValueError, match="cua-spacesd"):
         await Sandbox._create(ws_url="ws://host:8000/ws", name="box", local=True)
+
+
+@pytest.mark.parametrize(
+    ("hint", "os_family", "program"),
+    [
+        (None, "windows", "powershell.exe"),  # a sandbox reached by its URL
+        (None, "linux", "/bin/sh"),
+        ("windows", "", "powershell.exe"),
+    ],
+)
+async def test_a_terminal_runs_the_shell_the_guest_has(monkeypatch, hint, os_family, program):
+    from types import SimpleNamespace
+
+    from cua_sandbox.transport import env as env_module
+
+    sdk = SimpleNamespace(SpacesdCommand=SimpleNamespace, PtySize=SimpleNamespace)
+    monkeypatch.setattr(env_module, "native", lambda: sdk)
+    env = FakeEnv(os_family=os_family)
+    await sandbox_with(env, environment=hint).shell.run("whoami", background=True)
+    assert [call[1] for call in env.calls if call[0] == "spawn"] == [program]

@@ -23,9 +23,10 @@ def _normalize_name(name: str) -> str:
     for suffix in (" app", " software", " tool", " editor", " ide", " studio"):
         if name.endswith(suffix):
             name = name[: -len(suffix)].strip()
-    # Remove version numbers
-    name = re.sub(r"\s*\d+(\.\d+)*\s*$", "", name)
-    return name
+    # Remove version numbers, but keep a name that is a number ("2048")
+    name = re.sub(r"\s*\d+(\.\d+)*\s*$", "", name) or name
+    # The comparison ignores punctuation: "Notepad++" is not "Notepad"
+    return name.replace("+", " plus ").replace("#", " sharp ").strip()
 
 
 def deduplicate(

@@ -288,6 +288,7 @@ Runner: `scripts/ci/windows/run-rust-e2e.ps1`
 | Web integration   | `harness_web_test.rs`             | WebView2 and Electron                          |
 | Capture contract  | `capture_contract_test.rs`        | WPF plus driver tree/image output              |
 | Launch contract   | `launch_windows_test.rs`          | Repo-local Electron launch and focus behavior  |
+| File Explorer     | `launch_windows_test.rs`          | Address bar `set_value`, then Enter            |
 | Agent cursor      | `agent_cursor_windows_test.rs`    | Source-built cursor overlay and pixel evidence |
 | Desktop scope     | `desktop_scope_windows_test.rs`   | Windowless desktop input and scope rejection   |
 

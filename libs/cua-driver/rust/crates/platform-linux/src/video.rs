@@ -190,10 +190,10 @@ fn record_portal(output_path: &Path) -> Video {
 /// its own pace.
 #[cfg(feature = "portal-capture")]
 mod portal {
-    use super::RgbaFrame;
     use crate::wayland::portal_screencast::{
         capture_monitor, Frame, FrameFlow, FrameSink, RawFormat, StreamOptions,
     };
+    use cua_driver_core::image_utils::{PixelFormat, RgbaFrame};
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
@@ -240,19 +240,28 @@ mod portal {
                 .changed
                 .wait_while(state, |s| s.latest.is_none() && s.ended.is_none())
                 .unwrap_or_else(PoisonError::into_inner);
-            let (width, height, format, pixels) = match (&state.ended, &state.latest) {
+            let (width, height, format, mut pixels) = match (&state.ended, &state.latest) {
                 (None, Some(raw)) => (raw.width, raw.height, raw.format, raw.pixels.clone()),
                 (ended, _) => anyhow::bail!("{}", ended.as_deref().unwrap_or("no frame")),
             };
             drop(state);
-            Ok(match format {
-                RawFormat::Bgrx | RawFormat::Bgra => RgbaFrame::from_bgra(pixels, width, height)?,
-                RawFormat::Rgbx | RawFormat::Rgba => RgbaFrame {
-                    width,
-                    height,
-                    format: Default::default(),
-                    pixels,
-                },
+            let format = match format {
+                RawFormat::Bgrx => PixelFormat::Bgrx8,
+                RawFormat::Bgra => PixelFormat::Bgra8,
+                RawFormat::Rgba => PixelFormat::Rgba8,
+                RawFormat::Rgbx => {
+                    // Only RGBx lacks a native frame format. Make its padding opaque.
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
+                        pixel[3] = 255;
+                    }
+                    PixelFormat::Rgba8
+                }
+            };
+            Ok(RgbaFrame {
+                width,
+                height,
+                format,
+                pixels,
             })
         }
     }
@@ -406,24 +415,33 @@ mod tests {
 
     #[cfg(feature = "portal-capture")]
     #[test]
-    fn portal_frames_become_rgba_until_the_cast_ends() {
+    fn portal_frames_distinguish_alpha_from_padding_until_the_cast_ends() {
         use crate::wayland::portal_screencast::{Frame, FrameSink as _};
         use crate::wayland::spa_pod::VideoFormat;
+        use cua_driver_core::image_utils::PixelFormat;
 
         let shared = std::sync::Arc::new(portal::Shared::default());
         let mut sink = portal::Sink(shared.clone());
-        // One pixel and its row padding.
-        for (format, pixels) in [
-            (VideoFormat::BGRX, [3, 2, 1, 0, 9, 9, 9, 9]),
-            (VideoFormat::BGRA, [3, 2, 1, 0, 9, 9, 9, 9]),
-            (VideoFormat::RGBX, [1, 2, 3, 0, 9, 9, 9, 9]),
-            (VideoFormat::RGBA, [1, 2, 3, 0, 9, 9, 9, 9]),
+        // Two pixels with different fourth bytes, followed by row padding.
+        let bgr = [3, 2, 1, 73, 6, 5, 4, 0, 9, 9, 9, 9];
+        let rgb = [1, 2, 3, 73, 4, 5, 6, 0, 9, 9, 9, 9];
+        let opaque = [1, 2, 3, 255, 4, 5, 6, 255];
+        let alpha = [1, 2, 3, 73, 4, 5, 6, 0];
+        for (format, pixels, layout, expected) in [
+            (VideoFormat::BGRX, bgr, PixelFormat::Bgrx8, opaque),
+            (VideoFormat::BGRA, bgr, PixelFormat::Bgra8, alpha),
+            (VideoFormat::RGBX, rgb, PixelFormat::Rgba8, opaque),
+            (VideoFormat::RGBA, rgb, PixelFormat::Rgba8, alpha),
         ] {
-            sink.frame(Frame::new(1, 1, 8, format, &pixels).unwrap())
+            sink.frame(Frame::new(2, 1, 12, format, &pixels).unwrap())
                 .unwrap();
             let frame = shared.latest().unwrap();
-            assert_eq!((frame.width, frame.height), (1, 1));
-            assert_eq!(frame.into_rgba_bytes(), [1, 2, 3, 0], "{format:?}");
+            assert_eq!(frame.dimensions().unwrap(), (2, 1));
+            assert_eq!(frame.format, layout, "{format:?}");
+            if layout != PixelFormat::Rgba8 {
+                assert_eq!(frame.pixels, pixels[..8], "{format:?}");
+            }
+            assert_eq!(frame.into_rgba_bytes(), expected, "{format:?}");
         }
         shared.end("the user stopped sharing".to_owned());
         let error = shared.latest().unwrap_err();

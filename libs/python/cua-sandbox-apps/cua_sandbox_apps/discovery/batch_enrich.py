@@ -74,21 +74,40 @@ Output ONLY the JSON object.
 """
 
 
+def _name_key(entry: Any) -> str:
+    """What identifies an app across the phases; "" for an entry without a name."""
+    name = entry.get("name") if isinstance(entry, dict) else None
+    return name.lower().strip() if isinstance(name, str) else ""
+
+
+def _result_count(entry: dict) -> int:
+    searches = entry.get("_search_results")
+    return sum(len(v or ()) for v in searches.values()) if isinstance(searches, dict) else 0
+
+
+def _latest_searches(path: Path) -> list[dict]:
+    """One entry per app of ``search_results.jsonl``, the one with the most results.
+
+    ``run_search`` searches an app without results again and appends the new
+    entry, so the file can hold several of one app.
+    """
+    from .onet import read_jsonl
+
+    best: dict[str, dict] = {}
+    for entry in read_jsonl(path):
+        key = _name_key(entry)
+        if key and (key not in best or _result_count(entry) > _result_count(best[key])):
+            best[key] = entry
+    return list(best.values())
+
+
 def _already_enriched(enriched_path: Path | None) -> set[str]:
     """Return lowercase names already present in enriched_software.jsonl."""
-    done: set[str] = set()
-    if not enriched_path or not enriched_path.exists():
-        return done
-    with open(enriched_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                done.add(json.loads(line).get("name", "").lower().strip())
-            except json.JSONDecodeError:
-                pass
-    return done
+    from .onet import read_jsonl
+
+    if not enriched_path:
+        return set()
+    return {_name_key(entry) for entry in read_jsonl(enriched_path)} - {""}
 
 
 def _search_queries(name: str, website: str, n: int) -> list[str]:
@@ -267,25 +286,12 @@ async def run_search(
     raw_entries = read_jsonl(input_path)
 
     # Skip already searched (only if they actually have results — empty = needs retry)
-    done: set[str] = set()
-    if output_path.exists():
-        with open(output_path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    e = json.loads(line)
-                    total_results = sum(len(v) for v in e.get("_search_results", {}).values())
-                    if total_results > 0:
-                        done.add(e.get("name", "").lower().strip())
-                except json.JSONDecodeError:
-                    pass
+    done = {_name_key(e) for e in _latest_searches(output_path) if _result_count(e) > 0}
 
     # Also skip already fully enriched (from prior agent-based run or prior batch)
     done |= _already_enriched(enriched_path)
 
-    remaining = [e for e in raw_entries if e.get("name", "").lower().strip() not in done]
+    remaining = [e for e in raw_entries if _name_key(e) and _name_key(e) not in done]
     logger.info(
         "Searching %d entries (%d already done/enriched, n=%d, concurrency=%d)",
         len(remaining),
@@ -396,14 +402,13 @@ def submit_batch(
     """
     import boto3
 
-    with open(input_path, encoding="utf-8") as f:
-        entries = [json.loads(line) for line in f if line.strip()]
+    entries = _latest_searches(input_path)
 
     # Skip already enriched entries
     already_done = _already_enriched(enriched_path)
     if already_done:
         before = len(entries)
-        entries = [e for e in entries if e.get("name", "").lower().strip() not in already_done]
+        entries = [e for e in entries if _name_key(e) not in already_done]
         logger.info(
             "Skipping %d already-enriched entries (%d remaining)",
             before - len(entries),
@@ -504,7 +509,8 @@ def fetch_results(
 ) -> int:
     """Phase 3: wait for job completion, download S3 results, write enriched JSONL.
 
-    Returns count of successfully parsed entries.
+    Returns count of successfully parsed entries. ``RuntimeError`` when the job
+    has no results: it failed, was stopped or expired, or is still running.
     """
     import boto3
 
@@ -527,8 +533,9 @@ def fetch_results(
     if status == "PartiallyCompleted":
         logger.warning("Not every record was processed in time; fetching the finished ones")
     elif status != "Completed":
-        logger.error("Job ended with status: %s", status)
-        return 0
+        state = "ended with" if status in _FINAL_STATUSES else "is not finished yet:"
+        detail = f": {resp['message']}" if resp.get("message") else ""
+        raise RuntimeError(f"Batch job {job_arn} {state} status {status}{detail}")
 
     # Get S3 output location
     s3_uri = resp["outputDataConfig"]["s3OutputDataConfig"]["s3Uri"]

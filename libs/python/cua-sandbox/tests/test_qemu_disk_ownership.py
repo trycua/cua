@@ -212,6 +212,19 @@ async def test_failed_launch_leaves_only_the_callers_disk(runtime, launches, tmp
     assert disk.read_bytes() == b"caller data"
 
 
+@pytest.mark.parametrize("layered", [False, True])
+async def test_a_failed_persistent_launch_leaves_no_disk(runtime, launches, tmp_path, layered):
+    disk = _disk(tmp_path / "caller.qcow2")
+    image = Image.from_file(str(disk))
+    launches.returncode = 1
+
+    with pytest.raises(RuntimeError, match="launch failed"):
+        await runtime.start(image.run("true") if layered else image, "vm", ephemeral=False)
+
+    assert list((tmp_path / "ovl").iterdir()) == []
+    assert disk.read_bytes() == b"caller data"
+
+
 class _FakePopen:
     def __init__(
         self,

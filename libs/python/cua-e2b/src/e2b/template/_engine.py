@@ -526,7 +526,9 @@ def _archive_placements(
                     target = posixpath.join(root, posixpath.basename(top_name))
                 else:
                     target = root
-                content = tar.extractfile(m).read() if m.isreg() else None  # type: ignore[union-attr]
+                # A hard link has the content of the member it names.
+                is_file = m.isreg() or m.islnk()
+                content = tar.extractfile(m).read() if is_file else None  # type: ignore[union-attr]
                 out.append((m, target, content))
     return out
 
@@ -539,7 +541,9 @@ async def _copy_step(sb, step: dict, files: Dict[str, bytes], user: Optional[str
     data = files.get(step.get("filesHash") or "")
     if data is None:
         raise FileUploadException(f"the files of COPY {src!r} were not uploaded")
-    roots = []
+    # The options of chown by target. It follows links by default, and the file a
+    # link names is not part of the COPY (it can be a system file, or missing).
+    roots: Dict[str, str] = {}
     for member, target, content in _archive_placements(data, dest):
         if member.isdir():
             await sb.commands.run(f"mkdir -p {shlex.quote(target)}", user="root", timeout=60)
@@ -551,20 +555,21 @@ async def _copy_step(sb, step: dict, files: Dict[str, bytes], user: Optional[str
                 user="root",
                 timeout=60,
             )
-        elif member.isreg():
-            await sb.files.write(target, content or b"", user="root")
+        elif content is not None:
+            await sb.files.write(target, content, user="root")
             want = mode if mode is not None else member.mode & 0o7777
             if want != 0o644:
                 await sb.commands.run(f"chmod {want:o} {shlex.quote(target)}", user="root")
         else:
             log("warn", f"COPY {src}: skipped {member.name!r} (not a file, directory or link)")
             continue
-        if target not in roots:
-            roots.append(target)
+        roots[target] = "-h " if member.issym() else ""
     if owner:
-        for target in roots:
+        for target, options in roots.items():
             await sb.commands.run(
-                f"chown {shlex.quote(owner)} {shlex.quote(target)}", user="root", timeout=60
+                f"chown {options}{shlex.quote(owner)} {shlex.quote(target)}",
+                user="root",
+                timeout=60,
             )
 
 

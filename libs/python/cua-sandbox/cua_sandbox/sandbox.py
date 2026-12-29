@@ -154,6 +154,9 @@ async def _with_overlays(sandbox: "Sandbox", overlay: Any) -> "Sandbox":
     try:
         await sandbox.overlay(overlay)
     except BaseException:
+        # Nobody gets this sandbox. destroy() only stops a persistent one, which
+        # would keep its name and its disk.
+        sandbox._ephemeral = True
         try:
             await sandbox.destroy()
         except Exception:  # noqa: BLE001 - the overlay error is the one to raise

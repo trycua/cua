@@ -1116,14 +1116,17 @@ class QEMUBaremetalRuntime(Runtime):
             overlay, caller_disk = await _create_session_overlay(image, name, requested)
             disk_path = str(overlay) if overlay is not None else None
 
-        created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
-        created_efivars: Optional[Path] = None
+        # What this launch makes. A failed one deletes it, a persistent one too:
+        # without a record nothing else ever would.
+        new_overlay = _owned_overlay_path(overlay, caller_disk)
+        new_efivars: Optional[Path] = None
 
         proc: Optional[subprocess.Popen] = None
         daemonized = False
         processes = self._qemu_processes()
         pidfile = ""
         qmp_port: Optional[int] = None
+        recorded = False
         try:
             if not disk_path:
                 raise ValueError(
@@ -1173,11 +1176,8 @@ class QEMUBaremetalRuntime(Runtime):
             # guest at once, so they would clobber each other's boot variables.
             efivars = Path(disk_path).with_suffix(".efivars.fd")
             if needs_efivars and not efivars.exists() and not efivars.is_symlink():
-                if (
-                    created_overlay is not None
-                    and Path(os.path.abspath(disk_path)) == created_overlay
-                ):
-                    created_efivars = Path(os.path.abspath(efivars))
+                if new_overlay is not None and Path(os.path.abspath(disk_path)) == new_overlay:
+                    new_efivars = Path(os.path.abspath(efivars))
                 sidecar = _sidecar_varstore(caller_disk)
                 if sidecar is not None:
                     # Boot entries that belong to the caller's disk: a copy, never the file.
@@ -1277,6 +1277,7 @@ class QEMUBaremetalRuntime(Runtime):
                     network="none" if restrict else "default",
                     status="running",
                 )
+                recorded = True
                 # The rest of the machine, for resume().
                 sandbox_state.update(
                     name,
@@ -1292,14 +1293,15 @@ class QEMUBaremetalRuntime(Runtime):
             if not daemonized or _stop_failed_launch(processes, name, pidfile):
                 if qmp_port is not None:
                     _qmp.release(qmp_port)
-                _release_session_disk(
-                    self._session_disks,
-                    name,
-                    created_overlay,
-                    self._retired_session_disks,
-                    session_sidecars=self._session_sidecars,
-                    created_sidecar=created_efivars,
-                )
+                if not recorded:  # a record that was written still names the disk
+                    _release_session_disk(
+                        self._session_disks,
+                        name,
+                        new_overlay,
+                        self._retired_session_disks,
+                        session_sidecars=self._session_sidecars,
+                        created_sidecar=new_efivars,
+                    )
             raise
 
         if proc is not None:
@@ -1307,10 +1309,10 @@ class QEMUBaremetalRuntime(Runtime):
         _commit_session_disk(
             self._session_disks,
             name,
-            created_overlay,
+            new_overlay if ephemeral else None,
             self._retired_session_disks,
             session_sidecars=self._session_sidecars,
-            created_sidecar=created_efivars,
+            created_sidecar=new_efivars if ephemeral else None,
         )
         _set_vm_backend(self, name, native=False)
         return info
@@ -1986,8 +1988,10 @@ class QEMUWSL2Runtime(Runtime):
         overlay, caller_disk = await _create_session_overlay(image, name, opts.get("disk_path"))
         disk_path = str(overlay) if overlay is not None else None
 
-        created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
-        created_efivars: Optional[Path] = None
+        # What this launch makes. A failed one deletes it, a persistent one too:
+        # without a record nothing else ever would.
+        new_overlay = _owned_overlay_path(overlay, caller_disk)
+        new_efivars: Optional[Path] = None
 
         daemonized = False
         processes = self._qemu_processes()
@@ -2029,11 +2033,8 @@ class QEMUWSL2Runtime(Runtime):
                         "Install the OVMF package inside the WSL distribution "
                         "(apt install ovmf) so the two halves match."
                     )
-                if (
-                    created_overlay is not None
-                    and Path(os.path.abspath(disk_path)) == created_overlay
-                ):
-                    created_efivars = Path(os.path.abspath(efivars_win))
+                if new_overlay is not None and Path(os.path.abspath(disk_path)) == new_overlay:
+                    new_efivars = Path(os.path.abspath(efivars_win))
                 sidecar = _sidecar_varstore(caller_disk)
                 if sidecar is not None:
                     # Boot entries that belong to the caller's disk: a copy, never the file.
@@ -2109,20 +2110,20 @@ class QEMUWSL2Runtime(Runtime):
                 _release_session_disk(
                     self._session_disks,
                     name,
-                    created_overlay,
+                    new_overlay,
                     self._retired_session_disks,
                     session_sidecars=self._session_sidecars,
-                    created_sidecar=created_efivars,
+                    created_sidecar=new_efivars,
                 )
             raise
 
         _commit_session_disk(
             self._session_disks,
             name,
-            created_overlay,
+            new_overlay if ephemeral else None,
             self._retired_session_disks,
             session_sidecars=self._session_sidecars,
-            created_sidecar=created_efivars,
+            created_sidecar=new_efivars if ephemeral else None,
         )
         _set_vm_backend(self, name, native=False)
         return info

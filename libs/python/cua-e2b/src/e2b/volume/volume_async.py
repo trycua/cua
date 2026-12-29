@@ -52,8 +52,15 @@ _EPOCH = datetime.datetime.fromtimestamp(0, tz=datetime.timezone.utc)
 _CHUNK = 64 * 1024
 
 
+def _check_name(name: str) -> None:
+    """A volume is one folder of `ROOT`: no name may lead to another place."""
+    if not isinstance(name, str) or not name or "/" in name or name.startswith("."):
+        raise InvalidArgumentException("a volume name is one folder name")
+
+
 def mount_source(name: str) -> str:
     """Where the volume is inside a Space that mounts Cua Volume."""
+    _check_name(name)
     return f"/volume/{ROOT}/{name}"
 
 
@@ -163,8 +170,7 @@ class AsyncVolume(ClientFactory):
         :param name: name of the volume, one folder name
         """
         params = cls._resolve_api_params(**opts)
-        if not name or "/" in name or name.startswith("."):
-            raise InvalidArgumentException("a volume name is one folder name")
+        _check_name(name)
         s = await _client()
         meta = json.dumps({"volume_id": name, "name": name, "meta": {}}).encode()
         try:
@@ -193,6 +199,7 @@ class AsyncVolume(ClientFactory):
         :raises VolumeNotFoundException: when there is none
         """
         cls._resolve_api_params(**opts)
+        _check_name(volume_id)
         s = await _client()
         try:
             await s.volume_read(f"{ROOT}/{volume_id}/{MARKER}", None, None)

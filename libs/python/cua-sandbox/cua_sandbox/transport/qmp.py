@@ -147,7 +147,6 @@ class QMPTransport(Transport):
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._lock = asyncio.Lock()  # one command at a time, so replies cannot be mixed up
-        self._tmpdir = Path(tempfile.mkdtemp(prefix="cua-qmp-"))
 
     # ── Connection lifecycle ──────────────────────────────────────────────
 
@@ -176,10 +175,6 @@ class QMPTransport(Transport):
                 pass
             self._writer = None
             self._reader = None
-        # Clean up temp files
-        import shutil
-
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     # ── Low-level QMP protocol ────────────────────────────────────────────
 
@@ -237,17 +232,16 @@ class QMPTransport(Transport):
 
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
         """Capture a screenshot via QMP screendump → PPM → PNG."""
-        # A file of its own, so that a concurrent screenshot does not overwrite it.
-        ppm_file = self._tmpdir / f"{uuid.uuid4().hex}.ppm"
-        try:
+        # A private directory of its own: a concurrent screenshot does not overwrite
+        # the file, and nothing is left when the transport is never closed.
+        with tempfile.TemporaryDirectory(prefix="cua-qmp-") as directory:
+            ppm_file = Path(directory) / "screen.ppm"
             await self._execute("screendump", {"filename": str(ppm_file)})
             # Give QEMU a moment to write the file
             await asyncio.sleep(0.1)
             if not ppm_file.exists():
                 raise RuntimeError(f"screendump failed — {ppm_file} not created")
             ppm_data = ppm_file.read_bytes()
-        finally:
-            ppm_file.unlink(missing_ok=True)
         png_bytes = _ppm_to_png(ppm_data)
         # Update screen dimensions from the PPM
         w, h = _ppm_dimensions(ppm_data)

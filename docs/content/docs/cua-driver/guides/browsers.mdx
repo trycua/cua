@@ -7,6 +7,14 @@ import { Callout } from 'fumadocs-ui/components/callout';
 
 ## Use the default MCP browser
 
+<Callout type="warn">
+  In Cua Driver 0.88.0 every call to the packed `browser` tool fails with
+  `Browser targets require a named session`
+  ([#11093](https://github.com/trycua/cua/issues/11093)). Until that is fixed, use
+  `computer`, or start `cua-driver mcp --legacy-mcp` and use the
+  [full registry](#use-the-full-registry) with a named session.
+</Callout>
+
 Call `apps` with `{}` first. Check `browser.cdp` for the app's front window.
 Discovery checks access without connecting to a debugging endpoint.
 
@@ -198,7 +206,8 @@ the real profile. It needs Chromium 144 or later.
 <Callout type="warn">
   Attachment is an explicit boundary. In standard mode the host must grant
   existing-profile access at startup or a local operator must grant it interactively
-  on a running daemon. Bounded mode requires a manifest entry `kind: existing_profile`.
+  on a running daemon. Bounded mode requires a manifest that lists the
+  profile kind `existing_profile` or the exact window under `existing_profiles`.
   An embedding host can authorize access with its callback; unrestricted mode is
   another explicit host choice. A tool argument or MCP approval cannot grant it.
 </Callout>

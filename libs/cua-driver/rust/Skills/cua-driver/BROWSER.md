@@ -4,6 +4,8 @@ Use this guide for page content in Chromium-family browsers and Electron when pa
 
 ## Default MCP
 
+**Known issue in 0.88.0:** every packed `browser` call fails with `Browser targets require a named session` ([#11093](https://github.com/trycua/cua/issues/11093)). If you see that error, do not retry: use `computer`, or the full registry (`cua-driver mcp --legacy-mcp` or the CLI) with a named session.
+
 Check `browser.cdp` in `apps({})` for the intended app's front window:
 
 - `grant_required` or `unavailable`: select the PID with `apps({"select":PID})` and use `computer`. Standard mode needs a runtime grant for an existing profile: either run `cua-driver grant existing-profile` interactively (no restart, optionally scoped with `--browser` and `--ttl`) or start the driver with `--grant existing-profile`. Bounded mode needs a matching approved manifest.

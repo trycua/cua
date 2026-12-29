@@ -787,6 +787,19 @@ pub(crate) fn is_chromium_embedder(pid: i32) -> bool {
     crate::browser::platform::is_chromium("", &bundle_id) || crate::browser::is_electron(pid)
 }
 
+/// Chromium exposes editable date and time segments as incrementors inside a date or time field.
+pub(super) fn is_date_or_time_part(element: AXUIElementRef) -> bool {
+    let role = |element| unsafe { copy_string_attr(element, "AXRole") };
+    let is_field = |role: Option<&str>| matches!(role, Some("AXDateField" | "AXTimeField"));
+    let own = role(element);
+    if own.as_deref() != Some("AXIncrementor") {
+        return is_field(own.as_deref());
+    }
+    unsafe { ancestry(element, 5) }
+        .skip(1)
+        .any(|parent| is_field(role(*parent).as_deref()))
+}
+
 /// Whether each event may carry one character only: a Chromium browser that is not in front drops
 /// batches. Characters travel as Unicode on key code 0, so an input method does not convert them.
 fn needs_single_characters(
@@ -863,6 +876,13 @@ fn type_keys_verified(
         }
         let may_send =
             || exact_keys_window.is_none_or(|wid| !skylight::sibling_window_focused(pid, wid));
+        // Chromium date and time segments ignore Unicode batches even in front.
+        if addressed_or_focused(pid, window_id, insert.element)
+            .is_some_and(|element| is_date_or_time_part(*element))
+        {
+            return keyboard::type_text_while_chars(pid, text, delay_ms, may_send)
+                .map(|sent| (sent, false));
+        }
         post_unicode_keys(pid, window, &bundle_id, terminal, text, delay_ms, may_send)
     };
     let stopped = |sent: usize, total: usize, started: bool| {

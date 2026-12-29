@@ -279,9 +279,9 @@ impl Os for Native {
         &self,
         window: &observe::Window,
         request: ShotRequest,
-        record: &mut dyn FnMut(cua_driver_core::os::ShotAttempt),
+        recorder: &cua_driver_core::os::ShotRecorder,
     ) -> ShotRead {
-        observe::capture_recording(window, request, record)
+        observe::capture_recording(window, request, recorder)
     }
     fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         observe::facts(window)

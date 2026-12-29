@@ -37,7 +37,7 @@ const WINDOW: WindowTarget = WindowTarget {
 const SESSION: &str = "reader";
 
 type Shot = Result<WindowShot, Refusal>;
-type CaptureRecordingHook = Arc<dyn Fn(&mut dyn FnMut(ShotAttempt)) -> ShotRead + Send + Sync>;
+type CaptureRecordingHook = Arc<dyn Fn(&ShotRecorder) -> ShotRead + Send + Sync>;
 
 pub(crate) struct Desktop {
     pub generation: std::sync::atomic::AtomicU64,
@@ -199,14 +199,14 @@ impl<const OS: char> Os for Fake<OS> {
         &self,
         window: &WindowTarget,
         request: ShotRequest,
-        record: &mut dyn FnMut(ShotAttempt),
+        recorder: &ShotRecorder,
     ) -> ShotRead {
         if let Some(hook) = &self.0.capture_recording {
-            return hook(record);
+            return hook(recorder);
         }
         let read = self.capture_window(window, request);
         for attempt in &read.attempts {
-            record(attempt.clone());
+            recorder.record(attempt.clone());
         }
         read
     }
@@ -1121,8 +1121,8 @@ fn shoot_preserves_recorded_attempts_on_timeout_and_retake_timeout() {
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let rx = Mutex::new(release_rx);
     let os = Fake::<MACOS>::on(Desktop {
-        capture_recording: Some(Arc::new(move |record| {
-            record(ShotAttempt {
+        capture_recording: Some(Arc::new(move |recorder| {
+            recorder.record(ShotAttempt {
                 backend: "shared_display",
                 ms: 4,
                 outcome: AttemptOutcome::Skipped,
@@ -1159,7 +1159,7 @@ fn shoot_preserves_recorded_attempts_on_timeout_and_retake_timeout() {
     let rx2 = Mutex::new(release_rx2);
     let calls = AtomicUsize::new(0);
     let os2 = Fake::<MACOS>::on(Desktop {
-        capture_recording: Some(Arc::new(move |record| {
+        capture_recording: Some(Arc::new(move |recorder| {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 let first = ShotAttempt {
                     backend: "shared_display",
@@ -1168,7 +1168,7 @@ fn shoot_preserves_recorded_attempts_on_timeout_and_retake_timeout() {
                     retake: false,
                     detail: None,
                 };
-                record(first.clone());
+                recorder.record(first.clone());
                 return ShotRead {
                     shot: Ok(WindowShot {
                         extent: Extent::At(Frame::Points([0., 0., 5., 4.])),
@@ -1177,7 +1177,7 @@ fn shoot_preserves_recorded_attempts_on_timeout_and_retake_timeout() {
                     attempts: vec![first],
                 };
             }
-            record(ShotAttempt {
+            recorder.record(ShotAttempt {
                 backend: "screencapturekit",
                 ms: 15,
                 outcome: AttemptOutcome::Error,
@@ -1228,4 +1228,267 @@ fn output_pixels_are_delivered_at_the_size_of_the_window() {
         assert_eq!(data["screenshot_height"], size.1);
         assert_eq!(os.frame().unwrap(), scale);
     }
+}
+
+#[test]
+fn shoot_records_in_flight_backend_or_fallback_on_outer_timeout_and_panic() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let make_read = || {
+        let mut read = WindowRead::parse(
+            &json!({"pid": 4, "window_id": 9, "session": SESSION}),
+            &OsCapabilities::MACOS,
+            Fake::<MACOS>::WALK_LIMITS,
+        )
+        .unwrap();
+        read.capture_timeout = Duration::from_millis(20);
+        read
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+
+    // Case 1: first backend (`shared_display`) starts and hangs past the outer
+    // timeout before recording any completed attempt.
+    let (tx1, rx1) = mpsc::channel::<()>();
+    let rx1 = Mutex::new(rx1);
+    let seen1 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                let _stage = recorder.begin("shared_display");
+                let _ = rx1.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot1, _) = runtime
+        .block_on(shoot(&seen1, &make_read()))
+        .expect("captured");
+    let _ = tx1.send(());
+    assert_eq!(shot1.attempts.len(), 1);
+    assert_eq!(shot1.attempts[0].backend, "shared_display");
+    assert_eq!(shot1.attempts[0].outcome, AttemptOutcome::Timeout);
+    assert!(!shot1.attempts[0].retake);
+    assert!(shot1.attempts[0]
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("in flight")));
+
+    // Case 2: first backend finishes cleanly, second backend is still in flight
+    // when the outer timeout fires (no duplicate of the first attempt).
+    let (tx2, rx2) = mpsc::channel::<()>();
+    let rx2 = Mutex::new(rx2);
+    let seen2 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                let first = recorder.begin("shared_display");
+                recorder.record(ShotAttempt {
+                    backend: "shared_display",
+                    ms: 3,
+                    outcome: AttemptOutcome::Skipped,
+                    retake: false,
+                    detail: Some("occluded: layer 0".to_owned()),
+                });
+                drop(first);
+                let _second = recorder.begin("screencapturekit");
+                let _ = rx2.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot2, _) = runtime
+        .block_on(shoot(&seen2, &make_read()))
+        .expect("captured");
+    let _ = tx2.send(());
+    assert_eq!(shot2.attempts.len(), 2);
+    assert_eq!(shot2.attempts[0].backend, "shared_display");
+    assert_eq!(shot2.attempts[0].outcome, AttemptOutcome::Skipped);
+    assert_eq!(shot2.attempts[1].backend, "screencapturekit");
+    assert_eq!(shot2.attempts[1].outcome, AttemptOutcome::Timeout);
+    assert!(!shot2.attempts[1].retake);
+
+    // Case 3: default adapter hangs before emitting any `begin` or `record`
+    // call — outer timeout still emits a non-empty fallback attempt.
+    let (tx3, rx3) = mpsc::channel::<()>();
+    let rx3 = Mutex::new(rx3);
+    let seen3 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |_| {
+                let _ = rx3.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot3, _) = runtime
+        .block_on(shoot(&seen3, &make_read()))
+        .expect("captured");
+    let _ = tx3.send(());
+    assert_eq!(shot3.attempts.len(), 1);
+    assert_eq!(shot3.attempts[0].backend, "capture");
+    assert_eq!(shot3.attempts[0].outcome, AttemptOutcome::Timeout);
+    assert!(!shot3.attempts[0].retake);
+
+    // Case 4: retake hangs inside an in-flight backend after FRAME_MISMATCH.
+    let (tx4, rx4) = mpsc::channel::<()>();
+    let rx4 = Mutex::new(rx4);
+    let calls = AtomicUsize::new(0);
+    let seen4 = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let first = ShotAttempt {
+                        backend: "shared_display",
+                        ms: 2,
+                        outcome: AttemptOutcome::Ok,
+                        retake: false,
+                        detail: None,
+                    };
+                    recorder.record(first.clone());
+                    return ShotRead {
+                        shot: Ok(WindowShot {
+                            extent: Extent::At(Frame::Points([0., 0., 5., 4.])),
+                            ..image()
+                        }),
+                        attempts: vec![first],
+                    };
+                }
+                let _retake_stage = recorder.begin("screencapturekit");
+                let _ = rx4.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                failed().into()
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot4, _) = runtime
+        .block_on(shoot(&seen4, &make_read()))
+        .expect("captured");
+    let _ = tx4.send(());
+    assert_eq!(shot4.attempts.len(), 2);
+    assert_eq!(shot4.attempts[0].backend, "shared_display");
+    assert!(!shot4.attempts[0].retake);
+    assert_eq!(shot4.attempts[1].backend, "screencapturekit");
+    assert!(shot4.attempts[1].retake);
+    assert_eq!(shot4.attempts[1].outcome, AttemptOutcome::Timeout);
+
+    // Case 5: unstarted recorder (worker never acquired a slot) reports
+    // `capture_queue`, and panic while in flight preserves the panicking stage.
+    let unstarted = ShotRecorder::new();
+    let queued =
+        unstarted.snapshot_on_timeout(Duration::from_millis(5_250), Duration::from_secs(5));
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].backend, "capture_queue");
+    assert_eq!(queued[0].outcome, AttemptOutcome::Timeout);
+    assert!(queued[0]
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("did not start")));
+
+    let seen_panic = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                let _stage = recorder.begin("shared_display");
+                panic!("boom in capture stage");
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+    let (shot_panic, _) = runtime
+        .block_on(shoot(&seen_panic, &make_read()))
+        .expect("captured");
+    assert!(shot_panic.shot.is_err());
+    assert_eq!(shot_panic.attempts.len(), 1);
+    assert_eq!(shot_panic.attempts[0].backend, "shared_display");
+    assert_eq!(shot_panic.attempts[0].outcome, AttemptOutcome::Error);
+
+    // Case 6: retake pass entered without calling `begin` or `record` emits a
+    // `retake: true` fallback entry alongside the first pass's attempt.
+    let retake_only = ShotRecorder::new();
+    retake_only.enter_pass(false);
+    retake_only.record(ShotAttempt {
+        backend: "shared_display",
+        ms: 2,
+        outcome: AttemptOutcome::Ok,
+        retake: false,
+        detail: None,
+    });
+    retake_only.enter_pass(true);
+    let snap =
+        retake_only.snapshot_on_timeout(Duration::from_millis(5_250), Duration::from_secs(5));
+    assert_eq!(snap.len(), 2);
+    assert!(!snap[0].retake);
+    assert_eq!(snap[1].backend, "capture");
+    assert_eq!(snap[1].outcome, AttemptOutcome::Timeout);
+    assert!(snap[1].retake);
+
+    runtime.shutdown_background();
+}
+
+#[test]
+fn shoot_records_retake_error_marker_when_retake_panics_before_begin_or_record() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut read = WindowRead::parse(
+        &json!({"pid": 4, "window_id": 9, "session": SESSION}),
+        &OsCapabilities::MACOS,
+        Fake::<MACOS>::WALK_LIMITS,
+    )
+    .unwrap();
+    read.capture_timeout = Duration::from_secs(1);
+
+    let calls = AtomicUsize::new(0);
+    let seen = Seen {
+        target: WINDOW,
+        os: Fake::<MACOS>::on(Desktop {
+            capture_recording: Some(Arc::new(move |recorder| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let first = ShotAttempt {
+                        backend: "shared_display",
+                        ms: 2,
+                        outcome: AttemptOutcome::Ok,
+                        retake: false,
+                        detail: None,
+                    };
+                    recorder.record(first.clone());
+                    return ShotRead {
+                        shot: Ok(WindowShot {
+                            extent: Extent::At(Frame::Points([0., 0., 5., 4.])),
+                            ..image()
+                        }),
+                        attempts: vec![first],
+                    };
+                }
+                panic!("boom before retake begin or record");
+            })),
+            ..Desktop::default()
+        }),
+        window: Arc::new(WINDOW),
+    };
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (shot, _) = runtime.block_on(shoot(&seen, &read)).expect("captured");
+    runtime.shutdown_background();
+
+    assert!(shot.shot.is_err());
+    assert_eq!(shot.attempts.len(), 2);
+    assert_eq!(shot.attempts[0].backend, "shared_display");
+    assert_eq!(shot.attempts[0].outcome, AttemptOutcome::Ok);
+    assert!(!shot.attempts[0].retake);
+    assert_eq!(shot.attempts[1].backend, "capture");
+    assert_eq!(shot.attempts[1].outcome, AttemptOutcome::Error);
+    assert!(shot.attempts[1].retake);
+    assert!(shot.attempts[1].detail.is_some());
 }

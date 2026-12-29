@@ -27,7 +27,7 @@ use cua_driver_core::{
     accessibility::Frame,
     background_input::{BackgroundAction, BackgroundTargetFacts},
     os::{
-        NativeFacts, RawTree, Refusal, RefusalCode, Renderer, ShotAttempt, ShotRead, ShotRequest,
+        NativeFacts, RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRecorder, ShotRequest,
         TreeCount, TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowId, WindowTarget,
     },
     walk_defaults::WalkLimits,
@@ -186,18 +186,18 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
 }
 
 pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
-    capture_recording(window, request, &mut |_| {})
+    capture_recording(window, request, &ShotRecorder::noop())
 }
 
 pub(crate) fn capture_recording(
     window: &Window,
     request: ShotRequest,
-    record: &mut dyn FnMut(ShotAttempt),
+    recorder: &ShotRecorder,
 ) -> ShotRead {
     *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let off_space = window.on_current_space == Some(false);
     let (read, verified) =
-        crate::capture::window_with_description(&window.seen, off_space, request, record);
+        crate::capture::window_with_description(&window.seen, off_space, request, recorder);
     if read.shot.is_ok() {
         *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = verified;
     }

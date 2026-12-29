@@ -15,7 +15,10 @@ use crate::{
 };
 use cua_driver_contract::{AgentOverlayCapture, WindowObservation};
 use serde::Serialize;
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 type BackgroundProbe<W> = fn(&W, Instant) -> Option<(BackgroundTargetFacts, BackgroundAction)>;
 
@@ -301,6 +304,247 @@ pub enum AttemptOutcome {
     /// or exhausting the capture deadline (unlike [`Self::SkippedBudget`]).
     Skipped,
     SkippedBudget,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveStage {
+    backend: &'static str,
+    started: Instant,
+    retake: bool,
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct ShotLog {
+    entered: bool,
+    retake: bool,
+    pass_started: Option<Instant>,
+    next_seq: u64,
+    active: Option<ActiveStage>,
+    attempts: Vec<ShotAttempt>,
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Incremental log of completed [`ShotAttempt`]s and the currently executing
+/// capture stage.
+///
+/// Shared between the outer timeout wrapper and
+/// [`super::Os::capture_window_recording`] so both completed attempts and
+/// whichever stage is still in flight remain visible when the outer wait
+/// expires.
+#[derive(Clone, Debug)]
+pub struct ShotRecorder {
+    state: Option<Arc<Mutex<ShotLog>>>,
+}
+
+impl Default for ShotRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII guard marking a capture stage as active on a [`ShotRecorder`].
+///
+/// Normal drop clears the stage unless [`ShotRecorder::record`] already
+/// replaced it or a newer stage began. Dropping during an unwind preserves the
+/// stage so a task-failure snapshot still identifies what panicked.
+pub struct ActiveShot<'a> {
+    recorder: &'a ShotRecorder,
+    seq: u64,
+}
+
+impl Drop for ActiveShot<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(state) = &self.recorder.state else {
+            return;
+        };
+        let mut log = state.lock().unwrap_or_else(|e| e.into_inner());
+        if log.active.is_some_and(|active| active.seq == self.seq) {
+            log.active = None;
+        }
+    }
+}
+
+impl ShotRecorder {
+    /// Create an active recorder backed by shared in-memory state.
+    pub fn new() -> Self {
+        Self {
+            state: Some(Arc::new(Mutex::new(ShotLog::default()))),
+        }
+    }
+
+    /// Create a no-op recorder that discards all events without allocating.
+    pub const fn noop() -> Self {
+        Self { state: None }
+    }
+
+    /// Mark the start of an initial (`retake = false`) or retry
+    /// (`retake = true`) capture pass inside the worker thread.
+    pub(crate) fn enter_pass(&self, retake: bool) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let mut log = state.lock().unwrap_or_else(|e| e.into_inner());
+        log.entered = true;
+        log.retake = retake;
+        log.pass_started = Some(Instant::now());
+        log.active = None;
+    }
+
+    /// Mark `backend` as currently executing until [`Self::record`] records its
+    /// completion or the returned guard drops.
+    #[must_use]
+    pub fn begin(&self, backend: &'static str) -> ActiveShot<'_> {
+        let Some(state) = &self.state else {
+            return ActiveShot {
+                recorder: self,
+                seq: 0,
+            };
+        };
+        let mut log = state.lock().unwrap_or_else(|e| e.into_inner());
+        log.next_seq = log.next_seq.wrapping_add(1);
+        let seq = log.next_seq;
+        log.active = Some(ActiveStage {
+            backend,
+            started: Instant::now(),
+            retake: log.retake,
+            seq,
+        });
+        ActiveShot {
+            recorder: self,
+            seq,
+        }
+    }
+
+    /// Append a completed attempt and atomically clear the matching active
+    /// stage so concurrent timeout snapshots never see a gap or duplicate.
+    pub fn record(&self, mut attempt: ShotAttempt) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        let mut log = state.lock().unwrap_or_else(|e| e.into_inner());
+        if log.retake {
+            attempt.retake = true;
+        }
+        if log.active.is_some_and(|active| {
+            active.backend == attempt.backend && active.retake == attempt.retake
+        }) {
+            log.active = None;
+        }
+        log.attempts.push(attempt);
+    }
+
+    /// Name of the stage currently marked in flight, if any.
+    pub fn active_backend(&self) -> Option<&'static str> {
+        let state = self.state.as_ref()?;
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .map(|active| active.backend)
+    }
+
+    /// Return a copy of all attempts recorded so far.
+    pub fn attempts(&self) -> Vec<ShotAttempt> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attempts
+            .clone()
+    }
+
+    /// Snapshot recorded attempts when the outer capture timeout expires,
+    /// appending the in-flight stage (or a fallback marker when the current
+    /// pass has no recorded attempt yet) so `capture_attempts` is never empty.
+    pub(crate) fn snapshot_on_timeout(
+        &self,
+        elapsed: Duration,
+        limit: Duration,
+    ) -> Vec<ShotAttempt> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        let log = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = log.attempts.clone();
+        let limit_ms = limit.as_millis();
+        if let Some(active) = log.active {
+            out.push(ShotAttempt {
+                backend: active.backend,
+                ms: duration_ms(active.started.elapsed()),
+                outcome: AttemptOutcome::Timeout,
+                retake: active.retake,
+                detail: Some(format!(
+                    "in flight when outer capture timeout elapsed after {limit_ms} ms"
+                )),
+            });
+        } else if !out.iter().any(|attempt| attempt.retake == log.retake) {
+            let (backend, ms, detail) = if log.entered {
+                (
+                    "capture",
+                    duration_ms(log.pass_started.map_or(elapsed, |s| s.elapsed())),
+                    format!("in flight when outer capture timeout elapsed after {limit_ms} ms"),
+                )
+            } else {
+                (
+                    "capture_queue",
+                    duration_ms(elapsed),
+                    format!(
+                        "capture worker did not start before outer timeout elapsed after {limit_ms} ms"
+                    ),
+                )
+            };
+            out.push(ShotAttempt {
+                backend,
+                ms,
+                outcome: AttemptOutcome::Timeout,
+                retake: log.retake,
+                detail: Some(detail),
+            });
+        }
+        out
+    }
+
+    /// Snapshot recorded attempts when the capture task ends unexpectedly,
+    /// appending the in-flight stage (or a fallback marker when the current
+    /// pass has no recorded attempt yet) so a failed pass is never hidden.
+    pub(crate) fn snapshot_on_error(&self, elapsed: Duration, detail: &str) -> Vec<ShotAttempt> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        let log = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = log.attempts.clone();
+        if let Some(active) = log.active {
+            out.push(ShotAttempt {
+                backend: active.backend,
+                ms: duration_ms(active.started.elapsed()),
+                outcome: AttemptOutcome::Error,
+                retake: active.retake,
+                detail: Some(format!("in flight when capture task failed: {detail}")),
+            });
+        } else if !out.iter().any(|attempt| attempt.retake == log.retake) {
+            out.push(ShotAttempt {
+                backend: if log.entered {
+                    "capture"
+                } else {
+                    "capture_queue"
+                },
+                ms: duration_ms(log.pass_started.map_or(elapsed, |s| s.elapsed())),
+                outcome: AttemptOutcome::Error,
+                retake: log.retake,
+                detail: Some(detail.to_owned()),
+            });
+        }
+        out
+    }
 }
 
 /// What the window system says of a window beside its tree and its pixels.

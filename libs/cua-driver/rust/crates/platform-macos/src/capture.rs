@@ -59,7 +59,7 @@ use cua_driver_core::{
     observations::{screenshot_size, WindowGeometry},
     os::{
         backing_scale, AttemptOutcome, Extent, RawCapture, Refusal, RefusalCode, ShotAttempt,
-        ShotRead, ShotRequest, WindowShot,
+        ShotRead, ShotRecorder, ShotRequest, WindowShot,
     },
     single_flight::{Refusal as Turned, SingleFlight, Unanswered},
     tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT,
@@ -188,7 +188,14 @@ fn route<T>(
     now: impl Fn() -> Instant,
     ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
 ) -> (Option<T>, Vec<ShotAttempt>) {
-    route_recording(off_space, tool_off, deadline, now, ask, |_| {})
+    route_recording(
+        off_space,
+        tool_off,
+        deadline,
+        now,
+        ask,
+        &ShotRecorder::noop(),
+    )
 }
 
 fn route_recording<T>(
@@ -197,7 +204,7 @@ fn route_recording<T>(
     deadline: Instant,
     now: impl Fn() -> Instant,
     mut ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
-    mut on_attempt: impl FnMut(&ShotAttempt),
+    recorder: &ShotRecorder,
 ) -> (Option<T>, Vec<ShotAttempt>) {
     use ShotBackend::{Screencapture, Screencapturekit, Skylight};
     /// A subprocess needs this much, unless nothing comes after it.
@@ -218,6 +225,7 @@ fn route_recording<T>(
             .iter()
             .all(|next| *next == Screencapture && tool_off);
         let skip = |detail: &str| Err(Miss::new(AttemptOutcome::SkippedBudget, detail));
+        let mut active = None;
         let answer = if left.is_zero() {
             skip("capture deadline expired")
         } else if backend == Screencapture && tool_off {
@@ -236,6 +244,7 @@ fn route_recording<T>(
                 Screencapture => left - SKYLIGHT_NEEDS.min(left * 2 / 3),
                 _ => left * 7 / 10,
             };
+            active = Some(recorder.begin(backend.name()));
             ask(backend, started + share)
         };
         let (image, outcome, detail) = match answer {
@@ -253,7 +262,8 @@ fn route_recording<T>(
             retake: false,
             detail,
         };
-        on_attempt(&attempt);
+        recorder.record(attempt.clone());
+        drop(active);
         attempts.push(attempt);
         if image.is_some() {
             return (image, attempts);
@@ -264,8 +274,20 @@ fn route_recording<T>(
 
 /// Why no backend had an image.
 fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duration) -> Refusal {
-    use AttemptOutcome::{SkippedBudget, Timeout};
-    let late = |attempt: &ShotAttempt| matches!(attempt.outcome, Timeout | SkippedBudget);
+    use AttemptOutcome::{Disabled, SkippedBudget, Timeout};
+    // `shared_display` runs under an opportunistic sub-deadline while at least
+    // half of the capture budget remains for native fallback, so its own
+    // `SkippedBudget` counts as `timed_out` only when no native backend ran or
+    // when a native backend itself returned `Timeout` or `SkippedBudget`.
+    let is_native = |attempt: &ShotAttempt| attempt.backend != shared_display::BACKEND_NAME;
+    let native_ran = attempts
+        .iter()
+        .any(|attempt| is_native(attempt) && attempt.outcome != Disabled);
+    let late = |attempt: &ShotAttempt| match attempt.outcome {
+        Timeout => true,
+        SkippedBudget => is_native(attempt) || !native_ran,
+        _ => false,
+    };
     if attempts.iter().any(late) {
         let detail = format!("the capture took over {} ms", took.as_millis());
         return no_image(detail).reason("timed_out");
@@ -297,15 +319,16 @@ fn has_verified_pixels(image: &CapturedImage) -> bool {
 /// by WindowServer so callers can reuse it without issuing another
 /// `describe_window` IPC. An image without a confirmed rectangle is no use.
 ///
-/// Each completed [`ShotAttempt`] is also passed to `record` immediately so
-/// diagnostics survive if the caller's outer wait expires before capture ends.
+/// In-flight stages and each completed [`ShotAttempt`] are reported into
+/// `recorder` immediately so diagnostics survive if the caller's outer wait
+/// expires before capture ends.
 pub(crate) fn window_with_description(
     seen: &WindowDescription,
     off_space: bool,
     request: ShotRequest,
-    record: &mut dyn FnMut(ShotAttempt),
+    recorder: &ShotRecorder,
 ) -> (ShotRead, Option<WindowDescription>) {
-    capture_window(seen, off_space, request, true, record)
+    capture_window(seen, off_space, request, true, recorder)
 }
 
 fn capture_window(
@@ -313,36 +336,40 @@ fn capture_window(
     off_space: bool,
     request: ShotRequest,
     warm_parent: bool,
-    record: &mut dyn FnMut(ShotAttempt),
+    recorder: &ShotRecorder,
 ) -> (ShotRead, Option<WindowDescription>) {
     let ShotRequest { cap, deadline, .. } = request;
     let started = Instant::now();
     let left = deadline.saturating_duration_since(started);
-    if let Some(reason) = capture_consent::capture_blocked_reason_within(left) {
-        let unread = reason.starts_with(capture_consent::CONSENT_UNREADABLE_CODE);
-        let attempt = ShotAttempt {
-            backend: "consent",
-            ms: started.elapsed().as_millis() as u64,
-            outcome: if unread {
-                AttemptOutcome::Timeout
-            } else {
-                AttemptOutcome::Error
-            },
-            retake: false,
-            detail: Some(reason.clone()),
-        };
-        record(attempt.clone());
-        return (
-            ShotRead {
-                shot: Err(no_image(reason)),
-                attempts: vec![attempt],
-            },
-            None,
-        );
+    {
+        let _consent = recorder.begin("consent");
+        if let Some(reason) = capture_consent::capture_blocked_reason_within(left) {
+            let unread = reason.starts_with(capture_consent::CONSENT_UNREADABLE_CODE);
+            let attempt = ShotAttempt {
+                backend: "consent",
+                ms: started.elapsed().as_millis() as u64,
+                outcome: if unread {
+                    AttemptOutcome::Timeout
+                } else {
+                    AttemptOutcome::Error
+                },
+                retake: false,
+                detail: Some(reason.clone()),
+            };
+            recorder.record(attempt.clone());
+            return (
+                ShotRead {
+                    shot: Err(no_image(reason)),
+                    attempts: vec![attempt],
+                },
+                None,
+            );
+        }
     }
     let mut shared_display_skip = None;
     if let Some((root, path)) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
         let attempt_started = Instant::now();
+        let _stage = recorder.begin(shared_display::BACKEND_NAME);
         let elapsed_ms =
             || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match shared_display::try_crop_window(seen, off_space, &root, &path, deadline) {
@@ -358,7 +385,7 @@ fn capture_window(
                     retake: false,
                     detail: None,
                 };
-                record(attempt.clone());
+                recorder.record(attempt.clone());
                 let b = now.bounds.clone();
                 return (
                     ShotRead {
@@ -375,7 +402,7 @@ fn capture_window(
             }
             Err(reason) => {
                 let skip = shared_display::skip_attempt(reason, elapsed_ms());
-                record(skip.clone());
+                recorder.record(skip.clone());
                 shared_display_skip = Some(skip);
             }
         }
@@ -418,7 +445,7 @@ fn capture_window(
         deadline,
         Instant::now,
         ask,
-        |attempt| record(attempt.clone()),
+        recorder,
     );
     if let Some(skip) = shared_display_skip {
         attempts.insert(0, skip);
@@ -429,10 +456,14 @@ fn capture_window(
         taken,
         attempts,
         || started.elapsed(),
-        || describe_window_bounded(id, deadline),
+        || {
+            let _stage = recorder.begin("window_describe");
+            describe_window_bounded(id, deadline)
+        },
     );
     if warm_parent {
         if let (Ok(shot), Some(now)) = (&read.shot, &verified) {
+            let _stage = recorder.begin("parent_prewarm");
             parent::prewarm_if_eligible(
                 now,
                 seen.layer,
@@ -586,7 +617,7 @@ pub(crate) fn native_image_within(
         deadline: effective_deadline,
         image_only: true,
     };
-    let result = capture_window(seen, off_space, request, false, &mut |_| {})
+    let result = capture_window(seen, off_space, request, false, &ShotRecorder::noop())
         .0
         .shot
         .map(|shot| shot.pixels.image);

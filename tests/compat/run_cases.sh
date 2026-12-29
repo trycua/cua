@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option $1"; exit 2 ;;
   esac; shift
 done
+python3 "$HERE/select_cases.py" ${EXTRA[@]+"${EXTRA[@]}"}
 PINNED="$(cat "$HERE/PINNED")"
 read -r -a PY <<<"${PY_SDKS:-$PINNED latest}"
 read -r -a TS <<<"${TS_SDKS:-$PINNED latest}"

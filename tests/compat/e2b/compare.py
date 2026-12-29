@@ -57,7 +57,8 @@ def walk(expected, actual, path, rules, diffs):
             else:
                 walk(expected[i], actual[i], sub, rules, diffs)
         return
-    if expected != actual:
+    # In Python True == 1; in the recorded JSON they are different answers.
+    if expected != actual or isinstance(expected, bool) != isinstance(actual, bool):
         diffs.append(f"{path}: {json.dumps(actual)[:160]} != expected {json.dumps(expected)[:160]}")
 
 

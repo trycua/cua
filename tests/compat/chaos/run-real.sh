@@ -25,14 +25,22 @@ echo "$PORT" >"$CHAOS_ROOT/gateway.port"
 
 export PY=${CHAOS_PYTHON:-$CHAOS_ROOT/venv/bin/python}
 [ -n "${CHAOS_PYTHON:-}" ] || [ -x "$CHAOS_ROOT/venv/bin/python" ] || python3 -m venv "$CHAOS_ROOT/venv"
-case "$provider" in e2b) pkg=e2b;; daytona) pkg=daytona;; modal) pkg="modal==$(cat "$here/../modal/PINNED" 2>/dev/null || echo 1.6.2)";; *) echo "no driver for $provider" >&2; exit 2;; esac
+case "$provider" in e2b|daytona|modal) ;; *) echo "no driver for $provider" >&2; exit 2;; esac
+# The version the drivers are written for: a newer SDK fails every operation, which reads as data.
+pkg="$provider==$(cat "$here/../$provider/PINNED")"
 [ -n "${CHAOS_PYTHON:-}" ] || "$CHAOS_ROOT/venv/bin/pip" install -q "$pkg" >/dev/null
+
+. "$here/pidfile.sh"
+# The serve arguments, quoted for the generated gateway.start.
+serve_q=""
+[ ${#serve[@]} -eq 0 ] || serve_q=$(printf '%q ' "${serve[@]}")
 
 cat >"$CHAOS_ROOT/daemon.start" <<S
 # Idempotent: a second start while it runs is a no-op (never a second daemon).
-if [ -s "$CHAOS_ROOT/daemon.pid" ] && kill -0 "\$(cat "$CHAOS_ROOT/daemon.pid")" 2>/dev/null; then exit 0; fi
+. "$here/pidfile.sh"
+if recorded_pid "$CHAOS_ROOT/daemon.pid" >/dev/null; then exit 0; fi
 nohup "$CUA" daemon start --foreground >>"$CHAOS_ROOT/daemon.log" 2>&1 &
-echo \$! >"$CHAOS_ROOT/daemon.pid"
+record_pid "$CHAOS_ROOT/daemon.pid" \$!
 for i in \$(seq 100); do timeout 3 "$CUA" daemon status >/dev/null 2>&1 && exit 0; sleep 0.3; done
 exit 1
 S
@@ -41,9 +49,10 @@ if [ -n "${CHAOS_NO_GATEWAY:-}" ]; then
   echo "exit 0" >"$CHAOS_ROOT/gateway.start"
 else
 cat >"$CHAOS_ROOT/gateway.start" <<S
-if [ -s "$CHAOS_ROOT/gateway.pid" ] && kill -0 "\$(cat "$CHAOS_ROOT/gateway.pid")" 2>/dev/null; then exit 0; fi
-nohup "$CUA" compat serve --provider $provider --listen 127.0.0.1:$PORT --host-port $((PORT+1)) ${serve[*]} >>"$CHAOS_ROOT/gateway.log" 2>&1 &
-echo \$! >"$CHAOS_ROOT/gateway.pid"
+. "$here/pidfile.sh"
+if recorded_pid "$CHAOS_ROOT/gateway.pid" >/dev/null; then exit 0; fi
+nohup "$CUA" compat serve --provider $provider --listen 127.0.0.1:$PORT --host-port $((PORT+1)) $serve_q>>"$CHAOS_ROOT/gateway.log" 2>&1 &
+record_pid "$CHAOS_ROOT/gateway.pid" \$!
 # No readiness probe: during a partition it would be dropped too. Clients retry.
 sleep 1
 S
@@ -68,15 +77,19 @@ bash "$CHAOS_ROOT/space.exec" 'for p in /proc/[0-9]*; do case "\$(tr "\\0" " " <
 S
 bash "$CHAOS_ROOT/daemon.start"
 bash "$CHAOS_ROOT/gateway.start"
-trap 'for f in gateway daemon; do p=$(cat "$CHAOS_ROOT/$f.pid" 2>/dev/null); case "$p" in ""|*[!0-9]*|0|1) ;; *) kill -KILL "$p" 2>/dev/null || true;; esac; done; "$CUA" daemon stop >/dev/null 2>&1 || true' EXIT
+trap 'for f in gateway daemon; do if p=$(recorded_pid "$CHAOS_ROOT/$f.pid"); then kill -KILL "$p" 2>/dev/null || true; fi; done; "$CUA" daemon stop >/dev/null 2>&1 || true' EXIT
 
 # Extra setup (a host to register, a warm image), run with the isolated CUA_HOME.
 [ -z "${CHAOS_PRE:-}" ] || bash -c "$CHAOS_PRE"
 # Pull the image once so the first seeds do not time out on a cold cache.
-"$CUA" sandbox create linux --name chaos-prewarm "${serve[@]}" >/dev/null 2>&1 && "$CUA" sandbox rm -f chaos-prewarm >/dev/null 2>&1 || true
+"$CUA" sandbox create linux --name chaos-prewarm ${serve[@]+"${serve[@]}"} >/dev/null 2>&1 && "$CUA" sandbox rm -f chaos-prewarm >/dev/null 2>&1 || true
 
 # The client's environment (key, API URL, domain, CA bundle).
-[ -n "${CHAOS_NO_GATEWAY:-}" ] || eval "$("$CUA" compat env --provider "$provider" --listen 127.0.0.1:$PORT --host-port $((PORT+1)))"
+if [ -z "${CHAOS_NO_GATEWAY:-}" ]; then
+  # A plain assignment, so a failure stops the run instead of leaving the caller's own settings.
+  gw_env="$("$CUA" compat env --provider "$provider" --listen 127.0.0.1:$PORT --host-port $((PORT+1)))"
+  eval "$gw_env"
+fi
 export PATH=$CHAOS_ROOT/venv/bin:$PATH
 # With the client environment: warm what the first create builds (a Modal image, an E2B template).
 [ -z "${CHAOS_WARM:-}" ] || bash -c "$CHAOS_WARM"

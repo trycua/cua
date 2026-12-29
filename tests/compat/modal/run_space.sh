@@ -19,31 +19,41 @@ OUT="${OUT:-$WORK}"
 mkdir -p "$OUT"
 read -r -a specs <<<"${SDKS:-modal==$(cat "$ROOT/PINNED") modal}"
 
+modal_names() { # list|checkpoints: names starting with modal-, one per line
+    "$CUA" sandbox "$1" --json 2>/dev/null | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+d=d if isinstance(d,list) else d.get("sandboxes",d.get("checkpoints",[]))
+print("\n".join(x["name"] for x in d if x.get("name","").startswith("modal-")))' 2>/dev/null
+}
+existed() { grep -qxF -- "$1" <<<"$2"; } # name, list
+listed=0
+if old_spaces="$(modal_names list)" && old_checkpoints="$(modal_names checkpoints)"; then listed=1; fi
+
 "$CUA" compat serve --provider modal "$@" >"$OUT/gateway.out" 2>"$OUT/gateway.log" &
 GW=$!
 cleanup() {
     kill "$GW" 2>/dev/null || true
     wait "$GW" 2>/dev/null || true
-    # Leftovers: every Space and checkpoint the gateway made.
-    for n in $("$CUA" sandbox list --json 2>/dev/null | python3 -c 'import json,sys
-try: d=json.load(sys.stdin)
-except Exception: d=[]
-items = d if isinstance(d,list) else d.get("sandboxes",[])
-print(" ".join(x.get("name","") for x in items if x.get("name","").startswith("modal-")))'); do
-        "$CUA" sandbox delete -f "$n" >/dev/null 2>&1 || true
+    # Leftovers: every Space and checkpoint the gateway made, never one that
+    # was here before the run.
+    if [ "$listed" != 1 ]; then
+        echo "cleanup: the Spaces from before the run are unknown, so none is deleted; see: $CUA sandbox list" >&2
+        return
+    fi
+    for n in $(modal_names list); do
+        existed "$n" "$old_spaces" || "$CUA" sandbox delete -f "$n" >/dev/null 2>&1 || true
     done
-    for c in $("$CUA" sandbox checkpoints --json 2>/dev/null | python3 -c 'import json,sys
-try: d=json.load(sys.stdin)
-except Exception: d=[]
-d = d if isinstance(d,list) else d.get("checkpoints",[])
-print(" ".join(x["name"] for x in d if x["name"].startswith("modal-")))'); do
-        "$CUA" sandbox checkpoints rm "$c" >/dev/null 2>&1 || true
+    for c in $(modal_names checkpoints); do
+        existed "$c" "$old_checkpoints" || "$CUA" sandbox checkpoints rm "$c" >/dev/null 2>&1 || true
     done
 }
 trap cleanup EXIT
 for _ in $(seq 3000); do grep -q "Clients export" "$OUT/gateway.out" 2>/dev/null && break; sleep 0.2; done
 grep -q "Clients export" "$OUT/gateway.out" || { cat "$OUT/gateway.log"; exit 1; }
-eval "$("$CUA" compat env --provider modal)"
+# A plain assignment, so a failure stops the run: `eval "$(...)"` hides it, and the
+# SDK would then use the caller's own provider settings.
+gw_env="$("$CUA" compat env --provider modal)"
+eval "$gw_env"
 
 status=0
 for spec in "${specs[@]}"; do

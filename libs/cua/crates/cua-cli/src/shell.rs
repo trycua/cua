@@ -81,8 +81,16 @@ pub async fn exec_with(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     let o = env.run(with_opts(command_of(argv), opts)).await?;
-    out.write_all(&o.stdout).ok();
-    std::io::stderr().write_all(&o.stderr).ok();
+    // The command is over: a reader that left early does not change its status.
+    // Both streams are written, even when the first one cannot be.
+    for written in [
+        write_through(out, &o.stdout),
+        write_through(&mut std::io::stderr(), &o.stderr),
+    ] {
+        if let Err(e) = written {
+            output_failed(e)?;
+        }
+    }
     if let Some((code, why)) = failure(&o.exit) {
         eprintln!("cua: {why}");
         return Ok(code);
@@ -171,6 +179,25 @@ pub fn os_signals() -> SignalRx {
     #[cfg(not(unix))]
     drop(tx);
     rx
+}
+
+/// Writes `data` and flushes it.
+pub(crate) fn write_through(w: &mut dyn Write, data: &[u8]) -> std::io::Result<()> {
+    w.write_all(data)?;
+    w.flush()
+}
+
+/// How a command ends whose output could not be written here. A reader that
+/// went away (`| head`) is the quiet end a shell command has (128 + SIGPIPE);
+/// anything else (a full disk) is an error: what was saved is not all of it.
+pub(crate) fn output_failed(e: std::io::Error) -> Result<i32, CuaError> {
+    const SIGPIPE: i32 = 13;
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        return Ok(128 + SIGPIPE);
+    }
+    Err(CuaError::Internal(format!(
+        "the command's output could not be written, so it is incomplete: {e}"
+    )))
 }
 
 /// Shell exit status for a process ended by a signal: 128 + its number.
@@ -262,7 +289,8 @@ where
 /// signal ended it). There is no time limit unless `opts.timeout_ms` is set.
 /// Signals received on `signals` are forwarded to the guest process group, and the
 /// guest process is killed when this client's connection ends (so a host
-/// that dies, even by SIGKILL, leaves nothing running).
+/// that dies, even by SIGKILL, leaves nothing running). When `out` or `err`
+/// cannot be written the guest process is killed ([`output_failed`]).
 pub async fn stream<R>(
     env: &SpacesdClient,
     argv: &[String],
@@ -312,15 +340,14 @@ where
                     (None, None) => 1,
                 });
             }
-            match ev.kind {
-                cua_sdk::ProcessEventKind::Stderr => {
-                    let _ = err.write_all(&ev.data);
-                    let _ = err.flush();
-                }
-                _ => {
-                    let _ = out.write_all(&ev.data);
-                    let _ = out.flush();
-                }
+            let written = match ev.kind {
+                cua_sdk::ProcessEventKind::Stderr => write_through(err, &ev.data),
+                _ => write_through(out, &ev.data),
+            };
+            if let Err(e) = written {
+                // Nobody gets the rest, so the command does not go on.
+                let _ = p.signal("kill".into(), true).await;
+                return output_failed(e);
             }
         }
     }
@@ -639,6 +666,94 @@ mod tests {
         let (code, _, err) = run(&env, &["nope"], StreamOpts::default(), b"").await;
         assert_eq!(code, 127, "{err}");
         assert!(err.contains("executable not found"), "{err}");
+    }
+
+    /// Local output that fails: a full disk, or a pipe whose reader left.
+    struct Unwritable(std::io::ErrorKind);
+
+    impl Write for Unwritable {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `exec -i vm -- tar c / > backup.tar` on a full disk is not a backup,
+    /// and `exec -i vm -- yes | head` ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_whose_output_cannot_be_written_stops_and_says_so() {
+        use std::io::ErrorKind::{BrokenPipe, StorageFull};
+        use tokio::io::AsyncWriteExt;
+        for kind in [StorageFull, BrokenPipe] {
+            let fx = fixtures::start_env(Some("t"), None).await;
+            let env = client(&fx.url).await;
+            // The command would go on for ever: its stdin stays open.
+            let (mut input, held) = tokio::io::duplex(64);
+            input.write_all(b"data").await.unwrap();
+            let cat = argv(&["cat"]);
+            let (mut out, mut err) = (Unwritable(kind), Vec::new());
+            let opts = StreamOpts::default();
+            let run = stream(&env, &cat, opts, held, no_signals(), &mut out, &mut err);
+            let ended = tokio::time::timeout(Duration::from_secs(10), run).await;
+            let ended = ended.expect("the command is stopped");
+            if kind == BrokenPipe {
+                assert_eq!(ended.unwrap(), 128 + 13);
+            } else {
+                let e = ended.unwrap_err().to_string();
+                assert!(e.contains("incomplete"), "{e}");
+            }
+            let signals = fx.mock.state.signals();
+            assert_eq!(signals.len(), 1);
+            assert_eq!(signals[0].1, cua_spacesd_client::pb::Signal::Kill as i32);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_whose_output_cannot_be_written_does_not_succeed() {
+        let fx = fixtures::start_env(Some("t"), None).await;
+        let env = client(&fx.url).await;
+        let mut full = Unwritable(std::io::ErrorKind::StorageFull);
+        let ended = exec(&env, &argv(&["echo", "hi"]), &mut full).await;
+        assert!(ended.is_err(), "{ended:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_that_cannot_be_written_is_not_a_success() {
+        use std::io::ErrorKind;
+        let fx = fixtures::start_env(Some("t"), None).await;
+        let env = client(&fx.url).await;
+        // Stdin that stays open, so only the lost output can end `cat`.
+        for (kind, want) in [
+            (ErrorKind::BrokenPipe, Some(141)),
+            (ErrorKind::StorageFull, None),
+        ] {
+            let (mut keep, held) = tokio::io::duplex(64);
+            tokio::io::AsyncWriteExt::write_all(&mut keep, b"data\n")
+                .await
+                .unwrap();
+            let r = tokio::time::timeout(
+                Duration::from_secs(10),
+                stream(
+                    &env,
+                    &argv(&["cat"]),
+                    StreamOpts::default(),
+                    held,
+                    no_signals(),
+                    &mut Unwritable(kind),
+                    &mut Vec::new(),
+                ),
+            )
+            .await
+            .expect("the command ends when its output cannot be written");
+            assert_eq!(r.ok(), want, "{kind:?}");
+        }
+        let echo = argv(&["echo", "hi"]);
+        let mut full = Unwritable(ErrorKind::StorageFull);
+        assert!(exec(&env, &echo, &mut full).await.is_err());
+        let mut gone = Unwritable(ErrorKind::BrokenPipe);
+        assert_eq!(exec(&env, &echo, &mut gone).await.unwrap(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

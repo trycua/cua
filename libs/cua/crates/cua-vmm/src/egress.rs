@@ -76,6 +76,25 @@ impl Domains {
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.deny.is_empty()
     }
+
+    /// Whether these rules let every name of `entry` (a rule by name)
+    /// through: no deny covers it, and an allow does or, with none,
+    /// `default_accept`.
+    pub fn allows(&self, entry: &str, default_accept: bool) -> bool {
+        let covered = |list: &[String]| list.iter().any(|p| covers_name(p, entry));
+        !covered(&self.deny) && (covered(&self.allow) || default_accept)
+    }
+}
+
+/// Whether the rule by name `pattern` matches every name `entry` does.
+/// `*.example.com` matches the names under `example.com`, not itself.
+fn covers_name(pattern: &str, entry: &str) -> bool {
+    let plain = |n: &str| n.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (pattern, entry) = (plain(pattern), plain(entry));
+    pattern == entry
+        || pattern
+            .strip_prefix('*')
+            .is_some_and(|under| entry.trim_start_matches("*.").ends_with(under))
 }
 
 /// Whether `entry` is a rule by name: `example.com` or `*.example.com`

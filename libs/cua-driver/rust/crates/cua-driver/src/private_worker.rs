@@ -129,7 +129,7 @@ async fn run_async(
             host_owns_permission_ux: true,
             host_bundle_id: Some(initialization.host_bundle_id.clone()),
             prepare_desktop_environment: true,
-            register_host_tools: None,
+            register_host_tools: Some(crate::check_update_tool::register_into),
             authorization_host: None,
             activity_observer: None,
         },

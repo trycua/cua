@@ -1398,14 +1398,10 @@ impl Server {
                 jtext(computer::window_json(&c.window(&s("window_id")).await?))
             }
             "computer_launch" => {
-                let args: Vec<String> = a["args"]
-                    .as_array()
-                    .map(|v| {
-                        v.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let args = match &a["args"] {
+                    Value::Null => vec![],
+                    args => strings(args, "args")?,
+                };
                 let pid = c.launch(&s("app"), args).await?;
                 jtext(json!({"success": true, "pid": pid}))
             }
@@ -1746,6 +1742,38 @@ impl Server {
     }
 }
 
+/// `v` as strings. Anything else in it is an error: leaving an item out would
+/// run another command than the one asked for.
+fn strings(v: &Value, what: &str) -> Result<Vec<String>, CuaError> {
+    v.as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|i| i.as_str().map(str::to_string))
+                .collect()
+        })
+        .ok_or_else(|| CuaError::InvalidArgument(format!("{what} must be an array of strings")))
+}
+
+/// The argv of a `space_run` call (a string is a shell line).
+fn run_argv(command: &Value) -> Result<Vec<String>, CuaError> {
+    let argv = match command {
+        Value::String(s) if !s.trim().is_empty() => sh_line(s),
+        Value::Null | Value::String(_) => vec![],
+        items => strings(items, "command")?,
+    };
+    if argv.is_empty() {
+        return Err(CuaError::InvalidArgument(
+            "command: the command to run".into(),
+        ));
+    }
+    Ok(argv)
+}
+
+fn sh_line(s: &str) -> Vec<String> {
+    vec!["sh".into(), "-c".into(), s.into()]
+}
+
 /// `env`, `services` and `command` of a `sandbox_create` call.
 #[allow(clippy::type_complexity)]
 fn workload(
@@ -1785,18 +1813,8 @@ fn workload(
     }
     let command = match a.get("command").filter(|v| !v.is_null()) {
         None => None,
-        Some(Value::Array(items)) => Some(
-            items
-                .iter()
-                .map(|i| {
-                    i.as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| bad("command items must be strings"))
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        Some(Value::String(s)) => Some(vec!["sh".into(), "-c".into(), s.clone()]),
-        Some(_) => return Err(bad("command must be an array of strings")),
+        Some(Value::String(s)) => Some(sh_line(s)),
+        Some(items) => Some(strings(items, "sandbox_create: command")?),
     };
     Ok((env, services, command.filter(|c| !c.is_empty())))
 }
@@ -2191,21 +2209,7 @@ async fn share_tool(name: &str, a: &Value) -> ToolResult {
 async fn runs_tool(name: &str, a: &Value) -> ToolResult {
     use crate::runs::{request, target_of};
     if name == "space_run" {
-        let argv: Vec<String> = match &a["command"] {
-            Value::Array(v) => v
-                .iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect(),
-            Value::String(s) if !s.trim().is_empty() => {
-                vec!["sh".into(), "-c".into(), s.clone()]
-            }
-            _ => vec![],
-        };
-        if argv.is_empty() {
-            return Err(CuaError::InvalidArgument(
-                "command: the command to run".into(),
-            ));
-        }
+        let argv = run_argv(&a["command"])?;
         let (target, on) = target_of(a["on"].as_str())?;
         let count = a["count"].as_u64().unwrap_or(1).clamp(1, 10_000);
         let cpus = a["cpus"].as_f64().unwrap_or(1.0);
@@ -2417,6 +2421,24 @@ mod tests {
             schema["properties"]["kind"]["enum"],
             json!(["auto", "container", "vm", "microvm"])
         );
+    }
+
+    #[test]
+    fn an_argument_that_is_not_a_string_is_never_dropped_from_a_command() {
+        assert_eq!(run_argv(&json!(["sleep", "5"])).unwrap(), ["sleep", "5"]);
+        assert_eq!(run_argv(&json!("a b")).unwrap(), ["sh", "-c", "a b"]);
+        for bad in [
+            json!(["rm", "-r", 7, "/work/out"]),
+            json!(["echo", null]),
+            json!({"argv": ["true"]}),
+            json!([]),
+            json!(" "),
+            json!(null),
+        ] {
+            assert!(run_argv(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(strings(&json!(["-n", "5"]), "args").unwrap(), ["-n", "5"]);
+        assert!(strings(&json!(["-n", 5]), "args").is_err());
     }
 
     /// `space_run` checks what it is given before asking the daemon, and

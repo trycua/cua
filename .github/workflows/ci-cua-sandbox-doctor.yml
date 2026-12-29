@@ -27,6 +27,9 @@ on:
       - ".github/actions/fetch-under-test/**"
       - ".github/actions/linux-rust-prep/**"
       - ".github/workflows/ci-cua-sandbox-doctor.yml"
+      # The overlay builds release binaries. Keep shared fixtures, but skip
+      # standalone Rust integration tests, which Cargo builds only for tests.
+      - "!libs/cua-driver/rust/crates/*/tests/*.rs"
       # Docs and the docs linter run in ci-cua-sandbox-action.yml only.
       - "!.github/actions/cua-sandbox/lint-docs-yaml.py"
       - "!**/*.md"
@@ -50,6 +53,7 @@ on:
       - ".github/actions/fetch-under-test/**"
       - ".github/actions/linux-rust-prep/**"
       - ".github/workflows/ci-cua-sandbox-doctor.yml"
+      - "!libs/cua-driver/rust/crates/*/tests/*.rs"
       # Docs and the docs linter run in ci-cua-sandbox-action.yml only.
       - "!.github/actions/cua-sandbox/lint-docs-yaml.py"
       - "!**/*.md"

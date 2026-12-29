@@ -14,6 +14,8 @@ on:
       - "docs/scripts/tests/test_sandbox_secret_example.py"
       - "docs/scripts/tests/test_docs_version_facts.py"
       - "docs/scripts/tests/test_openai_agents_example.py"
+      - "docs/scripts/tests/test_rss_budget.py"
+      - "docs/scripts/rss-budget.py"
       - "libs/python/cua-sandbox/**"
       - "libs/cua-driver/python/src/cua_driver/_native.py"
       - "libs/cua-driver/typescript/src/native/cua_driver_sdk.ts"
@@ -58,3 +60,4 @@ jobs:
           docs/scripts/tests/test_sandbox_secret_example.py
           docs/scripts/tests/test_docs_version_facts.py
           docs/scripts/tests/test_openai_agents_example.py
+          docs/scripts/tests/test_rss_budget.py

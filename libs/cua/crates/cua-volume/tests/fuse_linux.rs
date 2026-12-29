@@ -118,6 +118,15 @@ async fn the_drive_works_through_the_kernel() {
         std::fs::write(p.join("public/gone.txt"), b"x").unwrap();
         std::fs::remove_file(p.join("public/gone.txt")).unwrap();
         assert!(std::fs::create_dir(p.join("public/.cua-x")).is_err());
+        // Deleting a folder deletes what one read of it gave before the next
+        // read. The long names make this folder take several.
+        let many = p.join("public/many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..600 {
+            std::fs::write(many.join(format!("{i:0>120}")), b"").unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&many).unwrap().count(), 600);
+        std::fs::remove_dir_all(&many).unwrap();
         eprintln!("kernel file operations took {:?}", t0.elapsed());
     })
     .await

@@ -369,7 +369,7 @@ impl Ledger {
         &self,
         root: &str,
         limits: &Limits,
-        used: impl FnOnce() -> Usage,
+        used: impl FnOnce() -> Result<Usage, Refusal>,
         ask: Ask,
     ) -> Result<Ticket, Refusal> {
         if ask.usd_per_hour > 0.0
@@ -386,7 +386,7 @@ impl Ledger {
         let held =
             r.1.iter()
                 .filter(|x| x.root == root)
-                .fold(used(), |u, x| u.plus(&x.ask));
+                .fold(used()?, |u, x| u.plus(&x.ask));
         fits(limits, &held, &ask)?;
         let id = r.0;
         r.0 += 1;
@@ -476,7 +476,12 @@ mod tests {
         };
         for _ in 0..2 {
             let _kept = ledger
-                .reserve("r", &open, Usage::default, ask(u32::MAX, u64::MAX, 0.0))
+                .reserve(
+                    "r",
+                    &open,
+                    || Ok(Usage::default()),
+                    ask(u32::MAX, u64::MAX, 0.0),
+                )
                 .unwrap();
         }
         let r = ledger.reserved("r");
@@ -493,11 +498,11 @@ mod tests {
             let l = Ledger::open(dir.path());
             let limits = l.budget("r").effective();
             assert!(
-                l.reserve("r", &limits, Usage::default, ask(1, 1, 0.5))
+                l.reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.5))
                     .is_err()
             );
             assert!(
-                l.reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+                l.reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
                     .is_ok()
             );
             let b = Budget {
@@ -561,7 +566,9 @@ mod tests {
             .map(|_| {
                 let (ledger, granted) = (ledger.clone(), granted.clone());
                 std::thread::spawn(move || {
-                    if let Ok(t) = ledger.reserve("r", &limits, Usage::default, ask(1, 512, 0.0)) {
+                    if let Ok(t) =
+                        ledger.reserve("r", &limits, || Ok(Usage::default()), ask(1, 512, 0.0))
+                    {
                         granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         // The reservation stays: the test counts what was granted.
                         let _ticket = t;
@@ -577,7 +584,7 @@ mod tests {
         // Another tree has its own room.
         assert!(
             ledger
-                .reserve("other", &limits, Usage::default, ask(1, 1, 0.0))
+                .reserve("other", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
                 .is_ok()
         );
     }
@@ -592,16 +599,16 @@ mod tests {
         }
         .effective();
         let t = ledger
-            .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+            .reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
             .unwrap();
         assert!(
             ledger
-                .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+                .reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
                 .is_err()
         );
         ledger.release(t);
         let t = ledger
-            .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+            .reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
             .unwrap();
         ledger.release(t);
         let b = Budget {

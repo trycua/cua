@@ -5,7 +5,9 @@
 
 use cua_driver_core::daemon::{DaemonRequest, DaemonResponse, ToolObservationOrigin};
 use cua_driver_core::protocol::{Response, ResponseBody};
-use cua_driver_core::server::{observe_tool_completed, StdioExecutionPath, ToolObservationTimer};
+use cua_driver_core::server::{
+    observe_tool_completed, AgentCall, StdioExecutionPath, ToolObservationTimer,
+};
 use cua_driver_core::session::SessionTransport;
 use serde_json::{json, Value};
 
@@ -79,12 +81,12 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
         DaemonResponse::err(error, exit_code)
     };
 
+    let ended = effective_session
+        .as_deref()
+        .is_some_and(|sid| sdk.is_session_ended(sid, transport_session));
     if let Some(sid) = &effective_session {
         // Only the core lookup knows whether this caller owns a visible session.
-        if tool_name != "get_session"
-            && !is_session_lifecycle_tool(&tool_name)
-            && sdk.is_session_ended(sid, transport_session)
-        {
+        if ended && tool_name != "get_session" && !is_session_lifecycle_tool(&tool_name) {
             // An unnamed call's lifecycle id is the transport session, which
             // is not a label the caller can pass back to start_session.
             let public_label = (transport_session != Some(sid)).then_some(sid.as_str());
@@ -102,11 +104,20 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
     if let Err(error) = cua_driver_core::restrictions::authorize_tool_call(&tool_name, &args) {
         return fail(observation, error.to_string(), 1);
     }
+    // Only `start_session` brings an ended session back.
+    let agent_call = observed_as
+        .zip(effective_session.filter(|_| !ended || tool_name == "start_session"))
+        .and_then(|(transport, sid)| AgentCall::begin(&sid, &tool_name, &args, transport));
     match sdk
         .invoke_transport(&tool_name, args, transport_session)
         .await
     {
-        Ok(result) => finish(observation, result),
+        Ok(result) => {
+            if let Some(call) = agent_call {
+                call.complete();
+            }
+            finish(observation, result)
+        }
         Err(error) => fail(observation, error, 1),
     }
 }

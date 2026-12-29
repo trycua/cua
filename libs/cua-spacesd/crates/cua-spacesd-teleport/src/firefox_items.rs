@@ -328,9 +328,13 @@ pub fn install_cookies(
         let row: [(&str, rusqlite::types::Value); 13] = [
             ("originAttributes", attrs.into()),
             ("name", c.name.clone().into()),
+            // Firefox reads the column as text either way, byte for byte.
             (
                 "value",
-                String::from_utf8_lossy(&c.value).into_owned().into(),
+                match String::from_utf8(c.value.clone()) {
+                    Ok(text) => text.into(),
+                    Err(e) => e.into_bytes().into(),
+                },
             ),
             ("host", c.host_key.clone().into()),
             ("path", c.path.clone().into()),
@@ -420,9 +424,30 @@ impl StorageRow {
         .optional()
     }
 
+    /// The row that holds `item`'s value: UTF-8, or the UTF-16 Firefox keeps
+    /// when the value is not valid text.
+    fn of(item: &LocalStorageItem) -> Self {
+        let exact = item.exact_utf16le();
+        Self {
+            utf16_length: match &exact {
+                Some(units) => units.len() / 2,
+                None => item.value.encode_utf16().count(),
+            } as i64,
+            conversion_type: exact.is_none() as i64,
+            compression_type: 0,
+            last_access_time: 0,
+            value: hex::encode(exact.as_deref().unwrap_or(item.value.as_bytes())),
+        }
+    }
+
+    /// The stored value.
+    fn bytes(&self) -> io::Result<Vec<u8>> {
+        hex::decode(&self.value).map_err(|e| invalid(e.to_string()))
+    }
+
     /// Makes this the row at `key`.
     fn write(&self, conn: &rusqlite::Connection, key: &str) -> io::Result<()> {
-        let value = hex::decode(&self.value).map_err(|e| invalid(e.to_string()))?;
+        let value = self.bytes()?;
         conn.execute(
             "INSERT OR REPLACE INTO data
              (key, utf16_length, conversion_type, compression_type, last_access_time, value)
@@ -452,7 +477,7 @@ fn add_usage(conn: &rusqlite::Connection, change: i64) -> rusqlite::Result<usize
 }
 
 /// localStorage into `profile/storage/default/<origin>/ls/data.sqlite`. Values
-/// are written UTF-8, uncompressed (a form Firefox reads as it does its own).
+/// are written uncompressed, a form Firefox reads as it does its own.
 /// An unusable origin fails the import before anything is written.
 pub fn install_local_storage(
     profile: &Path,
@@ -479,10 +504,14 @@ pub fn install_local_storage(
         if let Some(dir) = db.parent() {
             record.create_dir_all(dir)?;
         }
-        let writes: Vec<FirefoxItemRef> = rows
-            .iter()
-            .map(|r| item_ref(profile, &store, &r.key, r.value.as_bytes()))
+        let rows: Vec<(&str, StorageRow)> = rows
+            .into_iter()
+            .map(|item| (item.key.as_str(), StorageRow::of(item)))
             .collect();
+        let writes = rows
+            .iter()
+            .map(|(key, row)| Ok(item_ref(profile, &store, key, &row.bytes()?)))
+            .collect::<io::Result<Vec<FirefoxItemRef>>>()?;
         let mut log = UndoLog::load(profile)?;
         log.store(&store).created |= !existed;
         let mut logged = false;
@@ -509,17 +538,10 @@ pub fn install_local_storage(
                     .map_err(perr)?;
             }
             let mut usage = 0;
-            for (r, write) in rows.iter().zip(&writes) {
-                let prior = StorageRow::read(&tx, &r.key).map_err(perr)?;
-                let new = StorageRow {
-                    utf16_length: r.value.encode_utf16().count() as i64,
-                    conversion_type: 1,
-                    compression_type: 0,
-                    last_access_time: 0,
-                    value: hex::encode(r.value.as_bytes()),
-                };
-                new.write(&tx, &r.key)?;
-                usage += usage_change(&r.key, prior.as_ref(), Some(&new));
+            for ((key, new), write) in rows.iter().zip(&writes) {
+                let prior = StorageRow::read(&tx, key).map_err(perr)?;
+                new.write(&tx, key)?;
+                usage += usage_change(key, prior.as_ref(), Some(new));
                 let prior = prior.map(serde_json::to_value).transpose().map_err(perr)?;
                 log.store(&store).push(write, prior);
             }
@@ -922,8 +944,7 @@ fn undo_local_storage(path: &Path, goals: &BTreeMap<&str, Goal>) -> io::Result<u
         let Some(current) = StorageRow::read(&tx, key).map_err(sql)? else {
             continue;
         };
-        let value = hex::decode(&current.value).map_err(|e| invalid(e.to_string()))?;
-        let Some(prior) = goal.resolve(&value) else {
+        let Some(prior) = goal.resolve(&current.bytes()?) else {
             continue;
         };
         let prior = prior.map(StorageRow::deserialize).transpose()?;
@@ -1132,6 +1153,51 @@ mod tests {
             "the value is ledgered, not the file"
         );
         assert_eq!(record.firefox_items.len(), 1);
+    }
+
+    #[test]
+    fn a_cookie_value_that_is_not_utf8_is_written_byte_for_byte() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut item = cookie("a.test", "sid", "", None);
+        item.value = b"caf\xe9".to_vec();
+        install_cookies(profile.path(), &[item], &mut ImportRecord::default()).unwrap();
+        let conn = rusqlite::Connection::open(profile.path().join("cookies.sqlite")).unwrap();
+        // As Firefox asks for it: the bytes of the column's text.
+        let hex: String = conn
+            .query_row("SELECT hex(value) FROM moz_cookies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(hex, "636166E9");
+    }
+
+    /// A value that is not valid text arrives as its exact UTF-16, the form
+    /// Firefox itself stores it in, and a wipe still knows it as its own.
+    #[test]
+    fn a_value_with_a_lone_surrogate_is_written_exactly_and_wiped() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = home.path().join("p");
+        let mut record = ImportRecord::default();
+        let item = LocalStorageItem {
+            origin: "https://app.example".into(),
+            key: "packed".into(),
+            value: "A\u{fffd}".into(),
+            key_raw: None,
+            value_raw: Some("AEEAANg=".into()),
+        };
+        install_local_storage(&profile, &[item], &mut record).unwrap();
+        let db = profile.join("storage/default/https+++app.example/ls/data.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let row = StorageRow::read(&conn, "packed").unwrap().unwrap();
+        assert_eq!(row.value, "410000d8");
+        assert_eq!((row.conversion_type, row.utf16_length), (0, 2));
+        drop(conn);
+        std::fs::remove_file(profile.join(UNDO_LOG)).unwrap();
+        let ledger = crate::ledger::Ledger::new("i", "firefox", &record, 0, 1);
+        let report = crate::ledger::wipe(&ledger, home.path(), &crate::host::FakeHost::new());
+        assert!(report.complete(), "{:?}", report.errors);
+        if db.exists() {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            assert!(StorageRow::read(&conn, "packed").unwrap().is_none());
+        }
     }
 
     #[test]

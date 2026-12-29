@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Set, Union
 import pandas as pd
 
 from ...downloads import copy_reference
+from .base import require
 
 
 async def get_cloud_file(session, config: Dict[str, Any]) -> Union[str, List[str]]:
@@ -157,11 +158,8 @@ async def get_vm_file_exists_in_vm_folder(session, config: Dict[str, Any]) -> fl
     Returns:
         1.0 if file exists, 0.0 otherwise
     """
-    folder_name = config.get("folder_name")
-    file_name = config.get("file_name")
-
-    if not folder_name or not file_name:
-        return 0.0
+    folder_name = require(config, "folder_name")
+    file_name = require(config, "file_name")
 
     # Construct full path
     if "\\" in folder_name:

@@ -222,7 +222,7 @@ class TartRuntime(Runtime):
             if set_args:
                 code, _, stderr = await _tart("set", temp, *set_args)
                 if code != 0:
-                    logger.warning(f"tart set failed: {stderr}")
+                    raise RuntimeError(f"tart set failed: {stderr}")
 
             record = {"id": temp, "name": name, "home": home_tag(), "ephemeral": ephemeral}
             (_vm_dir(temp) / OWNER_FILE).write_text(json.dumps(record))
@@ -326,16 +326,16 @@ class TartRuntime(Runtime):
 
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
         """Wait until SSH is reachable."""
-        import socket
-
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
             try:
-                sock = socket.create_connection((info.host, 22), timeout=5)
-                sock.close()
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(info.host, 22), timeout=5
+                )
+                writer.close()
                 logger.info(f"Tart VM {info.name} SSH is reachable")
                 return True
-            except (ConnectionRefusedError, OSError, socket.timeout):
+            except (OSError, asyncio.TimeoutError):
                 pass
             await asyncio.sleep(3)
         raise TimeoutError(f"Tart VM {info.name} SSH not ready within {timeout}s")
@@ -361,7 +361,7 @@ class TartRuntime(Runtime):
             if await _vm_exists(name):
                 raise _not_owned(name)
             return
-        await _tart("stop", name)
+        code, _, stderr = await _tart("stop", name)
 
         if self._vm_name == name and self._proc and self._proc.returncode is None:
             self._proc.terminate()
@@ -371,6 +371,8 @@ class TartRuntime(Runtime):
                 self._proc.kill()
                 await self._proc.wait()
             self._proc = None
+        elif code != 0 and "is not running" not in stderr:
+            raise RuntimeError(f"tart stop failed: {stderr}")
 
         if delete or record.get("ephemeral") is True:
             # Stopping takes a while: the name may be another VM's by now.

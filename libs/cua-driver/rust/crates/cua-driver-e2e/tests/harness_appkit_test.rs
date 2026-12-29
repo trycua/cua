@@ -2835,6 +2835,9 @@ fn harness_appkit_foreground_key_reaches_an_attached_sheet() {
                 );
             };
             open_save_sheet(driver, pid, wid, Delivery::Foreground);
+            // A key panel can still be validating its default name. Send
+            // Return only once, when the default action can accept it.
+            await_enabled_button(driver, pid, wid, "Save");
             press(driver, wid, "return");
             await_save_sheet_closed(driver, pid, wid, "save_sheet=saved name=harness-untitled");
 

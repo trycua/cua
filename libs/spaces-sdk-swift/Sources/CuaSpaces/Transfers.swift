@@ -120,7 +120,7 @@ public struct TransferLimits: Sendable, Hashable, Codable {
         }
         public init(_ url: URL) {
             self.init(name: url.lastPathComponent,
-                      byteCount: (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                      byteCount: TransferLimits.byteCount(of: url) ?? 0)
         }
     }
 
@@ -196,6 +196,14 @@ public struct TransferLimits: Sendable, Hashable, Codable {
         return result
     }
 
+    /// The bytes an upload of `url` sends: a symlink's target, not the few
+    /// bytes of the link itself. `nil` when there is no such file.
+    static func byteCount(of url: URL) -> Int? {
+        // stat(2) follows links; `fileSizeKey` and `attributesOfItem` do not.
+        var info = stat()
+        return stat(url.path, &info) == 0 ? Int(info.st_size) : nil
+    }
+
     /// Check every rule **before any I/O**, which is the only honest order:
     /// half a batch uploaded and then refused is worse than refused.
     public func check(_ files: [URL]) throws {
@@ -205,10 +213,7 @@ public struct TransferLimits: Sendable, Hashable, Codable {
         }
         var total = 0
         for url in files {
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? {
-                (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? nil
-            }()
-            guard let size else {
+            guard let size = Self.byteCount(of: url) else {
                 throw SpacesError.localFileUnavailable(url.path)
             }
             if size > maxBytesPerFile {

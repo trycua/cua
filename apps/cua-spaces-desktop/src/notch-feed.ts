@@ -118,10 +118,13 @@ const EXITS_POLL_MS = 15_000;
  * Feeds the notch the Spaces, the "Spaces tab in the notch" setting, the live
  * Keyvault sign-ins (less the copies dismissed from the notch: the SwiftUI
  * app's `syncNotchKeyvault`), the pinned Spaces and desktops and the
- * activity, now and on every change.
+ * activity, now and on every change, and tells it when a Space's image goes.
  * Returns the stop.
  */
-export function feedNotch(notch: Pick<Notch, "setSpaces" | "setShown" | "setActivity" | "setKeyvault" | "setPinned">, model: AppModel): () => void {
+export function feedNotch(
+  notch: Pick<Notch, "setSpaces" | "setShown" | "setActivity" | "setKeyvault" | "setPinned" | "dropThumbnail">,
+  model: AppModel,
+): () => void {
   const keyvault = () => notch.setKeyvault(model.keyvault.notchLabel, model.keyvault.signedIn(model.spaces, true));
   const spaces = () => {
     notch.setSpaces(model.spaces);
@@ -140,6 +143,10 @@ export function feedNotch(notch: Pick<Notch, "setSpaces" | "setShown" | "setActi
       else if (change === "keyvault") keyvault();
     }),
     model.activity.subscribe(activity),
+    // The notch and its helper keep their own copies: they go with the store's.
+    model.thumbnails.subscribe((id) => {
+      if (!model.thumbnails.has(id)) notch.dropThumbnail(id);
+    }),
   ];
   // Spaces exiting through this machine light the hotspot indicator too.
   const exits = async () => {

@@ -277,7 +277,7 @@ impl VideoEncoder for OpenH264Encoder {
                 ))
             }
         };
-        if std::mem::take(&mut self.epoch.force_keyframe) {
+        if self.epoch.force_keyframe {
             self.inner.force_intra_frame();
         }
         let ts = openh264::Timestamp::from_millis(frame.pts_us / 1000);
@@ -294,7 +294,7 @@ impl VideoEncoder for OpenH264Encoder {
             return Ok(Vec::new());
         }
         let keyframe = matches!(frame_type, FrameType::IDR);
-        Ok(vec![AccessUnit {
+        let units = vec![AccessUnit {
             data,
             codec: VideoCodec::H264,
             keyframe,
@@ -304,7 +304,9 @@ impl VideoEncoder for OpenH264Encoder {
             height: h,
             encode_duration_us: u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX),
             backend: BACKEND,
-        }])
+        }];
+        self.epoch.emitted(&units);
+        Ok(units)
     }
 }
 

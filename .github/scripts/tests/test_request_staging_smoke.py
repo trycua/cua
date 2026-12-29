@@ -38,3 +38,25 @@ def test_no_dispatch_fails_with_an_error(tmp_path, token, gh_ok):
     r = run(tmp_path, token, gh_ok)
     assert r.returncode == 1
     assert "::error title=Staging smoke::" in r.stdout
+
+
+@pytest.mark.parametrize("reason", ["", "manual recovery"])
+def test_spaces_staging_override_requires_a_reason(tmp_path, reason):
+    summary = tmp_path / "summary"
+    result = subprocess.run(
+        ["bash", SCRIPT.with_name("require_staging_smoke.sh"), "cua-spaces", "abc123"],
+        env={
+            "GITHUB_REPOSITORY": "trycua/cua",
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "SKIP_STAGING_GATE": "true",
+            "SKIP_REASON": reason,
+        },
+        capture_output=True,
+        text=True,
+    )
+    if reason:
+        assert result.returncode == 0
+        assert reason in summary.read_text()
+    else:
+        assert result.returncode == 1
+        assert "needs a reason" in result.stdout

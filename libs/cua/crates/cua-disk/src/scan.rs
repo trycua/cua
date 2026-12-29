@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cua_image::cache::{CacheLock, LOCK_STALE};
 use cua_vmm::container::ledger::PullLedger;
 use cua_vmm::disk::{self, CacheConfig, Space};
 use serde::Serialize;
@@ -225,6 +226,30 @@ fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Whether `path`, in the image cache, is a lock file. It is empty or nearly,
+/// and stays: removed while one pull holds it and another waits, a third would
+/// make it again and work on the same files as one of them.
+fn is_lock(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x == "lock")
+}
+
+/// Whether `dir` is a QEMU state root with a VM that runs, or may (the Windows
+/// install has one of its own under `build/`, for up to hours).
+fn runs_a_vm(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|e| match std::fs::read(e.path().join("state.json")) {
+            Ok(raw) => serde_json::from_slice::<cua_vmm::qemu::QemuState>(&raw)
+                .map_or(true, |st| st.process(dir) != cua_vmm::process::Found::Gone),
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        })
 }
 
 /// What the QEMU entries use.
@@ -494,9 +519,14 @@ impl Scanner {
                     continue;
                 }
             };
-            for f in crate::qcow2::chain(&st.disk) {
-                let f = std::fs::canonicalize(&f).unwrap_or(f);
-                used.files.entry(f).or_default().push(st.name.clone());
+            match crate::qcow2::chain(&st.disk, &root) {
+                Ok(chain) => {
+                    for f in chain {
+                        let f = std::fs::canonicalize(&f).unwrap_or(f);
+                        used.files.entry(f).or_default().push(st.name.clone());
+                    }
+                }
+                Err(e) => used.unread.push(format!("the disk of {}: {e}", st.name)),
             }
             let running = st.process(&root).running();
             let (category, kind) = match st.kind {
@@ -624,10 +654,15 @@ impl Scanner {
             for e in rd.flatten() {
                 let dir = e.path();
                 let hex = e.file_name().to_string_lossy().to_string();
-                let in_progress = dir.join(".lock").exists() || !dir.join(done).exists();
+                if is_lock(&dir) {
+                    continue;
+                }
+                // Not the lock file of a pull that was killed.
+                let locked = CacheLock::held(&dir.join(".lock"), LOCK_STALE);
+                let in_progress = locked || !dir.join(done).exists();
                 let by = users_of(&dir);
                 let stale = in_progress
-                    && !dir.join(".lock").exists()
+                    && !locked
                     && disk::last_used(&dir)
                         .and_then(|t| now.duration_since(t).ok())
                         .is_some_and(|age| age > STALE_PARTIAL);
@@ -652,6 +687,9 @@ impl Scanner {
         if let Ok(rd) = std::fs::read_dir(root.join("blobs").join("sha256")) {
             for e in rd.flatten() {
                 let p = e.path();
+                if is_lock(&p) {
+                    continue;
+                }
                 let partial = p.extension().is_some_and(|x| x == "partial");
                 let age = disk::last_used(&p).and_then(|t| now.duration_since(t).ok());
                 let stale = partial && age.is_some_and(|a| a > STALE_PARTIAL);
@@ -691,6 +729,7 @@ impl Scanner {
                 bytes: disk::allocated_size(&p),
                 last_used: disk::last_used(&p).map(unix),
                 evictable: true,
+                in_progress: runs_a_vm(&p),
                 target: Target::Path(p),
                 ..Default::default()
             });

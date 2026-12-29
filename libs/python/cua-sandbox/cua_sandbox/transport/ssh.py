@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
 import paramiko
+from cua_sandbox._threads import acquire
 from cua_sandbox.transport._ssh import connect_ssh, run_command
 from cua_sandbox.transport.base import Transport
 
@@ -57,11 +58,7 @@ class SSHTransport(Transport):
         self._tunnels: List[_SSHTunnel] = []
 
     async def connect(self) -> None:
-        import asyncio
-
-        loop = asyncio.get_event_loop()
-        self._client = await loop.run_in_executor(
-            None,
+        self._client = await acquire(
             connect_ssh,
             self._host,
             self._port,
@@ -69,6 +66,7 @@ class SSHTransport(Transport):
             self._password,
             self._key_filename,
             self._host_key_file,
+            discard=lambda client: client.close(),
         )
         logger.info(f"SSH connected to {self._host}:{self._port}")
 

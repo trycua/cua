@@ -286,6 +286,32 @@ describe("another account signed in", () => {
     settings.dispose();
   });
 
+  it("does not see the Spaces the one before was creating, or could not create", async () => {
+    const creates: Reads = [];
+    const store = new BridgeStore(host({ "spaces.list": async () => [], "spaces.create": asks(creates) }), core());
+    store.ensure("spaces");
+    await flush();
+    const failed = store.createSpace({ name: "adas-failed", os: "linux" }, "pending:failed").catch(() => "failed");
+    void store.createSpace({ name: "adas-running", os: "linux" }, "pending:running").catch(() => {});
+    creates[0]!.reject(new Error("no room for adas-failed"));
+    expect(await failed).toBe("failed");
+    const names = () => (store.get<{ name: string }[]>("spaces").data ?? []).map((s) => s.name);
+    expect(names()).toEqual(["adas-failed", "adas-running"]);
+    expect(store.canRetryCreate("pending:failed")).toBe(true);
+
+    setStorageAccount("bob");
+    await flush();
+    expect(store.get("spaces")).toMatchObject({ data: [], isLoading: false });
+    expect(store.canRetryCreate("pending:failed")).toBe(false);
+    // The one still running ends after the switch: nothing of it comes back.
+    creates[1]!.reject(new Error("no room for adas-running"));
+    await flush();
+    expect(names()).toEqual([]);
+    expect(await store.createReport("pending:running")).toBeNull();
+    expect(store.canRetryCreate("pending:running")).toBe(false);
+    store.dispose();
+  });
+
   it.skipIf(!wasmBuilt)("is not told how a Space the one before was creating ended", async () => {
     const demo = createDemoAdapter({ latencyMs: 0, signedIn: true, onboarded: true });
     const create = deferred<unknown>();

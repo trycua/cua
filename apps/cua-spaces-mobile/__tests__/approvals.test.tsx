@@ -73,6 +73,25 @@ describe("approvals: scopes and n of m", () => {
     const page = await backend.readThread("relay:sample-checkout-api", { after: 0 });
     expect(page.entries.filter((e) => e.kind === "answer" && e.answer?.approval === 8)).toHaveLength(1);
   });
+
+  it("an answer that waits is dropped once the thread shows that somebody else answered", async () => {
+    const { demo, backend } = await thread();
+    await screen.findByText("1 of 2");
+    // The computer refuses this phone's answer; then the same request is declined on another device.
+    const refuse = jest.spyOn(backend, "answer").mockRejectedValue(new Error("You can watch this Space only."));
+    await fireEvent.press(screen.getByLabelText("Allow once"));
+    expect(await screen.findByText("Trying again soon")).toBeTruthy();
+    refuse.mockRestore();
+    await act(async () => void (await demo.answer("relay:sample-checkout-api", 8, false)));
+    expect(await screen.findByText(/^Declined: Allow reaching registry/)).toBeTruthy();
+    // Nothing is left ahead of the next message.
+    await fireEvent.changeText(screen.getByTestId("composer-input"), "carry on");
+    await fireEvent.press(screen.getByLabelText("Send"));
+    await waitFor(async () => {
+      const page = await backend.readThread("relay:sample-checkout-api", { after: 0 });
+      expect(page.entries.some((e) => e.text.includes("carry on"))).toBe(true);
+    });
+  });
 });
 
 describe("an answer on a phone that keeps no outbox", () => {

@@ -466,22 +466,18 @@ pub struct JobRowOut {
     pub error: String,
 }
 
-/// The row of `owned`'s run from the pool's own answer for it (`None`: the pool does not
-/// know the run yet, so it is queued). A run that ended well or was canceled has no row
+/// The row of `owned`'s run from the pool's own answer for it. A run that ended well or was canceled has no row
 /// (its parent's list is clean again); a failed one keeps its row, with why.
-pub fn job_row(run: &str, owned: &Owned, pool: Option<&Value>) -> Option<JobRowOut> {
+pub fn job_row(run: &str, owned: &Owned, pool: &Value) -> Option<JobRowOut> {
     let name = if owned.name.is_empty() {
         cua_cluster::model::pet_name(run)
     } else {
         owned.name.clone()
     };
     // The gang's size: `total` counts every attempt's jobs, so a retried single job would read as a gang.
-    let members = pool
-        .and_then(|p| p["gang"]["size"].as_u64())
-        .unwrap_or(1)
-        .max(1) as u32;
-    let hosts: Vec<&str> = pool
-        .and_then(|p| p["gang"]["hosts"].as_array())
+    let members = pool["gang"]["size"].as_u64().unwrap_or(1).max(1) as u32;
+    let hosts: Vec<&str> = pool["gang"]["hosts"]
+        .as_array()
         .map(|h| h.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let host = match hosts.as_slice() {
@@ -490,9 +486,9 @@ pub fn job_row(run: &str, owned: &Owned, pool: Option<&Value>) -> Option<JobRowO
         [one] => (*one).to_string(),
         many => format!("{} computers", many.len()),
     };
-    let word = pool.and_then(|p| p["state"].as_str()).unwrap_or("queued");
-    let waiting = pool
-        .and_then(|p| p["gang"]["waiting"].as_str())
+    let word = pool["state"].as_str().unwrap_or("queued");
+    let waiting = pool["gang"]["waiting"]
+        .as_str()
         .is_some_and(|w| !w.is_empty());
     let state = match word {
         // A host that died mid-job puts the run back in the queue: never "Running".
@@ -505,7 +501,8 @@ pub fn job_row(run: &str, owned: &Owned, pool: Option<&Value>) -> Option<JobRowO
         _ => return None,
     };
     let error = if state == "failed" {
-        pool.and_then(|p| p["gang"]["error"].as_str())
+        pool["gang"]["error"]
+            .as_str()
             .filter(|e| !e.is_empty())
             .unwrap_or("the run did not finish")
             .to_string()
@@ -686,7 +683,7 @@ mod tests {
         use serde_json::json;
         // On this computer.
         let here = json!({"state": "running", "total": 1, "gang": {"hosts": ["local"]}});
-        let r = job_row("p-1", &owned(true), Some(&here)).unwrap();
+        let r = job_row("p-1", &owned(true), &here).unwrap();
         assert_eq!(
             (r.state.as_str(), r.host.as_str(), r.gpu, r.members),
             ("running", "this computer", true, 1)
@@ -695,7 +692,7 @@ mod tests {
         assert_eq!(r.name, "logo-grower");
         // On another computer, Apple GPU (a native machine job has no Space at all: the row still shows).
         let mac = json!({"state": "running", "total": 1, "gang": {"hosts": ["mac-m2max"]}});
-        let r = job_row("p-2", &owned(true), Some(&mac)).unwrap();
+        let r = job_row("p-2", &owned(true), &mac).unwrap();
         assert_eq!(
             (r.host.as_str(), r.state.as_str()),
             ("mac-m2max", "running")
@@ -703,13 +700,12 @@ mod tests {
         // A gang of several members is ONE row with a count.
         let gang =
             json!({"state": "running", "total": 3, "gang": {"size": 3, "hosts": ["a", "b", "c"]}});
-        let r = job_row("p-3", &owned(true), Some(&gang)).unwrap();
+        let r = job_row("p-3", &owned(true), &gang).unwrap();
         assert_eq!((r.members, r.host.as_str()), (3, "3 computers"));
-        // Not yet known to the pool, or waiting: queued, with no host.
-        assert_eq!(job_row("p-4", &owned(false), None).unwrap().state, "queued");
+        // Waiting: queued, with no host.
         let wait = json!({"state": "queued", "total": 1, "gang": {"hosts": [], "waiting": "no computer has a free GPU"}});
         assert_eq!(
-            job_row("p-4", &owned(false), Some(&wait)).unwrap().state,
+            job_row("p-4", &owned(false), &wait).unwrap().state,
             "queued"
         );
     }
@@ -719,24 +715,16 @@ mod tests {
         use serde_json::json;
         // Four attempts of one job: the pool's `total` is 4, the gang is 1.
         let retried = json!({"state": "running", "total": 4, "gang": {"size": 1, "attempt": 4, "hosts": ["mac-m2max"]}});
-        assert_eq!(
-            job_row("p-9", &owned(true), Some(&retried))
-                .unwrap()
-                .members,
-            1
-        );
+        assert_eq!(job_row("p-9", &owned(true), &retried).unwrap().members, 1);
     }
 
     #[test]
     fn a_host_that_dies_mid_job_puts_the_row_back_to_queued_not_stuck_at_running() {
         use serde_json::json;
         let lost = json!({"state": "running", "total": 1, "gang": {"hosts": ["mac-m2max"], "waiting": "placing again: its computer was lost"}});
-        assert_eq!(
-            job_row("p-5", &owned(true), Some(&lost)).unwrap().state,
-            "queued"
-        );
+        assert_eq!(job_row("p-5", &owned(true), &lost).unwrap().state, "queued");
         let dead = json!({"state": "lost", "total": 1, "gang": {"hosts": ["mac-m2max"], "error": "its computer was lost"}});
-        let r = job_row("p-5", &owned(true), Some(&dead)).unwrap();
+        let r = job_row("p-5", &owned(true), &dead).unwrap();
         assert_eq!(r.state, "failed");
         assert_eq!(r.error, "its computer was lost");
     }
@@ -746,14 +734,11 @@ mod tests {
         use serde_json::json;
         for done in ["succeeded", "canceled", "canceling"] {
             let p = json!({"state": done, "total": 1, "gang": {"hosts": ["local"]}});
-            assert!(job_row("p-6", &owned(false), Some(&p)).is_none(), "{done}");
+            assert!(job_row("p-6", &owned(false), &p).is_none(), "{done}");
         }
         let f =
             json!({"state": "failed", "total": 1, "gang": {"hosts": ["local"], "error": "exit 1"}});
-        assert_eq!(
-            job_row("p-6", &owned(false), Some(&f)).unwrap().state,
-            "failed"
-        );
+        assert_eq!(job_row("p-6", &owned(false), &f).unwrap().state, "failed");
     }
 
     #[test]

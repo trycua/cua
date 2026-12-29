@@ -63,6 +63,21 @@ class PnpmShim(unittest.TestCase):
         self.assertEqual(r.returncode, 127)
         self.assertIn("exact version", r.stderr)
 
+    def test_corepack_gets_the_integrity_hash_of_the_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "corepack.log")
+            corepack = Path(tmp, "bin", "corepack")
+            corepack.parent.mkdir()
+            corepack.write_text(f'#!/bin/sh\necho "$*" >>"{log}"\necho 9.0.4\n')
+            corepack.chmod(0o755)
+            for pin in ("pnpm@9.0.4+sha512.abc", "pnpm@9.0.4"):
+                log.write_text("")
+                Path(tmp, "package.json").write_text(json.dumps({"name": "x", "packageManager": pin}))
+                r = subprocess.run([str(SHIM), "install"], cwd=tmp, capture_output=True, text=True,
+                                   env={**os.environ, "PATH": f"{corepack.parent}{os.pathsep}{os.environ['PATH']}"})
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(log.read_text().splitlines(), [f"{pin} --version", f"{pin} install"])
+
 
 if __name__ == "__main__":
     unittest.main()

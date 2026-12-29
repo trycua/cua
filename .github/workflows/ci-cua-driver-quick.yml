@@ -45,8 +45,10 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          key: quick-contracts
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Reuse the main Linux unit build with the same debug profile.
+          shared-key: linux-unit
+          dev-debug: line-tables-only
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"

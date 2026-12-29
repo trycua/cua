@@ -6,6 +6,7 @@ on:
       - ".github/workflows/clawhub-cua-driver.yml"
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Skills/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver/src/skills.rs"
   workflow_dispatch:
     inputs:
       version:

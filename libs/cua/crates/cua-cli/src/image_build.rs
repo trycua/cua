@@ -100,7 +100,10 @@ impl Definition {
             .to_path_buf();
         let json = match std::fs::read_to_string(dir.join("image.json")) {
             Ok(s) => serde_json::from_str(&s).map_err(|e| bad(format!("image.json: {e}")))?,
-            Err(_) => Value::Null,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            // Not "no image.json": that would build and push under another
+            // repository, with every output.
+            Err(e) => return Err(bad(format!("image.json: {e}"))),
         };
         let name = dir
             .file_name()
@@ -981,6 +984,25 @@ mod tests {
         let tags = cua_image::publish::series_tags(&spec.series, &spec.stamp);
         assert_eq!(tags.primary_pin, "24.04-20260925-abcdef1");
         assert_eq!(tags.containerdisk_pin, "24.04-disk-20260925-abcdef1");
+    }
+
+    #[test]
+    fn an_unreadable_image_json_is_not_a_missing_one() {
+        let d = tempfile::tempdir().unwrap();
+        let builder = d.path().join("common/disk-builder");
+        let image = d.path().join("img");
+        std::fs::create_dir_all(&builder).unwrap();
+        std::fs::create_dir(&image).unwrap();
+        std::fs::write(builder.join("Dockerfile"), "").unwrap();
+        std::fs::write(image.join("Dockerfile"), "").unwrap();
+        assert!(Definition::load(&image).unwrap().json.is_null());
+        std::fs::write(
+            image.join("image.json"),
+            b"{\"repository\": \"ghcr.io/x/y\", \"outputs\": {}, \"note\": \"\xff\"}",
+        )
+        .unwrap();
+        let e = Definition::load(&image).unwrap_err().to_string();
+        assert!(e.contains("image.json"), "{e}");
     }
 
     #[test]

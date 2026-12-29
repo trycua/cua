@@ -2436,6 +2436,105 @@ async fn a_host_starts_a_space_with_its_egress_policy_and_replaces_it() {
     );
 }
 
+/// Another account gets the internet at most here: this computer, its local
+/// network and its ways out are the owner's to give, at a create and later.
+#[tokio::test]
+async fn an_editor_never_opens_the_owners_network() {
+    let f = fixture(HostProfile::Spare).await;
+    let settings = |preset: &str| pb::HostNetworkSettings {
+        preset: preset.into(),
+        ..Default::default()
+    };
+    let with = |s: pb::HostNetworkSettings| pb::CreateHostSpaceRequest {
+        network_settings: Some(s),
+        ..routed("asked")
+    };
+    let lists = |allow: &[&str]| pb::HostEgressPolicy {
+        allow: allow.iter().map(|s| s.to_string()).collect(),
+        deny: vec!["all".into()],
+    };
+    let lan = ["192.168.1.0/24"];
+    let refused = [
+        with(settings("lan")),
+        with(settings("unprotected")),
+        with(pb::HostNetworkSettings {
+            all_localhost_ports: true,
+            ..settings("localhost")
+        }),
+        with(pb::HostNetworkSettings {
+            allow: lan.map(String::from).to_vec(),
+            ..settings("custom")
+        }),
+        with(pb::HostNetworkSettings {
+            via: "this-computer".into(),
+            ..settings("internet")
+        }),
+        with(pb::HostNetworkSettings {
+            via: "socks5://127.0.0.1:1080".into(),
+            ..settings("internet")
+        }),
+        pb::CreateHostSpaceRequest {
+            egress: Some(lists(&lan)),
+            ..routed("asked")
+        },
+    ];
+    for ask in refused {
+        let e = f.server.create(&bob(), ask.clone()).await.unwrap_err();
+        assert_eq!(e.tag(), "permission_denied", "{ask:?}: {e}");
+    }
+    assert!(f.rt.started.lock().unwrap().is_empty(), "nothing was made");
+
+    // What stays on the internet is the editor's to say.
+    let ask = pb::CreateHostSpaceRequest {
+        egress: Some(lists(&["1.1.1.1"])),
+        ..routed("bobs")
+    };
+    f.server.create(&bob(), ask).await.unwrap();
+    let id = "local:bobs";
+    let before = f.rt.egress.lock().unwrap()["bobs"].clone();
+    assert_denied(
+        &f.server
+            .set_egress(&bob(), id, Some(lists(&lan)))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(f.rt.egress.lock().unwrap()["bobs"], before);
+    f.server
+        .set_egress(&bob(), id, Some(lists(&["8.8.8.8"])))
+        .await
+        .unwrap();
+
+    // The owner opens their own network to anyone's Space here.
+    f.server
+        .set_egress(&ada(), id, Some(lists(&lan)))
+        .await
+        .unwrap();
+    f.server
+        .create(&ada(), with(settings("lan")))
+        .await
+        .unwrap();
+}
+
+/// A fork starts with its source's network, so one that asks for another is
+/// refused, not made more open than asked.
+#[tokio::test]
+async fn a_fork_on_the_host_that_asks_for_a_network_is_refused() {
+    let f = fixture(HostProfile::Spare).await;
+    f.server.create(&ada(), routed("source")).await.unwrap();
+    let fork = |preset: &str| pb::CreateHostSpaceRequest {
+        fork_source: "local:source".into(),
+        network_settings: Some(pb::HostNetworkSettings {
+            preset: preset.into(),
+            ..Default::default()
+        }),
+        ..routed("copy")
+    };
+    let e = f.server.create(&ada(), fork("none")).await.unwrap_err();
+    assert_eq!(e.tag(), "invalid_argument", "{e}");
+    assert!(!f.rt.running.lock().unwrap().contains_key("copy"));
+    f.server.create(&ada(), fork("internet")).await.unwrap();
+}
+
 /// The client side: `on="host:..."` carries the policy to the host, which
 /// enforces it; `set_egress` on the relay Space goes to that host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

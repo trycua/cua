@@ -250,6 +250,25 @@ describe('destination and credentials', () => {
     expect(probe.chat.chatError?.message).toMatch(/has been removed/);
   });
 
+  it('is not misled by a computer whose other id is the same', async () => {
+    // Both kinds of id are often small numbers, so one record's id can be another's vmId.
+    const listed = (id: string, vmId: string) =>
+      ({ ...computer(id, `https://vm-${vmId}.example.com`), vmId }) as ComputerInfo;
+    const vm: Computer = { id: '3', vmId: '2', name: 'VM', status: 'running', vncUrl: null };
+    await mount([listed('2', '1'), listed('3', '2'), listed('4', '3')], {
+      chats: [{ ...chat('A', '3'), computer: vm }, chat('B', '3')],
+    });
+    // A new response each time: a body can be read only once
+    fetchMock.mockImplementation(async () => ok(reply('done')));
+    await send('go');
+    await openChat('B');
+    await send('go');
+    expect(sent().map(({ url, apiKey }) => [url, apiKey])).toEqual([
+      ['https://vm-2.example.com/responses', 'key-for-3'],
+      ['https://vm-2.example.com/responses', 'key-for-3'],
+    ]);
+  });
+
   it('sends only the key for the selected model', async () => {
     const { inference } = createLocalAdapter({
       providerApiKeys: { anthropic: 'anthropic-key', openai: 'openai-key' },
@@ -314,8 +333,7 @@ describe('step limit', () => {
     'uses the default limit for %s',
     async (maxAgentSteps) => {
       await mount([computer('one')], { maxAgentSteps });
-      // Replies without any output must count too
-      fetchMock.mockImplementation(async () => ok());
+      fetchMock.mockImplementation(async () => ok(step));
       await send('go');
       expect(fetchMock).toHaveBeenCalledTimes(DEFAULT_MAX_AGENT_STEPS);
     }
@@ -346,6 +364,15 @@ describe('a step that cannot continue', () => {
     await send('go');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(probe.chat.chatError?.message).toBe('The agent failed without giving a reason.');
+    expect(probe.playground.state.generatingChatIds.size).toBe(0);
+  });
+
+  it('stops after an empty reply instead of sending the same messages again', async () => {
+    await mount([computer('one')], { maxAgentSteps: 5 });
+    fetchMock.mockImplementation(async () => ok());
+    await send('go');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(probe.chat.chatError?.message).toBe('The agent sent no reply.');
     expect(probe.playground.state.generatingChatIds.size).toBe(0);
   });
 
@@ -403,6 +430,21 @@ describe('repeating a step', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(probe.chat.chatError?.message).toMatch(/^Request timed out\. The agent may already/);
     expect(probe.playground.state.generatingChatIds.size).toBe(0);
+  });
+
+  it('keeps its key while the server says that the same step is still running', async () => {
+    await mount([computer('one')]);
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await send('go');
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 409 }));
+    await act(async () => probe.agent.handleRetry());
+    expect(probe.chat.chatError?.message).toMatch(/may already have carried out this step/);
+
+    fetchMock.mockResolvedValueOnce(ok(reply('done')));
+    await act(async () => probe.agent.handleRetry());
+    const keys = sent().map((s) => s.idempotencyKey);
+    expect(keys).toEqual([keys[0], keys[0], keys[0]]);
+    expect(probe.chat.chatError).toBeNull();
   });
 
   it('uses a new key after the server rejected the step', async () => {

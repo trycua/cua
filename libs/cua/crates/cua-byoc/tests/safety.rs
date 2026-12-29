@@ -644,6 +644,162 @@ async fn an_automatic_pass_does_not_look_up_each_unlisted_record() {
     assert_eq!(described(), 1, "a person's sweep asks");
 }
 
+/// The link moved to another project of the same region: what was made in
+/// the old one is asked about, and deleted, there.
+#[tokio::test]
+async fn a_sweep_asks_the_project_a_machine_was_made_in() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    let mut conn = store.connection("aws").unwrap().unwrap();
+    conn.project = "new".into();
+    store.connect(conn).unwrap();
+    let t = model::now();
+    let machine = |expires: u64| Resource {
+        provider: "aws".into(),
+        id: "i-old-project".into(),
+        name: "i-old-project".into(),
+        resource_type: "instance".into(),
+        region: "us-west-2".into(),
+        project: "old".into(),
+        sandbox: "aws:s".into(),
+        state: "running".into(),
+        created: t - 86_400,
+        expires,
+        tags: model::tags(&owner, "s", "", expires),
+        ..Default::default()
+    };
+    w.fake.preexisting(machine(t + 3600));
+    store.record(machine(t + 3600)).unwrap();
+
+    let r = clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert!(inventory(&w).contains_key("i-old-project"));
+    assert_eq!(
+        store.resources().unwrap().len(),
+        1,
+        "it still runs, so it is still recorded: {:?}",
+        r.resources
+    );
+    // Once its time is over it is deleted, not only forgotten.
+    w.fake.preexisting(machine(t - 1));
+    store.record(machine(t - 1)).unwrap();
+    clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert!(inventory(&w).is_empty());
+}
+
+/// Every project has a shared network, all of one name: a sweep of
+/// everything deletes each of them.
+#[tokio::test]
+async fn a_sweep_of_everything_deletes_the_network_of_every_project() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    let mut conn = store.connection("aws").unwrap().unwrap();
+    conn.project = "new".into();
+    store.connect(conn).unwrap();
+    for project in ["old", "new"] {
+        let r = Resource {
+            provider: "aws".into(),
+            id: format!("net-{project}"),
+            name: "cua-sb-owner".into(),
+            resource_type: "network".into(),
+            project: project.into(),
+            tags: model::tags(&owner, "", "", 0),
+            state: "ready".into(),
+            created: 1,
+            ..Default::default()
+        };
+        w.fake.preexisting(r);
+    }
+    // An old machine's record is what says the old project was used.
+    let mut old = unseen(&w, "i-old", "us-west-2");
+    old.project = "old".into();
+    store.record(old).unwrap();
+    clouds.sweep(Some("aws"), false, true).await.unwrap();
+    assert!(inventory(&w).is_empty(), "{:?}", inventory(&w).keys());
+}
+
+/// The link moved to another account: what was made in the first one is
+/// "not there" for the second, and is neither forgotten nor called deleted.
+#[tokio::test]
+async fn a_machine_of_another_account_is_never_taken_for_gone() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    w.sandboxes.create(create("research")).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let first = store.connection("aws").unwrap().unwrap();
+    assert_eq!(first.account, "fake-account");
+    let mut second = first.clone();
+    second.account = "another-account".into();
+    store.connect(second).unwrap();
+    // The second account has nothing of it.
+    let first_account = std::mem::take(&mut w.fake.account.lock().unwrap().resources);
+
+    let r = clouds.sweep(Some("aws"), false, false).await.unwrap();
+    assert_eq!(store.resources().unwrap().len(), 1, "{:?}", r.resources);
+    let row = r.resources.iter().find(|i| i.action == "keep").unwrap();
+    assert!(row.reason.contains("fake-account"), "{}", row.reason);
+    let e = w.sandboxes.delete("research").await.unwrap_err();
+    assert!(e.to_string().contains("connect that account again"), "{e}");
+    assert_eq!(store.resources().unwrap().len(), 1);
+
+    // Linked to the first again, it is deleted.
+    store.connect(first).unwrap();
+    w.fake.account.lock().unwrap().resources = first_account;
+    w.sandboxes.delete("research").await.unwrap();
+    assert!(inventory(&w).is_empty() && store.resources().unwrap().is_empty());
+}
+
+/// An Azure machine's own interface and (billed) address outlive it when a
+/// create or delete ends half way: they are swept like a machine.
+#[test]
+fn the_parts_of_a_machine_that_is_gone_are_swept() {
+    use cua_byoc::sweep::{Scope, verdict};
+    let now = 1_000_000;
+    let old = now - 86_400;
+    let part = |kind: &str, name: &str| Resource {
+        provider: "azure".into(),
+        id: name.into(),
+        name: name.into(),
+        resource_type: kind.into(),
+        created: old,
+        ..Default::default()
+    };
+    let machine = |state: &str| Resource {
+        state: state.into(),
+        ..part("instance", "cua-azure-1")
+    };
+    let live = model::tags("me", "s", "c", now + 3600);
+    let over = model::tags("me", "s", "c", now - 1);
+    for (kind, name) in [("nic", "cua-azure-1-nic"), ("public_ip", "cua-azure-1-ip")] {
+        let r = part(kind, name);
+        let v =
+            |tags, records: &[Resource], scope| verdict(&r, tags, "me", records, scope, true, now);
+        for scope in [Scope::Auto, Scope::Orphans] {
+            assert!(
+                !v(&live, &[machine("running")], scope).delete,
+                "{kind} in use"
+            );
+            assert!(v(&over, &[], scope).delete, "{kind} expired");
+            assert!(
+                v(&live, &[machine("failed")], scope).delete,
+                "{kind} failed"
+            );
+        }
+        let auto = v(&live, &[], Scope::Auto);
+        assert!(!auto.delete && auto.untracked, "{auto:?}");
+        assert!(v(&live, &[], Scope::Orphans).delete);
+        // Someone else's is never touched.
+        let theirs = model::tags("other", "s", "c", now - 1);
+        assert!(!v(&theirs, &[], Scope::All).delete);
+    }
+}
+
 /// What another process does to a new Space's record while it boots.
 fn while_it_boots(w: &World, change: impl Fn(&Store, &Resource) + Send + Sync + 'static) {
     let (home, relay) = (w.dir.path().to_path_buf(), w.relay.clone());

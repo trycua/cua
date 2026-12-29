@@ -697,11 +697,16 @@ async fn a_child_past_the_trees_budget_gets_a_plain_refusal() {
 #[test]
 fn a_trees_use_counts_its_children_and_their_size() {
     let w = world();
-    let u = super::tree_usage(&w.shared, "local:root");
+    let u = super::tree_usage(&w.shared, "local:root").unwrap();
     // a, a1 and b, with no recorded size: the create defaults.
     assert_eq!((u.spaces, u.vcpus, u.memory_mb), (3, 6, 3 * 4096));
-    assert_eq!(super::tree_usage(&w.shared, "local:a").spaces, 1);
-    assert_eq!(super::tree_usage(&w.shared, "local:owner-dup").spaces, 0);
+    assert_eq!(super::tree_usage(&w.shared, "local:a").unwrap().spaces, 1);
+    assert_eq!(
+        super::tree_usage(&w.shared, "local:owner-dup")
+            .unwrap()
+            .spaces,
+        0
+    );
 }
 
 #[test]
@@ -970,6 +975,12 @@ struct PoolState {
     hold: Option<tokio::sync::mpsc::UnboundedSender<Held>>,
     /// What a cancel answers (`None`: 200).
     cancel: Option<u16>,
+    /// The state of each run that is not `running`.
+    states: std::collections::BTreeMap<String, &'static str>,
+    /// The most runs a list holds, whatever was asked for (0: no limit).
+    list_max: usize,
+    /// No coordinator answers.
+    down: bool,
 }
 
 /// A submit on its way: send what the pool does with it (see
@@ -1001,6 +1012,10 @@ impl FakePool {
         g.calls.push((target.into(), method.into(), p.clone()));
         let run = p["run"].as_str().unwrap_or_default().to_string();
         let none = || (404, json!({"error": "none"}));
+        if g.down {
+            return (503, json!({"error": "no coordinator"}));
+        }
+        let state = |run: &str| g.states.get(run).copied().unwrap_or("running");
         match method {
             "cancel_run" if g.cancel.is_some() => {
                 (g.cancel.unwrap_or_default(), json!({"error": "busy"}))
@@ -1024,7 +1039,7 @@ impl FakePool {
             "run" => match g.jobs.iter().find(|j| j.0 == run) {
                 Some(j) => (
                     200,
-                    json!({"run": j.0, "submitter": j.1, "state": "running"}),
+                    json!({"run": j.0, "submitter": j.1, "state": state(&j.0)}),
                 ),
                 None => none(),
             },
@@ -1033,7 +1048,16 @@ impl FakePool {
                 None => none(),
             },
             "runs" => {
-                let runs: Vec<_> = g.jobs.iter().map(|j| json!({"run": j.0})).collect();
+                // The newest first, as many as asked for (20 unsaid).
+                let asked = p["limit"].as_u64().unwrap_or(20) as usize;
+                let max = if g.list_max > 0 { g.list_max } else { 1000 };
+                let runs: Vec<_> = g
+                    .jobs
+                    .iter()
+                    .rev()
+                    .take(asked.min(max))
+                    .map(|j| json!({"run": j.0, "state": state(&j.0)}))
+                    .collect();
                 (200, json!({"runs": runs}))
             }
             _ => (200, json!({"asked": p})),
@@ -1431,6 +1455,158 @@ async fn a_run_the_pool_did_not_cancel_is_canceled_again() {
     assert!(ledger(&w).runs.is_empty());
 }
 
+/// The job rows by run, as the app reads them.
+fn job_rows(w: &World) -> std::collections::BTreeMap<String, String> {
+    let path = w
+        .shared
+        .runtime
+        .spaces()
+        .home_dir()
+        .join("spawn/job-rows.json");
+    let rows: Vec<super::runs::JobRowOut> =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    rows.into_iter().map(|r| (r.run, r.state)).collect()
+}
+
+/// A run older than the pool's latest twenty keeps the state the pool gives
+/// it: one that is over does not come back as waiting for a computer.
+#[tokio::test]
+async fn a_runs_row_says_what_the_pool_says_however_old_it_is() {
+    // The pool lists every run asked for, or never more than twenty.
+    for list_max in [0, 20] {
+        let pool = FakePool::default();
+        pool.0.lock().unwrap().list_max = list_max;
+        let w = world_with(vec![Arc::new(pool.clone())]);
+        for i in 0..25 {
+            ask(&w, "pool", "submit", submit(&format!("p-{i}")))
+                .await
+                .unwrap();
+        }
+        pool.0.lock().unwrap().states = [
+            ("p-0".into(), "succeeded"),
+            ("p-1".into(), "failed"),
+            ("p-24".into(), "succeeded"),
+        ]
+        .into();
+        for _ in 0..2 {
+            super::bridge::write_job_rows(&w.shared).await;
+            let rows = job_rows(&w);
+            assert_eq!(rows.len(), 23, "{list_max}: {rows:?}");
+            assert!(!rows.contains_key("p-0") && !rows.contains_key("p-24"));
+            assert_eq!(rows["p-1"], "failed");
+            assert_eq!(rows["p-2"], "running");
+        }
+        // A run that is over is asked about once.
+        let asked = pool.calls("run");
+        let times = asked.iter().filter(|p| p["run"] == "p-0").count();
+        // (One of them is the submit's own question.)
+        assert!(times <= 2, "{times}");
+    }
+}
+
+/// While no coordinator answers, the rows stay as they were.
+#[tokio::test]
+async fn a_pool_that_does_not_answer_changes_no_row() {
+    let pool = FakePool::default();
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    for run in ["p-over", "p-runs"] {
+        ask(&w, "pool", "submit", submit(run)).await.unwrap();
+    }
+    pool.0
+        .lock()
+        .unwrap()
+        .states
+        .insert("p-over".into(), "succeeded");
+    super::bridge::write_job_rows(&w.shared).await;
+    let before = job_rows(&w);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before["p-runs"], "running");
+    pool.0.lock().unwrap().down = true;
+    super::bridge::write_job_rows(&w.shared).await;
+    assert_eq!(job_rows(&w), before);
+}
+
+/// Makes the records of the Spaces (their network, place in the tree, grants)
+/// unreadable.
+fn break_records(w: &World) {
+    let path = w.shared.runtime.spaces().registry().meta_path();
+    std::fs::write(path, "{\"local:a\":").unwrap();
+}
+
+/// A Space whose own record can't be read has unknown rules, not none: it
+/// starts nothing until they can be read.
+#[tokio::test]
+async fn a_space_whose_record_cannot_be_read_starts_nothing() {
+    let pool = FakePool::default();
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    let registry = w.shared.runtime.spaces().registry();
+    registry
+        .update_meta("local:a", |m| {
+            m.network = Some(cua_spaces::network::NetworkSettings::none());
+        })
+        .unwrap();
+    make_home(
+        &w,
+        "local:a",
+        super::home::HomeScope {
+            is_home: true,
+            ..Default::default()
+        },
+    );
+    let scoped = super::api::Scoped {
+        shared: w.shared.clone(),
+        space: "local:a".into(),
+    };
+    let claims = super::capability::Claims {
+        space: "local:a".into(),
+        root: "local:root".into(),
+        depth: 1,
+        max_depth: 2,
+        exp: u64::MAX,
+        iat: 0,
+        jti: String::new(),
+        kid: String::new(),
+    };
+    break_records(&w);
+    // `auto` leaves this computer with the network the request carries;
+    // `host:` needs the person's grant.
+    for location in ["auto", "host:my-mac", "local"] {
+        let r = scoped.child_request(
+            &claims,
+            pb::CreateSpaceRequest {
+                location: location.into(),
+                ..Default::default()
+            },
+        );
+        let e = r.expect_err(location);
+        assert_eq!(e.code(), Code::Unavailable, "{location}: {e}");
+    }
+    // A native job runs outside the Space's network rules.
+    let native = serde_json::json!({"run": "p-1", "kind": "machine", "command": ["x"]});
+    let e = ask(&w, "pool", "submit", native).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    assert!(pool.calls("submit").is_empty(), "nothing is sent");
+    assert!(ledger(&w).runs.is_empty(), "nothing is recorded");
+}
+
+/// What a tree holds can't be counted from records that can't be read: that
+/// is not a tree with all its room free.
+#[tokio::test]
+async fn a_tree_that_cannot_be_counted_has_no_room() {
+    let w = world();
+    let ask = super::budget::Ask {
+        vcpus: 1,
+        memory_mb: 512,
+        usd_per_hour: 0.0,
+    };
+    assert!(super::admit(&w.shared, "local:root", ask).is_ok());
+    break_records(&w);
+    let e = super::admit(&w.shared, "local:root", ask)
+        .err()
+        .expect("refused");
+    assert!(e.message().contains("could not be read"), "{e}");
+}
+
 /// Sizes that wrap a sum are past the budget, not free.
 #[tokio::test]
 async fn an_absurd_size_is_past_the_budget() {
@@ -1730,4 +1906,51 @@ async fn a_child_made_in_the_background_stays_in_its_trees_budget() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(adopted, "a parent, a lifetime, a cost and no reservation");
+}
+
+/// Deleting a Space ends its spawn capability, and those of the children
+/// that go with it, before the delete answers, however the Space was named.
+#[tokio::test]
+async fn a_deleted_spaces_capability_ends_with_it() {
+    use cua_proto::daemon::v1::space_service_server::SpaceService as _;
+    let delete = |space: &str| {
+        Request::new(pb::DeleteSpaceRequest {
+            space: space.into(),
+            keep_children: false,
+        })
+    };
+    let engine = Engine::new(true);
+    let w = world_on(vec![], Some(engine));
+    let owner = crate::server::Svc(w.shared.clone());
+    let live = || w.shared.spawn_authority().unwrap().spaces();
+    for (space, root) in [
+        ("a", "root"),
+        ("a1", "root"),
+        ("b", "root"),
+        ("o1", "other"),
+    ] {
+        mint(
+            &w.shared,
+            &format!("local:{space}"),
+            &format!("local:{root}"),
+            1,
+        );
+    }
+    owner.delete_space(delete("a")).await.unwrap();
+    assert_eq!(live(), ["local:b", "local:o1"]);
+    let results = owner
+        .delete_spaces(Request::new(pb::DeleteSpacesRequest {
+            spaces: vec!["b".into()],
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert!(results[0].ok, "{results:?}");
+    assert_eq!(live(), ["local:o1"]);
+    owner
+        .release_space(Request::new(pb::ReleaseSpaceRequest { space: "o1".into() }))
+        .await
+        .unwrap();
+    assert!(live().is_empty(), "{:?}", live());
 }

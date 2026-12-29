@@ -1,9 +1,12 @@
 import copy
 import importlib.util
 import json
+import logging
 import re
 import sys
 from typing import Dict
+
+logger = logging.getLogger("desktopenv.metric.vscode")
 
 
 def check_json_keybindings(actual: str, expected: str, **options) -> float:
@@ -58,8 +61,14 @@ def check_json_settings(actual: str, expected: str, **options) -> float:
     if not actual:
         return 0.0
 
-    with open(actual, "r") as f:
-        data = json.load(f)
+    try:
+        with open(actual, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except ValueError as e:
+        logger.info("The settings file is not JSON: %s", e)
+        return 0.0
+    if not isinstance(data, dict):
+        return 0.0
 
     expect = expected["expected"]
     data_copy = copy.deepcopy(data)

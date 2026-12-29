@@ -1019,6 +1019,11 @@ public final class AppModel {
                 Task { await persistent.loadAgents() }
             }
             if selection == nil, let first = sidebar.selectedId { selection = .space(first) }
+            // The previews of Spaces that are gone (deleted from another
+            // computer, no longer shared) go too, once the list is whole: a
+            // computer that did not answer has not lost its Spaces. As the
+            // list is now: a newer read may have shown while this waited.
+            if !listIncomplete, !listStale, rosterError == nil { thumbnails.retain(Set(spaces.map(\.id))) }
             // A preview for every running Space from the daemon's cache
             // (it survives restarts), before one is opened.
             let running = streamableSpaceIds

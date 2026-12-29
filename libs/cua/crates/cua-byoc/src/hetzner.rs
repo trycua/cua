@@ -90,6 +90,9 @@ pub const DEFAULT_MAX_SERVERS: u32 = 5;
 /// 0.0104 plus the IPv4 address 0.001).
 const ESTIMATE: (&str, f64) = ("cx23", 0.0104 + 0.001);
 
+/// How many polls a stop or delete may take to show (a minute).
+const WAIT_POLLS: u32 = 30;
+
 /// Where the Cua credential store keeps the token (and a fake in tests).
 pub trait TokenStore: Send + Sync + 'static {
     /// The saved token, if any.
@@ -241,11 +244,16 @@ impl Hetzner {
         if let Some(t) = self.staged.lock().unwrap().clone() {
             return Ok(Some((t, Source::Given)));
         }
-        if matches!(conn.auth, Auth::Sealed { .. })
-            && let Some(src) = self.sealed_source()
-            && let Some(t) = src.secret("hetzner").await
-        {
-            return t.map(|t| Some((t, Source::Sealed)));
+        if matches!(conn.auth, Auth::Sealed { .. }) {
+            // This device's own token may be of another project, where every
+            // machine of this link reads as gone.
+            let sealed = match self.sealed_source() {
+                Some(src) => src.secret("hetzner").await,
+                None => None,
+            };
+            return sealed
+                .unwrap_or_else(|| Err(crate::api::cannot_unseal("hetzner")))
+                .map(|t| Some((t, Source::Sealed)));
         }
         Ok(self.saved_token().map(|(t, s)| (Secret::new(t), s)))
     }
@@ -324,7 +332,7 @@ impl Hetzner {
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
             }
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            let v = crate::api::json_body(resp, "hetzner", what).await?;
             return Ok((status, v));
         }
     }
@@ -471,15 +479,10 @@ impl Hetzner {
         }
     }
 
-    /// Waits until the server is in `want` (or gone, for `None`).
-    async fn wait_state(
-        &self,
-        conn: &Connection,
-        id: &str,
-        want: Option<&str>,
-        secs: u64,
-    ) -> Result<bool> {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+    /// Waits until the server is in `want` (or gone, for `None`); `false`
+    /// when it still is not after [`WAIT_POLLS`].
+    async fn wait_state(&self, conn: &Connection, id: &str, want: Option<&str>) -> Result<bool> {
+        let deadline = Instant::now() + self.poll * WAIT_POLLS;
         loop {
             let now = self
                 .get(conn, &format!("/servers/{id}"), "read the server")
@@ -493,6 +496,16 @@ impl Hetzner {
             }
             tokio::time::sleep(self.poll).await;
         }
+    }
+
+    /// The error of a stop or delete Hetzner accepted and did not finish: the
+    /// server keeps its record, so it can be tried again.
+    fn still(&self, state: &str, what: &str, r: &Resource) -> Error {
+        Error::Timeout(format!(
+            "hetzner: {what}: server {} is still {state} after {}s; try again",
+            r.id,
+            (self.poll * WAIT_POLLS).as_secs()
+        ))
     }
 
     /// Every server type Hetzner offers now with its live price and where it
@@ -1172,7 +1185,7 @@ impl CloudApi for Hetzner {
             "shut the server down",
         )
         .await?;
-        if !self.wait_state(conn, &r.id, Some("off"), 60).await? {
+        if !self.wait_state(conn, &r.id, Some("off")).await? {
             self.call(
                 conn,
                 reqwest::Method::POST,
@@ -1181,7 +1194,9 @@ impl CloudApi for Hetzner {
                 "power the server off",
             )
             .await?;
-            self.wait_state(conn, &r.id, Some("off"), 60).await?;
+            if !self.wait_state(conn, &r.id, Some("off")).await? {
+                return Err(self.still("running", "power the server off", r));
+            }
         }
         Ok(())
     }
@@ -1242,7 +1257,9 @@ impl CloudApi for Hetzner {
                 )
                 .await?;
                 // Deleting is asynchronous; a firewall can go only after.
-                self.wait_state(conn, &r.id, None, 60).await?;
+                if !self.wait_state(conn, &r.id, None).await? {
+                    return Err(self.still("there", &what, r));
+                }
             }
         }
         Ok(())

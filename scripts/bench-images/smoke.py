@@ -325,6 +325,10 @@ async def main() -> int:
     # emulation (OSWorld is amd64-only).
     arch = args.arch or (host_arch() if host_arch() in b["arch"] else b["arch"][0])
     tag = f"{args.variant}-{where}-{arch}"
+    # The release trusts this record, so an earlier run's must never stand in
+    # for this run's when the sandbox fails before the record is written.
+    for stale in (f"{tag}.json", f"{tag}-doctor.json"):
+        (evidence / stale).unlink(missing_ok=True)
     work = Path(os.environ.get("CUA_BENCH_WORK", "~/.cache/cua-bench-images")).expanduser()
 
     child = None

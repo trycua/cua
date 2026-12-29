@@ -211,3 +211,65 @@ async fn waking_another_agent_is_checked_and_a_job_that_vanished_is_said() {
     assert!(text.starts_with("JOB j3 lost"), "{text}");
     assert!(text.contains("result is unknown"), "{text}");
 }
+
+/// The log is what the job printed. A key in its last lines stays out of the
+/// thread; the agent still learns how the job ended and where to read more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secret_at_the_end_of_the_log_is_not_posted() {
+    let fx = setup().await;
+    let p = fx.spaces.persistent();
+    let fake_key = format!("{}{}", "AKIA", "ABCDEFGHIJKLMNOP");
+    p.watch_job(&agent("ada", &fx), &fx.space, "j4", "unit tests", None)
+        .unwrap();
+    p.post_job_end(
+        &p.watched_jobs().unwrap()[0],
+        &ended("j4", "exited", Some(1)),
+        Some((&format!("env:\nAWS_ACCESS_KEY_ID={fake_key}\n"), 2048)),
+    )
+    .unwrap();
+    let inbox = call(
+        &fx,
+        &Caller::Owner,
+        "thread_inbox",
+        json!({"space": fx.space, "member": "ada"}),
+    )
+    .await
+    .unwrap();
+    assert!(!inbox.to_string().contains(&fake_key), "{inbox}");
+    let text = inbox["tasks"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("JOB j4 exited exit=1"), "{text}");
+    assert!(text.contains("looks like it holds a secret"), "{text}");
+    assert!(text.contains("offset: <byte>"), "{text}");
+}
+
+/// An agent that works in another Space now is not given this Space's task:
+/// the person is told instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_of_another_space_is_not_woken_for_a_job() {
+    let fx = setup().await;
+    let p = fx.spaces.persistent();
+    let other = MockServer::start(MockAuth::default()).await;
+    let there = fx
+        .spaces
+        .add(&format!("http://{}", other.addr), None, Some("den".into()))
+        .await
+        .unwrap()
+        .id;
+    let w = WatchedJob {
+        space: there.clone(),
+        job: "j5".into(),
+        name: "unit tests".into(),
+        agent: Some("ada".into()),
+        added_ms: 1,
+        misses: 0,
+    };
+    p.post_job_end(&w, &ended("j5", "exited", Some(0)), Some(("ok\n", 3)))
+        .unwrap();
+    let entries = call(&fx, &Caller::Owner, "thread_read", json!({"space": there}))
+        .await
+        .unwrap();
+    let entries = entries["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0]["task"].is_null(), "{entries:?}");
+    assert_eq!(p.feed().list(false, None).unwrap().len(), 1);
+}

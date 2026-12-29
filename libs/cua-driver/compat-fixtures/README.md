@@ -15,8 +15,10 @@ frozen to `0.12.6`, because a compatible later release must change them.
 - `python-package.json` locks package-root exports and callable signatures.
 - `typescript-package.json` locks package subpath exports, declaration exports,
   and the generated `CuaDriver` declaration methods.
-- `cli.json` lists the invocations that other programs in this repository depend
-  on. Every one must parse.
+- `cli.json` lists the public commands with the options other programs use, the
+  `manifest` fields, and invocations that must parse. Every command has to stay
+  in `--help`, `dump-docs` and `manifest`, and every listed subcommand in
+  `dump-docs`.
 - `mcp.json` locks initialize, tools-list envelope/tool fields, and the
   method-not-found error category.
 - `apps/` contains unchanged Rust, Python, and TypeScript applications written
@@ -59,7 +61,10 @@ fixture drops `CursorTrajectoryLike`; no baseline application used these items.
 RFC 2549 independently accepts one additive CLI change: `cua-driver mcp
 --direct`. Bare MCP behavior remains platform-defined (direct on Windows and
 Linux, signed app service on macOS), while `--socket` continues to select an
-explicit service. Release 0.88 is an accepted breaking change of the CLI: it removes the
-`connect`, `mcp-config`, `skills`, `update`, `check-update`, `channel`,
-`manifest`, `test`, `diagnose` and `permissions vnc` commands, and options must
-follow the command.
+explicit service.
+
+Release 0.88 is an accepted breaking change of the CLI: it removes the `test`
+and `diagnose` aliases of `doctor` and the MCP HTTP endpoint, and options must
+follow the command. 0.88.0 also dropped `connect`, `mcp-config`, `skills`,
+`update`, `check-update`, `channel`, `manifest` and `doctor --fix`; 0.88.1
+restores them.

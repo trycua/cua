@@ -22,7 +22,21 @@ jobs:
     needs: installer-compatibility
     if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      # 0.88.0 removed public commands under a breaking title nobody had to
+      # approve. A maintainer adds the label to allow one.
+      - name: Require approval for a breaking title
+        env:
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [[ "$PR_TITLE" =~ ^[a-z]+(\([^\)]+\))?!: ]] &&
+            ! jq -e 'index("breaking-change-approved") != null' <<<"$PR_LABELS" >/dev/null; then
+            echo "::error::A breaking title ('!:') needs the 'breaking-change-approved' label."
+            exit 1
+          fi
+
       - name: Require successful installer certification
         env:
           INSTALLER_CERTIFICATION_RESULT: ${{ needs.installer-compatibility.result }}

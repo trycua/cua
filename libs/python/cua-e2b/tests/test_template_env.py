@@ -1,0 +1,145 @@
+"""ENV and WORKDIR of a template build, with the guest's commands run by a real
+shell on a profile of the test's own. Also what a failed fork leaves behind."""
+
+from __future__ import annotations
+
+import subprocess
+import types
+
+import pytest
+from e2b._backend import CuaMachine
+from e2b.sandbox_async.main import AsyncSandbox
+from e2b.template import _engine
+
+
+@pytest.fixture
+def build(tmp_path, monkeypatch):
+    """Builds steps and returns `probe(command)`: what a login shell started
+    in its home then prints."""
+    profile, home = tmp_path / "profile.sh", tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(_engine, "PROFILE", str(profile))
+    # `sudo` runs the command as it is; `sed -i` is GNU's, which the Linux guest has.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
+    (bin_dir / "sed").write_text(
+        '#!/bin/sh\n[ "$1" = -i ] || exit 9\n'
+        '/usr/bin/sed "$2" "$3" > "$3.new" && mv "$3.new" "$3"\n'
+    )
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    base = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home), "GUEST": "guest value"}
+
+    def shell(command, envs=None, cwd=None):
+        script = f'if [ -f "{profile}" ]; then . "{profile}"; fi\n{command}'
+        return subprocess.run(
+            ["bash", "-c", script],
+            env={**base, **(envs or {})},
+            cwd=cwd or home,
+            capture_output=True,
+            text=True,
+        )
+
+    async def run(command, *, envs=None, cwd=None, **_):
+        r = shell(command, envs, cwd)
+        assert r.returncode == 0, (command, r.stderr)
+        return r
+
+    sandbox = types.SimpleNamespace(sandbox_id="b", commands=types.SimpleNamespace(run=run))
+
+    async def nothing(*_):
+        pass
+
+    async def create(**_):
+        return sandbox
+
+    sandbox.create_snapshot = sandbox.kill = nothing
+    monkeypatch.setattr(AsyncSandbox, "create", create)
+
+    async def go(*steps, parent=None):
+        spec = {"steps": [{"type": t, "args": list(a)} for t, *a in steps]}
+        spec["fromTemplate" if parent else "fromImage"] = parent or "ubuntu"
+        record = types.SimpleNamespace(template_id="t", build_id="b", resources={}, files={})
+        await _engine._vm_build(record, spec, lambda *_: None)
+        return lambda command: shell(command).stdout
+
+    return go
+
+
+async def test_env_values_expand_variables_like_e2b(build, tmp_path):
+    out = tmp_path / "run"
+    probe = await build(
+        ("ENV", "PATH", "/opt/tool/bin:$PATH", "SAME", "[$PATH]"),
+        ("ENV", "NEXT", "${GUEST}-${NONE:-default}", "SEEN", "$SAME"),
+        ("RUN", f'printf %s "$PATH" > {out}'),
+    )
+    path = out.read_text()
+    assert path.startswith("/opt/tool/bin:") and path.endswith("/usr/bin:/bin")
+    assert probe('printf %s "$PATH"') == path  # and in every sandbox of the template
+    assert "/opt/tool/bin" not in probe('printf %s "$SAME"')  # as in a Dockerfile
+    assert probe('printf %s "$SEEN"') == probe('printf %s "$SAME"')
+    assert probe('printf %s "$NEXT"') == "guest value-default"
+
+
+async def test_env_values_never_run_a_command(build, tmp_path):
+    marker = tmp_path / "ran"
+    value = f"$HOME $(touch {marker}) `touch {marker}` \"q\" 'q' \\n 100%"
+    probe = await build(("ENV", "V", value))
+    assert probe('printf %s "$V"') == value.replace("$HOME", str(tmp_path / "home"))
+    assert not marker.exists()
+
+
+async def test_a_child_template_keeps_the_env_and_workdir_of_its_parent(build, tmp_path):
+    one, two = tmp_path / "one dir", tmp_path / "two"
+    await build(("ENV", "A", "1", "B", "1"), ("WORKDIR", str(one)))
+    probe = await build(("ENV", "B", "2$A"), parent="parent")
+    assert probe('echo "$A $B $PWD"').strip() == f"1 21 {one}"
+    probe = await build(("WORKDIR", str(two)), parent="parent")
+    assert probe('echo "$A $B $PWD"').strip() == f"1 21 {two}"
+    # a build from an image starts clean
+    probe = await build(("ENV", "B", "3"))
+    assert probe('echo "$A $B"').strip() == "3"
+
+
+class _Sandboxes:
+    """The SDK's sandbox calls a fork makes without `Space.fork`."""
+
+    def __init__(self, *, no_agent=False, keep_checkpoint=False):
+        self.no_agent, self.keep_checkpoint, self.running = no_agent, keep_checkpoint, []
+
+    def sandboxes(self):
+        return self
+
+    async def checkpoint(self, source, name):
+        pass
+
+    async def delete_checkpoint(self, name):
+        if self.keep_checkpoint:
+            raise RuntimeError("checkpoint in use")
+
+    async def fork(self, checkpoint, name):
+        self.running.append(name)
+
+        async def spacesd(_):
+            if self.no_agent:
+                raise RuntimeError("cua-spacesd did not answer")
+            return object()
+
+        async def delete():
+            self.running.remove(name)
+
+        return types.SimpleNamespace(name=lambda: name, spacesd=spacesd, delete=delete)
+
+
+async def test_a_fork_whose_agent_does_not_answer_is_deleted():
+    sdk = _Sandboxes(no_agent=True)
+    with pytest.raises(RuntimeError, match="did not answer"):
+        await CuaMachine(sdk, "source", object()).fork("copy")
+    assert sdk.running == []
+
+
+async def test_a_fork_is_returned_when_its_checkpoint_cannot_be_deleted():
+    sdk = _Sandboxes(keep_checkpoint=True)
+    fork = await CuaMachine(sdk, "source", object()).fork("copy")
+    assert fork.sandbox_id == "copy" and sdk.running == ["copy"]

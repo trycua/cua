@@ -176,7 +176,9 @@ $PackagesDir  = Join-Path $HomeDir   "packages"
 $CurrentDir   = Join-Path $PackagesDir "current"
 # $AutoStartTask hoisted to the elevation pre-check block above.
 
-# Skill junctions that older releases' `cua-driver skills install` created. Both the current
+# Skill junctions — mirrors the AGENTS list in
+# libs/cua-driver/rust/crates/cua-driver/src/skills.rs (the verb that
+# creates them) so we remove from the same paths. Both the current
 # `cua-driver` name and the pre-rename `cua-driver-rs` name are swept
 # so a user who installed before the rename ends up clean.
 $SkillJunctions = @(

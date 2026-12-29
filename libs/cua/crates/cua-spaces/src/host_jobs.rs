@@ -1126,6 +1126,23 @@ impl JobExecutor for SpacesExecutor {
     }
 }
 
+/// The bytes of a stream or result file handed on for `job`: one more than
+/// it may deliver, so the runner's own cut ([`cua_cluster::model::tail`])
+/// sees that there was more and says so.
+fn kept_bytes(job: &JobSpec) -> usize {
+    (job.max_output_bytes as usize).saturating_add(1)
+}
+
+/// Appends `data` to `buf`, dropping the start once it holds more than twice
+/// `keep`; the last `keep` bytes always stay.
+fn push_tail(buf: &mut Vec<u8>, data: &[u8], keep: usize) {
+    buf.extend_from_slice(data);
+    if buf.len() > keep.saturating_mul(2) {
+        let cut = buf.len() - keep;
+        buf.drain(..cut);
+    }
+}
+
 /// Runs `job`'s command through a Space's cua-spacesd, keeping the tail of
 /// each stream in `out`; stops it on `cancel` or after its timeout (the
 /// guest's own timeout first, this one as the backstop). For elastic
@@ -1147,14 +1164,7 @@ pub async fn run_command(
         Ok(h) => h,
         Err(e) => return ExecEnd::Error(format!("the command did not start: {e}")),
     };
-    let max = job.max_output_bytes as usize;
-    let keep = |buf: &mut Vec<u8>, data: &[u8]| {
-        buf.extend_from_slice(data);
-        if buf.len() > 2 * max {
-            let cut = buf.len() - max;
-            buf.drain(..cut);
-        }
-    };
+    let keep = kept_bytes(job);
     let deadline = tokio::time::Instant::now() + timeout + Duration::from_secs(30);
     loop {
         let event = tokio::select! {
@@ -1169,9 +1179,9 @@ pub async fn run_command(
             }
         };
         match event {
-            Ok(Some(ProcessEvent::Stdout { data, .. })) => keep(&mut out.stdout, &data),
-            Ok(Some(ProcessEvent::Stderr { data, .. })) => keep(&mut out.stderr, &data),
-            Ok(Some(ProcessEvent::Pty { data, .. })) => keep(&mut out.stdout, &data),
+            Ok(Some(ProcessEvent::Stdout { data, .. })) => push_tail(&mut out.stdout, &data, keep),
+            Ok(Some(ProcessEvent::Stderr { data, .. })) => push_tail(&mut out.stderr, &data, keep),
+            Ok(Some(ProcessEvent::Pty { data, .. })) => push_tail(&mut out.stdout, &data, keep),
             Ok(Some(ProcessEvent::Exit(status))) => {
                 if status.timed_out {
                     return ExecEnd::TimedOut;
@@ -1196,11 +1206,10 @@ pub async fn run_command(
     }
 }
 
-/// Reads `job`'s result file (its tail) into `out`, through the sandbox's
-/// cua-spacesd (elastic providers' sandboxes).
+/// Reads `job`'s result file (its tail, [`kept_bytes`]) into `out`, through
+/// the sandbox's cua-spacesd (elastic providers' sandboxes).
 pub async fn read_result(client: &SpacesdClient, job: &JobSpec, out: &mut ExecOutcome) {
-    let max = job.max_output_bytes as usize;
-    match crate::bounded::read_tail(client, &job.result_path, max).await {
+    match crate::bounded::read_tail(client, &job.result_path, kept_bytes(job)).await {
         Ok(tail) => out.result = tail,
         Err(e) => out.result_error = Some(format!("result file {}: {e}", job.result_path)),
     }
@@ -1519,12 +1528,43 @@ pub(crate) mod result_tests {
                 (String::from_utf8(out.result).unwrap(), out.result_error)
             }
         };
-        assert_eq!(read("/r", 9).await, ("xxthe end".into(), None));
-        assert_eq!(read("/r", 0).await, (String::new(), None));
+        // One byte more than the job may deliver: the runner cuts it and
+        // reports the cut.
+        let cut = |(text, _): (String, Option<String>), max: usize| {
+            let (kept, truncated) = cua_cluster::model::tail(text.into_bytes(), max);
+            (String::from_utf8(kept).unwrap(), truncated)
+        };
+        let long = read("/r", 9).await;
+        assert_eq!(long, ("xxxthe end".into(), None));
+        assert_eq!(cut(long, 9), ("xxthe end".into(), true));
+        assert_eq!(cut(read("/r", 0).await, 0), (String::new(), true));
+        // A file that fits exactly is whole.
+        assert_eq!(cut(read("/short", 9).await, 9), ("all of it".into(), false));
         assert_eq!(read("/short", 1024).await, ("all of it".into(), None));
         let (none, error) = read("/missing", 9).await;
         assert!(none.is_empty() && error.unwrap().contains("/missing"));
         let received = received.load(Ordering::SeqCst);
         assert!(received < 1 << 20, "{received} bytes for a 9 byte tail");
+    }
+
+    /// Output whose start was dropped is reported as cut, also when the
+    /// stream ends right after the drop.
+    #[test]
+    fn output_that_lost_its_start_is_reported_as_cut() {
+        let job = JobSpec {
+            max_output_bytes: 4,
+            ..Default::default()
+        };
+        let run = |chunks: &[&[u8]]| {
+            let mut buf = vec![];
+            for c in chunks {
+                push_tail(&mut buf, c, kept_bytes(&job));
+            }
+            assert!(buf.len() <= 2 * kept_bytes(&job));
+            cua_cluster::model::tail(buf, 4)
+        };
+        assert_eq!(run(&[b"0123456789ab"]), (b"89ab".to_vec(), true));
+        assert_eq!(run(&[b"01234567", b"89ab"]), (b"89ab".to_vec(), true));
+        assert_eq!(run(&[b"01", b"23"]), (b"0123".to_vec(), false));
     }
 }

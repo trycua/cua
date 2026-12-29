@@ -1,6 +1,6 @@
 ---
 title: "Serve and configure"
-description: "Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver and telemetry."
+description: "Serve MCP and call tools from the shell; connect agents; run the daemon; grant permissions and diagnose; update and configure the driver."
 ---
 
 {/*
@@ -15,6 +15,15 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver list-tools`](#cua-driver-list-tools) | List every registered MCP tool with a one-line description. |
 | [`cua-driver describe`](#cua-driver-describe) | Print a tool's full description and JSON input schema. |
 | [`cua-driver call`](#cua-driver-call) | Invoke an MCP tool through the running daemon. |
+| [`cua-driver connect`](#cua-driver-connect) | Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver. |
+| [`cua-driver mcp-config`](#cua-driver-mcp-config) | Print the MCP setup for one client and install its skill pack. |
+| [`cua-driver skills`](#cua-driver-skills) | Install, update, inspect, or remove the optional agent skill pack. |
+| [`cua-driver skills install`](#cua-driver-skills-install) | Fetch the versioned skill pack and link detected agents. |
+| [`cua-driver skills update`](#cua-driver-skills-update) | Refresh the local skill pack and links. |
+| [`cua-driver skills uninstall`](#cua-driver-skills-uninstall) | Remove agent skill links. |
+| [`cua-driver skills status`](#cua-driver-skills-status) | Report local skill-pack and per-agent link state. |
+| [`cua-driver skills path`](#cua-driver-skills-path) | Print the local skill-pack path. |
+| [`cua-driver manifest`](#cua-driver-manifest) | Emit a stable JSON description of the CLI surface. |
 | [`cua-driver dump-docs`](#cua-driver-dump-docs) | Output machine-readable CLI and MCP documentation JSON. |
 | [`cua-driver serve`](#cua-driver-serve) | Run Cua Driver as a long-running daemon. |
 | [`cua-driver stop`](#cua-driver-stop) | Ask the running daemon to exit gracefully. |
@@ -43,6 +52,8 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver kwin-capture on`](#cua-driver-kwin-capture-on) | Turn it on; on KWin 6.7 and older also write the desktop entry KWin checks. |
 | [`cua-driver kwin-capture off`](#cua-driver-kwin-capture-off) | Turn it off, remove the desktop entry and unload the Cua KWin helper. |
 | [`cua-driver doctor`](#cua-driver-doctor) | Check permissions, the desktop backend, the daemon and screen capture. |
+| [`cua-driver diagnose`](#cua-driver-diagnose) | Alias of `cua-driver doctor`. |
+| [`cua-driver test`](#cua-driver-test) | Alias of `cua-driver doctor`. |
 | [`cua-driver config`](#cua-driver-config) | Read or change persistent driver configuration. |
 | [`cua-driver config show`](#cua-driver-config-show) | Print the full config. |
 | [`cua-driver config get`](#cua-driver-config-get) | Print one config key. |
@@ -52,7 +63,13 @@ description: "Serve MCP and call tools from the shell; run the daemon; grant per
 | [`cua-driver telemetry enable`](#cua-driver-telemetry-enable) | Persistently enable telemetry. |
 | [`cua-driver telemetry disable`](#cua-driver-telemetry-disable) | Persistently disable every telemetry request. |
 | [`cua-driver telemetry status`](#cua-driver-telemetry-status) | Show the effective setting and where it comes from. |
+| [`cua-driver telemetry inspect`](#cua-driver-telemetry-inspect) | Print a sample of an event. |
 | [`cua-driver telemetry reset-id`](#cua-driver-telemetry-reset-id) | Erase the installation ID and event markers. |
+| [`cua-driver update`](#cua-driver-update) | Check for an update and optionally apply it. |
+| [`cua-driver check-update`](#cua-driver-check-update) | Check whether a newer cua-driver release is available. |
+| [`cua-driver channel`](#cua-driver-channel) | Inspect or change the stable/nightly update channel. |
+| [`cua-driver channel status`](#cua-driver-channel-status) | Show the selected and current release channels. |
+| [`cua-driver channel set`](#cua-driver-channel-set) | Save stable or nightly as the update channel. |
 | [`cua-driver version`](#cua-driver-version) | Print the version. |
 
 Every command also accepts the [global options](/cua-driver/reference/cli#global-options).
@@ -173,6 +190,206 @@ cua-driver call get_window_state '{"pid":844,"window_id":10725,"since":"s0000002
 
 # Return the structured elements instead of the markdown tree
 cua-driver call get_window_state '{"pid":844,"window_id":10725,"tree_format":"elements"}'
+```
+
+## `cua-driver connect`
+
+Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver.
+
+Registers one server named cua-driver with each agent found (through the agent's own CLI, or by merging into Cursor's or Droid's mcp.json without touching other entries) and installs the skill pack. For Droid it also rates each action tool medium in ~/.factory/settings.json, so `droid exec --auto medium` runs them. An agent already connected, including under the older Claude Code name cua-computer-use, is left alone, so it is safe to run again. An agent whose cua-driver server launches a different Cua Driver, such as the one inside Cua Spaces, is reported and left as is unless --replace is given. One agent failing does not stop the others; the exit code is non-zero only when an agent was found and none could be connected.
+
+```text output
+cua-driver connect [OPTIONS] [<clients>...]
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<clients>...` | string | optional | Connect only these agents (claude, codex, cursor or droid). Default: every agent found. Repeatable. |
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-connect--client"></span>`--client` | string |  | Same as naming the agent. Repeat for several. Repeatable. |
+| <span id="cua-driver-connect--dry-run"></span>`--dry-run` | boolean | `false` | Show what would be connected without changing anything. |
+| <span id="cua-driver-connect--replace"></span>`--replace` | boolean | `false` | Switch an agent that uses another Cua Driver, such as the one inside Cua Spaces, to this one. |
+| <span id="cua-driver-connect--json"></span>`--json` | boolean | `false` | Emit machine-readable output. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-connect"
+# Connect every agent found on this computer
+cua-driver connect
+
+# Show what would change for Claude Code
+cua-driver connect claude --dry-run
+
+# Print the result for each agent as JSON
+cua-driver connect --json
+
+# Switch agents that use another Cua Driver to this one
+cua-driver connect --replace
+```
+
+## `cua-driver mcp-config`
+
+Print the MCP setup for one client and install its skill pack.
+
+Clients: claude, codex, cursor, antigravity, openclaw, opencode, hermes, pi, prime-agent, qwen, droid, zcode and deepseek-harness. Without one, prints a generic mcpServers entry. A named client also gets the cua-driver skill pack (not qwen, droid or zcode, which have no skills folder), and one line on stderr says where.
+
+```text output
+cua-driver mcp-config [OPTIONS] [<client>]
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<client>` | string | optional | Client to print configuration for. |
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-mcp-config--client"></span>`--client` | string |  | Same as naming the client. |
+| <span id="cua-driver-mcp-config--no-skills"></span>`--no-skills` | boolean | `false` | Do not install the cua-driver skill pack for the client. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-mcp-config"
+# Print a generic mcpServers entry
+cua-driver mcp-config
+
+# Print setup for Codex and install its skill pack
+cua-driver mcp-config codex
+
+# Print setup for Codex only
+cua-driver mcp-config --client codex --no-skills
+```
+
+## `cua-driver skills`
+
+Install, update, inspect, or remove the optional agent skill pack.
+
+Without a subcommand, reports the state of the pack and its links.
+
+```text output
+cua-driver skills [COMMAND]
+```
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-skills"
+# Report skill-pack state
+cua-driver skills
+```
+
+### `cua-driver skills install`
+
+Fetch the versioned skill pack and link detected agents.
+
+```text output
+cua-driver skills install [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-skills-install--from"></span>`--from` | `main` |  | Fetch from the main branch instead of the tagged release. |
+| <span id="cua-driver-skills-install--all-platforms"></span>`--all-platforms` | boolean | `false` | Keep platform-specific skill files for every platform. |
+| <span id="cua-driver-skills-install--force"></span>`--force` | boolean | `false` | Re-fetch the skill pack even when a local copy exists. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-skills-install"
+# Install the skill pack and link detected agents
+cua-driver skills install
+
+# Install the latest skill pack from main
+cua-driver skills install --from main
+```
+
+### `cua-driver skills update`
+
+Refresh the local skill pack and links.
+
+```text output
+cua-driver skills update [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-skills-update--from"></span>`--from` | `main` |  | Fetch from the main branch instead of the tagged release. |
+| <span id="cua-driver-skills-update--all-platforms"></span>`--all-platforms` | boolean | `false` | Keep platform-specific skill files for every platform. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-skills-update"
+# Refresh the skill pack and links
+cua-driver skills update
+```
+
+### `cua-driver skills uninstall`
+
+Remove agent skill links.
+
+```text output
+cua-driver skills uninstall [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-skills-uninstall--all"></span>`--all` | boolean | `false` | Also delete the local skill-pack copy. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-skills-uninstall"
+# Remove the links and the local copy
+cua-driver skills uninstall --all
+```
+
+### `cua-driver skills status`
+
+Report local skill-pack and per-agent link state. The default subcommand.
+
+```text output
+cua-driver skills status
+```
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-skills-status"
+# Report skill-pack and link state
+cua-driver skills status
+```
+
+### `cua-driver skills path`
+
+Print the local skill-pack path.
+
+```text output
+cua-driver skills path
+```
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-skills-path"
+# Print the skill-pack path
+cua-driver skills path
+```
+
+## `cua-driver manifest`
+
+Emit a stable JSON description of the CLI surface.
+
+Consumers can use this instead of hardcoding launch arguments such as the MCP invocation.
+
+```text output
+cua-driver manifest [OPTIONS]
+```
+
+| Flag | Short | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| <span id="cua-driver-manifest--pretty"></span>`--pretty` | `-p` | boolean | `false` | Pretty-print JSON. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-manifest"
+# Print the CLI surface as JSON
+cua-driver manifest --pretty
 ```
 
 ## `cua-driver dump-docs`
@@ -766,7 +983,7 @@ cua-driver kwin-capture off
 
 Check permissions, the desktop backend, the daemon and screen capture.
 
-Exits non-zero when any check is an error.
+Exits non-zero when any check is an error. On macOS it also warns about other copies of CuaDriver.app that macOS can launch instead of the installed one.
 
 ```text output
 cua-driver doctor [OPTIONS]
@@ -775,6 +992,7 @@ cua-driver doctor [OPTIONS]
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="cua-driver-doctor--json"></span>`--json` | boolean | `false` | Emit the report as JSON. |
+| <span id="cua-driver-doctor--fix"></span>`--fix` | boolean | `false` | On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted. |
 
 **Examples**
 
@@ -784,6 +1002,59 @@ cua-driver doctor
 
 # Emit the report as JSON
 cua-driver doctor --json
+
+# Make macOS forget extra copies of the app (deletes no files)
+cua-driver doctor --fix
+```
+
+## `cua-driver diagnose`
+
+Alias of `cua-driver doctor`.
+
+Prints the same report.
+
+```text output
+cua-driver diagnose [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-diagnose--json"></span>`--json` | boolean | `false` | Emit the report as JSON. |
+| <span id="cua-driver-diagnose--fix"></span>`--fix` | boolean | `false` | On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-diagnose"
+# Print the report to paste into an issue
+cua-driver diagnose
+
+# Emit the report as JSON
+cua-driver diagnose --json
+```
+
+## `cua-driver test`
+
+Alias of `cua-driver doctor`.
+
+Runs the same probes with the same exit code. The installers call it as their last step.
+
+```text output
+cua-driver test [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-test--json"></span>`--json` | boolean | `false` | Emit the report as JSON. |
+| <span id="cua-driver-test--fix"></span>`--fix` | boolean | `false` | On macOS, make LaunchServices forget every other copy of CuaDriver.app. No files are deleted. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-test"
+# Run the checks
+cua-driver test
+
+# Emit the report as JSON
+cua-driver test --json
 ```
 
 ## `cua-driver config`
@@ -972,6 +1243,31 @@ cua-driver telemetry status [OPTIONS]
 cua-driver telemetry status --json
 ```
 
+### `cua-driver telemetry inspect`
+
+Print a sample of an event. Sends nothing.
+
+The sample has the properties the event carries, with fixed example values and no installation ID. Most of these are only ever counted in cua_driver_daily_summary.
+
+```text output
+cua-driver telemetry inspect [OPTIONS] <EVENT>
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<EVENT>` | `cua_driver_installation_registered` \| `cua_driver_release_installed` \| `cua_driver_daily_summary` \| `cua_driver_serve` \| `cua_driver_cli_completed` \| `cua_driver_mcp_session_started` \| `cua_driver_mcp_tool_completed` \| `cua_driver_mcp_startup_completed` \| `cua_driver_agent_session_started` \| `cua_driver_agent_session_ended` \| `cua_driver_permissions_gate_started` \| `cua_driver_permissions_gate_dismissed` \| `cua_driver_permissions_gate_completed` \| `cua_driver_update_checked` \| `cua_driver_update_apply_started` \| `cua_driver_update_apply_completed` | required | Event name. |
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-telemetry-inspect--json"></span>`--json` | boolean | `false` | Emit JSON. The output is always JSON. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-telemetry-inspect"
+# See what the daily summary contains
+cua-driver telemetry inspect cua_driver_daily_summary
+```
+
 ### `cua-driver telemetry reset-id`
 
 Erase the installation ID and event markers. Keeps the preference.
@@ -985,6 +1281,119 @@ cua-driver telemetry reset-id
 ```bash test="cli-shape" id="ref-cua-driver-telemetry-reset-id"
 # Erase the installation ID
 cua-driver telemetry reset-id
+```
+
+## `cua-driver update`
+
+Check for an update and optionally apply it.
+
+--apply runs the canonical installer script for this platform, pinned to the version the check found. A Driver that pacman, pip or a host app installed reports how to update it instead.
+
+```text output
+cua-driver update [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-update--apply"></span>`--apply` | boolean | `false` | Download and install the latest release when one is available. |
+| <span id="cua-driver-update--json"></span>`--json` | boolean | `false` | Emit the structured update-state payload. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-update"
+# Check and print the install command
+cua-driver update
+
+# Install the latest release
+cua-driver update --apply
+```
+
+## `cua-driver check-update`
+
+Check whether a newer cua-driver release is available.
+
+Read-only. Exits non-zero only when the lookup fails and no cached answer can stand in.
+
+```text output
+cua-driver check-update [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-check-update--json"></span>`--json` | boolean | `false` | Emit a machine-readable JSON payload. |
+| <span id="cua-driver-check-update--no-cache"></span>`--no-cache` | boolean | `false` | Skip the 1-hour on-disk cache and look up the latest release again. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-check-update"
+# Check for a newer release
+cua-driver check-update
+
+# Check now, as JSON
+cua-driver check-update --json --no-cache
+```
+
+## `cua-driver channel`
+
+Inspect or change the stable/nightly update channel.
+
+Selection is persistent but never installs by itself; use cua-driver update --apply after changing it. Without a subcommand, shows the channels.
+
+```text output
+cua-driver channel [OPTIONS] [COMMAND]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-channel--json"></span>`--json` | boolean | `false` | Emit machine-readable channel state. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-channel"
+# Show the selected release channel
+cua-driver channel
+```
+
+### `cua-driver channel status`
+
+Show the selected and current release channels. The default subcommand.
+
+```text output
+cua-driver channel status [OPTIONS]
+```
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-channel-status--json"></span>`--json` | boolean | `false` | Emit machine-readable channel state. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-channel-status"
+# Show the channels as JSON
+cua-driver channel status --json
+```
+
+### `cua-driver channel set`
+
+Save stable or nightly as the update channel.
+
+```text output
+cua-driver channel set [OPTIONS] <channel>
+```
+
+| Argument | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<channel>` | `stable` \| `nightly` | required | Release channel. |
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="cua-driver-channel-set--json"></span>`--json` | boolean | `false` | Emit machine-readable channel state. |
+
+**Examples**
+
+```bash test="cli-shape" id="ref-cua-driver-channel-set"
+# Follow nightly builds (then run update --apply)
+cua-driver channel set nightly
 ```
 
 ## `cua-driver version`
@@ -1008,5 +1417,5 @@ cua-driver version
 | --- | --- |
 | `0` | Success. |
 | `1` | Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error). |
-| `2` | Invalid input: tool arguments that are not valid JSON. |
+| `2` | Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`. |
 | `64` | Usage error: an unknown or missing command, option or value, or conflicting options. |

@@ -126,6 +126,17 @@ def test_cargo_runs_without_sccache_when_it_did_not_install():
     assert "if sccache --start-server" in route["run"]
 
 
+def test_save_reports_stats_before_stopping_the_server(tmp_path):
+    action = REPO_ROOT / ".github/actions/rust-cache-save/action.yml"
+    report, save = yaml.safe_load(action.read_text())["runs"]["steps"]
+    # An unavailable stats server must not prevent the save.
+    stub = 'sccache() { echo "$1" >>calls; echo "cache statistics"; return 1; }\n'
+    output = subprocess.check_output(["bash", "-eu", "-c", stub + report["run"]], cwd=tmp_path, text=True)
+    assert (tmp_path / "calls").read_text().splitlines() == ["--show-stats", "--stop-server"]
+    assert "cache statistics" in output
+    assert save["uses"].startswith("actions/cache/save@")
+
+
 def test_a_job_that_saves_after_its_steps_saves_with_always():
     """A rust-cache step with save-always "true" leaves the save to a later rust-cache-save step. That step
     must run with always() and read the same step's outputs, or the warm compile is lost whenever a test

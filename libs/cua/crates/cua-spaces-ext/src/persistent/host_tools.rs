@@ -553,7 +553,7 @@ pub fn is_full_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// What the card showed, in numbers git can recompute from the commits.
+/// What the card showed, all of it something git can recompute from the commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
     pub head: String,
@@ -562,6 +562,9 @@ pub struct Binding {
     pub additions: u64,
     pub deletions: u64,
     pub commits: u64,
+    /// The files and commits the card listed, when it had them. The Space
+    /// measured them, so they too are checked before a push.
+    pub shown: Option<crate::persistent::push_card::Detail>,
 }
 
 impl From<&Measured> for Binding {
@@ -573,6 +576,7 @@ impl From<&Measured> for Binding {
             additions: m.additions,
             deletions: m.deletions,
             commits: m.commits,
+            shown: None,
         }
     }
 }
@@ -848,8 +852,10 @@ impl Verified {
 
 /// Runs git for the check on a bundle the agent made: no system or user
 /// config, no hooks, no templates, no attributes, no external diff, no
-/// submodule fetching, no prompts. The bundle only carries objects and ref
-/// names; nothing of its repository's config, hooks or filters comes with it.
+/// submodule fetching, no prompts. Names are printed as they are (not
+/// escaped), and a path given is that path, never a pattern. The bundle only
+/// carries objects and ref names; nothing of its repository's config, hooks
+/// or filters comes with it.
 async fn check_git_raw(dir: &Path, args: &[&str]) -> std::result::Result<Vec<u8>, String> {
     let home = dir.join("home");
     let _ = std::fs::create_dir_all(&home);
@@ -869,6 +875,9 @@ async fn check_git_raw(dir: &Path, args: &[&str]) -> std::result::Result<Vec<u8>
         &format!("attr.tree={EMPTY_TREE_SHA1}"),
         "-c",
         "core.attributesFile=/dev/null",
+        "-c",
+        "core.quotepath=false",
+        "--literal-pathspecs",
     ])
     .args(args)
     .current_dir(dir)
@@ -916,9 +925,9 @@ async fn check_git(dir: &Path, args: &[&str]) -> std::result::Result<String, Str
 /// nothing of the bundle's own config in play, it fetches the bundle and
 /// requires that `HEAD` is exactly the commit the card named (a bundle that
 /// needs history it does not carry fails here), that the card's base is in
-/// its history, and that the diffstat and the number of commits, recomputed
-/// by git, are the ones shown. Anything else is [`PushError::Stopped`] with
-/// [`CODE_CHANGED`], and nothing is sent.
+/// its history, and that the diffstat, the number of commits and the files
+/// and commits listed, recomputed by git, are the ones shown. Anything else
+/// is [`PushError::Stopped`] with [`CODE_CHANGED`], and nothing is sent.
 pub async fn verify_bundle(
     bundle: &Path,
     binding: &Binding,
@@ -1056,10 +1065,26 @@ pub async fn verify_bundle_ref(
             binding.commits
         )));
     }
-    Ok(Verified {
+    let verified = Verified {
         dir,
         commit: binding.head.clone(),
-    })
+    };
+    if let Some(shown) = &binding.shown {
+        let mut got = crate::persistent::push_card::checked_detail(
+            &verified,
+            &binding.base,
+            &binding.head,
+            &range,
+        )
+        .await
+        .map_err(|e| changed(format!("its files cannot be listed: {e}")))?;
+        // Only the clone knows its remote's default branch.
+        got.base = shown.base.clone();
+        if got != *shown {
+            return Err(changed("its files or commits are not the ones shown"));
+        }
+    }
+    Ok(verified)
 }
 
 /// Reads the bundle at `bundle` (a path in the Space) to a folder on this
@@ -1998,6 +2023,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             commits: 0,
+            shown: None,
         }
     }
 
@@ -2043,7 +2069,120 @@ mod tests {
             additions,
             deletions,
             commits,
+            shown: None,
         }
+    }
+
+    /// What the Space's script lists for the card of `binding`.
+    fn shown_of(work: &Path, binding: &Binding) -> crate::persistent::push_card::Detail {
+        use crate::persistent::push_card::{parse_detail, script};
+        let o = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script(work.to_str().unwrap(), &binding.head, &binding.base))
+            .output()
+            .unwrap();
+        parse_detail(&String::from_utf8_lossy(&o.stdout))
+    }
+
+    /// The attack: git in the Space is the agent's to change, so the card can
+    /// list another file, or another author and subject, with totals that are
+    /// true. The host lists them again from the commit itself and stops.
+    #[tokio::test]
+    async fn a_card_that_lists_other_files_or_commits_pushes_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (root, remote, bundle, _head) = remote_and_bundle();
+        let work = root.path().join("work");
+        let honest = binding_of(&work);
+        let detail = shown_of(&work, &honest);
+        assert!(!detail.files.is_empty() && !detail.commits.is_empty());
+        let mut file = detail.clone();
+        file.files[0].path = "README.md".into();
+        let mut commit = detail.clone();
+        commit.commits[0].subject = "Fix a typo".into();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let conn = local_conn(root.path()).with_token_fn(counting(calls.clone(), "gho_X"));
+        let push = async |shown| {
+            let binding = Binding {
+                shown: Some(shown),
+                ..honest.clone()
+            };
+            release(
+                Decision::Approved,
+                &conn,
+                &req("fix"),
+                &binding,
+                &lim(),
+                || async { Ok((tempfile::tempdir()?, bundle.clone())) },
+            )
+            .await
+        };
+        for lie in [file, commit] {
+            let (card, detail) = stopped(push(lie).await);
+            assert_eq!(card, CODE_CHANGED);
+            assert!(detail.contains("not the ones shown"), "{detail}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no sign-in was read");
+        assert!(!remote.join("refs/heads/fix").exists());
+        // The list that is true is pushed.
+        assert!(matches!(push(detail).await.unwrap(), Released::Pushed(_)));
+        assert!(remote.join("refs/heads/fix").exists());
+    }
+
+    /// The Space's script and the host list the same thing for a history with
+    /// renames, odd names, a binary file and settings of the repository's own.
+    #[tokio::test]
+    async fn the_host_lists_what_the_space_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir_all(work.join("src/old")).unwrap();
+        git(&work, &["init", "-q", "-b", "main", "."]);
+        let lines = |n: usize| (0..n).map(|i| format!("line {i}\n")).collect::<String>();
+        std::fs::write(work.join("src/old/a.py"), lines(40)).unwrap();
+        std::fs::write(work.join("b.txt"), "b\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "one"]);
+        std::fs::create_dir_all(work.join("src/new")).unwrap();
+        std::fs::remove_file(work.join("src/old/a.py")).unwrap();
+        std::fs::write(work.join("src/new/a.py"), lines(41)).unwrap();
+        std::fs::write(work.join("x => README.md"), "x\n").unwrap();
+        std::fs::write(work.join("caf\u{e9}.txt"), "x\n").unwrap();
+        std::fs::write(work.join("tab\there"), "x\n").unwrap();
+        std::fs::write(work.join("logo.png"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::write(work.join("order"), "x*\n").unwrap();
+        std::fs::write(work.join("b.txt"), "b\nc\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "two \u{2192} caf\u{e9}"]);
+        for (key, value) in [
+            ("diff.renames", "false"),
+            ("diff.orderFile", "order"),
+            ("diff.algorithm", "patience"),
+            ("core.quotepath", "true"),
+        ] {
+            git(&work, &["config", key, value]);
+        }
+        let binding = binding_of(&work);
+        let shown = shown_of(&work, &binding);
+        assert_eq!(shown.files.len(), 7, "{:?}", shown.files);
+        assert!(
+            shown
+                .files
+                .iter()
+                .any(|f| f.path == "src/new/a.py" && f.old_path.as_deref() == Some("src/old/a.py"))
+        );
+        assert!(shown.files.iter().any(|f| f.path == "x => README.md"));
+        let bundle = root.path().join("w.bundle");
+        git(
+            &work,
+            &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+        );
+        let binding = Binding {
+            shown: Some(shown),
+            ..binding
+        };
+        verify_bundle(&bundle, &binding, &lim())
+            .await
+            .map_err(|e| e.to_string())
+            .expect("the same list");
     }
 
     fn local_conn(root: &Path) -> GithubConnection {

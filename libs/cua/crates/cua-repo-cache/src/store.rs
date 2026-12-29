@@ -242,8 +242,9 @@ pub fn entry(root: &Path, key: &str) -> Option<Entry> {
 }
 
 /// Records `e` and the stamps a Space checks, last the `.ok` stamp (a mirror
-/// without it is not used).
-pub fn publish(root: &Path, e: &Entry, fresh: bool) -> std::io::Result<()> {
+/// without it is not used). `confirmed_ms`: when the remote's refs were read,
+/// if the mirror has them.
+pub fn publish(root: &Path, e: &Entry, confirmed_ms: Option<u64>) -> std::io::Result<()> {
     let key = &e.key;
     write_atomic(&side(root, key, "url"), e.url.as_bytes())?;
     write_atomic(
@@ -258,16 +259,18 @@ pub fn publish(root: &Path, e: &Entry, fresh: bool) -> std::io::Result<()> {
         .map(|p| format!("{} {}\n", p.size, p.name))
         .collect();
     write_atomic(&side(root, key, "ok"), ok.as_bytes())?;
-    if fresh {
-        stamp_fresh(root, key)?;
+    if let Some(ms) = confirmed_ms {
+        stamp_fresh(root, key, ms)?;
     }
     Ok(())
 }
 
-pub fn stamp_fresh(root: &Path, key: &str) -> std::io::Result<()> {
+/// Records that the mirror had what the remote had at `confirmed_ms`. A Space
+/// is served from it without asking the remote for a while after that.
+pub fn stamp_fresh(root: &Path, key: &str, confirmed_ms: u64) -> std::io::Result<()> {
     write_atomic(
         &side(root, key, "fresh"),
-        format!("{}\n", now_ms() / 1000).as_bytes(),
+        format!("{}\n", confirmed_ms / 1000).as_bytes(),
     )
 }
 

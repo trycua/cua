@@ -126,8 +126,10 @@ if [ "$SSH" = 1 ]; then ssh-keygen -q -t ed25519 -N "" -f "$SSH_KEY"; fi
             echo "    ssh_authorized_keys: [\"$(cat "$SSH_KEY.pub")\"]"
         fi
         if [ -n "$ENV_TOKEN" ]; then
+            # A JSON string is a YAML string, whatever the token contains.
+            token_yaml="$(ENV_TOKEN="$ENV_TOKEN" python3 -c 'import json, os; print(json.dumps(os.environ["ENV_TOKEN"]))')"
             echo "write_files:"
-            echo "  - {path: /etc/cua/env-token, permissions: '0640', owner: 'root:root', content: '$ENV_TOKEN'}"
+            echo "  - {path: /etc/cua/env-token, permissions: '0640', owner: 'root:root', content: $token_yaml}"
             echo "runcmd:"
             # Restart cua-spacesd only if it started before cloud-init's files
             # landed (the unit is ordered after cloud-init.service, so it

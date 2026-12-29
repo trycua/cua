@@ -252,3 +252,41 @@ def test_verify_exits_with_the_result(tmp_path, test, exit_code):
         (tmp_path / "app/linux/test_install.py").write_text(test, encoding="utf-8")
     result = CliRunner().invoke(cli, ["verify", "app", "--apps-dir", str(tmp_path)])
     assert result.exit_code == exit_code, result.output
+
+
+# -- clean-up of the catalog -----------------------------------------------------
+
+
+def _deduplicated(tmp_path, *names):
+    pytest.importorskip("thefuzz")
+    from cua_sandbox_apps.discovery.dedup import deduplicate
+
+    source, target = tmp_path / "in.jsonl", tmp_path / "out.jsonl"
+    source.write_text("".join(json.dumps({"name": name}) + "\n" for name in names))
+    count = deduplicate(source, target)
+    kept = [json.loads(line)["name"] for line in target.read_text().splitlines()]
+    assert count == len(kept)
+    return kept
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("Notepad", "Notepad++"), ("C", "C++", "C#"), ("2048", "360", "1942")],
+    ids=["plus", "languages", "numbers"],
+)
+def test_different_apps_are_not_merged(tmp_path, names):
+    assert _deduplicated(tmp_path, *names) == list(names)
+
+
+def test_versions_and_suffixes_of_one_app_are_merged(tmp_path):
+    assert _deduplicated(tmp_path, "Blender", "blender 4.2", "Blender App") == ["Blender"]
+    assert _deduplicated(tmp_path, "Notepad++", "notepad++ 8.6") == ["Notepad++"]
+
+
+def test_a_search_result_without_a_text_does_not_stop_the_batch():
+    results = [{"title": None, "body": None}, {"title": "Site", "body": "About"}]
+    record = batch_enrich._make_batch_record(
+        {"name": "App", "_search_results": {"q": results}}, "m"
+    )
+    prompt = record["modelInput"]["messages"][0]["content"]
+    assert "Site: About" in prompt and "None" not in prompt

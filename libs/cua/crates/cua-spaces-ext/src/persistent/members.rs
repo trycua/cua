@@ -125,13 +125,31 @@ pub struct MemberOptions {
     pub durable: bool,
     pub on: Option<String>,
     pub once: bool,
+    /// Parallel sessions; `None` leaves a member's as they are (a new one: 1).
     pub sessions: Option<u32>,
-    /// Who can task, control and approve it (`None`: the defaults).
+    /// Who can task, control and approve it; `None` leaves a member's as
+    /// they are (a new one: the defaults).
     pub rights: Option<Rights>,
     /// `on: auto`: the durable Space (by name) `spec.space` is now.
     pub durable_space: Option<String>,
     /// Keep a run ready ([`Policy::standby`]); `None` leaves it as it is.
     pub standby: Option<bool>,
+}
+
+impl MemberOptions {
+    /// The options `rec` has now: adding it again with these changes nothing
+    /// its owner set.
+    pub(crate) fn of(rec: &AgentRecord) -> MemberOptions {
+        MemberOptions {
+            durable: rec.policy.durable,
+            on: Some(rec.policy.on.clone()),
+            once: rec.policy.once,
+            sessions: None,
+            rights: None,
+            durable_space: rec.durable_space.clone(),
+            standby: None,
+        }
+    }
 }
 
 /// An answer to an approval, as `thread_post` gets it.
@@ -417,7 +435,8 @@ impl Persistent {
     /// [`MAX_SESSIONS`] sessions. Its Space's `.cua/setup` runs before it
     /// gets a task. A member of that name that exists already in the Space
     /// (same harness, for example one an older Cua created) takes the new
-    /// policy. A name used by another Space does not matter: each Space's
+    /// policy, but keeps the rights and the sessions `opts` does not name:
+    /// who may use an agent changes only when someone says so. A name used by another Space does not matter: each Space's
     /// `@claude` is its own.
     pub fn add_member(
         &self,
@@ -507,11 +526,11 @@ impl Persistent {
                 on,
                 once: opts.once,
                 guard: true,
-                rights: opts.rights.clone(),
+                rights: opts.rights.clone().or_else(|| r.policy.rights.clone()),
                 standby: opts.standby.unwrap_or(r.policy.standby),
             };
             r.durable_space = opts.durable_space.clone();
-            r.sessions = opts.sessions.unwrap_or(1);
+            r.sessions = opts.sessions.unwrap_or(r.sessions).max(1);
             r.setup = super::durable::setup::PENDING.into();
             r.setup_note.clear();
         })?;

@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from cua_sandbox.sandbox import Sandbox
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxHandler:
@@ -63,10 +66,19 @@ class SandboxHandler:
             return
         start = path[0]
         await self._sb.mouse.mouse_down(start["x"], start["y"])
-        for point in path[1:]:
-            await self._sb.mouse.move(point["x"], point["y"])
-        end = path[-1]
-        await self._sb.mouse.mouse_up(end["x"], end["y"])
+        last = start
+        try:
+            for point in path[1:]:
+                await self._sb.mouse.move(point["x"], point["y"])
+                last = point
+        except BaseException:
+            # A button left pressed would turn every later move into a drag.
+            try:
+                await self._sb.mouse.mouse_up(last["x"], last["y"])
+            except Exception:
+                logger.warning("Could not release the button of a failed drag", exc_info=True)
+            raise
+        await self._sb.mouse.mouse_up(last["x"], last["y"])
 
     async def get_current_url(self) -> str:
         return ""

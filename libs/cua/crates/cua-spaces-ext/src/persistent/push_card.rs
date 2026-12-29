@@ -7,13 +7,17 @@
 //! core (`cua-spaces-app-core::thread_cards`) turns it into the words and
 //! bars every app shows.
 //!
+//! The Space measures it, so it is only what the Space says until the push:
+//! what was shown goes into the approval's `Binding`, and the host measures
+//! the commit again from the bundle ([`checked_detail`]) before it pushes.
+//!
 //! Nothing here reads the GitHub sign-in: the account is a plain string the
 //! caller passes.
 
 use serde_json::{Value, json};
 use std::time::Duration;
 
-use crate::persistent::host_tools::sh_quote;
+use crate::persistent::host_tools::{EMPTY_TREE_SHA1, Verified, sh_quote};
 use cua_spaces::Result;
 
 /// Files kept for the card (the card lists fewer; the totals count all).
@@ -56,52 +60,91 @@ pub struct Detail {
     pub base: Option<String>,
 }
 
-/// The two sides of a `--numstat` path: `a/{b => c}/d`, `a => b` and a plain
-/// path. Returns (new path, old path).
-pub fn numstat_path(field: &str) -> (String, Option<String>) {
-    if let (Some(open), Some(close)) = (field.find('{'), field.find('}'))
-        && open < close
-        && let Some((from, to)) = field[open + 1..close].split_once(" => ")
-    {
-        let (pre, post) = (&field[..open], &field[close + 1..]);
-        let join = |mid: &str| format!("{pre}{mid}{post}").replace("//", "/");
-        return (join(to), Some(join(from)));
+/// The path column git prints in `--numstat` for a rename from `old` to
+/// `new`: `a/{b => c}/d` around what the two share, or `old => new`.
+fn numstat_rename(old: &str, new: &str) -> String {
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    // Quoted names (`"a\tb"`) are printed whole.
+    let whole = old.starts_with('"') || new.starts_with('"');
+    let (mut pre, mut post) = (0, 0);
+    if !whole {
+        for (i, (a, b)) in o.iter().zip(n).enumerate() {
+            if a != b {
+                break;
+            }
+            if *a == b'/' {
+                pre = i + 1;
+            }
+        }
+        // The shared end starts at a slash, which can be the one the shared
+        // start ended with.
+        let most = o.len().min(n.len()) - pre.saturating_sub(1);
+        for i in 1..=most {
+            let (a, b) = (o[o.len() - i], n[n.len() - i]);
+            if a != b {
+                break;
+            }
+            if a == b'/' {
+                post = i;
+            }
+        }
     }
-    match field.split_once(" => ") {
-        Some((from, to)) => (to.to_string(), Some(from.to_string())),
-        None => (field.to_string(), None),
+    if pre + post == 0 {
+        return format!("{old} => {new}");
     }
+    let mid = |s: &str| s[pre..(s.len() - post).max(pre)].to_string();
+    format!(
+        "{}{{{} => {}}}{}",
+        &old[..pre],
+        mid(old),
+        mid(new),
+        &old[old.len() - post..]
+    )
 }
 
 /// Parses `git diff --numstat -M` and `git diff --name-status -M` (both
 /// without `-z`, quoting off) into files. A binary file has `-` counts.
 /// Lines that do not parse are skipped, never guessed at.
+///
+/// The names come from `--name-status`, which separates the two sides of a
+/// rename with a tab. `--numstat` alone cannot tell a rename from a file
+/// whose own name holds ` => `, so its path column is only matched against
+/// the names, in the order git lists both, and never taken apart.
 pub fn parse_diffstat(numstat: &str, name_status: &str) -> Vec<FileStat> {
-    use std::collections::HashMap;
-    // status letter by new path (and the old path of a rename)
-    let mut status: HashMap<String, (char, Option<String>)> = HashMap::new();
-    for l in name_status.lines() {
-        let mut p = l.split('\t');
-        let (Some(code), Some(first)) = (p.next(), p.next()) else {
-            continue;
-        };
-        let letter = code.chars().next().unwrap_or('M');
-        match (letter, p.next()) {
-            ('R' | 'C', Some(new)) => {
-                status.insert(new.to_string(), ('R', Some(first.to_string())));
-            }
-            _ => {
-                status.insert(first.to_string(), (letter, None));
-            }
-        }
+    struct Named {
+        shown: String,
+        letter: char,
+        path: String,
+        old_path: Option<String>,
     }
+    let mut names = name_status
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split('\t');
+            let (code, first) = (p.next()?, p.next()?);
+            let letter = code.chars().next().unwrap_or('M');
+            Some(match (letter, p.next()) {
+                ('R' | 'C', Some(new)) => Named {
+                    shown: numstat_rename(first, new),
+                    letter: 'R',
+                    path: new.into(),
+                    old_path: Some(first.into()),
+                },
+                _ => Named {
+                    shown: first.into(),
+                    letter,
+                    path: first.into(),
+                    old_path: None,
+                },
+            })
+        })
+        .collect::<std::collections::VecDeque<_>>();
     let mut out = Vec::new();
     for l in numstat.lines() {
         let mut p = l.splitn(3, '\t');
         let (Some(a), Some(d), Some(path)) = (p.next(), p.next(), p.next()) else {
             continue;
         };
-        let (new, old) = numstat_path(path);
         let binary = a == "-" && d == "-";
         let (additions, deletions) = if binary {
             (None, None)
@@ -111,18 +154,23 @@ pub fn parse_diffstat(numstat: &str, name_status: &str) -> Vec<FileStat> {
                 _ => continue,
             }
         };
-        let (letter, from) = status.get(&new).cloned().unwrap_or(('M', None));
-        let old_path = from.or(old);
+        let named = names
+            .iter()
+            .position(|n| n.shown == path)
+            .and_then(|at| names.drain(..=at).next_back());
+        let (letter, path, old_path) = match named {
+            Some(n) => (n.letter, n.path, n.old_path),
+            None => ('M', path.to_string(), None),
+        };
         out.push(FileStat {
             status: match letter {
                 'A' => "added",
                 'D' => "deleted",
                 'R' => "renamed",
-                _ if old_path.is_some() => "renamed",
                 _ => "modified",
             }
             .into(),
-            path: new,
+            path,
             old_path,
             additions,
             deletions,
@@ -144,7 +192,27 @@ pub fn parse_shortstat(s: &str) -> (u64, u64, u64) {
     (n("file"), n("insertion"), n("deletion"))
 }
 
-/// Reads the measurements out of the script's output (`MEASURE_SCRIPT`).
+/// Git's settings that make the files and commits of [`Detail`] the same
+/// wherever they are listed, whatever a repository's own config says.
+const DETAIL_CONFIG: &[&str] = &[
+    "core.quotepath=false",
+    "core.attributesFile=/dev/null",
+    "diff.relative=false",
+    "log.showSignature=false",
+    "i18n.logOutputEncoding=UTF-8",
+];
+const DETAIL_FLAGS: &[&str] = &[
+    "--no-ext-diff",
+    "--no-textconv",
+    "-M",
+    "-l1000",
+    "-O/dev/null",
+    "--ignore-submodules=none",
+    "--diff-algorithm=myers",
+];
+const LOG_FORMAT: &str = "--format=LOG%x09%H%x09%an%x09%s";
+
+/// Reads the measurements out of the output of [`script`].
 pub fn parse_detail(out: &str) -> Detail {
     let (mut numstat, mut names, mut shortstat) = (String::new(), String::new(), String::new());
     let mut d = Detail::default();
@@ -207,21 +275,63 @@ pub fn parse_detail(out: &str) -> Detail {
 /// `base` are the full commit hashes the host measured, so the files and the
 /// commits listed are those of that commit and no other, whatever the branch
 /// is by now.
-fn script(path: &str, head: &str, base: &str) -> String {
+pub(crate) fn script(path: &str, head: &str, base: &str) -> String {
     let p = sh_quote(path);
     let h = sh_quote(head);
     let b = sh_quote(base);
+    let config = DETAIL_CONFIG.join(" -c ");
+    let git = format!("git -c {config} -c attr.tree={EMPTY_TREE_SHA1}");
+    let diff = format!("{git} diff {}", DETAIL_FLAGS.join(" "));
     format!(
-        "cd {p}; head={h}; base={b}; \
+        "export LC_ALL=C; cd {p}; head={h}; base={b}; \
          basebranch=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##'); \
          echo \"BASE $basebranch\"; \
          if git cat-file -e \"$base^{{commit}}\" 2>/dev/null; then range=\"$base..$head\"; else range=\"$head\"; fi; \
-         echo \"SHORT $(git diff --shortstat $base $head)\"; \
-         git -c core.quotepath=false diff --numstat -M $base $head | head -n {NUMSTAT_LINES} | awk '{{print \"NUM\\t\" $0}}'; \
-         git -c core.quotepath=false diff --name-status -M $base $head | head -n {NUMSTAT_LINES} | awk '{{print \"NAM\\t\" $0}}'; \
+         echo \"SHORT $({diff} --shortstat $base $head --)\"; \
+         {diff} --numstat $base $head -- | head -n {NUMSTAT_LINES} | awk '{{print \"NUM\\t\" $0}}'; \
+         {diff} --name-status $base $head -- | head -n {NUMSTAT_LINES} | awk '{{print \"NAM\\t\" $0}}'; \
          echo \"COMMITS $(git rev-list --count $range)\"; \
-         git log --format='LOG%x09%H%x09%an%x09%s' -n {KEEP_COMMITS} $range"
+         {git} log '{LOG_FORMAT}' -n {KEEP_COMMITS} $range --"
     )
+}
+
+/// What [`script`] measures of `base..head`, measured by git on this
+/// computer from the bundle `v` that was checked. `range` is the commits the
+/// push carries. The base branch is left out: a bundle does not name it.
+pub(crate) async fn checked_detail(
+    v: &Verified,
+    base: &str,
+    head: &str,
+    range: &str,
+) -> std::result::Result<Detail, String> {
+    let config: Vec<&str> = DETAIL_CONFIG.iter().flat_map(|c| ["-c", *c]).collect();
+    let git = async |args: &[&str]| {
+        v.git_bytes(&[&config[..], args].concat())
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let diff = async |what: &str| {
+        git(&[&["diff"], DETAIL_FLAGS, &[what, base, head, "--"]].concat()).await
+    };
+    let tagged = |tag: &str, text: &str| -> String {
+        text.lines()
+            .take(NUMSTAT_LINES)
+            .map(|l| format!("{tag}\t{l}\n"))
+            .collect()
+    };
+    let keep = KEEP_COMMITS.to_string();
+    let out = [
+        format!("SHORT {}\n", diff("--shortstat").await?.trim()),
+        tagged("NUM", &diff("--numstat").await?),
+        tagged("NAM", &diff("--name-status").await?),
+        format!(
+            "COMMITS {}\n",
+            git(&["rev-list", "--count", range]).await?.trim()
+        ),
+        git(&["log", LOG_FORMAT, "-n", &keep, range, "--"]).await?,
+    ]
+    .concat();
+    Ok(parse_detail(&out))
 }
 
 /// Measures the diffstat, commits and base branch of the commit `head`
@@ -289,7 +399,8 @@ pub fn card_json(
     })
 }
 
-/// The approval's `card` for a push, measured in the Space; `None` when the
+/// The approval's `card` for a push, measured in the Space, and the
+/// measurements it shows (for the approval's `Binding`); `None` when the
 /// repository could not be read for it (the card is then text only).
 #[allow(clippy::too_many_arguments)]
 pub async fn for_push(
@@ -305,11 +416,14 @@ pub async fn for_push(
     link_only: bool,
     account: Option<&str>,
     from: &str,
-) -> Option<Value> {
+) -> Option<(Value, Detail)> {
     match measure_detail(space, path, head, base_sha).await {
-        Ok(d) => Some(card_json(
-            agent, repo, branch, base, head, base_sha, pr, link_only, account, from, &d,
-        )),
+        Ok(d) => {
+            let card = card_json(
+                agent, repo, branch, base, head, base_sha, pr, link_only, account, from, &d,
+            );
+            Some((card, d))
+        }
         Err(e) => {
             tracing::warn!("push card: {e}");
             None
@@ -345,24 +459,38 @@ mod tests {
     }
 
     #[test]
-    fn numstat_paths_in_every_git_form() {
-        assert_eq!(numstat_path("src/a.py"), ("src/a.py".into(), None));
-        assert_eq!(
-            numstat_path("old.py => new.py"),
-            ("new.py".into(), Some("old.py".into()))
-        );
-        assert_eq!(
-            numstat_path("src/{old => new}/a.py"),
-            ("src/new/a.py".into(), Some("src/old/a.py".into()))
-        );
-        assert_eq!(
-            numstat_path("src/{ => sub}/a.py"),
-            ("src/sub/a.py".into(), Some("src/a.py".into()))
-        );
-        assert_eq!(
-            numstat_path("src/{sub => }/a.py"),
-            ("src/a.py".into(), Some("src/sub/a.py".into()))
-        );
+    fn renames_are_shown_the_way_git_shows_them() {
+        for (old, new, shown) in [
+            ("old.py", "new.py", "old.py => new.py"),
+            ("src/old/a.py", "src/new/a.py", "src/{old => new}/a.py"),
+            ("src/a.py", "src/sub/a.py", "src/{ => sub}/a.py"),
+            ("src/sub/a.py", "src/a.py", "src/{sub => }/a.py"),
+            ("a.py", "src/a.py", "a.py => src/a.py"),
+            ("a/x/x/b", "a/x/b", "a/x/{x => }/b"),
+        ] {
+            assert_eq!(numstat_rename(old, new), shown);
+        }
+    }
+
+    /// A file may be called `x => README.md`. It is that file, not a rename
+    /// that ends at README.md, and the README is not hidden behind it.
+    #[test]
+    fn a_name_with_an_arrow_is_not_a_rename() {
+        let num = "5\t0\tnotes => README.md\n3\t0\tsrc/{a => b}/run.sh\n1\t1\tx.rs => y.rs\n";
+        let nam = "A\tnotes => README.md\nM\tsrc/{a => b}/run.sh\nR090\tx.rs\ty.rs\n";
+        let f = parse_diffstat(num, nam);
+        let row = |i: usize| {
+            (
+                f[i].path.as_str(),
+                f[i].old_path.as_deref(),
+                f[i].status.as_str(),
+            )
+        };
+        assert_eq!(row(0), ("notes => README.md", None, "added"));
+        assert_eq!(row(1), ("src/{a => b}/run.sh", None, "modified"));
+        assert_eq!(row(2), ("y.rs", Some("x.rs"), "renamed"));
+        // With no names to match, the column is shown as it is.
+        assert_eq!(parse_diffstat(num, "")[0].path, "notes => README.md");
     }
 
     #[test]

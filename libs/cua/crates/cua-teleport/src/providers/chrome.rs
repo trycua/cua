@@ -466,16 +466,16 @@ fn manifest_item(
         // than being a second, independent list that drifts. Concretely:
         //
         //   moves by default   tabs.json, Session state (*), Preferences,
-        //                      Bookmarks, Web Data, Local Storage/, Sessions/,
+        //                      Bookmarks, Local Storage/, Sessions/,
         //                      Session Storage/
-        //   withheld           Cookies, Login Data, History
+        //   withheld           Cookies, Login Data, History, Web Data
         //
         // `Sessions/` is the load-bearing addition: it is the SNSS store that
         // `--restore-last-session` reads on the destination, so the guest comes
         // up with the real window and tab layout instead of a row of URLs
         // opened as arguments.
         //
-        // The three withheld items are exactly the credential-shaped ones, and
+        // The withheld items are exactly the credential-shaped ones, and
         // they remain reachable — check them explicitly, or allow them ahead of
         // time for unattended use via ~/.cua/spaces-teleport-policy.json
         // (allow_sensitive), which is what that file is for. Withholding
@@ -882,6 +882,7 @@ mod tests {
         std::fs::write(profile.join("History"), b"history-bytes").unwrap();
         std::fs::write(profile.join("Preferences"), b"{\"profile\":1}").unwrap();
         std::fs::write(profile.join("Bookmarks"), b"{\"roots\":{}}").unwrap();
+        std::fs::write(profile.join("Web Data"), b"web-data-bytes").unwrap();
         std::fs::write(profile.join("Current Session"), b"snss-bytes").unwrap();
         let local_storage = profile.join("Local Storage");
         std::fs::create_dir_all(&local_storage).unwrap();
@@ -1635,10 +1636,21 @@ mod tests {
             .collect();
 
         // Credentials never move without an explicit choice.
-        for secret in ["Cookies", "Login Data", "History"] {
+        for secret in ["Cookies", "Login Data", "History", "Web Data"] {
             assert!(
                 !checked.iter().any(|p| p.ends_with(secret)),
                 "{secret} must NOT be checked by default, got {checked:?}"
+            );
+            // Choosing one asks the user (Touch ID).
+            let one = manifest
+                .items
+                .iter()
+                .find(|i| i.rel_path.ends_with(secret))
+                .unwrap();
+            let chosen = std::collections::HashSet::from([one.rel_path.clone()]);
+            assert!(
+                crate::biometric::selection_is_sensitive(&manifest.items, Some(&chosen)),
+                "{secret} must be sensitive"
             );
         }
         // …and everything needed for the destination to be the user's browser

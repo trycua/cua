@@ -35,6 +35,8 @@ struct Fake {
     expire_next: bool,
     /// Answer the next calls with this status (`429`, `503`), this many times.
     throttle: Option<(u16, u32)>,
+    /// Answer the instance listing with a success whose body is cut off.
+    cut_off: bool,
 }
 
 type S = Arc<Mutex<Fake>>;
@@ -98,6 +100,9 @@ async fn handle(
         )
             .into_response()
     };
+    if f.cut_off && method == Method::GET && path.ends_with("/instances") {
+        return (StatusCode::OK, "{\"items\": [{\"name\": \"cu").into_response();
+    }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method.as_str(), parts.as_slice()) {
         ("POST", ["crm", "v1", "projects", p]) if p.ends_with(":testIamPermissions") => {
@@ -710,4 +715,18 @@ async fn without_a_zone_nothing_is_reported_absent() {
     };
     assert!(gcp.describe(&nowhere, &r).await.is_err());
     assert!(gcp.delete(&nowhere, &r, "owner1").await.is_err());
+}
+
+/// A success that was cut off is no answer: read as an empty listing, a
+/// sweep or a failed create would forget machines that still run.
+#[tokio::test]
+async fn a_cut_off_listing_is_an_error_not_an_empty_project() {
+    let (gcp, s) = start().await;
+    let conn = conn(&gcp);
+    gcp.provision(&conn, &spec("cua-a", "me")).await.unwrap();
+    s.lock().unwrap().cut_off = true;
+    let e = gcp.list_owned(&conn, "me").await.unwrap_err();
+    assert!(e.to_string().contains("could not be read"), "{e}");
+    s.lock().unwrap().cut_off = false;
+    assert_eq!(gcp.list_owned(&conn, "me").await.unwrap().len(), 2);
 }

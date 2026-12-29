@@ -215,17 +215,21 @@ impl Persistent {
         Ok(true)
     }
 
-    /// The message that wakes the agent, or tells the person.
+    /// The message that wakes the agent, or tells the person. The log is
+    /// what the job printed: its end goes to the thread (which everyone the
+    /// Space is shared with reads) only when no secret shows in it. An agent
+    /// that is not a member of this Space any more is not woken here.
     pub fn post_job_end(
         &self,
         w: &WatchedJob,
         status: &JobStatus,
         tail: Option<(&str, u64)>,
     ) -> Result<()> {
-        let text = end_message(status, tail);
+        let secret = tail.is_some_and(|(log, _)| crate::thread::check_text(log).is_err());
+        let text = end_message(status, tail, secret);
         let store = self.thread_store(&w.space);
         let woke = match &w.agent {
-            Some(agent) if self.get(agent).is_ok() => {
+            Some(agent) if self.get(agent).is_ok_and(|r| r.space == w.space) => {
                 let mut d = Draft::new(Author::system("jobs"), EntryKind::Message, text.clone());
                 d.mentions = vec![agent.clone()];
                 d.task = Some(TaskTo {
@@ -284,13 +288,15 @@ impl Persistent {
     }
 }
 
-/// The text of the message: the structured result line, the end of the log,
-/// and what to do next.
-pub fn end_message(status: &JobStatus, tail: Option<(&str, u64)>) -> String {
+/// The text of the message: the structured result line, the end of the log
+/// (withheld when it holds a `secret`), and what to do next.
+pub fn end_message(status: &JobStatus, tail: Option<(&str, u64)>, secret: bool) -> String {
     let mut text = space_jobs::result_line(status);
     if let Some((log, next)) = tail {
         let log = log.trim_end();
-        if !log.is_empty() {
+        if secret {
+            text += "\n\nThe end of the log is not shown here: it looks like it holds a secret.";
+        } else if !log.is_empty() {
             text += &format!("\n\nEnd of the log:\n{log}");
         }
         text += &format!(
@@ -324,11 +330,11 @@ mod tests {
 
     #[test]
     fn the_message_starts_with_the_structured_line() {
-        let m = end_message(&status("exited", Some(0)), Some(("ok\n", 11)));
+        let m = end_message(&status("exited", Some(0)), Some(("ok\n", 11)), false);
         assert!(m.starts_with("JOB j1 exited exit=0 1m00s log=11B | unit tests\n"));
         assert!(m.contains("End of the log:\nok"));
         assert!(m.contains("offset: <byte>"));
-        let lost = end_message(&status("lost", None), None);
+        let lost = end_message(&status("lost", None), None, false);
         assert!(lost.contains("result is unknown"));
     }
 }

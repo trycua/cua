@@ -21,6 +21,7 @@ class QmpServer:
         self.hold: set[str] = set()
         self.held: list[dict] = []
         self.refuse: set[str] = set()
+        self.screen = (1, 1)
         self.closed = asyncio.Event()
         self.writer: asyncio.StreamWriter | None = None
 
@@ -34,7 +35,9 @@ class QmpServer:
             if name == "screendump":
                 shade = len([c for c in self.received if c["execute"] == name])
                 path = Path(command["arguments"]["filename"])
-                path.write_bytes(b"P6\n1 1\n255\n" + bytes([shade] * 3))
+                width, height = self.screen
+                pixels = bytes([shade] * 3) * width * height
+                path.write_bytes(b"P6\n%d %d\n255\n" % (width, height) + pixels)
             reply = {"return": {"command": name}}
             if name in self.refuse:
                 reply = {"error": {"desc": "refused"}}
@@ -165,3 +168,55 @@ async def test_text_that_cannot_be_typed_is_refused_as_a_whole(server, qmp):
         await qmp.send("type_text", text="caf\u00e9")
     assert server.received == []
     assert "caf" not in str(error.value)
+
+
+# -- pointer ---------------------------------------------------------------------
+
+
+def _events(server) -> list[tuple]:
+    """(axis, value) and (button, down) of the pointer events sent."""
+    return [
+        tuple(event["data"][key] for key in sorted(event["data"]))
+        for command in server.received
+        if command["execute"] == "input-send-event"
+        for event in command["arguments"]["events"]
+    ]
+
+
+async def test_the_first_click_lands_on_the_real_screen(server, qmp):
+    server.screen = (640, 400)
+    await qmp.send("left_click", x=320, y=200)
+    assert _events(server)[:2] == [("x", 32767 // 2), ("y", 32767 // 2)]
+    await qmp.send("move_cursor", x=0, y=0)
+    dumps = [c for c in server.received if c["execute"] == "screendump"]
+    assert len(dumps) == 1  # measured once
+
+
+async def test_the_screen_size_is_the_one_of_the_guest(server, qmp):
+    server.screen = (640, 400)
+    assert await qmp.get_screen_size() == {"width": 640, "height": 400}
+    server.screen = (800, 600)
+    assert await qmp.get_screen_size() == {"width": 800, "height": 600}
+
+
+@pytest.mark.parametrize("action", ["left_click", "mouse_down", "mouse_up", "drag"])
+async def test_an_unknown_button_is_refused_and_not_clicked_as_left(server, qmp, action):
+    where = {"path": [[1, 1], [2, 2]]} if action == "drag" else {"x": 1, "y": 1}
+    with pytest.raises(ValueError, match="'back'"):
+        await qmp.send(action, button="back", **where)
+    assert _events(server) == []
+
+
+@pytest.mark.parametrize(
+    ("scroll", "pressed"),
+    [
+        ({"scroll_x": 2, "scroll_y": 0}, ["wheel-right"] * 2),
+        ({"scroll_x": -1, "scroll_y": -2}, ["wheel-down"] * 2 + ["wheel-left"]),
+        ({"scroll_x": 0, "scroll_y": 2.0}, ["wheel-up"] * 2),
+        ({"scroll_x": 0, "scroll_y": 0.3}, ["wheel-up"]),
+        ({"scroll_x": 0, "scroll_y": 0}, []),
+    ],
+)
+async def test_the_wheel_turns_on_both_axes(server, qmp, scroll, pressed):
+    await qmp.send("scroll", x=0, y=0, **scroll)
+    assert [button for button, down in _events(server) if down is True] == pressed

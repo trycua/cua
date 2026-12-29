@@ -176,6 +176,15 @@ function metaOf(file: File): FileMeta {
   return { size: file.size, mtime: Math.floor(file.lastModified) };
 }
 
+/** Takes "no such file" for an answer, and rethrows everything else. */
+function gone(error: unknown): null {
+  if ((error as DOMException)?.name === "NotFoundError") return null;
+  throw error;
+}
+
+/** Ends a read that has all the bytes it asked for. */
+class ReadEnough extends Error {}
+
 /** Most entries a share may hold (per side). */
 export const MAX_ENTRIES = 20_000;
 
@@ -194,10 +203,11 @@ export class LocalSide {
         const rel = prefix ? `${prefix}/${name}` : name;
         if (handle.kind === "directory") {
           dirs.add(rel);
-          await walk(handle as FileSystemDirectoryHandle, rel);
+          await walk(handle as FileSystemDirectoryHandle, rel).catch(gone);
         } else {
-          const file = await (handle as FileSystemFileHandle).getFile();
-          files.set(rel, metaOf(file));
+          // Removed since it was listed: the rest is still a good scan.
+          const file = await (handle as FileSystemFileHandle).getFile().catch(gone);
+          if (file) files.set(rel, metaOf(file));
         }
       }
     };
@@ -354,8 +364,28 @@ export class RemoteSide {
     }
   }
 
-  async read(rel: string, sink: (chunk: Uint8Array) => Promise<void>): Promise<void> {
-    await readInto(this.api, this.path(rel), sink);
+  /** Reads the first `size` bytes. The guest decides when its answer ends, so
+   * one that sends more than the file it listed is cut off there. */
+  async read(rel: string, size: number, sink: (chunk: Uint8Array) => Promise<void>): Promise<void> {
+    const call = new AbortController();
+    let left = size;
+    try {
+      await readInto(
+        this.api,
+        this.path(rel),
+        async (chunk) => {
+          const part = chunk.subarray(0, left);
+          left -= part.byteLength;
+          if (part.byteLength > 0) await sink(part);
+          if (part.byteLength < chunk.byteLength) throw new ReadEnough();
+        },
+        call.signal,
+      );
+    } catch (error) {
+      if (!(error instanceof ReadEnough)) throw error;
+    } finally {
+      call.abort();
+    }
   }
 
   async remove(rel: string, directory: boolean): Promise<void> {
@@ -597,7 +627,10 @@ export class FolderShare {
     const remote = await this.remote.stat(path);
     if (!remote) throw new ChangedSinceScan(path);
     const written = await this.local.write(target, local, async (sink) => {
-      await this.remote.read(path, sink);
+      await this.remote.read(path, remote.size, async (chunk) => {
+        if (this.stopped) throw new ChangedSinceScan(path);
+        await sink(chunk);
+      });
       if (this.stopped) throw new ChangedSinceScan(path);
     });
     return { local: written, remote };
@@ -632,7 +665,8 @@ export class FolderShare {
           const file = await this.local.file(path);
           const localHash = await sha256([new Uint8Array(await file.arrayBuffer())]);
           const chunks: Uint8Array[] = [];
-          await this.remote.read(path, async (c) => {
+          await this.remote.read(path, r.size, async (c) => {
+            if (this.stopped) throw new ChangedSinceScan(path);
             chunks.push(c);
           });
           const remoteHash = await sha256(chunks);

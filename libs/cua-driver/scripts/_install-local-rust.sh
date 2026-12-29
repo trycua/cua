@@ -557,6 +557,7 @@ if [ "$OS" = "Darwin" ]; then
     fi
 fi
 
+# Run `cua-driver-local skills install` to link the skill pack to detected agents.
 echo ""
 
 # --- Autostart (optional) ----------------------------------------------
@@ -620,7 +621,7 @@ echo ""
 # Unified post-install hints come from a single shared text file so the
 # 4 Rust installers (this script + install-local.ps1 + _install-rust.sh +
 # install.ps1) never drift. The .txt holds the OS-agnostic bulk
-# (agent setup / permissions / docs link) with {{BINARY}}
+# (Try-it / skill pack / MCP setup / docs link) with {{BINARY}}
 # placeholders; OS-specific bits stay inline below.
 HINTS_TXT="$SCRIPT_DIR/post-install-hints.txt"
 if [ -f "$HINTS_TXT" ]; then
@@ -628,7 +629,7 @@ if [ -f "$HINTS_TXT" ]; then
 else
     # Repo layout changed or running from an unexpected location — fall
     # back to one-line essentials so users still know what to do next.
-    echo "Next steps: cua connect setup --cua-driver  |  $INSTALLED_BIN doctor"
+    echo "Next steps: $INSTALLED_BIN --version  |  $INSTALLED_BIN mcp-config  |  $INSTALLED_BIN skills install"
     echo "Docs: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust"
 fi
 
@@ -643,8 +644,8 @@ if [ ! -e "$RELEASE_BIN" ]; then
     echo ""
     echo "${YELLOW}Migration note: the published cua-driver CLI is not installed at $RELEASE_BIN.${NORMAL}" >&2
     echo "  Existing MCP clients configured for 'cua-driver' will not use this local build." >&2
-    echo "  To connect your agents to the local build, run:" >&2
-    echo "    cua connect setup --cua-driver --mcp-command '$INSTALLED_BIN'" >&2
+    echo "  To configure Codex for the local build, run:" >&2
+    echo "    $INSTALLED_BIN mcp-config --client codex" >&2
     echo "  To restore the published product instead, run:" >&2
     echo '    /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"' >&2
 fi

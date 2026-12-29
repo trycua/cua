@@ -121,9 +121,10 @@ impl PhoneControl {
         self.dir.join("audit.jsonl")
     }
 
-    /// Whether the kill switch is on: this computer answers no phone.
+    /// Whether the kill switch is on: this computer answers no phone. One
+    /// that cannot be read counts as on.
     pub fn phones_off(&self) -> bool {
-        self.off_path().exists()
+        self.off_path().try_exists().unwrap_or(true)
     }
 
     /// Turns the kill switch on or off.
@@ -315,6 +316,15 @@ mod tests {
             log.contains("phones_off") && log.contains("phones_on"),
             "{log}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_switch_that_cannot_be_read_counts_as_on() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the folder belongs: the look-up fails, for root too.
+        std::fs::write(dir.path().join(DIR_NAME), "").unwrap();
+        assert!(PhoneControl::in_data_dir(dir.path()).phones_off());
     }
 
     #[test]

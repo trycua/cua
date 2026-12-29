@@ -528,6 +528,8 @@ class MultiTurnDataloader:
 
         self._env_states = [[] for _ in range(self.num_envs)]
         self._env_global_steps = [0 for _ in range(self.num_envs)]
+        # Results each worker still owes: its first observation, then one per action.
+        self._pending_results = [1 for _ in range(self.num_envs)]
         self._max_prompt_length = max_prompt_length
         self._max_response_length = max_response_length
         self._running_reward = 0
@@ -726,9 +728,15 @@ class MultiTurnDataloader:
             except queue.Empty:
                 if dead:
                     raise RuntimeError(f"Env worker processes {dead} died") from None
+                if not any(self._pending_results):
+                    raise RuntimeError(
+                        "No env result is on its way: every worker waits for an action. "
+                        "Pass the last batch to async_step() first"
+                    ) from None
 
     def _handle_env_ret(self, item):
         wid, env_ret, _ = item
+        self._pending_results[wid] -= 1
         if "worker_error" in env_ret:
             raise RuntimeError(f"Env worker {wid} failed: {env_ret['worker_error']}")
         self._env_states[wid].append(item)
@@ -745,12 +753,21 @@ class MultiTurnDataloader:
         for i in range(len(actions)):
             wid, action = actions[i]
             meta_info = meta_infos[i]
-            self._action_queues[wid].put((wid, action, meta_info))
-            self._env_global_steps[wid] += 1
+            self._send_action(wid, action, meta_info)
+
+    def _send_action(self, wid, action, meta_info):
+        self._pending_results[wid] += 1
+        self._action_queues[wid].put((wid, action, meta_info))
+        self._env_global_steps[wid] += 1
 
     def sample_from_buffer(self, batch_size=None):
         if batch_size is None:
             batch_size = self.batch_size
+        if batch_size > self.replay.capacity:
+            raise ValueError(
+                f"batch_size {batch_size} is larger than the replay capacity "
+                f"{self.replay.capacity}"
+            )
         while len(self.replay) < batch_size:
             self._gather_env_ret()
 

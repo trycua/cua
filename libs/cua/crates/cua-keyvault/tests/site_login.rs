@@ -382,3 +382,78 @@ async fn a_sign_in_is_audited_under_the_agent_the_user_approved() {
         fill.event.detail
     );
 }
+
+#[tokio::test]
+async fn a_stranger_cannot_tell_which_sites_have_a_saved_password() {
+    let r = rig().await;
+    import_passwords(&r).await;
+    // A real token, but another app's: it proves nothing about this one.
+    let stolen = approved_token(&r, "example.test", "work").await;
+    let stranger = cua_keyvault::CallerIdentity::for_tests("com.example.stranger", false);
+    for token in [None, Some("garbage".to_string()), Some(stolen)] {
+        let mut answers = Vec::new();
+        for url in ["https://github.com/login", "https://nothing-saved.test/"] {
+            let req = LoginRequest {
+                token: token.clone(),
+                url: url.into(),
+                target: "work".into(),
+                ..Default::default()
+            };
+            answers.push(
+                r.broker
+                    .login(&stranger, req)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            );
+        }
+        assert_eq!(answers[0], answers[1], "token {token:?}");
+    }
+    assert!(r.backend.fills.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_presence_policy_holds_back_a_sign_in_nobody_was_asked_about() {
+    let r = rig().await;
+    let items = import_passwords(&r).await;
+    let github = items
+        .iter()
+        .find(|i| i.domain.as_deref() == Some("https://github.com"))
+        .unwrap();
+    r.broker
+        .set_locked(&r.cua, vec![github.id.clone()], false)
+        .await
+        .unwrap();
+    let ask = AccessRequest {
+        selectors: vec![Selector::Login {
+            site: "github.com".into(),
+        }],
+        targets: vec!["work".into()],
+        actions: vec![Action::Login],
+        ..Default::default()
+    };
+    let p = r.broker.request_access(&r.agent, ask).await.unwrap();
+    let wait = Duration::from_millis(20);
+    let Decision::Granted { token, .. } = r
+        .broker
+        .await_decision(&r.agent, &p.id, wait)
+        .await
+        .unwrap()
+    else {
+        panic!("an unlocked item's request is answered without a prompt");
+    };
+    let policy = cua_keyvault::model::UnlockPolicy::Presence;
+    r.broker
+        .set_unlock_policy(&r.cua, policy, None)
+        .await
+        .unwrap();
+    let req = LoginRequest {
+        token: Some(token),
+        url: "https://github.com/login".into(),
+        target: "work".into(),
+        ..Default::default()
+    };
+    let res = r.broker.login(&r.agent, req).await;
+    assert!(matches!(res, Err(Error::Locked)), "{res:?}");
+    assert!(r.backend.fills.lock().unwrap().is_empty());
+}

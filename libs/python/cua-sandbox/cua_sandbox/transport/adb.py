@@ -7,19 +7,17 @@ screen size via `adb shell wm size`.
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
+from cua_sandbox.transport._adb import AdbForwards, screen_size, with_image_env
 from cua_sandbox.transport.base import Transport
-
-logger = logging.getLogger(__name__)
 
 #: Seconds starting the adb server may take.
 _START_SERVER_TIMEOUT = 30
@@ -32,7 +30,7 @@ class ADBTransport(Transport):
         self._serial = serial
         self._sdk_root = sdk_root
         self._adb: Optional[str] = None
-        self._forwards: List[TunnelInfo] = []
+        self._forwards = AdbForwards(self._adb_cmd)
 
     def _find_adb(self) -> str:
         if self._sdk_root:
@@ -63,17 +61,7 @@ class ADBTransport(Transport):
             raise RuntimeError(f"adb start-server failed (exit {result.returncode}): {err}")
 
     async def disconnect(self) -> None:
-        await self._close_forwards()
-
-    async def _close_forwards(self) -> None:
-        """Remove what is left of the forwards: the adb server would keep them,
-        and the device's ports reachable on this machine, after this process."""
-        for info in list(self._forwards):
-            try:
-                await self.close_tunnel(info)
-            except Exception as error:  # noqa: BLE001 - the others are still to close
-                logger.warning("Failed to remove the adb forward of port %s: %s", info.port, error)
-        self._forwards.clear()
+        await self._forwards.close_all()
 
     def _env(self) -> dict:
         env = os.environ.copy()
@@ -96,8 +84,7 @@ class ADBTransport(Transport):
 
     async def send(self, action: str, **params: Any) -> Any:
         if action in ("shell", "execute", "run_command"):
-            cmd = params.get("command", "")
-            cmd = f"[ -f /data/local/tmp/.cua_env ] && . /data/local/tmp/.cua_env; {cmd}"
+            cmd = with_image_env(params.get("command", ""))
             result = await self._adb_cmd_async("shell", cmd, timeout=params.get("timeout", 15))
             return {
                 "stdout": result.stdout.decode(errors="replace"),
@@ -217,14 +204,11 @@ class ADBTransport(Transport):
 
     async def get_screen_size(self) -> Dict[str, int]:
         result = await self._adb_cmd_async("shell", "wm", "size")
-        # Output: "Physical size: 1080x1920"
-        output = result.stdout.decode().strip()
-        for line in output.splitlines():
-            if "size" in line.lower():
-                parts = line.split(":")[-1].strip()
-                w, h = parts.split("x")
-                return {"width": int(w), "height": int(h)}
-        raise RuntimeError(f"Could not parse screen size: {output}")
+        output = result.stdout.decode(errors="replace").strip()
+        size = screen_size(output)
+        if size is None:
+            raise RuntimeError(f"Could not parse screen size: {output}")
+        return {"width": size[0], "height": size[1]}
 
     async def get_environment(self) -> str:
         return "android"
@@ -238,22 +222,8 @@ class ADBTransport(Transport):
         - ``str`` → ``adb forward tcp:0 localabstract:<sandbox_port>``
           (e.g. ``"chrome_devtools_remote"`` for Chrome DevTools)
         """
-        from cua_sandbox.interfaces.tunnel import TunnelInfo
-
-        target = (
-            f"localabstract:{sandbox_port}"
-            if isinstance(sandbox_port, str)
-            else f"tcp:{sandbox_port}"
-        )
-        result = await self._adb_cmd_async("forward", "tcp:0", target)
-        if result.returncode != 0:
-            raise RuntimeError(f"adb forward failed: {result.stderr.decode(errors='replace')}")
-        host_port = int(result.stdout.decode().strip())
-        info = TunnelInfo(host="localhost", port=host_port, sandbox_port=sandbox_port)
-        self._forwards.append(info)
-        return info
+        return await self._forwards.open(sandbox_port)
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
         """Remove the adb forward rule for *info.sandbox_port*."""
-        await self._adb_cmd_async("forward", "--remove", f"tcp:{info.port}")
-        self._forwards = [i for i in self._forwards if i is not info]
+        await self._forwards.close(info)

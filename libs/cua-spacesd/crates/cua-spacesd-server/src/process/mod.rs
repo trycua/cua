@@ -59,6 +59,17 @@ pub const RETENTION_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 pub const RETENTION_MIN_COUNT: usize = 256;
 /// Grace between SIGTERM and SIGKILL.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
+/// How often a group that was told to end is looked at.
+#[cfg(unix)]
+const GROUP_POLL: Duration = Duration::from_millis(50);
+/// How long to wait for a group to be gone after SIGKILL.
+#[cfg(unix)]
+const GROUP_GONE: Duration = Duration::from_secs(5);
+/// Members keep a group's id taken. Once the leader is reaped, a group not
+/// seen for this long may have ended and its id may be another's, so it is
+/// not signalled any more.
+#[cfg(unix)]
+const GROUP_SEEN: Duration = Duration::from_secs(1);
 /// How long to keep draining output after the process exits (a background
 /// grandchild may hold the pipes open forever).
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
@@ -151,9 +162,32 @@ impl ProcessEntry {
         }
     }
 
-    /// Sends `signal` to the process group (see `SignalProcess`).
-    pub fn signal_group(&self, signal: Signal) -> Result<(), Status> {
-        self.send_signal(signal, true)
+    /// Whether the group still has a member, seen last at `seen`; with `kill`
+    /// it is sent SIGKILL. Unlike [`Self::send_signal`] this also works after
+    /// the end was recorded, for members the leader left behind.
+    #[cfg(unix)]
+    fn group_alive(&self, kill: bool, seen: &mut Instant) -> bool {
+        // SAFETY: getpgrp(2) takes nothing and cannot fail.
+        let own = unsafe { libc::getpgrp() };
+        let group = i32::try_from(self.pid).ok();
+        let Some(group) = group.filter(|g| *g > 1 && *g != own) else {
+            return false;
+        };
+        // Held over the kill: until the leader is reaped the id is its own.
+        let reaped = self.reaped.lock().expect("reaped lock");
+        if *reaped && seen.elapsed() > GROUP_SEEN {
+            tracing::warn!(pid = self.pid, "lost sight of a process group");
+            return false;
+        }
+        let signal = if kill { libc::SIGKILL } else { 0 };
+        // SAFETY: kill(2) takes no pointers; the group is one we started and
+        // its id is still taken (above).
+        let sent = unsafe { libc::kill(-group, signal) } == 0;
+        let alive = sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if alive {
+            *seen = Instant::now();
+        }
+        alive
     }
 
     fn running(&self) -> bool {
@@ -832,7 +866,7 @@ impl ProcessManager {
                 if let Some(entry) = weak.upgrade() {
                     if entry.running() {
                         entry.timed_out.store(true, Ordering::SeqCst);
-                        terminate(entry).await;
+                        terminate(entry, KILL_GRACE).await;
                     }
                 }
             });
@@ -1044,22 +1078,29 @@ async fn pump(
     }
 }
 
-/// SIGTERM to the group, then SIGKILL after [`KILL_GRACE`].
-async fn terminate(entry: Arc<ProcessEntry>) {
+/// SIGTERM to the group, then SIGKILL to what is left of it after `grace`:
+/// a member can outlive the leader. Returns once the group is gone.
+async fn terminate(entry: Arc<ProcessEntry>, grace: Duration) {
+    #[cfg(unix)]
+    let mut seen = Instant::now();
     if entry.send_signal(Signal::Term, true).is_err() {
         return;
     }
-    let mut progress = entry.output.subscribe();
-    let exited = tokio::time::timeout(KILL_GRACE, async {
-        while entry.running() {
-            if progress.changed().await.is_err() {
-                break;
+    // Elsewhere the first signal already ended the process.
+    #[cfg(not(unix))]
+    let _ = grace;
+    #[cfg(unix)]
+    for (kill, wait) in [(false, grace), (true, GROUP_GONE)] {
+        if kill && !entry.group_alive(true, &mut seen) {
+            return;
+        }
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            tokio::time::sleep(GROUP_POLL).await;
+            if !entry.group_alive(false, &mut seen) {
+                return;
             }
         }
-    })
-    .await;
-    if exited.is_err() || entry.running() {
-        let _ = entry.send_signal(Signal::Kill, true);
     }
 }
 
@@ -1214,7 +1255,7 @@ fn subscribe<T: Send + 'static>(
         }
         entry.attached.fetch_sub(1, Ordering::SeqCst);
         if disconnected && kill_on_disconnect && entry.running() {
-            terminate(entry).await;
+            terminate(entry, KILL_GRACE).await;
         }
     });
     ReceiverStream::new(rx)
@@ -1678,6 +1719,33 @@ impl ProcessService for ProcessServiceImpl {
     }
 }
 
+/// A process group whose leader ends on SIGTERM and whose member does not.
+#[cfg(all(test, unix))]
+mod testing {
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// A script whose background member ignores SIGTERM and adds a byte to
+    /// `beat` ten times a second (for a minute at most).
+    pub fn stubborn(beat: &Path) -> String {
+        format!(
+            "(trap '' TERM; i=0; while [ $i -lt 600 ]; do printf x >> \"{}\"; \
+             sleep 0.1; i=$((i+1)); done) & wait",
+            beat.display()
+        )
+    }
+
+    pub fn beats(beat: &Path) -> u64 {
+        std::fs::metadata(beat).map_or(0, |m| m.len())
+    }
+
+    pub async fn assert_silent(beat: &Path) {
+        let before = beats(beat);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(beats(beat), before, "a member of the group still runs");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1741,6 +1809,32 @@ mod tests {
         assert!(entries.iter().any(|e| e.tag == "new-0"));
         assert!(!entries.iter().any(|e| e.tag == "old-0"));
         assert!(entries.iter().any(|e| e.tag == "old-299"));
+    }
+
+    /// The leader dies of SIGTERM and leaves a member that ignores it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timeout_ends_group_members_that_ignore_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let beat = dir.path().join("beat");
+        let manager = manager();
+        let started = manager.start(&StartProcessRequest {
+            config: Some(ProcessConfig {
+                command: "sh".into(),
+                args: vec!["-c".into(), testing::stubborn(&beat)],
+                timeout: Some(crate::util::proto_duration(Duration::from_secs(1))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let Ok(Started::New(entry)) = started else {
+            panic!("did not start");
+        };
+        let end = entry.ended().await;
+        assert!(end.timed_out);
+        assert!(testing::beats(&beat) > 0, "the member never ran");
+        tokio::time::sleep(KILL_GRACE + Duration::from_secs(1)).await;
+        testing::assert_silent(&beat).await;
     }
 
     #[tokio::test]

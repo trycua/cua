@@ -651,6 +651,10 @@ export class AppModel {
         this.checklistReadAgents = true;
         void this.agents.persistent.load();
       }
+      // The previews of Spaces that are gone (deleted from another computer,
+      // no longer shared) go too, once the list is whole: a computer that
+      // did not answer has not lost its Spaces.
+      if (!list.incomplete && !list.stale && !list.notice) this.thumbnails.retain(new Set(this.spaces.map((s) => s.id)));
       // A preview for every running Space from the daemon's cache (it
       // survives restarts), before one is opened.
       void this.thumbnails.warm(this.streamableSpaceIds);

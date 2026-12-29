@@ -116,7 +116,7 @@ Input actions for `session.execute_action` (from `cua_bench`).
 | `MiddleClickAction` | `x: int`, `y: int` |
 | `DragAction` | `from_x: int`, `from_y: int`, `to_x: int`, `to_y: int`, `duration: float = 1.0` |
 | `MoveToAction` | `x: int`, `y: int`, `duration: float = 0.0` |
-| `ScrollAction` | `direction: string = 'up'`, `amount: int = 100` |
+| `ScrollAction` | `direction: string = 'up'`, `amount: int = 100`, `x: int \| null = None`, `y: int \| null = None` |
 | `TypeAction` | `text: str` |
 | `KeyAction` | `key: str` |
 | `HotkeyAction` | `keys: list[str]` |

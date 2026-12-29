@@ -278,6 +278,9 @@ pub struct StepState {
     pub reason: Option<String>,
     #[serde(default)]
     pub fingerprint: String,
+    /// The build the result is about ([`build_inputs`]).
+    #[serde(default)]
+    pub inputs: String,
     #[serde(default)]
     pub seconds: f64,
     #[serde(default)]
@@ -314,12 +317,17 @@ impl State {
             {
                 for (k, v) in s.steps {
                     // A pass anywhere wins over a later-merged failure of the
-                    // same step only when it is the same fingerprint.
-                    match st.steps.get(&k) {
-                        Some(old) if old.status == "passed" && v.status != "passed" => {}
-                        _ => {
-                            st.steps.insert(k, v);
+                    // same step only when it is the same fingerprint; between
+                    // different ones the latest result counts.
+                    let keep = st.steps.get(&k).is_some_and(|old| {
+                        if old.fingerprint == v.fingerprint {
+                            old.status == "passed" && v.status != "passed"
+                        } else {
+                            finished(old) > finished(&v)
                         }
+                    });
+                    if !keep {
+                        st.steps.insert(k, v);
                     }
                 }
             }
@@ -332,6 +340,17 @@ impl State {
             .get(id)
             .is_some_and(|s| s.status == "passed" && fingerprint.is_none_or(|f| s.fingerprint == f))
     }
+
+    /// Whether step `id` passed for the build `inputs`. Its command may differ
+    /// (jobs on other hosts use other paths); what it checked may not.
+    fn passed_for(&self, id: &str, inputs: &str) -> bool {
+        self.passed(id, None) && self.steps[id].inputs == inputs
+    }
+}
+
+/// When a step finished, for ordering (unknown is the oldest).
+fn finished(s: &StepState) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(s.finished_at.as_deref()?).ok()
 }
 
 /// Host capabilities, detected once (overridable with `--assume`).
@@ -900,23 +919,24 @@ pub fn decide(
 }
 
 /// Gates that block push: required gates of the run's arches that have not
-/// passed (in this run or a merged state file).
-pub fn missing_gates(steps: &[Planned], state: &State) -> Vec<String> {
+/// passed for the build `inputs` (in this run or a merged state file).
+pub fn missing_gates(steps: &[Planned], state: &State, inputs: &str) -> Vec<String> {
     steps
         .iter()
         .filter(|s| s.phase == Phase::Gate && s.gate_required)
-        .filter(|s| !state.passed(&s.id, None))
+        .filter(|s| !state.passed_for(&s.id, inputs))
         .map(|s| s.id.clone())
         .collect()
 }
 
 /// Verify steps that block promote: every required verify step of the plan
-/// that has not passed (in this run or a merged state file).
-pub fn missing_verification(steps: &[Planned], state: &State) -> Vec<String> {
+/// that has not passed for the build `inputs` (in this run or a merged state
+/// file).
+pub fn missing_verification(steps: &[Planned], state: &State, inputs: &str) -> Vec<String> {
     steps
         .iter()
         .filter(|s| s.phase == Phase::Verify && s.gate_required)
-        .filter(|s| !state.passed(&s.id, None))
+        .filter(|s| !state.passed_for(&s.id, inputs))
         .map(|s| s.id.clone())
         .collect()
 }
@@ -938,6 +958,16 @@ pub fn inputs_digest(root: &Path) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// The build a run is about: its tag and [`inputs_digest`]. The work directory
+/// outlives a run, so results of another build stay in it.
+fn build_inputs(root: &Path, tag: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(inputs_digest(root).as_bytes());
+    h.update(b"\0");
+    h.update(tag.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
 fn show(argv: &[String]) -> String {
     argv.iter()
         .map(|a| {
@@ -953,6 +983,25 @@ fn show(argv: &[String]) -> String {
 
 fn log_name(id: &str) -> String {
     id.replace('/', "__")
+}
+
+/// Calls `f` with each line of `r`, without its line ending. Bytes, not text:
+/// a tool may print any encoding.
+fn each_line(r: impl std::io::Read, mut f: impl FnMut(Vec<u8>)) -> std::io::Result<()> {
+    let mut r = BufReader::new(r);
+    loop {
+        let mut line = Vec::new();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        f(line);
+    }
 }
 
 /// Run one step: stream its output to the terminal and its log, and its
@@ -983,31 +1032,35 @@ fn execute(step: &Planned, cwd: &Path, log: &Path) -> Result<(), CuaError> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| failed(format!("{}: {e}", step.argv[0])))?;
-    let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
     let out = child.stdout.take().expect("piped");
     let err = child.stderr.take().expect("piped");
     let t1 = {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
+            each_line(out, |line| {
                 let _ = tx.send((true, line));
-            }
+            })
         })
     };
     let t2 = std::thread::spawn(move || {
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
+        each_line(err, |line| {
             let _ = tx.send((false, line));
-        }
+        })
     });
-    for (is_out, line) in rx {
-        eprintln!("  {line}");
-        let _ = writeln!(logf, "{line}");
-        if is_out && let Some(f) = stdout_file.as_mut() {
-            let _ = writeln!(f, "{line}");
+    let mut written = Ok(());
+    for (is_out, mut line) in rx {
+        eprintln!("  {}", String::from_utf8_lossy(&line));
+        line.push(b'\n');
+        let _ = logf.write_all(&line);
+        if is_out
+            && let Some(f) = stdout_file.as_mut()
+            && written.is_ok()
+        {
+            written = f.write_all(&line);
         }
     }
-    let _ = t1.join();
-    let _ = t2.join();
+    let read = [t1.join(), t2.join()];
     let status = child.wait().map_err(|e| failed(e.to_string()))?;
     if !status.success() {
         return Err(failed(format!(
@@ -1015,6 +1068,13 @@ fn execute(step: &Planned, cwd: &Path, log: &Path) -> Result<(), CuaError> {
             step.id,
             log.display()
         )));
+    }
+    // Later steps read this file: a short one is not a result.
+    if let Some(p) = &step.stdout {
+        written.map_err(|e| failed(format!("{p}: {e}")))?;
+        if !read.iter().all(|r| matches!(r, Ok(Ok(())))) {
+            return Err(failed(format!("{}: its output was cut short", step.id)));
+        }
     }
     for p in &step.produces {
         if !Path::new(p).exists() {
@@ -1064,7 +1124,7 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
     let steps = plan(&rel, &ctx)?;
     let evidence = ctx.evidence();
     let root = PathBuf::from(&ctx.vars["root"]);
-    let inputs = inputs_digest(&root);
+    let inputs = build_inputs(&root, &ctx.vars["tag"]);
     let mut state = State::load_merged(&evidence);
     let exists = |p: &str| Path::new(p).exists();
     let decisions = decide(&steps, o, &state, &inputs, &exists)?;
@@ -1171,6 +1231,7 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
                         status: status.into(),
                         reason: Some(detail.clone()),
                         fingerprint: s.fingerprint(&inputs),
+                        inputs: inputs.clone(),
                         seconds: 0.0,
                         log: None,
                         finished_at: Some(chrono::Utc::now().to_rfc3339()),
@@ -1216,16 +1277,17 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
                 merged.steps.insert(k.clone(), v.clone());
             }
             let (missing, what) = if s.phase == Phase::Push {
-                (missing_gates(&steps, &merged), "push: gates")
+                (missing_gates(&steps, &merged, &inputs), "push: gates")
             } else {
                 (
-                    missing_verification(&steps, &merged),
+                    missing_verification(&steps, &merged, &inputs),
                     "promote: verify steps",
                 )
             };
             if !missing.is_empty() {
                 let e = failed(format!(
-                    "refusing to {what} not passed: {}",
+                    "refusing to {what} not passed for {} with these inputs: {}",
+                    ctx.vars["tag"],
                     missing.join(", ")
                 ));
                 rows.push(Row {
@@ -1255,6 +1317,7 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
                 status: if ok { "passed" } else { "failed" }.into(),
                 reason: r.as_ref().err().map(|e| e.to_string()),
                 fingerprint: s.fingerprint(&inputs),
+                inputs: inputs.clone(),
                 seconds: secs,
                 log: Some(log.display().to_string()),
                 finished_at: Some(chrono::Utc::now().to_rfc3339()),
@@ -1478,6 +1541,7 @@ mod tests {
                     status: "passed".into(),
                     reason: None,
                     fingerprint: s.fingerprint(inputs),
+                    inputs: inputs.into(),
                     seconds: 1.0,
                     log: None,
                     finished_at: None,
@@ -1638,7 +1702,7 @@ mod tests {
             "doctor/arm64/runsc",
         ];
         let st = passed_state(&p, &all_but_qemu, "i");
-        assert_eq!(missing_gates(&p, &st), ["doctor/amd64/qemu"]);
+        assert_eq!(missing_gates(&p, &st, "i"), ["doctor/amd64/qemu"]);
         let mut st2 = st.clone();
         st2.steps.insert(
             "doctor/amd64/qemu".into(),
@@ -1646,12 +1710,14 @@ mod tests {
                 status: "passed".into(),
                 reason: None,
                 fingerprint: "from another job".into(),
+                inputs: "i".into(),
                 seconds: 0.0,
                 log: None,
                 finished_at: None,
             },
         );
-        assert!(missing_gates(&p, &st2).is_empty());
+        assert!(missing_gates(&p, &st2, "i").is_empty());
+        assert!(!missing_gates(&p, &st2, "another build").is_empty());
     }
 
     #[test]
@@ -1665,11 +1731,12 @@ mod tests {
         let c = ctx_for(&r, &ReleaseOpts::default(), &[]);
         let p = plan(&r, &c).unwrap();
         assert_eq!(
-            missing_verification(&p, &State::default()),
+            missing_verification(&p, &State::default(), "i"),
             ["verify/amd64"]
         );
         let st = passed_state(&p, &["verify/amd64"], "i");
-        assert!(missing_verification(&p, &st).is_empty());
+        assert!(missing_verification(&p, &st, "i").is_empty());
+        assert!(!missing_verification(&p, &st, "another build").is_empty());
     }
 
     #[test]
@@ -1765,6 +1832,7 @@ mod tests {
                     status: status.into(),
                     reason: None,
                     fingerprint: "f".into(),
+                    inputs: "i".into(),
                     seconds: 0.0,
                     log: None,
                     finished_at: None,
@@ -1790,6 +1858,107 @@ mod tests {
         .unwrap();
         let st = State::load_merged(d.path());
         assert!(st.passed("a", None) && st.passed("b", Some("f")) && !st.passed("c", None));
+    }
+
+    #[test]
+    fn an_old_pass_does_not_hide_a_newer_failure_of_another_build() {
+        let d = tempfile::tempdir().unwrap();
+        let write = |scope: &str, status: &str, build: &str, at: &str| {
+            let v = json!({"steps": {"gate": {
+                "status": status, "fingerprint": build, "inputs": build, "finished_at": at,
+            }}});
+            let path = d.path().join(format!("state-{scope}.json"));
+            std::fs::write(path, v.to_string()).unwrap();
+        };
+        write("a", "passed", "old", "2026-12-01T00:00:00+00:00");
+        write("b", "failed", "new", "2026-12-02T00:00:00+00:00");
+        assert_eq!(State::load_merged(d.path()).steps["gate"].status, "failed");
+        // Whatever the files are called.
+        write("a", "failed", "new", "2026-12-02T00:00:00+00:00");
+        write("b", "passed", "old", "2026-12-01T00:00:00+00:00");
+        assert_eq!(State::load_merged(d.path()).steps["gate"].status, "failed");
+    }
+
+    /// The work directory outlives a run: gates that passed for an earlier
+    /// build must not let the next one out.
+    #[test]
+    fn push_refuses_gates_that_passed_for_another_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=none"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+        };
+        std::fs::write(
+            dir.path().join("release.json"),
+            r#"{"schema_version":1,"repo":"r","arches":["amd64"],"series":"1","steps":[
+              {"id":"doctor","phase":"gate","run":["true"]},
+              {"id":"push","phase":"push","run":["touch","{work}/pushed-{stamp}"]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Dockerfile"), "FROM a\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        let work = tempfile::tempdir().unwrap();
+        let run = |steps: &str, stamp: &str| {
+            release(&ReleaseOpts {
+                dir: dir.path().into(),
+                work: Some(work.path().into()),
+                stamp: Some(stamp.into()),
+                steps: Some(vec![steps.into()]),
+                scope: Some(steps.into()),
+                publish: true,
+                caps: Some(Caps::default()),
+                ..Default::default()
+            })
+        };
+        let pushed = |stamp: &str| work.path().join(format!("pushed-{stamp}")).exists();
+        run("gate", "s1").unwrap();
+        run("push", "s1").unwrap();
+        assert!(pushed("s1"));
+        // Another build of the same tree, then the same tag of another tree.
+        let e = run("push", "s2").unwrap_err().to_string();
+        assert!(e.contains("doctor") && !pushed("s2"), "{e}");
+        std::fs::remove_file(work.path().join("pushed-s1")).unwrap();
+        std::fs::write(dir.path().join("Dockerfile"), "FROM b\n").unwrap();
+        assert!(run("push", "s1").is_err() && !pushed("s1"));
+        run("gate", "s1").unwrap();
+        run("push", "s1").unwrap();
+        assert!(pushed("s1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_may_print_bytes_that_are_not_utf8() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("digest");
+        let step = Planned {
+            id: "digest".into(),
+            phase: Phase::Build,
+            arch: None,
+            argv: ["sh", "-c", "printf 'caf\\351\\nsha256:abc\\n'"]
+                .map(String::from)
+                .to_vec(),
+            env: BTreeMap::new(),
+            stdout: Some(file.display().to_string()),
+            produces: vec![],
+            unless_exists: None,
+            unavailable: None,
+            required: true,
+            gate_required: false,
+            description: None,
+        };
+        let log = d.path().join("log");
+        execute(&step, d.path(), &log).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"caf\xe9\nsha256:abc\n");
+        assert!(std::fs::read(&log).unwrap().ends_with(b"sha256:abc\n"));
     }
 
     #[test]

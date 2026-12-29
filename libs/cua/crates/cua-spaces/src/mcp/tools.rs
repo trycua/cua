@@ -1028,28 +1028,23 @@ fn refuse_budget_change_by_caller() -> Result<()> {
 /// `relay`.
 async fn network_set(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
     let a: i::NetworkSet = args(tool, a)?;
-    let current = spaces.network_info(&a.space).await?.settings;
-    let mut s = crate::network::parse_network(
-        &a.network,
-        a.allow.as_deref().unwrap_or_default(),
-        a.deny.as_deref().unwrap_or_default(),
-    )?;
-    // The exit: as asked, else the one it has.
-    s = match a.via.as_deref() {
-        Some(word) => crate::network::with_via(s, word)?,
-        None => crate::network::with_via(
-            s,
-            &current
-                .via
-                .as_ref()
-                .map(|v| v.as_word())
-                .unwrap_or_default(),
-        )?,
-    };
-    crate::network::refuse_widening_by_agent(&s, Some(&current))?;
-    crate::network::refuse_exit_by_agent(&s, Some(&current))?;
-    let tree = a.tree.unwrap_or(false);
-    let applied = spaces.set_network(&a.space, &s, false, tree).await?;
+    let applied = spaces
+        .set_network_by_agent(&a.space, a.tree.unwrap_or(false), |current| {
+            let s = crate::network::parse_network(
+                &a.network,
+                a.allow.as_deref().unwrap_or_default(),
+                a.deny.as_deref().unwrap_or_default(),
+            )?;
+            // The exit: as asked, else the one it has. No network has none.
+            match (a.via.as_deref(), &current.via) {
+                (Some(word), _) => crate::network::with_via(s, word),
+                (None, Some(via)) if s.preset != crate::network::NetworkPreset::None => {
+                    crate::network::with_via(s, &via.as_word())
+                }
+                _ => Ok(s),
+            }
+        })
+        .await?;
     Ok(ToolOutcome::json(&json!({
         "applied": match applied {
             crate::network::Applied::Now => "now",

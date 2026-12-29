@@ -205,7 +205,7 @@ async def run_episode(
         if env.tasks_config_fn is None:
             raise EpisodeError("no @cb.tasks_config function found")
         tasks = env.tasks_config_fn()
-        if task_index >= len(tasks):
+        if not 0 <= task_index < len(tasks):
             raise EpisodeError(f"variant {task_index} out of range ({len(tasks)} variants)")
         task_cfg = tasks[task_index]
         env.current_task = task_cfg

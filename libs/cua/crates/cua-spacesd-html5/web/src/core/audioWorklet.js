@@ -20,6 +20,7 @@ class CuaPlayout extends AudioWorkletProcessor {
     this.buffered = 0;
     this.target = Math.round(sampleRate * 0.04);
     this.priming = true;
+    this.stopped = false;
     this.port.onmessage = (event) => this.onMessage(event.data);
   }
 
@@ -37,6 +38,8 @@ class CuaPlayout extends AudioWorkletProcessor {
       this.priming = true;
     } else if (message.type === "push") {
       this.push(message.planes);
+    } else if (message.type === "stop") {
+      this.stopped = true;
     }
   }
 
@@ -66,6 +69,8 @@ class CuaPlayout extends AudioWorkletProcessor {
   }
 
   process(_inputs, outputs) {
+    // Returning true keeps a processor (and its rings) alive even when nothing is connected to it.
+    if (this.stopped) return false;
     const output = outputs[0];
     if (!output || output.length === 0) return true;
     const frames = output[0].length;

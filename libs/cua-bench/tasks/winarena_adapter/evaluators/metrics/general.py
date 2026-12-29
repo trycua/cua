@@ -233,7 +233,8 @@ def check_accessibility_tree(result: str, rules: List[Dict[str, Any]]) -> float:
 
         if "text" in r:
             match_func: Callable[[str], Number] = functools.partial(
-                operator.eq if r["exact"] else (lambda a, b: fuzz.ratio(a, b) / 100.0), r["text"]
+                operator.eq if r.get("exact", True) else (lambda a, b: fuzz.ratio(a, b) / 100.0),
+                r["text"],
             )
             match_score: Number = 0
             for elm in elements:

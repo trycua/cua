@@ -12,21 +12,24 @@
 //! The windows stay at the normal level, so a window the user works in covers
 //! a cursor that acts behind it. A display has one window for all cursors, so
 //! the cursor that acted last decides what that window is stacked above.
+//!
+//! What lets the windows into other Spaces is their collection behavior, not
+//! their level: see [`collection_behavior`].
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use core_graphics::display::CGDisplay;
 use cua_driver_core::agent_cursor::OverlayUnavailableReason;
 use cursor_overlay::{
     Display, Opened, OverlaySurface, SessionKey, SurfaceLost, Tile, OVERLAY, RESTACK_EVERY,
 };
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
+use objc2_app_kit::NSWindowCollectionBehavior;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use crate::windows::WindowInfo;
@@ -34,15 +37,17 @@ use crate::windows::WindowInfo;
 /// The overlay's own windows, main display first.
 static WINDOW_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-fn window_ids() -> Vec<u32> {
-    WINDOW_IDS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+fn window_ids() -> MutexGuard<'static, Vec<u32>> {
+    WINDOW_IDS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub(crate) fn is_overlay_window(window_id: u32) -> bool {
     window_ids().contains(&window_id)
+}
+
+/// The overlay window of every display, the main display's first.
+pub(crate) fn overlay_window_ids() -> Vec<u32> {
+    window_ids().clone()
 }
 
 /// The main display's overlay window, for that display's capture filter.
@@ -250,26 +255,17 @@ unsafe fn observe_desktop() {
     );
 }
 
-/// Every display that shows its own part of the desktop, the main one first.
+/// Every display the overlay needs a window on, the main one first.
 fn displays() -> Vec<Display> {
-    let main = CGDisplay::main().id;
-    let mut ids = CGDisplay::active_displays().unwrap_or_default();
-    // A mirror shows its source, overlay included.
-    ids.retain(|id| CGDisplay::new(*id).mirrors_display() == 0);
-    ids.sort_by_key(|id| *id != main);
-    ids.into_iter()
-        .map(crate::virtual_display::bounds_of)
-        .filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
-        .map(|bounds| {
-            let scale = crate::os::screen::backing_scale(bounds.display_id);
-            Display {
-                x: bounds.x,
-                y: bounds.y,
-                width: bounds.width,
-                height: bounds.height,
-                scale,
-                pixels_per_unit: scale,
-            }
+    crate::os::screen::desktop_displays()
+        .into_iter()
+        .map(|(bounds, scale)| Display {
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+            scale,
+            pixels_per_unit: scale,
         })
         .collect()
 }
@@ -446,9 +442,11 @@ impl RestackState {
         let same_order = self.order == order;
         self.order = order;
 
+        // Forgotten, unless it proves to hold still.
+        let confirmed = self.confirmed.take();
+
         if tiles.is_empty() {
             elsewhere.clear();
-            self.confirmed = None;
             return None;
         }
 
@@ -456,23 +454,18 @@ impl RestackState {
         let started = (probe.now)();
 
         if same_order {
-            if shown {
-                if let Some(confirmed) = self.confirmed {
-                    let within_ttl = started
-                        .checked_duration_since(confirmed.confirmed_at)
-                        .is_some_and(|age| age < CONFIRMED_STACK_TTL);
-                    if within_ttl
-                        && primary_pin == Some(confirmed.target_wid)
-                        && elsewhere.is_empty()
-                        && (probe.sample_epochs)(confirmed.epochs.target_pid)
-                            == Some(confirmed.epochs)
-                    {
-                        return None;
-                    }
-                    self.confirmed = None;
+            if let Some(confirmed) = confirmed.filter(|_| shown) {
+                let within_ttl = started
+                    .checked_duration_since(confirmed.confirmed_at)
+                    .is_some_and(|age| age < CONFIRMED_STACK_TTL);
+                if within_ttl
+                    && primary_pin == Some(confirmed.target_wid)
+                    && elsewhere.is_empty()
+                    && (probe.sample_epochs)(confirmed.epochs.target_pid) == Some(confirmed.epochs)
+                {
+                    self.confirmed = Some(confirmed);
+                    return None;
                 }
-            } else {
-                self.confirmed = None;
             }
             if self
                 .last_completed
@@ -480,8 +473,6 @@ impl RestackState {
             {
                 return None;
             }
-        } else {
-            self.confirmed = None;
         }
 
         // Sample the target pid's observer and structural epochs before issuing
@@ -538,7 +529,6 @@ impl RestackState {
 
         match desired {
             Some(desired_place) if shown && in_place(desired_place, &own, &windows) => {
-                self.confirmed = None;
                 if elsewhere.is_empty() {
                     if let Some((target_wid, target_pid)) = resolved_target {
                         let epochs_after = (epochs_before.is_some()
@@ -558,10 +548,7 @@ impl RestackState {
                 }
                 None
             }
-            other => {
-                self.confirmed = None;
-                other
-            }
+            other => other,
         }
     }
 }
@@ -627,7 +614,7 @@ impl AppKitSurface {
                 root,
             });
         }
-        *WINDOW_IDS.lock().unwrap_or_else(PoisonError::into_inner) = ids;
+        *window_ids() = ids;
         for cursor in std::mem::take(&mut self.cursors).into_values() {
             remove(&cursor);
         }
@@ -667,7 +654,7 @@ impl AppKitSurface {
                     sample_stack_epochs(target_pid, surface_generation, order_epoch)
                 },
                 hint_pid: hint_pid_for_window,
-                own_windows: window_ids,
+                own_windows: overlay_window_ids,
                 fetch_windows: crate::windows::visible_windows,
                 frontmost_pid: crate::apps::frontmost_pid,
                 on_another_space,
@@ -827,8 +814,25 @@ impl OverlaySurface for AppKitSurface {
     }
 
     fn excluded_window_ids(&self) -> Vec<u64> {
-        window_ids().into_iter().map(u64::from).collect()
+        window_ids().iter().copied().map(u64::from).collect()
     }
+}
+
+/// On every Space and beside full-screen windows, still while Spaces slide,
+/// and not in the window cycle.
+///
+/// This decides which Spaces a window is on. `orderWindow:relativeTo:` orders
+/// it among the windows of its level there, and a full-screen window has the
+/// normal level too, so pins need no higher level on a full-screen Space.
+///
+/// `NSWindowStyleMaskNonactivatingPanel` would add nothing: it keeps a click on
+/// a panel from activating its app, and this app never activates and its
+/// overlay takes no clicks.
+fn collection_behavior() -> NSWindowCollectionBehavior {
+    NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::Stationary
+        | NSWindowCollectionBehavior::IgnoresCycle
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
 }
 
 /// A borderless window that lets every click through and never takes focus.
@@ -855,10 +859,7 @@ unsafe fn create_window(frame: NSRect) -> Option<(usize, usize, u32)> {
     let _: () = msg_send![window, setSharingType: 1u64];
     // NSNormalWindowLevel, see the module's documentation.
     let _: () = msg_send![window, setLevel: 0i64];
-    // On every Space and beside full-screen apps, still while Spaces slide,
-    // and not in the window cycle.
-    let behavior = 1u64 | (1 << 4) | (1 << 6) | (1 << 8);
-    let _: () = msg_send![window, setCollectionBehavior: behavior];
+    let _: () = msg_send![window, setCollectionBehavior: collection_behavior()];
     let _: () = msg_send![window, setReleasedWhenClosed: false];
     let _: () = msg_send![window, setHidesOnDeactivate: false];
     let view: *mut AnyObject = msg_send![window, contentView];
@@ -1219,6 +1220,12 @@ mod tests {
             frame(-4333.0, -1440.0, 5120.0, 1440.0),
             (-4333.0, 1117.0, 5120.0, 1440.0)
         );
+    }
+
+    #[test]
+    fn the_overlay_joins_every_space_and_full_screen_windows() {
+        // CanJoinAllSpaces, Stationary, IgnoresCycle and FullScreenAuxiliary.
+        assert_eq!(collection_behavior().0, 1 | 1 << 4 | 1 << 6 | 1 << 8);
     }
 
     #[test]

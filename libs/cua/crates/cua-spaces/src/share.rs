@@ -146,7 +146,7 @@ pub struct ShareAudit {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Attached {
     /// The relay machine id of an attached (non-host) Space.
     machine: String,
@@ -314,6 +314,44 @@ pub fn apply_share(
     }
 }
 
+/// The teams (organization ids) `machine` is a machine of, with the role
+/// their members have, and the first error that kept a team from being
+/// looked at. A server without Teams, or Teams turned off, has none.
+async fn teams_of_machine(
+    relay: &crate::relay::RelayAccount,
+    token: &str,
+    machine: &str,
+) -> (Vec<(String, ShareRole)>, Option<cua_host::Error>) {
+    let mut teams = Vec::new();
+    if !cua_home::experimental::teams_enabled() {
+        return (teams, None);
+    }
+    let api = match relay.spaces_api() {
+        Ok(api) => api,
+        Err(e) => return (teams, Some(e)),
+    };
+    let me = match api.me(token).await {
+        Ok(me) => me,
+        Err(e) if cua_host::spaces_api::server_has_no_teams(&e) => return (teams, None),
+        Err(e) => return (teams, Some(e)),
+    };
+    let mut failed = None;
+    for org in me.orgs.iter().filter(|o| o.has("team_machines")) {
+        match api.org_machines(token, &org.id).await {
+            Ok(ms) => teams.extend(ms.iter().find(|m| m.machine_id == machine).map(|m| {
+                let role = match m.role.as_str() {
+                    "viewer" => ShareRole::Viewer,
+                    _ => ShareRole::Editor,
+                };
+                (org.id.clone(), role)
+            })),
+            Err(e) if cua_host::spaces_api::server_has_no_teams(&e) => {}
+            Err(e) => failed = failed.or(Some(e)),
+        }
+    }
+    (teams, failed)
+}
+
 fn entries(m: &crate::relay::RelayMachine) -> Vec<ShareEntry> {
     let connected = |who: &str| {
         m.clients.iter().any(|c| {
@@ -403,10 +441,24 @@ impl Spaces {
     }
 
     fn attached(&self) -> BTreeMap<String, Attached> {
-        std::fs::read(self.shares_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.try_attached().unwrap_or_else(|e| {
+            tracing::warn!("shared spaces: {e}");
+            BTreeMap::new()
+        })
+    }
+
+    /// The attached Spaces; an error when the record is there but can't be
+    /// read, which is not the same as nothing attached.
+    fn try_attached(&self) -> Result<BTreeMap<String, Attached>> {
+        let path = self.shares_path();
+        let bad = |e: &dyn std::fmt::Display| {
+            Error::Io(std::io::Error::other(format!("{}: {e}", path.display())))
+        };
+        match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| bad(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(bad(&e)),
+        }
     }
 
     /// The Spaces this device attached to the relay to share them: Space
@@ -428,20 +480,21 @@ impl Spaces {
             .filter(|m| !m.is_empty())
     }
 
-    /// Changes the attached Spaces under a lock, so Spaces attached side by
-    /// side do not overwrite each other.
+    /// Changes the attached Spaces under a lock, so Spaces attached and
+    /// detached side by side do not overwrite each other. A record that
+    /// can't be read is left as it is: its Spaces are still on the relay.
     fn update_attached(&self, f: impl FnOnce(&mut BTreeMap<String, Attached>)) -> Result<()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = self.attached();
+        let before = self.try_attached()?;
+        let mut all = before.clone();
         f(&mut all);
-        self.save_attached(&all)
-    }
-
-    fn save_attached(&self, all: &BTreeMap<String, Attached>) -> Result<()> {
+        if all == before {
+            return Ok(());
+        }
         let path = self.shares_path();
         cua_home::guard_write(&path)?;
-        cua_home::write_private(&path, &serde_json::to_vec_pretty(all)?)?;
+        cua_home::write_private(&path, &serde_json::to_vec_pretty(&all)?)?;
         Ok(())
     }
 
@@ -598,7 +651,9 @@ impl Spaces {
         }
         s.require(RELAY_ATTACH_FEATURE)?;
         let instance = self.instance_id(&id)?;
-        let known = self.attached().remove(&canonical);
+        // Before anything joins the relay: what can't be recorded here could
+        // not be taken off it later.
+        let known = self.try_attached()?.remove(&canonical);
         let mut attached = known.clone().unwrap_or_default();
         if attached.machine.is_empty() || attached.instance != instance {
             // Left by an earlier Space of this name, or by one nothing tells
@@ -698,35 +753,13 @@ impl Spaces {
         let client = relay.client().await?;
         let m = client.machine(&token, machine).await?;
         let mut shares = entries(&m);
-        // Teams it is a machine of (best effort: a server without Teams,
-        // or Teams turned off, lists none).
-        if cua_home::experimental::teams_enabled()
-            && let Ok(api) = relay.spaces_api()
-            && let Ok(me) = api.me(&token).await
-        {
-            for org in me.orgs.iter().filter(|o| o.has("team_machines")) {
-                if let Ok(ms) = api.org_machines(&token, &org.id).await
-                    && ms.iter().any(|m| m.machine_id == machine)
-                {
-                    let role = ms
-                        .iter()
-                        .find(|m| m.machine_id == machine)
-                        .map(|m| m.role.as_str())
-                        .map_or(ShareRole::Editor, |r| {
-                            if r == "viewer" {
-                                ShareRole::Viewer
-                            } else {
-                                ShareRole::Editor
-                            }
-                        });
-                    shares.push(ShareEntry {
-                        who: format!("team:{}", org.id),
-                        role,
-                        connected: false,
-                    });
-                }
-            }
-        }
+        // Best effort: the people are known either way.
+        let (teams, _) = teams_of_machine(&relay, &token, machine).await;
+        shares.extend(teams.into_iter().map(|(org, role)| ShareEntry {
+            who: format!("team:{org}"),
+            role,
+            connected: false,
+        }));
         Ok(SpaceShares {
             space: space.to_string(),
             machine: machine.to_string(),
@@ -804,7 +837,7 @@ impl Spaces {
 
     /// Stops sharing `space` with `who`, at once (their open streams are
     /// cut). With `who = None` the Space stops being shared with anyone,
-    /// and a Space that is not a host leaves the relay.
+    /// teams included, and a Space that is not a host leaves the relay.
     pub async fn unshare_space(&self, space: &str, who: Option<&str>) -> Result<SpaceShares> {
         if let Some(team) = who.and_then(team_of) {
             return self.unshare_from_team(space, &team?).await;
@@ -849,7 +882,38 @@ impl Spaces {
                 ..Default::default()
             });
         }
+        if who.is_none() {
+            self.unshare_from_every_team(&canonical, &machine, &token)
+                .await?;
+        }
         self.shares_of(&canonical, &machine).await
+    }
+
+    /// Takes a computer that stays on the relay off every team it is a
+    /// machine of. An error when a team may still have it.
+    async fn unshare_from_every_team(
+        &self,
+        canonical: &str,
+        machine: &str,
+        token: &str,
+    ) -> Result<()> {
+        let relay = self.relay()?;
+        let (teams, mut failed) = teams_of_machine(&relay, token, machine).await;
+        for (org, _) in teams {
+            let api = relay.spaces_api()?;
+            match api.remove_org_machine(token, &org, machine).await {
+                Err(cua_host::Error::NotFound(m)) if m.contains("machine_not_found") => {}
+                Err(e) => failed = failed.or(Some(e)),
+                Ok(()) => self.audit_share("unshare", canonical, &format!("team:{org}")),
+            }
+        }
+        match failed {
+            None => Ok(()),
+            Some(e) => Err(Error::Relay(cua_host::Error::Relay(format!(
+                "nobody you shared {canonical} with by name has it any more, but a team may \
+                 still: {e}. Try again, or take it off the team in the team's settings"
+            )))),
+        }
     }
 
     /// The name people gave a Space, for prompts; the id only when it has
@@ -1040,9 +1104,9 @@ impl Spaces {
             Ok(()) | Err(cua_host::Error::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
         }
-        let mut all = self.attached();
-        all.remove(canonical);
-        self.save_attached(&all)?;
+        self.update_attached(|all| {
+            all.remove(canonical);
+        })?;
         self.audit_share("detach", canonical, &format!("machine={machine}"));
         Ok(())
     }
@@ -1209,12 +1273,7 @@ impl Spaces {
 
     /// Forgets that a Space was attached as `machine`.
     pub(crate) fn forget_attached_machine(&self, machine: &str) {
-        let mut all = self.attached();
-        let before = all.len();
-        all.retain(|_, a| a.machine != machine);
-        if all.len() != before
-            && let Err(e) = self.save_attached(&all)
-        {
+        if let Err(e) = self.update_attached(|all| all.retain(|_, a| a.machine != machine)) {
             tracing::warn!("shared spaces: {e}");
         }
     }
@@ -1340,5 +1399,67 @@ mod tests {
         assert_eq!(ShareRole::parse("Editor").unwrap(), ShareRole::Editor);
         assert_eq!(ShareRole::parse("watch").unwrap(), ShareRole::Viewer);
         assert!(ShareRole::parse("admin").is_err());
+    }
+
+    fn spaces() -> (tempfile::TempDir, Spaces) {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(home.path()).build();
+        (home, spaces)
+    }
+
+    fn on(machine: &str) -> Attached {
+        Attached {
+            machine: machine.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The publish pass takes Spaces off the relay and puts others on it at
+    /// once: neither change may undo the other.
+    #[test]
+    fn spaces_attached_and_forgotten_side_by_side_are_all_recorded() {
+        let (_home, spaces) = spaces();
+        const N: usize = 24;
+        spaces
+            .update_attached(|all| {
+                for i in 0..N {
+                    all.insert(format!("local:old-{i}"), on(&format!("old-{i}")));
+                }
+            })
+            .unwrap();
+        std::thread::scope(|s| {
+            for i in 0..N {
+                let spaces = &spaces;
+                s.spawn(move || spaces.forget_attached_machine(&format!("old-{i}")));
+                s.spawn(move || {
+                    spaces
+                        .update_attached(|all| {
+                            all.insert(format!("local:new-{i}"), on(&format!("new-{i}")));
+                        })
+                        .unwrap();
+                });
+            }
+        });
+        let mut want: Vec<String> = (0..N).map(|i| format!("local:new-{i}")).collect();
+        want.sort();
+        let got: Vec<String> = spaces.attached().into_keys().collect();
+        assert_eq!(got, want);
+    }
+
+    /// A record that can't be read is not an empty one: writing over it
+    /// would leave its Spaces shared with nothing here knowing.
+    #[test]
+    fn an_unreadable_record_of_attached_spaces_is_not_written_over() {
+        let (_home, spaces) = spaces();
+        let damaged = br#"{"local:a": {"machine": "space-1""#;
+        std::fs::write(spaces.shares_path(), damaged).unwrap();
+        let e = spaces
+            .update_attached(|all| {
+                all.insert("local:b".into(), on("space-2"));
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("shared-spaces.json"), "{e}");
+        spaces.forget_attached_machine("space-1");
+        assert_eq!(std::fs::read(spaces.shares_path()).unwrap(), damaged);
     }
 }

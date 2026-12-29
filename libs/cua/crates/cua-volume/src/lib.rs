@@ -61,6 +61,8 @@ pub mod fuse;
 pub mod guest;
 pub mod journal;
 pub mod lease;
+#[cfg(any(feature = "nfs", all(feature = "fuse", target_os = "linux"), test))]
+mod listing;
 mod loopback;
 // Used on Linux; its path handling is tested on any Unix.
 #[cfg(any(target_os = "linux", all(test, unix)))]

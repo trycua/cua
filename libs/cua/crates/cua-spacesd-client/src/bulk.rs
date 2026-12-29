@@ -33,6 +33,9 @@ const MAX_DATA_OFFSET: u64 = 1 << 40;
 /// process waits no longer than it takes to fall back to the network).
 struct Shared {
     file: File,
+    /// The file's device and inode: a restored VM has a new file at the same
+    /// path.
+    inode: (u64, u64),
     lock: File,
     busy: Vec<AtomicBool>,
     /// Slots in use; the machine-wide lock is held while it is non-zero.
@@ -102,7 +105,8 @@ impl Lane {
             .write(true)
             .open(path)?;
         let opened = file.metadata()?;
-        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+        let inode = (opened.dev(), opened.ino());
+        if inode != (meta.dev(), meta.ino()) {
             return Ok(None);
         }
         let mut block = vec![0u8; HEADER_BYTES];
@@ -124,13 +128,15 @@ impl Lane {
         reg.retain(|(_, w)| w.strong_count() > 0);
         let shared = match reg
             .iter()
-            .find(|(p, _)| *p == key)
-            .and_then(|(_, w)| w.upgrade())
+            .filter(|(p, _)| *p == key)
+            .filter_map(|(_, w)| w.upgrade())
+            .find(|s| s.inode == inode && s.busy.len() == header.slots as usize)
         {
             Some(s) => s,
             None => {
                 let s = Arc::new(Shared {
                     file,
+                    inode,
                     lock,
                     busy: (0..header.slots).map(|_| AtomicBool::new(false)).collect(),
                     active: AtomicUsize::new(0),
@@ -621,4 +627,57 @@ fn abort(windows: VecDeque<Window>) {
 /// The guest answered that it has no bulk lane (any more).
 fn is_no_lane(e: &Error) -> bool {
     matches!(e, Error::Rpc(d) if d.message.contains("no bulk lane"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::FileExt as _;
+
+    /// A bulk file at `path` (replacing any) whose guest wrote `id`.
+    fn disk(path: &Path, id: u8, slots: u32) -> Header {
+        let mut header = Header::new([id; 16]);
+        header.slots = slots;
+        header.slot_bytes = HEADER_BYTES as u64;
+        header.data_offset = HEADER_BYTES as u64;
+        let new = path.with_extension("new");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode_private()
+            .open(&new)
+            .unwrap();
+        file.set_len(header.disk_bytes()).unwrap();
+        file.write_all_at(&header.encode(), 0).unwrap();
+        std::fs::rename(&new, path).unwrap();
+        header
+    }
+
+    fn open(path: &Path, h: &Header) -> Lane {
+        Lane::open(path, &h.id, h.slots, h.slot_bytes, h.data_offset)
+            .unwrap()
+            .expect("a lane")
+    }
+
+    #[tokio::test]
+    async fn a_lane_to_a_replaced_file_uses_the_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bulk.img");
+        let old = open(&path, &disk(&path, 1, 1));
+        // The VM was restored: a new disk at the path, the old lane still held.
+        let header = disk(&path, 2, 3);
+        let new = open(&path, &header);
+        let slot = new.acquire().await.unwrap();
+        slot.write(0, b"new").unwrap();
+        let mut got = [0u8; 3];
+        File::open(&path)
+            .unwrap()
+            .read_exact_at(&mut got, header.slot_offset(slot.idx))
+            .unwrap();
+        assert_eq!(&got, b"new", "written to the file that was replaced");
+        assert_eq!(new.shared.busy.len(), 3);
+        assert!(!Arc::ptr_eq(&old.shared, &new.shared));
+        // The same file is still shared by every lane to it.
+        assert!(Arc::ptr_eq(&new.shared, &open(&path, &header).shared));
+    }
 }

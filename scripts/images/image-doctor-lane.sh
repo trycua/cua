@@ -257,7 +257,8 @@ set -e
 # boot-qemu.sh folds every failure into 1; trust the report when present.
 if [ -s "$OUT/report.json" ]; then
     status="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["summary"]["status"])' "$OUT/report.json")"
-    if [ "$status" = fail ] || { [ "$STRICT" = 1 ] && [ "$status" = warn ]; }; then rc=1; elif [ "$rc" != 2 ]; then rc=0; fi
+    # Only a known good status passes, as in doctor_ledger.py.
+    if [ "$status" != pass ] && { [ "$STRICT" = 1 ] || [ "$status" != warn ]; }; then rc=1; elif [ "$rc" != 2 ]; then rc=0; fi
 elif [ "$rc" = 0 ]; then
     rc=2
 fi

@@ -62,51 +62,13 @@ impl std::fmt::Debug for SavedLogin {
     }
 }
 
-/// An IPv4 or IPv6 literal (no network types here: host effects live in
-/// `host.rs` only).
-fn is_ip_literal(h: &str) -> bool {
-    h.contains(':')
-        || (h.split('.').count() == 4
-            && h.split('.')
-                .all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit())))
-}
-
 /// The registrable site of `host`: an IP address or a single-label host is
 /// its own site; otherwise [`crate::cookies::registrable_domain`].
 pub fn site_for_host(host: &str) -> String {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if is_ip_literal(&h) || !h.contains('.') {
-        return h;
-    }
-    crate::cookies::registrable_domain(&h)
+    crate::cookies::registrable_domain(host)
 }
 
-/// `scheme://host[:port]` of a URL, lowercased, without a path; `None` when
-/// the string is not an `http(s)` URL.
-pub fn origin_of(url: &str) -> Option<String> {
-    let url = url.trim();
-    let (scheme, rest) = url.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    // Drop userinfo (never part of an origin).
-    let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
-    if authority.is_empty() {
-        return None;
-    }
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    let authority = authority
-        .strip_suffix(default_port)
-        .unwrap_or(&authority)
-        .to_string();
-    Some(format!("{scheme}://{authority}"))
-}
+pub use cua_home::site::origin_of;
 
 /// The host part of an origin (`https://a.b:8443` -> `a.b`).
 pub fn host_of_origin(origin: &str) -> String {
@@ -428,6 +390,11 @@ mod tests {
         );
         assert_eq!(origin_of("android://x@com.app/"), None);
         assert_eq!(origin_of("not a url"), None);
+        // A browser ends the host at the backslash.
+        assert_eq!(
+            origin_of(r"https://evil.example\@github.com/").as_deref(),
+            Some("https://evil.example")
+        );
         assert_eq!(site_for_host("login.example.test"), "example.test");
         assert_eq!(site_for_host("127.0.0.1"), "127.0.0.1");
         assert_eq!(site_for_host("localhost"), "localhost");

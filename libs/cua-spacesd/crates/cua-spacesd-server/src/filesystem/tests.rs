@@ -307,3 +307,88 @@ async fn an_upload_that_is_stuck_does_not_stop_the_sweep() {
         .await
         .expect("the sweep waits for the upload");
 }
+
+/// With one worker, filesystem work on it would stop the whole server: the
+/// path can be on the Cua Volume, which this runtime serves.
+#[tokio::test]
+async fn directories_and_watches_leave_the_worker_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.display().to_string();
+    let fs = service(ServerConfig {
+        force_poll_watcher: true,
+        ..Default::default()
+    });
+    offworker::testing::this_is_a_worker();
+    let made = fs.make_dir(Request::new(MakeDirRequest {
+        path: path.clone(),
+        ..Default::default()
+    }));
+    assert!(!made.await.unwrap().into_inner().created);
+    let created = fs.create_watcher(Request::new(CreateWatcherRequest {
+        path: path.clone(),
+        recursive: true,
+        ..Default::default()
+    }));
+    created.await.unwrap();
+    let watched = fs.watch_dir(Request::new(WatchDirRequest {
+        path: path.clone(),
+        recursive: true,
+        ..Default::default()
+    }));
+    watched.await.unwrap();
+    // A viewer's path is resolved on the filesystem.
+    let mut request = Request::new(StatRequest {
+        path,
+        ..Default::default()
+    });
+    let grant = crate::auth::ViewerGrant {
+        files_root: Some(root.display().to_string()),
+        ..Default::default()
+    };
+    request
+        .extensions_mut()
+        .insert(crate::auth::CallerIdentity {
+            viewer: Some(Arc::new(grant)),
+            ..Default::default()
+        });
+    fs.stat(request).await.unwrap();
+}
+
+/// Arming a watch walks the tree; other requests go on meanwhile.
+#[tokio::test]
+async fn arming_a_watch_on_a_large_tree_holds_up_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    for d in 0..100 {
+        let sub = dir.path().join(d.to_string());
+        std::fs::create_dir(&sub).unwrap();
+        for f in 0..200 {
+            std::fs::write(sub.join(f.to_string()), b"").unwrap();
+        }
+    }
+    let fs = service(ServerConfig {
+        force_poll_watcher: true,
+        ..Default::default()
+    });
+    let others = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ran = others.clone();
+    let other = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    tokio::task::yield_now().await;
+    let before = others.load(std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    fs.create_watcher(Request::new(CreateWatcherRequest {
+        path: dir.path().display().to_string(),
+        recursive: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    let ran = others.load(std::sync::atomic::Ordering::SeqCst) - before;
+    other.abort();
+    assert!(ran >= 5, "{ran} turns in {:?}", started.elapsed());
+}

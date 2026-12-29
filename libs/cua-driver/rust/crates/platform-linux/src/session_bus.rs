@@ -370,6 +370,9 @@ mod signal_tests {
         let last = zbus::MessageStream::for_match_rule(at("/last"), &driver, None);
         let mut last = last.await.unwrap();
         emit(&app, PATH).await;
+        // Emitting only writes to the app's connection. Let the bus process
+        // the old signal before the driver installs its match on another one.
+        delivered(&app, &mut last).await;
         let mut signals = Signals::subscribe(&driver, at(PATH)).await.unwrap();
         emit(&app, "/other").await;
         delivered(&app, &mut last).await;

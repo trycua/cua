@@ -56,4 +56,19 @@ describe("microphone uplink", () => {
     await started;
     expect(control).toEqual([{ track_id: 7, muted: true }]);
   });
+
+  it.each([
+    ["no frame length", { frameMs: 0 }],
+    ["frames shorter than a sample", { frameMs: 0.001 }],
+    ["frames of days", { frameMs: 4_000_000_000 }],
+    ["no channels", { channels: 0 }],
+    ["no sample rate", { sampleRate: 0 }],
+  ])("refuses a grant with %s before opening the microphone", async (_name, bad) => {
+    const { track } = microphone(async () => {});
+    const getUserMedia = vi.spyOn(navigator.mediaDevices, "getUserMedia");
+    const mic = new MicUplink({ ...grant, ...bad }, () => true, () => {});
+    await expect(mic.start()).rejects.toThrow("unusable microphone settings");
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(track.stop).not.toHaveBeenCalled();
+  });
 });

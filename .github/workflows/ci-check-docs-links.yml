@@ -54,9 +54,11 @@ jobs:
   check-code-blocks:
     name: Check docs code-block dispositions
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
         with:
           persist-credentials: false
 
@@ -90,9 +92,11 @@ jobs:
   check-internal-links:
     name: Check Internal Links (next-validate-link)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
 
       - name: Install pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -153,9 +157,11 @@ jobs:
   check-external-links:
     name: Check External Links (lychee)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        timeout-minutes: 3
 
       # A trycua/cua link to a path this repo has but trycua/cua does not yet
       # (it lands there at release) would 404; skip exactly those.

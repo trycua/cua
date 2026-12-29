@@ -117,7 +117,9 @@ impl ClientTransport {
         if url.starts_with("quic://") {
             Self::connect_quic(url, certificate_sha256).await
         } else {
-            let (socket, _) = tokio_tungstenite::connect_async(url).await?;
+            let config = Some(crate::v2::ws_config());
+            let (socket, _) =
+                tokio_tungstenite::connect_async_with_config(url, config, false).await?;
             let (sink, source) = socket.split();
             Ok(Self {
                 sink: ClientSink::WebSocket(sink),
@@ -433,7 +435,10 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_media_protocol::ServerMessage;
+    use cua_media_protocol::{
+        CodecEpoch, FrameSequence, GeometryEpoch, ServerMessage, VideoCodec, VideoFrameDescriptor,
+        WindowSessionId,
+    };
     use cua_media_transport::encode_packet;
     use tokio::io::AsyncWriteExt as _;
 
@@ -581,6 +586,44 @@ mod tests {
     #[tokio::test]
     async fn quic_urls_accept_ipv6_hosts() {
         quic_client("[::1]:0").await;
+    }
+
+    #[tokio::test]
+    async fn a_websocket_packet_over_16_mib_arrives() {
+        const PAYLOAD: usize = 2560 * 2048 * 4;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let header = WireHeader::Video(VideoFrameDescriptor {
+                session_id: WindowSessionId("large".into()),
+                sequence: FrameSequence(1),
+                geometry_epoch: GeometryEpoch(1),
+                codec_epoch: CodecEpoch(1),
+                width_px: 2560,
+                height_px: 2048,
+                capture_timestamp_us: 1,
+                encode_duration_us: None,
+                codec: VideoCodec::Bgra,
+                keyframe: true,
+            });
+            let packet = encode_packet(&header, &vec![7; PAYLOAD]).unwrap();
+            // Fails when the client refuses it; the client's side is checked.
+            let _ = socket.send(Message::Binary(packet)).await;
+            let _ = socket.next().await;
+        });
+        let mut client = ClientTransport::connect(&url, None, None).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(30), client.next())
+            .await
+            .unwrap();
+        match event {
+            Ok(TransportEvent::Packet(_, payload)) => assert_eq!(payload.len(), PAYLOAD),
+            Ok(_) => panic!("not the packet"),
+            Err(error) => panic!("{error}"),
+        }
+        drop(client);
+        server.await.unwrap();
     }
 
     #[tokio::test]

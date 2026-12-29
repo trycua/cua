@@ -177,8 +177,11 @@ async fn serve_one(spaces: &crate::Spaces, id: &str, tree: &str, stream: tokio::
         let _ = stream.get_mut().write_all(b"NO not a tree request\n").await;
         return;
     };
-    let settings = crate::network::settings_of(spaces.inner.registry.meta(id).as_ref());
-    if !cua_vmm::tree::ingress_for(Some(&settings), false) {
+    // Rules that can't be read are not the default ones.
+    let ingress = spaces.inner.registry.try_meta(id).is_ok_and(|m| {
+        cua_vmm::tree::ingress_for(Some(&crate::network::settings_of(m.as_ref())), false)
+    });
+    if !ingress {
         let _ = stream
             .get_mut()
             .write_all(b"NO this Space takes no connections from its tree\n")

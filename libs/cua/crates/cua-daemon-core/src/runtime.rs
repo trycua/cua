@@ -366,6 +366,11 @@ impl Incarnation {
         }
     }
 
+    /// Whether what was connected to `self` still reaches the sandbox.
+    fn is_current(&self, now: &Incarnation) -> bool {
+        !self.replaced_by(now) && !self.moved_to(now)
+    }
+
     /// Whether a handle made for `self` dials an earlier run of the same
     /// sandbox: it booted again behind this runtime, on another address.
     fn moved_to(&self, now: &Incarnation) -> bool {
@@ -440,7 +445,9 @@ struct Inner {
     vmm: Option<Arc<crate::local::VmmLocal>>,
     env_probe_timeout: Duration,
     handles: Mutex<HashMap<String, Handle>>,
-    envs: tokio::sync::Mutex<HashMap<String, SpacesdAttachment>>,
+    /// Each with the run it was connected to: read before connecting, so a
+    /// connection that took longer than its sandbox lived is not used.
+    envs: tokio::sync::Mutex<HashMap<String, (Incarnation, SpacesdAttachment)>>,
     /// Open forwards by id, each with the ref of the sandbox it goes to.
     forwards: Mutex<HashMap<String, (String, Forward)>>,
     /// Local public URLs this runtime hosts (the daemon's; an embedded
@@ -968,7 +975,7 @@ impl Runtime {
             Box::pin(async move {
                 use crate::shares::Passage;
                 let now = checked_share_run(&sandboxes, &key).await;
-                if made_for.replaced_by(&now.incarnation) || made_for.moved_to(&now.incarnation) {
+                if !made_for.is_current(&now.incarnation) {
                     Passage::Ended
                 } else if now.off {
                     Passage::Off
@@ -1052,6 +1059,13 @@ impl Runtime {
         }
         #[cfg(not(feature = "spaces"))]
         let _ = key;
+    }
+
+    /// Closes the port forwards into the sandbox `key`: a port it had may be
+    /// another one's next.
+    fn close_port_forwards(&self, key: &str) {
+        let mut forwards = self.inner.forwards.lock().unwrap();
+        forwards.retain(|_, (of, _)| of != key);
     }
 
     /// Drops everything this runtime caches for `key`.
@@ -1400,12 +1414,7 @@ impl Runtime {
         let key = self.key(name).await?;
         let ended = self.delete_sandbox(&key).await;
         if ended.is_ok() {
-            // A port the sandbox had may be another one's next.
-            self.inner
-                .forwards
-                .lock()
-                .unwrap()
-                .retain(|_, (of, _)| *of != key);
+            self.close_port_forwards(&key);
             // Again, now that it is gone: a share made while it was being
             // deleted must not wait for a new Space of this name.
             #[cfg(feature = "spaces")]
@@ -1917,9 +1926,10 @@ impl Runtime {
             .get(key)
             .is_some_and(|h| h.incarnation.moved_to(&incarnation))
         {
-            // Local public URLs name the host port of the run they were made
-            // for.
+            // Local public URLs and port forwards name the host port of the
+            // run they were made for.
             self.inner.shares.revoke_sandbox(key);
+            self.close_port_forwards(key);
         }
         match fresh {
             Some(fresh) => {
@@ -1985,6 +1995,7 @@ impl Runtime {
 
     async fn forget(&self, name: &str) {
         self.inner.service_grants.revoke(name);
+        self.close_port_forwards(name);
         self.inner.envs.lock().await.remove(name);
         self.inner.handles.lock().unwrap().remove(name);
     }
@@ -2083,7 +2094,15 @@ impl Runtime {
     /// that set it has gone. Returns the sandboxes it ended.
     pub async fn reap_expired(&self) -> Vec<String> {
         let mut ended = Vec::new();
-        for (name, action) in self.inner.sandboxes.expired_local(SystemTime::now()) {
+        let sandboxes = &self.inner.sandboxes;
+        for due in sandboxes.expired_local(SystemTime::now()) {
+            // Ending the ones before it took time, in which its lifetime may
+            // have been extended or its name become another sandbox's: judged
+            // again on what is recorded now.
+            if !sandboxes.expired_local(SystemTime::now()).contains(&due) {
+                continue;
+            }
+            let (name, action) = due;
             let key = format!("local:{name}");
             let r = match action {
                 cua_sandbox_core::LocalExpiry::Suspend => self.suspend(&key).await,
@@ -2257,7 +2276,15 @@ impl Runtime {
     /// Forwards a loopback port to guest `port`.
     pub async fn forward(&self, name: &str, port: u16) -> Result<ForwardInfo> {
         let key = self.key(name).await?;
-        let fwd = self.handle(&key).await?.tunnel().forward(port).await?;
+        // Read before the ports are: a sandbox that ends or boots again in
+        // between leaves a forward that lets nothing through.
+        let passage = self.share_gate(&key);
+        let gate: cua_sandbox_core::ForwardGate = Arc::new(move || {
+            let passage = passage();
+            Box::pin(async move { matches!(passage.await, crate::shares::Passage::Open) })
+        });
+        let tunnel = self.handle(&key).await?.tunnel();
+        let fwd = tunnel.forward_while(port, gate).await?;
         let info = ForwardInfo {
             id: String::new(),
             guest_port: fwd.guest_port,
@@ -2297,8 +2324,11 @@ impl Runtime {
     ) -> Result<SpacesdAttachment> {
         let key = self.key(name).await?;
         let name = key.as_str();
+        let run = self.incarnation(name);
         let cached = self.inner.envs.lock().await.get(name).cloned();
-        if let Some(a) = cached {
+        if let Some((of, a)) = cached
+            && of.is_current(&run)
+        {
             return Ok(a);
         }
         let sandbox = self.handle(name).await?;
@@ -2312,11 +2342,10 @@ impl Runtime {
             client,
             ws_headers: vec![],
         };
-        self.inner
-            .envs
-            .lock()
-            .await
-            .insert(name.to_string(), a.clone());
+        let mut envs = self.inner.envs.lock().await;
+        if run.is_current(&self.incarnation(name)) {
+            envs.insert(name.to_string(), (run, a.clone()));
+        }
         Ok(a)
     }
 

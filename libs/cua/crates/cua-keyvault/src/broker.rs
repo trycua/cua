@@ -17,6 +17,7 @@
 //! | list, describe, audit, grants, rules, pending, disable, revoke, deny, lock, delete, verify passphrase | first party |
 //! | init, import, approve, add rule, widen policy, enable, unlock (presence policy), interactive teleport | first party + user presence |
 
+use cua_home::site::host_in_site;
 use cua_telemetry::events::{KeyvaultAction, KeyvaultMethod};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -221,8 +222,8 @@ pub struct ImportSpec {
     /// items carry and a direct (non-Keyvault) teleport's consent screen
     /// already lets a caller pick. `None` keeps the existing default (a
     /// browser's login-only selection, or everything the provider offers);
-    /// `Some` is used exactly as given, even if empty (which imports
-    /// nothing from that half of the capture). Lets a caller that already
+    /// `Some` is used exactly as given and must name something: an empty
+    /// selection is refused before the user is asked. Lets a caller that already
     /// computed its own selection -- [`Broker::import_and_teleport`], used
     /// by `Space::teleport` and `cua teleport push` -- route through the
     /// same capture the Keyvault's own import uses, instead of a second,
@@ -242,7 +243,8 @@ pub struct ImportSpec {
     #[serde(default)]
     pub passwords: bool,
     /// The registrable domains whose saved passwords to read (the review's
-    /// own per-site choice of passwords); `None`: those of `domains`.
+    /// own per-site choice of passwords); `None`: those of `domains`. An
+    /// empty choice reads none, never every site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_domains: Option<Vec<String>>,
 }
@@ -743,29 +745,7 @@ pub struct LoginOutcome {
     pub filled: LoginFilled,
 }
 
-/// `scheme://host[:port]` of an http(s) URL, lowercased, default port
-/// dropped; `None` otherwise, and for a URL with whitespace or control
-/// characters in its origin, which browsers do not agree on.
-pub fn origin_of(url: &str) -> Option<String> {
-    let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    // A browser ends the host at a backslash too: in
-    // `https://evil.example\@github.com` it is `evil.example`.
-    let authority = rest.split(['/', '\\', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
-    if authority.is_empty() || authority.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    let authority = authority
-        .strip_suffix(default_port)
-        .unwrap_or(&authority)
-        .to_string();
-    Some(format!("{scheme}://{authority}"))
-}
+pub use cua_home::site::origin_of;
 
 /// The host of an origin (`https://a.b:8443` -> `a.b`).
 pub fn origin_host(origin: &str) -> String {
@@ -774,18 +754,6 @@ pub fn origin_host(origin: &str) -> String {
         return rest.split(']').next().unwrap_or_default().to_string();
     }
     authority.split(':').next().unwrap_or_default().to_string()
-}
-
-/// Whether `host` (or a site name) is `site` or a subdomain of it. A suffix
-/// many owners share (`com`, `github.io`) is only itself: a request for it
-/// must not cover everyone under it.
-fn host_in_site(host: &str, site: &str) -> bool {
-    let (h, s) = (
-        host.trim().to_ascii_lowercase(),
-        site.trim().to_ascii_lowercase(),
-    );
-    !s.is_empty()
-        && (h == s || !cua_home::site::is_public_suffix(&s) && h.ends_with(&format!(".{s}")))
 }
 
 /// A request for access, from any caller.
@@ -931,7 +899,8 @@ pub struct ApproveOptions {
     /// what an agent's `teleport_app` request asked for. `None` keeps what
     /// the request itself named ([`AccessRequest::paths`], the selection the
     /// requester made, which the daemon validated), and failing that the
-    /// existing default (a provider's login-only selection).
+    /// existing default (a provider's login-only selection). An empty
+    /// selection is refused, as it is in a request.
     #[serde(default)]
     pub paths: Option<Vec<String>>,
 }
@@ -1063,16 +1032,46 @@ fn describe_carried(meta: &crate::model::Meta, carried: &[String]) -> String {
     if carried.is_empty() {
         return String::new();
     }
-    let mut labels: Vec<String> = carried
-        .iter()
-        .filter_map(|i| meta.items.get(i))
-        .take(SHOWN)
-        .map(ItemMeta::label)
-        .collect();
-    if carried.len() > SHOWN {
-        labels.push(format!("{} more", carried.len() - SHOWN));
+    let labels = prompt_labels(carried.iter().filter_map(|i| meta.items.get(i)), SHOWN);
+    format!(", again with what is already there: {labels}")
+}
+
+/// Longest item name a prompt shows, in characters.
+const PROMPT_LABEL_CHARS: usize = 120;
+
+/// An item's name for the system prompt. Sites choose their cookie names and
+/// storage keys, so it is escaped (it cannot add lines or reorder the text)
+/// and cut to a length that leaves the rest of the prompt readable.
+fn prompt_label(item: &ItemMeta) -> String {
+    prompt_text(&item.label())
+}
+
+/// Text somebody else wrote, escaped and cut for the system prompt.
+fn prompt_text(s: &str) -> String {
+    let safe = display_safe(s);
+    if safe.chars().count() <= PROMPT_LABEL_CHARS {
+        return safe;
     }
-    format!(", again with what is already there: {}", labels.join(", "))
+    let cut: String = safe.chars().take(PROMPT_LABEL_CHARS).collect();
+    format!("{cut}...")
+}
+
+/// The names of `items` for the system prompt: the first `shown`, then how
+/// many more there are.
+fn prompt_labels<'a>(items: impl Iterator<Item = &'a ItemMeta>, shown: usize) -> String {
+    let mut labels = Vec::new();
+    let mut more = 0usize;
+    for it in items {
+        if labels.len() < shown {
+            labels.push(prompt_label(it));
+        } else {
+            more += 1;
+        }
+    }
+    if more > 0 {
+        labels.push(format!("{more} more"));
+    }
+    labels.join(", ")
 }
 
 /// What a prompt adds when the user accepted an unsealed relay delivery.
@@ -1753,6 +1752,13 @@ impl Broker {
             .clone())
     }
 
+    /// Whether the `presence` unlock policy holds the vault back now: nobody
+    /// confirmed presence lately, so nothing is used unattended.
+    fn presence_soft_locked(st: &State, now: u64) -> Result<bool> {
+        Ok(Self::settings(st)?.unlock_policy == UnlockPolicy::Presence
+            && now >= st.presence_until_ms)
+    }
+
     /// Under the `presence` unlock policy, first-party access to vault
     /// contents needs a recent presence confirmation.
     async fn ensure_session(&self, caller: &CallerIdentity) -> Result<()> {
@@ -2315,25 +2321,17 @@ impl Broker {
                 return Err(Error::Disabled);
             }
         }
+        let spec = checked_selection(spec)?;
         let reason = import_reason(&spec, caller);
         self.confirm(reason).await?;
         let captured = self.capture_confirmed(spec).await?;
         Ok(self.store_captured(caller, captured).await?.report)
     }
 
-    /// The capture half of an import (after presence): checks the selection,
-    /// then reads it on a blocking thread. Saves nothing.
+    /// The capture half of an import (after presence): reads the selection
+    /// on a blocking thread. Saves nothing.
     async fn capture_confirmed(&self, spec: ImportSpec) -> Result<Vec<Captured>> {
-        if spec.sites.iter().any(|s| s.include_passwords) && !spec.confirm_passwords {
-            return Err(Error::Invalid(
-                "saved passwords need the explicit second confirmation (confirm_passwords)".into(),
-            ));
-        }
-        if spec.sites.is_empty() && !spec.whole_app {
-            return Err(Error::Invalid(
-                "nothing selected: choose sites, or the whole app session".into(),
-            ));
-        }
+        let spec = checked_selection(spec)?;
         let b = self.backend.clone();
         tokio::task::spawn_blocking(move || b.capture(&spec))
             .await
@@ -2440,7 +2438,8 @@ impl Broker {
             }
         }
         validate_target(&target)?;
-        let with_passwords = spec.passwords && spec.confirm_passwords;
+        let spec = checked_selection(spec)?;
+        let with_passwords = spec.passwords;
         let bound = self.resolve(&target)?;
         let provider = self.backend.provider_id(&spec.app);
         // What comes along from an earlier teleport of the app is part of
@@ -2637,6 +2636,11 @@ impl Broker {
         caller: &CallerIdentity,
         Prepared { batch, icons }: Prepared,
     ) -> Result<Stored> {
+        // The kill switch may have been turned on while the user was asked
+        // or the app was read.
+        if Self::settings(st)?.disabled {
+            return Err(Error::Disabled);
+        }
         let v = Self::vault_mut(st)?;
         // Saving the same app again upserts by key: same item, same lock.
         let saved = v.upsert_items(batch)?;
@@ -2851,17 +2855,7 @@ impl Broker {
                     .collect();
             }
             if locked {
-                // Rules and unattended grants that relied on the unlock lose
-                // the item (and a grant left with nothing is revoked).
-                for r in &mut m.rules {
-                    r.items.retain(|i| !changed.contains(i));
-                }
-                m.rules.retain(|r| !r.items.is_empty());
-                for g in m.grants.iter_mut().filter(|g| g.unattended) {
-                    if g.items.iter().any(|i| changed.contains(i)) {
-                        g.revoked = true;
-                    }
-                }
+                m.withdraw_unattended(|i| changed.iter().any(|c| c == i));
             }
             Ok(())
         })?;
@@ -2914,12 +2908,11 @@ impl Broker {
                 .meta()?
                 .items
                 .get(id)
-                .cloned()
                 .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
             (
                 it.policy.clone(),
                 it.target_ids.clone(),
-                it.label(),
+                prompt_label(it),
                 it.identity_provider,
             )
         };
@@ -2951,13 +2944,9 @@ impl Broker {
             it.policy = new.clone();
             it.target_ids = pins.clone();
             if !new.unattended {
-                // Rules that relied on it lose the item.
-                for r in &mut m.rules {
-                    r.items.retain(|i| i != id);
-                }
-                m.rules.retain(|r| !r.items.is_empty());
+                m.withdraw_unattended(|i| i == id);
             }
-            Ok(it.clone())
+            Ok(m.items[id].clone())
         })?;
         let mut e = ev("item.policy", caller, "ok");
         e.item = Some(id.into());
@@ -3016,6 +3005,7 @@ impl Broker {
         if Self::settings(&st)?.disabled {
             return Err(Error::Disabled);
         }
+        let presence_soft_locked = Self::presence_soft_locked(&st, now)?;
         // Expire stale requests.
         let before = st.pending.len();
         st.pending
@@ -3110,11 +3100,15 @@ impl Broker {
             needs_import,
             created_ms: now,
         };
-        // Every item is unlocked: the user already allowed unattended access
+        // Every item is unlocked (and the `presence` policy, if on, was
+        // satisfied lately): the user already allowed unattended access
         // (with presence) when they unlocked it, so this is answered
         // without a prompt. The caller still never sees a value: it gets a
         // capability token for a delivery INTO the Space.
-        if view.needs_import.is_empty() && view.items.iter().all(|i| !i.locked()) {
+        if !presence_soft_locked
+            && view.needs_import.is_empty()
+            && view.items.iter().all(|i| !i.locked())
+        {
             let target_ids = target_ids?;
             if policy::unattended_eligible(
                 &view.items,
@@ -3402,7 +3396,13 @@ impl Broker {
             Some(n) => Some(n.min(1000)),
             None => Some(1),
         };
-        let what = describe_selection(&view);
+        // Checked before the user is asked, like the request's own selection.
+        let paths = opts.paths.as_deref().or(view.request.paths.as_deref());
+        let specs = imports_for(&view.needs_import, &opts, view.request.paths.as_deref())
+            .into_iter()
+            .map(checked_selection)
+            .collect::<Result<Vec<_>>>()?;
+        let what = describe_selection(&view, paths);
         let reason = if view.request.actions.contains(&Action::Login) {
             let who = match &view.request.agent {
                 Some(a) => format!("agent {} ({})", display_safe(a), view.caller_display),
@@ -3445,7 +3445,7 @@ impl Broker {
         // saved until the request is known to be still open, under the lock
         // that also grants it.
         let mut imports = Vec::new();
-        for spec in imports_for(&view.needs_import, &opts, view.request.paths.as_deref()) {
+        for spec in specs {
             let captured = self.capture_confirmed(spec).await?;
             imports.push(self.prepare_captured(captured).await?);
         }
@@ -3751,6 +3751,9 @@ impl Broker {
         let mut st = self.state.lock().await;
         let v = Self::vault_mut(&mut st)?;
         v.update_meta(|m| {
+            // An item may have been locked, narrowed or deleted while the
+            // user was asked.
+            policy::validate_rule(&mut rule, m, now)?;
             m.rules.push(rule.clone());
             Ok(())
         })?;
@@ -3900,10 +3903,7 @@ impl Broker {
                     "only the user, in Cua, can accept a delivery the relay could read".into(),
                 ));
             }
-            let presence_soft_locked = {
-                let s = Self::settings(&st)?;
-                s.unlock_policy == UnlockPolicy::Presence && now >= st.presence_until_ms
-            };
+            let presence_soft_locked = Self::presence_soft_locked(&st, now)?;
             let v = Self::vault_mut(&mut st)?;
             let meta = v.meta()?.clone();
             for i in &req.items {
@@ -3963,10 +3963,14 @@ impl Broker {
                         }
                     }
                 }
+                let grant = grant.expect("items is non-empty");
+                if presence_soft_locked && meta.granted_unattended(&grant) {
+                    return Err(Error::Locked);
+                }
                 for n in batch_nonces {
                     st.nonces.insert(n, now);
                 }
-                Authority::Grant(grant.expect("items is non-empty"))
+                Authority::Grant(grant)
             } else if options.relay_plaintext_ack {
                 // The user's own answer (first party, checked above): a rule
                 // that also matches must not skip the prompt.
@@ -4120,14 +4124,10 @@ impl Broker {
                     }
                 };
             let reason = asks.then(|| {
-                let labels: Vec<String> = shipments
-                    .iter()
-                    .flat_map(|s| &s.requested)
-                    .map(|i| meta.items[i].label())
-                    .collect();
+                let requested = shipments.iter().flat_map(|s| &s.requested);
                 format!(
                     "Teleport {} to {} [{}]{}{} ({})",
-                    labels.join(", "),
+                    prompt_labels(requested.map(|i| &meta.items[i]), 10),
                     req.target,
                     short_id(&target.id),
                     describe_carried(&meta, &carried),
@@ -4403,12 +4403,10 @@ impl Broker {
                 denied(&mut st, format!("origin={origin} kill switch"));
                 return Err(Error::Disabled);
             }
-            let presence_soft_locked = {
-                let s = Self::settings(&st)?;
-                s.unlock_policy == UnlockPolicy::Presence && now >= st.presence_until_ms
-            };
+            let presence_soft_locked = Self::presence_soft_locked(&st, now)?;
             let v = Self::vault_mut(&mut st)?;
             let meta = v.meta()?.clone();
+            let cap = req.token.as_deref().map(Capability::decode).transpose()?;
             // One password per item (keyed by origin + username): the ones
             // saved for exactly this origin, for this user when asked, and
             // allowed in this Space.
@@ -4428,18 +4426,19 @@ impl Broker {
                 })
                 .collect();
             candidates.sort_by(|a, b| a.key.cmp(&b.key));
+            // Which sites the user has passwords for is not for an app the
+            // user never let sign in anywhere: it gets one answer, whether
+            // there is a password or not.
+            let trusted = caller.first_party
+                || meta.grants.iter().any(|g| {
+                    g.caller_fp == fp && g.is_live(now) && g.actions.contains(&Action::Login)
+                })
+                || meta
+                    .rules
+                    .iter()
+                    .any(|r| r.callers.iter().any(|c| c.fp == fp));
             if candidates.is_empty() {
                 denied(&mut st, format!("origin={origin} no saved password"));
-                // Which sites the user has passwords for is not for an app
-                // the user never let sign in anywhere.
-                let trusted = caller.first_party
-                    || meta.grants.iter().any(|g| {
-                        g.caller_fp == fp && g.is_live(now) && g.actions.contains(&Action::Login)
-                    })
-                    || meta
-                        .rules
-                        .iter()
-                        .any(|r| r.callers.iter().any(|c| c.fp == fp));
                 if !trusted {
                     return Err(ask_first());
                 }
@@ -4452,12 +4451,14 @@ impl Broker {
             let mut chosen: Option<(Authority, String)> = None;
             let mut last_err: Option<Error> = None;
             for it in &candidates {
-                if let Some(tok) = &req.token {
-                    let cap = Capability::decode(tok)?;
+                if let Some(cap) = &cap {
                     let grants = meta.grants.clone();
                     let live = move |g: &str| grants.iter().any(|x| x.id == g && x.is_live(now));
-                    let nonces = &mut st.nonces;
-                    let mut consume = |n: &str| nonces.insert(n.to_string(), now).is_none();
+                    // Kept once the sign-in may go ahead, so a refused one
+                    // does not use up the token.
+                    let mut used = BTreeSet::new();
+                    let mut consume =
+                        |n: &str| !st.nonces.contains_key(n) && used.insert(n.to_string());
                     let mut ctx = VerifyContext {
                         now: now / 1000,
                         caller: &fp,
@@ -4472,6 +4473,10 @@ impl Broker {
                     let verified = cap.verify(&self.root, &mut ctx);
                     match verified.and_then(|g| bound_grant(&meta, g, &target)) {
                         Ok(g) => {
+                            if presence_soft_locked && meta.granted_unattended(&g) {
+                                return Err(Error::Locked);
+                            }
+                            st.nonces.extend(used.into_iter().map(|n| (n, now)));
                             chosen = Some((Authority::Grant(g), it.id.clone()));
                             break;
                         }
@@ -4499,7 +4504,7 @@ impl Broker {
             let Some((authority, item_id)) = chosen else {
                 let err = last_err.unwrap_or_else(ask_first);
                 denied(&mut st, format!("origin={origin} {err}"));
-                return Err(err);
+                return Err(if trusted { err } else { ask_first() });
             };
             let v = Self::vault_mut(&mut st)?;
             let saved = v.read_payload(&item_id)?.login()?;
@@ -4556,7 +4561,9 @@ impl Broker {
         let hint = crate::model::mask_username(&login.username);
         if authority == Authority::Interactive {
             self.confirm(format!(
-                "Sign in to {site} as {hint} in {} [{}] ({})",
+                "Sign in to {} as {} in {} [{}] ({})",
+                display_site(&site),
+                prompt_text(&hint),
                 req.target,
                 short_id(&target.id),
                 caller.display()
@@ -5010,8 +5017,10 @@ fn human_secs(secs: u64) -> String {
 
 /// What a request selects, for the system prompt. Whatever the requester
 /// wrote is escaped, so it cannot add lines to the prompt or reorder it.
-fn describe_selection(view: &PendingView) -> String {
-    let mut parts: Vec<String> = view.items.iter().map(|i| i.label()).collect();
+/// `paths` is what a whole-app import captures: the approver's own choice,
+/// else the request's.
+fn describe_selection(view: &PendingView, paths: Option<&[String]>) -> String {
+    let mut parts: Vec<String> = view.items.iter().map(prompt_label).collect();
     for s in &view.needs_import {
         match s {
             Selector::Site { app, site } => parts.push(format!(
@@ -5021,9 +5030,9 @@ fn describe_selection(view: &PendingView) -> String {
             )),
             // A path selection says which parts (the prompt is the only
             // place some platforms can show them).
-            Selector::App { app } if view.request.paths.is_some() => {
-                let paths = view.request.paths.as_deref().unwrap_or_default();
-                let shown: Vec<String> = paths.iter().take(3).map(|p| display_safe(p)).collect();
+            Selector::App { app } if paths.is_some() => {
+                let paths = paths.unwrap_or_default();
+                let shown: Vec<String> = paths.iter().take(3).map(|p| prompt_text(p)).collect();
                 let more = paths.len().saturating_sub(shown.len());
                 parts.push(format!(
                     "only {}: {}{} (import)",
@@ -5060,10 +5069,10 @@ fn describe_selection(view: &PendingView) -> String {
 /// spec identically.
 fn describe_spec(spec: &ImportSpec) -> String {
     let what = if spec.whole_app {
-        format!("the whole {} session", spec.app)
+        format!("the whole {} session", display_safe(&spec.app))
     } else {
-        let sites: Vec<&str> = spec.sites.iter().map(|s| s.site.as_str()).collect();
-        format!("{} from {}", sites.join(", "), spec.app)
+        let sites: Vec<String> = spec.sites.iter().map(|s| display_site(&s.site)).collect();
+        format!("{} from {}", sites.join(", "), display_safe(&spec.app))
     };
     let pw = if spec.passwords || spec.sites.iter().any(|s| s.include_passwords) {
         " INCLUDING SAVED PASSWORDS"
@@ -5071,6 +5080,34 @@ fn describe_spec(spec: &ImportSpec) -> String {
         ""
     };
     format!("{what}{pw}")
+}
+
+/// Checks what `spec` selects before the user is asked about it, so the
+/// prompt never names something the capture then reads differently.
+fn checked_selection(mut spec: ImportSpec) -> Result<ImportSpec> {
+    if (spec.passwords || spec.sites.iter().any(|s| s.include_passwords)) && !spec.confirm_passwords
+    {
+        return Err(Error::Invalid(
+            "saved passwords need the explicit second confirmation (confirm_passwords)".into(),
+        ));
+    }
+    if spec.sites.is_empty() && !spec.whole_app {
+        return Err(Error::Invalid(
+            "nothing selected: choose sites, or the whole app session".into(),
+        ));
+    }
+    if spec.whole_app && spec.paths.as_ref().is_some_and(Vec::is_empty) {
+        return Err(Error::Invalid(
+            "an empty path selection is ambiguous: name the parts to send".into(),
+        ));
+    }
+    // No site chosen for passwords is no password. A password reader takes
+    // an empty list as every site.
+    let chosen = spec.password_domains.as_ref().or(spec.domains.as_ref());
+    if chosen.is_some_and(Vec::is_empty) {
+        spec.passwords = false;
+    }
+    Ok(spec)
 }
 
 fn import_reason(spec: &ImportSpec, caller: &CallerIdentity) -> String {

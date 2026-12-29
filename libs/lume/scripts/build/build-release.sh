@@ -35,9 +35,11 @@ if [ -f "./resources/embedded.provisionprofile" ]; then
   cp "./resources/embedded.provisionprofile" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 fi
 
-# Ad-hoc sign the bundle
-codesign --force --entitlements ./resources/lume.entitlements --sign - "$APP_BUNDLE/Contents/MacOS/lume"
-codesign --force --sign - "$APP_BUNDLE"
+# Ad-hoc sign the bundle. This also signs its executable, so the entitlements
+# belong here: signing the bundle without them removes them. macOS kills an
+# ad-hoc signed binary that has the restricted com.apple.vm.networking
+# entitlement, so use the local entitlements.
+codesign --force --entitlements ./resources/lume.local.entitlements --sign - "$APP_BUNDLE"
 
 # Create wrapper script
 mkdir -p .release

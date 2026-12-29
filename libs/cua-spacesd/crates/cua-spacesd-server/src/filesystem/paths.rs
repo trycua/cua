@@ -158,12 +158,15 @@ pub fn entry_info(path: &Path, meta: &Metadata) -> EntryInfo {
 
 /// [`entry_info`] with the extended attributes under `namespace` (a full
 /// prefix, see [`super::xattr`]). `follow` reads through a symbolic link.
+/// Blocking.
 pub fn entry_info_with_metadata(
     path: &Path,
     meta: &Metadata,
     namespace: &str,
     follow: bool,
 ) -> EntryInfo {
+    #[cfg(test)]
+    super::offworker::testing::blocks();
     let mut entry = entry_info(path, meta);
     entry.metadata = super::xattr::read(path, namespace, follow);
     entry

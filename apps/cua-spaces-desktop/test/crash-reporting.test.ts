@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +15,7 @@ import {
   environmentFor,
   onConsentMayHaveChanged,
   parseCrashConfig,
+  readIfPresent,
   releaseFor,
   scrubEvent,
   scrubString,
@@ -66,7 +69,47 @@ describe("config.toml", () => {
     expect(configTelemetryEnabled("telemetry.enabled = 'no'")).toBe(false);
     expect(configTelemetryEnabled('[other]\nenabled = "off"\n[telemetry]\nx = 1')).toBeNull();
     expect(configTelemetryEnabled("")).toBeNull();
-    expect(configTelemetryEnabled('[telemetry]\nenabled = "maybe"')).toBeNull();
+  });
+
+  it("reads every way TOML can write the switch", () => {
+    expect(configTelemetryEnabled('telemetry = "off"')).toBe(false);
+    expect(configTelemetryEnabled("telemetry = true")).toBe(true);
+    expect(configTelemetryEnabled('telemetry = { enabled = "off" }')).toBe(false);
+    expect(configTelemetryEnabled("telemetry = { x = 1 }")).toBeNull();
+    expect(configTelemetryEnabled('[telemetry]# usage data\nenabled = "off"')).toBe(false);
+    expect(configTelemetryEnabled('["telemetry"]\n"enabled" = "off"')).toBe(false);
+    expect(configTelemetryEnabled('[telemetry]\nenabled = "off"# mine')).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = 0x0")).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = 1\n[other]\nbig = 9223372036854775807")).toBe(true);
+    // Only text that looks like the switch.
+    expect(configTelemetryEnabled('[other]\nnote = """\n[telemetry]\nenabled = "on"\n"""\n')).toBeNull();
+  });
+
+  // The file may hold an opt-out (config.rs `config_value`).
+  it("is off when in doubt", () => {
+    expect(configTelemetryEnabled('[telemetry]\nenabled = "maybe"')).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = 0.5")).toBe(false);
+    expect(configTelemetryEnabled("[telemetry]\nenabled = []")).toBe(false);
+    expect(configTelemetryEnabled("[[telemetry]]\nenabled = true")).toBe(false);
+    expect(configTelemetryEnabled("telemetry = 2026-01-01")).toBe(false);
+    expect(configTelemetryEnabled("[telemetry\nenabled = true")).toBe(false);
+    expect(configTelemetryEnabled("<<<<<<< mine")).toBe(false);
+  });
+
+  it("tells a file that is not there from one that cannot be read", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "crash-"));
+    try {
+      const file = path.join(dir, "config.toml");
+      expect(readIfPresent(file)).toBeNull();
+      writeFileSync(file, "\ufeff[telemetry]\n");
+      expect(readIfPresent(file)).toBe("[telemetry]\n");
+      writeFileSync(file, Uint8Array.of(0x23, 0xff, 0xfe));
+      expect(() => readIfPresent(file)).toThrow();
+      mkdirSync(path.join(dir, "folder"));
+      expect(() => readIfPresent(path.join(dir, "folder"))).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -104,7 +147,7 @@ describe("consent", () => {
     expect(crashConsent(machine(NOTICE, { CI: "1", CUA_TELEMETRY: "1" })).allowed).toBe(true);
   });
 
-  it("reads $CUA_HOME, and an unreadable file is not consent to turn off", () => {
+  it("reads $CUA_HOME, and is off when the file cannot be read", () => {
     const m = machine({ "/tmp/cua/telemetry/notice_shown": "", "/tmp/cua/config.toml": '[telemetry]\nenabled = "off"' }, { CUA_HOME: "/tmp/cua" });
     expect(crashConsent(m).allowed).toBe(false);
     const broken: ConsentSource = {
@@ -113,7 +156,7 @@ describe("consent", () => {
         throw new Error("EACCES");
       },
     };
-    expect(crashConsent(broken).allowed).toBe(true);
+    expect(crashConsent(broken)).toEqual({ allowed: false, reason: "config" });
   });
 });
 

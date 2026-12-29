@@ -21,6 +21,7 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`set_config`](#set_config) | Update driver configuration. | macOS, Linux, Windows |
 | [`check_permissions`](#check_permissions) | Report TCC permission status and Secure Event Input state. | macOS, Linux, Windows |
 | [`health_report`](#health_report) | Single-call end-to-end driver diagnostics. | macOS, Linux, Windows |
+| [`check_for_update`](#check_for_update) | Check the saved stable/nightly Cua Driver channel for a release on GitHub. | macOS, Linux, Windows |
 
 Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for every tool.
 
@@ -35,7 +36,7 @@ session, permission and approval checks as a direct call.
 
 Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.
 
-Take each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named.
+Take each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named. With `scope:"desktop"` it acts on the desktop instead.
 For example, &#123;"pid":42,"window_id":7,"steps":[&#123;"tool":"set_value","args":&#123;"element_token":"s0000002a:3","value":"Lima"&#125;&#125;,&#123;"tool":"press_key","args":&#123;"key":"enter"&#125;&#125;],"observe":&#123;&#125;&#125;.
 
 Effect: destructive. Platforms: macOS, Linux, Windows.
@@ -114,7 +115,7 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 ## Configuration and maintenance tools
 
-Configuration, permissions and health.
+Configuration, permissions, health and updates.
 
 ### `get_config`
 
@@ -300,3 +301,13 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | <span id="health_report--include"></span>`include` | `string[]` |  | Only run these checks (canonical names). Wins over `skip`. |
 | <span id="health_report--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="health_report--skip"></span>`skip` | `string[]` |  | Skip these checks (canonical names). Ignored when `include` is set. |
+
+### `check_for_update`
+
+Check the saved stable/nightly Cua Driver channel for a release on GitHub. Returns current and selected channels, current and latest versions, an `update_available` boolean, the install one-liner, and the release notes URL. Read-only: never installs. Pacman-owned Linux executables return package-manager guidance without checking GitHub. Mirror of `cua-driver check-update --json`.
+
+Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="check_for_update--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |

@@ -355,7 +355,7 @@ impl Gcp {
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        let v = crate::api::json_body(resp, "gcp", what).await?;
         if !status.is_success() {
             let msg = v["error"]["message"]
                 .as_str()

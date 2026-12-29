@@ -84,6 +84,8 @@ export class ClipboardSync {
   private needsBaseline = false;
   private copyUntil = 0;
   private offered = false;
+  /** Counts `stop` calls: what began before one moves nothing after it. */
+  private stops = 0;
 
   constructor(private readonly options: ClipboardSyncOptions) {}
 
@@ -138,11 +140,13 @@ export class ClipboardSync {
   private offer(direction: ClipboardDirection, content: ClipContent): void {
     if (this.offered || !this.options.onPrompt) return;
     this.offered = true;
+    const stops = this.stops;
     this.options.onPrompt({
       direction,
       content,
       offersAlways: offersAlways(this.mode),
       answer: async (choice) => {
+        if (stops !== this.stops) return false;
         this.clearOffer();
         // The answer counts only for a tab the user is still looking at.
         if (choice === "not-now" || (this.mode !== "on" && !this.viewing()) || this.mode === "off") return false;
@@ -160,6 +164,10 @@ export class ClipboardSync {
 
   stop(): void {
     this.stopped = true;
+    this.stops++;
+    this.always = false;
+    this.copyUntil = 0;
+    this.clearOffer();
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
     for (const off of this.off.splice(0)) off();
@@ -174,8 +182,9 @@ export class ClipboardSync {
 
   /**
    * `paste` in the viewer: set the guest clipboard from the event.
-   * Returns `false` only when an accepted host-to-guest write failed so the
-   * caller can skip emitting a paste shortcut for stale guest content.
+   * Returns `false` only when an accepted host-to-guest write failed, or the
+   * content is too large to send, so the caller can skip emitting a paste
+   * shortcut for stale guest content.
    */
   async fromPasteEvent(event: ClipboardEvent): Promise<boolean> {
     const data = event.clipboardData;
@@ -183,13 +192,17 @@ export class ClipboardSync {
     const content: ClipContent = {};
     const text = data.getData("text/plain");
     if (text) content.text = text;
+    let tooLarge = false;
     for (const item of Array.from(data.items ?? [])) {
       if (item.kind === "file" && item.type === "image/png") {
         const file = item.getAsFile();
         if (file && file.size <= MAX_IMAGE_BYTES) content.png = new Uint8Array(await file.arrayBuffer());
+        else if (file) tooLarge = true;
       }
     }
-    if (isEmpty(content)) return true;
+    if (tooLarge) this.options.onError?.("clipboard image over 16 MiB was not sent");
+    // Without the image the guest would paste what it had before.
+    if (isEmpty(content)) return !tooLarge;
     switch (this.decide("to-guest", "paste")) {
       case "allow":
         return await this.setGuest(content);
@@ -272,9 +285,10 @@ export class ClipboardSync {
     }
     this.busy = true;
     const startSeq = this.writeSeq;
+    const stops = this.stops;
     try {
       const response = await this.options.api.computer.getClipboard({});
-      if (this.writeSeq !== startSeq) return;
+      if (this.writeSeq !== startSeq || this.stops !== stops) return;
       const generation = response.generation;
       if (this.generation !== null && generation === this.generation) {
         if (this.copyUntil === 0) this.needsBaseline = false;

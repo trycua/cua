@@ -187,17 +187,22 @@ public struct HotspotStatus: Sendable, Hashable {
     init(_ raw: [String: JSONValue]) {
         // `hotspot_status` answers `{hotspots: [status…]}`, `hotspot_stop`
         // `{stopped: [ids]}`, `hotspot_start` one status with a `state`.
-        var d = raw
-        if let first = raw["hotspots"]?.arrayValue?.first?.objectValue { d = first }
+        // The list is every hotspot of this run in no order, stopped ones
+        // included: one that still shares is the answer, wherever it is.
+        let listed = raw["hotspots"]?.arrayValue?.compactMap(\.objectValue) ?? []
+        let d = listed.first(where: Self.shares) ?? listed.first ?? raw
         let state = d["state"]?.stringValue
-        let sharing = d["sharing"]?.boolValue ?? d["active"]?.boolValue
-            ?? d["running"]?.boolValue
-            ?? state.map { $0 == "active" || $0 == "waiting_for_peer" } ?? false
+        let sharing = Self.shares(d)
         let id = d["space_id"]?.stringValue ?? d["space"]?.stringValue
         self.init(isSharing: sharing,
                   space: id.flatMap { $0.isEmpty ? nil : SpaceID($0) },
                   detail: d["status"]?.stringValue ?? d["note"]?.stringValue
                     ?? state ?? "\(raw)")
+    }
+
+    private static func shares(_ d: [String: JSONValue]) -> Bool {
+        d["sharing"]?.boolValue ?? d["active"]?.boolValue ?? d["running"]?.boolValue
+            ?? d["state"]?.stringValue.map { $0 == "active" || $0 == "waiting_for_peer" } ?? false
     }
 
     public init(isSharing: Bool, space: SpaceID?, detail: String) {

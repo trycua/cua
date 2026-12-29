@@ -239,8 +239,8 @@ impl ModalApi {
     }
 
     /// The token a call signs in with: the one a connect checks, else the
-    /// sealed one when the connection is sealed (`None`: the CLI's own
-    /// sign-in).
+    /// sealed one when the connection is sealed (`None`, for one that is not:
+    /// the CLI's own sign-in).
     async fn token(&self, conn: &Connection) -> Result<Option<ModalToken>> {
         if let Some(t) = self.staged.lock().unwrap().clone() {
             return Ok(Some(t));
@@ -248,11 +248,14 @@ impl ModalApi {
         if !matches!(conn.auth, Auth::Sealed { .. }) {
             return Ok(None);
         }
-        let Some(src) = self.sealed_source() else {
-            return Ok(None);
+        // Never the CLI's own sign-in instead: it may be another workspace,
+        // where every sandbox of this link reads as gone.
+        let sealed = match self.sealed_source() {
+            Some(src) => src.secret("modal").await,
+            None => None,
         };
-        match src.secret("modal").await {
-            None => Ok(None),
+        match sealed {
+            None => Err(crate::api::cannot_unseal("modal")),
             Some(Err(e)) => Err(e),
             Some(Ok(s)) => ModalToken::parse(s.expose()).map(Some).ok_or_else(|| {
                 cloud_err(

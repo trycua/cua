@@ -88,6 +88,44 @@ describe('ChatInput Open VNC button', () => {
   });
 });
 
+describe('ChatInput sandbox selection in a chat with messages', () => {
+  const custom = (id: string) => ({ id, name: 'Same name', url: `https://${id}.example.com` });
+  const trigger = async (listed: string[], isMobile: boolean) => {
+    await act(async () => {
+      root.render(
+        <ChatInput
+          currentInput=""
+          onInputChange={() => {}}
+          onSendMessage={() => {}}
+          onStopResponse={() => {}}
+          isGenerating={false}
+          computers={listed.map(custom)}
+          selectedComputer={custom('used')}
+          onComputerChange={() => {}}
+          availableModels={[]}
+          onModelChange={() => {}}
+          hasMessages
+          isMobile={isMobile}
+        />
+      );
+    });
+    return container.querySelector<HTMLButtonElement>('button[role="combobox"]')!;
+  };
+
+  it.each([false, true])('is locked while the sandbox exists (mobile: %s)', async (isMobile) => {
+    expect((await trigger(['used', 'other'], isMobile)).disabled).toBe(true);
+  });
+
+  it.each([false, true])(
+    'lets the user replace a sandbox that was removed (mobile: %s)',
+    async (isMobile) => {
+      const select = await trigger(['other'], isMobile);
+      expect(select.disabled).toBe(false);
+      expect(select.textContent).toBe('Sandbox');
+    }
+  );
+});
+
 describe('ChatInput Enter key', () => {
   const pressEnter = async (vm: VM, init: KeyboardEventInit = {}, isMobile = false) => {
     const onSendMessage = vi.fn();

@@ -655,24 +655,13 @@ impl TestGrantRegistry {
         Ok(status)
     }
 
-    pub(crate) fn insert_with_expiry(
-        &self,
-        kind: &'static str,
-        scope: GrantScope,
-        expires_at: Option<Instant>,
-    ) {
-        {
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.entries.push(GrantEntry {
-                kind,
-                scope,
-                source: GrantSource::Live,
-                granted_at_unix_ms: now_unix_ms(),
-                expires_at,
-                expires_at_unix_ms: None,
-            });
-        }
-        self.fire_hooks();
+    /// Let the next lookup discover expiry, without firing revocation hooks.
+    pub(crate) fn expire_only_grant(&self) {
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let [grant] = store.entries.as_mut_slice() else {
+            panic!("expected exactly one grant");
+        };
+        grant.expires_at = Some(Instant::now());
     }
 
     pub(crate) fn revoke(

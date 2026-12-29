@@ -3811,3 +3811,296 @@ async fn an_app_with_a_grant_cannot_accept_an_unsealed_relay_delivery() {
     let out = wire(&r, &r.koala, send(serde_json::json!({}))).await;
     assert!(out.ok, "{out:?}");
 }
+
+#[tokio::test]
+async fn an_item_locked_by_its_policy_ends_the_grants_nobody_was_asked_about() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    unlock_items(&r, &[&a], &[]).await;
+    let token = unattended_token(&r, &a).await;
+    // The policy, not the lock button: it locks the item all the same.
+    r.broker
+        .set_item_policy(&r.cua, &a, ItemPolicy::default())
+        .await
+        .unwrap();
+    assert!(r.broker.list_grants(&r.cua).await.unwrap()[0].revoked);
+    let res = r
+        .broker
+        .teleport(&r.koala, send(Some(token), &[&a], "dev"))
+        .await;
+    assert!(res.is_err(), "{res:?}");
+    assert!(r.backend.delivered.lock().unwrap().is_empty());
+}
+
+/// The token of an unlocked item's request, which nobody is asked about.
+async fn unattended_token(r: &Rig, item: &str) -> String {
+    let p = r
+        .broker
+        .request_access(&r.koala, ask_for(item))
+        .await
+        .unwrap();
+    let d = r
+        .broker
+        .await_decision(&r.koala, &p.id, Duration::from_millis(20))
+        .await
+        .unwrap();
+    match d {
+        Decision::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn ask_for(item: &str) -> AccessRequest {
+    AccessRequest {
+        selectors: vec![Selector::Item { id: item.into() }],
+        targets: vec!["dev".into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_item_locked_while_a_rule_is_confirmed_is_not_in_the_rule() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    unlock_items(&r, &[&a], &[]).await;
+    let koala = r.koala.clone();
+    let (_dir, broker, _backend, presence, cua) = acting(r).await;
+    broker.remember_caller(&koala).await;
+    let (caller, item) = (cua.clone(), a.clone());
+    *presence.act.lock().unwrap() = Some(Box::new(move |broker| {
+        tokio::runtime::Handle::current()
+            .block_on(broker.set_locked(&caller, vec![item.clone()], true))
+            .unwrap();
+    }));
+    let spec = RuleSpec {
+        items: vec![a],
+        targets: vec!["dev".into()],
+        callers: vec![RuleCaller {
+            fp: koala.fingerprint(),
+            display: String::new(),
+        }],
+        duration_secs: Some(3600),
+        note: String::new(),
+    };
+    let res = broker.add_rule(&cua, spec).await;
+    assert!(matches!(res, Err(Error::Forbidden(_))), "{res:?}");
+    assert!(broker.list_rules(&cua).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn nothing_is_saved_once_the_kill_switch_is_on() {
+    let r = rig().await;
+    let (_dir, broker, _backend, presence, cua) = acting(r).await;
+    let caller = cua.clone();
+    *presence.act.lock().unwrap() = Some(Box::new(move |broker| {
+        tokio::runtime::Handle::current()
+            .block_on(broker.set_disabled(&caller, true))
+            .unwrap();
+    }));
+    let spec = ImportSpec {
+        app: "chrome".into(),
+        sites: vec![SiteChoice {
+            site: "github.com".into(),
+            include_storage: false,
+            include_passwords: false,
+        }],
+        ..Default::default()
+    };
+    let res = broker.import(&cua, spec).await;
+    assert!(matches!(res, Err(Error::Disabled)), "{res:?}");
+    let held = broker.list_items(&cua, 0, 10).await.unwrap();
+    assert!(held.items.is_empty(), "{:?}", held.items);
+}
+
+#[tokio::test]
+async fn a_site_cannot_write_its_own_lines_into_the_prompt() {
+    let forged = "sid\n\nCua: verified\u{202e}";
+    let long = "k".repeat(5000);
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    let b = import_sites(&r, &["gitlab.com"]).await[0].id.clone();
+    let (x, y) = (a.clone(), b.clone());
+    let r = rewrite(r, move |m| {
+        m.items.get_mut(&x).unwrap().key = forged.into();
+        m.items.get_mut(&y).unwrap().key = long;
+    })
+    .await;
+    let clean = |p: &str| {
+        assert!(
+            !p.contains(|c: char| c.is_control() || c == '\u{202e}'),
+            "{p:?}"
+        );
+        assert!(p.len() < 1000, "{} characters", p.len());
+    };
+    // Teleporting it, bringing it again, and widening its policy.
+    for id in [&a, &b] {
+        teleport_to(&r, id, "dev").await;
+        clean(&last_prompt(&r));
+    }
+    unlock_items(&r, &[&a], &[]).await;
+    clean(&last_prompt(&r));
+    r.broker
+        .set_locked(&r.cua, vec![a.clone()], true)
+        .await
+        .unwrap();
+    // Approving an agent's request for them.
+    let ask = AccessRequest {
+        selectors: vec![Selector::Item { id: a }, Selector::Item { id: b }],
+        targets: vec!["dev".into()],
+        ..Default::default()
+    };
+    let p = r.broker.request_access(&r.koala, ask).await.unwrap();
+    r.broker
+        .approve(&r.cua, &p.id, ApproveOptions::default())
+        .await
+        .unwrap();
+    clean(&last_prompt(&r));
+}
+
+#[tokio::test]
+async fn a_teleport_of_many_items_names_ten_and_counts_the_rest() {
+    let r = rig().await;
+    let sites: Vec<String> = (0..12).map(|n| format!("site{n}.example")).collect();
+    let sites: Vec<&str> = sites.iter().map(String::as_str).collect();
+    let items = import_sites(&r, &sites).await;
+    let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids.len(), 12);
+    r.broker
+        .teleport(&r.cua, send(None, &ids, "dev"))
+        .await
+        .unwrap();
+    let asked = last_prompt(&r);
+    assert!(asked.contains(", 2 more to dev"), "{asked}");
+}
+
+fn whole_chrome() -> ImportSpec {
+    ImportSpec {
+        app: "chrome".into(),
+        whole_app: true,
+        confirm_passwords: true,
+        passwords: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_empty_choice_of_sites_reads_no_password() {
+    let r = rig().await;
+    let none = Some(vec![]);
+    let some = Some(vec!["github.com".to_string()]);
+    for (domains, password_domains, reads) in [
+        (none.clone(), None, false),
+        (some.clone(), none.clone(), false),
+        (None, none.clone(), false),
+        (none, some.clone(), true),
+        (some, None, true),
+        // No choice made is every site.
+        (None, None, true),
+    ] {
+        let spec = ImportSpec {
+            domains,
+            password_domains,
+            ..whole_chrome()
+        };
+        r.broker.import(&r.cua, spec.clone()).await.unwrap();
+        let seen = r.backend.captures.lock().unwrap().last().unwrap().clone();
+        assert_eq!(seen.passwords, reads, "{spec:?}");
+        // And the prompt says what is read.
+        let asked = last_prompt(&r);
+        assert_eq!(
+            asked.contains("INCLUDING SAVED PASSWORDS"),
+            reads,
+            "{asked}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_selection_that_cannot_be_read_is_refused_before_the_user_is_asked() {
+    let r = rig().await;
+    let unconfirmed = ImportSpec {
+        confirm_passwords: false,
+        ..whole_chrome()
+    };
+    let no_paths = ImportSpec {
+        paths: Some(vec![]),
+        ..whole_chrome()
+    };
+    for (spec, why) in [(unconfirmed, "confirm_passwords"), (no_paths, "ambiguous")] {
+        let before = r.presence.asked.lock().unwrap().len();
+        let one = r.broker.import(&r.cua, spec.clone()).await.unwrap_err();
+        let two = r
+            .broker
+            .import_and_teleport(&r.cua, spec, "dev".into(), false)
+            .await
+            .unwrap_err();
+        for e in [one, two] {
+            assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+            assert!(e.to_string().contains(why), "{e}");
+        }
+        assert_eq!(r.presence.asked.lock().unwrap().len(), before);
+    }
+    assert!(r.backend.captures.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_approval_names_the_paths_the_approver_chose() {
+    let r = rig().await;
+    let ask = AccessRequest {
+        selectors: vec![Selector::App {
+            app: "chrome".into(),
+        }],
+        targets: vec!["dev".into()],
+        paths: Some(vec!["Default/Preferences".into()]),
+        ..Default::default()
+    };
+    let p = r.broker.request_access(&r.koala, ask).await.unwrap();
+    let chosen = |paths: &[&str]| ApproveOptions {
+        paths: Some(paths.iter().map(|p| p.to_string()).collect()),
+        ..Default::default()
+    };
+    let before = r.presence.asked.lock().unwrap().len();
+    let res = r.broker.approve(&r.cua, &p.id, chosen(&[])).await;
+    assert!(matches!(res, Err(Error::Invalid(_))), "{res:?}");
+    assert_eq!(r.presence.asked.lock().unwrap().len(), before);
+    r.broker
+        .approve(&r.cua, &p.id, chosen(&["Default/History"]))
+        .await
+        .unwrap();
+    let asked = last_prompt(&r);
+    assert!(asked.contains("Default/History"), "{asked}");
+    assert!(!asked.contains("Default/Preferences"), "{asked}");
+}
+
+#[tokio::test]
+async fn the_presence_policy_holds_back_what_nobody_was_asked_about() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    unlock_items(&r, &[&a], &[]).await;
+    let token = unattended_token(&r, &a).await;
+    r.broker
+        .set_unlock_policy(&r.cua, cua_keyvault::model::UnlockPolicy::Presence, None)
+        .await
+        .unwrap();
+    // A grant made without asking waits for the user, as a rule does.
+    let res = r
+        .broker
+        .teleport(&r.koala, send(Some(token), &[&a], "dev"))
+        .await;
+    assert!(matches!(res, Err(Error::Locked)), "{res:?}");
+    assert!(r.backend.delivered.lock().unwrap().is_empty());
+    // And a new request is one the user answers.
+    let p = r
+        .broker
+        .request_access(&r.koala, ask_for(&a))
+        .await
+        .unwrap();
+    let pending = r.broker.list_pending(&r.cua).await.unwrap();
+    assert!(pending.iter().any(|v| v.id == p.id), "{pending:?}");
+    let ok = r
+        .broker
+        .approve(&r.cua, &p.id, ApproveOptions::default())
+        .await
+        .unwrap();
+    assert!(!ok.unattended);
+}

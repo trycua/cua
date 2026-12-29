@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import shlex
 import struct
 import subprocess
@@ -183,3 +184,51 @@ def test_base64_decode_fallback_roundtrip_matches_bytes(tmp_path):
     (guest / "i.png").write_bytes(_png(16, 16))
     got = asyncio.run(creator_agent._read_sandbox_file(sb, "i.png"))
     assert got == base64.b64decode(base64.b64encode(_png(16, 16)))
+
+
+def test_icons_of_one_size_do_not_replace_each_other(tmp_path):
+    guest, sb = _sandbox(tmp_path, file_api=True)
+    icons = {"app.png": _png(64, 64), "doc.png": _png(64, 32), "tray.png": _png(64, 16)}
+    for name, data in icons.items():
+        (guest / name).write_bytes(data)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    saved: list[Path] = []
+    for name in icons:
+        saved.append(asyncio.run(creator_agent._extract_icon(sb, name, out, saved)))
+
+    assert [path.read_bytes() for path in saved] == list(icons.values())
+    assert saved[0].name == "install-icon-64x64.png"
+
+
+@pytest.mark.parametrize("check", ["screenshot", "script"])
+def test_a_check_by_the_model_does_not_stop_the_other_agents(tmp_path, monkeypatch, check):
+    import io
+    import sys
+    import threading
+
+    others_ran = threading.Event()
+
+    class Client:
+        def invoke_model(self, **_):
+            seen = others_ran.wait(5)
+            text = "PASS: ok" if seen else "FAIL: the event loop was blocked"
+            return {"body": io.BytesIO(json.dumps({"content": [{"text": text}]}).encode())}
+
+    boto3 = SimpleNamespace(client=lambda *_, **__: Client())
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(_png(1, 1))
+
+    async def other_agent():
+        others_ran.set()
+
+    async def main():
+        if check == "screenshot":
+            checked = creator_agent._verify_screenshot(shot, "App")
+        else:
+            checked = creator_agent._verify_metadata_script("dpkg -L app", "App")
+        return (await asyncio.gather(checked, other_agent()))[0]
+
+    assert asyncio.run(main()) == (True, "PASS: ok")

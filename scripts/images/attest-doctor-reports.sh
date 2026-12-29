@@ -19,9 +19,21 @@ LEDGER_BRANCH="${CUA_DOCTOR_LEDGER_BRANCH:-image-doctor-ledger}"
 ATTEST="${ATTEST_DIR:-$PWD/attest}"
 
 ledger_checkout() {
-    local dir="$ATTEST/ledger"
+    # Command substitutions do not inherit errexit. Without it a failed
+    # `worktree add` still returns the directory, and ledger_push then commits
+    # to and resets the repository around it.
+    set -e
+    local dir="$ATTEST/ledger" lookup=0
     ledger_remove "$dir"
-    if git -C "$REPO_ROOT" fetch -q origin "$LEDGER_BRANCH" 2>/dev/null; then
+    # Exit 2 is the remote's answer that the branch does not exist. Any other
+    # failure says nothing about it, and must not start a new, empty ledger.
+    git -C "$REPO_ROOT" ls-remote --exit-code origin "refs/heads/$LEDGER_BRANCH" >/dev/null || lookup=$?
+    if [ "$lookup" != 0 ] && [ "$lookup" != 2 ]; then
+        echo "error: cannot look up the $LEDGER_BRANCH branch" >&2
+        return 1
+    fi
+    if [ "$lookup" = 0 ]; then
+        git -C "$REPO_ROOT" fetch -q origin "$LEDGER_BRANCH"
         # Detached (ledger_push pushes HEAD:<branch>): a local branch would
         # stay checked out in this worktree and fail the next attest of a
         # local release that runs one tier after another.
@@ -85,11 +97,14 @@ cmd="${1:?attest|canonical}"; shift
 case "$cmd" in
 attest)
     run="${1:-}"; record="${2:-false}"
+    # Read before anything is pushed: a failure inside `< <(...)` is invisible.
+    lanes="$(python3 "$HERE/attest-doctor-reports.py" lanes "$ATTEST")"
     ledger_args=()
     if [ "$record" = true ]; then ledger="$(ledger_checkout)"; ledger_args=(--ledger "$ledger"); fi
     entries="[]"
     failed=0
     while IFS=$'\t' read -r arch lane variant report lanejson subject; do
+        [ -n "$arch" ] || continue
         out="$("$HERE/publish-doctor-report.sh" --subject "$subject" --report "$report" --lane "$lanejson" \
             ${ledger_args[@]+"${ledger_args[@]}"} --run "$run")"
         ref="$(sed -n 's/^report_ref=//p' <<<"$out")"
@@ -98,7 +113,7 @@ attest)
         entries="$(python3 -c 'import json,sys;e=json.loads(sys.argv[1]);e.append(dict(zip(["arch","lane","variant","report","subject","report_ref","status"],sys.argv[2:])));print(json.dumps(e))' \
             "$entries" "$arch" "$lane" "$variant" "$report" "$subject" "$ref" "$status")"
         echo "attached $lane ($arch, $variant): $status -> $ref"
-    done < <(python3 "$HERE/attest-doctor-reports.py" lanes "$ATTEST")
+    done <<<"$lanes"
     printf '%s\n' "$entries" >"$ATTEST/attested.json"
     [ "$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))))' "$ATTEST/attested.json")" -gt 0 ] \
         || { echo "no doctor reports to attest" >&2; exit 1; }

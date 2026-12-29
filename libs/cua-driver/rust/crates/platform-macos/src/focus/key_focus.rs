@@ -722,6 +722,14 @@ pub(super) mod tests {
         (fake, guard)
     }
 
+    // A panel holds key focus, so the action suppresses activations without
+    // also starting the order watcher that can independently return the key.
+    fn activation_desk() -> (&'static Fake, KeyFocus) {
+        let (fake, guard) = desk();
+        fake.desk().key = Some(OTHER);
+        (fake, guard)
+    }
+
     impl KeyFocusNative for Fake {
         fn available(&self) -> bool {
             true
@@ -791,8 +799,8 @@ pub(super) mod tests {
             Some(id)
         }
         fn release(&self, theft: i32) -> bool {
-            self.call(format!("release {theft}"));
             let mut desk = self.desk();
+            desk.calls.push(format!("release {theft}"));
             let live = desk.thefts.contains(&theft);
             desk.thefts.retain(|id| *id != theft);
             live
@@ -1118,7 +1126,7 @@ pub(super) mod tests {
 
     #[test]
     fn an_activation_is_undone_only_for_its_app() {
-        let (fake, guard) = desk();
+        let (fake, guard) = activation_desk();
         let lease = guard.guard(TARGET, Some(USER), "test.activated", None);
         let before = guard.undone();
         fake.activate_app(guard, TARGET);
@@ -1133,21 +1141,26 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn an_action_is_protected_until_shortly_after_it_ends() {
-        let (fake, guard) = desk();
-        let undone = || fake.called(&format!("activate {USER} false"));
+        let (fake, guard) = activation_desk();
         let held = guard
             .hold(Some(TARGET), Some(USER), "test.held", None)
             .await;
         fake.activate_app(guard, TARGET);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 1);
+        // Check the scheduled tail without racing its 50 ms expiry.
+        let finishing = Instant::now();
         held.finish_async().await;
-        assert_eq!(undone(), 1);
-        fake.activate_app(guard, TARGET);
-        assert_eq!(undone(), 2, "a late answer to the action");
+        let until = guard
+            .state()
+            .suppression_until(TARGET)
+            .expect("late activation");
+        assert!((finishing + ACTIVATION_TAIL..=Instant::now() + ACTIVATION_TAIL).contains(&until));
+
         // Neither the user's own app nor a foreground host is guarded.
+        let (fake, guard) = desk();
         let own = guard.hold(Some(USER), Some(USER), "test.own", None).await;
         fake.activate_app(guard, USER);
         own.finish_async().await;
-        tokio::time::sleep(ACTIVATION_TAIL * 2).await;
         DesktopMode::Foreground
             .scope(async {
                 let direct = guard
@@ -1157,7 +1170,7 @@ pub(super) mod tests {
                 direct.finish_async().await;
             })
             .await;
-        assert_eq!(undone(), 2);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 0);
     }
 
     #[tokio::test]

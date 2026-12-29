@@ -689,6 +689,28 @@ pub struct Meta {
     pub audit_head: Head,
 }
 
+impl Meta {
+    /// The items `gone` names may no longer be used unattended: rules lose
+    /// them (one left with nothing is dropped), and grants that were made
+    /// without asking the user are revoked.
+    pub(crate) fn withdraw_unattended(&mut self, gone: impl Fn(&str) -> bool) {
+        for r in &mut self.rules {
+            r.items.retain(|i| !gone(i));
+        }
+        self.rules.retain(|r| !r.items.is_empty());
+        for g in self.grants.iter_mut().filter(|g| g.unattended) {
+            if g.items.iter().any(|i| gone(i)) {
+                g.revoked = true;
+            }
+        }
+    }
+
+    /// Whether grant `id` was made without asking the user.
+    pub(crate) fn granted_unattended(&self, id: &str) -> bool {
+        self.grants.iter().any(|g| g.id == id && g.unattended)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

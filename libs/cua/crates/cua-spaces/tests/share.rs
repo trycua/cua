@@ -1088,3 +1088,46 @@ async fn the_relays_refusal_of_an_outsider_reads_in_plain_words() {
     let shares = spaces.space_shares(&info.id).await.unwrap();
     assert!(shares.shares.iter().all(|s| s.who != "eve@outside.test"));
 }
+
+/// "Stop sharing with everyone" on a computer that stays on the relay takes
+/// it off its teams too, and says so when a team may still have it.
+#[tokio::test]
+async fn unsharing_a_computer_from_everyone_takes_it_off_its_teams() {
+    cua_home::experimental::set_teams_enabled(Some(true));
+    let relay = FakeRelay::start().await;
+    relay.add_account("ada-token", "ada", Some("ada@example.com"));
+    let api = cua_host::testing::FakeSpacesApi::start().await;
+    api.add_account("ada-token", "ada", "ada@example.com");
+    let team = api.add_org("aigis", "AIGIS", "ada", &["team_machines", "space_sharing"]);
+    let machine = "0123abcd4567ef89";
+    register(&relay, machine, false).await;
+    relay.set_online(machine, true, "0.1.0");
+    let home = tempfile::tempdir().unwrap();
+    let account = |api: &str| {
+        RelayAccount::new(&relay.url, Arc::new(StaticToken("ada-token".into())))
+            .with_spaces_api(api)
+    };
+    let spaces = Spaces::builder()
+        .home(home.path())
+        .relay(account(&api.url))
+        .share_consent(yes())
+        .build();
+    let id = format!("relay:{machine}");
+    spaces
+        .share_space(&id, &format!("team:{team}"), ShareRole::Editor)
+        .await
+        .unwrap();
+    assert_eq!(api.machines(&team), [machine]);
+
+    // The teams can't be looked at: not reported as unshared.
+    let offline = Spaces::builder()
+        .home(home.path())
+        .relay(account("http://127.0.0.1:1"))
+        .build();
+    let e = offline.unshare_space(&id, None).await.unwrap_err();
+    assert!(e.to_string().contains("a team may still"), "{e}");
+
+    let left = spaces.unshare_space(&id, None).await.unwrap();
+    assert!(left.shares.is_empty(), "{left:?}");
+    assert!(api.machines(&team).is_empty(), "the team still has it");
+}

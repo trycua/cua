@@ -55,8 +55,11 @@ public final class SpaceThumbnails {
     @ObservationIgnored private var recency: [String] = []
     /// The SDK call (`Space.thumbnail(maxAgeMs:)`); none: memory only.
     @ObservationIgnored public var fetch: ((String, UInt64?) async -> SpaceThumbnailData?)?
-    @ObservationIgnored private var inFlight: Set<String> = []
-    /// Spaces `warm` already asked about (once each per launch).
+    /// The request under way per Space, by number; its answer counts only
+    /// while it is still the one here (`remove` ends it).
+    @ObservationIgnored private var inFlight: [String: Int] = [:]
+    @ObservationIgnored private var requests = 0
+    /// Spaces `warm` already asked about (once each until removed).
     @ObservationIgnored private var warmed: Set<String> = []
     @ObservationIgnored private var keeping: Task<Void, Never>?
     public static let policy = appThumbnailPolicy()
@@ -85,7 +88,17 @@ public final class SpaceThumbnails {
         evict(keeping: id)
     }
 
+    /// Forgets the Space: its image, an answer still on its way (it shows
+    /// the desktop that is gone) and that it was warmed. Ids come from
+    /// names, so a Space made later under the same name starts with nothing.
     public func remove(_ id: String) {
+        inFlight[id] = nil
+        warmed.remove(id)
+        drop(id)
+    }
+
+    /// Lets go of the image held.
+    private func drop(_ id: String) {
         guard let held = entries.removeValue(forKey: id) else { return }
         totalBytes -= held.bytes
         recency.removeAll { $0 == id }
@@ -93,7 +106,7 @@ public final class SpaceThumbnails {
 
     /// Forgets the Spaces not in `ids` (deleted or forgotten).
     public func retain(_ ids: Set<String>) {
-        for id in Array(entries.keys) where !ids.contains(id) { remove(id) }
+        for id in warmed.union(entries.keys).union(inFlight.keys) where !ids.contains(id) { remove(id) }
     }
 
     private func touch(_ id: String) {
@@ -109,7 +122,7 @@ public final class SpaceThumbnails {
         while totalBytes > byteCap, i < recency.count {
             let victim = recency[i]
             if victim == id { i += 1; continue }
-            remove(victim)
+            drop(victim)
         }
     }
 
@@ -124,11 +137,15 @@ public final class SpaceThumbnails {
     /// (seconds; nil: any age) and keeps it. Returns the latest image.
     @discardableResult
     public func refresh(_ id: String, maxAge: TimeInterval?) async -> NSImage? {
-        guard let fetch, !inFlight.contains(id) else { return self[id] }
-        inFlight.insert(id)
-        defer { inFlight.remove(id) }
+        guard let fetch, inFlight[id] == nil else { return self[id] }
+        requests += 1
+        let request = requests
+        inFlight[id] = request
         let ms = maxAge.map { UInt64(max(0, $0) * 1000) }
-        if let data = await fetch(id, ms), let image = NSImage(data: data.image) {
+        let answer = await fetch(id, ms)
+        guard inFlight[id] == request else { return self[id] }
+        inFlight[id] = nil
+        if let data = answer, let image = NSImage(data: data.image) {
             set(id, image, at: data.capturedAt)
         }
         return self[id]

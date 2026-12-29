@@ -383,7 +383,6 @@ class TestTimeoutChecker:
     @pytest.fixture
     def idle_env(self, monkeypatch, tmp_path):
         """Reset one fake env through the API, with the server's event loop running."""
-        saved_available = list(worker_server.available_envs)
         saved_active = list(worker_server.active_envs)
         saved_map = dict(worker_server.env_map)
         env = _FakeEnv()
@@ -394,7 +393,6 @@ class TestTimeoutChecker:
             response = client.post("/reset", json={"env_path": str(tmp_path), "timeout": 60})
             assert response.status_code == 200
             yield client, env
-        worker_server.available_envs[:] = saved_available
         worker_server.active_envs[:] = saved_active
         worker_server.env_map.clear()
         worker_server.env_map.update(saved_map)

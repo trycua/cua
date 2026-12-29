@@ -446,6 +446,17 @@ impl NetworkSettings {
         Ok(())
     }
 
+    /// These settings without who widened them and when, which is no rule: what
+    /// a memory snapshot is keyed by. One recorded under other rules may hold
+    /// what this Space could not have reached.
+    #[cfg(any(feature = "container", feature = "microvm", feature = "qemu"))]
+    pub(crate) fn rules_only(&self) -> NetworkSettings {
+        NetworkSettings {
+            widened_by: None,
+            ..self.clone()
+        }
+    }
+
     /// The rules the exit applies to each connection it makes for the
     /// Space ([`EgressVia`]): the Space's own settings as if it had no exit,
     /// lists and preset included. Its tree, the host and the platform's
@@ -629,15 +640,11 @@ impl NetworkSettings {
         let mine = compiled(self);
         let theirs = compiled(parent);
         // A name stays allowed only where the other side lets it through
-        // too: it names it, or it reaches the internet and doesn't block it.
+        // too: it names it (or a wildcard over it), or it reaches the
+        // internet and doesn't block it.
         let name_ok = |other: &NetworkSettings, name: &str| {
-            let (_, d) = other.custom.split_domains();
-            let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-            if d.deny.contains(&name) {
-                false
-            } else {
-                d.allow.contains(&name) || !other.default_drops()
-            }
+            let (_, names) = other.custom.split_domains();
+            names.allows(name, !other.default_drops())
         };
         let keep =
             |list: &[String], other: &Rules, other_settings: &NetworkSettings| -> Vec<String> {

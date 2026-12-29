@@ -36,7 +36,7 @@ from train_4b_rl import (  # noqa: E402
     task_options,
 )
 
-from cua_s1.four_b import assign_letters  # noqa: E402
+from cua_s1.four_b import FourBModel, assign_letters  # noqa: E402
 
 
 @dataclass
@@ -281,12 +281,20 @@ def test_training_keeps_screenshots_for_the_update_then_removes_them(tmp_path, m
         async def step(self, action):
             return types.SimpleNamespace(done=True, reward=1.0)
 
+    def save_adapters(path, selected_adapters):
+        # PEFT's layout: only the adapter named "default" goes into `path` itself.
+        for name in selected_adapters:
+            directory = Path(path) if name == "default" else Path(path) / name
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "adapter_config.json").touch()
+            (directory / "adapter_model.safetensors").touch()
+
     class FakePolicy:
         def __init__(self, *args, **kwargs):
             self.torch = torch
             self.model = torch.nn.Linear(1, 1)
             self.model.set_adapter = lambda name: None
-            self.model.save_pretrained = lambda path, selected_adapters: None
+            self.model.save_pretrained = save_adapters
             self.tokenizer = types.SimpleNamespace(save_pretrained=lambda path: None)
 
         def encode(self, task):
@@ -335,3 +343,5 @@ def test_training_keeps_screenshots_for_the_update_then_removes_them(tmp_path, m
 
     assert len(seen) == 2
     assert list(temp_root.glob("cua_s1_rl_*")) == []
+    adapter = FourBModel(lora_adapter_path=tmp_path / "out")._resolve_adapter_path()
+    assert adapter == tmp_path / "out"

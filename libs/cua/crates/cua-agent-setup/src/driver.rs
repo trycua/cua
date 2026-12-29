@@ -190,6 +190,20 @@ pub fn check(command: &Path) -> Result<String, String> {
         .to_string())
 }
 
+/// Windows' own PowerShell, by its full path: a bare name also finds one next
+/// to this program or in any folder on PATH.
+fn powershell(system_root: Option<std::ffi::OsString>) -> PathBuf {
+    let root = system_root
+        .and_then(|r| r.into_string().ok())
+        // `C:\...`, spelled out so it holds wherever this is built.
+        .filter(|r| r.get(1..3) == Some(":\\"))
+        .unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(format!(
+        r"{}\System32\WindowsPowerShell\v1.0\powershell.exe",
+        root.trim_end_matches('\\')
+    ))
+}
+
 /// Runs cua-driver's release installer (the same one `cua.ai/install.sh
 /// --only cua-driver` runs) for `env`'s home. Err is a plain reason.
 pub fn install(env: &HostEnv) -> Result<(), String> {
@@ -203,7 +217,7 @@ pub fn install(env: &HostEnv) -> Result<(), String> {
         .map_err(|e| format!("can't write {}: {e}", log_path.display()))?;
     let mut script = None;
     let mut cmd = if env.os == Os::Windows {
-        let mut c = Command::new("powershell");
+        let mut c = Command::new(powershell(std::env::var_os("SystemRoot")));
         no_window(&mut c);
         c.args([
             "-NoProfile",
@@ -249,11 +263,14 @@ pub fn install(env: &HostEnv) -> Result<(), String> {
 /// own folder, not the shared temporary one: bash runs what is in it) within
 /// `limit`, and returns the file.
 fn download_installer(env: &HostEnv, dir: &Path, limit: Duration) -> Result<PathBuf, String> {
+    let curl = env
+        .which("curl")
+        .ok_or("curl, which downloads the cua-driver installer, isn't installed")?;
     let (out, file) = crate::fsutil::create_private(
         &dir.join(format!("cua-driver-install-{}.sh", std::process::id())),
     )
     .map_err(|e| format!("can't write the cua-driver installer: {e}"))?;
-    let mut dl = crate::connection::base_command(env, Path::new("curl"));
+    let mut dl = crate::connection::base_command(env, &curl);
     dl.args(["-fsSL", "--retry", "2", "--connect-timeout", "20"])
         .arg(INSTALL_URL)
         .stdout(Stdio::from(out))
@@ -336,6 +353,21 @@ fn no_window(_cmd: &mut Command) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+#[cfg(test)]
+mod powershell_tests {
+    use super::*;
+
+    #[test]
+    fn powershell_is_windows_own_by_its_full_path() {
+        let at = |root: Option<&str>| powershell(root.map(Into::into)).display().to_string();
+        let own = |root: &str| format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+        assert_eq!(at(Some(r"D:\Win\")), own(r"D:\Win"));
+        for bad in [None, Some(""), Some("."), Some(r"Windows")] {
+            assert_eq!(at(bad), own(r"C:\Windows"));
+        }
     }
 }
 

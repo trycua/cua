@@ -5,9 +5,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ci_graph  # noqa: E402
+from ci_gate_scope import matches  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci-cua-spacesd.yml").read_text())
@@ -17,6 +22,69 @@ HELPER = "scripts/ci/lib/docker-sccache.sh"
 CORE = "libs/cua-spacesd/scripts/ci/linux-core-tests.sh"
 RELAY = "libs/cua-spacesd/scripts/ci/relay-e2e.sh"
 IMAGE = "libs/images/linux/build-spacesd-linux.sh"
+
+
+def triggered(patterns, path):
+    selected = False
+    for pattern in patterns:
+        if matches(path, [pattern.removeprefix("!")]):
+            selected = not pattern.startswith("!")
+    return selected
+
+
+def test_push_keeps_every_driver_crate_that_spacesd_builds():
+    patterns = WORKFLOW[True]["push"]["paths"]
+    graph = ci_graph.load()
+    dependencies = graph.closure(graph.members("libs/cua-spacesd"))
+    driver = "libs/cua-driver/rust"
+    assert f"{driver}/crates/cua-driver-core" in dependencies
+    for crate in graph.members(driver):
+        assert triggered(patterns, f"{crate}/src/lib.rs") == (crate in dependencies), crate
+    assert triggered(patterns, f"{driver}/Cargo.toml")
+    assert triggered(patterns, f"{driver}/Skills/cua-driver/SKILL.md")
+    assert triggered(patterns, "libs/cua-spacesd/Cargo.lock")
+    assert not triggered(patterns, f"{driver}/Cargo.lock")
+
+
+def test_release_binary_builds_skip_only_standalone_driver_tests():
+    doctor = yaml.safe_load((ROOT / ".github/workflows/ci-cua-sandbox-doctor.yml").read_text())
+    crate = "libs/cua-driver/rust/crates/cua-driver-core"
+    for event in (WORKFLOW[True]["push"], doctor[True]["push"], doctor[True]["pull_request"]):
+        paths = event["paths"]
+        assert not triggered(paths, f"{crate}/tests/contract_parity.rs")
+        assert triggered(paths, f"{crate}/src/tests/embedded.rs")
+        assert triggered(paths, f"{crate}/tests/fixtures/example.json")
+    for event in ("pull_request", "push"):
+        assert triggered(doctor[True][event]["paths"], "libs/cua-driver/rust/Cargo.lock")
+
+
+@pytest.mark.parametrize("count,previous,expected", [
+    ("1", "", "false"),
+    ("1", "libs/cua-spacesd/Cargo.lock", "true"),
+    ("2", "", "true"),  # incomplete API response
+    ("", "", "true"),
+    ("3001", "", "true"),
+])
+def test_scopes_share_a_single_complete_path_list(tmp_path, count, previous, expected):
+    gh = tmp_path / "gh"
+    gh.write_text("""#!/bin/bash
+set -eu
+[[ "$*" == *--paginate* ]]
+echo called >> "$RUNNER_TEMP/calls"
+printf '[{"filename":"libs/cua-driver/rust/Cargo.lock","previous_filename":"%s"}]' "$PREVIOUS"
+""")
+    gh.chmod(0o755)
+    env = dict(os.environ, EVENT="pull_request", HEAD_REF="feature", CHANGED_FILES=count, REPO="repo",
+               PR_NUMBER="1", PREVIOUS=previous, RUNNER_TEMP=str(tmp_path), GITHUB_STEP_SUMMARY=str(tmp_path / "summary"),
+               PATH=f"{tmp_path}:{os.environ['PATH']}")
+    for scope in ("scope", "relay_scope"):
+        step = next(s for s in JOBS["changes"]["steps"] if s.get("id") == scope)
+        output = tmp_path / scope
+        subprocess.run(["bash", "-c", step["run"]], cwd=ROOT, check=True,
+                       env=dict(env, GITHUB_OUTPUT=str(output)))
+        assert f"run={expected}" in output.read_text().splitlines()
+    calls = tmp_path / "calls"
+    assert (calls.read_text().splitlines() if calls.exists() else []) == (["called"] if count in ("1", "2") else [])
 
 
 def test_only_the_hosted_relay_checks_are_linux_only():

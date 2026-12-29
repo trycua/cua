@@ -1521,96 +1521,8 @@ jobs:
   # A stable tag or verified rebuild publishes its draft only after every
   # build, release check and desktop evidence check succeeds. Nightly and
   # manual build-only runs skip publication.
-  # Ask cloud while the builds run. Record a server-issued request ID first
-  # so a previous green status on the same commit cannot authorize a rebuild.
-  request-staging-smoke:
-    name: Request the staging smoke
-    needs: release-attribution-preflight
-    outputs:
-      request: ${{ steps.pending.outputs.request }}
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      statuses: write
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - name: Acknowledge this exact staging request before dispatch
-        id: pending
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/cua_driver_staging.py begin
-      - name: Mint a token to dispatch on trycua/cloud
-        id: app-token
-        continue-on-error: true
-        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
-        with:
-          app-id: ${{ secrets.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: trycua
-          repositories: cloud
-          permission-contents: write
-      - name: Send the cua-release-candidate dispatch
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: .github/scripts/request_staging_smoke.sh cua-driver "$CERTIFIED_SHA"
-
-  # Check once after candidate verification. The pending path records a
-  # receipt but leaves release and every publisher skipped. Only the original
-  # gate and its dependents are rerun when the cloud status arrives.
-  staging-gate:
-    name: Driver staging decision
-    needs: [request-staging-smoke, verify-release-artifacts, verify-windows-node-runtime,
-            verify-mcp-client-discovery, build-hyprland-plugin-source,
-            verify-macos-release-signatures, verify-windows-release-signatures]
-    if: >-
-      !cancelled() && !failure() &&
-      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&
-      needs.request-staging-smoke.result == 'success' &&
-      needs.verify-release-artifacts.result == 'success' &&
-      needs.verify-windows-node-runtime.result == 'success' &&
-      needs.verify-mcp-client-discovery.result == 'success' &&
-      needs.build-hyprland-plugin-source.result == 'success' &&
-      needs.verify-macos-release-signatures.result == 'success' &&
-      needs.verify-windows-release-signatures.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      statuses: read
-    outputs:
-      ready: ${{ steps.smoke.outputs.ready }}
-      evidence: ${{ steps.smoke.outputs.evidence }}
-      request: ${{ needs.request-staging-smoke.outputs.request }}
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - name: Check the latest staging result for this request
-        id: smoke
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STAGING_REQUEST: ${{ needs.request-staging-smoke.outputs.request }}
-        run: .github/scripts/require_staging_smoke.sh cua-driver "$CERTIFIED_SHA" --defer
-      - name: Waiting for staging ${{ needs.request-staging-smoke.outputs.request }} ${{ env.RELEASE_REF }} ${{ env.CERTIFIED_SHA }}
-        if: steps.smoke.outputs.ready == 'false'
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
-        with:
-          name: cua-driver-staging-pending
-          path: ${{ runner.temp }}/cua-driver-staging-pending
-          if-no-files-found: error
-          retention-days: 14
-
   release:
     needs:
-      - staging-gate
       - build-linux
       - build-windows
       - build-macos-universal
@@ -1625,8 +1537,6 @@ jobs:
     if: >-
       !cancelled() && !failure() &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&
-      needs.staging-gate.outputs.ready == 'true' &&
-      needs.staging-gate.result == 'success' &&
       needs.build-linux.result == 'success' &&
       needs.build-windows.result == 'success' &&
       needs.build-macos-universal.result == 'success' &&
@@ -1644,7 +1554,6 @@ jobs:
       id-token: write
       issues: read
       pull-requests: read
-      statuses: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -1758,6 +1667,14 @@ jobs:
           # (RunLevel=Highest task) needs to be torn down.
           cp libs/cua-driver/scripts/uninstall.sh       release-upload/uninstall.sh
           cp libs/cua-driver/scripts/uninstall.ps1      release-upload/uninstall.ps1
+
+          # `cua-driver skills install` downloads this archive for its own
+          # version and strips the wrapper directory. The files are the same on
+          # every OS, so there is one per tag.
+          SKILLS_STAGE="cua-driver-rs-v${VERSION}-skills"
+          mkdir -p "${SKILLS_STAGE}"
+          cp -R libs/cua-driver/rust/Skills/cua-driver/. "${SKILLS_STAGE}/"
+          tar -czf "release-upload/${SKILLS_STAGE}.tar.gz" "${SKILLS_STAGE}"
 
           echo "Release files:"
           ls -lh release-upload/
@@ -1885,13 +1802,6 @@ jobs:
           path: release-metadata/
           if-no-files-found: error
           retention-days: 90
-
-      - name: Recheck the exact staging status and digest before publication
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STAGING_REQUEST: ${{ needs.staging-gate.outputs.request }}
-          STAGING_EVIDENCE: ${{ needs.staging-gate.outputs.evidence }}
-        run: release-control/.github/scripts/require_staging_smoke.sh cua-driver "$CERTIFIED_SHA"
 
       - name: Publish the verified Release Please draft
         env:

@@ -3597,3 +3597,92 @@ async fn a_removal_queued_during_a_retry_is_not_lost() {
     host.finish_removals(None).await;
     assert_eq!(host.pending_removals(), vec![(url, "machine-two".into())]);
 }
+
+/// "Stop sharing" while the relay can't be reached is still the owner's
+/// choice: signing out and in again does not turn sharing back on.
+#[tokio::test]
+async fn a_stop_the_relay_missed_is_kept_across_a_sign_out() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct-token", "user-1", Some("ada@example.com"));
+    let f = fixture();
+    let host = f.host();
+    let id = host
+        .setup(f.relay_opts(&relay.url), &StaticToken("acct-token".into()))
+        .await
+        .unwrap()
+        .machine_id
+        .unwrap();
+    let relay_at = |url: &str| {
+        let mut c = host.config().unwrap().unwrap();
+        c.relay_url = Some(url.into());
+        std::fs::write(host.paths().config(), serde_json::to_string(&c).unwrap()).unwrap();
+    };
+    relay_at("http://127.0.0.1:1");
+    assert!(host.stop_sharing().await.is_err(), "the relay was not told");
+    relay_at(&relay.url);
+    assert!(!host.config().unwrap().unwrap().sharing);
+
+    host.pause_signed_out().await.unwrap();
+    let resumed = host.resume_signed_in("user-1").await.unwrap();
+    assert!(!resumed.sharing, "still stopped");
+    assert!(!host.policy().unwrap().unwrap().sharing);
+    assert!(!relay.machine(&id).unwrap().sharing, "and now on the relay");
+}
+
+/// The share edges of the account that was signed in are its own: another
+/// account's computer does not go on joining them, and their tokens go.
+#[tokio::test]
+async fn a_switch_of_account_leaves_the_previous_accounts_share_edges() {
+    let relay = FakeRelay::start().await;
+    relay.add_account(&jwt("user-1"), "user-1", Some("ada@example.com"));
+    relay.add_account(&jwt("user-2"), "user-2", Some("bob@example.com"));
+    let f = fixture();
+    let host = f.host();
+    host.setup(f.relay_opts(&relay.url), &StaticToken(jwt("user-1")))
+        .await
+        .unwrap();
+    host.set_share_edges(&[("wss://edge.example.com".into(), "edge-secret".into())])
+        .unwrap();
+    let token = host.policy().unwrap().unwrap().edges[0].token_file.clone();
+    assert!(token.exists());
+    host.resume_or_switch_account("user-2", &StaticToken(jwt("user-2")))
+        .await
+        .unwrap();
+    let policy = host.policy().unwrap().unwrap();
+    assert_eq!(policy.owner, "user-2");
+    assert!(policy.edges.is_empty());
+    assert!(!token.exists(), "the edge token stays on disk");
+}
+
+/// Records that hold the only tokens for a computer's other registrations
+/// are never written over because they could not be read.
+#[tokio::test]
+async fn damaged_registration_records_are_not_taken_for_none() {
+    let relay = FakeRelay::start().await;
+    relay.add_account(&jwt("user-1"), "user-1", Some("ada@example.com"));
+    relay.add_account(&jwt("user-2"), "user-2", Some("bob@example.com"));
+    let f = fixture();
+    let host = f.host();
+    host.setup(f.relay_opts(&relay.url), &StaticToken(jwt("user-1")))
+        .await
+        .unwrap();
+    let damaged = r#"{"user-3": {"machine_id": "m3", "machine_token": "cmt_"#;
+    let kept = host.paths().dir.join("registrations.json");
+    std::fs::write(&kept, damaged).unwrap();
+    let as_b = StaticToken(jwt("user-2"));
+    let e = host
+        .resume_or_switch_account("user-2", &as_b)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("registrations.json"), "{e}");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), damaged);
+    std::fs::remove_file(&kept).unwrap();
+
+    let pending = host.paths().driver_data.join("pending-removals.json");
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    std::fs::write(&pending, damaged).unwrap();
+    let e = host.remove().await.unwrap_err();
+    assert!(e.to_string().contains("pending-removals.json"), "{e}");
+    assert_eq!(std::fs::read_to_string(&pending).unwrap(), damaged);
+    assert!(host.config().unwrap().is_some(), "nothing was removed");
+}

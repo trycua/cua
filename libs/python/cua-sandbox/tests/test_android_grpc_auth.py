@@ -201,6 +201,30 @@ async def test_every_call_carries_the_discovered_token(running_dir, emulator):
     assert seen == [f"Bearer {TOKEN}"] * 4
 
 
+@pytest.mark.parametrize("error", [RuntimeError("emulator went away"), asyncio.CancelledError()])
+async def test_a_gesture_that_fails_lifts_its_fingers(monkeypatch, error):
+    transport = grpc_emulator.GRPCEmulatorTransport(token=TOKEN)
+    transport._stub = object()
+    sent = []
+
+    async def send_touch(event):
+        sent.append([(t.x, t.y, t.pressure) for t in event.touches])
+        if len(sent) == 3:
+            raise error
+
+    monkeypatch.setattr(transport, "_send_touch", send_touch)
+    fingers = [{"start": [0, 0], "end": [100, 0]}, {"start": [0, 50], "end": [100, 50]}]
+    with pytest.raises(type(error)):
+        await transport.send("multitouch_gesture", fingers=fingers, steps=4, duration_ms=0)
+    assert len(sent) == 4 and sent[-1] == [(50, 0, 0), (50, 50, 0)]
+
+    sent.clear()
+    error = None
+    sent += [None] * 3  # past the failure
+    await transport.send("multitouch_gesture", fingers=fingers, steps=2, duration_ms=0)
+    assert [frame[0] for frame in sent[3:]] == [(0, 0, 1), (50, 0, 1), (100, 0, 1), (100, 0, 0)]
+
+
 async def test_refuses_to_connect_without_a_token(running_dir, emulator):
     port, seen = emulator
     advertise(running_dir, port=port, token=None)

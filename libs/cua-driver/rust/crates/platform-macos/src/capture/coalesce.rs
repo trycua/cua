@@ -704,13 +704,16 @@ impl SckWaiter {
     }
 }
 
-/// Start or join a coalesced ScreenCaptureKit capture. On a healthy `Busy`
-/// refusal, waits boundedly up to `deadline - busy_wait_reserve` and retries
-/// ScreenCaptureKit when the gate changes before the reserve or immediately
-/// when the active holder stalls.
+/// Start or join a coalesced ScreenCaptureKit capture. When `fallback_reserve`
+/// is non-zero and strictly less than the remaining budget at entry, execution
+/// (including any retry after a synthetic cancellation abort) is bounded to
+/// `deadline - fallback_reserve` so a fallback backend keeps its reserve. On a
+/// healthy `Busy` refusal, waits boundedly up to `deadline - fallback_reserve`
+/// and retries ScreenCaptureKit when the gate changes before the reserve or
+/// immediately when the active holder stalls.
 pub(super) fn run_with_busy_wait<C, S, R, B>(
     deadline: Instant,
-    busy_wait_reserve: Duration,
+    fallback_reserve: Duration,
     mut clock: C,
     mut start: S,
     mut recv: R,
@@ -729,11 +732,18 @@ where
     B: FnMut(Option<u64>, Instant) -> BusyWait,
 {
     let started = clock();
+    let exec_deadline = if !fallback_reserve.is_zero()
+        && deadline.saturating_duration_since(started) > fallback_reserve
+    {
+        deadline.checked_sub(fallback_reserve).unwrap_or(deadline)
+    } else {
+        deadline
+    };
     let mut retried_after_abort = false;
     loop {
         let (tx, rx) = mpsc::sync_channel(1);
-        match start(deadline, tx) {
-            Ok(mut waiter) => match recv(rx, deadline) {
+        match start(exec_deadline, tx) {
+            Ok(mut waiter) => match recv(rx, exec_deadline) {
                 Some(Ok(shared)) => {
                     waiter.complete();
                     if shared.image.is_empty() {
@@ -747,7 +757,7 @@ where
                 Some(Err(err))
                     if err.retry_after_abort
                         && !retried_after_abort
-                        && remaining_budget_at(deadline, clock()).is_some() =>
+                        && remaining_budget_at(exec_deadline, clock()).is_some() =>
                 {
                     waiter.complete();
                     retried_after_abort = true;
@@ -770,7 +780,7 @@ where
                 let now = clock();
                 if miss.outcome == AttemptOutcome::Busy && ticket.is_some() {
                     let wait_limit = deadline
-                        .checked_sub(busy_wait_reserve)
+                        .checked_sub(fallback_reserve)
                         .filter(|&limit| remaining_budget_at(limit, now).is_some());
                     if let Some(wait_limit) = wait_limit {
                         match wait_busy(ticket, wait_limit) {
@@ -802,12 +812,12 @@ pub(super) fn capture_window(
     seen: &WindowDescription,
     cap: u32,
     deadline: Instant,
-    busy_wait_reserve: Duration,
+    fallback_reserve: Duration,
 ) -> Result<CapturedWindow, Miss> {
     let coordinator = coordinator();
     run_with_busy_wait(
         deadline,
-        busy_wait_reserve,
+        fallback_reserve,
         Instant::now,
         |full_deadline, tx| {
             coordinator

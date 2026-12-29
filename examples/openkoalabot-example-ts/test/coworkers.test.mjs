@@ -70,6 +70,23 @@ test("the routine runner hires an unhired Bot, sends to an idle one, refuses a b
   assert.equal((await runner.fire({ ...r, botID: "ghost" })).kind, "failed")
 })
 
+test("a Bot whose status cannot be read is never hired a second time", async () => {
+  const space = new FakeSpace()
+  const store = new BotStore(space)
+  store.register(koala)
+  const runner = new BotStoreRoutineRunner(store)
+  const r = { id: "r1", botID: "koala", title: "Sweep", prompt: "triage", schedule: { kind: "everyMinutes", minutes: 1 }, isEnabled: true, createdAt: "2026-09-25T00:00:00Z" }
+  const { runId } = await runner.fire(r)
+  space.failStatus = true
+  const firing = await runner.fire(r)
+  assert.equal(firing.kind, "refused")
+  assert.match(firing.reason, /could not be read/)
+  assert.equal(space.runs.size, 1, "the first run may still be working")
+  // A run the Space no longer lists is gone: the Bot is hired again.
+  space.runs.delete(runId)
+  assert.equal((await runner.fire(r)).kind, "started")
+})
+
 test("the routine store fires through the live runner and persists to a file", async () => {
   const dir = mkdtempSync(join(tmpdir(), "okb-routines-"))
   try {

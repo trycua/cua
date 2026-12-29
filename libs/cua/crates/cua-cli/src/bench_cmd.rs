@@ -13,6 +13,7 @@ use clap::Subcommand;
 use cua_sdk::CuaError;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -149,13 +150,20 @@ fn digest() -> String {
 }
 
 fn cache_root() -> PathBuf {
-    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    cache_root_in(var("XDG_CACHE_HOME"), var("HOME"))
+}
+
+fn cache_root_in(xdg: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    if let Some(x) = xdg {
         return PathBuf::from(x).join("cua").join("bench");
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    home.join(".cache").join("cua").join("bench")
+    match home {
+        Some(home) => PathBuf::from(home).join(".cache").join("cua").join("bench"),
+        // Never the shared temp directory: another user could put scripts
+        // there first, and these are run.
+        None => crate::util::cua_home().join("cache").join("bench"),
+    }
 }
 
 /// Unpacks the embedded files under `root` (once per build) and returns
@@ -290,6 +298,24 @@ pub fn run(cmd: BenchCmd, json: bool, out: &mut dyn Write) -> Result<i32, CuaErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scripts in the cache are run, so it is never where others write.
+    #[test]
+    fn without_a_home_the_cache_is_in_the_cua_home() {
+        let _env = crate::util::test_env::isolated();
+        assert_eq!(
+            cache_root_in(None, None),
+            crate::util::cua_home().join("cache").join("bench")
+        );
+        assert_eq!(
+            cache_root_in(None, Some("/h".into())),
+            Path::new("/h/.cache/cua/bench")
+        );
+        assert_eq!(
+            cache_root_in(Some("/x".into()), None),
+            Path::new("/x/cua/bench")
+        );
+    }
 
     #[cfg(unix)]
     fn bench_src() -> PathBuf {

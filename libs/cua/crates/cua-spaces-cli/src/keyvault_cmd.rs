@@ -319,7 +319,7 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
                 }
             }
             if !json {
-                eprintln!(
+                cua_cli::errln!(
                     "The Cua daemon asks for Touch ID or your login password to create the Keyvault."
                 );
             }
@@ -379,7 +379,7 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
         KeyvaultCmd::ImportPasswords(a) => {
             crate::teleport::preflight(&mut c, &a.browser, a.profile.as_deref()).await?;
             if !json {
-                eprintln!(
+                cua_cli::errln!(
                     "The Cua daemon asks for Touch ID or your login password to import saved passwords."
                 );
             }
@@ -402,7 +402,7 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
         KeyvaultCmd::ImportSession(a) => {
             crate::teleport::preflight(&mut c, &a.app, a.profile.as_deref()).await?;
             if !json {
-                eprintln!(
+                cua_cli::errln!(
                     "The Cua daemon asks for Touch ID or your login password to import a session."
                 );
             }
@@ -506,9 +506,11 @@ pub async fn run(cmd: KeyvaultCmd, json: bool, out: &mut dyn Write) -> Result<i3
                 if let Ok(pending) = c.list_pending().await
                     && let Some(p) = pending.iter().find(|p| p.id == id)
                 {
-                    eprintln!("{}", describe_pending(p));
+                    cua_cli::errln!("{}", describe_pending(p));
                 }
-                eprintln!("The Cua daemon asks for Touch ID or your login password to approve.");
+                cua_cli::errln!(
+                    "The Cua daemon asks for Touch ID or your login password to approve."
+                );
             }
             let g = c.approve(&id, Default::default()).await.map_err(kv_error)?;
             if json {

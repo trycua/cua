@@ -4,7 +4,7 @@
 //! `cua volume config` in the Cua Spaces build: the Cua Volume's backend
 //! (local, S3-compatible, the Cua cloud) and its S3 keys.
 
-use std::io::{Read as _, Write};
+use std::io::Write;
 
 use cua_cli::drive_cmd::ConfigCmd;
 use cua_cli::util::line;
@@ -150,10 +150,7 @@ pub fn config(cmd: ConfigCmd, json: bool, out: &mut dyn Write) -> Result<i32, Cu
             Ok(0)
         }
         ConfigCmd::SetKeys => {
-            let mut text = String::new();
-            std::io::stdin()
-                .read_to_string(&mut text)
-                .map_err(|e| CuaError::Internal(format!("stdin: {e}")))?;
+            let text = cua_cli::util::read_text(std::io::stdin(), cua_cli::util::MAX_SECRET_INPUT)?;
             let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
             let (Some(id), Some(secret)) = (lines.next(), lines.next()) else {
                 return Err(CuaError::InvalidArgument(

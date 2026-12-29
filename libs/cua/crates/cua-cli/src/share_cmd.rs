@@ -311,7 +311,7 @@ pub async fn run(args: ShareArgs, json: bool, out: &mut dyn Write) -> Result<i32
 /// Says to look for the prompt the daemon shows before a share reaches
 /// other people (stderr: stdout stays only the link).
 fn say_confirm() {
-    eprintln!("{}", crate::host::share_confirm_prompt());
+    crate::errln!("{}", crate::host::share_confirm_prompt());
 }
 
 async fn run_cmd(args: ShareArgs, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
@@ -410,7 +410,7 @@ async fn create(
         line(out, &s.url);
         // Limits of this link (stdout stays only the link), once, TTY or not.
         for n in &s.notices {
-            eprintln!("{n}");
+            crate::errln!("{n}");
         }
         if std::io::stderr().is_terminal() {
             let note = match s.access {
@@ -420,7 +420,7 @@ async fn create(
                     format!("Anyone with the link can open it, for {}.", ends(&s))
                 }
             };
-            eprintln!(
+            crate::errln!(
                 "{}",
                 crate::util::hint(&format!("{note} Stop it with: cua share stop {}", s.id))
             );
@@ -478,7 +478,7 @@ async fn create_tcp(
         // agree right here.
         let ask = w.reason == "consent" && !json && !in_space && std::io::stdin().is_terminal();
         if ask {
-            eprintln!("{}", w.text);
+            crate::errln!("{}", w.text);
             eprint!("Create it? [y/N] ");
             let mut answer = String::new();
             let _ = std::io::stdin().read_line(&mut answer);
@@ -487,7 +487,7 @@ async fn create_tcp(
                 s = d.approve_share(&s.id, false).await?;
             } else {
                 d.deny_share(&s.id).await?;
-                eprintln!("Not shared.");
+                crate::errln!("Not shared.");
                 return Ok(1);
             }
         } else {
@@ -502,7 +502,7 @@ async fn create_tcp(
             } else {
                 format!("Approve it with: cua share approve {} (or add --yes)", s.id)
             };
-            eprintln!("{}", crate::util::hint(&how));
+            crate::errln!("{}", crate::util::hint(&how));
             return Ok(0);
         }
     }
@@ -528,7 +528,7 @@ async fn create_tcp(
             Some(t) if !t.allow.is_empty() => format!("Only {} can connect", t.allow.join(", ")),
             _ => format!("Anyone with the address{also} can connect"),
         };
-        eprintln!(
+        crate::errln!(
             "{}",
             crate::util::hint(&format!(
                 "{route}{who}, for {}. Stop it with: cua share stop {}",
@@ -551,7 +551,7 @@ async fn approve(id: &str, always: bool, json: bool, out: &mut dyn Write) -> Res
     match &s.tcp {
         Some(t) => {
             line(out, t.connect_with());
-            eprintln!(
+            crate::errln!(
                 "{}",
                 crate::util::hint(&format!(
                     "{}. Stop it with: cua share stop {}",
@@ -729,7 +729,7 @@ async fn ls(json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
         return Ok(0);
     }
     if shares.is_empty() {
-        eprintln!(
+        crate::errln!(
             "{}",
             crate::util::hint("Nothing is shared. Share something with: cua share 3000")
         );

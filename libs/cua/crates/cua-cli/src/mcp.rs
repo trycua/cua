@@ -154,7 +154,7 @@ pub fn parse_permissions(s: &str) -> BTreeSet<String> {
                 continue;
             }
             unknown => {
-                eprintln!(
+                crate::errln!(
                     "{}",
                     crate::util::hint(&format!("cua mcp: unknown permission {unknown:?}"))
                 );
@@ -1514,7 +1514,7 @@ impl Server {
                             .unwrap_or_default(),
                         min: a["min"].as_u64().unwrap_or(1) as u32,
                         max: a["max"].as_u64().map(|m| m as u32),
-                        idle_ms: a["idle_seconds"].as_u64().map(|s| s * 1000),
+                        idle_ms: a["idle_seconds"].as_u64().map(|s| s.saturating_mul(1000)),
                         ..Default::default()
                     };
                     let p = sbx.create_pool(img, options).await?;

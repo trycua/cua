@@ -156,12 +156,8 @@ pub fn memberships() -> Result<Vec<Membership>, CuaError> {
 }
 
 fn save_memberships(all: &[Membership]) -> Result<(), CuaError> {
-    let path = index_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(crate::util::internal)?;
-    }
     cua_home::write_private(
-        &path,
+        &index_path(),
         &serde_json::to_vec_pretty(all).map_err(crate::util::internal)?,
     )
     .map_err(crate::util::internal)
@@ -367,7 +363,7 @@ fn printable(text: &str) -> String {
 }
 
 fn refuse(f: ToolFailure) -> i32 {
-    eprintln!("{}", printable(&f.message));
+    crate::errln!("{}", printable(&f.message));
     f.exit_code()
 }
 
@@ -423,7 +419,7 @@ pub async fn join(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     if !signed_in() {
-        eprintln!("Sign in to Cua first (cua auth login), then run cua join <code> again.");
+        crate::errln!("Sign in to Cua first (cua auth login), then run cua join <code> again.");
         return Ok(exit::NOT_SIGNED_IN);
     }
     // Before the code is spent: what it gives must have a place to go.
@@ -748,7 +744,7 @@ pub async fn forget_this_computer() -> Vec<String> {
         // Which keys are in the store is not known, so the list stays; the
         // members this computer connected stop all the same.
         Err(e) => {
-            eprintln!("cua: {e}");
+            crate::errln!("cua: {e}");
             let this = this_device();
             return revoke_device_members(this["id"].as_str().unwrap_or_default()).await;
         }
@@ -762,7 +758,7 @@ pub async fn forget_this_computer() -> Vec<String> {
     }
     let s = store();
     if let Err(e) = forget_keys(&s, all) {
-        eprintln!("cua: {e}");
+        crate::errln!("cua: {e}");
     }
     removed
 }

@@ -1016,7 +1016,7 @@ fn execute(step: &Planned, cwd: &Path, log: &Path) -> Result<(), CuaError> {
     let mut logf =
         std::fs::File::create(log).map_err(|e| failed(format!("{}: {e}", log.display())))?;
     let _ = writeln!(logf, "+ {}", show(&step.argv));
-    eprintln!("+ {}", show(&step.argv));
+    crate::errln!("+ {}", show(&step.argv));
     let mut stdout_file = match &step.stdout {
         Some(p) => {
             if let Some(d) = Path::new(p).parent() {
@@ -1053,7 +1053,7 @@ fn execute(step: &Planned, cwd: &Path, log: &Path) -> Result<(), CuaError> {
     });
     let mut written = Ok(());
     for (is_out, mut line) in rx {
-        eprintln!("  {}", String::from_utf8_lossy(&line));
+        crate::errln!("  {}", String::from_utf8_lossy(&line));
         line.push(b'\n');
         let _ = logf.write_all(&line);
         if is_out
@@ -1151,7 +1151,7 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
             .enumerate()
             .map(|(i, (s, d))| json!({"id": s.id, "phase": s.phase, "arch": s.arch, "decision": d, "blocked": blocked.contains(&i), "run": show(&s.argv), "gate_required": s.gate_required}))
             .collect();
-        eprintln!(
+        crate::errln!(
             "{header}\nwork: {}\nhost: {}",
             ctx.work.display(),
             ctx.caps.0.iter().cloned().collect::<Vec<_>>().join(", ")
@@ -1164,11 +1164,11 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
                 Decision::Unavailable(r) => format!("skip: {r}"),
                 Decision::Excluded => continue,
             };
-            eprintln!("  {:<9} {:<34} {what}", s.phase.name(), s.id);
+            crate::errln!("  {:<9} {:<34} {what}", s.phase.name(), s.id);
             if let Some(d) = &s.description {
-                eprintln!("            ({d})");
+                crate::errln!("            ({d})");
             }
-            eprintln!("            {}", show(&s.argv));
+            crate::errln!("            {}", show(&s.argv));
         }
         return Ok(json!({"dry_run": true, "work": ctx.work, "vars": ctx.vars, "steps": plan}));
     }
@@ -1309,7 +1309,7 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
         let log = evidence
             .join("logs")
             .join(format!("{}.log", log_name(&s.id)));
-        eprintln!("== {} ({})", s.id, s.phase.name());
+        crate::errln!("== {} ({})", s.id, s.phase.name());
         let t0 = Instant::now();
         let r = execute(s, &root, &log);
         let secs = t0.elapsed().as_secs_f64();
@@ -1362,7 +1362,7 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
     {
         let _ = f.write_all(md.as_bytes());
     }
-    eprintln!("\n{md}");
+    crate::errln!("\n{md}");
     match failure {
         Some(e) => Err(e),
         None => Ok(summary),
@@ -1372,6 +1372,34 @@ pub fn release(o: &ReleaseOpts) -> Result<Value, CuaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line that is not UTF-8 neither ends the log nor breaks the step.
+    #[cfg(unix)]
+    #[test]
+    fn a_step_keeps_its_output_after_a_line_that_is_not_utf8() {
+        let d = tempfile::tempdir().unwrap();
+        let (log, evidence) = (d.path().join("s.log"), d.path().join("evidence"));
+        let script = r"printf 'a\n\377\nb\n'; i=0; while [ $i -lt 20000 ]; do echo line; i=$((i+1)); done; echo end";
+        let step = Planned {
+            id: "s".into(),
+            phase: Phase::Build,
+            arch: None,
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+            stdout: Some(evidence.display().to_string()),
+            produces: vec![],
+            unless_exists: None,
+            unavailable: None,
+            required: true,
+            gate_required: false,
+            description: None,
+        };
+        execute(&step, d.path(), &log).unwrap();
+        let kept = std::fs::read(&evidence).unwrap();
+        assert!(kept.starts_with(b"a\n\xff\nb\nline\n"));
+        assert!(kept.ends_with(b"line\nend\n"));
+        assert!(std::fs::read(&log).unwrap().ends_with(b"line\nend\n"));
+    }
 
     fn rel(json: &str) -> ReleaseFile {
         serde_json::from_str(json).unwrap()

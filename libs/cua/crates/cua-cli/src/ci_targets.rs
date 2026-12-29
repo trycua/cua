@@ -13,7 +13,7 @@
 //! tear down through its ledger, which deletes only what Cua recorded and
 //! tagged.
 
-use std::io::{IsTerminal as _, Read as _, Write};
+use std::io::{IsTerminal as _, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -516,11 +516,9 @@ async fn link_token(
         return Ok(()); // a budget change keeps the token it has
     }
     let token = if a.token_stdin {
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .map_err(|e| CuaError::InvalidArgument(format!("reading stdin: {e}")))?;
-        s.trim().to_string()
+        crate::util::read_text(std::io::stdin(), crate::util::MAX_SECRET_INPUT)?
+            .trim()
+            .to_string()
     } else {
         crate::providers::read_secret(&format!(
             "Paste {} (kept only on this computer, never sent to Cua): ",

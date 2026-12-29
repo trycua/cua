@@ -231,9 +231,9 @@ pub fn cmd_clean(yes: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
         line(out, "No skills to clean.");
         return Ok(0);
     }
-    eprintln!("Skills to delete:");
+    crate::errln!("Skills to delete:");
     for s in &skills {
-        eprintln!(
+        crate::errln!(
             "  - {}",
             s.file_name().unwrap_or_default().to_string_lossy()
         );
@@ -362,7 +362,7 @@ fn read_key_file(path: &Path) -> Result<String, CuaError> {
         use std::os::unix::fs::PermissionsExt as _;
         let meta = file.metadata().map_err(bad)?;
         if meta.is_file() && meta.permissions().mode() & 0o044 != 0 {
-            eprintln!(
+            crate::errln!(
                 "warning: other users of this computer can read {}; chmod 600 it",
                 path.display()
             );
@@ -465,13 +465,11 @@ impl Captioner {
                 .send()
                 .await;
             match r {
-                Ok(r) if r.status().is_success() => {
-                    r.json::<serde_json::Value>().await.ok().and_then(|v| {
-                        v["choices"][0]["message"]["content"]
-                            .as_str()
-                            .map(str::to_string)
-                    })
-                }
+                Ok(r) if r.status().is_success() => util::read_json(r).await.ok().and_then(|v| {
+                    v["choices"][0]["message"]["content"]
+                        .as_str()
+                        .map(str::to_string)
+                }),
                 _ => None,
             }
         } else {
@@ -490,16 +488,14 @@ impl Captioner {
                 .send()
                 .await;
             match r {
-                Ok(r) if r.status().is_success() => {
-                    r.json::<serde_json::Value>().await.ok().and_then(|v| {
-                        v["content"]
-                            .as_array()?
-                            .iter()
-                            .find(|b| b["type"] == "text")?["text"]
-                            .as_str()
-                            .map(str::to_string)
-                    })
-                }
+                Ok(r) if r.status().is_success() => util::read_json(r).await.ok().and_then(|v| {
+                    v["content"]
+                        .as_array()?
+                        .iter()
+                        .find(|b| b["type"] == "text")?["text"]
+                        .as_str()
+                        .map(str::to_string)
+                }),
                 _ => None,
             }
         };
@@ -565,20 +561,25 @@ fn frame_at(video: &Path, seconds: f64, dest: &Path) -> bool {
 }
 
 /// Creates the directory of a new skill and its `trajectory/`, which it
-/// returns. Fails on anything already at `skill`, a symlink included, so what
-/// is written inside cannot land elsewhere.
+/// returns: the owner's only, since a recording shows the screen. Fails on
+/// anything already at `skill`, a symlink included, so what is written inside
+/// cannot land elsewhere.
 fn create_skill_dirs(skill: &Path) -> Result<PathBuf, CuaError> {
     if let Some(parent) = skill.parent() {
-        std::fs::create_dir_all(parent).map_err(internal)?;
+        cua_home::create_private_dirs(parent).map_err(internal)?;
     }
-    std::fs::create_dir(skill).map_err(|e| match e.kind() {
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(false);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    private.create(skill).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => {
             CuaError::InvalidArgument(format!("skill already exists: {}", skill.display()))
         }
         _ => internal(e),
     })?;
     let traj = skill.join("trajectory");
-    std::fs::create_dir(&traj).map_err(internal)?;
+    private.create(&traj).map_err(internal)?;
     Ok(traj)
 }
 
@@ -611,12 +612,11 @@ pub async fn process_recording(
     let skill = skill_path(name)?;
     let traj = create_skill_dirs(&skill)?;
     let video = traj.join(format!("{name}.mp4"));
-    std::fs::write(&video, mp4).map_err(internal)?;
-    std::fs::write(
-        traj.join("events.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({"events": events, "metadata": metadata}))?,
-    )
-    .map_err(internal)?;
+    util::write_private(&video, mp4)?;
+    util::write_private(
+        &traj.join("events.json"),
+        &serde_json::to_vec_pretty(&serde_json::json!({"events": events, "metadata": metadata}))?,
+    )?;
     let mut steps = vec![];
     for (i, ev) in events.iter().enumerate() {
         let step = i + 1;
@@ -647,9 +647,9 @@ pub async fn process_recording(
             .unwrap_or("")
             .to_string()
     };
-    std::fs::write(
-        traj.join("trajectory.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
+    util::write_private(
+        &traj.join("trajectory.json"),
+        &serde_json::to_vec_pretty(&serde_json::json!({
             "events": events,
             "trajectory": steps,
             "metadata": {
@@ -661,8 +661,7 @@ pub async fn process_recording(
                 "created_at": chrono::Local::now().naive_local().format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
             },
         }))?,
-    )
-    .map_err(internal)?;
+    )?;
     let steps_text: Vec<String> = steps
         .iter()
         .map(|s| format!("Step {}: {}", s["step_idx"], action_of(s)))
@@ -687,7 +686,7 @@ pub async fn process_recording(
         steps_text.join("\n"),
         steps.len()
     );
-    std::fs::write(skill.join("SKILL.md"), md).map_err(internal)?;
+    util::write_private(&skill.join("SKILL.md"), md.as_bytes())?;
     Ok(steps.len())
 }
 
@@ -904,7 +903,7 @@ fn ask(
     accept: impl Fn(&str) -> bool,
 ) -> Result<String, CuaError> {
     loop {
-        eprint!("{prompt}");
+        eprint!("{}", util::printable(prompt));
         let _ = std::io::stderr().flush();
         let mut s = String::new();
         if std::io::stdin().read_line(&mut s).map_err(internal)? == 0 {
@@ -916,7 +915,7 @@ fn ask(
         if accept(s) {
             return Ok(s.into());
         }
-        eprintln!("{retry}");
+        crate::errln!("{retry}");
     }
 }
 
@@ -1167,6 +1166,15 @@ mod tests {
         assert!(create_skill_dirs(&skill).is_err());
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [
+                home.path().join("skills"),
+                skill.clone(),
+                skill.join("trajectory"),
+            ] {
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{}", dir.display());
+            }
             let outside = home.path().join("outside");
             std::fs::create_dir(&outside).unwrap();
             for target in [outside.clone(), home.path().join("missing")] {

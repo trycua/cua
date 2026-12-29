@@ -653,7 +653,7 @@ async fn decide(
             SETUP_RETRY_WINDOW,
             |_| {
                 if !said && !json {
-                    eprintln!("{FINISHING_SETUP} (the team's plan is on its way)");
+                    crate::errln!("{FINISHING_SETUP} (the team's plan is on its way)");
                     said = true;
                 }
             },

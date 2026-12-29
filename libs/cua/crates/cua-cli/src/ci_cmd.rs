@@ -3,8 +3,8 @@
 //! keychain, writes the pool's TOML and installs the service that runs
 //! `cua ci serve`; the rest read the pool's files or drive the pool.
 
-use std::io::{IsTerminal as _, Read as _, Write};
-use std::path::PathBuf;
+use std::io::{IsTerminal as _, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
@@ -1006,12 +1006,27 @@ async fn connect(
     }
 }
 
+/// The regular files under `dir`, sorted. A job wrote them: its symlinks are
+/// left out, so nothing outside `dir` is listed or read.
+fn log_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            // `DirEntry::file_type` does not follow symlinks.
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_file() => files.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 fn read_stdin() -> Result<String, CuaError> {
-    let mut s = String::new();
-    std::io::stdin()
-        .read_to_string(&mut s)
-        .map_err(|e| CuaError::InvalidArgument(format!("reading stdin: {e}")))?;
-    Ok(s)
+    crate::util::read_text(std::io::stdin(), crate::util::MAX_SECRET_INPUT)
 }
 
 /// A pool of your own GitHub credential from a token already in hand (the
@@ -1662,19 +1677,7 @@ fn logs(
                     .unwrap_or(7)
             )));
         }
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut stack = vec![dir.clone()];
-        while let Some(d) = stack.pop() {
-            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else {
-                    files.push(p);
-                }
-            }
-        }
-        files.sort();
+        let files = log_files(&dir);
         if json {
             line(
                 out,
@@ -1683,9 +1686,12 @@ fn logs(
             return Ok(0);
         }
         let console = dir.join("cua-run.log");
-        if let Ok(t) = std::fs::read_to_string(&console) {
+        if files.contains(&console) {
+            let read = |e| CuaError::Internal(format!("{}: {e}", console.display()));
+            let log = cua_home::open_no_follow(&console, std::fs::OpenOptions::new().read(true))
+                .map_err(read)?;
             line(out, format!("== {}", console.display()));
-            let _ = out.write_all(t.as_bytes());
+            crate::util::copy_log(log, out).map_err(read)?;
         }
         line(
             out,
@@ -1765,7 +1771,9 @@ async fn remove(
     let gh: Arc<dyn cua_ci::RunnerApi> = match github(&cfg, paths) {
         Ok(g) => Arc::new(g),
         Err(e) => {
-            eprintln!("Warning: {e}; its runners stay registered at GitHub (remove them there).");
+            crate::errln!(
+                "Warning: {e}; its runners stay registered at GitHub (remove them there)."
+            );
             Arc::new(cua_ci::github::Unavailable(e.to_string()))
         }
     };
@@ -1827,6 +1835,35 @@ async fn remove(
 mod tests {
     use super::*;
     use clap::Parser as _;
+
+    /// A job's diagnostics are its own files: a link in them leads nowhere,
+    /// and a console log that is not UTF-8 still shows.
+    #[test]
+    fn a_runners_logs_stay_in_their_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("logs");
+        std::fs::create_dir_all(logs.join("_diag")).unwrap();
+        std::fs::write(logs.join("cua-run.log"), b"bad \xff\nend\n").unwrap();
+        std::fs::write(logs.join("_diag/Runner.log"), "x").unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, logs.join("_diag/out")).unwrap();
+            symlink(&logs, logs.join("_diag/loop")).unwrap();
+            symlink(outside.join("secret"), logs.join("_diag/secret")).unwrap();
+        }
+        assert_eq!(
+            log_files(&logs),
+            [logs.join("_diag/Runner.log"), logs.join("cua-run.log")]
+        );
+        let mut out = Vec::new();
+        let log = std::fs::File::open(logs.join("cua-run.log")).unwrap();
+        crate::util::copy_log(log, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).ends_with("end\n"));
+    }
 
     #[derive(clap::Parser)]
     struct T {

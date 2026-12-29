@@ -487,7 +487,7 @@ async fn follow(
             if e.kind == "error"
                 && let Some(h) = auth_hint(e.line.as_deref().unwrap_or(&e.json))
             {
-                eprintln!("{}", crate::util::hint(h));
+                crate::errln!("{}", crate::util::hint(h));
             }
             if matches!(e.kind.as_str(), "turn_ended" | "exited") {
                 done = true;
@@ -508,7 +508,7 @@ async fn follow(
                 Silence::Fine => {}
                 Silence::Warn => {
                     warned = true;
-                    eprintln!(
+                    crate::errln!(
                         "{}",
                         crate::util::hint(&format!(
                             "No output for {}s and the run still says \"working\". {SILENCE_NEXT_STEP}",
@@ -763,16 +763,16 @@ async fn start(
     } else {
         for n in v["notes"].as_array().into_iter().flatten() {
             if let Some(n) = n.as_str() {
-                eprintln!("note: {n}");
+                crate::errln!("note: {n}");
             }
         }
         if let Some(b) = &a.base_url {
-            eprintln!(
+            crate::errln!(
                 "note: using the model endpoint {b} (wire: {})",
                 a.wire.as_deref().unwrap_or("the harness's default")
             );
         }
-        eprintln!(
+        crate::errln!(
             "{}",
             crate::util::hint(&format!(
                 "{run_id} started ({harness}); follow with: cua agent logs {} {run_id} -f",
@@ -848,7 +848,7 @@ async fn start_direct(
             serde_json::json!({"run_id": run.run_id(), "harness": run.harness()}).to_string(),
         );
     } else {
-        eprintln!(
+        crate::errln!(
             "{}",
             crate::util::hint(&format!(
                 "{} started ({}); follow with: cua agent logs {} {} -f",

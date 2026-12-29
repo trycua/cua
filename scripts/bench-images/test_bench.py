@@ -284,6 +284,135 @@ class Scripts(unittest.TestCase):
         self.assertEqual(self.run_script(*args).returncode, 0)
         self.assertTrue((cached / "build-info.json").exists(), "an unchanged daemon keeps it")
 
+    def tree(self, bench_id, **changes):
+        """A scratch tree with BENCH_ID, its bench.json changed (None removes a field)."""
+        tree = self.root / "tree"
+        shutil.copytree(HERE, tree / "scripts/bench-images", ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
+        shutil.copytree(bench.BENCH_ROOT / bench_id, tree / "libs/images/bench" / bench_id, dirs_exist_ok=True)
+        path = tree / "libs/images/bench" / bench_id / "bench.json"
+        spec = json.loads(path.read_text())
+        spec["build"].update(changes.pop("build", {}))
+        spec.update(changes)
+        path.write_text(json.dumps({k: v for k, v in spec.items() if v is not None}))
+        return tree
+
+    def split_rootfs(self, **build):
+        """Runs build-qcow2.sh's rootfs stage with its container command run
+        here; returns the arguments split-tar got (None: never started)."""
+        tree = self.tree("osworld", build=build)
+        work, daemon = self.root / "work/osworld", tree / "libs/images/linux/dist/amd64/cua-spacesd"
+        for path, text in ((work / "disk", ""), (work / "sources.json", json.dumps({"image": str(work / "disk")})), (daemon, "")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        daemon.chmod(0o755)
+        seen, guest = self.root / "split-args", self.root / "guest"
+        seen.unlink(missing_ok=True)
+        guest.mkdir(exist_ok=True)
+        for name, body in (("mkfifo", ""), ("guestfish", ""), ("python3", f'shift 4; printf "%s\\n" "$@" >"{seen}"\n')):
+            (guest / name).write_text("#!/bin/bash\n" + body)
+            (guest / name).chmod(0o755)
+        (self.bin / "docker").write_text(f"""#!{sys.executable}
+import os, sys
+if "-c" in sys.argv:
+    command = [a.replace("/work/", "{work}/build/") for a in sys.argv[sys.argv.index("bash"):]]
+    os.chdir("{guest}")
+    os.environ["PATH"] = "{guest}:" + os.environ["PATH"]
+    os.execvp("bash", command)
+""")
+        (self.bin / "docker").chmod(0o755)
+        got = self.run_script(tree / "scripts/bench-images/build-qcow2.sh", "osworld", "--stages", "rootfs", "--work", self.root / "work")
+        return got, seen.read_text().splitlines() if seen.exists() else None
+
+    def test_layer_names_reach_split_tar_as_written(self):
+        names = ["home/a b", "*", "$(touch injected)", "x; touch injected"]
+        got, seen = self.split_rootfs(rootfs_layers={"usr": ["usr", "opt"]}, rootfs_excludes=names)
+        self.assertEqual(seen, ["--group", "usr=usr,opt", *(a for n in names for a in ("--exclude", n))], got.stderr)
+        self.assertFalse((self.root / "guest/injected").exists())
+
+    def test_unreadable_layer_settings_stop_the_rootfs_stage(self):
+        for build in ({"rootfs_excludes": 5}, {"rootfs_layers": 5}):
+            with self.subTest(build):
+                got, seen = self.split_rootfs(**build)
+                self.assertNotEqual(got.returncode, 0)
+                self.assertIsNone(seen, "the tree was split without the settings")
+
+    def docker_build(self, **changes):
+        tree = self.tree("web", **changes)
+        log = self.root / "build-args"
+        log.unlink(missing_ok=True)
+        (tree / "libs/images/build.sh").write_text(f'printf "%s\\n" "$@" >"{log}"\n')
+        (tree / "libs/images/build.sh").chmod(0o755)
+        self.tool("env-build", f'export CUA_BENCH_BASE_IMAGE=base; exec bash "{tree}/scripts/bench-images/build-docker.sh" "$@"\n')
+        got = self.run_script(self.bin / "env-build", "web", "--platform", "linux/amd64", "--outputs", "rootfs", "--work", self.root / "work")
+        return got, log.read_text() if log.exists() else None
+
+    def test_docker_build_needs_its_contexts_and_labels(self):
+        got, args = self.docker_build()
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("--build-context\nbenchui=", args)
+        self.assertIn("--label\n", args)
+        got, args = self.docker_build(build={"build_contexts": {}})
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertNotIn("--build-context", args)
+        for changes in ({"build": {"build_contexts": 5}}, {"version": None}):
+            with self.subTest(changes):
+                got, args = self.docker_build(**changes)
+                self.assertNotEqual(got.returncode, 0)
+                self.assertIsNone(args, "the image was built without them")
+
+    def test_publish_needs_the_labels(self):
+        tree = self.tree("web")
+        (tree / "scripts/images").mkdir()
+        shutil.copy2(HERE.parent / "images/check-tag-safety.sh", tree / "scripts/images")
+        for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false",
+                                      "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=tree, check=True)
+        disk = self.root / "web/out/amd64/disk.img"
+        disk.parent.mkdir(parents=True)
+        disk.write_text("disk")
+        self.tool("docker", "exit 0\n")
+        self.tool("crane", "echo 'MANIFEST_UNKNOWN: manifest unknown' >&2; exit 1\n")
+        self.tool("jq", f"""case "$*" in *to_entries*) echo 'jq: broken' >&2; exit 5 ;; esac\nexec "{shutil.which('jq')}" "$@"\n""")
+        real = tree / "scripts/bench-images/real_bench.py"
+        os.replace(tree / "scripts/bench-images/bench.py", real)
+        (tree / "scripts/bench-images/bench.py").write_text(
+            f"import os, sys\nif sys.argv[1] == 'docker-layout':\n    sys.exit('published without labels')\n"
+            f"os.execv(sys.executable, [sys.executable, {str(real)!r}, *sys.argv[1:]])\n")
+        got = self.run_script(tree / "scripts/bench-images/publish.sh", "web", "--stamp", "20260101-abcdef0", "--arch", "amd64",
+                              "--dry-run", "--work", self.root)
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("jq: broken", got.stderr)
+        self.assertNotIn("published without labels", got.stderr)
+
+    def stale(self, evidence, tag):
+        evidence.mkdir(parents=True, exist_ok=True)
+        files = [evidence / f"{tag}.json", evidence / f"{tag}-doctor.json"]
+        for path in files:
+            path.write_text('{"ok": true}')
+        return files
+
+    def test_a_failed_disk_doctor_leaves_no_earlier_evidence(self):
+        tree = self.tree("web")
+        (tree / "libs/images/bench/web/lock.json").write_text(json.dumps({
+            "repository": "r", "disk_index": {"digest": "sha256:" + "1" * 64},
+            "children": [{"arch": "arm64", "containerdisk": "sha256:" + "2" * 64}]}))
+        files = self.stale(self.root / "evidence", "containerdisk-lane-arm64")
+        self.tool("crane", "echo 'unexpected status code 503' >&2; exit 1\n")
+        got = self.run_script(tree / "scripts/bench-images/doctor-disk.sh", "web", "arm64", self.root / "evidence")
+        self.assertNotEqual(got.returncode, 0)
+        self.assertEqual([p.name for p in files if p.exists()], [])
+
+    def test_a_failed_smoke_leaves_no_earlier_evidence(self):
+        files = self.stale(self.root / "evidence", "rootfs-local-amd64")
+        (self.root / "cua_sandbox.py").write_text(
+            "class Image:\n    from_registry = classmethod(lambda cls, *a, **k: cls())\n    expose = lambda self, port: self\n"
+            "class Sandbox:\n    @staticmethod\n    def ephemeral(*a, **k):\n        raise RuntimeError('no sandbox')\n")
+        got = subprocess.run([sys.executable, str(HERE / "smoke.py"), "web", "--variant", "rootfs", "--arch", "amd64",
+                              "--evidence", str(self.root / "evidence")], capture_output=True, text=True, timeout=60,
+                             env={**os.environ, "PYTHONPATH": str(self.root)})
+        self.assertIn("no sandbox", got.stderr)
+        self.assertEqual([p.name for p in files if p.exists()], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

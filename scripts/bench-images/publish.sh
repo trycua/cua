@@ -203,7 +203,9 @@ for a in $ARCHES; do
         docker image inspect "$src" >/dev/null || { echo "missing $src or $layout (build it first)" >&2; exit 1; }
         log "rootfs $a: docker save $src"
         docker save --platform "linux/$a" -o "$WORK/rootfs-$a.tar" "$src"
-        label_args=(); while IFS= read -r l; do label_args+=(--label "$l"); done < <(bench labels "$ID" --variant rootfs --stamp "$STAMP" | jq -r 'to_entries[] | "\(.key)=\(.value)"')
+        # Captured first: a failure inside `< <(...)` would publish without labels.
+        labels="$(bench labels "$ID" --variant rootfs --stamp "$STAMP" | jq -r 'to_entries[] | "\(.key)=\(.value)"')"
+        label_args=(); while IFS= read -r l; do label_args+=(--label "$l"); done <<<"$labels"
         drop=(); [ "$VIS" = private ] && drop=(--drop-label org.opencontainers.image.source)
         bench docker-layout "$WORK/rootfs-$a.tar" "$WORK/rootfs-$a" --platform "linux/$a" "${label_args[@]}" ${drop[@]+"${drop[@]}"} >/dev/null
         rm -f "$WORK/rootfs-$a.tar"

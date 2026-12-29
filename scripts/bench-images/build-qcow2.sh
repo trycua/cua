@@ -107,19 +107,24 @@ if want rootfs && [ ! -f "$BUILD/rootfs/layout/index.json" ]; then
     log "rootfs: tar-out | split into layers"
     rm -rf "$BUILD/rootfs"; mkdir -p "$BUILD/rootfs"
     groups=() excludes=()
-    while IFS= read -r g; do groups+=(--group "$g"); done < <(bench get "$ID" build.rootfs_layers \
-        | python3 -c 'import json,sys; [print(k+"="+",".join(v)) for k,v in json.load(sys.stdin).items()]')
-    while IFS= read -r e; do excludes+=(--exclude "$e"); done < <(bench get "$ID" build.rootfs_excludes \
-        | python3 -c 'import json,sys; [print(e) for e in json.load(sys.stdin)]')
+    # Captured first: a failure inside `< <(...)` would publish the tree
+    # without its excludes.
+    layer_groups="$(bench get "$ID" build \
+        | python3 -c 'import json,sys; [print(k+"="+",".join(v)) for k,v in json.load(sys.stdin).get("rootfs_layers",{}).items()]')"
+    layer_excludes="$(bench get "$ID" build \
+        | python3 -c 'import json,sys; [print(e) for e in json.load(sys.stdin).get("rootfs_excludes",[])]')"
+    while IFS= read -r g; do [ -z "$g" ] || groups+=(--group "$g"); done <<<"$layer_groups"
+    while IFS= read -r e; do [ -z "$e" ] || excludes+=(--exclude "$e"); done <<<"$layer_excludes"
     # tar-out streams into a fifo that split-tar reads, so the whole tree
     # never lands on disk uncompressed.
-    guestfs bash -euo pipefail -c "
+    # shellcheck disable=SC2016  # expanded by the container's shell
+    guestfs bash -euo pipefail -c '
         mkfifo /tmp/rootfs.tar
-        python3 /repo/scripts/bench-images/bench.py split-tar /tmp/rootfs.tar /work/rootfs/layers ${groups[*]} ${excludes[*]} >/work/rootfs/layers.json &
-        split=\$!
+        python3 /repo/scripts/bench-images/bench.py split-tar /tmp/rootfs.tar /work/rootfs/layers "$@" >/work/rootfs/layers.json &
+        split=$!
         guestfish --ro -a /work/base-fixed.qcow2 -i tar-out / /tmp/rootfs.tar numericowner:true xattrs:true
-        wait \$split
-    "
+        wait "$split"
+    ' split-rootfs ${groups[@]+"${groups[@]}"} ${excludes[@]+"${excludes[@]}"}
     # The base image: the upstream tree only (no config beyond the arch);
     # container/Dockerfile adds the init, users' env and labels.
     printf '{"config":{"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]}}' >"$BUILD/rootfs/config.json"

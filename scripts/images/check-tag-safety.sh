@@ -115,7 +115,16 @@ remote_digest() {
         echo "cannot look up $ref: $out" >&2; return 2
     fi
     if out="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' 2>&1)"; then
-        echo "$out" | sed -n 's/.*"digest":"\(sha256:[0-9a-f]*\)".*/\1/p' | head -1; return 0
+        # The top-level digest only (an index lists its children's too). Output
+        # without one says nothing about the tag, so it is an error, not "absent".
+        python3 -c '
+import json, re, sys
+text = sys.stdin.read()
+digest = json.JSONDecoder().raw_decode(text[text.index("{"):])[0]["digest"]
+if not re.fullmatch("sha256:[0-9a-f]{64}", digest):
+    raise ValueError(digest)
+print(digest)' <<<"$out" 2>/dev/null && return 0
+        echo "cannot read the digest of $ref: $out" >&2; return 2
     fi
     if ref_is_missing "$ref" "$out"; then return 0; fi
     echo "cannot look up $ref: $out" >&2; return 2

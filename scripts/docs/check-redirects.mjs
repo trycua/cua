@@ -42,6 +42,10 @@ if (!baseArg) {
 const base = new URL(baseArg.replace(/\/+$/, '') + '/');
 const csvPath = resolve(csvArg ?? resolve(here, '../../docs/redirects-ia-2026-10.csv'));
 const concurrency = Number(flags.concurrency ?? 8);
+if (!Number.isInteger(concurrency) || concurrency < 1) {
+  console.error(`--concurrency must be a whole number of at least 1, not ${flags.concurrency}`);
+  process.exit(2);
+}
 const canonicalOrigin = flags['canonical-origin']?.replace(/\/+$/, '');
 
 const rows = readFileSync(csvPath, 'utf8')
@@ -53,6 +57,11 @@ const rows = readFileSync(csvPath, 'utf8')
     const [old, next] = line.split(',');
     return { old, next };
   });
+
+if (rows.length === 0) {
+  console.error(`${csvPath} lists no redirects`);
+  process.exit(1);
+}
 
 const pathOf = (p) => p.replace(/#.*$/, '').replace(/(.)\/+$/, '$1');
 const urlFor = (p) => new URL(p.replace(/^\/+/, ''), base).href;

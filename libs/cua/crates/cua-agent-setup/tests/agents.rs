@@ -734,6 +734,37 @@ fn stale_spaces_python_mcp_entries_are_removed_and_others_kept() {
     assert!(again.iter().all(|o| o.item != "cua-spaces"));
 }
 
+#[test]
+fn an_entry_the_user_put_in_place_of_cuas_is_backed_up_and_restored() {
+    let t = T::new();
+    let s = t.setup();
+    let cursor = ids(&["cursor"]);
+    let file = t.write(".cursor/mcp.json", OTHER_SERVER);
+    let first = one(s.configure_mcp(&cursor, &server()).unwrap())
+        .backup
+        .unwrap();
+
+    let mine =
+        r#"{"mcpServers":{"cua":{"command":"python","args":["my_cua.py"],"env":{"K":"v"}}}}"#;
+    t.write(".cursor/mcp.json", mine);
+    let o = one(s.configure_mcp(&cursor, &server()).unwrap());
+    assert_eq!(o.change, Change::Updated);
+    let second = o.backup.expect("a backup that holds the user's entry");
+    assert_eq!(t.read(&second), mine);
+    assert_eq!(t.read(&first), OTHER_SERVER, "the first backup stays");
+
+    // Applying again does not forget it.
+    s.configure_mcp(&cursor, &McpServer::new("/new/cua"))
+        .unwrap();
+    let o = one(s.remove(&cursor, Parts::ALL).unwrap());
+    assert_eq!(o.detail, "restored the previous entry");
+    let v: Value = serde_json::from_str(&t.read(&file)).unwrap();
+    assert_eq!(
+        v["mcpServers"]["cua"],
+        json!({"command": "python", "args": ["my_cua.py"], "env": {"K": "v"}})
+    );
+}
+
 /// The backup the state file records for `file`.
 fn recorded_backup(t: &T, s: &AgentSetup, file: &Path) -> Option<PathBuf> {
     let state: Value = serde_json::from_str(&t.read(s.state_path())).unwrap();

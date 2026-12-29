@@ -1,11 +1,13 @@
 """Gemini Agent implementation using Google's Gemini API with Computer Use capabilities."""
 
+import json
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from . import register_agent
 from .base import AgentResult, BaseAgent, FailureMode
+from .computer_agent import DONE
 
 if TYPE_CHECKING:
     from ..computers import DesktopSession
@@ -416,6 +418,8 @@ class GeminiAgent(BaseAgent):
         # Agent loop
         step = 0
         task_completed = False
+        answer = ""
+        history: List[str] = []
 
         try:
             while step < self.max_steps and not task_completed:
@@ -475,7 +479,7 @@ class GeminiAgent(BaseAgent):
                         print(f"[Model]: {part.text}", flush=True)
                         model_parts.append(part)
                         # Check if model indicates task completion
-                        if "DONE" in part.text:
+                        if DONE.search(part.text):
                             print(f"\n[Task completed] Model indicated completion at step {step}")
                             task_completed = True
                     if hasattr(part, "function_call") and part.function_call:
@@ -485,6 +489,10 @@ class GeminiAgent(BaseAgent):
                         }
                         function_calls.append(fc)
                         model_parts.append(part)
+
+                answer = (
+                    "\n".join(p.text for p in model_parts if getattr(p, "text", None)) or answer
+                )
 
                 # Add model response to conversation
                 if model_parts:
@@ -511,6 +519,8 @@ class GeminiAgent(BaseAgent):
                                 )
                             )
                             break
+
+                        history.append(json.dumps({**func_args, "type": func_name}, default=str))
 
                         # Execute action
                         action = await self._map_function_call_to_action(
@@ -640,3 +650,7 @@ class GeminiAgent(BaseAgent):
                 total_output_tokens=total_usage["completion_tokens"],
                 failure_mode=FailureMode.UNKNOWN,
             )
+        finally:
+            # What answer-graded benchmarks read (web judges, infeasible tasks).
+            session.final_answer = answer
+            session.action_history = history

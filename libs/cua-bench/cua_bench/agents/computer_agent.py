@@ -17,7 +17,7 @@ from .base import AgentResult, BaseAgent, FailureMode
 if TYPE_CHECKING:
     from ..computers import DesktopSession
 
-_DONE = re.compile(r"\bDONE\b")
+DONE = re.compile(r"\bDONE\b")
 
 #: cua-agent's model loops do not agree on what a scroll means. These send a
 #: positive ``scroll_y`` for up; every other loop sends a positive one for down.
@@ -246,7 +246,7 @@ class ComputerAgentBase(BaseAgent):
                     if item.get("type") == "message":
                         text = _message_text(item)
                         answer = text or answer
-                        finished = finished or bool(_DONE.search(text))
+                        finished = finished or bool(DONE.search(text))
                     elif item.get("type") == "computer_call":
                         history.append(json.dumps(item.get("action"), default=str))
                 # A closing assistant message is how cua-agent ends a run.

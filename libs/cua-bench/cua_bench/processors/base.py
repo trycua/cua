@@ -129,7 +129,7 @@ class BaseProcessor(ABC):
         return pairs
 
     def save_jsonl(self, rows: List[Dict[str, Any]], save_dir: Path, dataset_name: str) -> Path:
-        """Save dataset rows as JSONL file.
+        """Save dataset rows as JSONL file. Images are written as their file paths.
 
         Args:
             rows: List of dataset row dictionaries
@@ -141,11 +141,18 @@ class BaseProcessor(ABC):
         """
         import json
 
+        from PIL import Image
+
+        def image_path(value: Any) -> str:
+            if isinstance(value, Image.Image) and getattr(value, "filename", ""):
+                return str(value.filename)
+            raise TypeError(f"cannot write a {type(value).__name__} as JSON")
+
         save_dir.mkdir(parents=True, exist_ok=True)
         out_path = save_dir / f"{dataset_name}.jsonl"
         with out_path.open("w", encoding="utf-8") as f:
             for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                f.write(json.dumps(r, ensure_ascii=False, default=image_path) + "\n")
         return out_path
 
     def save_to_disk(self, rows: List[Dict[str, Any]], save_dir: Path, dataset_name: str) -> Path:

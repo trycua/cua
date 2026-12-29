@@ -35,6 +35,10 @@ pub(super) struct OutputRect {
 }
 
 impl OutputRect {
+    fn logical_size(&self) -> Option<(u32, u32)> {
+        (self.width > 0 && self.height > 0).then_some((self.width as u32, self.height as u32))
+    }
+
     pub(super) fn oriented_mode(&self) -> (u32, u32) {
         let mode = (
             self.mode_width.max(0) as u32,
@@ -276,6 +280,35 @@ impl Globals for Report {
 client_state!(Report);
 track_outputs!(Report, outputs);
 
+/// Legacy window clicks aim at the first output, even when the desktop spans
+/// several outputs. Use its logical position and size together. Without
+/// xdg-output the only available extent is the oriented current mode at (0, 0).
+#[cfg(feature = "portal-input")]
+pub(super) fn first_output_centre(connection: Connection) -> anyhow::Result<(i32, i32)> {
+    let mut client = Client::open(connection, Report::default(), None)?;
+    let qh = client.qh();
+    let logical = client.state.outputs.ask_logical(&qh).is_some();
+    client.roundtrip(None)?;
+    let Some(output) = client.state.outputs.all.first() else {
+        return Ok((0, 0));
+    };
+    let rect = &output.rect;
+    let (width, height) = if logical {
+        rect.logical_size()
+            .context("first output has no logical size")?
+    } else {
+        rect.oriented_mode()
+    };
+    Ok((
+        rect.x
+            .checked_add_unsigned(width / 2)
+            .context("output centre x overflow")?,
+        rect.y
+            .checked_add_unsigned(height / 2)
+            .context("output centre y overflow")?,
+    ))
+}
+
 /// Whether a global is one of KWin's output globals. Matched by prefix because
 /// the names change between releases: 6.8 replaced `kde_output_device_v2` with
 /// `kde_output_device_registry_v2`, and an exact match then looks like another
@@ -295,25 +328,22 @@ fn frame_of(compositor: Compositor, outputs: &[OutputRect]) -> anyhow::Result<De
     );
     let frame_outputs = outputs
         .iter()
-        .map(|output| {
-            let (width, height) = (u32::try_from(output.width), u32::try_from(output.height));
-            match (width, height) {
-                (Ok(width), Ok(height)) if width > 0 && height > 0 => Ok(FrameOutput {
-                    name: output.name.clone(),
-                    scale: output_scale(output),
-                    x: output.x,
-                    y: output.y,
-                    width,
-                    height,
-                }),
-                _ => anyhow::bail!(
-                    "{} output {:?} has no logical size: {}x{}",
-                    compositor.name(),
-                    output.name,
-                    output.width,
-                    output.height
-                ),
-            }
+        .map(|output| match output.logical_size() {
+            Some((width, height)) => Ok(FrameOutput {
+                name: output.name.clone(),
+                scale: output_scale(output),
+                x: output.x,
+                y: output.y,
+                width,
+                height,
+            }),
+            None => anyhow::bail!(
+                "{} output {:?} has no logical size: {}x{}",
+                compositor.name(),
+                output.name,
+                output.width,
+                output.height
+            ),
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     compositor.backend().desktop_frame(frame_outputs)
@@ -520,7 +550,7 @@ fn query_on(
         if outputs.is_empty()
             || outputs
                 .iter()
-                .any(|o| o.name.is_empty() || o.width <= 0 || o.height <= 0)
+                .any(|o| o.name.is_empty() || o.logical_size().is_none())
         {
             // Older compositors need not publish the names required to bind
             // screencopy to an exact output. Keep their previous fallback.
@@ -897,10 +927,14 @@ mod tests {
         script: Script,
         named: bool,
     ) -> anyhow::Result<Option<(Compositor, Vec<OutputRect>)>> {
+        with_compositor(script, |connection| query_on(connection, named))
+    }
+
+    fn with_compositor<T>(script: Script, run: impl FnOnce(Connection) -> T) -> T {
         let (client, server) = UnixStream::pair().unwrap();
         let compositor = std::thread::spawn(move || serve(server, script));
         let connection = Connection::from_backend(Backend::connect(client).unwrap());
-        let result = query_on(connection, named);
+        let result = run(connection);
         compositor.join().unwrap();
         result
     }
@@ -911,6 +945,43 @@ mod tests {
         "wl_output",
         "zxdg_output_manager_v1",
     ];
+
+    #[cfg(feature = "portal-input")]
+    #[test]
+    fn window_click_centre_uses_the_first_logical_output_and_its_signed_origin() {
+        let mut script = Script {
+            globals: KWIN_GLOBALS.to_vec(),
+            modes: vec![("eDP-1", 3840, 2160), ("DP-1", 1280, 720)],
+            logical: vec![(-1920, -120, 1920, 1080), (0, 0, 1280, 720)],
+            ..Script::default()
+        };
+        assert_eq!(
+            with_compositor(script.clone(), first_output_centre).unwrap(),
+            (-960, 420)
+        );
+        // Never mix a logical position with a physical mode.
+        script.logical[0].2 = 0;
+        assert!(with_compositor(script, first_output_centre).is_err());
+    }
+
+    #[cfg(feature = "portal-input")]
+    #[test]
+    fn window_click_centre_falls_back_to_the_current_mode_without_xdg_output() {
+        let mut script = Script {
+            globals: vec!["wl_output"],
+            modes: vec![("DP-1", 1366, 768)],
+            ..Script::default()
+        };
+        assert_eq!(
+            with_compositor(script.clone(), first_output_centre).unwrap(),
+            (683, 384)
+        );
+        script.modes.clear();
+        assert_eq!(
+            with_compositor(script, first_output_centre).unwrap(),
+            (0, 0)
+        );
+    }
 
     #[test]
     fn query_reads_every_output_of_kwin() {

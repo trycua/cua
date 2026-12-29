@@ -3,27 +3,14 @@
 
 //! Pointer and keyboard calls that go out through libei.
 
-use super::connection::{Client, State};
 use super::gate::{expect_presses, passed};
 use super::libei;
+use super::logical_layout::first_output_centre;
 use super::pointer::{record_synth_cursor, wheel, PointerButton};
 use super::text_keys::{chord, key_to_evdev, Modifier};
 use crate::input::Request;
 use wayland_client::protocol::wl_pointer::Axis;
 use wayland_client::Connection;
-
-/// Query one `wl_output`'s pixel dimensions via a short Wayland roundtrip,
-/// independent of the virtual-pointer protocol. Only used by the libei click to
-/// resolve its `(0, 0)` centre default; it is not the desktop layout, so it
-/// must not bound coordinates. Falls back to `(1, 1)` when no output reports a mode.
-fn output_dimensions() -> anyhow::Result<(u32, u32)> {
-    let mut client = Client::open(Connection::connect_to_env()?, State::default(), None)?;
-    client.roundtrips(4, None)?;
-    let State {
-        output_w, output_h, ..
-    } = client.state;
-    Ok((output_w.max(1), output_h.max(1)))
-}
 
 pub(super) fn libei_click(
     req: Request<'_>,
@@ -32,7 +19,9 @@ pub(super) fn libei_click(
     count: u32,
     button: u8,
 ) -> anyhow::Result<()> {
-    libei_click_with(req, x, y, count, button, output_dimensions)
+    libei_click_with(req, x, y, count, button, || {
+        first_output_centre(Connection::connect_to_env()?)
+    })
 }
 
 fn libei_click_with(
@@ -41,14 +30,9 @@ fn libei_click_with(
     y: i32,
     count: u32,
     button: u8,
-    dimensions: impl FnOnce() -> anyhow::Result<(u32, u32)>,
+    centre: impl FnOnce() -> anyhow::Result<(i32, i32)>,
 ) -> anyhow::Result<()> {
-    let (px, py) = if (x, y) == (0, 0) {
-        let (w, h) = dimensions()?;
-        ((w / 2) as i32, (h / 2) as i32)
-    } else {
-        (x, y)
-    };
+    let (px, py) = if (x, y) == (0, 0) { centre()? } else { (x, y) };
     libei_click_point(req, px, py, count, button)
 }
 
@@ -206,11 +190,20 @@ mod tests {
 
         #[test]
         fn click_at_origin_means_output_centre_not_literal_origin() {
+            use crate::wayland::pointer::tests::vptr_output_mode_tests::{serve, OutputSpec};
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            let output = OutputSpec {
+                name: "DP-1",
+                transform: 1,
+                modes: vec![(1, 2160, 3840), (0, 640, 480)],
+            };
+            let compositor = std::thread::spawn(move || serve(server, vec![output], vec![]));
             let (result, events) = record(|| {
                 libei_click_with(crate::input::Request::default(), 0, 0, 1, 1, || {
-                    Ok((3840, 2160))
+                    first_output_centre(Connection::from_socket(client)?)
                 })
             });
+            compositor.join().unwrap();
             result.unwrap();
             assert!(!events.contains(&motion(0.0, 0.0)));
             assert_eq!(events.first(), Some(&motion(1920.0, 1080.0)));
@@ -231,6 +224,17 @@ mod tests {
             result.unwrap();
             assert_eq!(events[0], motion(0.0, 0.0));
             assert_eq!(events[1], motion(0.0, 0.0));
+        }
+
+        #[test]
+        fn an_unaddressable_centre_is_refused_before_any_button_event() {
+            let (result, events) = record(|| {
+                libei_click_with(crate::input::Request::default(), 0, 0, 1, 1, || {
+                    Ok((-960, 420))
+                })
+            });
+            assert!(result.unwrap_err().to_string().contains("(-960, 420)"));
+            assert!(events.is_empty());
         }
 
         #[test]

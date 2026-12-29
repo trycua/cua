@@ -10,19 +10,26 @@ use super::wire::*;
 use crate::model::SpaceOs;
 use serde::{Deserialize, Serialize};
 
+/// A wire time or length (milliseconds, unsigned) for the page's signed
+/// arithmetic. One too large stays the largest, never a past time or a short
+/// length.
+pub(super) fn millis(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
 /// A live grant: not revoked, not expired, uses left.
 pub fn live_grant(g: &KvGrant, now: i64) -> bool {
-    !g.revoked && now < g.not_after_ms as i64 && g.uses_left != Some(0)
+    !g.revoked && now < millis(g.not_after_ms) && g.uses_left != Some(0)
 }
 
 /// A live rule.
 pub fn live_rule(r: &KvRule, now: i64) -> bool {
-    r.enabled && now < r.not_after_ms as i64
+    r.enabled && now < millis(r.not_after_ms)
 }
 
 /// A delivery not yet wiped (one without expiry stays until wiped).
 pub fn live_delivery(d: &KvDelivery, now: i64) -> bool {
-    !d.wiped && (d.expires_ms == KV_NO_EXPIRY || now < d.expires_ms as i64)
+    !d.wiped && (d.expires_ms == KV_NO_EXPIRY || now < millis(d.expires_ms))
 }
 
 /// How long a delivered copy stays: "wiped in 5 min", or "until you wipe
@@ -31,7 +38,10 @@ pub fn delivery_lifetime(expires_ms: u64, now: i64) -> String {
     if expires_ms == KV_NO_EXPIRY {
         "until you wipe it".into()
     } else {
-        format!("wiped in {}", duration(expires_ms as i64 - now))
+        format!(
+            "wiped in {}",
+            duration(millis(expires_ms).saturating_sub(now))
+        )
     }
 }
 
@@ -393,7 +403,7 @@ pub fn wants(p: &KvPending) -> String {
         return "Once".into();
     }
     match p.request.duration_secs {
-        Some(s) if s > 0 => duration(s as i64 * 1000),
+        Some(s) if s > 0 => duration(millis(s.saturating_mul(1000))),
         _ => "15 min".into(),
     }
 }
@@ -518,7 +528,7 @@ pub fn access_rows(o: &KeyvaultOverview, now: i64) -> Vec<AccessRow> {
             detail: format!(
                 "{} \u{b7} {}",
                 names(&g.items),
-                duration(g.not_after_ms as i64 - now)
+                duration(millis(g.not_after_ms).saturating_sub(now))
             ),
             action_label: "Revoke".into(),
             command: KvCommand::RevokeGrant { id: g.id.clone() },
@@ -1055,5 +1065,76 @@ mod host_words_tests {
             assert!(!text.contains("keychain"), "{text}");
             assert!(!text.contains("Mac login"), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod huge_number_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn asking_for(secs: u64) -> KvPending {
+        serde_json::from_value(json!({
+            "id": "r1",
+            "caller": {
+                "pid": 1,
+                "uid": 501,
+                "signing": {"kind": "unsigned"},
+                "first_party": false,
+                "os_verified": false,
+            },
+            "caller_fp": "fp",
+            "caller_display": "agent",
+            "request": {
+                "selectors": [],
+                "targets": ["dev-1"],
+                "actions": ["read"],
+                "duration_secs": secs,
+            },
+            "items": [],
+            "created_ms": 0,
+        }))
+        .unwrap()
+    }
+
+    /// The caller chooses the number: one whose milliseconds do not fit must
+    /// not read as a short time on the sheet that approves it.
+    #[test]
+    fn a_huge_request_never_reads_as_a_short_one() {
+        assert_eq!(wants(&asking_for(900)), "15 min");
+        // 2^64 / 1000, rounded up: 384 ms once wrapped.
+        for secs in [18_446_744_073_709_552, i64::MAX as u64, u64::MAX] {
+            let shown = wants(&asking_for(secs));
+            let days: u64 = shown.strip_suffix(" days").unwrap().parse().unwrap();
+            assert!(days > 1_000_000, "{secs}: {shown}");
+        }
+    }
+
+    #[test]
+    fn access_that_ends_beyond_the_clock_is_live() {
+        let ends = i64::MAX as u64 + 1;
+        let delivery = KvDelivery {
+            import_id: "imp".into(),
+            target: "dev-1".into(),
+            provider_id: "chrome".into(),
+            items: vec![],
+            caller_fp: "fp".into(),
+            delivered_ms: 0,
+            expires_ms: ends,
+            wiped: false,
+        };
+        assert!(live_delivery(&delivery, 1_000));
+        assert!(delivery_lifetime(ends, 1_000).ends_with(" days"));
+        let grant: KvGrant = serde_json::from_value(json!({
+            "id": "g",
+            "caller_fp": "fp",
+            "caller_display": "agent",
+            "items": [],
+            "targets": [],
+            "created_ms": 0,
+            "not_after_ms": ends,
+        }))
+        .unwrap();
+        assert!(live_grant(&grant, 1_000));
     }
 }

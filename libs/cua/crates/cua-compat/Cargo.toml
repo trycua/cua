@@ -127,3 +127,7 @@ required-features = ["testing"]
 [[test]]
 name = "modal_reap"
 required-features = ["testing"]
+
+[[test]]
+name = "isolation"
+required-features = ["testing"]

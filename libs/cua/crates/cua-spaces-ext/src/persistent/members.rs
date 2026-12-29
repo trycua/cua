@@ -24,7 +24,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{AgentRecord, AgentSpec, MAX_SESSIONS, Persistent, locked_json};
+use super::{AgentRecord, AgentSpec, MAX_SESSIONS, Persistent};
 use crate::DriveResult as _;
 use crate::thread::claims::{ClaimEntries, Holder};
 use crate::thread::policy::{self, Right, Rights};
@@ -484,9 +484,7 @@ impl Persistent {
                 let mut spec = spec;
                 if let Ok(other) = self.get(&wanted) {
                     if self.space_is_gone(&other.space) {
-                        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-                            all.retain(|a| a.name != other.name)
-                        })?;
+                        self.forget_record(&other)?;
                     } else {
                         spec.name = self.free_key(&wanted)?;
                     }
@@ -763,7 +761,7 @@ impl Persistent {
                     let store = me.thread_store(&rec.space);
                     match tokio::time::timeout(
                         super::DISPATCH_BUDGET,
-                        me.dispatch_member(&rec, &store),
+                        Box::pin(me.dispatch_member(&rec, &store)),
                     )
                     .await
                     {
@@ -777,8 +775,11 @@ impl Persistent {
         }
         let results = futures_util::future::join_all(members.iter().map(|rec| async move {
             let store = self.thread_store(&rec.space);
-            let r = tokio::time::timeout(super::DISPATCH_BUDGET, self.dispatch_member(rec, &store))
-                .await;
+            let r = tokio::time::timeout(
+                super::DISPATCH_BUDGET,
+                Box::pin(self.dispatch_member(rec, &store)),
+            )
+            .await;
             (rec.name.as_str(), r)
         }))
         .await;
@@ -885,7 +886,7 @@ impl Persistent {
                     i += 1;
                     continue;
                 }
-                match self.deliver(&free[i], store, &task, "thread").await? {
+                match Box::pin(self.deliver(&free[i], store, &task, "thread")).await? {
                     Delivered::Yes(_) => {
                         free.remove(i);
                         out.push(task.seq);
@@ -1028,6 +1029,11 @@ impl Persistent {
                 Ok(Delivered::Yes(d))
             }
             Err(Error::Agent(m)) if m.contains("middle of a turn") => {
+                store.release(task.seq, vec![update(TaskState::Queued, String::new())])?;
+                Ok(Delivered::Busy)
+            }
+            // Paused while it was starting: the task waits for the resume.
+            Err(_) if self.get(&rec.name).is_ok_and(|r| r.paused) => {
                 store.release(task.seq, vec![update(TaskState::Queued, String::new())])?;
                 Ok(Delivered::Busy)
             }
@@ -1252,7 +1258,8 @@ impl Persistent {
 
     /// Records in the thread, authored by `caller`, a message already
     /// delivered to `name`'s running turn (queued behind it): the running
-    /// task keeps its place, so this is only a message the thread shows.
+    /// task keeps its place, so this is only a message the thread shows. The
+    /// `task` right is checked before the delivery, not here.
     /// None when it looks like a secret (never written).
     pub fn record_sent(&self, caller: &Caller, name: &str, text: &str) -> Result<Option<u64>> {
         let rec = self.get(name)?;
@@ -1529,7 +1536,7 @@ impl Persistent {
             .get(&e.seq)
             .cloned()
             .ok_or_else(|| Error::invalid("the task vanished"))?;
-        match self.deliver(&target, &store, &task, "routine").await? {
+        match Box::pin(self.deliver(&target, &store, &task, "routine")).await? {
             Delivered::Yes(d) => Ok(Ok(d)),
             Delivered::Busy | Delivered::Taken => {
                 store.release(

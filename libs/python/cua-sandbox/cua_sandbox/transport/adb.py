@@ -6,6 +6,7 @@ screen size via `adb shell wm size`.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -15,7 +16,11 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
+from cua_sandbox.transport._adb import AdbForwards
 from cua_sandbox.transport.base import Transport
+
+#: Seconds starting the adb server may take.
+_START_SERVER_TIMEOUT = 30
 
 
 class ADBTransport(Transport):
@@ -25,6 +30,7 @@ class ADBTransport(Transport):
         self._serial = serial
         self._sdk_root = sdk_root
         self._adb: Optional[str] = None
+        self._forwards = AdbForwards(self._adb_cmd)
 
     def _find_adb(self) -> str:
         if self._sdk_root:
@@ -39,7 +45,13 @@ class ADBTransport(Transport):
     async def connect(self) -> None:
         self._adb = self._find_adb()
         env = self._env()
-        result = subprocess.run([self._adb, "start-server"], capture_output=True, env=env)
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [self._adb, "start-server"],
+            capture_output=True,
+            env=env,
+            timeout=_START_SERVER_TIMEOUT,
+        )
         if result.returncode != 0:
             err = (
                 result.stderr.decode(errors="replace").strip()
@@ -49,7 +61,7 @@ class ADBTransport(Transport):
             raise RuntimeError(f"adb start-server failed (exit {result.returncode}): {err}")
 
     async def disconnect(self) -> None:
-        pass
+        await self._forwards.close_all()
 
     def _env(self) -> dict:
         env = os.environ.copy()
@@ -68,13 +80,7 @@ class ADBTransport(Transport):
 
     async def _adb_cmd_async(self, *args: str, timeout: float = 15) -> subprocess.CompletedProcess:
         """Run _adb_cmd in a thread executor so the event loop stays responsive."""
-        import asyncio
-        import functools
-
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None, functools.partial(self._adb_cmd, *args, timeout=timeout)
-        )
+        return await asyncio.to_thread(self._adb_cmd, *args, timeout=timeout)
 
     async def send(self, action: str, **params: Any) -> Any:
         if action in ("shell", "execute", "run_command"):
@@ -87,7 +93,7 @@ class ADBTransport(Transport):
                 "returncode": result.returncode,
             }
         if action == "multitouch_gesture":
-            return self._multitouch_gesture(**params)
+            return await asyncio.to_thread(self._multitouch_gesture, **params)
         raise ValueError(f"Unknown action: {action}")
 
     def _multitouch_gesture(
@@ -173,6 +179,7 @@ class ADBTransport(Transport):
         result = self._adb_cmd("shell", " && ".join(cmds), timeout=60)
         return {
             "stdout": result.stdout.decode(errors="replace"),
+            "stderr": result.stderr.decode(errors="replace"),
             "returncode": result.returncode,
         }
 
@@ -219,19 +226,8 @@ class ADBTransport(Transport):
         - ``str`` → ``adb forward tcp:0 localabstract:<sandbox_port>``
           (e.g. ``"chrome_devtools_remote"`` for Chrome DevTools)
         """
-        from cua_sandbox.interfaces.tunnel import TunnelInfo
-
-        target = (
-            f"localabstract:{sandbox_port}"
-            if isinstance(sandbox_port, str)
-            else f"tcp:{sandbox_port}"
-        )
-        result = await self._adb_cmd_async("forward", "tcp:0", target)
-        if result.returncode != 0:
-            raise RuntimeError(f"adb forward failed: {result.stderr.decode(errors='replace')}")
-        host_port = int(result.stdout.decode().strip())
-        return TunnelInfo(host="localhost", port=host_port, sandbox_port=sandbox_port)
+        return await self._forwards.open(sandbox_port)
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
         """Remove the adb forward rule for *info.sandbox_port*."""
-        await self._adb_cmd_async("forward", "--remove", f"tcp:{info.port}")
+        await self._forwards.close(info)

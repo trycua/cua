@@ -28,6 +28,7 @@ use cua_teleport_bundle::Platform;
 use crate::cookies::chrome_now_utc;
 use crate::host::HostEffects;
 use crate::ledger::{ImportRecord, ItemRef, LoginRowRef};
+use crate::rows::Merger;
 use crate::{Result, TeleportError};
 
 /// The columns this module fills when the table has them.
@@ -125,14 +126,7 @@ pub fn install_logins_with(
         .copied()
         .filter(|c| present.contains(*c))
         .collect();
-    let placeholders: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
-    let sql = format!(
-        "INSERT OR REPLACE INTO logins ({}) VALUES ({})",
-        cols.join(", "),
-        placeholders.join(", ")
-    );
-    let mut stmt = conn
-        .prepare(&sql)
+    let mut merger = Merger::new(&conn, "logins", cols.clone(), &LoginRowRef::COLUMNS)
         .map_err(|e| TeleportError::Provider(format!("preparing login insert failed: {e}")))?;
     let now = chrome_now_utc();
     let mut rows = Vec::with_capacity(items.len());
@@ -156,16 +150,20 @@ pub fn install_logins_with(
                 other => unreachable!("column {other} was filtered out of KNOWN_COLUMNS above"),
             })
             .collect();
-        stmt.execute(rusqlite::params_from_iter(args))
+        let merged = merger
+            .merge(args)
             .map_err(|e| TeleportError::Provider(format!("writing a saved login failed: {e}")))?;
+        let Some(merged) = merged else { continue };
         rows.push(ItemRef::Login(LoginRowRef {
             db: db.clone(),
             origin_url: item.origin.clone(),
             username_value: item.username.clone(),
             signon_realm: item.signon_realm.clone(),
+            key: merged.key,
+            prior: merged.prior,
         }));
     }
-    drop(stmt);
+    drop(merger);
     record.merging(rows)?;
     conn.commit()
         .map_err(|e| TeleportError::Provider(format!("saving the logins failed: {e}")))?;

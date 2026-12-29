@@ -7,6 +7,7 @@
 pub mod agent_runs;
 pub mod diagnose;
 pub mod driver;
+mod listeners;
 pub mod share_slots;
 pub mod spawn;
 pub mod spawn_tools;

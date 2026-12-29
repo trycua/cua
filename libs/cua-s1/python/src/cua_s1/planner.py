@@ -283,7 +283,7 @@ def run_form(
             continue
 
         try:
-            current = current_snapshot.element_for(decision.element)
+            current = current_snapshot.element_for(decision.element, snapshot)
             if decision.action == "check":
                 if _normalized_role(current.role) not in {"checkbox", "axcheckbox"}:
                     raise DriverError(
@@ -303,7 +303,7 @@ def run_form(
                     if log:
                         log(entry)
                     continue
-            token = current_snapshot.token_for(decision.element)
+            token = current_snapshot.token_for(decision.element, snapshot)
             if decision.action == "fill":
                 assert decision.entity_index is not None
                 mutation = driver.set_value(
@@ -324,7 +324,7 @@ def run_form(
             entry["post_snapshot_id"] = mutation.observation.snapshot_id
             current_snapshot = mutation.observation
             if decision.action == "check":
-                post_element = current_snapshot.element_for(decision.element)
+                post_element = current_snapshot.element_for(decision.element, snapshot)
                 if post_element.checked is not True:
                     raise DriverError(
                         "checkbox_postcondition_failed",

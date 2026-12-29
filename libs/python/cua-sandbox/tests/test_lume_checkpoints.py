@@ -282,3 +282,29 @@ async def test_checkpoint_reads_created_at_or_falls_back(monkeypatch, ckpt_respo
         created_at=expected,
         metadata={"source": "src"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(401, json={"error": "unauthorized"}),
+        httpx.Response(500, text="oops"),
+        httpx.Response(200, text="<html>"),
+        httpx.Response(200, json={"error": "busy"}),
+    ],
+    ids=["unauthorized", "server-error", "not-json", "no-list"],
+)
+async def test_an_error_of_the_server_is_not_an_empty_list(monkeypatch, answer):
+    _patch_httpx(monkeypatch, lambda request: answer)
+    with pytest.raises(RuntimeError, match="Lume"):
+        await LumeRuntime().list_checkpoints()
+
+
+@pytest.mark.asyncio
+async def test_without_a_lume_server_there_are_no_vms(monkeypatch):
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    _patch_httpx(monkeypatch, refuse)
+    assert await LumeRuntime().list() == []

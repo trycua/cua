@@ -183,6 +183,8 @@ struct Opts {
     tcp_ports: Option<(u16, u16)>,
     /// Per-share connection cap and byte rate of TCP shares (defaults when unset).
     tcp_caps: Option<(u32, u64)>,
+    /// The token claim that names the account (default: `sub`).
+    account_claim: Option<&'static str>,
 }
 
 impl Default for Opts {
@@ -196,6 +198,7 @@ impl Default for Opts {
             public_url: None,
             tcp_ports: None,
             tcp_caps: None,
+            account_claim: None,
         }
     }
 }
@@ -225,11 +228,12 @@ impl Env {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let public = o.public_url.map_or_else(|| base.clone(), str::to_owned);
+        let mut oidc = OidcConfig::new(idp.base.clone());
+        if let Some(claim) = o.account_claim {
+            oidc.account_claim = claim.into();
+        }
         let relay = Relay::new(RelayConfig {
-            oidc: Some(Arc::new(OidcValidator::with_jwks(
-                OidcConfig::new(idp.base.clone()),
-                idp.issuer.jwks(),
-            ))),
+            oidc: Some(Arc::new(OidcValidator::with_jwks(oidc, idp.issuer.jwks()))),
             device_enrollment: false,
             state_file: Some(state.path().join("machines.json")),
             host_domain: o.host_mode.then(|| DOMAIN.to_owned()),
@@ -1914,4 +1918,29 @@ fn handshake(host: &str, port: u16) -> Vec<u8> {
     vi(body.len() as u32, &mut out);
     out.extend(body);
     out
+}
+
+/// The owner of a computer is an account, which need not be the token's
+/// `sub` (`CUA_RELAY_ACCOUNT_CLAIM`).
+#[tokio::test]
+async fn an_owner_named_by_another_claim_opens_a_tcp_share() {
+    let env = Env::start(Opts {
+        web: false,
+        tcp_ports: Some((0, 0)),
+        account_claim: Some("email"),
+        ..Opts::default()
+    })
+    .await;
+    let url = format!("{}/v1/machines/{}/tcp-shares", env.base, env.machine);
+    for (user, status) in [("bob", StatusCode::FORBIDDEN), ("ada", StatusCode::CREATED)] {
+        let r = env
+            .http
+            .post(&url)
+            .bearer_auth(env.token(user))
+            .json(&json!({"token": TOKEN, "target_port": 25565}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), status, "{user}");
+    }
 }

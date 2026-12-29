@@ -767,6 +767,38 @@ fn canonical_of(
     })
 }
 
+/// Where two shapes ([`canonical_of`]) differ, as names only (`arch`,
+/// `env.API_KEY`): the values hold a Space's credentials and stay out of logs.
+fn differing(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    fn walk(at: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
+        if a == b {
+            return;
+        }
+        let (Value::Object(x), Value::Object(y)) = (a, b) else {
+            out.push(at.to_string());
+            return;
+        };
+        let names: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+        for k in names {
+            let at = if at.is_empty() {
+                k.clone()
+            } else {
+                format!("{at}.{k}")
+            };
+            walk(
+                &at,
+                x.get(k).unwrap_or(&Value::Null),
+                y.get(k).unwrap_or(&Value::Null),
+                out,
+            );
+        }
+    }
+    let mut out = Vec::new();
+    walk("", a, b, &mut out);
+    out
+}
+
 /// Whether the member is ready by every check `want` waits for: a probe on
 /// a port is covered by one on the same port that is at least as strict (an
 /// HTTP check also means the port accepts connections).
@@ -1299,7 +1331,10 @@ impl WarmPool {
                 "warm-pools: a warm Space does not serve this create"
             );
             if a != b {
-                tracing::debug!(member = %a, want = %b, "warm-pools: the shapes differ");
+                tracing::debug!(
+                    fields = differing(&a, &b).join(", "),
+                    "warm-pools: the shapes differ"
+                );
             }
         }
     }
@@ -4149,6 +4184,41 @@ mod tests {
                 Some(vec!["claude-code".into(), "openai-codex".into()]),
             )
             .unwrap()
+    }
+
+    /// Why a warm Space did not fit goes to the log without the values of the
+    /// environment, which hold credentials.
+    #[tokio::test]
+    async fn a_miss_is_explained_without_the_values_of_the_environment() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        keep_warm_space(&f, &spec("one", "t").env("OLD_KEY", "member-value")).await;
+        let want = template_of(&spec("two", "t").env("API_KEY", "wanted-value"));
+        let log = Log::default();
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || to.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            f.pool.explain_miss("own", &want, BackendKind::Container);
+        });
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("the shapes differ"), "{text}");
+        for value in ["member-value", "wanted-value"] {
+            assert!(!text.contains(value), "{value} is in the log: {text}");
+        }
+        assert!(text.contains("env.API_KEY, env.OLD_KEY"), "{text}");
     }
 
     /// Waits until shape `key` holds `n` ready members.

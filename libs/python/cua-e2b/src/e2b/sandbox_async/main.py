@@ -7,6 +7,7 @@ import concurrent.futures
 import functools
 import json
 import logging
+import posixpath
 import re
 import secrets
 import shlex
@@ -534,7 +535,13 @@ class AsyncSandbox(SandboxApi):
             if mcp is not None:
                 await sb._start_mcp_gateway(mcp)
         except BaseException:
-            await sb.kill()
+            try:
+                await sb.kill()
+            except Exception as e:  # noqa: BLE001 - keep the first error
+                # `logger` is the caller's here.
+                logging.getLogger("e2b").warning(
+                    "could not delete %s after a failed create: %s", sb.sandbox_id, e
+                )
             raise
         return sb
 
@@ -604,7 +611,13 @@ class AsyncSandbox(SandboxApi):
         except Exception as e:  # noqa: BLE001
             if self._paused:
                 raise map_error(e)
-            # already running
+            # Only an error about a sandbox that runs already is none. `_paused` is
+            # what this handle last saw: it may have been paused, or ended, since.
+            state = await _state_of(self.sandbox_id)
+            if state is None:
+                raise _not_found(self.sandbox_id) from e
+            if state != "running":
+                raise map_error(e)
         self._paused = False
         if timeout is not None:
             await self._set_lifetime(timeout)
@@ -843,15 +856,15 @@ class AsyncSandbox(SandboxApi):
             )
             sb._allow_internet = self._allow_internet
             sb._egress = self._egress
-            get_backend().annotate(
-                sb.sandbox_id,
-                template=self._template,
-                started_at=datetime.now(timezone.utc).isoformat(),
-                metadata=dict(self._metadata),
-            )
-            if self._lifecycle.get("mode") == "filesystem":
-                get_backend().annotate(sb.sandbox_id, resume="cold")
             try:
+                get_backend().annotate(
+                    sb.sandbox_id,
+                    template=self._template,
+                    started_at=datetime.now(timezone.utc).isoformat(),
+                    metadata=dict(self._metadata),
+                )
+                if self._lifecycle.get("mode") == "filesystem":
+                    get_backend().annotate(sb.sandbox_id, resume="cold")
                 await sb._set_lifetime(timeout if timeout is not None else DEFAULT_SANDBOX_TIMEOUT)
             except BaseException:
                 await sb.kill()
@@ -1039,9 +1052,16 @@ class AsyncSandbox(SandboxApi):
             )
         for path, vol in mounts.items():
             name = getattr(vol, "name", vol)
-            src, dest = mount_source(name), shlex.quote(str(path))
+            target = posixpath.normpath(str(path))
+            src, dest = shlex.quote(mount_source(name)), shlex.quote(target)
+            parent = shlex.quote(posixpath.dirname(target) or ".")
+            # With a directory at `dest`, ln would put the link inside it and succeed,
+            # and what is written to `dest` would not be in the volume. An empty
+            # directory makes way; rmdir refuses one with files.
             await self.commands.run(
-                f"mkdir -p {shlex.quote(src)} $(dirname {dest}) && ln -sfn {shlex.quote(src)} {dest}",
+                f"mkdir -p {src} {parent} && "
+                f"{{ [ -L {dest} ] || [ ! -d {dest} ] || rmdir {dest}; }} && "
+                f"ln -sfn {src} {dest}",
                 user="root",
                 timeout=60,
             )

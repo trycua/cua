@@ -479,6 +479,8 @@ POST /lume/vms/:name/stop
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `storage` | `string` |  | VM storage location. |
+| `force` | `boolean` | `false` | Power off the VM immediately instead of attempting a graceful shutdown first. |
+| `timeout` | `number` | `10` | Seconds to wait for a graceful shutdown before forcing power off. |
 
 **Example request**
 
@@ -534,13 +536,21 @@ POST /lume/vms/:name/suspend
 | --- | --- | --- | --- | --- |
 | `name` | path | `string` | required | Name of the VM to suspend. |
 
+**Request body**
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `storage` | `string` |  | VM storage location. |
+
 **Example request**
 
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/vms/my-vm/suspend" \
-  -H "Authorization: Bearer $LUME_API_TOKEN"
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
 ```
   </Tab>
   <Tab value="Python">
@@ -549,7 +559,10 @@ import os
 import requests
 
 headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
-response = requests.post("http://localhost:7777/lume/vms/my-vm/suspend", headers=headers)
+data = {
+}
+
+response = requests.post("http://localhost:7777/lume/vms/my-vm/suspend", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -557,7 +570,9 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/my-vm/suspend`, {
   method: "POST",
-  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
+  body: JSON.stringify({
+  }),
 });
 const data = await response.json();
 ```

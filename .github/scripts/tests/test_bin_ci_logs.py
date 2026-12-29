@@ -74,6 +74,14 @@ def test_quick_signoff_allows_the_build_tier_left_to_ci(monkeypatch):
     assert any("1 build check(s) left to CI" in part for part in posted[0])
 
 
+def _patch_git(monkeypatch, ci, head):
+    def fake_git(*args):
+        return head if args[0] == "rev-parse" else ""
+
+    monkeypatch.setattr(ci, "git", fake_git)
+    monkeypatch.setattr(ci, "git_checked", fake_git)
+
+
 def test_standalone_signoff_reuses_only_a_matching_unfiltered_run(tmp_path, monkeypatch):
     ci = load_bin_ci()
     monkeypatch.chdir(tmp_path)
@@ -81,7 +89,7 @@ def test_standalone_signoff_reuses_only_a_matching_unfiltered_run(tmp_path, monk
     monkeypatch.setattr(ci, "state_dir", lambda: tmp_path)
     monkeypatch.setattr(ci, "pnpm_pin_problems", lambda: [])
     monkeypatch.setattr(ci, "find_base", lambda ref: ("base", "main"))
-    monkeypatch.setattr(ci, "git", lambda *args: "a" * 40 if args[0] == "rev-parse" else "")
+    _patch_git(monkeypatch, ci, "a" * 40)
     monkeypatch.setattr(ci, "changed_files", lambda base: ["a.rs"])
     monkeypatch.setattr(ci, "Context", lambda args: SimpleNamespace(args=args, notes=[]))
     plans = []
@@ -99,7 +107,7 @@ def test_standalone_signoff_reuses_only_a_matching_unfiltered_run(tmp_path, monk
         ci.save_state(results, "quick", 1, base=base)
         assert ci.main(["--signoff"]) == 0
     ci.save_state(results, "quick", 1, base="base")
-    monkeypatch.setattr(ci, "git", lambda *args: "b" * 40 if args[0] == "rev-parse" else "")
+    _patch_git(monkeypatch, ci, "b" * 40)
     assert ci.main(["--signoff"]) == 0  # newer commit
     ci.save_state(results, "quick", 1, base="base")
     monkeypatch.setattr(ci, "worktree_clean", lambda: False)
@@ -127,7 +135,7 @@ def test_quick_marks_build_tier_checks_as_profile_skips_and_keeps_them_out_of_sk
     build = ci.Check("sdk-bindings", "t", "true", tier="build")
     quick = ci.Check("spdx", "t", "true")
     monkeypatch.setattr(ci, "state_dir", lambda: Path(os.environ["TMPDIR_FOR_TEST"]))
-    monkeypatch.setattr(ci, "git", lambda *a: "a" * 40 if a[0] == "rev-parse" else "")
+    _patch_git(monkeypatch, ci, "a" * 40)
     # Mirror build_plan's --quick handling through the real function on a two-check plan.
     class Args:
         quick, only = True, None
@@ -144,4 +152,5 @@ def test_quick_marks_build_tier_checks_as_profile_skips_and_keeps_them_out_of_sk
     with tempfile.TemporaryDirectory() as d:
         os.environ["TMPDIR_FOR_TEST"] = d
         state = ci.save_state(results, "quick", 1.0)
+    assert state["head"] == "a" * 40 and state["clean"] is True
     assert state["skipped"] == [] and state["deferred"] == ["sdk-bindings"]

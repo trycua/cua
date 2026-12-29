@@ -261,6 +261,11 @@ struct Submit {
     services: Vec<String>,
 }
 
+/// A run id for a submit that names none.
+pub(crate) fn new_run_id() -> String {
+    format!("r-{:08x}", rand::random::<u32>())
+}
+
 fn invalid(m: impl Into<String>) -> CoordError {
     CoordError::Invalid(m.into())
 }
@@ -629,7 +634,7 @@ pub async fn handle(
                 .run
                 .clone()
                 .filter(|r| !r.trim().is_empty())
-                .unwrap_or_else(|| format!("r-{:08x}", rand::random::<u32>()));
+                .unwrap_or_else(new_run_id);
             if run.len() > 100 || run.contains(char::is_whitespace) {
                 return Err(invalid("a run id is up to 100 characters, no spaces"));
             }

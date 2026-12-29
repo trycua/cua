@@ -56,7 +56,9 @@ def overall(lanes: dict[str, dict[str, Any]]) -> str:
         return "missing"
     if "regressed" in statuses:
         return "regressed"
-    if "fail" in statuses:
+    # The docs gate trusts "pass", so a status this ledger does not know (a
+    # missing or new word) counts as a failure. A non-strict "warn" passes.
+    if any(status not in ("pass", "warn") for status in statuses):
         return "fail"
     return "pass"
 

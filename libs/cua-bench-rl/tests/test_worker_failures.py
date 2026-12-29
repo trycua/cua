@@ -119,6 +119,27 @@ class TestServerGrader:
         worker_server._release_env("all")
         await asyncio.sleep(0)
 
+    def test_a_released_env_id_never_reaches_a_later_env(self, monkeypatch, tmp_path, server_token):
+        """A client that lost its env must not act on, grade or close another one."""
+        monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+        (tmp_path / "main.py").touch()
+        envs = [FakeEnv(1.0), FakeEnv(1.0)]
+        made = iter(envs)
+        monkeypatch.setattr(worker_server, "make", lambda path, split: next(made))
+        with make_client() as client:
+            stale, current = (
+                client.post("/reset", json={"env_path": str(tmp_path)}).json()["env_id"]
+                for _ in range(2)
+            )
+            body = {"env_id": stale, "action": {"type": "DoneAction"}}
+            assert client.post("/step", json=body).status_code == 404
+            assert client.get("/screenshot", params={"env_id": stale}).status_code == 404
+            client.post("/shutdown", json={"env_id": stale})
+            assert client.get("/health").json()["active_envs"] == 1
+            assert not envs[1].closed
+            answer = client.post("/step", json={**body, "env_id": current}).json()
+            assert answer["reward"] == 1.0
+
 
 def answer(status=200, **body):
     response = requests.Response()
@@ -284,6 +305,36 @@ class TestClientRequests:
         text, action = worker().check_and_fix_action("hotkey(ctrl,1)")
         assert text == "hotkey(ctrl,1)"
         assert action.keys == ["ctrl", "1"]
+
+
+class TestModelOutput:
+    """The action that reaches the env is the one the model wrote."""
+
+    @pytest.mark.parametrize(
+        "output,sent",
+        [
+            ("type(hello (world))", {"text": "hello (world)"}),
+            ("type(a, b)", {"text": "a, b"}),
+            ("type(123)", {"text": "123"}),
+            ("type(line 1\nline 2)", {"text": "line 1\nline 2"}),
+            ("key(1)", {"key": "1"}),
+            ("click(500,500) (the button)", {"x": 50, "y": 50}),
+            ("hotkey()", {"seconds": 1.0}),
+            ("type()", {"seconds": 1.0}),
+        ],
+    )
+    def test_action(self, worker, output, sent):
+        client = worker(reset_answer(), step_answer())
+        client.reset()
+        client.img_w = client.img_h = 100
+        client.step(f"<|action_start|>{output}<|action_end|>")
+        action = client.post.call_args.kwargs["json"]["action"]
+        assert {key: action.get(key) for key in sent} == sent
+
+    def test_multi_line_thought_is_kept(self, worker):
+        client = worker()
+        response = f"{client.think_start_token}one\ntwo{client.think_end_token}{CLICK}"
+        assert "one\ntwo" in client.parse_response(response)[0]
 
 
 class TestHistory:

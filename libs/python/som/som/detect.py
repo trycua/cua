@@ -26,7 +26,7 @@ from .models import (
     TextElement,
     UIElement,
 )
-from .ocr import OCRProcessor
+from .ocr import OCRProcessor, load_reader
 from .visualization import BoxAnnotator
 
 logger = logging.getLogger(__name__)
@@ -36,8 +36,6 @@ def process_text_box(box, image):
     """Process a single text box with OCR."""
     try:
         from typing import Any, List, Sequence, Tuple
-
-        import easyocr
 
         x1 = int(min(point[0] for point in box))
         y1 = int(min(point[1] for point in box))
@@ -53,7 +51,7 @@ def process_text_box(box, image):
 
         region = image[y1:y2, x1:x2]
         if region.size > 0:
-            reader = easyocr.Reader(["en"])
+            reader = load_reader()
             results = reader.readtext(region)
             if results and len(results) > 0:
                 # EasyOCR returns a list of tuples (bbox, text, confidence)
@@ -75,15 +73,17 @@ def check_ocr_box(image_path: Union[str, Path]) -> Tuple[List[str], List[List[fl
         image_path = Path(image_path)
 
     # OpenCV decodes images of up to 2**30 pixels; Pillow refuses such a small file
-    # that takes gigabytes of memory when it only reads the header.
+    # that takes gigabytes of memory when it only reads the header. OpenCV also reads
+    # formats that Pillow does not know, so a file without a checked size is refused.
     try:
         with Image.open(image_path):
             pass
     except Image.DecompressionBombError as e:
         logger.error(f"Refusing to decode {image_path}: {e}")
         return [], []
-    except OSError:
-        pass  # Missing, or a format that only OpenCV reads
+    except OSError as e:
+        logger.error(f"Failed to read image: {image_path}: {e}")
+        return [], []
 
     # Read image into memory
     image_cv = cv2.imread(str(image_path))

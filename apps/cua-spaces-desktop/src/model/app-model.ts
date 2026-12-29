@@ -276,6 +276,7 @@ export class AppModel {
       },
       signedIn: (who) => this.signedIn(who),
       failed: (end) => this.signInFailed(end),
+      signedOut: () => (this.identity === null || this.signingOut) && this.signInPhase() !== "Starting" && this.signInPhase() !== "Waiting",
     });
     this.identity = d.account?.identity() ?? null;
     this.host.identity = this.identity;
@@ -650,6 +651,10 @@ export class AppModel {
         this.checklistReadAgents = true;
         void this.agents.persistent.load();
       }
+      // The previews of Spaces that are gone (deleted from another computer,
+      // no longer shared) go too, once the list is whole: a computer that
+      // did not answer has not lost its Spaces.
+      if (!list.incomplete && !list.stale && !list.notice) this.thumbnails.retain(new Set(this.spaces.map((s) => s.id)));
       // A preview for every running Space from the daemon's cache (it
       // survives restarts), before one is opened.
       void this.thumbnails.warm(this.streamableSpaceIds);
@@ -1150,6 +1155,8 @@ export class AppModel {
     this.changed("machines");
   }
 
+  private signingOut = false;
+
   /** The sign-in's phase (`Idle`, `Starting`, `Waiting`, `Failed`). */
   signInPhase(): string {
     return this.signIn.tag;
@@ -1186,12 +1193,23 @@ export class AppModel {
 
   /** Signs out. Throws when the session could not be removed: it is still stored, so the app still shows it. */
   async signOut(): Promise<void> {
-    await this.account?.signOut();
+    // A sign-in still open in the browser is over, whatever comes of the rest.
+    const signedInSince = this.signIns.signOut();
+    this.signInUrl = null;
+    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    this.signingOut = true;
+    try {
+      await this.account?.signOut();
+    } finally {
+      this.signingOut = false;
+    }
+    // Signed in again while it signed out.
+    if (signedInSince()) return;
     this.setIdentity(null);
     // Signed out: relay sharing stops (the setup stays to resume).
     await this.host.reconcileAccount();
     await this.devices.refresh();
-    this.setSignIn(new this.native.AppSignInPhase.Idle());
+    this.changed("session");
     this.changed("machines");
   }
 }

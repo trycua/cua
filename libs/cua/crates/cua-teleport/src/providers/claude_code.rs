@@ -135,18 +135,16 @@ fn credentials_fallback_path(home: &Path) -> PathBuf {
 }
 
 /// Read the OAuth blob from the macOS login Keychain, returning `None` on any
-/// failure (non-macOS, item absent, or a denied Keychain prompt). The `-w` flag
+/// failure (non-macOS, item absent, or a Keychain prompt that is denied or left
+/// unanswered). The `-w` flag
 /// prints only the secret to stdout; the trailing newline `security` appends is
 /// trimmed.
 fn read_keychain_credentials(host: &dyn HostEffects) -> Option<Vec<u8>> {
     let output = host
         .run(
-            &HostCommand::new(EffectKind::KeychainRead, "security").args([
-                "find-generic-password",
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-w",
-            ]),
+            &HostCommand::new(EffectKind::KeychainRead, "security")
+                .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"])
+                .timeout(crate::keychain::KEYCHAIN_PROMPT_BUDGET),
         )
         .ok()?;
     if !output.success {
@@ -506,7 +504,10 @@ mod tests {
         let host = FakeHost::new().with_responder(|_| Ok(HostOutput::ok("{\"k\":1}\n")));
         let bytes = read_claude_credentials_inner(&host, true, None).unwrap();
         assert_eq!(bytes, br#"{"k":1}"#);
-        assert_eq!(host.calls_of(EffectKind::KeychainRead).len(), 1);
+        let calls = host.calls_of(EffectKind::KeychainRead);
+        assert_eq!(calls.len(), 1);
+        // An unattended export does not wait for ever on the prompt.
+        assert!(calls[0].timeout.is_some());
     }
 
     #[test]

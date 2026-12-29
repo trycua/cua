@@ -315,6 +315,16 @@ impl Modal {
 
     /// Deletes every file of a volume.
     pub async fn vol_purge(&self, caller: &Caller, v: &VolumeRec) {
+        // Older records may share one folder: it is not this volume's alone.
+        let shared = self.db.read(|d| {
+            d.volumes
+                .values()
+                .any(|x| x.id != v.id && x.store == v.store)
+        });
+        if shared {
+            tracing::warn!("compat: volume {} shares its folder; its files stay", v.id);
+            return;
+        }
         let mut stack = vec![String::new()];
         while let Some(d) = stack.pop() {
             let key = Self::vol_key(v, &d);
@@ -430,8 +440,12 @@ impl Modal {
     /// The final push of an owner's mounts (its sandbox or container ended).
     pub async fn volsync_stop(&self, owner: &str) {
         let sync = self.live.volsyncs.lock().await.remove(owner);
-        if let Some(s) = sync {
-            s.stop().await;
+        if let Some(s) = sync
+            && tokio::time::timeout(crate::modal::sandbox::FINAL_PUSH, s.stop())
+                .await
+                .is_err()
+        {
+            tracing::warn!("compat: the last volume changes of {owner} were not saved in time");
         }
     }
 

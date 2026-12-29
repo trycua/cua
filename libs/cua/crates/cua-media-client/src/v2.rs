@@ -19,8 +19,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use cua_media_protocol::v2::{
-    decode_server_text, encode_client_text, AudioConfig, ClientMessage, ErrorCode, FrameAck, Hello,
-    ServerMessage, SessionOpened, Stats, WIRE_VERSION,
+    decode_server_text, encode_client_text, AudioConfig, AudioTrackStateKind, ClientMessage,
+    ErrorCode, FrameAck, Hello, ServerMessage, SessionOpened, Stats, WIRE_VERSION,
 };
 use cua_media_protocol::{
     InteractiveInputBatch, InteractiveInputEvent, StreamPreferences, SurfaceGeometry,
@@ -28,7 +28,7 @@ use cua_media_protocol::{
     MAX_INTERACTIVE_INPUT_EVENTS,
 };
 use cua_media_transport::audio::{
-    decode_audio_packet, is_audio_packet, sequence_after, AudioPacketHeader,
+    decode_audio_packet, is_audio_packet, sequence_after, track_restarted, AudioPacketHeader,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,10 +76,7 @@ impl std::fmt::Display for MediaClientError {
 
 impl std::error::Error for MediaClientError {}
 
-/// Most audio tracks one session has: the desktop mix, one per app that
-/// plays sound, and the microphone. Each holds decoder state, and the ids are
-/// the server's to choose.
-pub const MAX_AUDIO_TRACKS: usize = 256;
+pub use cua_media_transport::audio::MAX_AUDIO_TRACKS;
 
 /// Whether `id` may be configured: a track that exists always may.
 pub(crate) fn check_track_limit<T>(tracks: &HashMap<u16, T>, id: u16) -> Result<(), String> {
@@ -95,6 +92,7 @@ pub(crate) fn check_track_limit<T>(tracks: &HashMap<u16, T>, id: u16) -> Result<
 struct TrackState {
     config: AudioConfig,
     last_sequence: Option<u32>,
+    last_pts_us: u64,
 }
 
 #[derive(Debug)]
@@ -203,9 +201,16 @@ impl MediaClient {
                     TrackState {
                         config: config.clone(),
                         last_sequence: None,
+                        last_pts_us: 0,
                     },
                 );
                 Ok(MediaEvent::AudioConfigured(config))
+            }
+            ServerMessage::AudioTrackState(track) => {
+                if track.state == AudioTrackStateKind::Ended {
+                    self.tracks.remove(&track.track_id);
+                }
+                Ok(MediaEvent::Message(ServerMessage::AudioTrackState(track)))
             }
             ServerMessage::Lifecycle { event, .. } => {
                 match &event {
@@ -256,12 +261,14 @@ impl MediaClient {
             if track.config.config_epoch != header.config_epoch {
                 return Ok(None);
             }
-            let lost = match track.last_sequence {
+            let restarted = track_restarted(header.discontinuity, header.pts_us, track.last_pts_us);
+            let lost = match track.last_sequence.filter(|_| !restarted) {
                 Some(previous) if !sequence_after(header.sequence, previous) => return Ok(None),
                 Some(previous) => header.sequence.wrapping_sub(previous).wrapping_sub(1),
                 None => 0,
             };
             track.last_sequence = Some(header.sequence);
+            track.last_pts_us = header.pts_us;
             return Ok(Some(MediaEvent::Audio {
                 header,
                 payload: payload.to_vec(),
@@ -538,6 +545,49 @@ mod tests {
         let added = (1..=1_000).filter(|id| add(*id).is_ok()).count();
         assert_eq!(added, 256);
         add(1).expect("a track that exists can change");
+        client
+            .apply(ServerMessage::AudioTrackState(
+                cua_media_protocol::v2::AudioTrackState {
+                    track_id: 1,
+                    state: AudioTrackStateKind::Ended,
+                    reason: None,
+                },
+            ))
+            .unwrap();
+        client
+            .apply(ServerMessage::AudioConfig(audio_config(1_000)))
+            .expect("a track that ended makes room for another");
+    }
+
+    #[test]
+    fn audio_resumes_after_the_track_restarts() {
+        let mut client = attached();
+        client
+            .apply(ServerMessage::AudioConfig(audio_config(1)))
+            .unwrap();
+        let mut packet = |discontinuity, sequence, pts_us| {
+            let packet = cua_media_transport::audio::encode_audio_packet(
+                &AudioPacketHeader {
+                    discontinuity,
+                    dtx: false,
+                    track_id: 1,
+                    sequence,
+                    pts_us,
+                    frame_samples: 960,
+                    config_epoch: 1,
+                },
+                &[1, 2, 3],
+            );
+            match client.apply_binary(&packet).unwrap() {
+                Some(MediaEvent::Audio { lost, .. }) => Some(lost),
+                _ => None,
+            }
+        };
+        assert_eq!(packet(false, 1_000, 1_000_000), Some(0));
+        assert_eq!(packet(true, 5, 2_000_000), Some(0));
+        assert_eq!(packet(false, 7, 2_040_000), Some(1));
+        // A reordered packet from before the restart stays dropped.
+        assert_eq!(packet(true, 4, 1_980_000), None);
     }
 
     #[test]

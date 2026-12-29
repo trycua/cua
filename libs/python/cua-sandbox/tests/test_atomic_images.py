@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -64,9 +65,26 @@ def test_an_interrupted_download_is_not_cached(tmp_path, monkeypatch):
         assert not dest.exists()
         raise urllib.error.ContentTooShortError("retrieval incomplete", None)
 
-    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    monkeypatch.setattr(windows_unattend, "_retrieve", retrieve)
     with pytest.raises(urllib.error.ContentTooShortError):
         windows_unattend.download_file("https://example.com/w.iso", dest, sha256="0" * 64)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_stalled_or_shortened_download_fails(tmp_path, monkeypatch):
+    class Response(io.BytesIO):
+        headers = {"Content-Length": "100"}
+
+    timeouts = []
+
+    def urlopen(url, data=None, timeout=None, **kwargs):
+        timeouts.append(timeout)
+        return Response(b"half")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(Exception, match="ended after 4 of 100 bytes"):
+        windows_unattend.download_file("https://example.com/w.iso", tmp_path / "w", sha256="0" * 64)
+    assert all(timeouts)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -77,7 +95,7 @@ def test_the_virtio_iso_is_checked_before_it_is_cached(tmp_path, monkeypatch, go
     (tmp_path / "virtio-win.iso").write_bytes(b"an older release")
     content = b"virtio" if good else b"other"
     monkeypatch.setattr(
-        urllib.request, "urlretrieve", lambda url, path: Path(path).write_bytes(content)
+        windows_unattend, "_retrieve", lambda url, path: Path(path).write_bytes(content)
     )
     if good:
         assert qemu_builder.download_virtio_iso(tmp_path).read_bytes() == b"virtio"
@@ -101,7 +119,7 @@ def test_download_file_verifies_existing_sha256_and_redownloads_atomically(tmp_p
         target.write_bytes(payload[0])
 
     payload = [good]
-    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    monkeypatch.setattr(windows_unattend, "_retrieve", retrieve)
     assert windows_unattend.download_file("https://example.com/a", dest, sha256=digest) == dest
     assert calls == []
 
@@ -143,7 +161,7 @@ def test_a_windows_iso_is_checked_before_it_is_used(tmp_path, monkeypatch, versi
         urls.append(url)
         Path(path).write_bytes(content[0])
 
-    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    monkeypatch.setattr(windows_unattend, "_retrieve", retrieve)
     with pytest.raises(RuntimeError, match="pinned release"):
         windows_unattend.download_windows_iso(version, tmp_path)
     assert list(tmp_path.iterdir()) == []
@@ -161,7 +179,7 @@ def test_a_windows_iso_is_checked_before_it_is_used(tmp_path, monkeypatch, versi
 
 
 def test_an_unpinned_windows_is_not_downloaded(tmp_path, monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlretrieve", lambda *a: pytest.fail("downloaded"))
+    monkeypatch.setattr(windows_unattend, "_retrieve", lambda *a: pytest.fail("downloaded"))
     with pytest.raises(ValueError, match="Cannot auto-download Windows 7"):
         windows_unattend.download_windows_iso("7", tmp_path)
     own = tmp_path / "own.iso"

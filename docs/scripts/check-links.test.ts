@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import * as path from 'node:path';
 import test from 'node:test';
 import { readFileFromPath } from 'next-validate-link';
-import { buildScannedUrls, checkLinks, pathToUrl } from './check-links';
+import { hygieneFailures } from './check-hygiene';
+import { buildScannedUrls, checkExternalUrl, checkLinks, pathToUrl } from './check-links';
 
 const fixtures = path.join(__dirname, 'fixtures/link-checks');
 const docs = path.resolve(__dirname, '..');
@@ -59,10 +62,7 @@ test('rejects obsolete, missing, and non-rendered fragments with source location
 
 test('maps docs paths consistently for absolute paths and nested index pages', () => {
   assert.equal(pathToUrl('content/docs/index.mdx'), '/');
-  assert.equal(
-    pathToUrl('content/docs/lume/reference/cli.mdx'),
-    '/lume/reference/cli'
-  );
+  assert.equal(pathToUrl('content/docs/lume/reference/cli.mdx'), '/lume/reference/cli');
   assert.equal(
     pathToUrl(path.join(docs, 'content/docs/reference/lume/index.mdx')),
     '/reference/lume'
@@ -83,4 +83,56 @@ test('preserves root-page fragments rather than replacing them with an unchecked
     results[0].errors.map(({ url, reason }) => [url, reason]),
     [['/#missing', 'invalid-fragment']]
   );
+});
+
+test('checks component links, link definitions and static files, not only inline links', async () => {
+  const headings = await readFixture('headings');
+  const scanned = await buildScannedUrls([headings]);
+  const source = {
+    path: path.join(fixtures, 'components.mdx'),
+    url: '/components',
+    content: [
+      '<Card title="Good" href="/headings#lume-set" />',
+      '<Card title="Gone" href="/missing-card" />',
+      '',
+      'See [the old page][old] and <a href="/headings#gone">this</a>.',
+      '',
+      '[old]: /missing-definition',
+      '',
+      '![Good](/img/cua-logo-accent.svg)',
+      '',
+      '![Gone](/img/missing.svg)',
+      '',
+      '<VideoDemo src="/videos/missing.mp4" poster="https://example.com/poster.jpg" />',
+    ].join('\n'),
+  };
+  const results = await checkLinks([source], scanned);
+  assert.deepEqual(results[0]?.errors.map(({ url, reason }) => [url, reason]).sort(), [
+    ['/headings#gone', 'invalid-fragment'],
+    ['/img/missing.svg', 'not-found'],
+    ['/missing-card', 'not-found'],
+    ['/missing-definition', 'not-found'],
+    ['/videos/missing.mp4', 'not-found'],
+  ]);
+});
+
+test('an external host that never answers fails instead of hanging the check', async () => {
+  const server = createServer(() => {});
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const result = await checkExternalUrl(new URL(`http://127.0.0.1:${port}/`), 100);
+    assert.equal(result.success, false);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('a shorter or labelled fence inside a code block does not hide a body H1', () => {
+  const page = ['````md', '```bash', 'echo hi', '````', '# Duplicate title'].join('\n');
+  assert.deepEqual(hygieneFailures('page.mdx', page), [
+    'page.mdx:5: body-level H1 duplicates the renderer-owned frontmatter title: # Duplicate title',
+  ]);
+  assert.deepEqual(hygieneFailures('page.mdx', '```bash\n# a comment\n```\nText'), []);
 });

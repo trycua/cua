@@ -63,6 +63,19 @@ fn sources(volume_id: &str) -> [String; 2] {
         format!("127.0.0.1:/{share}"),
     ]
 }
+
+/// Whether a drive's remote name is an export a Cua Volume mount names (see
+/// [`sources`]), and not another share served from this machine.
+fn is_our_export(remote: &str) -> bool {
+    let remote = remote.replace('/', "\\").to_ascii_lowercase();
+    ["\\\\127.0.0.1\\", "127.0.0.1:\\"]
+        .iter()
+        .find_map(|host| remote.strip_prefix(host))
+        .and_then(|share| share.strip_prefix(EXPORT_PREFIX))
+        .map(|id| id.trim_end_matches('\\'))
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// How long a fresh mount may take to answer its first listing.
 const FIRST_ANSWER: Duration = Duration::from_secs(10);
 
@@ -298,18 +311,7 @@ pub async fn mount(port: u16, path: &Path, volume_id: &str) -> Result<WinMount, 
         }
     };
     if let Some(link) = &link {
-        match std::fs::symlink_metadata(link) {
-            Ok(m) if m.file_type().is_symlink() => {
-                std::fs::remove_dir(link).map_err(|e| format!("{}: {e}", link.display()))?;
-            }
-            Ok(m) if m.is_dir() => {
-                // An empty folder gives way to the link; anything else stays.
-                std::fs::remove_dir(link)
-                    .map_err(|e| format!("{} is not an empty folder: {e}", link.display()))?;
-            }
-            Ok(_) => return Err(format!("{} exists and is a file", link.display())),
-            Err(_) => {}
-        }
+        clear_mount_point(link)?;
         if let Some(parent) = link.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
@@ -402,6 +404,23 @@ pub async fn mount(port: u16, path: &Path, volume_id: &str) -> Result<WinMount, 
     })
 }
 
+/// Makes room for the link at `link`: an earlier mount's link (to a drive) and
+/// an empty folder give way to it, anything else stays.
+fn clear_mount_point(link: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(link) {
+        Ok(m) if m.file_type().is_symlink() => {
+            if linked_drive(link).is_none() {
+                return Err(format!("{} is a link to another folder", link.display()));
+            }
+            std::fs::remove_dir(link).map_err(|e| format!("{}: {e}", link.display()))
+        }
+        Ok(m) if m.is_dir() => std::fs::remove_dir(link)
+            .map_err(|e| format!("{} is not an empty folder: {e}", link.display())),
+        Ok(_) => Err(format!("{} exists and is a file", link.display())),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Lists `root` until it answers (the redirector may need a moment after
 /// `mount.exe` returns), for at most [`FIRST_ANSWER`].
 async fn first_answer(root: &Path) -> Result<(), String> {
@@ -433,7 +452,7 @@ pub async fn unmount_path(path: &Path) {
     if let Some(d) = drive_of(path).or(link) {
         // Only the volume's own mount (served from loopback), never a drive
         // someone else mapped on that letter.
-        let ours = remote_name(d).is_some_and(|r| r.contains("127.0.0.1"));
+        let ours = remote_name(d).is_some_and(|r| is_our_export(&r));
         if ours && remote_drive(d).await {
             if link.is_some() {
                 let _ = std::fs::remove_dir(path);
@@ -470,6 +489,42 @@ fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_volumes_own_exports_are_ours() {
+        for source in sources("vol-TlC_5zz") {
+            assert!(is_our_export(&source), "{source}");
+            assert!(is_our_export(&source.to_uppercase()), "{source}");
+        }
+        assert!(is_our_export(
+            "\\\\127.0.0.1\\cua-volume-0123456789abcdef\\"
+        ));
+        for other in [
+            "\\\\127.0.0.1\\c$",
+            "\\\\127.0.0.1\\backup",
+            "\\\\127.0.0.1\\cua-volume-photos",
+            "\\\\nas\\cua-volume-0123456789abcdef",
+            "\\\\10.127.0.0.1\\cua-volume-0123456789abcdef",
+        ] {
+            assert!(!is_our_export(other), "{other}");
+        }
+    }
+
+    /// A person's own link at the mount path is refused, not deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_folder_is_not_cleared_for_the_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, link) = (dir.path().join("mine"), dir.path().join("Cua Volume"));
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let error = clear_mount_point(&link).unwrap_err();
+        assert!(error.contains("link to another folder"), "{error}");
+        assert_eq!(std::fs::read_link(&link).unwrap(), folder);
+        // An empty folder gives way.
+        clear_mount_point(&folder).unwrap();
+        assert!(!folder.exists());
+    }
 
     #[test]
     fn drive_paths() {

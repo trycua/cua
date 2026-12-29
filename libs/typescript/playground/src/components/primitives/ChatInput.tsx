@@ -7,6 +7,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import type { Computer, Model, ModelProvider, VM } from '../../types';
 import { isVM } from '../../types';
 import { parseHttpUrl } from '../../utils/endpointUrl';
+import { isSendKey } from '../../utils/keyboard';
 import { ComputerSelector } from './ComputerSelector';
 import { ModelSelector } from './ModelSelector';
 import { MobileInputBar } from './MobileInputBar';
@@ -151,9 +152,9 @@ export function ChatInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (isSendKey(e)) {
       e.preventDefault();
-      onSendMessage();
+      if (!sendDisabled) onSendMessage();
     }
   };
 

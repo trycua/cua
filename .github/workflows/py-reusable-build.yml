@@ -36,21 +36,28 @@ jobs:
           cache: true
 
       - name: Initialize PDM in package directory
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
         run: |
-          cd ${{ inputs.package_dir }}
+          cd "$INPUT_PACKAGE_DIR"
           if [ ! -f "pdm.lock" ]; then
             echo "No pdm.lock found, initializing PDM project..."
             pdm lock
           fi
 
       - name: Build package
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
+          INPUT_PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
-          cd ${{ inputs.package_dir }}
+          cd "$INPUT_PACKAGE_DIR"
           pdm build
-          echo "Successfully built ${{ inputs.package_name }}"
+          echo "Successfully built ${INPUT_PACKAGE_NAME}"
 
       - name: Verify build artifacts
+        env:
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
         run: |
-          cd ${{ inputs.package_dir }}
+          cd "$INPUT_PACKAGE_DIR"
           ls -la dist/
           echo "Build artifacts created successfully"

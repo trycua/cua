@@ -306,7 +306,10 @@ fn spawn_workload(w: &Workload) -> io::Result<u32> {
             if let Some(h) = &id.home {
                 cmd.env("HOME", h);
             }
-            let name = id.name.as_ref().and_then(|n| CString::new(n.as_str()).ok());
+            let name = id
+                .groups_of
+                .as_ref()
+                .and_then(|n| CString::new(n.as_str()).ok());
             unsafe {
                 cmd.pre_exec(move || drop_to(&id, name.as_ref()));
             }

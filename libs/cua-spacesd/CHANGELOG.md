@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.27.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.9...cua-spacesd-v0.27.10) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** end whole process groups and keep file work off the worker ([#11166](https://github.com/trycua/cua/issues/11166)) ([539913b](https://github.com/trycua/cua/commit/539913b1dcdb8558fbb2501a3843fea94bef7b20))
+
+## [0.27.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.8...cua-spacesd-v0.27.9) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep pool data, process ends and uploads safe under faults ([#11100](https://github.com/trycua/cua/issues/11100)) ([24bcc91](https://github.com/trycua/cua/commit/24bcc91a84cc2ee123a5997499f22f1cc6c96821))
+* **spacesd:** harden session teleport recovery, microphone and rate control ([#11109](https://github.com/trycua/cua/issues/11109)) ([b8484ec](https://github.com/trycua/cua/commit/b8484ecc6cf70c07a5ff49ccebf1c35bf4fa465d))
+
+## [0.27.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.7...cua-spacesd-v0.27.8) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-relay:** close gaps in team access, account deletion and device approval ([#11059](https://github.com/trycua/cua/issues/11059)) ([48362bd](https://github.com/trycua/cua/commit/48362bde847cbda60e2dec28379a1ad0ff0344e7))
+* **cua-spacesd:** keep shared files, held input and doctor cleanup safe ([#11065](https://github.com/trycua/cua/issues/11065)) ([42eea96](https://github.com/trycua/cua/commit/42eea96cfaa08e95b9cfe5dec32c65cbb6685e36))
+* **cua-spacesd:** save teleported logins in Firefox profiles with two keys ([#11064](https://github.com/trycua/cua/issues/11064)) ([7965dbc](https://github.com/trycua/cua/commit/7965dbc6a38017851ab5cc7d3a8825206322adb1))
+
+## [0.27.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.6...cua-spacesd-v0.27.7) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server,cua-spaces:** free ended teleport uploads at once and never hold up the Space list for team names ([#11045](https://github.com/trycua/cua/issues/11045)) ([33b721e](https://github.com/trycua/cua/commit/33b721e14291e00ce4483a14787371b797219205))
+* **cua-spacesd:** keep tunnels up when full, stop input after close, bound retries and queues ([#11047](https://github.com/trycua/cua/issues/11047)) ([de01f8b](https://github.com/trycua/cua/commit/de01f8bc25985be7a0f796931e421d4b3f0bbc42))
+
+## [0.27.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.5...cua-spacesd-v0.27.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd, cua-spaces:** free stopped ports for real and change the account in one paint ([#11034](https://github.com/trycua/cua/issues/11034)) ([4e9a2ce](https://github.com/trycua/cua/commit/4e9a2ce47d97bf7dfb8f42644040e54b7cfb6cc8))
+* **cua-spacesd:** close leaks, hangs and an origin gap in the daemon and desktop ([#11017](https://github.com/trycua/cua/issues/11017)) ([5fe8bbb](https://github.com/trycua/cua/commit/5fe8bbbbd7a4635dc29094b64e90cb34d4b5c319))
+* harden the microVM init, transcript renderer and spacesd doctor ([#11025](https://github.com/trycua/cua/issues/11025)) ([87e6cbc](https://github.com/trycua/cua/commit/87e6cbc5bcbc9409e2e623dca223a4473426facf))
+
 ## [0.27.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.4...cua-spacesd-v0.27.5) (2026-12-28)
 
 

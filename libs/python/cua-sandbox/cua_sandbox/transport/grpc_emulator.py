@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import platform
 import shutil
 import subprocess
@@ -31,6 +32,7 @@ from google.protobuf import empty_pb2  # noqa: F401 isort: skip
 
 # isort: split
 from cua_sandbox._emulator_discovery import find_endpoint
+from cua_sandbox.transport._adb import AdbForwards
 from cua_sandbox.transport._grpc_emulator import emulator_controller_pb2 as pb2
 from cua_sandbox.transport._grpc_emulator import (
     emulator_controller_pb2_grpc as pb2_grpc,
@@ -39,6 +41,9 @@ from cua_sandbox.transport.base import Transport
 
 if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
+
+
+logger = logging.getLogger(__name__)
 
 
 def _find_adb(sdk_root: Optional[str] = None) -> str:
@@ -52,6 +57,10 @@ def _find_adb(sdk_root: Optional[str] = None) -> str:
         return found
     raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
 
+
+#: Seconds an RPC to the emulator, or an ``adb forward``, may take.
+_RPC_TIMEOUT = 30.0
+_ADB_TIMEOUT = 15.0
 
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
 
@@ -123,6 +132,7 @@ class GRPCEmulatorTransport(Transport):
         self._adb: Optional[str] = None
         self._channel: Optional[grpc.Channel] = None
         self._stub: Optional[pb2_grpc.EmulatorControllerStub] = None
+        self._forwards = AdbForwards(self._adb_cmd)
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -168,13 +178,25 @@ class GRPCEmulatorTransport(Transport):
             self._channel.close()
             self._channel = None
             self._stub = None
+        await self._forwards.close_all()
+
+    def _adb_cmd(self, *args: str) -> subprocess.CompletedProcess:
+        assert self._adb is not None, "Transport not connected"
+        return subprocess.run(
+            [self._adb, "-s", self._serial, *args],
+            capture_output=True,
+            timeout=_ADB_TIMEOUT,
+            check=False,
+        )
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    async def _rpc(self, fn, *args, **kwargs):
-        """Run a synchronous gRPC call in the thread executor."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
+    async def _rpc(self, fn, request):
+        """Run a synchronous gRPC call in the thread executor.
+
+        Without a deadline a hung emulator would block the thread, and the caller, forever.
+        """
+        return await asyncio.to_thread(fn, request, timeout=_RPC_TIMEOUT)
 
     async def _send_touch(self, event: pb2.TouchEvent) -> None:
         await self._rpc(self._stub.sendTouch, event)
@@ -330,36 +352,7 @@ class GRPCEmulatorTransport(Transport):
         - ``str`` → ``adb forward tcp:0 localabstract:<sandbox_port>``
           (e.g. ``"chrome_devtools_remote"`` for Chrome DevTools)
         """
-        from cua_sandbox.interfaces.tunnel import TunnelInfo
-
-        target = (
-            f"localabstract:{sandbox_port}"
-            if isinstance(sandbox_port, str)
-            else f"tcp:{sandbox_port}"
-        )
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None,
-            functools.partial(
-                subprocess.run,
-                [self._adb, "-s", self._serial, "forward", "tcp:0", target],
-                capture_output=True,
-                check=False,
-            ),
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"adb forward failed: {result.stderr.decode(errors='replace')}")
-        host_port = int(result.stdout.decode().strip())
-        return TunnelInfo(host="localhost", port=host_port, sandbox_port=sandbox_port)
+        return await self._forwards.open(sandbox_port)
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
-            None,
-            functools.partial(
-                subprocess.run,
-                [self._adb, "-s", self._serial, "forward", "--remove", f"tcp:{info.port}"],
-                capture_output=True,
-                check=False,
-            ),
-        )
+        await self._forwards.close(info)

@@ -594,9 +594,7 @@ public struct NotchContentView: View {
                 .help(tile.label)
                 .accessibilityLabel(tile.label)
                     .dropDestination(for: URL.self) { urls, _ in
-                        guard tile.dropTarget else { return false }
-                        surface.drop(urls, on: tile.id)
-                        return true
+                        return surface.accept(urls, on: tile)
                     }
             }
         }

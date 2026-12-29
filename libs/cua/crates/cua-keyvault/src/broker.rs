@@ -17,6 +17,7 @@
 //! | list, describe, audit, grants, rules, pending, disable, revoke, deny, lock, delete, verify passphrase | first party |
 //! | init, import, approve, add rule, widen policy, enable, unlock (presence policy), interactive teleport | first party + user presence |
 
+use cua_home::site::host_in_site;
 use cua_telemetry::events::{KeyvaultAction, KeyvaultMethod};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -446,6 +447,22 @@ pub enum TargetEnd {
     Unreachable,
 }
 
+/// What the user chose for one delivery, beyond what it carries. The default
+/// is the strict choice, and the one a request that says nothing gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeliveryOptions {
+    /// Ask the Space to close a running instance of the app before importing.
+    pub close_running_app: bool,
+    /// The user saw that this Space cannot take a sealed delivery, so the Cua
+    /// relay could read it, and accepted that for this delivery alone.
+    /// Without it an unsealed delivery over the relay is refused
+    /// ([`Backend::deliver`]). Only a first-party request without a token may
+    /// set it, and it always asks for user presence: a grant or a rule never
+    /// carries it.
+    pub relay_plaintext_ack: bool,
+}
+
 /// Capture and delivery, supplied by the daemon (and by fakes in tests).
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync {
@@ -480,7 +497,9 @@ pub trait Backend: Send + Sync {
     /// Builds one bundle from the entries a codec made of same-provider
     /// records and imports it into `target`; the receiver wipes it on its
     /// own at `expires_ms`. `scope` is `tabs` or `full`. Must refuse when
-    /// the Space it reaches is not `target.id`.
+    /// the Space it reaches is not `target.id`, and must refuse to send over
+    /// the Cua relay what it could not seal to the Space: only the backend
+    /// sees the connection, so the broker cannot check this itself.
     async fn deliver(
         &self,
         target: &Target,
@@ -522,6 +541,40 @@ pub trait Backend: Send + Sync {
         let _ = launch;
         self.deliver_with_progress(target, provider_id, scope, entries, expires_ms, stage)
             .await
+    }
+    /// The delivery the broker makes: launching the app or not, with the
+    /// user's [`DeliveryOptions`]. An unsealed delivery over the relay may go
+    /// out only with [`DeliveryOptions::relay_plaintext_ack`]. The default is
+    /// for a backend without these options: it delivers as if none were set,
+    /// so it still refuses that delivery.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_with_options(
+        &self,
+        target: &Target,
+        provider_id: &str,
+        scope: &str,
+        entries: Vec<PayloadEntry>,
+        expires_ms: u64,
+        stage: StageSink,
+        launch: bool,
+        options: DeliveryOptions,
+    ) -> Result<DeliveryOutcome> {
+        let _ = options;
+        if launch {
+            self.deliver_launching(
+                target,
+                provider_id,
+                scope,
+                entries,
+                expires_ms,
+                stage,
+                launch,
+            )
+            .await
+        } else {
+            self.deliver_with_progress(target, provider_id, scope, entries, expires_ms, stage)
+                .await
+        }
     }
     /// Wipes an earlier import from the Space whose instance id is
     /// `target_id`, whatever it is called now; `NotFound` when that Space is
@@ -691,29 +744,7 @@ pub struct LoginOutcome {
     pub filled: LoginFilled,
 }
 
-/// `scheme://host[:port]` of an http(s) URL, lowercased, default port
-/// dropped; `None` otherwise, and for a URL with whitespace or control
-/// characters in its origin, which browsers do not agree on.
-pub fn origin_of(url: &str) -> Option<String> {
-    let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return None;
-    }
-    // A browser ends the host at a backslash too: in
-    // `https://evil.example\@github.com` it is `evil.example`.
-    let authority = rest.split(['/', '\\', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
-    if authority.is_empty() || authority.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
-    let authority = authority
-        .strip_suffix(default_port)
-        .unwrap_or(&authority)
-        .to_string();
-    Some(format!("{scheme}://{authority}"))
-}
+pub use cua_home::site::origin_of;
 
 /// The host of an origin (`https://a.b:8443` -> `a.b`).
 pub fn origin_host(origin: &str) -> String {
@@ -722,18 +753,6 @@ pub fn origin_host(origin: &str) -> String {
         return rest.split(']').next().unwrap_or_default().to_string();
     }
     authority.split(':').next().unwrap_or_default().to_string()
-}
-
-/// Whether `host` (or a site name) is `site` or a subdomain of it. A suffix
-/// many owners share (`com`, `github.io`) is only itself: a request for it
-/// must not cover everyone under it.
-fn host_in_site(host: &str, site: &str) -> bool {
-    let (h, s) = (
-        host.trim().to_ascii_lowercase(),
-        site.trim().to_ascii_lowercase(),
-    );
-    !s.is_empty()
-        && (h == s || !cua_home::site::is_public_suffix(&s) && h.ends_with(&format!(".{s}")))
 }
 
 /// A request for access, from any caller.
@@ -1023,6 +1042,15 @@ fn describe_carried(meta: &crate::model::Meta, carried: &[String]) -> String {
     format!(", again with what is already there: {}", labels.join(", "))
 }
 
+/// What a prompt adds when the user accepted an unsealed relay delivery.
+fn describe_relay(options: DeliveryOptions) -> &'static str {
+    if options.relay_plaintext_ack {
+        ", not sealed: the Cua relay could read it"
+    } else {
+        ""
+    }
+}
+
 /// A teleport request.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeleportRequest {
@@ -1261,8 +1289,13 @@ pub struct ImportReport {
     pub unchanged: usize,
 }
 
-/// The most items one [`Broker::list_items`] page returns.
+/// The most items one [`Broker::list_items`] page returns. A page of items
+/// with long names holds fewer, so that it fits [`MAX_LIST_BYTES`].
 pub const MAX_PAGE: usize = 1000;
+
+/// The most JSON one listing returns, leaving room in a frame
+/// ([`crate::ipc::MAX_FRAME`]) for what wraps it.
+const MAX_LIST_BYTES: usize = crate::ipc::MAX_FRAME / 4 * 3;
 
 /// One page of items.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1835,8 +1868,7 @@ impl Broker {
         if st.vault.is_some() {
             return Err(Error::Invalid("the Keyvault already exists".into()));
         }
-        let vault =
-            Vault::create(&self.cfg.dir, &refs)?.with_anchor(generation_anchor(&self.cfg))?;
+        let vault = Vault::create_anchored(&self.cfg.dir, &refs, generation_anchor(&self.cfg))?;
         st.vault = Some(vault);
         let mut e = ev("vault.create", caller, "ok");
         e.detail = format!("protectors={}", refs.len());
@@ -2178,12 +2210,17 @@ impl Broker {
             ))
         });
         let total = all.len();
-        let items = all
-            .into_iter()
-            .skip(offset)
-            .take(limit.clamp(1, MAX_PAGE))
-            .map(|i| if names { i.clone() } else { i.redacted() })
-            .collect();
+        let mut items: Vec<ItemMeta> = Vec::new();
+        let mut bytes = 0;
+        for i in all.into_iter().skip(offset).take(limit.clamp(1, MAX_PAGE)) {
+            let i = if names { i.clone() } else { i.redacted() };
+            bytes += serde_json::to_vec(&i)?.len() + 1;
+            // Never empty before the end: callers page by what they got.
+            if bytes > MAX_LIST_BYTES && !items.is_empty() {
+                break;
+            }
+            items.push(i);
+        }
         Ok(ItemPage {
             items,
             total,
@@ -2331,6 +2368,32 @@ impl Broker {
         launch: bool,
         stage: Option<StageSink>,
     ) -> Result<TeleportOutcome> {
+        self.import_and_teleport_with_options(
+            caller,
+            spec,
+            target,
+            save,
+            launch,
+            DeliveryOptions::default(),
+            stage,
+        )
+        .await
+    }
+
+    /// [`Self::import_and_teleport_launching`] with the user's
+    /// [`DeliveryOptions`]. The one presence prompt names an accepted
+    /// unsealed relay delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_and_teleport_with_options(
+        &self,
+        caller: &CallerIdentity,
+        spec: ImportSpec,
+        target: String,
+        save: bool,
+        launch: bool,
+        options: DeliveryOptions,
+        stage: Option<StageSink>,
+    ) -> Result<TeleportOutcome> {
         let tell = |s: TeleportStage| {
             if let Some(f) = &stage {
                 f(s);
@@ -2358,10 +2421,11 @@ impl Broker {
             (carried, again)
         };
         let reason = format!(
-            "Teleport {} to {} [{}]{again} ({})",
+            "Teleport {} to {} [{}]{again}{} ({})",
             describe_spec(&spec),
             target,
             short_id(&bound.id),
+            describe_relay(options),
             caller.display()
         );
         self.confirm(reason).await?;
@@ -2402,6 +2466,7 @@ impl Broker {
                 },
                 stage.clone(),
                 launch,
+                options,
             )
             .await;
         crate::telemetry::teleport(&self.telemetry, caller, &app, started, &result, n);
@@ -2608,7 +2673,8 @@ impl Broker {
     }
 
     /// Site icons for the list (first party; needs the browse window, since
-    /// the sites are names). `png` is base64.
+    /// the sites are names). `png` is base64. Icons past
+    /// [`MAX_LIST_BYTES`] are left out: the globe stands in for them.
     pub async fn list_favicons(&self, caller: &CallerIdentity) -> Result<Vec<SiteIcon>> {
         policy::require_first_party(caller, "listing site icons")?;
         let mut st = self.state.lock().await;
@@ -2617,14 +2683,20 @@ impl Broker {
         if !open {
             return Ok(Vec::new());
         }
-        Ok(meta
-            .favicons
-            .iter()
-            .map(|(site, png)| SiteIcon {
+        let mut bytes = 0;
+        let mut icons = Vec::new();
+        for (site, png) in &meta.favicons {
+            let icon = SiteIcon {
                 site: site.clone(),
                 png: png.clone(),
-            })
-            .collect())
+            };
+            let size = serde_json::to_vec(&icon)?.len() + 1;
+            if bytes + size <= MAX_LIST_BYTES {
+                bytes += size;
+                icons.push(icon);
+            }
+        }
+        Ok(icons)
     }
 
     /// Deletes items (first party) and wipes every live copy of them in
@@ -3093,6 +3165,9 @@ impl Broker {
         };
         let v = Self::vault_mut(&mut st)?;
         let epoch = v.update_meta(|m| {
+            // The daemon can stay unlocked for months, so the unlock alone
+            // does not keep this list short.
+            policy::prune(m, now);
             m.grants.push(grant.clone());
             Ok(m.epoch)
         })?;
@@ -3445,6 +3520,7 @@ impl Broker {
         // Saving the grant is the last step that can fail.
         let token = self.mint(&grant, v.meta()?.epoch)?;
         v.update_meta(|m| {
+            policy::prune(m, now);
             m.grants.push(grant.clone());
             Ok(())
         })?;
@@ -3695,6 +3771,17 @@ impl Broker {
         caller: &CallerIdentity,
         req: TeleportRequest,
     ) -> Result<TeleportOutcome> {
+        self.teleport_with_options(caller, req, DeliveryOptions::default())
+            .await
+    }
+
+    /// [`Self::teleport`] with the user's [`DeliveryOptions`].
+    pub async fn teleport_with_options(
+        &self,
+        caller: &CallerIdentity,
+        req: TeleportRequest,
+        options: DeliveryOptions,
+    ) -> Result<TeleportOutcome> {
         let started = std::time::Instant::now();
         let items = req.items.len() as u64;
         // The provider (a public catalog id such as `chrome`) of the first
@@ -3715,7 +3802,14 @@ impl Broker {
         };
         let launch = req.launch;
         let r = self
-            .teleport_inner(caller, req, PresenceAlready::NotConfirmed, None, launch)
+            .teleport_inner(
+                caller,
+                req,
+                PresenceAlready::NotConfirmed,
+                None,
+                launch,
+                options,
+            )
             .await;
         crate::telemetry::teleport(&self.telemetry, caller, &app, started, &r, items);
         r
@@ -3728,6 +3822,7 @@ impl Broker {
         presence: PresenceAlready,
         stage: Option<StageSink>,
         launch: bool,
+        options: DeliveryOptions,
     ) -> Result<TeleportOutcome> {
         validate_target(&req.target)?;
         if req.items.is_empty() {
@@ -3762,6 +3857,15 @@ impl Broker {
                 e.detail = "kill switch".into();
                 Self::audit(&mut st, e);
                 return Err(Error::Disabled);
+            }
+            if options.relay_plaintext_ack && (!caller.first_party || req.token.is_some()) {
+                let mut e = ev("teleport.deny", caller, "deny");
+                e.target = Some(req.target.clone());
+                e.detail = "relay_plaintext_ack without the user".into();
+                Self::audit(&mut st, e);
+                return Err(Error::Forbidden(
+                    "only the user, in Cua, can accept a delivery the relay could read".into(),
+                ));
             }
             let presence_soft_locked = {
                 let s = Self::settings(&st)?;
@@ -3830,6 +3934,10 @@ impl Broker {
                     st.nonces.insert(n, now);
                 }
                 Authority::Grant(grant.expect("items is non-empty"))
+            } else if options.relay_plaintext_ack {
+                // The user's own answer (first party, checked above): a rule
+                // that also matches must not skip the prompt.
+                Authority::Interactive
             } else if let Some(rule_id) = req
                 .items
                 .iter()
@@ -3985,11 +4093,12 @@ impl Broker {
                     .map(|i| meta.items[i].label())
                     .collect();
                 format!(
-                    "Teleport {} to {} [{}]{} ({})",
+                    "Teleport {} to {} [{}]{}{} ({})",
                     labels.join(", "),
                     req.target,
                     short_id(&target.id),
                     describe_carried(&meta, &carried),
+                    describe_relay(options),
                     caller.display()
                 )
             });
@@ -4036,6 +4145,9 @@ impl Broker {
             if req.include_passwords {
                 e.detail.push_str(" INCLUDING SAVED PASSWORDS");
             }
+            if options.relay_plaintext_ack {
+                e.detail.push_str(" RELAY COULD READ IT (accepted)");
+            }
             Self::audit_required(&mut st, e)?;
         }
         // Phase 2 (unlocked): supersede, deliver.
@@ -4056,51 +4168,19 @@ impl Broker {
                     .await;
             }
             let entries = std::mem::take(&mut s.entries);
-            let res = match &stage {
-                Some(sink) if launch => {
-                    self.backend
-                        .deliver_launching(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            sink.clone(),
-                            true,
-                        )
-                        .await
-                }
-                Some(sink) => {
-                    self.backend
-                        .deliver_with_progress(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            sink.clone(),
-                        )
-                        .await
-                }
-                None if launch => {
-                    self.backend
-                        .deliver_launching(
-                            &target,
-                            &s.provider,
-                            &s.scope,
-                            entries,
-                            expires_ms,
-                            Arc::new(|_| {}),
-                            true,
-                        )
-                        .await
-                }
-                None => {
-                    self.backend
-                        .deliver(&target, &s.provider, &s.scope, entries, expires_ms)
-                        .await
-                }
-            };
+            let res = self
+                .backend
+                .deliver_with_options(
+                    &target,
+                    &s.provider,
+                    &s.scope,
+                    entries,
+                    expires_ms,
+                    stage.clone().unwrap_or_else(|| Arc::new(|_| {})),
+                    launch,
+                    options,
+                )
+                .await;
             match res {
                 Ok(o) => {
                     outcome.deliveries.push(o.clone());
@@ -5008,4 +5088,139 @@ fn imports_for(
         }
     }
     by_app.into_values().collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One cookie to import, and Spaces that take whatever is sent.
+    struct OneCookie;
+
+    #[async_trait::async_trait]
+    impl Backend for OneCookie {
+        fn resolve_target(&self, name: &str) -> Result<String> {
+            Ok(format!("instance-of-{name}"))
+        }
+        fn inventory(&self, _app: &str, _profile: Option<&str>) -> Result<Inventory> {
+            Ok(Inventory::default())
+        }
+        fn capture(&self, _spec: &ImportSpec) -> Result<Vec<Captured>> {
+            let row = crate::record::cookie_record(&crate::record::CookieRecord {
+                creation_utc: None,
+                expires_utc: 0,
+                host_key: ".example.com".into(),
+                http_only: true,
+                last_update_utc: None,
+                name: "session".into(),
+                partition_key: None,
+                last_access_utc: None,
+                source_type: None,
+                has_cross_site_ancestor: None,
+                path: "/".into(),
+                priority: None,
+                same_site: -1,
+                secure: true,
+                source_port: None,
+                source_scheme: None,
+                value: b"v".to_vec(),
+            })?;
+            let (meta, payload) = row.into_item("chrome", "Chrome", "Default", "full");
+            Ok(vec![Captured { meta, payload }])
+        }
+        async fn deliver(
+            &self,
+            _target: &Target,
+            _provider_id: &str,
+            _scope: &str,
+            _entries: Vec<PayloadEntry>,
+            _expires_ms: u64,
+        ) -> Result<DeliveryOutcome> {
+            Ok(DeliveryOutcome::default())
+        }
+        async fn wipe(
+            &self,
+            _target: &str,
+            _target_id: Option<&str>,
+            _import_id: &str,
+        ) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A broker with no vault yet, in `dir`.
+    pub(crate) fn broker(dir: &std::path::Path) -> Broker {
+        Broker::new(
+            BrokerConfig {
+                dir: dir.join("keyvault"),
+                keychain_path: None,
+                os_protector: false,
+            },
+            Arc::new(OneCookie),
+            Arc::new(FakePresence::new(true)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_grant_drops_the_long_expired_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let b = broker(d.path());
+        let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+        let agent = CallerIdentity::for_tests("com.example.agent", false);
+        b.init(
+            &cua,
+            InitRequest {
+                passphrase: Some("correct horse battery".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let whole = ImportSpec {
+            app: "chrome".into(),
+            whole_app: true,
+            ..Default::default()
+        };
+        b.import(&cua, whole).await.unwrap();
+        let id = b.list_items(&cua, 0, 1).await.unwrap().items[0].id.clone();
+        let ask = || AccessRequest {
+            selectors: vec![Selector::Item { id: id.clone() }],
+            targets: vec!["dev-1".into()],
+            ..Default::default()
+        };
+        // Every grant so far ended two days ago; the vault stays unlocked.
+        let expire = async || {
+            let mut st = b.state.lock().await;
+            Broker::vault_mut(&mut st)
+                .unwrap()
+                .update_meta(|m| {
+                    for g in &mut m.grants {
+                        g.not_after_ms = crate::now_ms() - 2 * 24 * 3600 * 1000;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        // The user approves.
+        for _ in 0..2 {
+            expire().await;
+            let asked = b.request_access(&agent, ask()).await.unwrap();
+            b.approve(&cua, &asked.id, ApproveOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(b.list_grants(&cua).await.unwrap().len(), 1);
+
+        // The item is unlocked, so nobody is asked.
+        b.set_locked(&cua, vec![id.clone()], false).await.unwrap();
+        for _ in 0..2 {
+            expire().await;
+            b.request_access(&agent, ask()).await.unwrap();
+        }
+        let grants = b.list_grants(&cua).await.unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].unattended);
+    }
 }

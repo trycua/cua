@@ -106,7 +106,8 @@ jobs:
           git checkout -b "$branch"
           git add apps/cua-spaces/src/i18n
           git commit -m "i18n(cua-spaces): update translations"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$branch"
+          . .github/actions/push-generated/git-app-auth.sh
+          git push origin "$branch"
           {
             echo "Updates the Cua Spaces translations (zh-Hans, ko, pt-BR, ja, es) for the English strings that changed on main. Machine translated by Claude Sonnet; nothing changes for English users."
             echo

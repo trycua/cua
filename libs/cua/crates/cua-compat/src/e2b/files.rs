@@ -46,7 +46,7 @@ pub fn signature(path: &str, operation: &str, user: &str, token: &str, exp: Opti
 /// name) and access token, or, for a signed URL (which carries neither),
 /// by the record whose token produced the signature.
 async fn files_record(
-    e: &E2b,
+    e: &Arc<E2b>,
     headers: &HeaderMap,
     host_id: Option<&str>,
     q: &FileQuery,
@@ -240,12 +240,19 @@ pub async fn read(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", name.replace('"', "")),
-        )
+        .header(header::CONTENT_DISPOSITION, attachment(&name))
         .body(Body::from_stream(body))
         .expect("response")
+}
+
+/// The `Content-Disposition` of a file called `name`, without what a header
+/// cannot carry (a file name may hold a newline).
+fn attachment(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .filter(|c| *c != '"' && !c.is_control())
+        .collect();
+    format!("attachment; filename=\"{name}\"")
 }
 
 /// envd's answer for a read that failed in cua-spacesd.
@@ -325,14 +332,11 @@ async fn read_as_user(
             Err(s) => Some(Err(std::io::Error::other(s.message().to_string()))),
         }
     });
-    let name = path.rsplit('/').next().unwrap_or_default().replace('"', "");
+    let name = path.rsplit('/').next().unwrap_or_default();
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{name}\""),
-        )
+        .header(header::CONTENT_DISPOSITION, attachment(name))
         .body(Body::from_stream(body))
         .expect("response")
 }

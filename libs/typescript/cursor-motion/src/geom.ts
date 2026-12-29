@@ -23,6 +23,13 @@ export function unit(a: Pt, b: Pt): Pt {
 /** 90 degrees counter-clockwise in screen space (y down). */
 export const perp = (u: Pt): Pt => pt(-u.y, u.x);
 
+/** Throw if a coordinate or angle is NaN or infinite: everything planned from it would be too. */
+export function requireFinite(name: string, ...values: number[]): void {
+  if (!values.every(Number.isFinite)) {
+    throw new RangeError(`${name} must be finite, got ${values.join(', ')}`);
+  }
+}
+
 const TAU = 2 * Math.PI;
 
 /** Wrap an angle into `(-PI, PI]`. */

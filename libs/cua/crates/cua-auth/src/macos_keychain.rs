@@ -693,6 +693,26 @@ pub(crate) fn recover_staged(kc: Keychain<'_>, service: &str, account: &str) -> 
     }
 }
 
+/// What `read` finds for `account`. When that is nothing, a staged copy is
+/// taken back ([`recover_staged`]) and `read` asked once more, so a secret an
+/// interrupted recreate left is never reported as missing: a caller would
+/// make a new one and drop the copy. The second read also covers a recreate
+/// another process finished in between.
+pub(crate) fn read_recovering<T>(
+    kc: Keychain<'_>,
+    service: &str,
+    account: &str,
+    read: impl Fn() -> keyring::Result<T>,
+) -> keyring::Result<T> {
+    match read() {
+        Err(keyring::Error::NoEntry) => {
+            recover_staged(kc, service, account);
+            read()
+        }
+        r => r,
+    }
+}
+
 /// Deletes the staged copy an interrupted recreate of `account` left, which
 /// [`recover_staged`] would bring back once the item itself is gone; whether
 /// there was one. Never prompts.
@@ -1328,6 +1348,27 @@ mod tests {
         check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
         assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
         assert!(!exists(&t, SERVICE, "cua-cli"));
+    }
+
+    /// The device key survives a recreate that stopped before its rename: a
+    /// read takes the staged copy back instead of finding nothing.
+    #[test]
+    fn a_read_takes_back_the_staged_copy_of_a_named_secret() {
+        let t = TestKeychain::new();
+        let account = "cua-cli.device-key";
+        create(t.at(), SERVICE, &format!("{account}~staging"), b"key", true).unwrap();
+        let read = |account: &str| {
+            read_recovering(t.at(), SERVICE, account, || {
+                secret(&t, SERVICE, account).ok_or(keyring::Error::NoEntry)
+            })
+        };
+        assert_eq!(read(account).ok().as_deref(), Some(&b"key"[..]));
+        assert!(exists(&t, SERVICE, account));
+        // With no copy at all it is still missing.
+        assert!(matches!(
+            read("cua-cli.other"),
+            Err(keyring::Error::NoEntry)
+        ));
     }
 
     /// An access list that trusts only `/usr/bin/true`: this process is not

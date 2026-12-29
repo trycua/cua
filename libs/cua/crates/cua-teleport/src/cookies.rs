@@ -21,19 +21,15 @@
 //! `github.com.evil.example`).
 //!
 //! Registrable-domain grouping itself (deciding that `github.com` is the apex,
-//! not `com`) depends on a current Public Suffix List; [`registrable_domain`]
-//! is a conservative stand-in that leans toward under-capture. It knows the
-//! common suffixes under which unrelated owners register names (`com.mx`,
-//! `github.io`), and a bare suffix is never a site with subdomains.
+//! not `com`) is [`cua_home::site`], the one the Keyvault files and authorizes
+//! items by: a list of its own here would file one owner's sign-in under a
+//! name the Keyvault takes for another's.
 
-/// Normalizes a cookie `host_key` or a host for comparison: trims surrounding
-/// whitespace, strips a single leading dot (the domain-cookie marker) and
-/// lower-cases it.
+/// Normalizes a cookie `host_key` or a host for comparison: trimmed,
+/// lower-cased, without the dot of a domain cookie or the brackets of an IPv6
+/// address ([`cua_home::site::host_of`]).
 pub fn normalize_host(host: &str) -> String {
-    host.trim()
-        .strip_prefix('.')
-        .unwrap_or_else(|| host.trim())
-        .to_ascii_lowercase()
+    cua_home::site::host_of(host)
 }
 
 /// Whether a cookie with this `host_key` belongs to the site whose
@@ -42,12 +38,7 @@ pub fn normalize_host(host: &str) -> String {
 /// different registrable domain. An `apex` that is itself a public suffix
 /// (`com.mx`) matches only itself: the names under it have different owners.
 pub fn host_key_in_site(host_key: &str, apex: &str) -> bool {
-    let h = normalize_host(host_key);
-    let a = normalize_host(apex);
-    if a.is_empty() || h.is_empty() {
-        return false;
-    }
-    h == a || (!is_public_suffix(&a) && h.ends_with(&format!(".{a}")))
+    cua_home::site::host_in_site(&normalize_host(host_key), &normalize_host(apex))
 }
 
 /// Splits `host_keys` into the rows kept for `apex` and the rows dropped. The
@@ -68,82 +59,11 @@ pub fn partition_host_keys<'a>(
     (kept, dropped)
 }
 
-/// Second-level labels that country registries sell names under
-/// (`example.co.uk`, `example.com.mx`).
-const REGISTRY_LABELS: &[&str] = &[
-    "ac", "co", "com", "edu", "go", "gob", "gouv", "gov", "gv", "mil", "ne", "net", "nom", "or",
-    "org",
-];
-
-/// Registry domains whose label is an ordinary name elsewhere (`id.me`).
-const REGISTRY_DOMAINS: &[&str] = &[
-    "asn.au", "id.au", "ltd.uk", "me.uk", "nhs.uk", "plc.uk", "sch.uk",
-];
-
-/// Hosting domains whose direct subdomains belong to different customers.
-const SHARED_HOSTS: &[&str] = &[
-    "a.run.app",
-    "appspot.com",
-    "azurestaticapps.net",
-    "azurewebsites.net",
-    "blogspot.com",
-    "cloudfront.net",
-    "firebaseapp.com",
-    "fly.dev",
-    "github.io",
-    "gitlab.io",
-    "glitch.me",
-    "herokuapp.com",
-    "myshopify.com",
-    "netlify.app",
-    "ngrok-free.app",
-    "ngrok.app",
-    "ngrok.io",
-    "onrender.com",
-    "pages.dev",
-    "s3.amazonaws.com",
-    "streamlit.app",
-    "surge.sh",
-    "trycloudflare.com",
-    "vercel.app",
-    "web.app",
-    "workers.dev",
-];
-
-/// Whether unrelated owners hold the names directly under `domain`
-/// (normalized): a top-level domain, a country's registry domain, or a shared
-/// hosting domain.
-fn is_public_suffix(domain: &str) -> bool {
-    match domain.split_once('.') {
-        None => true,
-        Some((second, tld)) => {
-            SHARED_HOSTS.contains(&domain)
-                || REGISTRY_DOMAINS.contains(&domain)
-                || (tld.len() == 2
-                    && tld.bytes().all(|b| b.is_ascii_alphabetic())
-                    && REGISTRY_LABELS.contains(&second))
-        }
-    }
-}
-
-/// The registrable domain of `host`: its longest known public suffix plus one
-/// label. A suffix this does not know splits after the last label, so it
-/// groups names an exact Public Suffix List may keep apart; a host that is
-/// itself a public suffix is returned unchanged and has no siblings
-/// ([`host_key_in_site`], red-team F8).
+/// The registrable domain of `host`, as the Keyvault groups it
+/// ([`cua_home::site::site_of`]). A host that is itself a public suffix is
+/// returned unchanged and has no siblings ([`host_key_in_site`], red-team F8).
 pub fn registrable_domain(host: &str) -> String {
-    let host = normalize_host(host);
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    let mut site = labels.join(".");
-    // From the longest candidate down, so `a.run.app` wins over `app`.
-    for i in 1..labels.len() {
-        let suffix = labels[i..].join(".");
-        if is_public_suffix(&site) || is_public_suffix(&suffix) {
-            break;
-        }
-        site = suffix;
-    }
-    site
+    cua_home::site::site_of(host)
 }
 
 #[cfg(test)]
@@ -267,6 +187,29 @@ mod tests {
         assert_eq!(registrable_domain("a.b.internal"), "b.internal");
     }
 
+    /// The hosts the Keyvault keeps apart are apart here too, and a site read
+    /// from the browser is the one the Keyvault files it under.
+    #[test]
+    fn sites_are_the_ones_the_keyvault_uses() {
+        for suffix in [
+            "webflow.io",
+            "supabase.co",
+            "r2.dev",
+            "hf.space",
+            "duckdns.org",
+            "s3.eu-west-1.amazonaws.com",
+            "europe-west1.run.app",
+            "uk.com",
+            "art.br",
+        ] {
+            let (a, b) = (format!("alice.{suffix}"), format!("bob.{suffix}"));
+            assert_eq!(registrable_domain(&format!("www.{a}")), a);
+            assert_eq!(crate::passwords::site_for_host(&a), a);
+            assert!(!host_key_in_site(&b, &registrable_domain(&a)), "{suffix}");
+            assert!(!host_key_in_site(&a, suffix), "{suffix}");
+        }
+    }
+
     /// Choosing one bank, shop or hosted app must never take a neighbour's
     /// sign-in with it.
     #[test]
@@ -288,6 +231,9 @@ mod tests {
             assert!(!host_key_in_site(host, suffix), "{host} in {suffix}");
         }
         assert!(!host_key_in_site("github.com", "com"));
+        // An address is its own site, brackets or not.
+        assert_eq!(registrable_domain("127.0.0.1"), "127.0.0.1");
+        assert!(host_key_in_site("[::1]", "::1"));
         // Two-label sites with a country domain are ordinary sites.
         assert_eq!(registrable_domain("api.t.co"), "t.co");
         assert_eq!(registrable_domain("api.id.me"), "id.me");

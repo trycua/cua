@@ -434,14 +434,15 @@ impl Host for DaemonHost {
         let Ok(hosts) = self.spaces.registry().direct_hosts() else {
             return vec![];
         };
-        let mut out = Vec::new();
-        for h in hosts {
+        // Every host at once, as in `account_machines`: one that is gone must
+        // not hold up this machine or the others.
+        futures_util::future::join_all(hosts.into_iter().map(|h| async move {
             let link: Arc<dyn NodeLink> = Arc::new(GrpcLink::with_connector(
                 self.connector(h.space.clone()),
                 format!("direct {} ({})", h.name, h.space),
             ));
             let os = self.os_of(&h.space, &link).await;
-            out.push(PoolMachine {
+            PoolMachine {
                 row: NodeRow {
                     name: h.name.clone(),
                     direct: h.space.trim_start_matches("direct:").to_string(),
@@ -451,9 +452,9 @@ impl Host for DaemonHost {
                     ..Default::default()
                 },
                 link,
-            });
-        }
-        out
+            }
+        }))
+        .await
     }
 
     async fn local_runner(&self) -> Option<Arc<dyn NodeLink>> {
@@ -801,5 +802,55 @@ impl SpaceSetup for HookSetup {
                 note: format!(".cua/setup could not run: {e}"),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hosts that take the connection and never answer are all asked at
+    /// once: each one is dialed while none of the others has answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_hosts_that_do_not_answer_are_asked_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = cua_spaces::Spaces::builder()
+            .home(dir.path())
+            .probe_timeout(std::time::Duration::from_secs(60))
+            .build();
+        let mut listeners = Vec::new();
+        for n in 0..3 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let id = format!("direct:{}", l.local_addr().unwrap());
+            let (name, registry) = (format!("host-{n}"), spaces.registry());
+            registry
+                .upsert(
+                    cua_proto::daemon::v1::Space {
+                        id: id.clone(),
+                        name: name.clone(),
+                        ..Default::default()
+                    },
+                    cua_spaces::registry::Credential {
+                        url: Some(format!("http://{}", l.local_addr().unwrap())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            registry.upsert_direct_host(&name, &id).unwrap();
+            listeners.push(l);
+        }
+        let host = DaemonHost::new(spaces, dir.path().to_path_buf(), None);
+        let asking = tokio::spawn(async move { host.direct_machines().await.len() });
+        let mut held = Vec::new();
+        for (n, l) in listeners.iter().enumerate() {
+            let dialed = tokio::time::timeout(std::time::Duration::from_secs(4), l.accept()).await;
+            held.push(
+                dialed
+                    .unwrap_or_else(|_| panic!("host-{n} waits for the ones before it"))
+                    .unwrap(),
+            );
+        }
+        drop(held);
+        asking.abort();
     }
 }

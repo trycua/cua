@@ -25,6 +25,13 @@ enum State {
     Charset,
 }
 
+/// Largest value a control sequence parameter takes; anything bigger means
+/// this. It is past every screen edge and safe to add to a position.
+const MAX_PARAMETER: i64 = 65535;
+
+/// Longest OSC string kept. A longer one is read to its end and dropped.
+const MAX_STRING: usize = 1 << 16;
+
 #[derive(Clone, Copy)]
 struct SavedCursor {
     row: usize,
@@ -112,6 +119,30 @@ impl TerminalEmulator {
     }
 
     fn consume(&mut self, byte: u8) {
+        if self.state != State::Ground {
+            match byte {
+                // CAN and SUB abandon any sequence.
+                0x18 | 0x1a => {
+                    self.unsupported_sequences += 1;
+                    self.state = State::Ground;
+                    return;
+                }
+                // ESC abandons a sequence and starts another, except that in
+                // a string it may be the first half of the terminator.
+                0x1b => {
+                    match self.state {
+                        State::Osc => self.state = State::OscEscape,
+                        State::Dcs => self.state = State::DcsEscape,
+                        _ => {
+                            self.unsupported_sequences += 1;
+                            self.begin_escape();
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match self.state {
             State::Ground => self.ground(byte),
             State::Escape => self.escape(byte),
@@ -120,36 +151,25 @@ impl TerminalEmulator {
                 if byte == 0x07 {
                     self.finish_osc();
                     self.state = State::Ground;
-                } else if byte == 0x1b {
-                    self.state = State::OscEscape;
-                } else {
+                } else if self.string_buffer.len() <= MAX_STRING {
+                    // One byte over the limit marks the string as too long.
                     self.string_buffer.push(byte);
                 }
             }
-            State::OscEscape => {
-                if byte == 0x5c {
-                    self.finish_osc();
-                    self.state = State::Ground;
-                } else {
-                    self.string_buffer.push(0x1b);
-                    self.string_buffer.push(byte);
-                    self.state = State::Osc;
-                }
+            State::OscEscape if byte == 0x5c => {
+                self.finish_osc();
+                self.state = State::Ground;
             }
-            State::Dcs => {
-                if byte == 0x1b {
-                    self.state = State::DcsEscape;
-                } else {
-                    self.string_buffer.push(byte);
-                }
+            State::Dcs => {}
+            State::DcsEscape if byte == 0x5c => {
+                self.unsupported_sequences += 1;
+                self.state = State::Ground;
             }
-            State::DcsEscape => {
-                if byte == 0x5c {
-                    self.unsupported_sequences += 1;
-                    self.state = State::Ground;
-                } else {
-                    self.state = State::Dcs;
-                }
+            State::OscEscape | State::DcsEscape => {
+                // The string never ended: its ESC began this sequence.
+                self.unsupported_sequences += 1;
+                self.begin_escape();
+                self.escape(byte);
             }
             State::Charset => {
                 self.state = State::Ground;
@@ -157,14 +177,16 @@ impl TerminalEmulator {
         }
     }
 
+    fn begin_escape(&mut self) {
+        self.utf8.reset();
+        self.state = State::Escape;
+        self.parameter_bytes.clear();
+        self.intermediate_bytes.clear();
+    }
+
     fn ground(&mut self, byte: u8) {
         match byte {
-            0x1b => {
-                self.utf8.reset();
-                self.state = State::Escape;
-                self.parameter_bytes.clear();
-                self.intermediate_bytes.clear();
-            }
+            0x1b => self.begin_escape(),
             0x07 => {}
             0x08 => {
                 self.pending_wrap = false;
@@ -176,7 +198,7 @@ impl TerminalEmulator {
                 self.pending_wrap = false;
                 self.screen.cursor_column = 0;
             }
-            0x0e | 0x0f => {}
+            0x0e | 0x0f | 0x18 | 0x1a => {}
             _ => {
                 if let Some(scalar) = self.utf8.push(byte) {
                     self.put(scalar);
@@ -192,10 +214,7 @@ impl TerminalEmulator {
                 self.string_buffer.clear();
                 self.state = State::Osc;
             }
-            0x50 => {
-                self.string_buffer.clear();
-                self.state = State::Dcs;
-            }
+            0x50 => self.state = State::Dcs,
             0x28..=0x2b => self.state = State::Charset,
             0x37 => {
                 self.saved_cursor = Some(SavedCursor {
@@ -258,15 +277,12 @@ impl TerminalEmulator {
             .copied()
             .filter(|b| *b != 0x3f && *b != 0x3c && *b != 0x3e)
             .collect();
-        let text = String::from_utf8_lossy(&filtered).to_string();
-        if text.is_empty() {
+        if filtered.is_empty() {
             return Vec::new();
         }
-        text.split(';')
-            .map(|part| {
-                let head = part.split(':').next().unwrap_or("");
-                head.parse::<i64>().unwrap_or(0)
-            })
+        parameter_groups(&filtered)
+            .iter()
+            .map(|group| group[0])
             .collect()
     }
 
@@ -332,7 +348,10 @@ impl TerminalEmulator {
             }
             0x49 => {
                 // I — CHT
-                for _ in 0..self.parameter(0, 1).max(0) {
+                // Every tab moves at least one column or stays put, so more
+                // of them than columns change nothing.
+                let count = self.parameter(0, 1).max(0) as usize;
+                for _ in 0..count.min(columns) {
                     self.tab();
                 }
             }
@@ -350,15 +369,21 @@ impl TerminalEmulator {
                 // L — IL
                 let blank = self.blank_cell();
                 let count = self.parameter(0, 1).max(0) as usize;
-                let (top, bottom) = (self.screen.cursor_row, self.scroll_bottom);
-                self.screen.scroll_down(top, bottom, count, &blank);
+                if self.cursor_is_in_scroll_region() {
+                    let (top, bottom) = (self.screen.cursor_row, self.scroll_bottom);
+                    self.screen.scroll_down(top, bottom, count, &blank);
+                    self.screen.cursor_column = 0;
+                }
             }
             0x4d => {
                 // M — DL
                 let blank = self.blank_cell();
                 let count = self.parameter(0, 1).max(0) as usize;
-                let (top, bottom) = (self.screen.cursor_row, self.scroll_bottom);
-                self.screen.scroll_up(top, bottom, count, &blank);
+                if self.cursor_is_in_scroll_region() {
+                    let (top, bottom) = (self.screen.cursor_row, self.scroll_bottom);
+                    self.screen.scroll_up(top, bottom, count, &blank);
+                    self.screen.cursor_column = 0;
+                }
             }
             0x50 => {
                 // P — DCH
@@ -384,7 +409,7 @@ impl TerminalEmulator {
                 let blank = self.blank_cell();
                 let row = self.screen.cursor_row;
                 let from = self.screen.cursor_column;
-                let through = from as i64 + count - 1;
+                let through = (from as i64 - 1).saturating_add(count);
                 self.screen.clear_row(row, from, through, &blank);
             }
             0x5a => {
@@ -488,17 +513,16 @@ impl TerminalEmulator {
             if self.saved_primary.is_some() {
                 return;
             }
-            self.saved_primary = Some(self.screen.clone());
             self.saved_cursor = Some(SavedCursor {
                 row: self.screen.cursor_row,
                 column: self.screen.cursor_column,
                 attributes: self.attributes,
             });
-            let blank = self.blank_cell();
-            self.screen.fill_all(&blank);
-            self.screen.cursor_row = 0;
-            self.screen.cursor_column = 0;
-            self.screen.is_alternate_screen = true;
+            let mut alternate = ScreenBuffer::new(self.screen.columns, self.screen.rows);
+            alternate.fill_all(&self.blank_cell());
+            alternate.cursor_visible = self.screen.cursor_visible;
+            alternate.is_alternate_screen = true;
+            self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
         } else {
             let Some(mut primary) = self.saved_primary.take() else {
                 return;
@@ -513,32 +537,20 @@ impl TerminalEmulator {
     // MARK: SGR
 
     fn apply_sgr(&mut self) {
-        // Re-parse with colons preserved so `38:2::r:g:b` is handled as well as
-        // `38;2;r;g;b`. Both forms appear in the wild.
-        let text = String::from_utf8_lossy(&self.parameter_bytes).to_string();
-        let mut codes: Vec<i64> = Vec::new();
-        if text.is_empty() {
-            codes.push(0);
-        } else {
-            for group in text.split(';') {
-                for part in group.split(':') {
-                    codes.push(part.parse::<i64>().unwrap_or(0));
-                }
-            }
-            if codes.is_empty() {
-                codes.push(0);
-            }
-        }
-
+        // `38:2::r:g:b` is one group and `38;2;r;g;b` is five. Both forms
+        // appear in the wild, and only the first may name a colour space.
+        let groups = parameter_groups(&self.parameter_bytes);
         let mut index = 0usize;
-        while index < codes.len() {
-            let code = codes[index];
+        while index < groups.len() {
+            let group = &groups[index];
+            let code = group[0];
             match code {
                 0 => self.attributes = CellAttributes::default(),
                 1 => self.attributes.bold = true,
                 2 => self.attributes.dim = true,
                 3 => self.attributes.italic = true,
-                4 => self.attributes.underline = true,
+                // `4:3` is a curly underline and `4:0` is none.
+                4 => self.attributes.underline = group.get(1) != Some(&0),
                 7 => self.attributes.inverse = true,
                 9 => self.attributes.strikethrough = true,
                 21 | 22 => {
@@ -564,37 +576,25 @@ impl TerminalEmulator {
                     self.attributes.background =
                         Some(TerminalColor::Indexed((code - 100 + 8) as u8))
                 }
-                38 | 48 => {
-                    let is_foreground = code == 38;
-                    if index + 1 >= codes.len() {
-                        // Swift's `break` leaves the switch and the trailing
-                        // `index += 1` then ends the loop; leaving the loop
-                        // here is the same outcome.
-                        break;
-                    }
-                    let kind = codes[index + 1];
-                    if kind == 5 && index + 2 < codes.len() {
-                        let colour = TerminalColor::Indexed(clamp_u8(codes[index + 2]));
-                        if is_foreground {
-                            self.attributes.foreground = Some(colour);
-                        } else {
-                            self.attributes.background = Some(colour);
-                        }
-                        index += 2;
-                    } else if kind == 2 && index + 4 < codes.len() {
-                        let colour = TerminalColor::Rgb(
-                            clamp_u8(codes[index + 2]),
-                            clamp_u8(codes[index + 3]),
-                            clamp_u8(codes[index + 4]),
-                        );
-                        if is_foreground {
-                            self.attributes.foreground = Some(colour);
-                        } else {
-                            self.attributes.background = Some(colour);
-                        }
-                        index += 4;
+                38 | 48 | 58 => {
+                    let colour = if group.len() > 1 {
+                        extended_colour(&group[1..], true)
                     } else {
-                        index = codes.len();
+                        let rest: Vec<i64> =
+                            groups[index + 1..].iter().take(4).map(|g| g[0]).collect();
+                        // Without a known length the rest cannot be read.
+                        index += match rest.first() {
+                            Some(5) => 2,
+                            Some(2) => 4,
+                            _ => groups.len(),
+                        };
+                        extended_colour(&rest, false)
+                    };
+                    match (code, colour) {
+                        (38, Some(_)) => self.attributes.foreground = colour,
+                        (48, Some(_)) => self.attributes.background = colour,
+                        // 58 colours the underline, which a frame leaves out.
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -606,6 +606,10 @@ impl TerminalEmulator {
     // MARK: OSC
 
     fn finish_osc(&mut self) {
+        if self.string_buffer.len() > MAX_STRING {
+            self.unsupported_sequences += 1;
+            return;
+        }
         let payload = String::from_utf8_lossy(&self.string_buffer).to_string();
         self.string_buffer.clear();
         let Some(separator) = payload.find(';') else {
@@ -620,6 +624,11 @@ impl TerminalEmulator {
 
     // MARK: primitives
 
+    /// Inserting and deleting lines does nothing outside the scroll region.
+    fn cursor_is_in_scroll_region(&self) -> bool {
+        (self.scroll_top..=self.scroll_bottom).contains(&self.screen.cursor_row)
+    }
+
     fn clamp_row(&self, row: i64) -> usize {
         row.max(0).min(self.screen.rows as i64 - 1) as usize
     }
@@ -629,27 +638,28 @@ impl TerminalEmulator {
     }
 
     fn put(&mut self, character: String) {
+        let width = terminal_width(&character);
+        if width == 0 {
+            // A combining mark belongs to the cell that was just written. That
+            // is the one under the cursor while a wrap is pending.
+            let back = usize::from(!self.pending_wrap);
+            let target = self.screen.cursor_column.saturating_sub(back);
+            let row = self.screen.cursor_row;
+            self.screen.append(row, target, &character);
+            return;
+        }
         if self.pending_wrap && self.autowrap {
             self.screen.cursor_column = 0;
             self.line_feed();
             self.pending_wrap = false;
-        }
-        let width = terminal_width(&character);
-        if width == 0 {
-            // A combining mark belongs to the cell that was just written.
-            let target = self.screen.cursor_column.saturating_sub(1);
-            let row = self.screen.cursor_row;
-            let mut cell = self.screen.get(row, target);
-            cell.character.push_str(&character);
-            self.screen.set(row, target, cell);
-            return;
         }
         if self.screen.cursor_column + width > self.screen.columns {
             if self.autowrap {
                 self.screen.cursor_column = 0;
                 self.line_feed();
             } else {
-                self.screen.cursor_column = self.screen.columns - width;
+                // A one-column screen has no room for a wide character.
+                self.screen.cursor_column = self.screen.columns.saturating_sub(width);
             }
         }
         let row = self.screen.cursor_row;
@@ -716,7 +726,7 @@ impl TerminalEmulator {
     }
 
     fn back_tab(&mut self, count: usize) {
-        for _ in 0..count.max(1) {
+        for _ in 0..count.clamp(1, self.screen.columns) {
             let previous = self
                 .tab_stops
                 .iter()
@@ -773,15 +783,8 @@ impl TerminalEmulator {
         if n == 0 {
             return;
         }
-        let mut column = columns as i64 - 1;
-        while column >= (start + n) as i64 {
-            let moved = self.screen.get(row, column as usize - n);
-            self.screen.set(row, column as usize, moved);
-            column -= 1;
-        }
         let blank = self.blank_cell();
-        self.screen
-            .clear_row(row, start, (start + n - 1) as i64, &blank);
+        self.screen.insert_cells(row, start, n, &blank);
     }
 
     fn delete_characters(&mut self, count: usize) {
@@ -792,13 +795,8 @@ impl TerminalEmulator {
         if n == 0 {
             return;
         }
-        for column in start..(columns - n) {
-            let moved = self.screen.get(row, column + n);
-            self.screen.set(row, column, moved);
-        }
         let blank = self.blank_cell();
-        self.screen
-            .clear_row(row, columns - n, columns as i64 - 1, &blank);
+        self.screen.delete_cells(row, start, n, &blank);
     }
 
     fn reset(&mut self) {
@@ -810,6 +808,39 @@ impl TerminalEmulator {
 
 fn clamp_u8(value: i64) -> u8 {
     value.clamp(0, 255) as u8
+}
+
+/// Parameter bytes as `;` separated groups of `:` separated numbers. There is
+/// always a group, and a group always has a number.
+fn parameter_groups(bytes: &[u8]) -> Vec<Vec<i64>> {
+    bytes
+        .split(|byte| *byte == b';')
+        .map(|group| group.split(|byte| *byte == b':').map(number).collect())
+        .collect()
+}
+
+/// A missing or malformed number is 0; one past `MAX_PARAMETER` is that.
+fn number(digits: &[u8]) -> i64 {
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return 0;
+    }
+    digits.iter().fold(0, |value, digit| {
+        (value * 10 + i64::from(digit - b'0')).min(MAX_PARAMETER)
+    })
+}
+
+/// The colour named by what follows a 38, 48 or 58. ITU T.416 puts a colour
+/// space, usually empty, before the red of the colon form; many programs leave
+/// it out, which only the number of values reveals.
+fn extended_colour(values: &[i64], colons: bool) -> Option<TerminalColor> {
+    match values {
+        [5, index, ..] => Some(TerminalColor::Indexed(clamp_u8(*index))),
+        [2, _, r, g, b, ..] if colons => {
+            Some(TerminalColor::Rgb(clamp_u8(*r), clamp_u8(*g), clamp_u8(*b)))
+        }
+        [2, r, g, b] => Some(TerminalColor::Rgb(clamp_u8(*r), clamp_u8(*g), clamp_u8(*b))),
+        _ => None,
+    }
 }
 
 // MARK: UTF-8 accumulation

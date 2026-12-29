@@ -9,7 +9,6 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +30,6 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::ClientResult;
 
-const QUIC_SERVER_NAME: &str = "cua-spacesd.local";
 const QUIC_DATAGRAM_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Reliable packets read ahead of the session loop. Past this the stream is
@@ -75,6 +73,8 @@ struct QuicSource {
     reliable: Receiver<ReliableEvent>,
     reassembler: VideoDatagramReassembler,
     pending: VecDeque<TransportEvent>,
+    /// The connection ended. Packets read before that are still delivered.
+    datagrams_ended: bool,
 }
 
 /// The reader task holds the receive stream, which keeps the connection (and
@@ -136,15 +136,6 @@ impl ClientTransport {
         }
         let host = crate::v2::resolver_host(&parsed).ok_or("QUIC URL has no host")?;
         let port = parsed.port().ok_or("QUIC URL has no port")?;
-        let mut addresses = tokio::net::lookup_host((host.as_str(), port)).await?;
-        let server = addresses
-            .next()
-            .ok_or("QUIC host resolved to no addresses")?;
-        let bind = match server.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let mut endpoint = Endpoint::client(bind)?;
         let rustls = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(PinnedCertificate::new(expected))
@@ -159,8 +150,8 @@ impl ClientTransport {
             .max_concurrent_bidi_streams(1_u8.into())
             .max_concurrent_uni_streams(0_u8.into());
         config.transport_config(Arc::new(transport));
-        endpoint.set_default_client_config(config);
-        let connection = endpoint.connect(server, QUIC_SERVER_NAME)?.await?;
+        let (endpoint, connection) =
+            cua_media_transport::quic::connect_host(&host, port, config).await?;
         let (send, reliable) = connection.open_bi().await?;
         Ok(Self {
             sink: ClientSink::Quic(send),
@@ -170,6 +161,7 @@ impl ClientTransport {
                 reliable: spawn_reliable_reader(reliable),
                 reassembler: VideoDatagramReassembler::default(),
                 pending: VecDeque::new(),
+                datagrams_ended: false,
             })),
         })
     }
@@ -290,8 +282,13 @@ impl ClientTransport {
                                 Some(ReliableEvent::Error(error)) => Err(error.into()),
                             };
                         }
-                        datagram = source.connection.read_datagram() => {
-                            let datagram = datagram?;
+                        datagram = source.connection.read_datagram(), if !source.datagrams_ended => {
+                            let Ok(datagram) = datagram else {
+                                // The reader task ends with the connection,
+                                // after the packets it already read.
+                                source.datagrams_ended = true;
+                                continue;
+                            };
                             let update = source.reassembler.push(&datagram, Instant::now())?;
                             if let Some(packet) = update.packet {
                                 let (header, payload) = decode_packet(&packet)?;
@@ -515,6 +512,70 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), connection.closed())
             .await
             .expect("a dropped transport must not keep the connection alive");
+    }
+
+    #[tokio::test]
+    async fn packets_sent_before_a_close_are_delivered() {
+        const PACKETS: usize = MAX_READ_AHEAD_PACKETS;
+        let (connection, mut client) = quic_client("127.0.0.1:0").await;
+        client
+            .send(ClientMessage::ListWindows {
+                on_screen_only: true,
+            })
+            .await
+            .unwrap();
+        let (mut send, _receive) = connection.accept_bi().await.unwrap();
+        for _ in 0..PACKETS {
+            write_packet(
+                &mut send,
+                &WireHeader::Server(ServerMessage::Authenticated),
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        connection.close(0_u32.into(), b"closed");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for _ in 0..PACKETS {
+            assert!(matches!(
+                client.next().await,
+                Ok(TransportEvent::Packet(
+                    WireHeader::Server(ServerMessage::Authenticated),
+                    _
+                ))
+            ));
+        }
+        assert!(matches!(
+            client.next().await,
+            Ok(TransportEvent::Closed) | Err(_)
+        ));
+    }
+
+    /// `localhost` has an IPv4 and an IPv6 address; the server has only the
+    /// one that is not resolved first.
+    #[tokio::test]
+    async fn a_quic_host_is_reached_at_any_of_its_addresses() {
+        let addresses: Vec<_> = tokio::net::lookup_host(("localhost", 0))
+            .await
+            .unwrap()
+            .collect();
+        let identity = cua_media_transport::quic::QuicIdentity::generate().unwrap();
+        let endpoint = Endpoint::server(
+            identity.server_config_with_alpns(&[]).unwrap(),
+            *addresses.last().unwrap(),
+        )
+        .unwrap();
+        let url = format!("quic://localhost:{}", endpoint.local_addr().unwrap().port());
+        let server = tokio::spawn(async move { endpoint.accept().await.unwrap().await.unwrap() });
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            ClientTransport::connect(&url, Some(&identity.certificate_sha256()), None),
+        )
+        .await
+        .expect("the other address answers")
+        .unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -163,10 +163,13 @@ export function StartTaskSheet({
           extra: { request: plan.request, ...(host ? { host } : {}) },
         });
         const settled = await Promise.race([done, new Promise<null>((r) => setTimeout(() => r(null), 3_000))]);
+        // Closed while it was on its way: the outbox keeps the job, and the person is somewhere else now.
+        if (!alive.current) return;
         if (settled?.task) follow(settled.task);
         else onClose();
       } else {
-        follow(await backend.startTask!(plan.request));
+        const started = await backend.startTask!(plan.request);
+        if (alive.current) follow(started);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

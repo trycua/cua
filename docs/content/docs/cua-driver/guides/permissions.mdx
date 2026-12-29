@@ -7,8 +7,12 @@ import { Callout } from 'fumadocs-ui/components/callout';
 
 Every call, from the CLI, MCP, the SDK, or a daemon, passes the same
 authorization check inside the runtime before it touches the desktop. The
-trusted launcher configures it at startup; an agent cannot change it from a
-tool call, and a running daemon cannot be reconfigured (restart it).
+trusted launcher configures it at startup, and changing the mode, policies or
+manifest means restarting the daemon. An agent cannot change any of it from a
+tool call. Only
+[browser grants](/cua-driver/guides/browsers#attach-to-a-logged-in-profile) can
+change while it runs: a local operator can confirm one on a standard-mode daemon
+or revoke it.
 
 Every call must pass all of these layers, and each can only narrow:
 
@@ -18,7 +22,7 @@ Every call must pass all of these layers, and each can only narrow:
 4. User policy, `CUA_DRIVER_POLICY_FILE`.
 5. The permission mode.
 6. The capability manifest, when configured.
-7. A launch grant or host decision for a residual boundary.
+7. A launch grant, live grant or host decision for a residual boundary.
 
 ## Choose a mode
 
@@ -53,7 +57,7 @@ What `standard` allows:
 | Driver-owned isolated browser; read page content | Allow |
 | Upload, download, screenshot, record to validated paths | Allow |
 | Terminate a process this runtime launched | Allow (fingerprint rechecked) |
-| Attach to a logged-in Chromium profile | Needs `--grant existing-profile` or host approval |
+| Attach to a logged-in Chromium profile | Needs `--grant existing-profile` at startup, a live `cua-driver grant existing-profile`, or host approval |
 | Terminate a foreign process; raise an OS permission prompt from a tool; unknown risky operations | Deny |
 
 Input that would land on a macOS security or consent prompt (an administrator

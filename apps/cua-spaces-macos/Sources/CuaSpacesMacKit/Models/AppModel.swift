@@ -1019,6 +1019,11 @@ public final class AppModel {
                 Task { await persistent.loadAgents() }
             }
             if selection == nil, let first = sidebar.selectedId { selection = .space(first) }
+            // The previews of Spaces that are gone (deleted from another
+            // computer, no longer shared) go too, once the list is whole: a
+            // computer that did not answer has not lost its Spaces. As the
+            // list is now: a newer read may have shown while this waited.
+            if !listIncomplete, !listStale, rosterError == nil { thumbnails.retain(Set(spaces.map(\.id))) }
             // A preview for every running Space from the daemon's cache
             // (it survives restarts), before one is opened.
             let running = streamableSpaceIds
@@ -2368,8 +2373,7 @@ public final class AppModel {
         case "launch-at-login":
             setLaunchAtLogin(option == "on")
         case "keyvault-auto-wipe":
-            await keyvault.setAutoWipe(option == "on")
-            if let error = keyvault.error { show(error: error) }
+            if let error = await keyvault.setAutoWipe(option == "on").error { show(error: error) }
         case "keyvault-site-icons":
             settings.keyvaultSiteIcons = option == "on"
             saveSettings()
@@ -2378,8 +2382,7 @@ public final class AppModel {
         case "keyvault-unlock-prompt":
             // On shows the prompt (Never ask again off); off is the stored
             // "Never ask again".
-            await keyvault.setSkipUnlockPrompt(option != "on")
-            if let error = keyvault.error { show(error: error) }
+            if let error = await keyvault.setSkipUnlockPrompt(option != "on").error { show(error: error) }
         case "tips", "reset-tips", "close-window", "close-notice":
             // General's Show tips, Reset tips and "When I close the window": the core's rule (`settings::choose`).
             settings = appSettingsChoose(settings: settings, row: row, option: option)

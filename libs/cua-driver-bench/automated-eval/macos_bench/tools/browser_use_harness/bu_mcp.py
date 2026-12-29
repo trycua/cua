@@ -11,7 +11,7 @@ this adapter exposes the vendor's own surface unchanged through ONE tool:
   macos_harness(command)   e.g.  macos-harness click --app "TextEdit" --element_index 12 && macos-harness get_app_state --app "TextEdit"
   view_screenshot(path)    stand-in for the Read tool the skill assumes ("open the file on the Screenshot line")
 
-The command string is parsed here (shlex, no shell): only the vendor tools and `skill`, joined by `&&`, with one optional
+The command string is parsed here (no shell): only the vendor tools and `skill`, joined by `&&`, with one optional
 trailing heredoc for paste/type_text/set_value. Pipes, `;`, `||`, redirects and `doctor`, `install`, `approve`, `helper`
 and the like are refused. The server instructions are the output of `macos-harness skill` (the vendor SKILL.md), so the
 text always matches the installed version. view_screenshot only opens files that macos-harness printed on a Screenshot line.
@@ -26,7 +26,6 @@ import base64
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -52,6 +51,44 @@ HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*\n(.*?)\n\
 SHOT_RE = re.compile(r"^Screenshot \(\d+x\d+ px\): (.+)$", re.M)
 
 
+TOKEN = re.compile(
+    r"""(?P<space>\s+|\\\n)|(?P<op>[();<>|&]+)|(?P<single>'[^']*')|(?P<double>"(?:[^"\\]|\\.)*")"""
+    r"""|(?P<escape>\\.)|(?P<plain>[^\s();<>|&'"\\]+)""",
+    re.S,
+)
+
+
+def tokenize(command):
+    """-> list of (text, is_operator), split like a shell does. Quoted text is never an operator."""
+    tokens, word, pos = [], None, 0
+    while pos < len(command):
+        m = TOKEN.match(command, pos)
+        if not m:
+            raise ValueError("no closing quotation or escaped character")
+        kind, text, pos = m.lastgroup, m.group(), m.end()
+        if word is None and text.startswith("#"):  # a comment, up to the end of the line
+            end = command.find("\n", m.start())
+            pos = len(command) if end < 0 else end
+            continue
+        if kind in ("space", "op"):
+            if word is not None:
+                tokens.append((word, False))
+                word = None
+            if kind == "op":
+                tokens.append((text, True))
+            continue
+        if kind == "single":
+            text = text[1:-1]
+        elif kind == "double":
+            text = re.sub(r'\\(["\\])', r"\1", text[1:-1])
+        elif kind == "escape":
+            text = text[1]
+        word = (word or "") + text
+    if word is not None:
+        tokens.append((word, False))
+    return tokens
+
+
 def parse(command):
     """-> list of (argv, stdin|None). Raises ValueError with a message the model can act on."""
     command = command.strip()
@@ -59,14 +96,12 @@ def parse(command):
     m = HEREDOC.search(command)
     if m:
         stdin, command = m.group(3), command[: m.start()].rstrip()
-    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-    lex.whitespace_split = True
     segs, cur = [], []
-    for t in lex:
-        if t == "&&":
+    for t, is_operator in tokenize(command):
+        if is_operator and t == "&&":
             segs.append(cur)
             cur = []
-        elif set(t) <= set("();<>|&"):
+        elif is_operator:
             raise ValueError(
                 "only `macos-harness ...` commands joined by && are allowed (got %r)" % t
             )

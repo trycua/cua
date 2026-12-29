@@ -1246,7 +1246,7 @@ impl InteractiveInputProvider for CuaInteractiveInputProvider {
                     ?delivery_mode,
                     "opened cua-driver interactive input session on a display"
                 );
-                return Ok(Some(Arc::new(driver_input::MacosLease(session))));
+                return Ok(Some(Arc::new(driver_input::HoldingLease::new(session))));
             }
             let native = self.0.native(target)?;
             let pid = i32::try_from(native.pid).map_err(|_| {
@@ -1279,7 +1279,7 @@ impl InteractiveInputProvider for CuaInteractiveInputProvider {
                 queue_capacity = 32,
                 "opened cua-driver interactive input session"
             );
-            Ok(Some(Arc::new(driver_input::MacosLease(session))))
+            Ok(Some(Arc::new(driver_input::HoldingLease::new(session))))
         }
 
         #[cfg(target_os = "windows")]
@@ -2784,11 +2784,8 @@ fn start_platform_capture(
     sink: Arc<dyn CaptureSink>,
     native_geometry: NativeGeometryCallback,
 ) -> Result<Arc<dyn CaptureLease>, ProviderError> {
-    if linux_wayland::active() {
-        linux_wayland::start(native, config, sink, native_geometry)
-    } else {
-        linux_capture::start(native, config, sink, native_geometry)
-    }
+    // X11 targets are streamed by `linux_stream` before this is reached.
+    linux_wayland::start(native, config, sink, native_geometry)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]

@@ -783,6 +783,27 @@ async def test_copy_can_follow_symlinks(backend, tmp_path):
     assert machine.files["/f"] == b"R"
 
 
+async def test_copy_keeps_every_name_of_a_hard_linked_file(backend, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "a.sh").write_text("same")
+    os.chmod(tmp_path / "d" / "a.sh", 0o755)
+    os.link(tmp_path / "d" / "a.sh", tmp_path / "d" / "b.sh")  # as pnpm, uv and git clone do
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o")
+    machine = await _copy_machine(backend, tmp_path, t)
+    assert machine.files == {"/o/a.sh": b"same", "/o/b.sh": b"same"}
+    assert {"chmod 755 /o/a.sh", "chmod 755 /o/b.sh"} <= set(ran(machine))
+
+
+async def test_the_chown_of_a_copied_link_leaves_the_file_it_names_alone(backend, tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f").write_text("f")
+    os.symlink("/etc/shadow", tmp_path / "d" / "ln")
+    t = Template(file_context_path=tmp_path).from_base_image().copy("d", "/o", user="bob")
+    commands = ran(await _copy_machine(backend, tmp_path, t))
+    assert "chown -h bob /o/ln" in commands and "chown bob /o/ln" not in commands
+    assert "chown bob /o/f" in commands
+
+
 async def test_the_chown_of_a_copy_defaults_to_the_current_user(backend, tmp_path):
     (tmp_path / "f").write_text("f")
     t = Template(file_context_path=tmp_path).from_base_image().set_user("bob").copy("f", "/x")

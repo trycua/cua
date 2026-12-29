@@ -6,7 +6,7 @@ const isObject = (value: unknown): value is Fields =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 // Rendering an object as text would throw, so show it as JSON
-const toText = (value: unknown): string =>
+export const toText = (value: unknown): string =>
   typeof value === 'string' ? value : value == null ? '' : (JSON.stringify(value) ?? '');
 
 const toTextParts = (value: unknown): Fields[] =>
@@ -14,7 +14,8 @@ const toTextParts = (value: unknown): Fields[] =>
     .filter(isObject)
     .map((part) => (part.text === undefined ? part : { ...part, text: toText(part.text) }));
 
-function toAction(value: unknown): Fields {
+/** Give an action from an agent the shape the components render. */
+export function toAction(value: unknown): Fields {
   if (!isObject(value)) return { type: 'unknown' };
   const action: Fields = {};
   for (const [key, field] of Object.entries(value)) {

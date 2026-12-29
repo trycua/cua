@@ -231,6 +231,19 @@ pub struct Ledger {
     cap: usize,
 }
 
+/// The stored epoch, 0 when none was ever set. One that cannot be read is an
+/// error: taking it for 0 would let every fenced-off client in again.
+fn read_epoch(dir: &Path) -> std::io::Result<u64> {
+    let text = match fs::read_to_string(dir.join(EPOCH_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    text.trim()
+        .parse()
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, format!("{EPOCH_FILE}: {e}")))
+}
+
 impl Ledger {
     /// Loads (and compacts) the ledger in `dir`, recording every key that was
     /// still running in a previous server process as lost.
@@ -291,10 +304,7 @@ impl Ledger {
                 entries.insert(id.clone(), Entry { record, line_bytes });
             }
         }
-        let epoch = fs::read_to_string(dir.join(EPOCH_FILE))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let epoch = read_epoch(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             file,
@@ -508,6 +518,17 @@ mod tests {
         // Compacted to one line per key.
         let text = fs::read_to_string(dir.path().join(LEDGER_FILE)).unwrap();
         assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_epoch_is_not_taken_for_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Ledger::open(dir.path()).unwrap().epoch(), 0);
+        Ledger::open(dir.path()).unwrap().advance(7).unwrap();
+        assert_eq!(Ledger::open(dir.path()).unwrap().epoch(), 7);
+        fs::write(dir.path().join(EPOCH_FILE), "").unwrap();
+        let refused = Ledger::open(dir.path()).err().expect("epoch lost");
+        assert_eq!(refused.kind(), ErrorKind::InvalidData);
     }
 
     #[test]

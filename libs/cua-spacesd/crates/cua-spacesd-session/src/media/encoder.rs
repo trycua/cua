@@ -22,7 +22,7 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cua_spacesd_provider_api::{CaptureEvent, CaptureSink, OwnedFrame, PixelFormat};
 
@@ -270,6 +270,16 @@ impl Drop for EncodeStats {
     }
 }
 
+/// Wait after the first failure; it doubles up to [`MAX_FAILURE_BACKOFF`].
+const FAILURE_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(2);
+
+fn failure_backoff(failures: u32) -> Duration {
+    FAILURE_BACKOFF
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(MAX_FAILURE_BACKOFF)
+}
+
 fn encode_loop(
     shared: Arc<Shared>,
     factory: Arc<dyn FrameEncoderFactory>,
@@ -281,6 +291,10 @@ fn encode_loop(
     let mut codec_epoch = 0u64;
     let mut failures = 0u32;
     let mut stats = EncodeStats::default();
+    // When a new frame, and a replay of the last one, may be encoded: a
+    // failing or slow encoder is retried at a bounded rate.
+    let mut frames_from = Instant::now();
+    let mut replays_from = frames_from;
     loop {
         let (frame, force_keyframe, new_bitrate, new_fps) = {
             let mut slot = shared
@@ -292,13 +306,25 @@ fn encode_loop(
                     return;
                 }
                 let replay = slot.force_keyframe && slot.pending.is_none() && slot.last.is_some();
-                if slot.pending.is_some() || replay {
-                    break;
-                }
-                slot = shared
-                    .wake
-                    .wait(slot)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ready_at = if slot.pending.is_some() {
+                    Some(frames_from)
+                } else {
+                    replay.then_some(replays_from)
+                };
+                slot = match ready_at.map(|at| at.saturating_duration_since(Instant::now())) {
+                    Some(Duration::ZERO) => break,
+                    Some(wait) => {
+                        shared
+                            .wake
+                            .wait_timeout(slot, wait)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0
+                    }
+                    None => shared
+                        .wake
+                        .wait(slot)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                };
             }
             let frame = match slot.pending.take() {
                 Some(frame) => {
@@ -344,6 +370,14 @@ fn encode_loop(
                     tracing::warn!(target: "cua_spacesd_client::encoder", %error, failures, "encoder creation failed");
                     sink.on_event(CaptureEvent::Suspended("encoder_failed".into()));
                     encoder = None;
+                    frames_from = Instant::now() + failure_backoff(failures);
+                    replays_from = frames_from;
+                    // A still screen sends no other frame to try again with.
+                    shared
+                        .slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .force_keyframe = true;
                     continue;
                 }
             }
@@ -383,7 +417,10 @@ fn encode_loop(
             }
             Ok(None) => {
                 if force_keyframe {
-                    // Keep the request pending until an IDR actually leaves.
+                    // Keep the request pending until an IDR actually leaves,
+                    // offering the last frame again once per frame interval.
+                    replays_from =
+                        Instant::now() + Duration::from_secs(1) / u32::from(max_fps.max(1));
                     let mut slot = shared
                         .slot
                         .lock()
@@ -395,6 +432,8 @@ fn encode_loop(
                 failures += 1;
                 tracing::warn!(target: "cua_spacesd_client::encoder", %error, failures, "encode failed; recreating encoder");
                 encoder = None;
+                frames_from = Instant::now() + failure_backoff(failures);
+                replays_from = frames_from;
                 let mut slot = shared
                     .slot
                     .lock()
@@ -645,5 +684,84 @@ mod tests {
         assert_eq!((fourth[3].width_px, fourth[3].height_px), (80, 60));
         assert_eq!(created.load(Ordering::SeqCst), 2);
         pipeline.stop();
+    }
+
+    /// Answers every call with the scripted step, counting the calls.
+    #[derive(Clone, Default)]
+    struct Scripted {
+        /// Creations that fail before one succeeds.
+        failed_creations: u32,
+        /// Encoding succeeds with no output instead of failing.
+        silent: bool,
+        created: Arc<AtomicU32>,
+        encoded: Arc<AtomicU32>,
+    }
+
+    impl FrameEncoder for Scripted {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn encode(
+            &mut self,
+            _frame: &RawVideoFrame<'_>,
+            _force_keyframe: bool,
+        ) -> Result<Option<EncodedVideo>, EncoderError> {
+            self.encoded.fetch_add(1, Ordering::SeqCst);
+            if self.silent {
+                Ok(None)
+            } else {
+                Err(EncoderError("scripted".into()))
+            }
+        }
+    }
+
+    impl FrameEncoderFactory for Scripted {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn create(&self, _config: &EncoderConfig) -> Result<Box<dyn FrameEncoder>, EncoderError> {
+            if self.created.fetch_add(1, Ordering::SeqCst) < self.failed_creations {
+                return Err(EncoderError("scripted".into()));
+            }
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    /// The calls one still frame causes in half a second.
+    fn encodes_of_one_frame(script: Scripted) -> u32 {
+        let encoded = script.encoded.clone();
+        let pipeline =
+            EncodingPipeline::start(Arc::new(script), 30, 2000, Arc::new(Collect::default()));
+        pipeline.submit(raw(64, 48));
+        std::thread::sleep(Duration::from_millis(500));
+        pipeline.stop();
+        encoded.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn an_encoder_that_keeps_failing_is_retried_at_a_bounded_rate() {
+        let encodes = encodes_of_one_frame(Scripted::default());
+        assert!((2..=10).contains(&encodes), "{encodes} attempts");
+    }
+
+    #[test]
+    fn an_encoder_without_output_is_offered_the_frame_once_per_interval() {
+        let encodes = encodes_of_one_frame(Scripted {
+            silent: true,
+            ..Scripted::default()
+        });
+        assert!((2..=20).contains(&encodes), "{encodes} attempts");
+    }
+
+    #[test]
+    fn a_still_screen_is_encoded_once_the_encoder_can_be_created() {
+        let script = Scripted {
+            failed_creations: 2,
+            ..Scripted::default()
+        };
+        let encodes = encodes_of_one_frame(script);
+        assert!(encodes >= 1, "never tried again");
     }
 }

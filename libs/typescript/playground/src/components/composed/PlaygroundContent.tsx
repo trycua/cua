@@ -175,7 +175,7 @@ export function PlaygroundContent({
 
       if (!computerInfo) {
         onToast?.('Please select a sandbox to interact with.', 'error');
-        return;
+        return false;
       }
 
       // Check if the selected computer is stopped
@@ -184,7 +184,7 @@ export function PlaygroundContent({
           'Cannot start chat: The selected sandbox is stopped. Please start it first.',
           'error'
         );
-        return;
+        return false;
       }
 
       // Convert ComputerInfo to Computer
@@ -238,7 +238,9 @@ export function PlaygroundContent({
       console.error('Failed to create chat:', error);
       onToast?.('Failed to create chat', 'error');
       dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
+      return false;
     }
+    return true;
   };
 
   // Create a draft chat for the empty state (not persisted until first message)

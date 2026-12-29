@@ -5,6 +5,7 @@ on:
     paths:
       - "libs/cua-bench/**"
       - "libs/cua-bench-rl/**"
+      - "libs/cua-bench-s1/**"
       - "libs/python/cua-sandbox/**"
       - ".github/workflows/ci-py-bench.yml"
       - ".github/workflows/py-reusable-build.yml"
@@ -38,6 +39,8 @@ jobs:
     steps:
       - name: Check out Cua
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -76,6 +79,8 @@ jobs:
     steps:
       - name: Check out Cua
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
@@ -89,3 +94,35 @@ jobs:
 
       - name: Tests
         run: uv run --frozen pytest -q
+
+  test-s1:
+    name: cua-bench-s1 (tasks, generators, scoring) tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CUA_TELEMETRY_ENABLED: "false"
+    defaults:
+      run:
+        working-directory: libs/cua-bench-s1/python
+    steps:
+      - name: Check out Cua
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: libs/cua-bench-s1/python/pyproject.toml
+
+      # The package has no uv.lock; its pyproject.toml bounds the versions.
+      - name: Install
+        run: |
+          uv venv
+          uv pip install -e . --group test
+
+      # The live tests start containers and stay skipped without CUA_BENCH_S1_LIVE=1.
+      - name: Tests
+        run: .venv/bin/python -m pytest -q -rs

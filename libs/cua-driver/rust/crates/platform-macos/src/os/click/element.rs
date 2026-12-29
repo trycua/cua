@@ -877,9 +877,8 @@ pub(super) fn gate_covers_pointer(
             .is_execute()
 }
 
-/// Click an element that does not advertise AXPress by what it can take instead; `None` when
-/// nothing fits. A label or row of an AppKit collection is one: a verified AXSelected write beats a
-/// hollow press.
+/// Click an element with no working AXPress by what it can take instead; `None` when nothing fits.
+/// A label or row of an AppKit collection is one: a verified AXSelected write beats a hollow press.
 pub(super) fn click_without_press(
     click: &ElementClick,
     role: &str,
@@ -911,6 +910,14 @@ pub(super) fn click_without_press(
     let aim = || center.and_then(|point| click.pixel_target(point));
     if is_text_entry_role(role) && selection.is_none() {
         return focus_text_entry(click, role, aim).map(Some);
+    }
+
+    // Date and time segments take keyboard focus even though they aren't text roles.
+    // If AX focus fails, keep the guarded pointer route below.
+    if selection.is_none() && role == "AXIncrementor" && text::is_date_or_time_segment(element) {
+        if let Ok(focused) = focus_text_entry(click, role, || None) {
+            return Ok(Some(focused));
+        }
     }
 
     // Chromium performs AXPress only in screen-reader mode, and AX reports success all the same.
@@ -1127,7 +1134,9 @@ pub(super) fn perform_ax_click(
     let unadvertised = !advertised.iter().any(|action| action == ax_action);
     let press = ax_action == "AXPress";
     let desktop_changed = || target.epoch != desktop().snapshot().epoch;
-    if press && unadvertised {
+    // Chromium in screen-reader mode advertises a press on a date segment that does nothing.
+    let segment = press && role == "AXIncrementor" && text::is_date_or_time_segment(element);
+    if press && (unadvertised || segment) {
         ensure_sheet_target(&click.element)?;
         if desktop_changed() {
             ensure_observed_identity(&click.element)?;

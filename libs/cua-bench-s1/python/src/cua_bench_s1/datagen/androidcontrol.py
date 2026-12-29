@@ -169,7 +169,7 @@ def _parse_rect(raw: bytes | None) -> tuple[int, int, int, int]:
     if raw is None:
         return (0, 0, 0, 0)
     f = pb.parse_message(raw)
-    return (pb.get_int(f, 1), pb.get_int(f, 2), pb.get_int(f, 3), pb.get_int(f, 4))
+    return (pb.get_int32(f, 1), pb.get_int32(f, 2), pb.get_int32(f, 3), pb.get_int32(f, 4))
 
 
 def _parse_node(raw: bytes) -> A11yNode:
@@ -196,26 +196,25 @@ def _parse_node(raw: bytes) -> A11yNode:
 
 def parse_forest(raw: bytes) -> list[A11yNode]:
     """AndroidAccessibilityForest -> flat list of every node across every
-    window's tree (field numbers per the upstream .proto, see module docstring)."""
-    forest_fields = pb.parse_message(raw)
+    window's tree (field numbers per the upstream .proto, see module docstring).
+
+    Observed in practice: a small fraction of episodes ends in the middle of a
+    field -- consistent with an upstream capture-size cap on the forest byte
+    string rather than a bug in this reader. Every complete node is kept; the cut
+    one is dropped, not guessed at: an element that's missing is a smaller
+    elements list, not a corrupted one."""
+    forest_fields = pb.parse_message(raw, on_truncation="keep")
     nodes: list[A11yNode] = []
     for window_raw in pb.get_repeated_msg(forest_fields, 1):  # Forest.windows = 1
-        window_fields = pb.parse_message(window_raw)
+        window_fields = pb.parse_message(window_raw, on_truncation="keep")
         tree_raw = pb.get_msg(window_fields, 11)  # Window.tree = 11
         if tree_raw is None:
             continue
-        tree_fields = pb.parse_message(tree_raw)
+        tree_fields = pb.parse_message(tree_raw, on_truncation="drop")
         for node_raw in pb.get_repeated_msg(tree_fields, 1):  # Tree.nodes = 1
             try:
                 nodes.append(_parse_node(node_raw))
-            except (IndexError, ValueError):
-                # Observed in practice: the very last node of the very last
-                # window in a small fraction of episodes has its final field
-                # cut a byte or two short of a complete tag+length+value --
-                # consistent with an upstream capture-size cap on the forest
-                # byte string rather than a bug in this reader. Dropped, not
-                # guessed at: an element that's missing is a smaller elements
-                # list, not a corrupted one.
+            except ValueError:
                 continue
     return nodes
 

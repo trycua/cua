@@ -61,7 +61,7 @@ pub fn launchd_plist(spec: &ServiceSpec) -> String {
   <key>ProgramArguments</key>
   <array>
     <string>{exe}</string>
-    <string>runner</string>
+    <string>ci</string>
     <string>serve</string>
     <string>--pool</string>
     <string>{pool}</string>
@@ -101,7 +101,7 @@ pub fn systemd_unit(spec: &ServiceSpec) -> String {
     format!(
         "[Unit]\nDescription=Cua CI: GitHub Actions jobs on Cua Spaces (pool {pool})\n\
          After=network-online.target\nWants=network-online.target\n\n\
-         [Service]\nType=simple\nExecStart={exe} runner serve --pool {pool}\n{env}\
+         [Service]\nType=simple\nExecStart={exe} ci serve --pool {pool}\n{env}\
          Restart=always\nRestartSec=30\nStandardOutput=append:{log}\nStandardError=append:{log}\n\n\
          [Install]\nWantedBy=default.target\n",
         pool = spec.pool,
@@ -297,7 +297,7 @@ mod tests {
         assert!(p.contains("<key>Label</key><string>ai.cua.runner.trycua</string>"));
         assert!(p.contains(
             "<string>/Applications/Cua Spaces.app/Contents/Resources/native/cua</string>\n    \
-             <string>runner</string>\n    <string>serve</string>\n    <string>--pool</string>\n    \
+             <string>ci</string>\n    <string>serve</string>\n    <string>--pool</string>\n    \
              <string>trycua</string>"
         ));
         assert!(p.contains("<key>CUA_HOME</key><string>/Users/me/.cua</string>"));
@@ -311,7 +311,7 @@ mod tests {
     fn systemd_unit_runs_serve_for_the_pool() {
         let u = systemd_unit(&spec());
         assert!(u.contains(
-            "ExecStart=\"/Applications/Cua Spaces.app/Contents/Resources/native/cua\" runner \
+            "ExecStart=\"/Applications/Cua Spaces.app/Contents/Resources/native/cua\" ci \
              serve --pool trycua"
         ));
         assert!(u.contains("Environment=\"CUA_HOME=/Users/me/.cua\""));

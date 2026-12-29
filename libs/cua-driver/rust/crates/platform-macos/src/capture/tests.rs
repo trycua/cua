@@ -195,6 +195,97 @@ fn a_skipped_shared_display_attempt_is_reported_without_marking_timeout() {
     );
 }
 
+#[test]
+fn shared_display_timeout_skips_native_fallback_and_marks_timed_out() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let recorder = ShotRecorder::new();
+    let stage = recorder.begin(shared_display::BACKEND_NAME);
+    assert_eq!(
+        recorder.active_backend(),
+        Some(shared_display::BACKEND_NAME)
+    );
+    let skip = shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 5_000);
+    recorder.record(skip.clone());
+    drop(stage);
+    assert_eq!(recorder.active_backend(), None);
+
+    let (taken, attempts) = route_after_shared_display::<&str>(
+        false,
+        true,
+        deadline,
+        || start,
+        Some(skip),
+        |backend, _| panic!("native backend {backend:?} must not run after shared_display timeout"),
+        &recorder,
+    );
+    assert!(taken.is_none());
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
+    assert_eq!(attempts[0].outcome, SkippedBudget);
+    assert_eq!(recorder.attempts().len(), 1);
+    let refused = failure(7, false, &attempts, Duration::from_millis(5_000));
+    assert_eq!(refused.fault().unwrap().reason, Some("timed_out"));
+}
+
+#[test]
+fn shared_display_non_timeout_skip_falls_back_to_screencapturekit_with_remaining_deadline() {
+    use shared_display::{OcclusionReason, SkipReason};
+
+    let cases = [
+        (
+            SkipReason::Occluded(OcclusionReason::Window { layer: 0 }),
+            AttemptOutcome::Skipped,
+        ),
+        (SkipReason::Stale, AttemptOutcome::Skipped),
+        (SkipReason::WorkerStalled, Stalled),
+        (SkipReason::WorkerFailed, Error),
+    ];
+    for (reason, expected_outcome) in cases {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(5);
+        let after_skip = start + Duration::from_millis(12);
+        let recorder = ShotRecorder::new();
+        let skip = shared_display::skip_attempt(reason, 12);
+        recorder.record(skip.clone());
+        let mut observed_deadline = None;
+        let (taken, attempts) = route_after_shared_display(
+            false,
+            true,
+            deadline,
+            || after_skip,
+            Some(skip.clone()),
+            |backend, given_deadline| {
+                assert_eq!(backend, Screencapturekit);
+                observed_deadline = Some(given_deadline);
+                Ok("sck")
+            },
+            &recorder,
+        );
+        assert_eq!(taken, Some("sck"));
+        assert_eq!(observed_deadline, Some(deadline));
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].backend, shared_display::BACKEND_NAME);
+        assert_eq!(attempts[0].outcome, expected_outcome);
+        assert_eq!(attempts[1].backend, Screencapturekit.name());
+        assert_eq!(attempts[1].outcome, Done);
+        assert_eq!(recorder.attempts().len(), 2);
+
+        let native_errors = vec![
+            skip,
+            ShotAttempt {
+                backend: Screencapturekit.name(),
+                ms: 15,
+                outcome: Error,
+                retake: false,
+                detail: Some("window closed".to_owned()),
+            },
+        ];
+        let failed = failure(7, false, &native_errors, Duration::from_millis(27));
+        assert_eq!(failed.fault().unwrap().reason, None);
+    }
+}
+
 /// The bounds of a window that hangs over the edge of its display don't tell
 /// how large a capture is, but the screenshot the caller aims by does.
 #[test]
@@ -1472,20 +1563,37 @@ fn finalize_capture_handles_unplaced_shot_confirmation_and_preverified_shot() {
 fn route_records_each_attempt_incrementally_and_shared_display_timeout_is_budget_skip() {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(5);
-    let mut streamed = Vec::new();
+    let recorder = ShotRecorder::new();
+    let mut active_during_ask = Vec::new();
     let (image, attempts) = route_recording(
         false,
         true,
         deadline,
         || start,
-        |backend, _| match backend {
-            Screencapturekit => Err(Miss::new(Error, "not listed")),
-            Skylight => Ok("sky"),
-            Screencapture => panic!("disabled screencapture must not be asked"),
+        |backend, _| {
+            active_during_ask.push((backend.name(), recorder.active_backend()));
+            match backend {
+                Screencapturekit => Err(Miss::new(Error, "not listed")),
+                Skylight => Ok("sky"),
+                Screencapture => panic!("disabled screencapture must not be asked"),
+            }
         },
-        |attempt| streamed.push((attempt.backend, attempt.outcome)),
+        &recorder,
     );
     assert_eq!(image, Some("sky"));
+    assert_eq!(
+        active_during_ask,
+        vec![
+            ("screencapturekit", Some("screencapturekit")),
+            ("skylight", Some("skylight")),
+        ]
+    );
+    assert_eq!(recorder.active_backend(), None);
+    let streamed: Vec<_> = recorder
+        .attempts()
+        .into_iter()
+        .map(|attempt| (attempt.backend, attempt.outcome))
+        .collect();
     assert_eq!(
         streamed,
         vec![
@@ -1501,4 +1609,12 @@ fn route_records_each_attempt_incrementally_and_shared_display_timeout_is_budget
     assert_eq!(skip.detail.as_deref(), Some("timed_out"));
     let refused = failure(7, false, &[skip], Duration::from_millis(12));
     assert_eq!(refused.fault().unwrap().reason, Some("timed_out"));
+
+    let stalled = shared_display::skip_attempt(shared_display::SkipReason::WorkerStalled, 0);
+    assert_eq!(stalled.outcome, Stalled);
+    assert_eq!(stalled.detail.as_deref(), Some("worker_stalled"));
+
+    let failed = shared_display::skip_attempt(shared_display::SkipReason::WorkerFailed, 1);
+    assert_eq!(failed.outcome, Error);
+    assert_eq!(failed.detail.as_deref(), Some("worker_failed"));
 }

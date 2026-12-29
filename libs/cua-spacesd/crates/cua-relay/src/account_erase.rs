@@ -215,6 +215,14 @@ async fn run(relay: &Relay, sub: &str, given: &[String]) -> Result<serde_json::V
         }
     }
 
+    // Where others' records still name it: team machines it left, and Spaces
+    // kept from its computers.
+    relay
+        .directory
+        .forget_account(sub)
+        .await
+        .map_err(|e| failed("directory", format!("{e:?}")))?;
+
     // 4. Teams (so team access to others' machines goes too).
     let teams = relay
         .teams

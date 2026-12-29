@@ -319,7 +319,8 @@ def strip_stream_file(path: Path) -> int:
         return 0
     before = path.stat().st_size
     out: list[str] = []
-    for raw in path.read_text("utf-8", "replace").splitlines():
+    # Not splitlines(): it also splits at U+2028, U+2029 and U+0085, which JSON strings may hold.
+    for raw in path.read_text("utf-8", "replace").removesuffix("\n").split("\n"):
         head, sep, body = raw.partition("\t") if not raw.startswith("{") else ("", "", raw)
         try:
             obj = json.loads(body)
@@ -783,36 +784,12 @@ def evaluate_probe(
     """Call the task's evaluate.py (interface from #59 plus the optional --sentinel and diagnostics)."""
     assert task.probe_dir is not None
     result = artifacts / "evaluator-result.json"
-    command = [
-        sys.executable,
-        str(task.probe_dir / "evaluate.py"),
-        "--seed",
-        str(seed),
-        "--state",
-        str(paths["state"]),
-        "--events",
-        str(paths["events"]),
-        "--result",
-        str(result),
-        "--sentinel",
-        str(sentinel_log),
-    ]
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=120)
-    (artifacts / "evaluator.stderr").write_text(completed.stderr[-4000:], "utf-8")
-    if not result.is_file():
-        return {"passed": False, "score": None, "error": "evaluator wrote no result"}
-    data = json.loads(result.read_text("utf-8"))
-    return {
-        "passed": bool(data.get("passed")),
-        "score": data.get("score"),
-        "checks": {
-            name: bool(check.get("passed")) if isinstance(check, dict) else check
-            for name, check in (
-                data.get("checks") or (data.get("detail") or {}).get("checks") or {}
-            ).items()
-        },
-        "diagnostics": data.get("diagnostics"),
-    }
+    command = v2.probe_command(task.probe_dir, seed, paths["state"], paths["events"], result)
+    return v2.evaluation_fields(
+        v2.run_evaluator(
+            [*command, "--sentinel", str(sentinel_log)], result, timeout=120, logs=artifacts
+        )
+    )
 
 
 def _collect_linux_evidence(artifacts: Path, arm: str, failed: bool) -> None:
@@ -1245,21 +1222,26 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
             if cdb is not None:
                 rc = claude.get("returncode")
                 evaluation = cdb.evaluate(124 if rc is None else int(rc))
-                snapshot_workspace(cdb.workspace, artifacts / "workspace-final.tgz")
-                peeks = evaluator_peeks(events, spec.get("peek_patterns", []))
-                if not spec.get("coding_tools"):
-                    side_door |= set(side_door_scan(events))
             else:
                 evaluation = evaluate_probe(
                     task, seed, paths, artifacts, artifacts / "sentinel.jsonl"
                 )
-        except Exception as error:  # noqa: BLE001 - an evaluator crash is a failed trial, recorded
+        except Exception as error:  # noqa: BLE001 - recorded as a harness error below
             evaluation = {
                 "passed": False,
                 "score": None,
                 "error": f"{type(error).__name__}: {error}",
+                "harness_error": "evaluator_crashed",
             }
-        if evaluation.get("harness_error") and not failure.get("kind"):
+        if cdb is not None:
+            row["snapshot_error"] = snapshot_workspace(
+                cdb.workspace, artifacts / "workspace-final.tgz"
+            )
+            peeks = evaluator_peeks(events, spec.get("peek_patterns", []))
+            if not spec.get("coding_tools"):
+                side_door |= set(side_door_scan(events))
+        stopped = bool(gui_only and gui_only["stopped_trial"])  # final whatever the evaluator did
+        if evaluation.get("harness_error") and not failure.get("kind") and not stopped:
             # no export or no evaluator result: the harness failed, not the agent; re-run, never scored
             failure = {
                 "kind": "harness_evaluator",
@@ -1271,45 +1253,48 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
         failure = {"kind": "harness_exception", "message": f"{type(error).__name__}: {error}"}
         note = failure["message"]
     finally:
-        try:
-            _collect_linux_evidence(
-                artifacts, pia.SOURCE_ARM.get(arm, arm), bool(failure.get("kind"))
-            )
-        finally:
-            if pi_root is not None:
-                pia.keep_config(pi_root, trial_dir / "pi-agent")
-            codex_home = trial_dir / "codex-home" / ".codex"
-            if arm in cxn.ARMS and codex_home.is_dir():
-                try:
-                    arms.unlink_chatgpt_auth(codex_home)
-                except RuntimeError as error:
-                    failure = {"kind": "harness_exception", "message": str(error)}
-                    note = str(error)
-        try:
-            sentinel.stop()
-        except Exception:  # noqa: BLE001
-            pass
+        cleanup = v2.Cleanup()
+        codex_home = trial_dir / "codex-home" / ".codex"
+        if arm in cxn.ARMS and codex_home.is_dir():
+            try:
+                arms.unlink_chatgpt_auth(codex_home)
+            except (OSError, RuntimeError) as error:
+                failure = {"kind": "harness_exception", "message": str(error)}
+                note = str(error)
+        cleanup.run(
+            "linux evidence",
+            _collect_linux_evidence,
+            artifacts,
+            pia.SOURCE_ARM.get(arm, arm),
+            bool(failure.get("kind")),
+        )
+        if pi_root is not None:
+            cleanup.run("pi config", pia.keep_config, pi_root, trial_dir / "pi-agent")
+        cleanup.run("sentinel", sentinel.stop)
         if ctx.recorder and video_raw is None and row.get("recording_started"):
-            video_raw = ctx.recorder.stop()
+            video_raw = cleanup.run("recorder", ctx.recorder.stop)
         if lab is not None:
-            claude_driver.kill_group(lab.pid)
-            lab.wait(timeout=5)
+            cleanup.run("lab", claude_driver.kill_group, lab.pid)
+            cleanup.run("lab exit", lab.wait, 5)
         if watcher is not None:
-            watcher.finish()
+            cleanup.run("front watcher", watcher.finish)
         if guard is not None:
-            guard.finish()
+            cleanup.run("gui-only guard", guard.finish)
         if cdb is not None:
-            cdb.stop_apps()
-        pilot.sweep_processes(str(trial_dir))
+            cleanup.run("task apps", cdb.stop_apps)
+        cleanup.run("trial processes", pilot.sweep_processes, str(trial_dir))
         helper_arm = SOURCE_ARM.get(arm, arm)  # A23: the helper under Codex CLI uses the same build
         if helper_arm in ca.CU_HELPER_ARMS:
             # the adapter and its helper end with claude's process group; a survivor could post input later
-            row["cu_helper_leftover_killed"] = pilot.sweep_processes(
-                str(ca.CU_HELPER_BUILDS[helper_arm].helper)
-            ) + (pilot.sweep_processes(str(ca.CU_HELPER_BUILDS[helper_arm].adapter)))
-        kill_bench_apps()
-        reset_needs_apps(needs)
-        saved = strip_stream_file(stream_path)
+            build = ca.CU_HELPER_BUILDS[helper_arm]
+            row["cu_helper_leftover_killed"] = sum(
+                cleanup.run("helper processes", pilot.sweep_processes, str(path)) or 0
+                for path in (build.helper, build.adapter)
+            )
+        cleanup.run("bench apps", kill_bench_apps)
+        cleanup.run("needed apps", reset_needs_apps, needs)
+        saved = cleanup.run("stream file", strip_stream_file, stream_path)
+        row["cleanup_errors"] = cleanup.errors
     # --- bookkeeping
     quota_after = merge_quota(ctx.quota, summary.get("quota_last"))
     ctx.quota = quota_after
@@ -1428,6 +1413,7 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
             "quota_status": (quota_after or {}).get("status"),
             "disturbance": {
                 "available": bool(summary_sentinel.get("available")),
+                "window_closed": summary_sentinel.get("window_closed"),
                 "front_changes": summary_sentinel.get("front_changes", 0),
                 "front_changed_to": summary_sentinel.get("front_changed_to", []),
                 "key_loss": summary_sentinel.get("key_loss", 0),
@@ -1502,26 +1488,33 @@ def run_attempt(ctx: Ctx, entry: dict[str, Any], attempt: int) -> dict[str, Any]
     return row
 
 
-def snapshot_workspace(workspace: Path, dest: Path) -> None:
-    """Small tarball of the final workspace (no browser profile, no node_modules) for the audit trail."""
-    subprocess.run(
-        [
-            "tar",
-            "-czf",
-            str(dest),
-            "--exclude",
-            ".chromium-profile",
-            "--exclude",
-            "node_modules",
-            "--exclude",
-            ".runtime",
-            "-C",
-            str(workspace.parent),
-            workspace.name,
-        ],
-        capture_output=True,
-        timeout=120,
-    )
+def snapshot_workspace(workspace: Path, dest: Path) -> str | None:
+    """Small tarball of the final workspace (no browser profile, no node_modules) for the audit trail.
+    Returns why it is missing or incomplete, or None: the trial's score does not depend on it."""
+    try:
+        done = subprocess.run(
+            [
+                "tar",
+                "-czf",
+                str(dest),
+                "--exclude",
+                ".chromium-profile",
+                "--exclude",
+                "node_modules",
+                "--exclude",
+                ".runtime",
+                "-C",
+                str(workspace.parent),
+                workspace.name,
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"{type(error).__name__}: {error}"
+    if done.returncode:
+        return f"tar rc {done.returncode}: {done.stderr.decode('utf-8', 'replace')[-300:]}"
+    return None
 
 
 DEFAULT_PEEK_PATTERNS = (

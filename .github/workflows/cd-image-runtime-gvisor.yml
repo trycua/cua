@@ -92,9 +92,11 @@ jobs:
         run: scripts/images/install-release-tools.sh --push-only
       - name: Push
         env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
+          set -euo pipefail
           tag="${TAG#runtime-gvisor-v}"
-          echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u "${{ github.actor }}" --password-stdin
-          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$GHCR_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$GHCR_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           libs/images/runtime-gvisor/push.sh "$tag" out | tee -a "$GITHUB_STEP_SUMMARY"

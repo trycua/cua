@@ -149,13 +149,20 @@ fn canonical_linux_image() -> String {
     canonical_image("linux", None).unwrap_or_else(|_| canonical_for(CanonicalOs::Linux, None))
 }
 
+/// The CLI `CUA_BIN` names, when it is a file.
+pub fn cua_bin_override() -> Option<PathBuf> {
+    non_empty_env("CUA_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+}
+
 /// The `cua` binary: `$CUA_BIN`, the CLI next to the app executable
 /// (bundled sidecar), then the CLI on `PATH`. Its file name is the
 /// platform's ([`cli_file_name`]: `cua.exe` on Windows).
 pub fn find_cua_bin() -> Option<PathBuf> {
     resolve_cua_bin(
         cli_file_name(),
-        non_empty_env("CUA_BIN").map(PathBuf::from),
+        cua_bin_override(),
         std::env::current_exe().ok().as_deref(),
         std::env::var_os("PATH").as_deref(),
     )

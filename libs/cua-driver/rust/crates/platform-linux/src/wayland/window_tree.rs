@@ -7,13 +7,19 @@
 
 use super::{sway_ipc, umbriel_ipc};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Surface {
-    Sway { content: (i32, i32) },
-    Umbriel { identifier: String },
+    Sway {
+        content: (i32, i32),
+    },
+    /// `scale` is the window's output scale, at which Umbriel copies it.
+    Umbriel {
+        identifier: String,
+        scale: f64,
+    },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     pub id: u64,
     pub pid: u32,

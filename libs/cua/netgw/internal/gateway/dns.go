@@ -66,7 +66,18 @@ type resolver struct {
 	upstreams *upstreams
 	client    *dns.Client
 	lookup    func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	// slots are the questions that may be answered at once.
+	slots chan struct{}
 }
+
+const (
+	// maxQuestions is the most questions of one VM answered at once: each
+	// may hold sockets and a thread of the host for seconds.
+	maxQuestions = 256
+	// maxDNSConns is the most TCP connections open to one resolver address
+	// (forwarded connections count as flows; these are the gateway's own).
+	maxDNSConns = 128
+)
 
 func newResolver(g *Gateway) (*resolver, error) {
 	r := &resolver{
@@ -74,6 +85,7 @@ func newResolver(g *Gateway) (*resolver, error) {
 		upstreams: openUpstreams(g.cfg.DNSUpstream, resolvConf),
 		client:    &dns.Client{Timeout: 5 * time.Second},
 		lookup:    net.DefaultResolver.LookupNetIP,
+		slots:     make(chan struct{}, maxQuestions),
 	}
 	mux := dns.HandlerFunc(r.serve)
 	for _, ip := range append([]string{g.cfg.GatewayIP}, g.cfg.DNSIPs...) {
@@ -91,12 +103,12 @@ func newResolver(g *Gateway) (*resolver, error) {
 			return nil, err
 		}
 		go func() {
-			if err := (&dns.Server{PacketConn: udpConn, Handler: mux}).ActivateAndServe(); err != nil {
+			if err := (&dns.Server{PacketConn: udpConn, Handler: mux}).ActivateAndServe(); err != nil && !g.isClosed() {
 				log.Errorf("dns (udp): %v", err)
 			}
 		}()
 		go func() {
-			if err := (&dns.Server{Listener: tcpLn, Handler: mux}).ActivateAndServe(); err != nil {
+			if err := (&dns.Server{Listener: limitListener(tcpLn, maxDNSConns), Handler: mux}).ActivateAndServe(); err != nil && !g.isClosed() {
 				log.Errorf("dns (tcp): %v", err)
 			}
 		}()
@@ -108,7 +120,15 @@ func newResolver(g *Gateway) (*resolver, error) {
 }
 
 func (r *resolver) serve(w dns.ResponseWriter, req *dns.Msg) {
-	m := r.answer(req)
+	var m *dns.Msg
+	select {
+	case r.slots <- struct{}{}:
+		m = r.answer(req)
+		<-r.slots
+	default:
+		// The guest asks again later.
+		m = new(dns.Msg).SetRcode(req, dns.RcodeServerFailure)
+	}
 	size := dns.MinMsgSize
 	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
 		// The size a client gives with EDNS is for UDP only.
@@ -284,11 +304,12 @@ func (r *resolver) forward(req *dns.Msg) *dns.Msg {
 
 // filter removes the refused addresses from every section of m, the reply
 // to a question for name. The answer section is judged as name's (through
-// any CNAME), and the addresses an allowed name keeps there stay reachable
-// for as long as the answer lives. The other sections hold other names'
+// any CNAME), and the addresses kept there are bound to it for as long as
+// the answer lives: an allowed name's stay reachable, and those of a name
+// denied later are refused. The other sections hold other names'
 // addresses, judged by address alone.
 func (r *resolver) filter(m *dns.Msg, rules *policy.File, name string) {
-	answers := &answerFilter{g: r.g, rules: rules, names: []string{name}, bind: rules.DomainVerdict(name) == 1}
+	answers := &answerFilter{g: r.g, rules: rules, names: []string{name}}
 	others := &answerFilter{g: r.g, rules: rules}
 	m.Answer = answers.rrs(m.Answer)
 	m.Ns = others.rrs(m.Ns)
@@ -299,9 +320,8 @@ func (r *resolver) filter(m *dns.Msg, rules *policy.File, name string) {
 type answerFilter struct {
 	g     *Gateway
 	rules *policy.File
+	// names a kept address is bound to ([bindings]).
 	names []string
-	// bind: a kept address is bound to names ([bindings]).
-	bind bool
 }
 
 func (f *answerFilter) rrs(rrs []dns.RR) []dns.RR {
@@ -383,10 +403,8 @@ func (f *answerFilter) keep(ip net.IP, ttl time.Duration) bool {
 		f.g.events.Emit(events.DNSStripped, reason, "", netip.AddrPortFrom(a, 0))
 		return false
 	}
-	if f.bind {
-		for _, name := range f.names {
-			f.g.bound.add(a, name, ttl)
-		}
+	for _, name := range f.names {
+		f.g.bound.add(a, name, ttl)
 	}
 	return true
 }

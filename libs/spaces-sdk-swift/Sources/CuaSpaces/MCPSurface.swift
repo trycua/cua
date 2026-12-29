@@ -232,30 +232,49 @@ public struct Hotspot: Sendable {
             "hotspot_start", ["space": .string(space.rawValue)]))
     }
 
+    /// Stop sharing with **every** Space this computer shares with.
     @discardableResult
     public func stop() async throws -> HotspotStatus {
         HotspotStatus(try await connection.object("hotspot_stop", [:]))
+    }
+
+    /// Stop sharing with one Space, leaving the others as they are.
+    @discardableResult
+    public func stop(sharingWith space: SpaceID) async throws -> HotspotStatus {
+        HotspotStatus(try await connection.object(
+            "hotspot_stop", ["space": .string(space.rawValue)]))
     }
 
     public func status() async throws -> HotspotStatus {
         HotspotStatus(try await connection.object("hotspot_status", [:]))
     }
 
-    /// Scoped: sharing stops on every exit path, including a throw and a
-    /// cancellation. A hotspot left on is someone's Mac still routing a
-    /// sandbox's traffic.
+    /// Scoped: sharing with `space` stops on every exit path, including a
+    /// throw and a cancellation. A hotspot left on is someone's Mac still
+    /// routing a sandbox's traffic, so when the stop itself fails this throws
+    /// that error rather than returning `body`'s value (an error from `body`
+    /// goes first). Sharing with any other Space goes on.
     @discardableResult
     public func sharing<T: Sendable>(with space: SpaceID,
                                      _ body: () async throws -> T) async throws -> T {
         _ = try await start(sharingWith: space)
+        let value: T
         do {
-            let value = try await body()
-            _ = try? await stop()
-            return value
+            value = try await body()
         } catch {
-            _ = try? await stop()
+            _ = try? await stopShielded(space)
             throw error
         }
+        try await stopShielded(space)
+        return value
+    }
+}
+
+extension Hotspot {
+    /// Stops in a task of its own: a cancelled caller's calls can fail before
+    /// they are sent, and this one has to go out.
+    private func stopShielded(_ space: SpaceID) async throws {
+        _ = try await Task { try await stop(sharingWith: space) }.value
     }
 }
 
@@ -317,6 +336,7 @@ extension Space {
     @discardableResult
     public func write(_ text: String, to path: String) async throws -> SpaceFile {
         let target = guestPath(path)
+        defer { SpaceFileCache.shared.invalidate(target, in: id) }
         _ = try await connection.callTool("space_write", [
             "space": .string(id.rawValue),
             "path": .string(target),

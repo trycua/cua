@@ -43,17 +43,23 @@ def fetch(name: str, dest: Path) -> None:
     if dest.exists():
         return
     print(f"downloading {name}", file=sys.stderr)
-    with urllib.request.urlopen(f"{BASE}/{name}", timeout=120) as r, dest.open("wb") as f:
+    part = dest.with_name(
+        dest.name + ".part"
+    )  # an interrupted download is never taken for the file
+    with urllib.request.urlopen(f"{BASE}/{name}", timeout=120) as r, part.open("wb") as f:
         shutil.copyfileobj(r, f)
+        expected = r.headers.get("Content-Length")
+    if expected is not None and part.stat().st_size != int(expected):
+        raise SystemExit(f"incomplete download: {name}")
+    os.replace(part, dest)
 
 
 def safe_extract(tar_path: Path, dest: Path) -> None:
     with tarfile.open(tar_path) as tar:
-        for member in tar.getmembers():
-            target = (dest / member.name).resolve()
-            if not str(target).startswith(str(dest.resolve())):
-                raise SystemExit(f"unsafe path in archive: {member.name}")
-        tar.extractall(dest)
+        try:
+            tar.extractall(dest, filter="data")
+        except tarfile.FilterError as error:
+            raise SystemExit(f"unsafe path in archive: {error}") from error
 
 
 def main() -> int:

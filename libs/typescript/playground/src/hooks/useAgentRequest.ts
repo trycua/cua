@@ -4,15 +4,15 @@
 import { useRef, useCallback, useEffect } from 'react';
 import { usePlayground, useChat, useChatDispatch } from './usePlayground';
 import { classifyTrajectoryError, usePlaygroundTelemetry } from '../telemetry';
-import type { ComputerInfo } from '../adapters/types';
 import type { AgentRun, UnresolvedStep } from '../context/agentRuns';
-import type { AgentMessage, ChatAction, Computer, UserMessage } from '../types';
-import { getComputerId, getComputerName, isVM } from '../types';
+import type { AgentMessage, ChatAction, UserMessage } from '../types';
+import { getComputerName, isVM } from '../types';
 import {
   AgentRequestRejectedError,
   createAgentResponse,
   type AgentResponse,
 } from '../utils/agentClient';
+import { findChatComputer } from '../utils/computers';
 import { requireSecureAgentUrl } from '../utils/endpointUrl';
 import { getErrorMessage } from '../utils/errors';
 
@@ -20,30 +20,6 @@ type Messages = (UserMessage | AgentMessage)[];
 
 const OUTCOME_UNKNOWN_NOTE =
   'The agent may already have carried out this step. Check the screen before you try again.';
-
-function matchesComputerId(info: ComputerInfo, id: string): boolean {
-  if (info.id === id) return true;
-  const vmId = 'vmId' in info ? (info as { vmId?: string | number }).vmId : undefined;
-  return vmId !== undefined && vmId !== null && vmId.toString() === id;
-}
-
-/**
- * The listed record a chat's requests use for both their destination and their credentials, or
- * undefined if the computer is no longer listed.
- * Matches via getComputerId (vmId for cloud VMs, matching useSelectedComputer) first, falling back
- * to computer.id for non-custom records keyed by database id.
- * The URL saved in the chat is never used: the user may have removed that computer since.
- * TODO(cua-sdk): drive the sandbox through @trycua/cua.
- */
-function findChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo | undefined {
-  const computerId = getComputerId(computer);
-  return (
-    (computerId ? computers.find((c) => matchesComputerId(c, computerId)) : undefined) ??
-    (computerId !== computer.id && computer.id
-      ? computers.find((c) => !c.isCustom && c.id === computer.id)
-      : undefined)
-  );
-}
 
 /** Most agent steps one message or retry may run, unless `maxAgentSteps` says otherwise. */
 export const DEFAULT_MAX_AGENT_STEPS = 100;
@@ -56,6 +32,18 @@ function resolveMaxSteps(maxSteps: number | undefined): number {
   return maxSteps !== undefined && Number.isSafeInteger(maxSteps) && maxSteps > 0
     ? maxSteps
     : DEFAULT_MAX_AGENT_STEPS;
+}
+
+/** Wait for an adapter, which cannot be cancelled, but no longer than until the run is aborted. */
+function untilAborted<T>(result: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(result)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 /**
@@ -200,8 +188,8 @@ export function useAgentRequest() {
 
       // Ask the adapter each time: the computer may have been removed since the chat was saved, in
       // another tab, or while this run was going.
-      const computer = findChatComputer(run.computer, await adapters.computer.listComputers());
-      signal.throwIfAborted();
+      const computers = await untilAborted(adapters.computer.listComputers(), signal);
+      const computer = findChatComputer(run.computer, computers);
       if (!computer) {
         throw new Error(
           `The sandbox "${getComputerName(run.computer)}" has been removed, so the request was not sent. Select another sandbox to continue.`
@@ -214,8 +202,10 @@ export function useAgentRequest() {
       }
       const agentUrl = requireSecureAgentUrl(computer.agentUrl);
 
-      const inferenceConfig = await adapters.inference.getConfig(computer, model);
-      signal.throwIfAborted();
+      const inferenceConfig = await untilAborted(
+        adapters.inference.getConfig(computer, model),
+        signal
+      );
 
       // The inference API URL goes in env, not as the agent server URL
       const env: Record<string, string> = { ...inferenceConfig.env };
@@ -311,17 +301,21 @@ export function useAgentRequest() {
           }
           run.iterationCount += 1;
 
-          if (res?.status === 'failed' && res.error) {
+          // A failure can come without a reason: servers send the text of the exception, which can
+          // be empty. Going on would send the failed step again, up to the step limit.
+          const failed = res.status === 'failed';
+          if (failed || !res.output) {
             trackTrajectoryFailed({ model, errorType: 'agent_error' });
             endRun(run);
             if (!agentRuns.isSuperseded(run)) {
-              showError(chatId, res.error);
+              showError(
+                chatId,
+                res.error ||
+                  (failed
+                    ? 'The agent failed without giving a reason.'
+                    : 'The agent sent no reply.')
+              );
             }
-            return;
-          }
-
-          if (!res?.output) {
-            endRun(run);
             return;
           }
 
@@ -398,7 +392,7 @@ export function useAgentRequest() {
 
   // Start a run for the current chat. Returns null, with an error shown, if it is not ready.
   const startRun = useCallback((): AgentRun | null => {
-    const { id: chatId, model, computer } = chatStateRef.current;
+    const { id: chatId, model, computer, messages } = chatStateRef.current;
 
     if (!model || !computer) {
       const missing = model ? 'sandbox' : 'model';
@@ -407,7 +401,7 @@ export function useAgentRequest() {
       return null;
     }
 
-    if (agentRuns.unloadedChats.has(chatId)) {
+    if (agentRuns.isUnloaded({ id: chatId, messages })) {
       showError(
         chatId,
         'The saved messages in this chat have not loaded, so nothing was sent. Open the chat again to load them.'

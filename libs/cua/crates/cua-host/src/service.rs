@@ -438,6 +438,18 @@ pub trait ServiceManager: Send + Sync {
 
 // ------------------------------------------------------------- generators
 
+/// `s` with nothing systemd reads as a specifier (`%h`).
+fn systemd_no_specifiers(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
+/// [`systemd_quote`] for an argument in `ExecStart`, where systemd also puts
+/// in variables (`$NAME`), quoted or not. Not for the program itself, whose
+/// path it takes as it is.
+fn systemd_exec_arg(arg: &str) -> String {
+    systemd_quote(&arg.replace('$', "$$"))
+}
+
 fn systemd_quote(arg: &str) -> String {
     if !arg.is_empty()
         && arg
@@ -448,18 +460,15 @@ fn systemd_quote(arg: &str) -> String {
     } else {
         format!(
             "\"{}\"",
-            arg.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%")
+            systemd_no_specifiers(&arg.replace('\\', "\\\\").replace('"', "\\\""))
         )
     }
 }
 
 /// The systemd unit. `system` = a system unit (root), else a user unit.
 pub fn systemd_unit(spec: &ServiceSpec, system: bool) -> String {
-    let exec = std::iter::once(spec.program.to_string_lossy().into_owned())
-        .chain(spec.args.iter().cloned())
-        .map(|a| systemd_quote(&a))
+    let exec = std::iter::once(systemd_quote(&spec.program.to_string_lossy()))
+        .chain(spec.args.iter().map(|a| systemd_exec_arg(a)))
         .collect::<Vec<_>>()
         .join(" ");
     let mut env = String::new();
@@ -508,8 +517,9 @@ pub fn systemd_unit(spec: &ServiceSpec, system: bool) -> String {
          \n\
          [Install]\n\
          WantedBy={wanted}\n",
-        wd = systemd_quote(&spec.working_dir.to_string_lossy()),
-        log = spec.log_path.to_string_lossy(),
+        // Both are taken to the end of the line: quotes would be part of them.
+        wd = systemd_no_specifiers(&spec.working_dir.to_string_lossy()),
+        log = systemd_no_specifiers(&spec.log_path.to_string_lossy()),
     )
 }
 
@@ -579,8 +589,11 @@ pub fn launchd_plist(spec: &ServiceSpec, label: &str) -> String {
     )
 }
 
+/// Quotes `arg` for a Windows command line that may pass through `cmd.exe`,
+/// which gives `&|<>^()` a meaning outside quotes.
 fn windows_quote(arg: &str) -> String {
-    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+    let special = [' ', '\t', '"', '&', '|', '<', '>', '^', '(', ')'];
+    if !arg.is_empty() && !arg.contains(special) {
         return arg.to_string();
     }
     let mut out = String::from("\"");
@@ -3213,6 +3226,42 @@ mod tests {
         assert_eq!(systemd_quote("a b"), "\"a b\"");
         assert_eq!(systemd_quote("100%"), "\"100%%\"");
         assert_eq!(systemd_quote(""), "\"\"");
+    }
+
+    #[test]
+    fn a_systemd_unit_takes_every_value_as_it_is() {
+        let mut s = spec();
+        s.program = "/opt/100%/cua-spacesd".into();
+        s.args = vec!["https://relay.example/$HOME?a=%h".into()];
+        s.env = vec![("CUA_HOME".into(), "/srv/$x".into())];
+        s.working_dir = "/srv/a b%h".into();
+        s.log_path = "/srv/a b%h/driver.log".into();
+        let u = systemd_unit(&s, false);
+        for line in [
+            "ExecStart=\"/opt/100%%/cua-spacesd\" \"https://relay.example/$$HOME?a=%%h\"\n",
+            "Environment=\"CUA_HOME=/srv/$x\"\n",
+            "WorkingDirectory=/srv/a b%%h\n",
+            "StandardOutput=append:/srv/a b%%h/driver.log\n",
+            "StandardError=append:/srv/a b%%h/driver.log\n",
+        ] {
+            assert!(u.contains(line), "{line}{u}");
+        }
+    }
+
+    #[test]
+    fn a_windows_command_line_keeps_what_cmd_would_act_on_in_quotes() {
+        let mut s = spec();
+        s.program = r"C:\Users\R&D\cua-spacesd.exe".into();
+        s.args = vec!["https://relay.example/?a=1&calc".into(), "a|b>c".into()];
+        s.log_path = r"C:\Users\R&D (x86)\driver.log".into();
+        let line = windows_cmd_line(&s);
+        assert!(
+            line.ends_with(concat!(
+                r#""C:\Users\R&D\cua-spacesd.exe" "https://relay.example/?a=1&calc" "a|b>c""#,
+                r#" >> "C:\Users\R&D (x86)\driver.log" 2>&1"#
+            )),
+            "{line}"
+        );
     }
 
     #[test]

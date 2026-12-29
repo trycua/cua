@@ -448,12 +448,16 @@ jobs:
 
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -z "${REBUILD_TAG:-}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="$INPUT_VERSION"
           else
             VERSION="${RELEASE_REF_NAME#cua-spaces-v}"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           # A semver prerelease, or any build off the canonical repository,
           # becomes a GitHub prerelease (never "latest").
           PRERELEASE=false
@@ -859,12 +863,17 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -z "${REBUILD_TAG:-}" ]; then
-            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+            VERSION="$INPUT_VERSION"
           else
-            echo "version=${RELEASE_REF_NAME#cua-spaces-v}" >> "$GITHUB_OUTPUT"
+            VERSION="${RELEASE_REF_NAME#cua-spaces-v}"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Tauri release config (version, updater feed on this repository)
         shell: bash
         env:
@@ -1233,8 +1242,12 @@ jobs:
           pnpm build
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -z "${REBUILD_TAG:-}" ]; then VERSION="${{ github.event.inputs.version }}"; else VERSION="${RELEASE_REF_NAME#cua-spaces-v}"; fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -z "${REBUILD_TAG:-}" ]; then VERSION="$INPUT_VERSION"; else VERSION="${RELEASE_REF_NAME#cua-spaces-v}"; fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Upload the web UI source maps to Sentry
         uses: ./.github/actions/sentry-upload

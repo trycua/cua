@@ -1004,6 +1004,7 @@ sign_out() {
             fi
         fi
     fi
+    may_clean_home || return 0
     while IFS= read -r h; do
         [ -n "$h" ] || continue
         for name in $SESSION_FILES; do
@@ -1199,12 +1200,20 @@ clean_profiles() {
 # Spaces and their data only with --delete-spaces.
 clean_state() {
     [ -d "$cua_home" ] || return 0
+    if [ "$home_recognised" = 0 ]; then
+        warn "CUA_HOME=$cua_home has no Cua files in it; leaving it alone"
+        return 0
+    fi
+    if ! may_clean_home; then
+        warn "not touching $cua_home: CUA_HOME is a folder that others use too"
+        return 0
+    fi
     if [ "$delete_spaces" = 1 ]; then
         if [ "$volume_mounted" = 1 ]; then
             warn "not deleting $cua_home while Cua Volume is mounted"
             return 0
         fi
-        delete_home
+        rm_path "$cua_home"
         return 0
     fi
     while IFS= read -r h; do
@@ -1241,23 +1250,20 @@ EOF
     fi
 }
 
-# delete_home: the whole cua home, for --delete-spaces. A CUA_HOME that Cua did
-# not create (no Cua files inside) is left alone.
-delete_home() {
-    if [ -n "${CUA_HOME:-}" ] && [ "$home_recognised" = 0 ]; then
-        warn "CUA_HOME=$cua_home has no Cua files in it; leaving it alone"
-        return 0
-    fi
-    rm_path "$cua_home"
+# may_clean_home: whether the cua home may lose files. Names such as bin, config
+# and cache also exist in folders that are not Cua's, so a CUA_HOME that was set
+# by hand must hold Cua files and not be a folder like the user's home.
+may_clean_home() {
+    [ "$home_recognised" = 1 ] && safe_path "$cua_home"
 }
 
-# A CUA_HOME that was set by hand is only deleted when Cua files are in it,
-# checked before any step removes some of them.
+# Checked before any step removes some of the files.
 home_recognised=1
 recognise_home() {
-    [ -n "${CUA_HOME:-}" ] || return 0
+    [ "${cua_home%/}" != "$HOME/.cua" ] || return 0
     home_recognised=0
-    for name in host sandboxes vmm daemon.json config.toml credentials.json spaces.json volume keyvault.sock; do
+    for name in host sandboxes vmm daemon.json config.toml credentials.json spaces.json volume keyvault.sock \
+        cua.sock spacesd env-tokens.json fleet-gc.lock host_consented spaces-install-mode; do
         if [ -e "$cua_home/$name" ]; then home_recognised=1; fi
     done
 }
@@ -1342,6 +1348,47 @@ check_url() {
     esac
 }
 
+# wget_https URL DEST: wget alone follows a redirect from HTTPS to plain HTTP
+# (its --https-only covers recursive downloads only), so each redirect is
+# followed here, and from an https:// URL only to another one. Needs GNU wget:
+# one without --max-redirect fails instead of following on its own.
+wget_https() {
+    at="$1"
+    hops=0
+    while [ "$hops" -le 10 ]; do
+        answer="$(LC_ALL=C wget -S --max-redirect=0 --tries=3 --timeout=60 -O "$2" "$at" 2>&1)" && return 0
+        # Where the last response redirects to, if it is a redirect.
+        next="$(printf '%s\n' "$answer" | tr -d '\r' | awk '
+            $1 ~ /^HTTP\// { code = $2; to = "" }
+            tolower($1) == "location:" { to = $2 }
+            END { if (code ~ /^30[12378]$/) print to }')"
+        case "$next" in
+        //*) next="${at%%:*}:$next" ;;
+        /*)
+            host="${at#*://}"
+            next="${at%%:*}://${host%%/*}$next"
+            ;;
+        esac
+        case "$next" in
+        "") return 1 ;;
+        https://*) ;;
+        *)
+            case "$1|$next" in
+            http://*"|http://"*) ;;
+            *)
+                warn "refusing a redirect to a non-HTTPS URL: $next"
+                return 1
+                ;;
+            esac
+            ;;
+        esac
+        at="$next"
+        hops=$((hops + 1))
+    done
+    warn "too many redirects: $1"
+    return 1
+}
+
 fetch() { # URL DEST
     check_url "$1"
     if has curl; then
@@ -1351,7 +1398,7 @@ fetch() { # URL DEST
         esac
         curl --proto "$proto" --proto-redir "$proto" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
     elif has wget; then
-        wget -q -O "$2" "$1"
+        wget_https "$1" "$2"
     else
         return 1
     fi

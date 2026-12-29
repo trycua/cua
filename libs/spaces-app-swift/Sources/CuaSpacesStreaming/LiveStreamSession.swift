@@ -237,7 +237,8 @@ public final class LiveStreamSession: ObservableObject {
     }
 
     /// Opens the current source. A start while one is in flight joins it;
-    /// a start while streaming does nothing.
+    /// a start while streaming does nothing; one after a failure closes the
+    /// transport that failed and opens another.
     public func start() async {
         // A stream that dropped is already opening again.
         if reconnecting != nil { return }
@@ -246,8 +247,54 @@ public final class LiveStreamSession: ObservableObject {
             return
         }
         // A transport already open (streaming or suspended) stays.
-        guard media == nil else { return }
+        if media != nil {
+            guard case .failed = status else { return }
+            let old = detachTransport()
+            status = .connecting
+            let generation = generation
+            await old.close()
+            // Stopped, started or switched while the old one closed: that
+            // call decides what is open now.
+            guard self.generation == generation else {
+                await opening?.value
+                return
+            }
+        }
         await begin()
+    }
+
+    /// The view showing this session went away while the session was popped
+    /// out: nothing is left to stop it but the panel, when it closes.
+    private(set) var stopsWhenPoppedIn = false
+
+    /// The screen view for this session appeared: starts the stream unless it
+    /// runs already. `name`: who joins presence. Runs in the view's `.task`,
+    /// so it is cancelled when the view goes away.
+    func screenAppeared(as name: String?) async {
+        stopsWhenPoppedIn = false
+        if let name { await joinPresence(as: name) }
+        await refreshWindows()
+        // The view went away while the window list was on its way, and its
+        // stop has already run: a stream opened now is one nobody would stop.
+        guard !Task.isCancelled else { return }
+        if status == .idle { await start() }
+    }
+
+    /// The screen view for this session went away.
+    func screenDisappeared() async {
+        if isPoppedOut {
+            stopsWhenPoppedIn = true
+        } else {
+            await stop()
+        }
+    }
+
+    /// The pop-out showing this session closed.
+    func poppedIn() {
+        isPoppedOut = false
+        guard stopsWhenPoppedIn else { return }
+        stopsWhenPoppedIn = false
+        Task { await stop() }
     }
 
     public func stop() async {
@@ -439,7 +486,7 @@ public final class LiveStreamSession: ObservableObject {
             relay.setSession(id)
             if case let .window(window) = source {
                 currentTargetHandle = TargetHandle(window.id)
-                if window.surfaceSize != .zero { surfaceSize = window.surfaceSize }
+                if let size = StreamGeometry.surface(window.surfaceSize) { surfaceSize = size }
             } else {
                 title = "Full desktop"
             }
@@ -473,9 +520,10 @@ public final class LiveStreamSession: ObservableObject {
             let kind = body["kind"] as? String ?? body["event"] as? String ?? ""
             if let g = body["geometry"] as? [String: Any],
                let w = (g["width_px"] as? NSNumber)?.doubleValue,
-               let h = (g["height_px"] as? NSNumber)?.doubleValue {
+               let h = (g["height_px"] as? NSNumber)?.doubleValue,
+               let size = StreamGeometry.surface(CGSize(width: w, height: h)) {
                 // Authoritative for the coordinate space — see `StreamGeometry`.
-                surfaceSize = CGSize(width: w, height: h)
+                surfaceSize = size
                 decoder?.reset()
                 requestKeyframeThrottled(force: true)
             }
@@ -696,7 +744,8 @@ public final class LiveStreamSession: ObservableObject {
     private var pendingCursor: PresenceCursor?
     private var cursorSend: Task<Void, Never>?
 
-    private func ingest(_ buffer: CVPixelBuffer, descriptor: VideoFrameDescriptor, skipped: Int = 0) {
+    /// Publishes one decoded frame. Internal for tests.
+    func ingest(_ buffer: CVPixelBuffer, descriptor: VideoFrameDescriptor, skipped: Int = 0) {
         lastFrameReceivedAt = descriptor.receivedAt
         openClock.mark(.decoded)
         frame = buffer
@@ -705,7 +754,8 @@ public final class LiveStreamSession: ObservableObject {
         // frame costs one render and the main thread keeps up.
         let dimensions = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
         if lastFrameDimensions != dimensions { lastFrameDimensions = dimensions }
-        let surface = CGSize(width: descriptor.width_px, height: descriptor.height_px)
+        let surface = StreamGeometry.surface(CGSize(width: descriptor.width_px, height: descriptor.height_px))
+            ?? dimensions
         if surfaceSize != surface { surfaceSize = surface }
         // Counted here rather than read from the decoder, which is replaced on
         // every source switch; frames the mailbox replaced were decoded too.
@@ -744,11 +794,17 @@ public final class LiveStreamSession: ObservableObject {
         guard !batch.isEmpty, let media, let sessionID else { return }
         guard let text = try? interactiveInputText(
             session: sessionID, firstSequence: nextInputSequence, events: batch) else { return }
+        do {
+            try media.sendText(json: text)
+        } catch {
+            // It never left: not counted as sent, and said like a refusal.
+            inputFailure = "input was not sent: \(error)"
+            return
+        }
         sentBatches.append((first: nextInputSequence, events: batch))
         if sentBatches.count > Self.resendableBatches { sentBatches.removeFirst() }
         nextInputSequence += UInt64(batch.count)
         inputEventsSent += batch.count
-        try? media.sendText(json: text)
     }
 
     /// Send a paste chord after putting this Mac's clipboard `text` on the

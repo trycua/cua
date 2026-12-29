@@ -1026,12 +1026,10 @@ impl CloudApi for ModalApi {
     async fn delete(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
         match self.describe(conn, r).await? {
             None => return Ok(()),
-            Some((state, tags)) => {
-                ours(&tags, owner, "delete", &r.id)?;
-                if state == "terminated" && tags.is_empty() {
-                    return Ok(());
-                }
-            }
+            // Modal shows no tags for a finished sandbox: it already ended for
+            // good, so there is nothing to delete and nothing to refuse.
+            Some((state, tags)) if state == "terminated" && tags.is_empty() => return Ok(()),
+            Some((_, tags)) => ours(&tags, owner, "delete", &r.id)?,
         }
         match self
             .call(

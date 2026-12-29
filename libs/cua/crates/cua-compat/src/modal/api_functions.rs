@@ -6,6 +6,7 @@ use crate::modal::functions::{InputState, dec};
 use crate::modal::pb::api as pb;
 use crate::modal::router::TaskClaim;
 use crate::modal::{Caller, errors};
+use std::ops::Bound;
 use std::time::Duration;
 use tonic::{Request, Response, Status};
 
@@ -242,6 +243,17 @@ impl Api {
         let q = r.into_inner();
         let m = &self.0;
         let deploy = q.app_state == pb::AppState::Deployed as i32 && !q.name.is_empty();
+        for id in q.function_ids.values() {
+            m.function_of(&c, id)?;
+        }
+        for id in q.class_ids.values() {
+            if !m
+                .db
+                .read(|d| d.classes.get(id).is_some_and(|x| x.key_id == c.key_id()))
+            {
+                return Err(errors::not_found(format!("Class {id} not found")));
+            }
+        }
         let now = now_s();
         let out = m.db.write(|d| {
             let a = d
@@ -285,7 +297,7 @@ impl Api {
             .ok_or_else(|| errors::not_found(format!("App {id} not found")))?;
         let mut objects = Vec::new();
         for fid in a.function_ids.values().chain(a.class_ids.values()) {
-            objects.push(self.0.object_for(fid));
+            objects.push(self.0.object_for(&c.key_id(), fid));
         }
         Ok(Response::new(pb::AppGetLayoutResponse {
             app_layout: Some(pb::AppLayout {
@@ -313,7 +325,7 @@ impl Api {
             .chain(a.class_ids.iter())
             .map(|(tag, oid)| pb::AppGetObjectsItem {
                 tag: tag.clone(),
-                object: Some(self.0.object_for(oid)),
+                object: Some(self.0.object_for(&c.key_id(), oid)),
             })
             .collect();
         Ok(Response::new(pb::AppGetObjectsResponse { items }))
@@ -711,9 +723,10 @@ impl Api {
         &self,
         r: Request<pb::FunctionGetInputsRequest>,
     ) -> Resp<pb::FunctionGetInputsResponse> {
-        let t = task(&r)?;
+        let (t, c) = (task(&r)?, caller(&r)?);
         let q = r.into_inner();
         let m = &self.0;
+        m.function_of(&c, &q.function_id)?;
         let batch = q.batch_max_size.max(1) as usize;
         let linger = Duration::from_millis(q.batch_linger_ms);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -755,10 +768,6 @@ impl Api {
                         taken.push((call_id, input_id));
                     }
                     let now = tokio::time::Instant::now();
-                    if let Some(c) = queue.containers.get_mut(&t) {
-                        c.running_inputs += taken.len();
-                        c.last_busy = now;
-                    }
                     for (call_id, input_id) in taken {
                         let Some(call) = fns.calls.get_mut(&call_id) else {
                             continue;
@@ -789,6 +798,15 @@ impl Api {
                             from_input_plane: false,
                         });
                     }
+                    // Those the container gets: it reports an output for each.
+                    if let Some(c) = fns
+                        .queues
+                        .get_mut(&q.function_id)
+                        .and_then(|x| x.containers.get_mut(&t))
+                    {
+                        c.running_inputs += items.len();
+                        c.last_busy = now;
+                    }
                 }
             }
             if !items.is_empty() {
@@ -813,20 +831,24 @@ impl Api {
         &self,
         r: Request<pb::FunctionPutOutputsRequest>,
     ) -> Resp<()> {
-        let t = task(&r)?;
+        let (t, c) = (task(&r)?, caller(&r)?);
         let q = r.into_inner();
         let m = &self.0;
         for it in q.outputs {
             let status = it.result.as_ref().map(|r| r.status).unwrap_or(0);
-            let call_id = if it.function_call_id.is_empty() {
+            // A call of this container's key; any other id is an unknown one.
+            let call_id = {
                 let g = m.fns.lock().expect("fns");
-                g.calls
-                    .values()
-                    .find(|c| c.inputs.iter().any(|s| s.input_id == it.input_id))
-                    .map(|c| c.id.clone())
+                let call = if it.function_call_id.is_empty() {
+                    g.calls
+                        .values()
+                        .find(|x| x.inputs.iter().any(|s| s.input_id == it.input_id))
+                } else {
+                    g.calls.get(&it.function_call_id)
+                };
+                call.filter(|x| x.key_id == c.key_id())
+                    .map(|x| x.id.clone())
                     .unwrap_or_default()
-            } else {
-                it.function_call_id.clone()
             };
             {
                 let mut g = m.fns.lock().expect("fns");
@@ -860,6 +882,7 @@ impl Api {
         &self,
         r: Request<pb::FunctionCallPutDataRequest>,
     ) -> Resp<()> {
+        let c = caller(&r)?;
         let q = r.into_inner();
         let id = match q.call_info {
             Some(pb::function_call_put_data_request::CallInfo::FunctionCallId(i)) => i,
@@ -870,6 +893,7 @@ impl Api {
             let call = g
                 .calls
                 .get_mut(&id)
+                .filter(|x| x.key_id == c.key_id())
                 .ok_or_else(|| errors::not_found(format!("Function call {id} not found")))?;
             for ch in q.data_chunks {
                 call.data_out.insert(ch.index, ch);
@@ -908,7 +932,7 @@ impl Api {
                     match g.calls.get(&id) {
                         Some(call) => call
                             .data_out
-                            .range(last + 1..)
+                            .range((Bound::Excluded(last), Bound::Unbounded))
                             .map(|(_, c)| c.clone())
                             .collect(),
                         None => return,
@@ -941,11 +965,14 @@ impl Api {
         &self,
         r: Request<pb::ContainerStopRequest>,
     ) -> Resp<pb::ContainerStopResponse> {
+        let owner = caller(&r)?;
         let q = r.into_inner();
         {
             let mut g = self.0.fns.lock().expect("fns");
-            for queue in g.queues.values_mut() {
-                if let Some(c) = queue.containers.get_mut(&q.task_id) {
+            for (fid, queue) in g.queues.iter_mut() {
+                if let Some(c) = queue.containers.get_mut(&q.task_id)
+                    && self.0.function_of(&owner, fid).is_ok()
+                {
                     c.stop = true;
                 }
             }

@@ -708,11 +708,11 @@ final class LumeMCPServer {
                 isError: true)
         }
 
-        var sharedDirectories: [SharedDirectory] = []
-        if let sharedDir = args?["shared_dir"]?.stringValue {
-            // Expand ~ to home directory
-            let expandedPath = (sharedDir as NSString).expandingTildeInPath
-            sharedDirectories.append(SharedDirectory(hostPath: expandedPath, tag: "shared", readOnly: false))
+        let sharedDirectories: [SharedDirectory]
+        do {
+            sharedDirectories = try Self.sharedDirectories(args)
+        } catch {
+            return CallTool.Result(content: [.text("Error: \(error)")], isError: true)
         }
 
         if controller.isGuestRunning(name: name, storage: storage) {
@@ -783,6 +783,15 @@ final class LumeMCPServer {
         return CallTool.Result(content: [.text(response)])
     }
 
+    /// The directory `lume_run_vm` shares with the guest, from its `shared_dir`.
+    static func sharedDirectories(_ args: [String: Value]?) throws -> [SharedDirectory] {
+        guard let path = args?["shared_dir"]?.stringValue else { return [] }
+        return [
+            try .automounted(
+                hostPath: (path as NSString).expandingTildeInPath, readOnly: false)
+        ]
+    }
+
     enum VMStart: Equatable {
         case started
         case failed(String)
@@ -846,6 +855,14 @@ final class LumeMCPServer {
         try controller.updateSettings(
             name: name, diskSize: diskSize, storage: storage, noBackup: noBackup,
             keepBackup: keepBackup, dryRun: dryRun)
+        if dryRun {
+            return CallTool.Result(
+                content: [
+                    .text(
+                        "Dry run: VM '\(name)' disk can be resized to \(diskSizeString). "
+                            + "Nothing was changed.")
+                ])
+        }
         return CallTool.Result(
             content: [.text("VM '\(name)' disk resized to \(diskSizeString) successfully.")])
     }

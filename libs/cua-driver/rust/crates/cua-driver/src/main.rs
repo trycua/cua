@@ -16,20 +16,29 @@
 mod autostart;
 mod broken_pipe;
 mod bundle;
+mod check_update_tool;
 mod cli;
+mod connect;
 mod doctor;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod duplicate_copies;
 mod env_vars;
 mod grant;
 mod perception_cli;
 mod perception_install;
 mod platform_main;
 mod private_worker;
+mod release_channel;
+mod release_source;
 mod responsibility;
 mod serve;
+mod skills;
 mod stop;
 mod telemetry;
 #[cfg(test)]
 mod test_support;
+mod updater;
+mod version_check;
 mod vnc;
 
 use cua_driver_core::ipc::lanes::Surface;
@@ -125,7 +134,7 @@ fn build_driver(
         host_owns_permission_ux,
         host_bundle_id: std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok(),
         prepare_desktop_environment: true,
-        register_host_tools: None,
+        register_host_tools: Some(check_update_tool::register_into),
         authorization_host: None,
         activity_observer: None,
     })
@@ -145,7 +154,7 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
         host_owns_permission_ux: false,
         host_bundle_id: None,
         prepare_desktop_environment: false,
-        register_host_tools: None,
+        register_host_tools: Some(check_update_tool::register_into),
         authorization_host: None,
         activity_observer: None,
     })
@@ -298,7 +307,7 @@ fn main() -> std::process::ExitCode {
     cli::complete(code);
     // The one flush point: every command that returns here gives
     // already-enqueued telemetry a bounded chance to finish.
-    telemetry::flush_pending(std::time::Duration::from_millis(750));
+    telemetry::flush_pending();
     exit_code(code)
 }
 
@@ -398,7 +407,6 @@ fn mcp_serves_packed_surface(embedded: bool, legacy: bool, text_only: bool) -> b
 
 /// Returns the process exit status.
 fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
-    telemetry::capture_mcp_start();
     let live = options.live();
     // A host-locked session always runs in this process.
     let direct = options.pid.is_some()
@@ -423,6 +431,7 @@ fn run_mcp(options: cli::McpOptions) -> anyhow::Result<i32> {
         };
         return cli::daemon::run_mcp_proxy(socket, grants, surface).map(|()| 0);
     }
+    telemetry::capture_mcp_startup(true);
     let open = move || {
         configure_launch_authorization(&grants)?;
         direct_driver(cursor.config())

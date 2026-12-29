@@ -254,6 +254,9 @@ public actor Outbox {
         cancelled.remove(message.id)
     }
 
+    /// Whether `message` is the oldest one waiting for its run.
+    func isNext(_ message: QueuedMessage) -> Bool { pending[message.run]?.first?.id == message.id }
+
     func isCancelled(_ id: UUID) -> Bool { cancelled.contains(id) }
 
     /// Withdraw a queued message before it is delivered.
@@ -333,7 +336,9 @@ public struct RunEventPage: Sendable, Hashable {
 
     init(_ d: [String: JSONValue]) {
         events = (d["events"]?.arrayValue ?? []).compactMap(\.objectValue)
-        cursor = UInt64(max(0, d["cursor"]?.doubleValue ?? 0))
+        // Not a cursor (negative, past UInt64): from the start again. A plain
+        // conversion traps on it, and the number came from another machine.
+        cursor = d["cursor"]?.doubleValue.flatMap { UInt64(exactly: $0.rounded(.towardZero)) } ?? 0
         caughtUp = d["caught_up"]?.boolValue ?? false
         status = d["status"]?.stringValue ?? ""
     }

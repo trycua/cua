@@ -71,6 +71,35 @@ async def test_public_shell_keeps_its_thirty_second_default(recorded_adb):
     assert calls[0][1] == 30
 
 
+async def test_disconnect_removes_the_forwards_that_are_left(monkeypatch):
+    from cua_sandbox.transport import grpc_emulator
+
+    for make in (ADBTransport, lambda: grpc_emulator.GRPCEmulatorTransport(token="t")):
+        transport = make()
+        transport._adb = "adb"
+        ports = iter([b"4001\n", b"4002\n", b"4003\n"])
+        removed = []
+
+        def run(argv, **kwargs):
+            if "--remove" not in argv:
+                return subprocess.CompletedProcess(argv, 0, next(ports), b"")
+            removed.append(argv[-1])
+            if argv[-1] == "tcp:4002":
+                raise subprocess.TimeoutExpired("adb", 15)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        monkeypatch.setattr(subprocess, "run", run)
+        first = await transport.forward_tunnel(80)
+        await transport.forward_tunnel(81)
+        await transport.forward_tunnel("chrome_devtools_remote")
+        await transport.close_tunnel(first)
+        assert removed == ["tcp:4001"]
+        await transport.disconnect()
+        assert removed == ["tcp:4001", "tcp:4002", "tcp:4003"]
+        await transport.disconnect()
+        assert len(removed) == 3
+
+
 @pytest.mark.parametrize("action", ["shell", "execute", "run_command"])
 @pytest.mark.parametrize("options,expected_timeout", [({}, 15), ({"timeout": 45}, 45)])
 async def test_direct_shell_aliases_keep_default_and_forward_overrides(

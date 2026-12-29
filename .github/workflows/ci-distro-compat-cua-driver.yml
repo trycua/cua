@@ -19,9 +19,8 @@ name: "CI: cua-driver distro-compat matrix"
 #     CI builds its own binary against NixOS's own glibc.
 #   - Keep this fast and cheap: containers + --version/doctor only. Full GUI
 #     behavior stays in the canonical Rust X11 and Wayland E2E workflows.
-#   - Non-blocking by default (continue-on-error: true) — the released binary
-#     may not exist yet on a fresh branch; the job is informational until the
-#     first linux release tag exists.
+#   - A failing distro fails the workflow. The only pass without a smoke test
+#     is a repository with no cua-driver-rs release at all (version "none").
 #
 # Trigger workflow changes in PRs and on main so edits to this matrix validate
 # against the current release. Source changes do not run this workflow because
@@ -92,9 +91,11 @@ jobs:
             # Fetch the latest release that matches the cua-driver-rs-v* pattern.
             # The releases are marked prerelease=true so we use /releases instead
             # of /releases/latest (which skips pre-releases).
-            VERSION=$(gh api repos/trycua/cua/releases \
-              --jq '[.[] | select(.tag_name | startswith("cua-driver-rs-v"))] | first | .tag_name | ltrimstr("cua-driver-rs-v")' \
-              2>/dev/null || echo "")
+            # Every page: other products' releases push the driver's off the
+            # first one. An API error fails the job; it is not "no release".
+            RELEASES=$(gh api --paginate "repos/trycua/cua/releases?per_page=100" \
+              --jq '.[] | select(.draft | not) | .tag_name | select(startswith("cua-driver-rs-v")) | ltrimstr("cua-driver-rs-v")')
+            VERSION="${RELEASES%%$'\n'*}"
           fi
           if [[ -z "$VERSION" ]]; then
             echo "No cua-driver-rs release found yet — this is expected on a fresh branch."
@@ -151,8 +152,6 @@ jobs:
   distro-smoke:
     name: "${{ matrix.distro }} (glibc ${{ matrix.glibc_version }})"
     needs: resolve-version
-    # Don't block the PR if no release binary exists yet.
-    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -289,9 +288,9 @@ jobs:
           echo "PASS: doctor ran without ABI error"
 
   # ── Summary job ──────────────────────────────────────────────────────────────
-  # A single job that other status checks can require. Marks green when all
-  # distro-smoke jobs pass (or when the binary doesn't exist yet and all
-  # continue-on-error jobs skipped).
+  # A single job that other status checks can require. Green only when every
+  # distro passed, or when this is not a cua-driver release and both jobs
+  # were skipped.
   distro-compat-summary:
     name: "Distro compat summary"
     needs: [resolve-version, distro-smoke]
@@ -300,16 +299,12 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Check results
+        env:
+          RESULTS: ${{ needs.resolve-version.result }} ${{ needs.distro-smoke.result }}
         run: |
-          echo "resolve-version result: ${{ needs.resolve-version.result }}"
-          echo "distro-smoke result:    ${{ needs.distro-smoke.result }}"
-          # If resolve-version failed (API error etc.) that's a real failure.
-          if [[ "${{ needs.resolve-version.result }}" == "failure" ]]; then
-            echo "ERROR: resolve-version job failed"
-            exit 1
-          fi
-          # distro-smoke is continue-on-error so its result is always
-          # 'success' even when individual jobs fail. The individual job
-          # logs are the source of truth; this summary job just gates
-          # the overall workflow status.
-          echo "All distro compat checks completed."
+          echo "resolve-version, distro-smoke: $RESULTS"
+          case "$RESULTS" in
+            "success success") echo "Every distro passed." ;;
+            "skipped skipped") echo "Not a cua-driver release: nothing to check." ;;
+            *) echo "::error::distro compatibility did not pass: $RESULTS"; exit 1 ;;
+          esac

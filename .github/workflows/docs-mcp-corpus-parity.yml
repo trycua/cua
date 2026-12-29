@@ -44,6 +44,10 @@ jobs:
           docs/scripts/tests/test_docs_index_corpus.py
           docs/scripts/tests/test_docs_index_publication.py
           docs/scripts/tests/test_docs_index_sync.py
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - name: Test the MCP server's request limits and read-only queries
+        working-directory: docs/scripts/docs-mcp-server
+        run: uv run --frozen --python 3.12 --with pytest==8.4.2 pytest -q tests
       - name: Validate Modal application definitions with the supported SDK
         run: python -c "import runpy; runpy.run_path('docs/scripts/modal_app.py')"
       - name: Check Python syntax

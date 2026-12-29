@@ -146,11 +146,8 @@ jobs:
 
           BRANCH="docs/cua-driver-reference-${GITHUB_REF_NAME}"
 
-          # Re-authenticate origin with the App token so the push uses the
-          # bypass-enabled identity, not the default github-actions[bot]
-          # credentials baked in by actions/checkout.
-          git config --unset-all "http.https://github.com/.extraheader" || true
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          # Push as the release App, not as github-actions[bot].
+          . .github/actions/push-generated/git-app-auth.sh
 
           git config user.name  "trycua-release[bot]"
           git config user.email "trycua-release[bot]@users.noreply.github.com"

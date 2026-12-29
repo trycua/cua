@@ -22,11 +22,24 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Largest request head read to route or authorize a connection.
 const MAX_HEAD: usize = 64 << 10;
+
+/// How long a client may take to say where its connection goes (its first
+/// byte, the TLS handshake, a request head).
+const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `f`, or an error once [`HELLO_TIMEOUT`] passed: a silent client must not
+/// hold a connection of the gateway forever.
+async fn in_time<T>(f: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(HELLO_TIMEOUT, f)
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
 
 /// Resolves a sandbox port to a forward address.
 #[async_trait]
@@ -251,7 +264,7 @@ impl HostRouter {
     async fn connection(&self, sock: TcpStream) -> io::Result<()> {
         let _ = sock.set_nodelay(true);
         let mut first = [0u8; 1];
-        let n = sock.peek(&mut first).await?;
+        let n = in_time(sock.peek(&mut first)).await?;
         if n == 0 {
             return Ok(());
         }
@@ -260,9 +273,11 @@ impl HostRouter {
             // offers `h2` in ALPN, every other name `http/1.1` only (the
             // router pipes bytes to a guest server whose protocol it does
             // not know).
-            let start =
-                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), sock)
-                    .await?;
+            let start = in_time(tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(),
+                sock,
+            ))
+            .await?;
             let sni = start.client_hello().server_name().map(str::to_string);
             let target = sni
                 .as_deref()
@@ -276,11 +291,11 @@ impl HostRouter {
                 c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
                 cfg = Arc::new(c);
             }
-            let tls = start.into_stream(cfg).await?;
+            let tls = in_time(start.into_stream(cfg)).await?;
             self.dispatch(tls, Bytes::new(), target).await
         } else {
             let mut sock = sock;
-            let head = read_head(&mut sock).await?;
+            let head = in_time(read_head(&mut sock)).await?;
             let host = header_value(&head, "host").unwrap_or_default();
             let host = host.rsplit_once(':').map_or(host.as_str(), |(h, p)| {
                 if p.chars().all(|c| c.is_ascii_digit()) {
@@ -319,7 +334,7 @@ impl HostRouter {
                 let mut head = head;
                 if self.resolver.traffic_token(&id, port).await.is_none() {
                     if head.is_empty() {
-                        head = read_head(&mut io).await?;
+                        head = in_time(read_head(&mut io)).await?;
                     }
                     if !is_http1(&head) {
                         return self.pipe(io, head, &id, port).await;

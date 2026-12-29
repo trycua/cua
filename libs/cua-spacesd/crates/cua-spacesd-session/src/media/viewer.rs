@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 // Tokio's clock, matching `session.rs` so queue-age, ack and action deadlines
@@ -96,13 +96,52 @@ struct PendingAction {
     deadline: Option<Instant>,
 }
 
+/// How long one bucket of [`RttFloor`] collects samples.
+const RTT_FLOOR_BUCKET: Duration = Duration::from_secs(15);
+
+/// The lowest ack round trip seen recently: over the last one to two buckets.
+/// It must forget, or a path that became longer for good (another network, a
+/// relay) would count as congested until the viewer reconnects.
+#[derive(Debug, Clone, Copy)]
+struct RttFloor {
+    started: Instant,
+    current_ms: f64,
+    previous_ms: Option<f64>,
+}
+
+impl RttFloor {
+    fn new(now: Instant, rtt_ms: f64) -> Self {
+        Self {
+            started: now,
+            current_ms: rtt_ms,
+            previous_ms: None,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, rtt_ms: f64) {
+        let age = now.saturating_duration_since(self.started);
+        if age < RTT_FLOOR_BUCKET {
+            self.current_ms = self.current_ms.min(rtt_ms);
+            return;
+        }
+        self.previous_ms = (age < RTT_FLOOR_BUCKET * 2).then_some(self.current_ms);
+        self.current_ms = rtt_ms;
+        self.started = now;
+    }
+
+    fn ms(&self) -> f64 {
+        self.previous_ms
+            .map_or(self.current_ms, |previous| previous.min(self.current_ms))
+    }
+}
+
 #[derive(Default)]
 struct AckState {
     enabled: bool,
     last_acked: Option<u64>,
     last_ack_at: Option<Instant>,
     in_flight: VecDeque<(u64, Instant)>,
-    min_rtt_ms: Option<f64>,
+    rtt_floor: Option<RttFloor>,
     rtt_ms: Option<f64>,
     excess_ms: f64,
     stalled_since: Option<Instant>,
@@ -520,8 +559,12 @@ impl ViewerShared {
             }
         }
         if let Some(rtt) = rtt.map(|rtt| rtt.max(0.0)) {
-            let min = queues.ack.min_rtt_ms.map_or(rtt, |min| min.min(rtt));
-            queues.ack.min_rtt_ms = Some(min);
+            let floor = queues
+                .ack
+                .rtt_floor
+                .get_or_insert_with(|| RttFloor::new(now, rtt));
+            floor.observe(now, rtt);
+            let min = floor.ms();
             let smoothed = queues
                 .ack
                 .rtt_ms
@@ -575,6 +618,10 @@ pub struct Viewer {
     shared: Arc<ViewerShared>,
     input_base: Option<u64>,
     uplink_denied_reported: bool,
+    /// Sequence and media time of this socket's last uplink packet. Every
+    /// client numbers its own packets, starting anywhere, so another socket
+    /// of the session says nothing about them.
+    uplink_last: Option<(u32, u64)>,
     last_geometry_revision: u64,
     latest_snapshot: Option<AccessibilitySnapshotId>,
     input_events_dispatched: Arc<AtomicU64>,
@@ -597,6 +644,7 @@ struct InputJob {
 
 /// Deliver one batch through its lease and build its acknowledgement.
 async fn run_input_job(
+    session: Weak<MediaSession>,
     session_id: &WindowSessionId,
     lease: Arc<dyn cua_spacesd_provider_api::InteractiveInputLease>,
     batch: InteractiveInputBatch,
@@ -623,6 +671,14 @@ async fn run_input_job(
     };
     let result = tokio::task::spawn_blocking(move || {
         let _guard = announced.acquire_blocking();
+        // Batches queue behind a slow delivery: the session may have been
+        // closed or revoked since this one was accepted.
+        if session.upgrade().is_none_or(|session| session.is_closed()) {
+            return Err(ProviderError::new(
+                ProviderErrorCode::TargetUnavailable,
+                "the session closed before this input was delivered",
+            ));
+        }
         lease.dispatch(&batch)
     })
     .await;
@@ -690,6 +746,7 @@ impl Viewer {
             shared,
             input_base: None,
             uplink_denied_reported: false,
+            uplink_last: None,
             last_geometry_revision: 0,
             latest_snapshot: None,
             input_events_dispatched: Arc::new(AtomicU64::new(0)),
@@ -756,18 +813,18 @@ impl Viewer {
             return;
         }
         uplink.packets.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut last = uplink.last_sequence.lock().unwrap();
-            if let Some(previous) = *last {
-                if !sequence_after(header.sequence, previous) {
-                    uplink.late.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                let gap = header.sequence.wrapping_sub(previous).saturating_sub(1);
+        if let Some((sequence, pts_us)) = self.uplink_last {
+            if sequence_after(header.sequence, sequence) {
+                let gap = header.sequence.wrapping_sub(sequence).saturating_sub(1);
                 uplink.lost.fetch_add(u64::from(gap), Ordering::Relaxed);
+            } else if header.pts_us <= pts_us {
+                uplink.late.fetch_add(1, Ordering::Relaxed);
+                return;
             }
-            *last = Some(header.sequence);
+            // Behind in sequence but ahead in media time: the client started
+            // its track again, from a sequence of its choice.
         }
+        self.uplink_last = Some((header.sequence, header.pts_us));
         if uplink.muted.load(Ordering::Relaxed) {
             return;
         }
@@ -861,6 +918,8 @@ impl Viewer {
                     Some(uplink) if uplink.grant.track_id == track_id => {
                         uplink.muted.store(muted, Ordering::Relaxed);
                         uplink.sink.set_muted(muted);
+                        // A client opens its microphone again as a new track.
+                        self.uplink_last = None;
                     }
                     _ => self.deny_uplink(),
                 }
@@ -920,13 +979,28 @@ impl Viewer {
             }
         }
         self.input_base = Some(through + 1);
+        // Before the window's lease: a session that cannot type must not keep
+        // it from the one that can.
+        if !self.session.accepts_input() {
+            return Some(nack(
+                through,
+                ActionErrorCode::ViewOnly,
+                "interactive input is not available for this session".into(),
+            ));
+        }
         let principal = self.session.principal().clone();
         if let Some(leases) = self.session.leases() {
             match leases.acquire(self.session.target_key(), &principal.id, &principal.name) {
                 Ok(LeaseGrant::Held) => {}
-                Ok(LeaseGrant::Transferred { .. }) => {
-                    if let Some(input) = self.session.input.lock().unwrap().as_ref() {
-                        input.release_all();
+                Ok(LeaseGrant::Transferred { previous }) => {
+                    let held = self.session.inputs_of(&previous);
+                    if !held.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for input in held {
+                                input.release_all();
+                            }
+                        })
+                        .await;
                     }
                 }
                 Err(LeaseConflict {
@@ -988,6 +1062,7 @@ impl Viewer {
         let shared = self.shared.clone();
         let dispatched = self.input_events_dispatched.clone();
         let workers = self.session.input_workers.clone();
+        let session = Arc::downgrade(&self.session);
         self.input_jobs.get_or_insert_with(|| {
             let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<InputJob>();
             workers.fetch_add(1, Ordering::AcqRel);
@@ -996,6 +1071,7 @@ impl Viewer {
                 while let Some(job) = queue.recv().await {
                     used = Some(job.lease.clone());
                     let ack = run_input_job(
+                        session.clone(),
                         &session_id,
                         job.lease,
                         job.batch,

@@ -4,15 +4,21 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import bench  # noqa: E402
 
 
@@ -205,6 +211,78 @@ class ConsoleCapture(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 smoke.ConsoleTee(Path(d) / "evidence", "x", roots=lambda: []).dump()
             self.assertIn("no guest console was captured", out.getvalue())
+
+
+class Download(unittest.TestCase):
+    def test_the_token_is_not_sent_to_the_host_a_download_redirects_to(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization"), self.headers.get("User-Agent")))
+                self.send_response(302 if self.path == "/hub" else 200)
+                if self.path == "/hub":
+                    self.send_header("Location", f"http://localhost:{self.server.server_port}/cdn")
+                self.end_headers()
+                self.wfile.write(b"" if self.path == "/hub" else b"data")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d) / "f"
+            bench._download(f"http://127.0.0.1:{server.server_port}/hub", dest, {"Authorization": "Bearer t", "User-Agent": "u"})
+            self.assertEqual(dest.read_bytes(), b"data")
+        self.assertEqual(seen, [("/hub", "Bearer t", "u"), ("/cdn", None, "u")])
+
+
+class Scripts(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+
+    def tool(self, name, body):
+        (self.bin / name).write_text("#!/usr/bin/env bash\n" + body)
+        (self.bin / name).chmod(0o755)
+
+    def run_script(self, script, *args):
+        return subprocess.run(["bash", str(script), *map(str, args)], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"})
+
+    def test_publish_stops_when_a_child_digest_cannot_be_read(self):
+        self.tool("docker", "exit 0\n")
+        manifest = """if [ "$1" = manifest ]; then echo '{"mediaType": "application/vnd.oci.image.manifest.v1+json"}'; exit 0; fi\n"""
+        args = (HERE / "publish.sh", "web", "--stamp", "20260101-abcdef0", "--indexes-only", "--resume", "--dry-run", "--work", self.root)
+        self.tool("crane", manifest + "echo 'unexpected status code 503' >&2; exit 1\n")
+        self.assertNotEqual(self.run_script(*args).returncode, 0)
+        self.tool("crane", manifest + "echo sha256:" + "1" * 64 + "\n")
+        got = self.run_script(*args)
+        self.assertEqual(got.returncode, 0, got.stderr)
+
+    def test_a_rebuilt_daemon_drops_the_cached_build_info(self):
+        shutil.copytree(HERE, self.root / "scripts/bench-images", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(bench.BENCH_ROOT / "osworld", self.root / "libs/images/bench/osworld")
+        daemon = self.root / "libs/images/linux/dist/amd64/cua-spacesd"
+        cached = self.root / "work/osworld/build/spacesd"
+        for path, text in ((daemon, "new"), (cached / "cua-spacesd", "old"), (cached / "build-info.json", "{}")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        daemon.chmod(0o755)
+        (self.root / "work/osworld/sources.json").write_text('{"image": "none"}')
+        args = (self.root / "scripts/bench-images/build-qcow2.sh", "osworld", "--stages", "none", "--work", self.root / "work")
+        got = self.run_script(*args)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertFalse((cached / "build-info.json").exists())
+        (cached / "build-info.json").write_text("{}")
+        self.assertEqual(self.run_script(*args).returncode, 0)
+        self.assertTrue((cached / "build-info.json").exists(), "an unchanged daemon keeps it")
 
 
 if __name__ == "__main__":

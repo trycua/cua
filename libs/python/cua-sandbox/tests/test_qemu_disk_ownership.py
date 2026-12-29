@@ -212,6 +212,19 @@ async def test_failed_launch_leaves_only_the_callers_disk(runtime, launches, tmp
     assert disk.read_bytes() == b"caller data"
 
 
+@pytest.mark.parametrize("layered", [False, True])
+async def test_a_failed_persistent_launch_leaves_no_disk(runtime, launches, tmp_path, layered):
+    disk = _disk(tmp_path / "caller.qcow2")
+    image = Image.from_file(str(disk))
+    launches.returncode = 1
+
+    with pytest.raises(RuntimeError, match="launch failed"):
+        await runtime.start(image.run("true") if layered else image, "vm", ephemeral=False)
+
+    assert list((tmp_path / "ovl").iterdir()) == []
+    assert disk.read_bytes() == b"caller data"
+
+
 class _FakePopen:
     def __init__(
         self,
@@ -253,6 +266,19 @@ def _stop_commands(calls: list) -> list:
     return [c for c in calls if "kill" in c]
 
 
+def _failing_popen(returncode: int, message: bytes, spawned: list):
+    """Popen for a QEMU that writes ``message`` to the stderr it is given, and exits."""
+
+    def popen(cmd, *, stderr, **kwargs):
+        # A pipe that nobody reads blocks QEMU once it is full.
+        assert stderr is not subprocess.PIPE
+        stderr.write(message)
+        spawned.append(_FakePopen(returncode=returncode))
+        return spawned[-1]
+
+    return popen
+
+
 def _enable_popen_mode(monkeypatch) -> None:
     monkeypatch.setattr(qemu._plat, "system", lambda: "Windows")
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
@@ -260,13 +286,14 @@ def _enable_popen_mode(monkeypatch) -> None:
 
 async def test_popen_nonzero_exit_pops_closes_and_removes_overlay(monkeypatch, launches, tmp_path):
     _enable_popen_mode(monkeypatch)
-    proc = _FakePopen(returncode=1, stderr=b"disk error")
-    monkeypatch.setattr(qemu.subprocess, "Popen", lambda *a, **k: proc)
+    spawned: list = []
+    monkeypatch.setattr(qemu.subprocess, "Popen", _failing_popen(1, b"disk error", spawned))
     rt = QEMUBaremetalRuntime()
 
     with pytest.raises(RuntimeError, match="disk error"):
         await rt.start(_layered(tmp_path), "vm")
 
+    (proc,) = spawned
     assert "vm" not in rt._processes
     assert proc.stderr.closed
     assert not proc.terminated
@@ -295,13 +322,14 @@ async def test_popen_spawn_error_removes_overlay(monkeypatch, launches, tmp_path
 
 async def test_popen_invalid_utf8_stderr_still_cleans_up(monkeypatch, launches, tmp_path):
     _enable_popen_mode(monkeypatch)
-    proc = _FakePopen(returncode=2, stderr=b"\xff\xfe")
-    monkeypatch.setattr(qemu.subprocess, "Popen", lambda *a, **k: proc)
+    spawned: list = []
+    monkeypatch.setattr(qemu.subprocess, "Popen", _failing_popen(2, b"bad \xff disk", spawned))
     rt = QEMUBaremetalRuntime()
 
-    with pytest.raises(UnicodeDecodeError):
+    with pytest.raises(RuntimeError, match="bad \ufffd disk"):
         await rt.start(_layered(tmp_path), "vm")
 
+    (proc,) = spawned
     assert "vm" not in rt._processes
     assert proc.stderr.closed
     assert not proc.terminated
@@ -339,11 +367,12 @@ async def test_popen_is_ready_failure_terminates_and_removes_overlay(
     [
         FileNotFoundError("qemu missing"),
         OSError("spawn failed"),
+        # Cut short: QEMU may still come up on the overlay, so that has to stay.
         subprocess.TimeoutExpired(cmd="qemu", timeout=30),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
     ],
 )
-async def test_daemonize_run_exception_removes_overlay_without_pkill(
+async def test_daemonize_run_exception_keeps_only_an_overlay_that_may_be_in_use(
     runtime, monkeypatch, launches, tmp_path, exc
 ):
     real_run = qemu.subprocess.run
@@ -359,7 +388,7 @@ async def test_daemonize_run_exception_removes_overlay_without_pkill(
     with pytest.raises(type(exc)):
         await runtime.start(_layered(tmp_path), "vm")
 
-    assert not (tmp_path / "ovl" / "vm.q").exists()
+    assert (tmp_path / "ovl" / "vm.q").exists() != isinstance(exc, OSError)
     assert not _stop_commands(launches)
     assert (tmp_path / "base.qcow2").read_bytes() == b"caller data"
 

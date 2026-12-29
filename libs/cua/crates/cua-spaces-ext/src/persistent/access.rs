@@ -131,6 +131,20 @@ impl Access {
         Ok(n)
     }
 
+    /// Revokes whatever `agent` still holds, because its name is no longer
+    /// (or not yet) that agent's. Nothing is written or audited when it holds
+    /// nothing.
+    pub(super) fn forget(&self, agent: &str) -> Result<()> {
+        if self
+            .grants()?
+            .iter()
+            .any(|g| g.agent == agent && !g.revoked)
+        {
+            self.revoke(agent, None)?;
+        }
+        Ok(())
+    }
+
     /// Checks (and audits) one use by `agent` of `machine`.
     pub fn check(&self, agent: &str, machine: &str, what: &str) -> Result<()> {
         if self.live(agent, machine)?.is_some() {

@@ -37,6 +37,7 @@ def test_render_codex_config_toml_round_trips_through_tomllib() -> None:
             "CUA_DRIVER_PERMISSION_MODE": "unrestricted",
             "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS": "1",
             "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
+            "CUA_DRIVER_RS_UPDATE_CHECK": "false",
             "CUA_TELEMETRY": "0",
             "DO_NOT_TRACK": "1",
             "CI": "true",

@@ -267,6 +267,20 @@ class GateTest(unittest.TestCase):
         rc, _ = run_gate(self.prev, empty)
         self.assertEqual(rc, 2)
 
+    def test_a_side_without_scored_trials_is_not_a_pass(self) -> None:
+        excluded = self.tmp / "excluded"
+        excluded.mkdir()
+        row = {"trial_id": "t", "arm": "a", "task": "T", "passed": False, "excluded": True}
+        (excluded / "results.jsonl").write_text(json.dumps(row) + "\n")
+        self.assertEqual(run_gate(excluded, self.cand(baseline()))[0], 2)
+        self.assertEqual(run_gate(self.prev, excluded, "--allow-missing")[0], 2)
+
+    def test_the_tenth_attempt_is_the_last(self) -> None:
+        for n in (2, 9, 10):
+            (self.tmp / "trials" / "t" / f"a{n}").mkdir(parents=True)
+        last = gate.trial_dir({"_run_dir": str(self.tmp), "trial_id": "t"})
+        self.assertEqual(last.name, "a10")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.4.62](https://github.com/trycua/cua/compare/bench-v0.4.61...bench-v0.4.62) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** harden Azure Batch runs, agent scrolling, sessions and WinArena grading ([#11180](https://github.com/trycua/cua/issues/11180)) ([5cb87de](https://github.com/trycua/cua/commit/5cb87de82ef20b25152174ccc7bd302603df5468))
+
+## [0.4.61](https://github.com/trycua/cua/compare/bench-v0.4.60...bench-v0.4.61) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop false scores, deleted runs and hung agents ([#11176](https://github.com/trycua/cua/issues/11176)) ([6bce5d5](https://github.com/trycua/cua/commit/6bce5d555d964219e1c74d4f7855a3eb521dfd1f))
+
+## [0.4.60](https://github.com/trycua/cua/compare/bench-v0.4.59...bench-v0.4.60) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-s1,lumier,qemu-docker:** stop false scores, stop VMs cleanly and verify guest downloads ([#11144](https://github.com/trycua/cua/issues/11144)) ([05dc909](https://github.com/trycua/cua/commit/05dc909a9334f0275a643e88b53c4f66e6ad2fb7))
+
+## [0.4.59](https://github.com/trycua/cua/compare/bench-v0.4.58...bench-v0.4.59) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-s1:** harden command quoting, sandbox isolation, and S1 training/eval bounds ([#11094](https://github.com/trycua/cua/issues/11094)) ([7e9ed27](https://github.com/trycua/cua/commit/7e9ed27dde407e99a5e5bf51f47c1b63297d4a78))
+
+## [0.4.58](https://github.com/trycua/cua/compare/bench-v0.4.57...bench-v0.4.58) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.88 ([#11067](https://github.com/trycua/cua/issues/11067)) ([62cac05](https://github.com/trycua/cua/commit/62cac05b1a9088d02f3f1c34ecb0776010470274))
+
 ## [0.4.57](https://github.com/trycua/cua/compare/bench-v0.4.56...bench-v0.4.57) (2026-12-28)
 
 

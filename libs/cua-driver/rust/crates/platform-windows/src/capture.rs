@@ -668,7 +668,7 @@ unsafe fn screenshot_via_dxgi_duplication(
         captured.desktop_rect.bottom,
     ))?;
     let pixels = crop_bgra(
-        &captured.bgra,
+        captured.bgra,
         captured.width,
         captured.height,
         monitor,
@@ -687,7 +687,7 @@ unsafe fn screenshot_via_dxgi_duplication(
 /// `source`. `None` when the image is not `source`-sized or `frame` is not
 /// inside it.
 fn crop_bgra(
-    pixels: &[u8],
+    pixels: Vec<u8>,
     width: u32,
     height: u32,
     source: FrameGeometry,
@@ -695,9 +695,16 @@ fn crop_bgra(
 ) -> Option<Vec<u8>> {
     if source.width as u32 != width
         || source.height as u32 != height
-        || pixels.len() != width as usize * height as usize * 4
+        || pixels.len()
+            != (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4)?
     {
         return None;
+    }
+    // Fullscreen duplication already owns exactly the pixels we need.
+    if frame == source {
+        return Some(pixels);
     }
     let x = usize::try_from(frame.left.checked_sub(source.left)?).ok()?;
     let y = usize::try_from(frame.top.checked_sub(source.top)?).ok()?;
@@ -958,7 +965,7 @@ fn rescale_and_crop_print_window_bgra(
         return Ok((pixels, w, h));
     }
     let out = crop_bgra(
-        &pixels,
+        pixels,
         u32::try_from(w)?,
         u32::try_from(h)?,
         geometry,
@@ -1555,12 +1562,24 @@ mod duplication_crop_tests {
     }
 
     #[test]
+    fn full_monitor_crop_reuses_only_a_valid_matching_buffer() {
+        let monitor = geometry(-4, 0, 0, 3);
+        let pixels: Vec<u8> = (0..48).collect();
+        let ptr = pixels.as_ptr();
+        let frame = crop_bgra(pixels, 4, 3, monitor, monitor).unwrap();
+        assert_eq!(frame.as_ptr(), ptr);
+        assert_eq!(frame, (0..48).collect::<Vec<u8>>());
+        assert_eq!(crop_bgra(vec![0; 47], 4, 3, monitor, monitor), None);
+        assert_eq!(crop_bgra(frame, 4, 3, monitor, geometry(-3, 0, 1, 3)), None);
+    }
+
+    #[test]
     fn crop_keeps_the_dwm_frame_of_a_monitor_on_the_left() {
         // A 4x3 monitor at x = -4 whose pixel bytes are its index; the frame
         // is the 1 px inset DWM crop that bitmap_to_screen maps from.
         let monitor = geometry(-4, 0, 0, 3);
         let pixels: Vec<u8> = (0..12u8).flat_map(|i| [i; 4]).collect();
-        let cropped = crop_bgra(&pixels, 4, 3, monitor, geometry(-3, 1, -1, 2)).unwrap();
+        let cropped = crop_bgra(pixels, 4, 3, monitor, geometry(-3, 1, -1, 2)).unwrap();
         assert_eq!(cropped, [[5u8; 4], [6u8; 4]].concat());
     }
 
@@ -1569,17 +1588,14 @@ mod duplication_crop_tests {
         let monitor = geometry(0, 0, 4, 3);
         let pixels = vec![0u8; 4 * 3 * 4];
         assert_eq!(
-            crop_bgra(&pixels, 4, 3, monitor, geometry(-1, 0, 4, 3)),
+            crop_bgra(pixels.clone(), 4, 3, monitor, geometry(-1, 0, 4, 3)),
             None
         );
         assert_eq!(
-            crop_bgra(&pixels, 4, 3, monitor, geometry(0, 0, 5, 3)),
+            crop_bgra(pixels.clone(), 4, 3, monitor, geometry(0, 0, 5, 3)),
             None
         );
-        assert_eq!(
-            crop_bgra(&pixels, 5, 3, monitor, geometry(0, 0, 4, 3)),
-            None
-        );
+        assert_eq!(crop_bgra(pixels, 5, 3, monitor, geometry(0, 0, 4, 3)), None);
     }
 }
 

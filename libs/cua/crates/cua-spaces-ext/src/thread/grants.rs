@@ -202,6 +202,19 @@ pub fn revoke(store: &ThreadStore, agent: &str, action: &str) -> Result<usize> {
     Ok(gone)
 }
 
+/// Takes back every grant of `agent`. Returns how many went.
+pub fn revoke_agent(store: &ThreadStore, agent: &str) -> Result<usize> {
+    let _l = lock().lock().expect("grants lock");
+    let mut all = load(store)?;
+    let before = all.len();
+    all.retain(|g| g.agent != agent);
+    let gone = before - all.len();
+    if gone > 0 {
+        save(store, &all)?;
+    }
+    Ok(gone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

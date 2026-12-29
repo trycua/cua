@@ -447,6 +447,28 @@ pub struct EdgeRecord {
     pub token: String,
     /// Unix seconds a share last used it.
     pub last_used: u64,
+    /// Edges another one replaced (the link moved, or they stopped): kept
+    /// until the cloud removed them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired: Vec<RetiredEdge>,
+}
+
+/// An edge that is no longer used and is still to be removed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetiredEdge {
+    /// The connection it lives on.
+    pub conn: Connection,
+    /// It.
+    pub edge: EdgeDeployed,
+}
+
+impl EdgeRecord {
+    /// Sets the edge in use aside for removal.
+    fn retire(&mut self) {
+        if let (Some(conn), Some(edge)) = (self.conn.take(), self.edge.take()) {
+            self.retired.push(RetiredEdge { conn, edge });
+        }
+    }
 }
 
 impl std::fmt::Debug for EdgeRecord {
@@ -456,6 +478,7 @@ impl std::fmt::Debug for EdgeRecord {
             .field("edge", &self.edge)
             .field("token", &"<redacted>")
             .field("last_used", &self.last_used)
+            .field("retired", &self.retired)
             .finish()
     }
 }
@@ -517,8 +540,11 @@ impl EdgeManager {
                 .await
                 .map(|l| l.iter().any(|x| x.instance == e.instance))
                 .unwrap_or(true);
-            if c == conn && live {
+            // The same edge after the link was only renewed or given other
+            // limits.
+            if c.same_place(conn) && live {
                 let e = e.clone();
+                rec.conn = Some(conn.clone());
                 rec.last_used = now;
                 self.save(&rec)?;
                 return Ok((e, rec.token));
@@ -532,8 +558,10 @@ impl EdgeManager {
         }
         // Recorded before it exists, so a crash mid-deploy is found by the
         // sweep (by its tags) and removed.
+        // The one it replaces stays recorded where it is: the sweep looks for
+        // orphans only where the link points now.
+        rec.retire();
         rec.conn = Some(conn.clone());
-        rec.edge = None;
         rec.last_used = now;
         self.save(&rec)?;
         let e = api.deploy_edge(conn, &plan).await?;
@@ -563,12 +591,48 @@ impl EdgeManager {
     pub async fn remove(&self, api: &dyn ShareNetApi) -> Result<()> {
         let _g = self.lock.lock().await;
         let mut rec = self.load()?;
-        if let (Some(c), Some(e)) = (&rec.conn, &rec.edge) {
-            api.remove_edge(c, e).await?;
+        if rec
+            .conn
+            .as_ref()
+            .is_some_and(|c| c.provider == api.provider())
+        {
+            rec.retire();
+            rec.conn = None;
+            self.save(&rec)?;
         }
-        rec.edge = None;
-        rec.conn = None;
-        self.save(&rec)
+        let (_, first_err) = self.remove_retired(api, &mut rec).await?;
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Removes the retired edges of `api`'s cloud. One the cloud did not
+    /// remove stays recorded for the next time. Returns the instances
+    /// removed and the first error.
+    async fn remove_retired(
+        &self,
+        api: &dyn ShareNetApi,
+        rec: &mut EdgeRecord,
+    ) -> Result<(Vec<String>, Option<Error>)> {
+        let (mut removed, mut first_err) = (Vec::new(), None);
+        let mut left = Vec::new();
+        for r in std::mem::take(&mut rec.retired) {
+            if r.edge.provider != api.provider() {
+                left.push(r);
+                continue;
+            }
+            match api.remove_edge(&r.conn, &r.edge).await {
+                Ok(()) => removed.push(r.edge.instance),
+                Err(e) => {
+                    tracing::warn!(edge = %r.edge.instance, "share edge not removed: {e}");
+                    first_err.get_or_insert(e);
+                    left.push(r);
+                }
+            }
+        }
+        rec.retired = left;
+        if !removed.is_empty() {
+            self.save(rec)?;
+        }
+        Ok((removed, first_err))
     }
 
     /// Removes the edge when no share used it for `idle_secs` (and no share
@@ -588,31 +652,36 @@ impl EdgeManager {
         // An edge being made is recorded only when it is up: until then it
         // looks like an orphan.
         let _g = self.lock.lock().await;
-        let rec = match self.load() {
+        let mut rec = match self.load() {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("no edge is swept: {e}");
                 return removed;
             }
         };
-        let ours = rec.edge.as_ref().map(|e| e.instance.clone());
-        if let (Some(c), Some(e)) = (&rec.conn, &rec.edge) {
+        if let Some(e) = &rec.edge {
             let idle = !shares_live && rec.last_used.saturating_add(idle_secs) <= now;
-            if (idle || e.expires <= now) && api.remove_edge(c, e).await.is_ok() {
-                removed.push(e.instance.clone());
-                let mut r = rec.clone();
-                r.edge = None;
-                r.conn = None;
-                let _ = self.save(&r);
+            if idle || e.expires <= now {
+                rec.retire();
+                if let Err(e) = self.save(&rec) {
+                    tracing::warn!("no edge is swept: {e}");
+                    return removed;
+                }
             }
         }
+        match self.remove_retired(api, &mut rec).await {
+            Ok((gone, _)) => removed.extend(gone),
+            Err(e) => tracing::warn!("{e}"),
+        }
+        let ours = rec.edge.as_ref().map(|e| e.instance.clone());
         for conn in conns {
             let Ok(edges) = api.list_edges(conn, owner).await else {
                 continue;
             };
             for e in edges {
-                let orphan = Some(&e.instance) != ours.as_ref() || removed.contains(&e.instance);
-                if orphan
+                let recorded = Some(&e.instance) == ours.as_ref()
+                    || rec.retired.iter().any(|r| r.edge.instance == e.instance);
+                if !recorded
                     && !removed.contains(&e.instance)
                     && api.remove_edge(conn, &e).await.is_ok()
                 {
@@ -1304,5 +1373,118 @@ mod tests {
                 .any(|c| c.starts_with("renew"))
         );
         assert!(em.record().edge.unwrap().expires > e.expires);
+    }
+
+    /// A link renewed or given another budget is the same place: its edge
+    /// (and the shares on it) stays.
+    #[tokio::test]
+    async fn an_edge_survives_a_renewed_link() {
+        let home = tempfile::tempdir().unwrap();
+        let em = EdgeManager::new(home.path());
+        let net = FakeShareNet::default();
+        let (e, _) = em
+            .ensure(&net, &conn(), OWNER, 10, edge_plan)
+            .await
+            .unwrap();
+        let renewed = Connection {
+            connected_at: "2026-01-02T00:00:00Z".into(),
+            budget_usd_month: Some(5.0),
+            ..conn()
+        };
+        let (again, _) = em
+            .ensure(&net, &renewed, OWNER, 20, edge_plan)
+            .await
+            .unwrap();
+        assert_eq!(again.instance, e.instance);
+        assert_eq!(net.edges.lock().unwrap().len(), 1);
+    }
+
+    /// An edge left in the region the link moved away from is removed there,
+    /// however often the cloud refuses first.
+    #[tokio::test]
+    async fn an_edge_the_link_moved_away_from_is_removed_where_it_is() {
+        /// One [`FakeShareNet`] per region, as a regional cloud is.
+        struct Regions {
+            west: FakeShareNet,
+            east: FakeShareNet,
+            refuse: std::sync::atomic::AtomicBool,
+        }
+        impl Regions {
+            fn of(&self, c: &Connection) -> &FakeShareNet {
+                if c.region == "us-west-2" {
+                    &self.west
+                } else {
+                    &self.east
+                }
+            }
+        }
+        #[async_trait]
+        impl ShareNetApi for Regions {
+            fn provider(&self) -> &'static str {
+                "aws"
+            }
+            async fn open_port(
+                &self,
+                c: &Connection,
+                group: &str,
+                port: u16,
+                cidrs: &[String],
+                tags: &BTreeMap<String, String>,
+            ) -> Result<Vec<String>> {
+                self.of(c).open_port(c, group, port, cidrs, tags).await
+            }
+            async fn close_port(&self, c: &Connection, group: &str, rule: &str) -> Result<()> {
+                self.of(c).close_port(c, group, rule).await
+            }
+            async fn list_rules(&self, c: &Connection, owner: &str) -> Result<Vec<OpenRule>> {
+                self.of(c).list_rules(c, owner).await
+            }
+            async fn deploy_edge(&self, c: &Connection, plan: &EdgePlan) -> Result<EdgeDeployed> {
+                let mut e = self.of(c).deploy_edge(c, plan).await?;
+                e.instance = format!("{}-{}", c.region, e.instance);
+                self.of(c).edges.lock().unwrap()[0].0 = e.clone();
+                Ok(e)
+            }
+            async fn renew_edge(&self, c: &Connection, e: &EdgeDeployed, x: u64) -> Result<()> {
+                self.of(c).renew_edge(c, e, x).await
+            }
+            async fn remove_edge(&self, c: &Connection, e: &EdgeDeployed) -> Result<()> {
+                if self.refuse.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(Error::Cloud("throttled".into()));
+                }
+                self.of(c).remove_edge(c, e).await
+            }
+            async fn machine_address(&self, c: &Connection, i: &str) -> Result<Option<String>> {
+                self.of(c).machine_address(c, i).await
+            }
+            async fn list_edges(&self, c: &Connection, o: &str) -> Result<Vec<EdgeDeployed>> {
+                self.of(c).list_edges(c, o).await
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let em = EdgeManager::new(home.path());
+        let net = Regions {
+            west: Default::default(),
+            east: Default::default(),
+            refuse: true.into(),
+        };
+        let moved = Connection {
+            region: "us-east-1".into(),
+            ..conn()
+        };
+        em.ensure(&net, &conn(), OWNER, 10, edge_plan)
+            .await
+            .unwrap();
+        let (new, _) = em.ensure(&net, &moved, OWNER, 20, edge_plan).await.unwrap();
+        for _ in 0..2 {
+            em.sweep(&net, OWNER, std::slice::from_ref(&moved), true, 30, 100)
+                .await;
+        }
+        assert!(
+            net.west.edges.lock().unwrap().is_empty(),
+            "nothing left behind"
+        );
+        assert_eq!(net.east.edges.lock().unwrap().len(), 1);
+        assert_eq!(em.record().edge.unwrap().instance, new.instance);
     }
 }

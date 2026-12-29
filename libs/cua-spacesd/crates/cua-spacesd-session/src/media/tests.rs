@@ -40,6 +40,9 @@ struct FakeCapture {
     on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs inside the next `start`, before it registers its sink.
     on_start: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs inside the next `request_keyframe`, which the session calls with
+    /// its capture locked.
+    on_keyframe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `start` fails, as for a window the system stopped sharing.
     refuses: std::sync::atomic::AtomicBool,
     /// Which of `sinks` were stopped.
@@ -77,6 +80,10 @@ struct FakeLease(Arc<FakeCapture>, usize);
 impl CaptureLease for FakeLease {
     fn request_keyframe(&self) {
         self.0.keyframe_requests.fetch_add(1, Ordering::SeqCst);
+        let on_keyframe = self.0.on_keyframe.lock().unwrap().take();
+        if let Some(on_keyframe) = on_keyframe {
+            on_keyframe();
+        }
     }
 
     fn stop(&self) {
@@ -285,12 +292,14 @@ impl WindowGeometryProvider for Geometry {
 struct RecordingInput {
     batches: Mutex<Vec<InteractiveInputBatch>>,
     released: AtomicU64,
+    /// Whose lease each `release_all` was for.
+    released_by: Mutex<Vec<String>>,
     /// How long each dispatch takes (a tool-backed Hyprland lease on an
     /// emulated guest takes seconds).
     dispatch_ms: AtomicU64,
 }
 
-struct InputLeaseImpl(Arc<RecordingInput>);
+struct InputLeaseImpl(Arc<RecordingInput>, String);
 
 impl InteractiveInputLease for InputLeaseImpl {
     fn dispatch(
@@ -309,6 +318,7 @@ impl InteractiveInputLease for InputLeaseImpl {
     }
 
     fn release_all(&self) {
+        self.0.released_by.lock().unwrap().push(self.1.clone());
         self.0.released.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -324,7 +334,25 @@ impl InteractiveInputProvider for Inputs {
         if policy == SessionPolicy::ViewOnly {
             return Ok(None);
         }
-        Ok(Some(Arc::new(InputLeaseImpl(self.0.clone()))))
+        Ok(Some(Arc::new(InputLeaseImpl(
+            self.0.clone(),
+            String::new(),
+        ))))
+    }
+
+    fn open_as(
+        &self,
+        _: &ProviderTargetId,
+        policy: SessionPolicy,
+        owner: &cua_spacesd_provider_api::InputOwner,
+    ) -> Result<Option<Arc<dyn InteractiveInputLease>>, ProviderError> {
+        if policy == SessionPolicy::ViewOnly {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(InputLeaseImpl(
+            self.0.clone(),
+            owner.id.clone(),
+        ))))
     }
 }
 
@@ -333,6 +361,20 @@ struct FakeAudio {
     sinks: Mutex<Vec<Arc<dyn AudioFrameSink>>>,
     /// `start` fails, as capture does with no reachable sound server.
     unavailable: std::sync::atomic::AtomicBool,
+    /// Media times of the microphone packets that got through.
+    heard: Arc<Mutex<Vec<u64>>>,
+}
+
+struct FakeMicrophone(Arc<Mutex<Vec<u64>>>);
+
+impl AudioUplinkSink for FakeMicrophone {
+    fn on_frame(&self, frame: AudioFrame) {
+        self.0.lock().unwrap().push(frame.pts_us);
+    }
+
+    fn set_muted(&self, _: bool) {}
+
+    fn close(&self) {}
 }
 
 struct FakeAudioLease;
@@ -374,6 +416,14 @@ impl AudioProvider for AudioProviderImpl {
         self.0.sinks.lock().unwrap().push(sink);
         Ok(Arc::new(FakeAudioLease))
     }
+
+    fn open_uplink(
+        &self,
+        _: &AudioTrackConfig,
+        _: &str,
+    ) -> Result<Option<Arc<dyn AudioUplinkSink>>, ProviderError> {
+        Ok(Some(Arc::new(FakeMicrophone(self.0.heard.clone()))))
+    }
 }
 
 struct Fixture {
@@ -386,6 +436,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(InputLeases::default())
+}
+
+fn fixture_with(leases: InputLeases) -> Fixture {
     let capture = Arc::new(FakeCapture::default());
     let input = Arc::new(RecordingInput::default());
     let audio = Arc::new(FakeAudio::default());
@@ -405,7 +459,7 @@ fn fixture() -> Fixture {
             inputs: Arc::new(Inputs(input.clone())),
             audio: Some(Arc::new(AudioProviderImpl(audio.clone()))),
         },
-        Arc::new(InputLeases::default()),
+        Arc::new(leases),
     );
     Fixture {
         runtime,
@@ -1322,6 +1376,116 @@ async fn audio_tracks_follow_session_opened_and_take_priority_over_video() {
     assert_eq!(denied.len(), 1);
 }
 
+/// Opens a session with a microphone and returns it with its uplink track id.
+async fn open_with_microphone(fixture: &Fixture) -> (OpenedMedia, u16) {
+    let mut request = desktop_audio(vec![]);
+    request.uplink = Some(UplinkRequest {
+        config: request.config.clone(),
+        virtual_source_name: "Microphone".into(),
+        permitted: Ok(()),
+    });
+    let mut with_microphone = params(display());
+    with_microphone.audio = Some(request);
+    let opened = open(fixture, with_microphone).await;
+    let uplink = opened.audio.as_ref().unwrap().uplink.clone().unwrap();
+    assert!(uplink.granted, "{:?}", uplink.denied_reason);
+    (opened, uplink.track_id)
+}
+
+fn microphone_packet(track_id: u16, sequence: u32, pts_us: u64) -> Vec<u8> {
+    cua_media_transport::audio::encode_audio_packet(
+        &cua_media_transport::audio::AudioPacketHeader {
+            discontinuity: false,
+            dtx: false,
+            track_id,
+            sequence,
+            pts_us,
+            frame_samples: 960,
+            config_epoch: 1,
+        },
+        &[0; 960 * 4],
+    )
+}
+
+/// The web client numbers its packets from a random start each time the
+/// microphone is switched on, often behind where it left off.
+#[tokio::test]
+async fn a_microphone_switched_on_again_is_heard() {
+    let fixture = fixture();
+    let (opened, track_id) = open_with_microphone(&fixture).await;
+    let mut viewer = opened.session.attach().unwrap();
+    viewer.handle_binary(&microphone_packet(track_id, 3_000_000_000, 20_000));
+    for muted in [true, false] {
+        viewer
+            .handle(ClientMessage::AudioUplinkState { track_id, muted })
+            .await;
+    }
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_000, 40_000));
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_001, 60_000));
+    // Late and repeated packets are still dropped.
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_000, 40_000));
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_001, 60_000));
+    assert_eq!(
+        *fixture.audio.heard.lock().unwrap(),
+        [20_000, 40_000, 60_000]
+    );
+    let stats = viewer.stats().audio_tracks;
+    let uplink = stats.iter().find(|track| track.track_id == track_id);
+    let uplink = uplink.unwrap();
+    assert_eq!((uplink.packets_lost, uplink.packets_late), (0, 2));
+}
+
+/// The session outlives its socket. The page that comes back may be a new one,
+/// with a new sequence and a new clock.
+#[tokio::test]
+async fn a_microphone_is_heard_after_a_reconnect() {
+    let fixture = fixture();
+    let (opened, track_id) = open_with_microphone(&fixture).await;
+    let mut viewer = opened.session.attach().unwrap();
+    viewer.handle_binary(&microphone_packet(track_id, 3_000_000_000, 90_000_000));
+    drop(viewer);
+    let mut viewer = opened.session.attach().unwrap();
+    viewer.handle_binary(&microphone_packet(track_id, 1_000_000_000, 20_000));
+    assert_eq!(*fixture.audio.heard.lock().unwrap(), [90_000_000, 20_000]);
+}
+
+/// Streams for `duration` to a viewer whose acknowledgements take `rtt`.
+async fn stream_acked(fixture: &Fixture, viewer: &mut Viewer, rtt: Duration, duration: Duration) {
+    let until = tokio::time::Instant::now() + duration;
+    while tokio::time::Instant::now() < until {
+        fixture.capture.emit(true, 640, 480, 1);
+        let sent = videos(&drain(viewer));
+        tokio::time::sleep(rtt).await;
+        if let Some(packet) = sent.last() {
+            viewer
+                .handle(ClientMessage::FrameAck(FrameAck {
+                    session_id: WindowSessionId(String::new()),
+                    sequence: packet.sequence(),
+                    decode_us: None,
+                    decode_queue: None,
+                }))
+                .await;
+        }
+    }
+}
+
+/// A path that became longer (another network, a relay) is not a full one.
+#[tokio::test(start_paused = true)]
+async fn the_bitrate_recovers_after_the_round_trip_grew_for_good() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(display())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    let (near, far) = (Duration::from_millis(10), Duration::from_millis(400));
+    stream_acked(&fixture, &mut viewer, near, Duration::from_secs(5)).await;
+    let before = viewer.stats().encoder_bitrate_kbps.unwrap();
+    stream_acked(&fixture, &mut viewer, far, Duration::from_secs(12)).await;
+    let cut = viewer.stats().encoder_bitrate_kbps.unwrap();
+    assert!(cut < before, "a jump counts as congestion at first");
+    stream_acked(&fixture, &mut viewer, far, Duration::from_secs(180)).await;
+    let after = viewer.stats().encoder_bitrate_kbps.unwrap();
+    assert!(after > cut, "{before} -> {cut} -> {after} kbit/s");
+}
+
 #[tokio::test]
 async fn stats_report_health_fields() {
     let fixture = fixture();
@@ -1634,7 +1798,8 @@ async fn keys_are_released_when_the_last_socket_that_typed_goes_away() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(fixture.input.released.load(Ordering::SeqCst), 0);
     drop(second);
-    for _ in 0..200 {
+    // Slow deliveries of other tests hold the process-wide pointer lock.
+    for _ in 0..1000 {
         if fixture.input.released.load(Ordering::SeqCst) == 1 {
             return;
         }
@@ -1683,4 +1848,114 @@ async fn one_socket_cannot_pile_up_actions() {
         Some(ServerMessage::ActionResult(result)) => assert!(result.delivered),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+fn as_bob(mut params: OpenMediaParams) -> OpenMediaParams {
+    params.principal.id = "bob".into();
+    params.principal.name = "Bob".into();
+    params
+}
+
+#[tokio::test]
+async fn a_view_only_viewer_does_not_take_the_window_from_its_driver() {
+    let fixture = fixture();
+    let mut view_only = as_bob(params(window()));
+    view_only.policy = SessionPolicy::ViewOnly;
+    let bob = open(&fixture, view_only).await;
+    let alice = open(&fixture, params(window())).await;
+    let mut bob_viewer = bob.session.attach().unwrap();
+    let mut alice_viewer = alice.session.attach().unwrap();
+    drain(&bob_viewer);
+    drain(&alice_viewer);
+    bob_viewer.handle(key_batch(1)).await;
+    alice_viewer.handle(key_batch(1)).await;
+    match controls_eventually(&alice_viewer, 1).await.first() {
+        Some(ServerMessage::InteractiveInputAcknowledgement(ack)) => {
+            assert!(ack.delivered, "{ack:?}")
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn taking_over_a_window_releases_what_its_last_driver_held() {
+    let fixture = fixture_with(InputLeases::new(Duration::from_millis(50)));
+    let alice = open(&fixture, params(window())).await;
+    let bob = open(&fixture, as_bob(params(window()))).await;
+    let mut alice_viewer = alice.session.attach().unwrap();
+    let mut bob_viewer = bob.session.attach().unwrap();
+    drain(&alice_viewer);
+    drain(&bob_viewer);
+    alice_viewer.handle(key_batch(1)).await;
+    controls_eventually(&alice_viewer, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    bob_viewer.handle(key_batch(1)).await;
+    controls_eventually(&bob_viewer, 1).await;
+    assert_eq!(*fixture.input.released_by.lock().unwrap(), ["alice"]);
+}
+
+/// Batches wait behind a slow delivery; closing the session (its ticket was
+/// revoked, say) must stop the ones that have not started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn input_still_queued_when_the_session_closes_is_not_delivered() {
+    let fixture = fixture();
+    fixture.input.dispatch_ms.store(2000, Ordering::SeqCst);
+    let opened = open(&fixture, params(window())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    for first in [1, 3, 5] {
+        viewer.handle(key_batch(first)).await;
+    }
+    assert!(fixture.runtime.close(&opened.session.id, 4401));
+    drop(viewer);
+    for _ in 0..1000 {
+        if opened.session.input_workers.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(opened.session.input_workers.load(Ordering::SeqCst), 0);
+    assert!(fixture.input.batches.lock().unwrap().len() <= 1);
+}
+
+/// The last socket leaves and waits to pause a busy capture; the next one
+/// attaches as the capture comes free. Whichever gets it first, the capture
+/// must end up running. Repeated, since either may.
+#[tokio::test]
+async fn a_socket_attaching_as_another_leaves_is_not_left_on_a_paused_capture() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(display())).await;
+    let mut viewer = opened.session.attach().unwrap();
+    for round in 0..300 {
+        let busy = Arc::new(std::sync::Barrier::new(2));
+        let held = busy.clone();
+        *fixture.capture.on_keyframe.lock().unwrap() = Some(Box::new(move || {
+            held.wait();
+            std::thread::sleep(Duration::from_millis(3));
+        }));
+        let next = std::thread::scope(|scope| {
+            let leaving = viewer;
+            scope.spawn(move || {
+                busy.wait();
+                drop(leaving);
+            });
+            opened.session.request_keyframe_now();
+            opened.session.attach().unwrap()
+        });
+        assert_ne!(
+            fixture.capture.paused.load(Ordering::SeqCst),
+            1,
+            "round {round}: a socket is attached but the capture is paused"
+        );
+        viewer = next;
+    }
+}
+
+#[tokio::test]
+async fn an_audio_source_named_twice_is_captured_once() {
+    let fixture = fixture();
+    let mut with_audio = params(display());
+    with_audio.audio = Some(desktop_audio(vec!["desktop".into(); 100]));
+    let opened = open(&fixture, with_audio).await;
+    assert_eq!(opened.audio.as_ref().unwrap().tracks.len(), 1);
+    assert_eq!(fixture.audio.sinks.lock().unwrap().len(), 1);
 }

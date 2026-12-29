@@ -232,37 +232,81 @@ pub fn master_key(
     Ok(key)
 }
 
-/// Decrypts one `encryptedUsername`/`encryptedPassword` (base64) with the
-/// master key.
-pub fn decrypt_sdr(master: &[u8], b64: &str) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|_| err("a login field is not base64"))?;
-    let mut top = Der(Der(&raw).expect(0x30)?);
-    top.expect(0x04)?; // key id
-    let mut alg = Der(top.expect(0x30)?);
-    let ct = top.expect(0x04)?;
-    let oid = alg.expect(0x06)?;
-    let iv = alg.expect(0x04)?;
-    if oid == OID_DES_EDE3_CBC {
-        decrypt_3des(
-            master.get(..24).ok_or_else(|| err("a short master key"))?,
+type Decrypt = fn(&[u8], &[u8], &[u8]) -> Result<Zeroizing<Vec<u8>>, TeleportError>;
+
+/// One parsed `encryptedUsername`/`encryptedPassword`.
+struct Sealed {
+    key_id: Vec<u8>,
+    iv: Vec<u8>,
+    ct: Vec<u8>,
+    key_len: usize,
+    decrypt: Decrypt,
+}
+
+impl Sealed {
+    fn parse(b64: &str) -> Result<Self, TeleportError> {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|_| err("a login field is not base64"))?;
+        let mut top = Der(Der(&raw).expect(0x30)?);
+        let key_id = top.expect(0x04)?.to_vec();
+        let mut alg = Der(top.expect(0x30)?);
+        let ct = top.expect(0x04)?.to_vec();
+        let oid = alg.expect(0x06)?;
+        let iv = alg.expect(0x04)?.to_vec();
+        let (key_len, decrypt): (usize, Decrypt) = if oid == OID_DES_EDE3_CBC {
+            (24, decrypt_3des)
+        } else if oid == OID_AES256_CBC {
+            (32, decrypt_aes256)
+        } else {
+            return Err(err("an unknown login cipher"));
+        };
+        Ok(Self {
+            key_id,
             iv,
             ct,
-        )
-    } else if oid == OID_AES256_CBC {
-        decrypt_aes256(
-            master.get(..32).ok_or_else(|| err("a short master key"))?,
-            iv,
-            ct,
-        )
-    } else {
-        Err(err("an unknown login cipher"))
+            key_len,
+            decrypt,
+        })
     }
 }
 
+/// Decrypts one `encryptedUsername`/`encryptedPassword` (base64) with the
+/// master key, which must be exactly the length the field's cipher takes: part
+/// of an AES key is not a 3DES key.
+pub fn decrypt_sdr(master: &[u8], b64: &str) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
+    let f = Sealed::parse(b64)?;
+    if master.len() != f.key_len {
+        return Err(err("the master key does not fit the login's cipher"));
+    }
+    (f.decrypt)(master, &f.iv, &f.ct)
+}
+
+/// A `key4.db` key: its id (`nssPrivate.a102`) and value ([`master_key`]).
+pub struct LoginKey {
+    pub id: Vec<u8>,
+    pub key: Zeroizing<Vec<u8>>,
+}
+
+/// [`decrypt_sdr`] with the key the field names: the one with its key id that
+/// fits its cipher. A profile holds several once Firefox has moved it from
+/// 3DES to AES (both under one id), and its private keys for certificates sit
+/// in the same table. As in NSS (`pk11sdr.c`), a field whose key is not there
+/// is tried with each that fits.
+pub fn decrypt_sdr_with(keys: &[LoginKey], b64: &str) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
+    let f = Sealed::parse(b64)?;
+    let fits = || keys.iter().filter(|k| k.key.len() == f.key_len);
+    let named = fits().any(|k| k.id == f.key_id);
+    fits()
+        .filter(|k| !named || k.id == f.key_id)
+        .find_map(|k| (f.decrypt)(&k.key, &f.iv, &f.ct).ok())
+        .ok_or_else(|| err("no key in the profile opens this login"))
+}
+
 /// Encrypts `plain` as an SDR blob (base64) the way Firefox does for new logins
-/// under a 3DES master key; `iv` is 8 random bytes supplied by the caller.
+/// under a 3DES master key; `iv` is 8 random bytes supplied by the caller. Any
+/// other key (a profile that has only an AES one) is refused: Firefox could
+/// never open what its first 24 bytes seal.
 pub fn encrypt_sdr(
     master: &[u8],
     key_id: &[u8],
@@ -270,10 +314,10 @@ pub fn encrypt_sdr(
     plain: &[u8],
 ) -> Result<String, TeleportError> {
     type E = cbc::Encryptor<des::TdesEde3>;
-    let key = master
-        .get(..24)
-        .ok_or_else(|| err("only 3DES login keys can be written"))?;
-    let ct = E::new_from_slices(key, iv)
+    if master.len() != 24 {
+        return Err(err("only 3DES login keys can be written"));
+    }
+    let ct = E::new_from_slices(master, iv)
         .map_err(|_| err("a bad 3DES key"))?
         .encrypt_padded_vec_mut::<Pkcs7>(plain);
     let alg = [tlv(0x06, OID_DES_EDE3_CBC), tlv(0x04, iv)].concat();
@@ -287,12 +331,8 @@ pub fn encrypt_sdr(
 pub mod testing {
     use super::*;
 
-    /// `(global_salt, item2, a11)` for `master` (24 bytes) under `password`.
-    pub fn key4_blobs(
-        master: &[u8; 24],
-        password: &[u8],
-        pbes2: bool,
-    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    /// `(global_salt, item2, a11)` for `master` under `password`.
+    pub fn key4_blobs(master: &[u8], password: &[u8], pbes2: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let global_salt = vec![0x11u8; 20];
         let entry_salt = vec![0x22u8; 20];
         let hp = Sha1::digest([&global_salt[..], password].concat()).to_vec();
@@ -338,6 +378,18 @@ pub mod testing {
         (global_salt.clone(), seal(PASSWORD_CHECK), seal(master))
     }
 
+    /// A login field as Firefox stores it under an AES-256 key (fixed IV).
+    pub fn sealed_field_aes(key: &[u8; 32], key_id: &[u8], plain: &[u8]) -> String {
+        type E = cbc::Encryptor<aes::Aes256>;
+        let iv = [0x55u8; 16];
+        let ct = E::new_from_slices(key, &iv)
+            .unwrap()
+            .encrypt_padded_vec_mut::<Pkcs7>(plain);
+        let alg = [tlv(0x06, OID_AES256_CBC), tlv(0x04, &iv)].concat();
+        let body = [tlv(0x04, key_id), tlv(0x30, &alg), tlv(0x04, &ct)].concat();
+        base64::engine::general_purpose::STANDARD.encode(tlv(0x30, &body))
+    }
+
     /// A login field as Firefox stores it (3DES master key, fixed IV).
     pub fn sealed_field(master: &[u8; 24], key_id: &[u8], plain: &[u8]) -> String {
         encrypt_sdr(master, key_id, &[0x44u8; 8], plain).expect("a 24-byte key seals")
@@ -349,6 +401,13 @@ mod tests {
     use super::*;
 
     const MASTER: [u8; 24] = *b"0123456789abcdef01234567";
+
+    fn key(id: &[u8], key: &[u8]) -> LoginKey {
+        LoginKey {
+            id: id.to_vec(),
+            key: Zeroizing::new(key.to_vec()),
+        }
+    }
 
     #[test]
     fn both_pbe_schemes_unwrap_the_master_key_and_a_wrong_password_is_refused() {
@@ -399,6 +458,22 @@ mod tests {
         assert!(decrypt_sdr(&MASTER, "bm90IGRlcg==").is_err());
     }
 
+    /// A profile with only an AES key: its first 24 bytes are not a 3DES key,
+    /// and a login sealed with them is one Firefox can never open.
+    #[test]
+    fn part_of_an_aes_key_is_never_used_as_a_3des_key() {
+        let aes = [7u8; 32];
+        let e = encrypt_sdr(&aes, &[1], &[0x44; 8], b"pw").unwrap_err();
+        assert!(e.to_string().contains("only 3DES"), "{e}");
+        let prefix: [u8; 24] = aes[..24].try_into().unwrap();
+        let sealed = testing::sealed_field(&prefix, &[1], b"pw");
+        let e = decrypt_sdr(&aes, &sealed).unwrap_err();
+        assert!(e.to_string().contains("does not fit"), "{e}");
+        let sealed = testing::sealed_field_aes(&aes, &[1], b"pw");
+        assert_eq!(&*decrypt_sdr(&aes, &sealed).unwrap(), b"pw");
+        assert!(decrypt_sdr(&prefix, &sealed).is_err());
+    }
+
     /// The legacy derivation follows NSS: with `iter` 1 it is the well-known
     /// `k1 = HMAC(chp, pes||salt)`, `tk = HMAC(chp, pes)`, `k2 = HMAC(chp, tk||salt)`
     /// sequence (firepwd); here its first block is recomputed independently.
@@ -416,5 +491,19 @@ mod tests {
         let got = legacy_derive(&hp, &salt, 1, 32);
         assert_eq!(&got[..20], k1.as_slice());
         assert_eq!(got.len(), 40);
+    }
+
+    #[test]
+    fn a_field_is_opened_with_the_key_it_names() {
+        let aes = [7u8; 32];
+        let keys = [key(&[9], &[3u8; 121]), key(&[2], &aes), key(&[1], &MASTER)];
+        let old = testing::sealed_field(&MASTER, &[1], b"old");
+        let new = testing::sealed_field_aes(&aes, &[2], b"new");
+        assert_eq!(&*decrypt_sdr_with(&keys, &old).unwrap(), b"old");
+        assert_eq!(&*decrypt_sdr_with(&keys, &new).unwrap(), b"new");
+        // A key id nothing has: each key of the right length is tried.
+        let lost = testing::sealed_field_aes(&aes, &[5], b"lost");
+        assert_eq!(&*decrypt_sdr_with(&keys, &lost).unwrap(), b"lost");
+        assert!(decrypt_sdr_with(&keys[2..], &new).is_err());
     }
 }

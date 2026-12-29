@@ -241,6 +241,62 @@ describe('Telemetry', () => {
     });
   });
 
+  describe('flush()', () => {
+    const sentCounters = (client: ReturnType<typeof fakeFactory>['client']) =>
+      client.capture.mock.calls.map(([m]) => m.properties?.counters);
+
+    it('keeps what is counted while it is sending', async () => {
+      const { telemetry, client } = make();
+      telemetry.increment('clicks');
+      let finish!: () => void;
+      client.flush.mockReturnValueOnce(
+        new Promise((resolve) => (finish = () => resolve(undefined)))
+      );
+      const flushing = telemetry.flush();
+      telemetry.increment('clicks', 2);
+      finish();
+      await flushing;
+      await telemetry.flush();
+      expect(sentCounters(client)).toEqual([{ clicks: 1 }, { clicks: 2 }]);
+    });
+
+    it('does not count twice after a failed send, which PostHog queues again', async () => {
+      const { telemetry, client } = make();
+      telemetry.increment('clicks');
+      client.flush.mockRejectedValueOnce(new Error('offline'));
+      expect(await telemetry.flush()).toBe(false);
+      await telemetry.flush();
+      expect(sentCounters(client)).toEqual([{ clicks: 1 }]);
+    });
+  });
+
+  describe('a client that cannot be created', () => {
+    it('does not keep events and send them after an opt-out', async () => {
+      const { telemetry, client, factory } = make({ CI: 'true' });
+      factory.mockImplementation(() => {
+        throw new Error('no client');
+      });
+      telemetry.enable();
+      telemetry.recordEvent('before');
+      await telemetry.disable();
+      factory.mockImplementation(() => client);
+      telemetry.enable();
+      telemetry.recordEvent('after');
+      expect(client.capture.mock.calls.map(([m]) => m.event)).toEqual(['after']);
+    });
+  });
+
+  describe('CUA_TELEMETRY_SAMPLE_RATE', () => {
+    it('sends nothing at 0, counters included', async () => {
+      const { telemetry, client } = make({ CUA_TELEMETRY_SAMPLE_RATE: '0' });
+      const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+      telemetry.recordEvent('evt');
+      random.mockRestore();
+      await telemetry.flush();
+      expect(client.capture).not.toHaveBeenCalled();
+    });
+  });
+
   describe('shutdown()', () => {
     it('does not fail the host program when PostHog cannot be reached', async () => {
       const { telemetry, client } = make();

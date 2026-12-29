@@ -165,24 +165,23 @@ def is_server_error(run_id: str, task_id: str) -> bool:
     return "500 Internal Server Error" in text or "InternalServerError" in text
 
 
+def pass_rate(scores: list[float]) -> float | None:
+    """The share of runs that solved the task; partial credit is not a pass."""
+    return sum(s >= 1.0 for s in scores) / len(scores) if scores else None
+
+
 def print_summary(results: dict, task_ids: list[str], output: Path) -> None:
     """Print running summary table and flush results to disk."""
     print("\n=== Summary so far ===")
-    print(f"{'Task':<12} {'Claude':>10} {'OpenAI':>10}")
-    print("-" * 34)
+    print(f"{'Task':<12}" + "".join(f" {name:>10}" for name, _ in MODELS))
+    print("-" * (12 + 11 * len(MODELS)))
     for task_id in task_ids:
         row = results[task_id]
-        rates = {}
+        cells = []
         for model_name, _ in MODELS:
-            scores = row.get(model_name, [])
-            rates[model_name] = (
-                sum(1 for s in scores if s > 0) / len(scores)
-                if scores is not None and len(scores) > 0
-                else None
-            )
-        claude = f"{rates['claude']:.0%}" if rates["claude"] is not None else "pending"
-        openai = f"{rates['openai']:.0%}" if rates["openai"] is not None else "pending"
-        print(f"{task_id:<12} {claude:>10} {openai:>10}")
+            rate = pass_rate(row.get(model_name, []))
+            cells.append("pending" if rate is None else f"{rate:.0%}")
+        print(f"{task_id:<12}" + "".join(f" {cell:>10}" for cell in cells))
     output.write_text(json.dumps(results, indent=2))
     print(f"(results written to {output})\n")
 
@@ -261,10 +260,7 @@ def calibrate(args: argparse.Namespace) -> None:
                 scores.append(score if score is not None else 0.0)
                 print(f"    [{model_name}] {run_id}: {score}")
             results[task_id][model_name] = scores
-            pass_rate = sum(1 for s in scores if s > 0) / len(scores) if scores else 0.0
-            print(
-                f"  [{model_name}] pass rate: {pass_rate:.0%} ({sum(1 for s in scores if s > 0)}/{len(scores)})"
-            )
+            print(f"  [{model_name}] pass rate: {pass_rate(scores) or 0.0:.0%} of {len(scores)}")
 
         print_summary(results, task_ids, args.output)
 

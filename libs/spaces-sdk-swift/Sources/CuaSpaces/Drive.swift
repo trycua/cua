@@ -71,16 +71,29 @@ public struct DriveFile: Sendable, Hashable {
     public let content: Data
     public let sync: DriveFileSync?
 
-    init(_ o: [String: JSONValue]) {
+    /// - Throws: `SpacesError.malformedResponse` when the content is missing or
+    ///   does not decode. It is never an empty file: a caller that reads, edits
+    ///   and writes back would replace the real one with nothing.
+    init(_ o: [String: JSONValue]) throws {
         path = o["path"]?.stringValue ?? ""
         etag = o["etag"]?.stringValue ?? ""
         version = o["version"]?.stringValue ?? ""
         sync = o["sync"]?.objectValue.map(DriveFileSync.init)
-        let text = o["content"]?.stringValue ?? ""
-        if o["encoding"]?.stringValue == "base64" {
-            content = Data(base64Encoded: text) ?? Data()
-        } else {
+        guard let text = o["content"]?.stringValue else {
+            throw SpacesError.malformedResponse(tool: "volume_read", detail: "no content for \(path)")
+        }
+        switch o["encoding"]?.stringValue {
+        case "base64":
+            guard let bytes = Data(base64Encoded: text) else {
+                throw SpacesError.malformedResponse(
+                    tool: "volume_read", detail: "the content of \(path) is not the base64 it says it is")
+            }
+            content = bytes
+        case "utf8", nil:
             content = Data(text.utf8)
+        case let other?:
+            throw SpacesError.malformedResponse(
+                tool: "volume_read", detail: "the content of \(path) has an unknown encoding, \(other)")
         }
     }
 }
@@ -172,7 +185,7 @@ public struct Drive: Sendable {
         var a = view.arguments
         a["path"] = .string(path)
         if let version { a["version"] = .string(version) }
-        return DriveFile(try await connection.object("volume_read", a))
+        return try DriveFile(try await connection.object("volume_read", a))
     }
 
     /// A new version. `ifEtag` makes it a compare-and-swap, `createOnly`

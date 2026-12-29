@@ -157,10 +157,11 @@ struct Meta {
     cwd: Option<String>,
 }
 
+fn is_meta(v: &Value) -> bool {
+    v.get("type").and_then(Value::as_str) == Some("session_meta")
+}
+
 fn meta(v: &Value) -> Option<Meta> {
-    if v.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return None;
-    }
     let p = v.get("payload")?;
     if !interactive(p.get("source")) {
         return None;
@@ -176,7 +177,9 @@ fn meta(v: &Value) -> Option<Meta> {
 
 fn summary(path: &Path, mtime: u64, names: &HashMap<String, String>) -> Option<ThreadSummary> {
     let (head, tail) = lines::edges(path).ok()?;
-    let m = head.iter().take(8).find_map(meta)?;
+    // The first one is the session's own. A forked session (a subagent) has
+    // its parent's after it, which must not make it pass for the parent.
+    let m = head.iter().take(8).find(|v| is_meta(v)).and_then(meta)?;
     let mut first_prompt = None;
     let mut last_ts = None::<u64>;
     for v in head.iter().chain(tail.iter()) {

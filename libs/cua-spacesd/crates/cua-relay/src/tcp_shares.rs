@@ -1689,7 +1689,7 @@ impl TcpAuth {
                         ))
                     }
                     Caller::Account(who, _) => {
-                        if who.user != record.owner.id {
+                        if who.account != record.owner.id {
                             // Not the owner: indistinguishable from a missing machine
                             // unless it is shared with the caller.
                             return Err(error(StatusCode::FORBIDDEN, "only the owner can do this"));

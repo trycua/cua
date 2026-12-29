@@ -292,6 +292,14 @@ class WatchdogTests(unittest.TestCase):
         threading.Event().wait(0.1)
         self.assertTrue(healthy.stop().ok)
 
+    def test_probe_that_never_returns_is_a_lost_environment(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        dog = fx.EnvWatchdog(release.wait, interval=0.01).start()
+        with mock.patch.object(dog._thread, "join"):  # do not wait out the grace period
+            threading.Event().wait(0.1)
+            self.assertFalse(dog.stop().ok)
+
 
 class OutcomeTests(unittest.TestCase):
     def row(self, task: str, run_index: int, **kw: object) -> dict:

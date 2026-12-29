@@ -36,6 +36,8 @@ mod blobs;
 mod db;
 mod errors;
 #[cfg(test)]
+mod ownership_tests;
+#[cfg(test)]
 mod props;
 mod router;
 mod snapshots;
@@ -138,6 +140,9 @@ impl Default for ModalConfig {
     }
 }
 
+/// Held while the thing it stands for is being started.
+pub type Turn = Arc<Mutex<()>>;
+
 /// A raw tunnel: the loopback address and the task accepting on it.
 pub type RawTunnel = (String, tokio::task::JoinHandle<()>);
 
@@ -160,6 +165,9 @@ pub struct Live {
     pub builds: Mutex<HashMap<String, image::BuildFuture>>,
     /// Image build logs, by image id.
     pub build_logs: Mutex<HashMap<String, Arc<image::BuildLog>>>,
+    /// Execs being started, by `(task id, exec id)`: a retry waits for the
+    /// first attempt instead of starting the command again.
+    pub exec_starts: Mutex<HashMap<(String, String), Turn>>,
     /// Open raw tunnels by `(sandbox id, port)`: the loopback address.
     pub raw_tunnels: Mutex<HashMap<(String, u16), RawTunnel>>,
     /// Volume mounts being synced with the host, by sandbox id or task id.
@@ -267,8 +275,10 @@ impl Modal {
                 .filter_map(|s| s.cua_name.clone())
                 .collect()
         });
+        let mut starting = false;
         if let Ok(f) = self.fns.lock() {
             for q in f.queues.values() {
+                starting |= q.starting > 0;
                 for c in q.containers.values() {
                     if let Some((_, name)) = &c.space {
                         set.insert(name.clone());
@@ -276,11 +286,15 @@ impl Modal {
                 }
             }
         }
-        if !self.live.builds.lock().await.is_empty() {
+        // A container being started has no record yet; it may first build the
+        // layer with the runtime.
+        if starting || !self.live.builds.lock().await.is_empty() {
             set.extend(
                 owned
                     .iter()
-                    .filter(|n| n.starts_with("modal-build-"))
+                    .filter(|n| {
+                        n.starts_with("modal-build-") || (starting && n.starts_with("modal-fn-"))
+                    })
                     .cloned(),
             );
         }
@@ -735,13 +749,20 @@ impl Modal {
                     Ok(crate::backend::Liveness::Gone)
                 ),
             };
-            if gone {
+            // One that was still being made has nobody left to finish it.
+            let half_made = rec.state == sandbox::SbState::Scheduling;
+            if gone || half_made {
+                let why = if half_made {
+                    "the gateway restarted while the sandbox was being made"
+                } else {
+                    "the gateway restarted and the sandbox's Space was gone"
+                };
                 self.finish(
                     &rec.id,
                     sandbox::ResultRec {
                         status: sandbox::status::TERMINATED,
                         exitcode: 0,
-                        exception: "the gateway restarted and the sandbox's Space was gone".into(),
+                        exception: why.into(),
                     },
                 )
                 .await;
@@ -778,6 +799,7 @@ impl Modal {
                     a.stopped = true;
                 }
             });
+            self.fn_changed();
             let sbs: Vec<String> = self.db.read(|d| {
                 d.sandboxes
                     .values()
@@ -818,6 +840,7 @@ impl Modal {
                 .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.heartbeat_grace_s);
         });
         self.expire_images().await;
+        self.drop_old_calls(now);
         self.blobs.sweep();
     }
 }

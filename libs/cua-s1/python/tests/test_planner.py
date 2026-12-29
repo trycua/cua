@@ -347,3 +347,62 @@ def test_execution_refuses_legacy_action_response_without_effect():
     error = report["execution_order"][0]["error"]
     assert error["code"] == "action_effect_unconfirmed"
     assert error["outcome_unknown"] is True
+
+
+class ShiftingFormDriver(BaseDriver):
+    """Two fields share the label "Email"; the first fill changes the form."""
+
+    def __init__(self, labels_after_fill):
+        super().__init__(session="test")
+        self.labels = ["Email", "Email"]
+        self.labels_after_fill = labels_after_fill
+        self.fills = []
+
+    def window_state(self, target):
+        elements = [
+            Element("Edit", label, index=i, element_token=f"{len(self.fills)}-{i}")
+            for i, label in enumerate(self.labels)
+        ]
+        return WindowSnapshot(
+            target=target,
+            elements=elements,
+            snapshot_id=f"snapshot-{len(self.fills)}",
+            tree_markdown="",
+            elements_complete=True,
+            raw={},
+        )
+
+    def set_value(self, target, element_token, value):
+        self.fills.append((element_token, value))
+        self.labels = self.labels_after_fill
+        return MutationResult({"effect": "confirmed"}, self.window_state(target))
+
+
+def _fill_both(labels_after_fill):
+    driver = ShiftingFormDriver(labels_after_fill)
+    entities = [Entity("Email", "me@example.invalid"), Entity("Contact", "you@example.invalid")]
+    report = run_form(
+        Planner(lambda _t, elements, _e: [Decision(e, "fill", e.index, 0.9) for e in elements]),
+        driver,
+        entities,
+        target=TARGET,
+        form_title="Form",
+        execute=True,
+    )
+    return driver, report
+
+
+def test_fields_with_the_same_label_keep_their_values_when_the_form_shifts():
+    driver, report = _fill_both(["Notice", "Email", "Email"])
+
+    # Index 1 is now the first field; the second one moved to index 2.
+    assert driver.fills == [("0-0", "me@example.invalid"), ("1-2", "you@example.invalid")]
+    assert report["stopped_after_error"] is False
+
+
+@pytest.mark.parametrize("labels", [["Email", "Email", "Email"], ["Other", "Email"]])
+def test_execution_stops_when_same_label_fields_can_no_longer_be_told_apart(labels):
+    driver, report = _fill_both(labels)
+
+    assert len(driver.fills) == 1
+    assert report["execution_order"][-1]["error"]["code"] == "element_identity_changed"

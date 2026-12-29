@@ -26,7 +26,8 @@ use tonic::{Code, Request, Response as GrpcResponse, Status};
 use crate::auth::{caller, TicketScope};
 use crate::context::ServerContext;
 use crate::error::{session_not_found, status};
-use crate::services::share_slots::{Listeners, ShareSlots};
+use crate::services::listeners::Listeners;
+use crate::services::share_slots::ShareSlots;
 use crate::util::{duration, timestamp};
 
 /// Default forward ticket lifetime.
@@ -672,15 +673,14 @@ impl TunnelService for TunnelServiceImpl {
         self.state.not_revoked_since(revocation)?;
         self.state.end_hotspot(None);
         self.state.hotspot.closed().await;
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .map_err(|e| {
-                status(
-                    Code::FailedPrecondition,
-                    ErrorReason::Unspecified,
-                    format!("cannot bind the SOCKS listener on 127.0.0.1:{port}: {e}"),
-                )
-            })?;
+        let hold = self.state.hotspot.listeners.hold();
+        let listener = hold.bind(("127.0.0.1", port)).await.map_err(|e| {
+            status(
+                Code::FailedPrecondition,
+                ErrorReason::Unspecified,
+                format!("cannot bind the SOCKS listener on 127.0.0.1:{port}: {e}"),
+            )
+        })?;
         let socks_address = listener
             .local_addr()
             .map_err(|e| crate::error::internal(e.to_string()))?;
@@ -730,7 +730,7 @@ impl TunnelService for TunnelServiceImpl {
         }
         {
             let (hub, stop) = (hub.clone(), stop.clone());
-            self.state.hotspot.listeners.spawn(async move {
+            hold.spawn(async move {
                 tokio::select! {
                     result = cua_spacesd_socks::serve_socks(listener, hub, policy) => {
                         if let Err(error) = result {
@@ -818,15 +818,14 @@ impl TunnelService for TunnelServiceImpl {
             p => p as u16,
         };
         self.state.exit.closed().await;
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .map_err(|e| {
-                status(
-                    Code::FailedPrecondition,
-                    ErrorReason::Unspecified,
-                    format!("cannot bind the exit's listener on 127.0.0.1:{port}: {e}"),
-                )
-            })?;
+        let hold = self.state.exit.listeners.hold();
+        let listener = hold.bind(("127.0.0.1", port)).await.map_err(|e| {
+            status(
+                Code::FailedPrecondition,
+                ErrorReason::Unspecified,
+                format!("cannot bind the exit's listener on 127.0.0.1:{port}: {e}"),
+            )
+        })?;
         let socks_address = listener
             .local_addr()
             .map_err(|e| crate::error::internal(e.to_string()))?;
@@ -838,7 +837,7 @@ impl TunnelService for TunnelServiceImpl {
         self.state.not_revoked_since(revocation)?;
         {
             let stop = stop.clone();
-            self.state.exit.listeners.spawn(async move {
+            hold.spawn(async move {
                 tokio::select! {
                     result = cua_spacesd_socks::serve_socks(listener, Hub::new(), policy) => {
                         if let Err(error) = result {
@@ -897,6 +896,7 @@ impl TunnelService for TunnelServiceImpl {
         let id = format!("hp-{}", crate::util::random_id(9));
         let hub = Hub::new();
         let stop = CancellationToken::new();
+        let hold = self.state.host_ports.listeners.hold();
         let mut listeners = Vec::new();
         let mut skipped = Vec::new();
         for port in body.ports {
@@ -910,7 +910,7 @@ impl TunnelService for TunnelServiceImpl {
             if p == 0 {
                 continue;
             }
-            match tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
+            match hold.bind(("127.0.0.1", p)).await {
                 Ok(listener) => listeners.push((p, listener)),
                 Err(e) => skipped.push(HostPortSkipped {
                     port,
@@ -937,7 +937,7 @@ impl TunnelService for TunnelServiceImpl {
         self.state.not_revoked_since(revocation)?;
         for (p, listener) in listeners {
             let (hub, stop) = (hub.clone(), stop.clone());
-            self.state.host_ports.listeners.spawn(async move {
+            hold.spawn(async move {
                 tokio::select! {
                     r = cua_spacesd_socks::serve_forward(listener, hub, "127.0.0.1".into(), p) => {
                         if let Err(error) = r {
@@ -1005,7 +1005,9 @@ impl TunnelService for TunnelServiceImpl {
                 format!("no private directory for the spawn files: {e}"),
             )
         })?;
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        let hold = self.state.spawn.listeners.hold();
+        let listener = hold
+            .bind(("127.0.0.1", 0))
             .await
             .map_err(|e| crate::error::internal(format!("spawn listener: {e}")))?;
         let local = listener
@@ -1036,7 +1038,7 @@ impl TunnelService for TunnelServiceImpl {
         }
         {
             let (hub, stop) = (hub.clone(), stop.clone());
-            self.state.spawn.listeners.spawn(async move {
+            hold.spawn(async move {
                 tokio::select! {
                     r = cua_spacesd_socks::serve_forward(listener, hub, SPAWN_PEER_HOST.into(), 0) => {
                         if let Err(error) = r {
@@ -1481,6 +1483,7 @@ pub async fn spawn_ws(
 
 #[cfg(test)]
 mod tests {
+    use super::super::listeners::testing::{free_ports, is_free};
     use super::*;
 
     #[test]
@@ -1520,23 +1523,9 @@ mod tests {
         request
     }
 
-    fn free_ports<const N: usize>() -> [u16; N] {
-        let held: [_; N] =
-            std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        held.map(|l| l.local_addr().unwrap().port())
-    }
-
-    /// Whether nothing listens on `port`. Both addresses: some systems let
-    /// one be bound while the other is.
-    fn is_free(port: u16) -> bool {
-        ["127.0.0.1", "0.0.0.0"]
-            .into_iter()
-            .all(|ip| std::net::TcpListener::bind((ip, port)).is_ok())
-    }
-
     async fn becomes_free(port: u16) {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !is_free(port) {
+            while !is_free(port).await {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1586,7 +1575,7 @@ mod tests {
     #[tokio::test]
     async fn host_ports_restart_on_the_same_ports_at_once() {
         let (_ctx, s) = service();
-        let ports = free_ports::<3>();
+        let ports = free_ports::<3>().await;
         let wanted = ports.map(u32::from);
         for _ in 0..50 {
             let r = host_ports(&s, &wanted).await;
@@ -1597,7 +1586,9 @@ mod tests {
             .await
             .unwrap();
         // A stop returns with the ports free.
-        assert!(ports.into_iter().all(is_free));
+        for port in ports {
+            assert!(is_free(port).await);
+        }
         assert_eq!(host_ports(&s, &wanted).await.listening, wanted);
         // A revocation does not wait; the next start does.
         s.state.revoke_all();
@@ -1607,7 +1598,7 @@ mod tests {
     #[tokio::test]
     async fn the_hotspot_and_the_exit_restart_on_the_same_port_at_once() {
         let (_ctx, s) = service();
-        let [socks, out] = free_ports();
+        let [socks, out] = free_ports().await;
         let mut last = hotspot(&s, socks).await;
         for _ in 0..50 {
             last = hotspot(&s, socks).await;
@@ -1617,11 +1608,11 @@ mod tests {
         }))
         .await
         .unwrap();
-        assert!(is_free(socks));
+        assert!(is_free(socks).await);
         for _ in 0..50 {
             exit(&s, out).await;
             s.stop_exit(from_host(StopExitRequest {})).await.unwrap();
-            assert!(is_free(out));
+            assert!(is_free(out).await);
         }
         hotspot(&s, socks).await;
         exit(&s, out).await;
@@ -1633,7 +1624,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_starts_and_stops_take_turns() {
         let (_ctx, s) = service();
-        let [port] = free_ports();
+        let [port] = free_ports().await;
         let mut all = tokio::task::JoinSet::new();
         for i in 0..48 {
             let s = s.clone();
@@ -1660,7 +1651,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_host_ports_are_published_once_in_order() {
         let (_ctx, s) = service();
-        let [a, b] = free_ports().map(u32::from);
+        let [a, b] = free_ports().await.map(u32::from);
         let r = host_ports(&s, &[b, a, b, 70_000, a, 70_000]).await;
         assert_eq!(r.listening, [b, a]);
         assert_eq!(r.skipped.len(), 1, "{:?}", r.skipped);
@@ -1674,12 +1665,13 @@ mod tests {
         dir: &std::path::Path,
     ) -> (u16, super::super::spawn::SpawnFiles) {
         let (hub, stop) = (Hub::new(), CancellationToken::new());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold = s.state.spawn.listeners.hold();
+        let listener = hold.bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let files = super::super::spawn::SpawnFiles::write(dir, "capability", "address").unwrap();
         {
             let (hub, stop) = (hub.clone(), stop.clone());
-            s.state.spawn.listeners.spawn(async move {
+            hold.spawn(async move {
                 tokio::select! {
                     _ = cua_spacesd_socks::serve_forward(listener, hub, SPAWN_PEER_HOST.into(), 0) => {}
                     _ = stop.cancelled() => {}
@@ -1699,14 +1691,13 @@ mod tests {
     /// Installs a hotspot with `id` on `port` without taking `turn`.
     async fn install_hotspot(s: &TunnelServiceImpl, id: &str, port: u16, set_system_proxy: bool) {
         let (hub, stop) = (Hub::new(), CancellationToken::new());
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+        let hold = s.state.hotspot.listeners.hold();
+        let listener = hold.bind(("127.0.0.1", port)).await.unwrap();
         let socks_address = listener.local_addr().unwrap();
         {
             let (hub, stop) = (hub.clone(), stop.clone());
             let policy: cua_spacesd_socks::Policy = Arc::new(|_, _| Route::Peer);
-            s.state.hotspot.listeners.spawn(async move {
+            hold.spawn(async move {
                 tokio::select! {
                     _ = cua_spacesd_socks::serve_socks(listener, hub, policy) => {}
                     _ = stop.cancelled() => {}
@@ -1732,16 +1723,16 @@ mod tests {
         let revocation = s.state.revocation();
         // Another id's stop leaves it (and does not wait for it).
         assert!(!s.state.stop_spawn(Some("sp-2"), revocation).await.unwrap());
-        assert!(!is_free(port));
+        assert!(!is_free(port).await);
         assert!(s.state.stop_spawn(Some("sp-1"), revocation).await.unwrap());
-        assert!(is_free(port));
+        assert!(is_free(port).await);
         assert!(!files.token.exists() && !files.address.exists());
     }
 
     #[tokio::test]
     async fn revoke_all_closes_the_share_slots_and_every_listener() {
         let (_ctx, s) = service();
-        let [slot, port, socks, out] = free_ports();
+        let [slot, port, socks, out] = free_ports().await;
         s.state.slots.publish(slot_spec(slot)).await.unwrap();
         host_ports(&s, &[port.into()]).await;
         hotspot(&s, socks).await;
@@ -1762,7 +1753,7 @@ mod tests {
     #[tokio::test]
     async fn a_rotated_or_emptied_token_file_closes_the_share_slots() {
         let (ctx, s) = service();
-        let [slot] = free_ports();
+        let [slot] = free_ports().await;
         for token in [Some("new"), None] {
             s.state.slots.publish(slot_spec(slot)).await.unwrap();
             let c = tokio::net::TcpStream::connect(("127.0.0.1", slot)).await;
@@ -1780,7 +1771,7 @@ mod tests {
     #[tokio::test]
     async fn a_start_under_way_does_not_outlive_a_revocation() {
         let (_ctx, s) = service();
-        let [port, socks, out] = free_ports();
+        let [port, socks, out] = free_ports().await;
         let turns = (
             s.state.host_ports.turn.lock().await,
             s.state.hotspot.turn.lock().await,
@@ -1806,7 +1797,9 @@ mod tests {
         assert_eq!(ports.await.unwrap_err().code(), Code::Aborted);
         assert_eq!(spot.await.unwrap_err().code(), Code::Aborted);
         assert_eq!(way_out.await.unwrap_err().code(), Code::Aborted);
-        assert!([port, socks, out].into_iter().all(is_free));
+        for port in [port, socks, out] {
+            assert!(is_free(port).await);
+        }
         s.state
             .ctx
             .update_init(|state| assert!(state.proxy_env.is_empty()));
@@ -1815,7 +1808,7 @@ mod tests {
     #[tokio::test]
     async fn a_revoked_start_leaves_the_next_owners_sessions() {
         let (_ctx, s) = service();
-        let [port, socks, out] = free_ports();
+        let [port, socks, out] = free_ports().await;
         let turns = (
             s.state.host_ports.turn.lock().await,
             s.state.hotspot.turn.lock().await,
@@ -1862,14 +1855,14 @@ mod tests {
         // Long enough for a cancelled listener to close.
         tokio::time::sleep(Duration::from_millis(100)).await;
         for port in [port, socks, out, spawn_port] {
-            assert!(!is_free(port));
+            assert!(!is_free(port).await);
         }
     }
 
     #[tokio::test]
     async fn a_revoked_stop_or_unpublish_leaves_the_next_owners_sessions() {
         let (_ctx, s) = service();
-        let [port, socks, out, slot] = free_ports();
+        let [port, socks, out, slot] = free_ports().await;
         let turns = (
             s.state.host_ports.turn.lock().await,
             s.state.hotspot.turn.lock().await,
@@ -1954,21 +1947,21 @@ mod tests {
         // Long enough for any cancelled listener to close.
         tokio::time::sleep(Duration::from_millis(100)).await;
         for port in [port, socks, out, spawn_port, slot] {
-            assert!(!is_free(port));
+            assert!(!is_free(port).await);
         }
         // A fresh call after revocation still succeeds.
         s.unpublish_share_slot(from_host(UnpublishShareSlotRequest { slot: slot.into() }))
             .await
             .unwrap();
         assert!(s.state.slots.served().is_empty());
-        assert!(is_free(slot));
+        assert!(is_free(slot).await);
     }
 
     #[tokio::test]
     async fn a_session_revocation_rejects_queued_stops_before_the_watcher_runs() {
         use std::task::Poll;
         let (ctx, s) = service();
-        let [port, socks, out, slot] = free_ports();
+        let [port, socks, out, slot] = free_ports().await;
         let new_ports = host_ports(&s, &[port.into()]).await.session_id;
         let new_spot = hotspot(&s, socks).await.hotspot_id;
         exit(&s, out).await;
@@ -2085,7 +2078,7 @@ mod tests {
     async fn host_ports_take_one_peer_and_stop_when_it_leaves() {
         let (_ctx, s) = service();
         let at = sockets(s.state.clone()).await;
-        let [port] = free_ports();
+        let [port] = free_ports().await;
         let r = host_ports(&s, &[port.into()]).await;
         // Two sockets that open together: one is refused.
         let (a, b) = tokio::join!(attach(at, &r.ws_path), attach(at, &r.ws_path));
@@ -2097,7 +2090,7 @@ mod tests {
         connected(&s.state.host_ports.current().unwrap().hub).await;
         assert_eq!(attach(at, &r.ws_path).await.err(), Some(409));
         // The refused socket left the session alone.
-        assert!(!is_free(port));
+        assert!(!is_free(port).await);
         // Gone without a close frame, as when the host's process dies.
         drop(peer);
         becomes_free(port).await;
@@ -2109,7 +2102,7 @@ mod tests {
     async fn a_stale_host_ports_socket_leaves_the_newer_session() {
         let (_ctx, s) = service();
         let at = sockets(s.state.clone()).await;
-        let [port] = free_ports();
+        let [port] = free_ports().await;
         let old = host_ports(&s, &[port.into()]).await;
         let mut stale = attach(at, &old.ws_path).await.unwrap();
         let old_session = s.state.host_ports.current().unwrap();
@@ -2127,7 +2120,7 @@ mod tests {
         .await
         .expect("the old socket ended");
         assert_eq!(s.state.host_ports.current().unwrap().id, new.session_id);
-        assert!(!is_free(port));
+        assert!(!is_free(port).await);
         assert!(!s
             .state
             .stop_host_ports(Some(&old.session_id), s.state.revocation())
@@ -2140,7 +2133,7 @@ mod tests {
     async fn a_revocation_ends_the_connections_a_peer_carries() {
         let (_ctx, s) = service();
         let at = sockets(s.state.clone()).await;
-        let [port] = free_ports();
+        let [port] = free_ports().await;
         let r = host_ports(&s, &[port.into()]).await;
         let mut peer = attach(at, &r.ws_path).await.unwrap();
         connected(&s.state.host_ports.current().unwrap().hub).await;
@@ -2163,7 +2156,7 @@ mod tests {
         use cua_spacesd_socks::Frame;
         let (_ctx, s) = service();
         let at = sockets(s.state.clone()).await;
-        let [port] = free_ports();
+        let [port] = free_ports().await;
         let r = host_ports(&s, &[port.into()]).await;
         let mut peer = attach(at, &r.ws_path).await.unwrap();
         let session = s.state.host_ports.current().unwrap();
@@ -2216,7 +2209,7 @@ mod tests {
     async fn the_hotspot_takes_one_peer_and_stops_when_it_leaves() {
         let (_ctx, s) = service();
         let at = sockets(s.state.clone()).await;
-        let [port] = free_ports();
+        let [port] = free_ports().await;
         let r = hotspot(&s, port).await;
         let peer = attach(at, &r.ws_path).await.unwrap();
         assert_eq!(attach(at, &r.ws_path).await.err(), Some(409));

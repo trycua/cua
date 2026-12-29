@@ -107,27 +107,39 @@ attest)
     ;;
 canonical)
     rootfs_ref="$1"; disk_ref="$2"; run="$3"
+    # Read every input before anything is pushed: a failure inside `< <(...)`
+    # is invisible to `set -e` and would end as a success with nothing attached.
+    lanes="$(python3 "$HERE/attest-doctor-reports.py" lanes "$ATTEST")"
     ledger="$(ledger_checkout)"
+    failed=0
     for pair in "rootfs:$rootfs_ref" "containerdisk:$disk_ref"; do
         variant="${pair%%:*}"; index="${pair#*:}"
         repo="${index%:*}"
-        # Children by architecture.
-        while IFS=$'\t' read -r arch child; do
-            while IFS=$'\t' read -r e_arch lane e_variant report lanejson _subject; do
-                [ "$e_arch" = "$arch" ] && [ "$e_variant" = "$variant" ] || continue
-                "$HERE/publish-doctor-report.sh" --subject "$repo@$child" --report "$report" --lane "$lanejson" \
-                    --ledger "$ledger" --run "$run" >/dev/null
-                echo "attached $lane to $repo@$child ($arch $variant)"
-            done < <(python3 "$HERE/attest-doctor-reports.py" lanes "$ATTEST")
-        done < <(crane manifest "$index" | python3 -c '
+        children="$(crane manifest "$index" | python3 -c '
 import json, sys
 for m in json.load(sys.stdin).get("manifests", []):
     p = m.get("platform", {})
     if p.get("os") == "linux":
-        print(p.get("architecture", ""), m["digest"], sep="\t")')
+        print(p.get("architecture", ""), m["digest"], sep="\t")')"
+        [ -n "$children" ] || { echo "$index has no linux children to attach reports to" >&2; exit 1; }
+        # Children by architecture.
+        while IFS=$'\t' read -r arch child; do
+            attached=0
+            while IFS=$'\t' read -r e_arch lane e_variant report lanejson _subject; do
+                [ "$e_arch" = "$arch" ] && [ "$e_variant" = "$variant" ] || continue
+                out="$("$HERE/publish-doctor-report.sh" --subject "$repo@$child" --report "$report" --lane "$lanejson" \
+                    --ledger "$ledger" --run "$run")"
+                status="$(sed -n 's/^status=//p' <<<"$out")"
+                [ "$status" = pass ] || failed=1
+                attached=$((attached + 1))
+                echo "attached $lane to $repo@$child ($arch $variant): $status"
+            done <<<"$lanes"
+            [ "$attached" -gt 0 ] || { echo "no doctor report for $repo@$child ($arch $variant)" >&2; failed=1; }
+        done <<<"$children"
     done
     ledger_push "$ledger" "doctor: canonical $(basename "$run")"
     ledger_remove "$ledger"
+    [ "$failed" = 0 ] || { echo "a doctor lane failed or is missing; refusing to continue" >&2; exit 1; }
     ;;
 *) echo "unknown command $cmd" >&2; exit 2 ;;
 esac

@@ -175,7 +175,7 @@ def classify_call(call: dict[str, Any], role: str = "") -> dict[str, Any]:
 
 def trial_dir(row: dict[str, Any]) -> Path | None:
     base = Path(row["_run_dir"]) / "trials" / str(row["trial_id"])
-    attempts = sorted(base.glob("a*"))
+    attempts = sorted(base.glob("a*"), key=lambda p: (len(p.name), p.name))  # a10 follows a9
     return attempts[-1] if attempts else None
 
 
@@ -395,7 +395,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if len(a.dirs) != 2:
             ap.error("give PREVIOUS_DIR and CANDIDATE_DIR")
-        findings = compare(load_rows(a.dirs[0]), load_rows(a.dirs[1]), a.min_n)
+        sides = [load_rows(d) for d in a.dirs]
+        for root, rows in zip(a.dirs, sides):
+            if not rows:  # nothing to compare is not "no regression"
+                raise ValueError(f"no scored trials under {root}")
+        findings = compare(sides[0], sides[1], a.min_n)
         entries = load_allowlist(a.allowlist)
     except (OSError, ValueError) as error:
         print(f"capability_gate: {error}", file=sys.stderr)

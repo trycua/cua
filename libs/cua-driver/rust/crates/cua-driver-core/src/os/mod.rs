@@ -44,16 +44,16 @@ pub use extra::*;
 pub use native::{
     AppList, AppNames, DesktopDetail, Display, Distorted, ImageLimits, LaunchBy, Monitor, Monitors,
     OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, WindowDetail,
-    WindowInventory, WindowRecord, WindowScope,
+    WindowInput, WindowInventory, WindowRecord, WindowScope,
 };
 pub use outcome::{notes, Changes, DeliveryOutcome, Did, ElementName, Place};
 pub use permissions::*;
 pub(crate) use reading::FocusProbe;
 pub use reading::{
-    backing_scale, AttemptOutcome, Extent, IntegrityBar, NativeFacts, OpenKind, OpenWindow,
-    PidWindow, ProcessTree, RawTree, Renderer, ShotAttempt, ShotRead, ShotRequest, TreeCount,
-    TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowProbes, WindowShot,
-    FRAME_MISMATCH,
+    backing_scale, ActiveShot, AttemptOutcome, Extent, IntegrityBar, NativeFacts, OpenKind,
+    OpenWindow, PidWindow, ProcessTree, RawTree, Renderer, ShotAttempt, ShotRead, ShotRecorder,
+    ShotRequest, TreeCount, TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowProbes,
+    WindowShot, FRAME_MISMATCH,
 };
 pub use refusal::{Effect, Fault, PixelPoint, Refusal, RefusalCode};
 pub use types::{Pid, WindowId, WindowTarget};
@@ -165,18 +165,18 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// [`Self::capture_window`].
     fn walk_tree(&self, window: &Self::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot>;
     fn capture_window(&self, window: &Self::Window, request: ShotRequest) -> ShotRead;
-    /// Like [`Self::capture_window`], invoking `record` as each [`ShotAttempt`]
-    /// completes so recorded diagnostics survive if the outer capture wait
-    /// expires before this call returns.
+    /// Like [`Self::capture_window`], reporting in-flight stages and completed
+    /// [`ShotAttempt`]s into `recorder` so diagnostics survive if the outer
+    /// capture wait expires before this call returns.
     fn capture_window_recording(
         &self,
         window: &Self::Window,
         request: ShotRequest,
-        record: &mut dyn FnMut(ShotAttempt),
+        recorder: &ShotRecorder,
     ) -> ShotRead {
         let read = self.capture_window(window, request);
         for attempt in &read.attempts {
-            record(attempt.clone());
+            recorder.record(attempt.clone());
         }
         read
     }
@@ -214,5 +214,18 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// the keys queue behind it; without one it waits [`FOCUS_CLICK_SETTLE`].
     async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
         tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
+    }
+
+    /// Whether background keyboard input reaches its window without using the
+    /// shared desktop input queue. An OS that says yes also gives every window
+    /// a [`Self::window_turn`].
+    fn independent_window_input(&self, _input: WindowInput) -> bool {
+        false
+    }
+
+    /// What physical actions on this window take turns on: the same key for a
+    /// top-level window and its children.
+    fn window_turn(&self, _window_id: u64) -> Option<u64> {
+        None
     }
 }

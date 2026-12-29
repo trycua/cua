@@ -515,6 +515,7 @@ impl SpacesBuilder {
                 mesh: crate::mesh::MeshClients::default(),
                 #[cfg(feature = "spaces-hotspot")]
                 hotspots: tokio::sync::Mutex::new(BTreeMap::new()),
+                network_turns: Default::default(),
                 #[cfg(feature = "spaces-hotspot")]
                 exits: Default::default(),
                 #[cfg(feature = "spaces-hotspot")]
@@ -790,6 +791,8 @@ pub(crate) struct Inner {
     pub(crate) mesh: crate::mesh::MeshClients,
     #[cfg(feature = "spaces-hotspot")]
     pub(crate) hotspots: tokio::sync::Mutex<BTreeMap<String, crate::hotspot::Hotspot>>,
+    /// One network change at a time per tree ([`Spaces::set_network`]).
+    pub(crate) network_turns: crate::turns::Turns,
     /// The exits of running Spaces ([`crate::exit`]).
     #[cfg(feature = "spaces-hotspot")]
     pub(crate) exits: crate::exit::ExitTable,
@@ -815,7 +818,7 @@ pub(crate) struct Inner {
     /// when it was read: lists mark it without asking every time.
     pub(crate) default_cache: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
     /// Team names and roles from the Spaces API ([`crate::sharing`]).
-    pub(crate) team_facts: std::sync::Mutex<crate::sharing::TeamFacts>,
+    pub(crate) team_facts: std::sync::Mutex<crate::sharing::TeamFactsState>,
     /// How often this runtime ended each Space's run ([`Spaces::run_ends`]).
     run_ends: std::sync::Mutex<HashMap<String, u64>>,
     /// What each relay machine's cua-spacesd said about itself when this
@@ -1270,7 +1273,9 @@ impl Spaces {
     /// signed in at all: that
     /// is the normal state of many hosts, so this machine's own Spaces are
     /// listed without the account's machines (and any listed before the
-    /// sign-out are dropped). [`Self::list`] remains the cached, local read.
+    /// sign-out are dropped). Team names and roles that the Spaces API is slow
+    /// to answer are left for the next listing. [`Self::list`] remains the
+    /// cached, local read.
     pub async fn list_all(&self) -> Result<Vec<SpaceInfo>> {
         if let Err(e) = self.durable_spaces().await {
             tracing::debug!(error = %e, "durable Spaces not listed");
@@ -1358,6 +1363,7 @@ impl Spaces {
         self.inner
             .relay_confirmed
             .store(false, std::sync::atomic::Ordering::Release);
+        self.inner.team_facts.lock().expect("team facts").reset();
         self.inner.rounds.reset();
     }
 

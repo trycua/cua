@@ -253,8 +253,8 @@ def serve(chooser: WarmChooser, out: Any) -> int:
                 raise ValueError("expected an object with a request")
             decision, latency_ms = chooser.decide(message["request"], message.get("screenshot"))
             reply({"decision": decision, "latency_ms": latency_ms, "peak_rss_mb": peak_rss_mb()})
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
-            reply({"error": str(error)[:300]})
+        except Exception as error:  # noqa: BLE001 - one bad request must not unload the model
+            reply({"error": (str(error) or type(error).__name__)[:300]})
     return 0
 
 

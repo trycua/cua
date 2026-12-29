@@ -28,26 +28,31 @@ def _read_startup_info(proc: subprocess.Popen) -> Dict[str, Any]:
 
     Its output can start with warnings of the GUI toolkit. ``RuntimeError``,
     with that output, when the child ends or the time is up before the line.
+    What it prints later is read and dropped: a window whose pipe is full stops.
     """
     output: List[str] = []
     found: Dict[str, Any] = {}
+    decided = threading.Event()
 
     def read() -> None:
         for line in iter(proc.stdout.readline, ""):
+            if decided.is_set():
+                continue
             try:
                 info = json.loads(line)
             except ValueError:
                 info = None
             if isinstance(info, dict) and "port" in info:
                 found.update(info)
-                return
-            output.append(line)
+                decided.set()
+            else:
+                output.append(line)
+        decided.set()
 
-    reader = threading.Thread(target=read, daemon=True)
-    reader.start()
-    reader.join(_LAUNCH_TIMEOUT)
+    threading.Thread(target=read, daemon=True).start()
+    in_time = decided.wait(_LAUNCH_TIMEOUT)
     if not found:
-        reason = f"not ready after {_LAUNCH_TIMEOUT:g} s" if reader.is_alive() else "it ended"
+        reason = "it ended" if in_time else f"not ready after {_LAUNCH_TIMEOUT:g} s"
         raise RuntimeError(
             f"The bench-ui window did not start ({reason}): {''.join(output)[-2000:]}"
         )
@@ -145,6 +150,7 @@ def launch_window(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
         )
         try:
             info = _read_startup_info(proc)

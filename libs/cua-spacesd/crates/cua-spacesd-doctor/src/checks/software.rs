@@ -94,15 +94,15 @@ pub fn runtime_diff(expected: &[String], got: &[String]) -> (Vec<String>, Vec<St
 
 async fn first_line(ctx: &Ctx, argv: &[String], timeout: Duration) -> Option<String> {
     let (program, args) = argv.split_first()?;
-    let out = ctx
-        .client
-        .run(
-            Command::new(program)
-                .args(args.iter().map(String::as_str))
-                .timeout(timeout),
-        )
-        .await
-        .ok()?;
+    let call = ctx.client.run(
+        Command::new(program)
+            .args(args.iter().map(String::as_str))
+            .timeout(timeout),
+    );
+    // The service applies `timeout`; one that hangs does not. Not cut to the
+    // run's deadline: "too late to ask" must not read as "not installed".
+    let limit = crate::scaled(timeout + Duration::from_secs(5));
+    let out = tokio::time::timeout(limit, call).await.ok()?.ok()?;
     if !out.success() {
         return None;
     }

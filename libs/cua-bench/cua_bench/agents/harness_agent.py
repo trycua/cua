@@ -163,11 +163,12 @@ class HarnessAgent(BaseAgent):
             print(f"harness agent: could not start {self.harness}: {e}")
             return AgentResult(failure_mode=FailureMode.API_ERROR)
 
-        timed_out = False
+        timed_out = lost = False
         try:
             res = await run.wait(int(self.timeout_s * 1000))
         except Exception as e:  # noqa: BLE001 - a timeout, or the guest went away
             timed_out = "Timeout" in type(e).__name__ or "still" in str(e)
+            lost = not timed_out
             print(f"harness agent: {run.run_id()} did not finish: {e}")
             try:
                 await run.interrupt()
@@ -194,6 +195,9 @@ class HarnessAgent(BaseAgent):
             if timed_out
             else failure_mode(res.status, res.stop_reason, res.error)
         )
+        if lost and mode is FailureMode.NONE:
+            # The run was cut off: a clean-looking partial result is not a finish.
+            mode = FailureMode.UNKNOWN
         return AgentResult(
             total_input_tokens=tokens_in, total_output_tokens=tokens_out, failure_mode=mode
         )

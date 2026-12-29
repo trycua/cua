@@ -204,7 +204,7 @@ pub fn list(o: &KeyvaultOverview, selection: &KvSelection, now: i64) -> KvListVi
                     v.recent = recent_decisions(o, RECENT_LIMIT)
                         .into_iter()
                         .map(|d| RecentRow {
-                            age: ago(now - d.entry.ts_ms as i64),
+                            age: ago(now.saturating_sub(super::view::millis(d.entry.ts_ms))),
                             decision: d,
                         })
                         .collect();

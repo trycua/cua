@@ -57,61 +57,55 @@ async def get_bookmarks(session, config: Dict[str, Any]) -> Optional[Dict]:
     return json.loads(content) if content else None
 
 
-async def get_history(session, config: Dict[str, Any]) -> Optional[List[Dict]]:
-    """Get Chrome browsing history.
+async def get_history(session, config: Dict[str, Any]) -> Optional[List[tuple]]:
+    """Get Chrome browsing history, latest first.
 
     Config:
-        limit (int): Maximum number of entries (default: 100)
+        limit (int): Maximum number of entries (default: all of them, so that
+            an old entry cannot pass for a deleted one)
 
     Returns:
-        List of history entries or None
+        Rows of (url, title, last_visit_time), as the metrics expect, or None
     """
     profile_path = await _get_chrome_profile_path(session)
     history_path = f"{profile_path}\\History"
 
-    rows = await _query(
+    return await _query(
         session,
         history_path,
         """
-        SELECT url, title, visit_count, last_visit_time
+        SELECT url, title, last_visit_time
         FROM urls
         ORDER BY last_visit_time DESC
         LIMIT ?
         """,
-        (config.get("limit", 100),),
+        (config.get("limit", -1),),  # SQLite: a negative limit is no limit
     )
-    if rows is None:
-        return None
-    keys = ("url", "title", "visit_count", "last_visit_time")
-    return [dict(zip(keys, row)) for row in rows]
 
 
-async def get_cookie_data(session, config: Dict[str, Any]) -> Optional[List[Dict]]:
+async def get_cookie_data(session, config: Dict[str, Any]) -> Optional[List[tuple]]:
     """Get Chrome cookies.
 
     Config:
         domain (str): Optional domain filter
 
     Returns:
-        List of cookie entries or None
+        Rows of (creation_utc, host_key, name, path, expires_utc, is_secure),
+        in the column order the metrics expect, or None
     """
     profile_path = await _get_chrome_profile_path(session)
     cookies_path = f"{profile_path}\\Network\\Cookies"
 
-    rows = await _query(
+    return await _query(
         session,
         cookies_path,
         """
-        SELECT host_key, name, path, expires_utc, is_secure
+        SELECT creation_utc, host_key, name, path, expires_utc, is_secure
         FROM cookies
         WHERE host_key LIKE ?
         """,
         (f"%{config.get('domain', '')}%",),
     )
-    if rows is None:
-        return None
-    keys = ("host_key", "name", "path", "expires_utc", "is_secure")
-    return [dict(zip(keys, row)) for row in rows]
 
 
 async def get_open_tabs_info(session, config: Dict[str, Any]) -> Optional[List[Dict]]:

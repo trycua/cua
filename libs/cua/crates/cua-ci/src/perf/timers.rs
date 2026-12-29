@@ -127,8 +127,11 @@ impl JobTimeline {
             job_start: diff(self.started_ms, self.assigned_ms),
             start_latency: diff(self.started_ms, origin),
             checkout: self.checkout.map(|c| c.0),
-            cache_restore_total: (!self.restore_ms.is_empty())
-                .then(|| self.restore_ms.iter().sum()),
+            cache_restore_total: (!self.restore_ms.is_empty()).then(|| {
+                self.restore_ms
+                    .iter()
+                    .fold(0u64, |a, ms| a.saturating_add(*ms))
+            }),
             job: diff(self.finished_ms, self.started_ms),
             teardown: diff(self.teardown_ms, self.finished_ms),
             wall: diff(self.teardown_ms, origin),
@@ -305,7 +308,7 @@ impl Timers {
             t.restore_ms.push(r.ms);
             if r.hit {
                 t.cache_hits += 1;
-                t.cache_bytes += r.bytes;
+                t.cache_bytes = t.cache_bytes.saturating_add(r.bytes);
             } else {
                 t.cache_misses += 1;
             }
@@ -464,11 +467,18 @@ struct RawMark {
     used: Option<bool>,
 }
 
+/// A guest time on the host's clock (`guest_minus_host_ms`: guest time minus
+/// host time). The guest writes the time, so any value must be safe here.
+pub fn host_ms(guest_ms: u64, guest_minus_host_ms: i64) -> u64 {
+    let ms = i128::from(guest_ms) - i128::from(guest_minus_host_ms);
+    u64::try_from(ms.max(0)).unwrap_or(u64::MAX)
+}
+
 /// Reads the guest's `timers.jsonl`. `guest_minus_host_ms` is the guest
 /// clock's offset measured at the probe (guest time minus host time); the
 /// marks are shifted by it. Lines that do not parse are skipped.
 pub fn parse_guest_marks(text: &str, guest_minus_host_ms: i64) -> GuestMarks {
-    let shift = |t: u64| (t as i64 - guest_minus_host_ms).max(0) as u64;
+    let shift = |t: u64| host_ms(t, guest_minus_host_ms);
     let mut m = GuestMarks::default();
     for line in text.lines() {
         let Ok(r) = serde_json::from_str::<RawMark>(line) else {
@@ -569,23 +579,39 @@ pub fn parse_step_telemetry(log: &str) -> Vec<StepTiming> {
 }
 
 /// `2026-10-28T12:00:01.123Z` (fraction and `Z` optional) as Unix ms.
+/// `None` for anything else: guests write these stamps, so no input may
+/// panic or overflow.
 pub fn parse_iso_ms(s: &str) -> Option<u64> {
+    /// A field of at most four digits within `range`.
+    fn field(s: Option<&str>, range: std::ops::RangeInclusive<i64>) -> Option<i64> {
+        let s = s?;
+        if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok().filter(|n| range.contains(n))
+    }
     let s = s.trim().trim_end_matches('Z');
     let (date, time) = s.split_once(['T', ' '])?;
     let mut d = date.split('-');
-    let (y, mo, da): (i64, i64, i64) = (
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
+    let (y, mo, da) = (
+        field(d.next(), 0..=9999)?,
+        field(d.next(), 1..=12)?,
+        field(d.next(), 1..=31)?,
     );
     let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
     let mut t = hms.split(':');
-    let (h, mi, se): (i64, i64, i64) = (
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
+    let (h, mi, se) = (
+        field(t.next(), 0..=23)?,
+        field(t.next(), 0..=59)?,
+        // 60: a leap second.
+        field(t.next(), 0..=60)?,
     );
-    let frac_ms: i64 = format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?;
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let frac_ms: i64 = format!("{:0<3}", frac.get(..3).unwrap_or(frac))
+        .parse()
+        .ok()?;
     // Days from civil (Howard Hinnant).
     let y = if mo <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);

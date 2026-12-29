@@ -53,6 +53,12 @@ _REPR_PATTERNS = {
     ),
     r"MoveToAction\(x=(\d+),\s*y=(\d+)\)": lambda m: MoveToAction(x=int(m[0]), y=int(m[1])),
     # Scroll actions
+    r"ScrollAction\(direction=['\"](\w+)['\"],\s*amount=(\d+),\s*x=(None|\d+),\s*y=(None|\d+)\)": lambda m: ScrollAction(
+        direction=m[0],
+        amount=int(m[1]),
+        x=None if m[2] == "None" else int(m[2]),
+        y=None if m[3] == "None" else int(m[3]),
+    ),
     r"ScrollAction\(direction=['\"](\w+)['\"]\,\s*amount=(\d+)\)": lambda m: ScrollAction(
         direction=m[0], amount=int(m[1])
     ),
@@ -239,7 +245,10 @@ def action_to_dict(action: Action) -> Dict[str, Any]:
             "duration": action.duration,
         }
     elif isinstance(action, ScrollAction):
-        return {"type": action_type, "direction": action.direction, "amount": action.amount}
+        scroll = {"type": action_type, "direction": action.direction, "amount": action.amount}
+        if action.x is not None and action.y is not None:
+            scroll.update(x=action.x, y=action.y)
+        return scroll
     elif isinstance(action, KeyAction):
         return {"type": action_type, "key": action.key}
     elif isinstance(action, TypeAction):
@@ -307,6 +316,8 @@ def dict_to_action(action_dict: Dict[str, Any]) -> Action:
         return ScrollAction(
             direction=action_dict.get("direction", "up"),
             amount=int(action_dict.get("amount", 100)),
+            x=None if action_dict.get("x") is None else _parse_coord(str(action_dict["x"])),
+            y=None if action_dict.get("y") is None else _parse_coord(str(action_dict["y"])),
         )
     elif action_type_normalized in ("key", "keyaction"):
         return KeyAction(key=action_dict.get("key", ""))

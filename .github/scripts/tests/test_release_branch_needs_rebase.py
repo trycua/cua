@@ -150,3 +150,44 @@ def test_explicit_driver_version_override_refreshes_only_when_needed(tmp_path, m
     args = (CONFIG, mod.driver.RELEASE_BRANCH, "main", "release")
     assert mod.decide(*args, release_as="1.0.1")[0] == "keep"
     assert mod.decide(*args, release_as="1.1.0")[0] == "rebase"
+
+
+def test_excluded_paths_and_unrelated_scripts_keep_branch(tmp_path, monkeypatch):
+    cfg = {
+        "packages": {
+            "libs/cua-spacesd": {
+                "component": "cua-spacesd",
+                "exclude-paths": ["libs/cua-spacesd/docs", "libs/cua-spacesd/README.md"],
+            },
+            "libs/cua": {"component": "cua-sdk"},
+            "apps/cua-spaces-macos": {
+                "component": "cua-spaces",
+                "additional-paths": ["libs/cua"],
+            },
+            "libs/cua-bench": {"component": "bench"},
+            "libs/parent": {"component": "parent"},
+            "libs/parent/child": {"component": "child"},
+        }
+    }
+    run(tmp_path, "init", "-q", "-b", "main")
+    commit(tmp_path, "libs/cua-spacesd/src/lib.rs", "base\n")
+    commit(tmp_path, "libs/cua-bench/a.py", "base\n")
+    commit(tmp_path, "libs/parent/a.rs", "base\n")
+    commit(tmp_path, "apps/cua-spaces-macos/a.swift", "base\n")
+    run(tmp_path, "checkout", "-q", "-b", "release")
+    commit(tmp_path, "libs/cua-spacesd/VERSION", "1.0.1\n")
+    run(tmp_path, "checkout", "-q", "main")
+    commit(tmp_path, "libs/cua-spacesd/docs/guide.md", "doc\n")
+    commit(tmp_path, "libs/cua-spacesd/README.md", "readme\n")
+    commit(tmp_path, ".github/scripts/ci_weekly_report.py", "report\n")
+    commit(tmp_path, ".github/scripts/tests/test_unrelated.py", "test\n")
+    commit(tmp_path, "libs/cua-bench-rl/a.py", "sibling\n")
+    commit(tmp_path, "libs/parent/child/x.rs", "child\n")
+    monkeypatch.chdir(tmp_path)
+    assert mod.decide(cfg, mod.COMPONENT_PREFIX + "cua-spacesd", "main", "release")[0] == "keep"
+    assert mod.decide(cfg, mod.COMPONENT_PREFIX + "bench", "main", "release")[0] == "keep"
+    assert mod.decide(cfg, mod.COMPONENT_PREFIX + "parent", "main", "release")[0] == "keep"
+    commit(tmp_path, "libs/cua/src/lib.rs", "core\n")
+    assert mod.decide(cfg, mod.COMPONENT_PREFIX + "cua-spaces", "main", "release")[0] == "rebase"
+    commit(tmp_path, "libs/cua-spacesd/src/lib.rs", "code\n")
+    assert mod.decide(cfg, mod.COMPONENT_PREFIX + "cua-spacesd", "main", "release")[0] == "rebase"

@@ -269,6 +269,15 @@ def _build_elements_and_options(
     return elements, options, expected, entities
 
 
+def _screenshot_path(images_root: Path, app_domain: str, screenshot_clean: str) -> Path | None:
+    """The extracted screenshot a record names, or None if the path leaves
+    `images_root`: both fields come from the downloaded dataset."""
+    root = images_root.resolve()
+    rel = screenshot_clean.removeprefix("success/")
+    path = (root / app_domain / "in_app" / "success" / rel).resolve()
+    return path if path.is_relative_to(root) else None
+
+
 def convert_step(
     *,
     episode_id: str,
@@ -301,6 +310,9 @@ def convert_step(
         rng, controls, target, cua_action, gold_text, hard_distractor=hard_distractor)
 
     task_id = f"gui360_{episode_id}_{step_idx}"
+    if "/" in task_id or "\\" in task_id:
+        # It names the output screenshot, which must stay in `out_dir`.
+        raise UnmappedStep(f"episode or step id is not a plain name: {task_id!r}")
     screenshot_rel = None
     ax_tree_text = None
     if use_multimodal:
@@ -383,8 +395,7 @@ def convert_episode(
         screenshot_clean = step.get("screenshot_clean")  # e.g. "success/excel_1_2/action_step1.png"
         screenshot_path = None
         if screenshot_clean:
-            rel = screenshot_clean.split("/", 1)[-1] if screenshot_clean.startswith("success/") else screenshot_clean
-            screenshot_path = images_root / app_domain / "in_app" / "success" / rel
+            screenshot_path = _screenshot_path(images_root, app_domain, screenshot_clean)
         try:
             task = convert_step(
                 episode_id=episode_id, step_idx=rec.get("step_id", 0), request=request, subtask=subtask,

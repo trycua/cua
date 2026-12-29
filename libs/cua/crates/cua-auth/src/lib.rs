@@ -1147,16 +1147,22 @@ impl Store {
         let path = self.secret_path(name)?;
         match self {
             #[cfg(target_os = "macos")]
-            Store::Keyring => match vault_get(secret_entry(name)?) {
-                Ok(s) => {
-                    adopt_read(&format!("{KEYRING_ACCOUNT}.{name}"), &s);
-                    Ok(Some(s))
+            Store::Keyring => {
+                let account = format!("{KEYRING_ACCOUNT}.{name}");
+                match macos_keychain::read_recovering(
+                    macos_keychain::Keychain::Default,
+                    keyring_service(),
+                    &account,
+                    || vault_get(VaultEntry::new(keyring_service(), &account)?),
+                ) {
+                    Ok(s) => {
+                        adopt_read(&account, &s);
+                        Ok(Some(s))
+                    }
+                    Err(keyring::Error::NoEntry) => move_legacy_item(&account),
+                    Err(e) => Err(vault_err(e)),
                 }
-                Err(keyring::Error::NoEntry) => {
-                    move_legacy_item(&format!("{KEYRING_ACCOUNT}.{name}"))
-                }
-                Err(e) => Err(vault_err(e)),
-            },
+            }
             #[cfg(target_os = "windows")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
@@ -1219,17 +1225,38 @@ impl Store {
     fn load_secret_in(&self, name: &str, home: &Path) -> Result<Option<Vec<u8>>> {
         let mut text = self.read_secret_text(name)?;
         if text.is_none() {
-            if let Some(legacy) = self.file_secret_to_migrate(name, home) {
-                text = self.move_into_vault(name, &legacy)?;
-            } else {
-                text = self.read_vault_fallback(name);
-            }
+            text = match self.file_secret_to_migrate(name, home) {
+                Some(legacy) => self.migrate_secret(name, &legacy)?,
+                None => self.read_vault_fallback(name),
+            };
         }
         text.map(|t| decode_secret(name, &t)).transpose()
     }
 
+    /// The secret a file-backed build left at `legacy`, moved into this
+    /// vault store, which had none a moment ago. Another process may be
+    /// moving it at the same time: it is in the vault before the file goes,
+    /// so the vault is looked at again (under the store lock) before the
+    /// secret counts as missing. A caller that is told there is none makes
+    /// a new one over it.
+    fn migrate_secret(&self, name: &str, legacy: &Path) -> Result<Option<String>> {
+        if read_optional(legacy)?.is_none() {
+            return self.read_secret_text(name);
+        }
+        let held = self.lock()?;
+        match self.read_secret_text(name)? {
+            Some(text) => Ok(Some(text)),
+            None => self.move_into_vault(&held, name, legacy),
+        }
+    }
+
     /// Moves the secret at `legacy` into this vault store, returning it.
-    fn move_into_vault(&self, name: &str, legacy: &Path) -> Result<Option<String>> {
+    fn move_into_vault(
+        &self,
+        _held: &StoreLock,
+        name: &str,
+        legacy: &Path,
+    ) -> Result<Option<String>> {
         let Some(text) = read_optional(legacy)? else {
             return Ok(None);
         };
@@ -1271,8 +1298,10 @@ impl Store {
     fn adopt_alternate_secret_in(&self, name: &str, home: &Path) -> Result<()> {
         if let Some(legacy) = self.file_secret_to_migrate(name, home) {
             if read_optional(&legacy)?.is_some() {
-                self.clear_secret(name)?;
-                self.move_into_vault(name, &legacy)?;
+                // Replaces the store's own only once the file's is read and
+                // written: a failure must not leave the store without one.
+                let held = self.lock()?;
+                self.move_into_vault(&held, name, &legacy)?;
             }
             return Ok(());
         }
@@ -1372,12 +1401,17 @@ impl Store {
     /// Returns whether a session was migrated.
     pub fn migrate_legacy(&self, cua_home: &Path) -> Result<bool> {
         let legacy = cua_home.join(LEGACY_SPACES_SESSION);
-        let Ok(raw) = std::fs::read_to_string(&legacy) else {
+        if !legacy.exists() {
             return Ok(false);
-        };
+        }
         // Taken in first, if there is one: an unsigned build's newer session.
         let _ = self.load();
         let held = self.lock()?;
+        // Read under the lock: another process may have migrated the file
+        // while this one waited, and the user signed out since.
+        let Ok(raw) = std::fs::read_to_string(&legacy) else {
+            return Ok(false);
+        };
         let stored = match self.load_stored(Some(&held)) {
             Ok(c) => c,
             // Unreadable is not empty: keep both for the next try.
@@ -2279,7 +2313,7 @@ impl Oidc {
     /// The shared client, asked for per request: most sessions only read the
     /// stored credentials, and a client reads the OS roots (F53).
     async fn http(&self) -> Result<reqwest::Client> {
-        http::shared_no_redirects(http::Shape {
+        http::shared_async(http::Shape {
             connect_timeout: Duration::from_secs(15),
             timeout: Duration::from_secs(60),
             user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
@@ -4010,6 +4044,38 @@ mod tests {
         );
     }
 
+    /// Processes that start together (the app, the daemon, a CLI) after a
+    /// signed build replaced an unsigned one all find the one key: none is
+    /// told there is none while another moves it, which would make it write
+    /// a new device key over it.
+    #[test]
+    fn a_key_being_moved_into_the_vault_is_never_reported_missing() {
+        for round in 0..20 {
+            let home = tempfile::tempdir().unwrap();
+            let key = format!("key-{round}").into_bytes();
+            Store::File(home.path().join("credentials.json"))
+                .save_secret("device-key", &key)
+                .unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                let loads: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let vault = Store::TestKeychain(home.path().join("vault"));
+                            start.wait();
+                            vault.load_secret_in("device-key", home.path())
+                        })
+                    })
+                    .collect();
+                for load in loads {
+                    let got = load.join().unwrap();
+                    assert_eq!(got.unwrap().as_deref(), Some(&key[..]), "round {round}");
+                }
+            });
+            assert!(!home.path().join("device-key").exists());
+        }
+    }
+
     #[test]
     fn a_vault_store_adopts_the_files_key_only_when_asked() {
         let home = tempfile::tempdir().unwrap();
@@ -4045,6 +4111,17 @@ mod tests {
             Some(&b"unsigned-key"[..])
         );
         assert!(!home.path().join("device-key").exists());
+        // A file that cannot be adopted leaves the vault's own key in place.
+        std::fs::write(home.path().join("device-key"), "not base64!").unwrap();
+        assert!(
+            vault
+                .adopt_alternate_secret_in("device-key", home.path())
+                .is_err()
+        );
+        assert_eq!(
+            vault.load_secret("device-key").unwrap().as_deref(),
+            Some(&b"unsigned-key"[..])
+        );
         // A broken file is left alone and not moved.
         std::fs::write(home.path().join("device-key"), "not base64!").unwrap();
         vault.clear_secret("device-key").unwrap();
@@ -4207,6 +4284,31 @@ mod tests {
         assert_eq!(store.load().unwrap().unwrap().access_token, "at");
         assert!(!d.path().join(LEGACY_SPACES_SESSION).exists());
         assert!(!store.migrate_legacy(d.path()).unwrap());
+    }
+
+    #[test]
+    fn a_legacy_session_removed_while_waiting_for_the_lock_is_not_restored() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::File(d.path().join("credentials.json"));
+        let legacy = d.path().join(LEGACY_SPACES_SESSION);
+        std::fs::write(
+            &legacy,
+            r#"{"access_token":"at","refresh_token":"rt","expires_at":4102444800}"#,
+        )
+        .unwrap();
+        // Another process holds the store: it migrated the file, and the user
+        // signed out, before this one got its turn.
+        let held = store.lock().unwrap();
+        let waiting = {
+            let (store, home) = (store.clone(), d.path().to_path_buf());
+            std::thread::spawn(move || store.migrate_legacy(&home))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it waits for the store");
+        std::fs::remove_file(&legacy).unwrap();
+        drop(held);
+        assert!(!waiting.join().unwrap().unwrap());
+        assert!(store.load().unwrap().is_none(), "signed out stays so");
     }
 
     #[cfg(target_os = "macos")]

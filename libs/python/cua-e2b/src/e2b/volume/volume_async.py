@@ -52,8 +52,15 @@ _EPOCH = datetime.datetime.fromtimestamp(0, tz=datetime.timezone.utc)
 _CHUNK = 64 * 1024
 
 
+def _check_name(name: str) -> None:
+    """A volume is one folder of `ROOT`: no name may lead to another place."""
+    if not isinstance(name, str) or not name or "/" in name or name.startswith("."):
+        raise InvalidArgumentException("a volume name is one folder name")
+
+
 def mount_source(name: str) -> str:
     """Where the volume is inside a Space that mounts Cua Volume."""
+    _check_name(name)
     return f"/volume/{ROOT}/{name}"
 
 
@@ -163,14 +170,16 @@ class AsyncVolume(ClientFactory):
         :param name: name of the volume, one folder name
         """
         params = cls._resolve_api_params(**opts)
-        if not name or "/" in name or name.startswith("."):
-            raise InvalidArgumentException("a volume name is one folder name")
+        _check_name(name)
         s = await _client()
         meta = json.dumps({"volume_id": name, "name": name, "meta": {}}).encode()
         try:
             await s.volume_write(f"{ROOT}/{name}/{MARKER}", meta, None, True, None)
         except Exception as e:  # noqa: BLE001
-            if "exist" not in str(e).lower():
+            # An error may also say "does not exist": ask whether there is one.
+            try:
+                await s.volume_read(f"{ROOT}/{name}/{MARKER}", None, None)
+            except Exception:  # noqa: BLE001
                 raise VolumeException(str(e)) from e
         return cls._from_params(name, "", params)
 
@@ -190,6 +199,7 @@ class AsyncVolume(ClientFactory):
         :raises VolumeNotFoundException: when there is none
         """
         cls._resolve_api_params(**opts)
+        _check_name(volume_id)
         s = await _client()
         try:
             await s.volume_read(f"{ROOT}/{volume_id}/{MARKER}", None, None)
@@ -295,7 +305,9 @@ class AsyncVolume(ClientFactory):
 
     async def _remove_tree(self, path: str) -> None:
         s = await _client()
-        for e in await self._entries(path):
+        # The marker goes last: while files are left the volume still exists, so
+        # that a delete that failed halfway can be repeated.
+        for e in sorted(await self._entries(path), key=lambda e: e.name == MARKER):
             if e.folder:
                 await self._remove_tree(_norm(f"{path}/{e.name}"))
             else:

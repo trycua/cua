@@ -9,10 +9,12 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
 from cua_sandbox._atomic import atomic_file, sha256_file
+from cua_sandbox._download import STALL_TIMEOUT, save_response
 from cua_sandbox._paths import cua_home
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,12 @@ WINDOWS_ISOS = {
 }
 
 
+def _retrieve(url: str, path: str) -> None:
+    """Download ``url`` to ``path``; a stalled or shortened download raises."""
+    with urllib.request.urlopen(url, timeout=STALL_TIMEOUT) as response:
+        save_response(response, Path(path))
+
+
 def download_file(url: str, dest: Path, description: str = "", *, sha256: str) -> Path:
     """Download a file, skipping if ``dest`` already has the content ``sha256``.
 
@@ -64,11 +72,8 @@ def download_file(url: str, dest: Path, description: str = "", *, sha256: str) -
             f"(expected {sha256}, got {got}); re-downloading"
         )
     logger.info(f"Downloading {description or url} → {dest}")
-    import urllib.request
-
     with atomic_file(dest) as partial:
-        # Raises ContentTooShortError when the connection ends early.
-        urllib.request.urlretrieve(url, str(partial))
+        _retrieve(url, str(partial))
         if (got := sha256_file(partial)) != sha256:
             raise RuntimeError(
                 f"{description or url} does not match the pinned release "
@@ -76,6 +81,11 @@ def download_file(url: str, dest: Path, description: str = "", *, sha256: str) -
             )
     logger.info(f"Downloaded {dest.stat().st_size / 1024 / 1024:.0f} MB")
     return dest
+
+
+def _iso_version(version: str) -> str:
+    """The ``WINDOWS_ISOS`` name of ``version``: "2022" is "server-2022"."""
+    return f"server-{version}" if version in ("2019", "2022", "2025") else version
 
 
 def download_windows_iso(
@@ -91,8 +101,7 @@ def download_windows_iso(
             raise FileNotFoundError(f"Windows ISO not found: {iso_path}")
         return p
 
-    if version in ("2019", "2022", "2025"):
-        version = f"server-{version}"
+    version = _iso_version(version)
     if version not in WINDOWS_ISOS:
         raise ValueError(
             f"Cannot auto-download Windows {version}. "
@@ -131,6 +140,7 @@ def generate_autounattend_xml(
             Set False for Hyper-V (has enlightened drivers built-in).
         version: Windows version - "11", "10", "server-2022", "server-2025", etc.
     """
+    version = _iso_version(version)
     is_server = version.startswith("server-")
 
     # KMS Generic Volume License Keys (GVLKs) for Server editions

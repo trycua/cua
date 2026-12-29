@@ -54,6 +54,7 @@ use cua_host::provided::{self, ProvidedSpace};
 use cua_host::{DirectHosting, Host, MachineMatch, RelayClient};
 use cua_proto::env::v1 as pb;
 use cua_sandbox_core::placement::{Kind, On, Runtime};
+use cua_vmm::network::{EgressVia, NetworkSettings};
 use serde::Deserialize;
 
 use crate::registry::DirectHost;
@@ -208,6 +209,28 @@ impl HostCaller {
 
 pub(crate) fn denied(message: impl Into<String>) -> Error {
     Error::Relay(cua_host::Error::PermissionDenied(message.into()))
+}
+
+/// Whether `caller` may give a Space here the network `settings`. This
+/// computer, its local network and the ways out it has are its owner's:
+/// anyone else's Space gets the internet at most.
+fn authorize_network(caller: &HostCaller, settings: Option<&NetworkSettings>) -> Result<()> {
+    let Some(s) = settings.filter(|_| !caller.is_owner()) else {
+        return Ok(());
+    };
+    let more = s.widenings();
+    if !more.is_empty() {
+        return Err(denied(format!(
+            "only this computer's owner can open more than the internet to a Space here ({})",
+            more.join("; ")
+        )));
+    }
+    if matches!(s.via, Some(EgressVia::ThisMachine | EgressVia::Socks5(_))) {
+        return Err(denied(
+            "only this computer's owner can choose this computer or a proxy as a Space's exit",
+        ));
+    }
+    Ok(())
 }
 
 /// The image `caller` may create a Space from, with its guest OS when known
@@ -2678,6 +2701,27 @@ impl HostSpacesServer {
             Ok(s) => s,
             Err(e) => return Err(self.refuse(caller, &label, e)),
         };
+        authorize_network(caller, network_settings.as_ref())
+            .and_then(|()| {
+                let lists = egress_from_pb(req.egress.clone());
+                authorize_network(caller, Some(&NetworkSettings::from_legacy(&lists, false)))
+            })
+            .map_err(|e| self.refuse(caller, &label, e))?;
+        if !source.fork.is_empty()
+            && (network != cua_sandbox_core::NetworkMode::Default
+                || network_settings
+                    .as_ref()
+                    .is_some_and(|s| *s != NetworkSettings::internet()))
+        {
+            return Err(self.refuse(
+                caller,
+                &label,
+                Error::invalid(
+                    "a fork starts with the network its source was saved with, so it takes no \
+                     network settings; create the Space from an image to restrict its network",
+                ),
+            ));
+        }
         let following = self.creating.follow(&key, &caller.account);
         // An editor's image is what the public can pull, by its digest.
         let runs = if source.public_image && source.fork.is_empty() {
@@ -2985,6 +3029,7 @@ impl HostSpacesServer {
             .provided_for(caller, &space, "change its egress policy")
             .await?;
         let policy = egress_from_pb(policy);
+        authorize_network(caller, Some(&NetworkSettings::from_legacy(&policy, false)))?;
         let subject = if record.is_direct() {
             record.local_space.clone()
         } else {

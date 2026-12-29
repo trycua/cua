@@ -899,6 +899,16 @@ impl NewDirGuard {
     }
 }
 
+/// A file still being written, removed when dropped (a rename moved the
+/// finished one away).
+struct UnfinishedFile(PathBuf);
+
+impl Drop for UnfinishedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl LumeRuntime {
     pub fn new(cfg: LumeConfig) -> Self {
         let client = LumeClient::for_channel(serving_url(&cfg.url), cfg.channel);
@@ -2011,38 +2021,49 @@ impl LumeRuntime {
         let dir = self.cfg.root.join(&spec.name);
         std::fs::create_dir_all(&dir)?;
         let raw = dir.join("disk.img");
-        if !raw.exists() {
-            // The raw copy is sparse; the guest's first writes land on top.
-            crate::disk::ensure_space(
-                &dir,
-                std::fs::metadata(src)
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-                    .saturating_add(crate::disk::VM_CREATE_ESTIMATE),
-                &format!("create VM {}", spec.name),
-            )?;
-            let qemu_img = host::which("qemu-img").ok_or_else(|| {
-                VmmError::missing(
-                    "qemu-img",
-                    "needed to convert Linux disks for Lume (`brew install qemu`)",
-                )
-            })?;
-            let src = crate::disk_image::AdmittedDisk::admit(src)?;
-            let (s, d) = (src.path().display().to_string(), raw.display().to_string());
-            let fmt = src.format().as_str();
+        // Lume has no VM of this name, so a disk that is there is what an
+        // interrupted create or another VM left: never this one's. The new
+        // one takes its place once it is whole.
+        // The raw copy is sparse; the guest's first writes land on top.
+        crate::disk::ensure_space(
+            &dir,
+            std::fs::metadata(src)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .saturating_add(crate::disk::VM_CREATE_ESTIMATE),
+            &format!("create VM {}", spec.name),
+        )?;
+        let qemu_img = host::which("qemu-img").ok_or_else(|| {
+            VmmError::missing(
+                "qemu-img",
+                "needed to convert Linux disks for Lume (`brew install qemu`)",
+            )
+        })?;
+        let src = crate::disk_image::AdmittedDisk::admit(src)?;
+        let new = UnfinishedFile(dir.join(format!(".disk.img.{}", host::unique_suffix())));
+        let (s, d) = (
+            src.path().display().to_string(),
+            new.0.display().to_string(),
+        );
+        let fmt = src.format().as_str();
+        host::run(
+            &qemu_img,
+            &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+        )
+        .await?;
+        if let Some(gb) = spec.disk_size_gb {
             host::run(
                 &qemu_img,
-                &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+                &["resize", "-q", "-f", "raw", &d, &format!("{gb}G")],
             )
             .await?;
-            if let Some(gb) = spec.disk_size_gb {
-                host::run(
-                    &qemu_img,
-                    &["resize", "-q", "-f", "raw", &d, &format!("{gb}G")],
-                )
-                .await?;
-            }
         }
+        // Another create of this name may have finished meanwhile, and its
+        // VM may be running on the disk that is there.
+        if self.client.get(&spec.name).await?.is_some() {
+            return Err(VmmError::AlreadyExists(spec.name.clone()));
+        }
+        std::fs::rename(&new.0, &raw)?;
         // SSH key / raw user-data plus the guest env (the spacesd token).
         let seed = crate::cloudinit::seed_for_spec(&spec.name, spec)?;
         let seed_path = match seed {
@@ -2078,6 +2099,10 @@ impl LumeRuntime {
             "--log-file".into(),
             log.display().to_string(),
         ];
+        if !builtin::vnc_enabled() {
+            args.push("--vnc".into());
+            args.push("disabled".into());
+        }
         if let Some(s) = seed {
             args.push("--mount".into());
             args.push(s.display().to_string());

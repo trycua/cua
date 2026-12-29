@@ -36,8 +36,10 @@ export interface UnresolvedStep {
  */
 export class AgentRuns {
   readonly unresolvedSteps = new Map<string, UnresolvedStep>();
-  /** Chats whose saved messages are not in memory. Saving one now would erase its history. */
+  /** Chats that were listed without messages and not loaded since. See {@link isUnloaded}. */
   readonly unloadedChats = new Set<string>();
+  /** Loads of saved messages in progress, shared by everything that asks for the same chat. */
+  readonly loads = new Map<string, Promise<boolean>>();
 
   private readonly active = new Map<string, AgentRun>();
   private readonly latestRunIds = new Map<string, number>();
@@ -45,6 +47,11 @@ export class AgentRuns {
   private readonly unseenErrors = new Map<string, ChatAction>();
   private readonly saves = new Map<string, Promise<void>>();
   private nextRunId = 0;
+
+  /** Whether a chat's saved messages are not in memory. Saving it now would erase its history. */
+  isUnloaded(chat: { id: string; messages?: AgentMessage[] }): boolean {
+    return !chat.messages?.length && this.unloadedChats.has(chat.id);
+  }
 
   get(chatId: string): AgentRun | undefined {
     return this.active.get(chatId);
@@ -60,6 +67,11 @@ export class AgentRuns {
   /** Forget a run. Returns false if it had already ended. */
   end(run: AgentRun): boolean {
     return this.active.get(run.chatId) === run && this.active.delete(run.chatId);
+  }
+
+  /** Whether a run has started in this chat, now or earlier. */
+  hasRun(chatId: string): boolean {
+    return this.latestRunIds.has(chatId);
   }
 
   /** Whether another run has started in the same chat since this one. */

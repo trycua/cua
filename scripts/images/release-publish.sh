@@ -45,7 +45,10 @@ args=(--annotation ai.cua.doctor.status=pass --annotation "ai.cua.doctor.report=
       --annotation "ai.cua.image.content-digest=$content")
 if [ -n "$TIER" ]; then args+=(--annotation "ai.cua.image.tier=$TIER"); fi
 if [ -f "$EVIDENCE/attested.json" ]; then
-    while IFS= read -r a; do args+=("$a"); done < <(python3 "$HERE/attest-doctor-reports.py" descriptor-annotations "$EVIDENCE/attested.json")
+    # Captured first: a failure inside `< <(...)` would publish without verdicts.
+    descriptors="$(python3 "$HERE/attest-doctor-reports.py" descriptor-annotations "$EVIDENCE/attested.json")"
+    [ -n "$descriptors" ] || { echo "$EVIDENCE/attested.json lists no doctor reports" >&2; exit 1; }
+    while IFS= read -r a; do args+=("$a"); done <<<"$descriptors"
 fi
 repo=(); if [ -n "$REPO" ]; then repo=(--repo "$REPO"); fi
 "$CUA" images publish "$IMAGE_DIR" ${repo[@]+"${repo[@]}"} --tag "$TAG" --series "$SERIES" --stamp "$STAMP" \

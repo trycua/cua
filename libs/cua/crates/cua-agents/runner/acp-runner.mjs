@@ -308,14 +308,23 @@ endTornLine("events.jsonl");
 if (durable) endTornLine("tools.jsonl");
 
 let seq = 0;
+let prev = {};
+try {
+  prev = JSON.parse(fs.readFileSync(J("state.json"), "utf8")) ?? {};
+} catch {}
 {
   const evs = readLines("events.jsonl");
   seq = evs.length ? (evs[evs.length - 1].seq ?? 0) : 0;
+  // The launcher replaces state.json when it cannot start the run again (a
+  // failed install or clone), and knows nothing of the session. The log
+  // does: without it the next start would open a new session and send the
+  // run's first prompt a second time.
+  if (!prev.sessionId) {
+    prev.sessionId = evs.findLast((e) => e.type === "session" && typeof e.sessionId === "string")?.sessionId;
+    prev.turn = evs.reduce((n, e) => Math.max(n, Number(e.turn) || 0), prev.turn ?? 0);
+    prev.modeId ??= evs.findLast((e) => e.type === "mode")?.modeId;
+  }
 }
-let prev = {};
-try {
-  prev = JSON.parse(fs.readFileSync(J("state.json"), "utf8"));
-} catch {}
 const state = {
   status: "starting",
   turn: prev.turn ?? 0,
@@ -363,12 +372,14 @@ export function shrink(v, depth = 0) {
   return out;
 }
 
-const SYNC_EVENTS = new Set(["turn_started", "turn_ended", "session", "run_exited", "driver_start", "degraded"]);
+const SYNC_EVENTS = new Set(["prompt_queued", "turn_started", "turn_ended", "session", "run_exited", "driver_start", "degraded"]);
 function emit(type, fields = {}) {
   checkFence();
   seq += 1;
+  // A queued prompt is journaled whole: after a crash it is sent from here.
+  const kept = type === "prompt_queued" ? fields : shrink(fields);
   const line = redactLine(
-    JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...shrink(fields) }),
+    JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...kept }),
   );
   appendJournal("events.jsonl", line, Boolean(durable) && SYNC_EVENTS.has(type));
   if (durable) logActivity({ turn: state.turn, epoch: durable.epoch, type, ...fields });
@@ -674,7 +685,7 @@ function planFromJournal() {
     }
   }
   const unstarted = [...queued.values()].filter((q) => !started.has(q.msgId));
-  return { open, unstarted, sawStart, lastEpoch, prevEpoch, history: { prompts, lastAssistant }, hadJournal: evs.length > 0 };
+  return { open, unstarted, taken: new Set(queued.keys()), sawStart, lastEpoch, prevEpoch, history: { prompts, lastAssistant }, hadJournal: evs.length > 0 };
 }
 
 // ---- update journaling ---------------------------------------------------------
@@ -1054,7 +1065,7 @@ if (durable) {
   // taken just before a crash) is queued again; one that started is not.
   const first = [];
   if (cfg.prompt && !plan.sawStart) first.push({ op: "prompt", text: cfg.prompt, files: cfg.files ?? [], msgId: "initial" });
-  for (const q of plan.unstarted) first.push({ op: "prompt", text: q.text, files: q.files ?? [], msgId: q.msgId });
+  for (const q of plan.unstarted) first.push({ op: "prompt", text: q.text, files: q.files ?? [], msgId: q.msgId, model: q.model });
   queue.push(...first);
 } else if (cfg.prompt && !prev.sessionId) {
   queue.push({ op: "prompt", text: cfg.prompt, files: cfg.files ?? [], first: true });
@@ -1083,10 +1094,14 @@ function drainInbox() {
     }
     if (durable && msg.op === "prompt") {
       msg.msgId = `inbox-${n}`;
-      emit("prompt_queued", { msgId: msg.msgId, text: msg.text, files: msg.files ?? [] });
+      // Journaled by a runner that died before it moved the file away: the
+      // journal has queued it already, or its turn has started.
+      if (!plan.taken.has(msg.msgId)) {
+        emit("prompt_queued", { msgId: msg.msgId, text: msg.text, files: msg.files ?? [], ...(msg.model ? { model: msg.model } : {}) });
+      } else msg = null;
     }
     fs.renameSync(f, path.join(inbox, "done", n));
-    queue.push(msg);
+    if (msg) queue.push(msg);
   }
 }
 
@@ -1436,8 +1451,13 @@ async function drive(a) {
       if (stale()) return;
       if (failure) throw failure;
       drainInbox();
-      while (queue.length && queue[0].op !== "prompt") {
-        const m = queue.shift();
+      for (;;) {
+        // A cancel or a stop is for now, whatever prompts wait for the turn
+        // in flight. A cancel with no turn in flight is for the turn of the
+        // prompt sent before it, so it waits for that one to start.
+        const i = queue.findIndex((q) => q.op !== "prompt");
+        if (i < 0 || (i > 0 && !running && queue[i].op !== "stop")) break;
+        const [m] = queue.splice(i, 1);
         if (m.op === "cancel") {
           if (running) {
             emit("cancel_requested", {});

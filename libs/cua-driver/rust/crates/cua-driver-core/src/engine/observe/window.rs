@@ -15,7 +15,7 @@ use crate::{
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
     os::{
         backing_scale, Effect, Extent, Os, OsCapabilities, PidWindow, RawTree, Refusal,
-        RefusalCode, ShotAttempt, ShotRead, ShotRequest, TreeSource, TreeWalk, WindowFacts,
+        RefusalCode, ShotRead, ShotRecorder, ShotRequest, TreeSource, TreeWalk, WindowFacts,
         WindowShot, WindowTarget, FRAME_MISMATCH,
     },
     protocol::Content,
@@ -326,20 +326,12 @@ fn take<B: Os>(
     os: &B,
     window: &B::Window,
     request: ShotRequest,
-    recorded: &std::sync::Mutex<Vec<ShotAttempt>>,
+    recorder: &ShotRecorder,
 ) -> ShotRead {
     let points = os.capabilities().points;
     let capture = |retake: bool| {
-        let mut record = |mut attempt: ShotAttempt| {
-            if retake {
-                attempt.retake = true;
-            }
-            recorded
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(attempt);
-        };
-        let mut read = os.capture_window_recording(window, request, &mut record);
+        recorder.enter_pass(retake);
+        let mut read = os.capture_window_recording(window, request, recorder);
         if retake {
             read.attempts
                 .iter_mut()
@@ -378,25 +370,33 @@ async fn shoot<B: Os>(seen: &Seen<B>, read: &WindowRead) -> Option<(ShotRead, Du
         deadline: started + limit,
         image_only: !read.view.options.tree_read,
     };
-    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&attempts);
+    let recorder = ShotRecorder::new();
+    let recorded = recorder.clone();
     let taken = seen.ask(limit + SHOT_GRACE, move |os, window| {
         take(os, window, request, &recorded)
     });
     let shot = match taken.await {
         Ok(Some(shot)) => shot,
         Ok(None) => {
+            let elapsed = started.elapsed();
             let detail = format!("the capture did not end within {} ms", limit.as_millis());
             let refusal = Refusal::new(RefusalCode::CaptureUnavailable, detail);
             ShotRead {
                 shot: Err(refusal.reason(wire::TIMED_OUT)),
-                attempts: attempts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                attempts: recorder.snapshot_on_timeout(elapsed, limit),
             }
         }
-        Err(refusal) => ShotRead {
-            shot: Err(refusal),
-            attempts: attempts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-        },
+        Err(refusal) => {
+            let elapsed = started.elapsed();
+            let detail = refusal
+                .fault()
+                .map_or("capture task failed", |fault| fault.detail.as_ref());
+            let attempts = recorder.snapshot_on_error(elapsed, detail);
+            ShotRead {
+                shot: Err(refusal),
+                attempts,
+            }
+        }
     };
     Some((shot, started.elapsed()))
 }
@@ -575,6 +575,12 @@ fn deliver<B: Os>(
     // to its pixels, the scale to the window. The caller's own cap stands.
     if os.capabilities().previews && read.max_image_dimension.is_none() {
         cap = long_edge(image.dimensions()?, cap, MODEL_PIXELS);
+    }
+    // Output pixels of a scaled window reach its own size in this one resize.
+    let (w, h) = shot.pixels.native;
+    let native = w.max(h);
+    if region.is_none() && image.dimensions()? != (w, h) && (cap == 0 || native < cap) {
+        cap = native;
     }
     let (bytes, width, height) = image.encode(cap, encoding)?;
     let size = ImageSize {

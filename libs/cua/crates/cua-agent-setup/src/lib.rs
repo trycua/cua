@@ -1378,16 +1378,20 @@ impl AgentSetup {
                 },
             );
         };
-        // The entry that was there before cua first wrote it (restored on
-        // remove), unless it was itself a cua registration.
-        let previous = match &record {
-            Some(r) => r.previous.clone(),
-            None => existing.clone().filter(|v| {
+        // The user's own entry that cua replaces (restored on remove): what
+        // is there now when cua did not write it, unless it is itself a cua
+        // registration. Else the one cua replaced before.
+        let foreign = existing
+            .as_ref()
+            .filter(|v| **v != want && record.as_ref().is_none_or(|r| **v != r.value));
+        let previous = foreign
+            .filter(|v| {
                 !m.shape
                     .command_of(v)
                     .is_some_and(|(c, _)| is_cua_command(&c, self.env.channel))
-            }),
-        };
+            })
+            .cloned()
+            .or_else(|| record.as_ref().and_then(|r| r.previous.clone()));
         if existing.as_ref() == Some(&want) {
             o.change = Change::Unchanged;
             o.detail = "already configured".into();
@@ -1410,6 +1414,11 @@ impl AgentSetup {
                 &fields,
             )?),
         };
+        if foreign.is_some() {
+            // The recorded backup was taken before the user wrote this entry,
+            // so it does not hold it. (It stays on disk.)
+            state.backups.remove(file);
+        }
         o.backup = state.ensure_backup(file)?;
         if let Some((cli, bin)) = via_cli {
             fsutil::ensure_unchanged(file, seen.as_deref().map(str::as_bytes))?;

@@ -115,3 +115,30 @@ def test_tiny_base_training_run_produces_loadable_checkpoint(
     scores = loaded_model.score_elements(elements, loaded_collator)
     assert "submit" in scores
     assert set(scores["submit"]) == {0, 1}
+
+
+def test_crop_element_image_reads_the_frame_as_two_corners(tmp_path, nano_data):
+    image_module = pytest.importorskip("PIL.Image")
+    screenshot = tmp_path / "shot.png"
+    image = image_module.new("RGB", (200, 100), "white")
+    image.paste("red", (50, 20, 90, 40))
+    image.save(screenshot)
+
+    crop = nano_data.crop_element_image(str(screenshot), (50, 20, 90, 40))
+
+    assert crop.size == (40, 20)
+    assert crop.getcolors() == [(800, (255, 0, 0))]
+
+
+def test_prepared_dataset_loads_unicode_line_separators(
+    tmp_path, nano_data, cua_bench_s1_task_module
+):
+    task = _make_task(cua_bench_s1_task_module, "task-0")
+    task.ax_tree = "Button 'first\u2028second\x85third'"
+    tasks_path = tmp_path / "tasks.jsonl"
+    cua_bench_s1_task_module.save_jsonl([task], tasks_path)
+
+    nano_data.build_split(tasks_path, "text", tmp_path, "train")
+
+    (row,) = nano_data.NanoPreparedDataset(tmp_path / "train.jsonl", "text").rows
+    assert "first\u2028second\x85third" in row["context_text"]

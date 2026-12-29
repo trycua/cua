@@ -26,7 +26,7 @@ use crate::{Error, Result, installables, quote};
 use cua_spacesd_client::{Command, DownloadOptions, SpacesdClient, UploadOptions, pb};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Run records directory under the guest user's home.
@@ -50,6 +50,10 @@ pub const CODEX_AUTH_ENV: &str = "CODEX_AUTH_JSON";
 pub const PAGE_BYTES: u64 = 512 * 1024;
 /// How much of a run's log [`Agents::result`] reads.
 const ALL_EVENTS_BYTES: u64 = 8 * 1024 * 1024;
+/// The most read of a run's own JSON files (`run.json`, `meta.json`,
+/// `state.json`) and of a sign-in file. The computer can write anything
+/// there, and this process holds it in memory.
+const RECORD_BYTES: u64 = 16 * 1024 * 1024;
 const RS: &str = "\x1e--cua--\x1e";
 
 /// An MCP server the agent gets for the run (ACP `session/new`
@@ -125,9 +129,17 @@ pub const DEFAULT_IDLE_EXIT_SECS: u32 = 1800;
 /// same lock (30 minutes at most) and the install itself.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
+/// How long a runner that has recorded its end may take to go. It gives the
+/// agent 3 seconds to stop and exits by itself about a second later.
+const RUNNER_EXIT_WAIT: Duration = Duration::from_secs(10);
+
 /// The most of an install's line that is kept; a longer one is no progress
 /// report.
 const LINE_MAX: usize = 64 * 1024;
+
+/// The newest progress reports of an install that are kept. A real one makes
+/// a few for each tool.
+const PROGRESS_MAX: usize = 1000;
 
 /// Splits output that arrives in pieces into its lines.
 #[derive(Default)]
@@ -822,6 +834,21 @@ impl Agents {
         }
     }
 
+    /// The whole of a small file, refused when it is over [`RECORD_BYTES`].
+    async fn read_record(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let bytes = self.read(path, 0, RECORD_BYTES + 1).await?;
+        if bytes
+            .as_ref()
+            .is_some_and(|b| b.len() as u64 > RECORD_BYTES)
+        {
+            return Err(Error::Guest(format!(
+                "{path} is over {} MB",
+                RECORD_BYTES / (1024 * 1024)
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// Installs `ids` (and their dependencies) now, reporting progress.
     pub async fn ensure(
         &self,
@@ -927,7 +954,7 @@ impl Agents {
                     .timeout(INSTALL_TIMEOUT),
             )
             .await?;
-        let mut seen = vec![];
+        let mut seen = VecDeque::new();
         let mut lines = Lines::default();
         let mut stderr = String::new();
         let mut exit = None;
@@ -938,7 +965,10 @@ impl Agents {
                     for line in lines.push(&data) {
                         if let Some(p) = installables::Progress::parse(&line) {
                             progress(&p);
-                            seen.push(p);
+                            if seen.len() == PROGRESS_MAX {
+                                seen.pop_front();
+                            }
+                            seen.push_back(p);
                         }
                     }
                 }
@@ -956,7 +986,7 @@ impl Agents {
             }
         }
         match exit {
-            Some(s) if s.success() => Ok(seen),
+            Some(s) if s.success() => Ok(seen.into()),
             _ => Err(Error::Install(
                 seen.iter()
                     .rev()
@@ -1244,6 +1274,30 @@ impl Agents {
             Some(h) => format!("{h}/work"),
             None => format!("{rdir}/work"),
         });
+        let started = self
+            .start_in(h, prompt, opts, run_id.clone(), home_dir, cwd)
+            .await;
+        // Nobody learns the id of a run that did not start: do not leave its
+        // directory, with the credentials in it, behind. One whose process is
+        // there after all (its answer was lost) keeps it.
+        if started.is_err() && self.alive(&run_id).await == Some(false) {
+            let _ = self.guest.remove(&rdir, true).await;
+        }
+        started
+    }
+
+    /// [`Agents::start`] once its options are checked: makes the run's
+    /// directory, writes its files and starts it.
+    async fn start_in(
+        &self,
+        h: &Harness,
+        prompt: &str,
+        opts: RunOptions,
+        run_id: String,
+        home_dir: Option<String>,
+        cwd: String,
+    ) -> Result<Started> {
+        let rdir = self.run_dir(&run_id);
         let mut notes = vec![];
         // The run directory is private to the guest user. With a repo, the
         // clone creates the working directory.
@@ -1367,7 +1421,7 @@ impl Agents {
             && !auth.trim().is_empty()
         {
             let file = format!("{}/.codex/auth.json", self.home.trim_end_matches('/'));
-            let existing = self.read(&file, 0, 0).await?.unwrap_or_default();
+            let existing = self.read_record(&file).await?.unwrap_or_default();
             if codex_auth_replaces(&auth, &existing) {
                 self.write(&file, auth.into_bytes(), 0o600).await?;
             }
@@ -1541,7 +1595,7 @@ impl Agents {
         valid_run_id(run_id)?;
         let rdir = self.run_dir(run_id);
         let raw = self
-            .read(&format!("{rdir}/run.json"), 0, 0)
+            .read_record(&format!("{rdir}/run.json"))
             .await?
             .ok_or_else(|| Error::NotFound(format!("run {run_id}")))?;
         let next = crate::durable::redrive_run_json(&raw, epoch)?;
@@ -1570,7 +1624,7 @@ impl Agents {
 
     async fn json_file(&self, path: &str) -> Result<Option<Value>> {
         Ok(self
-            .read(path, 0, 0)
+            .read_record(path)
             .await?
             .and_then(|b| serde_json::from_slice(&b).ok()))
     }
@@ -1587,8 +1641,8 @@ impl Agents {
             self.json_file(&state_path),
             self.alive(run_id)
         );
-        let meta: Option<RunMeta> = match meta {
-            Ok(m) => m.and_then(|v| serde_json::from_value(v).ok()),
+        let (meta, state) = match meta.and_then(|m| Ok((m, state?))) {
+            Ok(read) => read,
             Err(e) => {
                 return Ok(RunInfo {
                     run_id: run_id.into(),
@@ -1606,10 +1660,10 @@ impl Agents {
                 });
             }
         };
-        let Some(meta) = meta else {
+        let Some(meta) = meta.and_then(|v| serde_json::from_value::<RunMeta>(v).ok()) else {
             return Err(Error::NotFound(format!("no run {run_id} in this sandbox")));
         };
-        let state = state.ok().flatten().unwrap_or(Value::Null);
+        let state = state.unwrap_or(Value::Null);
         Ok(info(run_id, meta, &state, alive))
     }
 
@@ -1701,18 +1755,45 @@ impl Agents {
         Ok(events::page(whole, 0, usize::MAX).events)
     }
 
-    async fn post(&self, run_id: &str, msg: Value) -> Result<()> {
-        let name = format!(
-            "{:013}-{:04x}.json",
+    /// Puts `msg` in the run's inbox and returns its path there.
+    async fn post(&self, run_id: &str, msg: Value) -> Result<String> {
+        let path = format!(
+            "{}/inbox/{:013}-{:04x}.json",
+            self.run_dir(run_id),
             (now() * 1000.0) as u64,
             rand::random::<u16>()
         );
-        self.write(
-            &format!("{}/inbox/{name}", self.run_dir(run_id)),
-            serde_json::to_vec(&msg)?,
-            0o600,
-        )
-        .await
+        self.write(&path, serde_json::to_vec(&msg)?, 0o600).await?;
+        Ok(path)
+    }
+
+    /// Whether `message` waits in the inbox with no runner to read it. A
+    /// runner that has recorded its end reads no more, though its process
+    /// lives on for some seconds while it stops the agent: this waits for it
+    /// to go. `before` is what stands when the computer does not answer.
+    async fn left_unread(&self, run_id: &str, message: &str, before: &RunInfo) -> bool {
+        let state_path = format!("{}/state.json", self.run_dir(run_id));
+        let deadline = tokio::time::Instant::now() + RUNNER_EXIT_WAIT;
+        loop {
+            let (state, alive) = tokio::join!(self.json_file(&state_path), self.alive(run_id));
+            if alive.or(before.alive) == Some(false) {
+                break;
+            }
+            let ended = state.ok().flatten().is_some_and(|s| {
+                matches!(
+                    s.get("status").and_then(Value::as_str),
+                    Some("exited" | "failed")
+                )
+            });
+            if !ended {
+                return false;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        !matches!(self.read(message, 0, 1).await, Ok(None))
     }
 
     /// Uploads a message's files into the run and returns their paths. The
@@ -1758,8 +1839,9 @@ impl Agents {
     }
 
     /// [`Self::send_with_model`] for a caller that read the run's status
-    /// just now (`before`): with a live runner it is one guest write, no
-    /// status reads around it. The events say what the turn it starts did.
+    /// just now (`before`). After the write it looks once whether the runner
+    /// is still there to read the message, and restarts the run when it is
+    /// not. The events say what the turn it starts did.
     pub async fn send_after(
         &self,
         run_id: &str,
@@ -1773,21 +1855,21 @@ impl Agents {
         }
         let rdir = self.run_dir(run_id);
         let paths = self.attach(&rdir, &files, false).await?;
-        self.post(
-            run_id,
-            match model {
-                Some(m) => json!({"op": "prompt", "text": text, "files": paths, "model": m}),
-                None => json!({"op": "prompt", "text": text, "files": paths}),
-            },
-        )
-        .await?;
-        if before.alive == Some(false) {
+        let message = self
+            .post(
+                run_id,
+                match model {
+                    Some(m) => json!({"op": "prompt", "text": text, "files": paths, "model": m}),
+                    None => json!({"op": "prompt", "text": text, "files": paths}),
+                },
+            )
+            .await?;
+        if self.left_unread(run_id, &message, before).await {
             // Restart: installs are cached, the runner resumes the session.
-            if before.status == RunStatus::Failed {
-                let mut state = self
-                    .json_file(&format!("{rdir}/state.json"))
-                    .await?
-                    .unwrap_or_else(|| json!({}));
+            // `starting` tells another sender that this runner is a new one.
+            // The file is the computer's: it may not hold an object.
+            let state = self.json_file(&format!("{rdir}/state.json")).await?;
+            if let Some(mut state) = state.filter(Value::is_object) {
                 state["status"] = json!("starting");
                 state["error"] = Value::Null;
                 self.write(
@@ -1797,7 +1879,13 @@ impl Agents {
                 )
                 .await?;
             }
-            self.spawn_run(run_id).await?;
+            // Another message may have restarted the run just before: that
+            // runner reads this one from the inbox too.
+            if let Err(e) = self.spawn_run(run_id).await
+                && self.alive(run_id).await != Some(true)
+            {
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1829,8 +1917,9 @@ impl Agents {
                 process_group: true,
             })
             .await;
-        if s.alive == Some(true) {
-            self.post(run_id, json!({"op": "stop"})).await?;
+        // A run whose files cannot be read can still be stopped.
+        if s.alive == Some(true) || (s.alive.is_none() && self.alive(run_id).await == Some(true)) {
+            let stop = self.post(run_id, json!({"op": "stop"})).await?;
             for _ in 0..30 {
                 if self.alive(run_id).await == Some(false) {
                     return self.status(run_id).await;
@@ -1853,6 +1942,13 @@ impl Agents {
                     .await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if self.alive(run_id).await == Some(false) {
+                    // A run ended before its runner read the inbox (still
+                    // installing) leaves the request there, and it would stop
+                    // the next start before that reads its message.
+                    match self.guest.remove(&stop, false).await {
+                        Ok(_) | Err(cua_spacesd_client::Error::PathNotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     break;
                 }
             }
@@ -1917,11 +2013,18 @@ impl Agents {
             .collect())
     }
 
-    /// Stops the run and deletes its directory (secrets included).
+    /// Stops the run and deletes its directory (secrets included). A run
+    /// that is not known to have stopped keeps it: without its directory
+    /// nothing could find or stop the agent any more.
     pub async fn remove(&self, run_id: &str) -> Result<()> {
         let s = self.status(run_id).await?;
-        if s.alive == Some(true) {
+        if s.alive != Some(false) {
             self.stop(run_id).await?;
+        }
+        if s.alive != Some(false) && self.alive(run_id).await != Some(false) {
+            return Err(Error::Guest(format!(
+                "{run_id} did not stop, so it was not removed; try again"
+            )));
         }
         self.guest.remove(&self.run_dir(run_id), true).await?;
         Ok(())

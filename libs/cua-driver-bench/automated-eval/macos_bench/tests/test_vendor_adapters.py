@@ -61,6 +61,11 @@ class AgentDesktopAdapterTest(unittest.TestCase):
             ad_mcp.argv_for("hover", {"xy": "1,2"})[0], "--headed"
         )  # pointer-only tool
 
+    def test_hover_passes_the_element_it_is_given(self) -> None:
+        self.assertEqual(ad_mcp.argv_for("hover", {"ref": "@s:e3"}), ["--headed", "hover", "@s:e3"])
+        hover = next(t for t in ad_mcp.tools() if t["name"] == "hover")
+        self.assertEqual(hover["inputSchema"]["required"], [])
+
     def test_negative_values_keep_their_sign_as_one_argument(self) -> None:
         self.assertEqual(
             ad_mcp.argv_for("mouse_wheel", {"x": 1, "y": 2, "dy": "-5"}),
@@ -96,6 +101,31 @@ class MacosHarnessAdapterTest(unittest.TestCase):
         )
         self.assertEqual([s[0][0] for s in steps], ["click", "get_app_state"])
         self.assertEqual(steps[0][0][2], "TextEdit")
+
+    def test_quoted_text_is_never_an_operator(self) -> None:
+        for quoted, text in (
+            ('""', ""),
+            ('"&"', "&"),
+            ("'&&'", "&&"),
+            ('"("', "("),
+            ("\\;", ";"),
+            ('"a \\"b\\" c"', 'a "b" c'),
+            ("a'b c'd", "ab cd"),
+        ):
+            with self.subTest(quoted):
+                steps = bu_mcp.parse(f"macos-harness type_text --text {quoted}&&skill")
+                self.assertEqual(steps, [(["type_text", "--text", text], None), (["skill"], None)])
+
+    def test_comments_are_skipped_and_open_quotes_are_refused(self) -> None:
+        steps = bu_mcp.parse("# it's a list\nmacos-harness list_apps # all\n&& skill")
+        self.assertEqual([s[0] for s in steps], [["list_apps"], ["skill"]])
+        for command in (
+            'macos-harness paste --text "a',
+            "macos-harness paste --text 'a",
+            "skill \\",
+        ):
+            with self.assertRaises(ValueError, msg=command):
+                bu_mcp.parse(command)
 
     def test_heredoc_goes_to_the_last_command_only(self) -> None:
         steps = bu_mcp.parse("macos-harness paste --app Notes <<'EOF'\nhello \"x\"\nEOF")

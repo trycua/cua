@@ -1921,3 +1921,26 @@ async fn offline_put_then_delete_before_takeover_converges_to_deleted() {
     assert!(converged(&sim, &["studio", "laptop"]).await);
     sim.shutdown().await;
 }
+
+/// A machine that does not own the volume saves a large file again: the new
+/// content takes its place, as a small file's does, with no conflict copy.
+#[tokio::test]
+async fn a_big_file_saved_again_on_the_laptop_replaces_the_old_one() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
+    group_ready(&sim, "studio").await;
+    let laptop = sim.get("laptop");
+    let key = "agents/ada/big.bin";
+    for seed in [1, 2, 2] {
+        let body = sample(sim.cfg.push_max + 4096, seed);
+        laptop
+            .backend
+            .put(key, body.clone(), Condition::None)
+            .await
+            .unwrap();
+        let studio = &sim.get("studio").store;
+        assert_eq!(studio.get(key, None).await.unwrap().0, body);
+        let there = studio.list("agents/ada/").await.unwrap();
+        assert_eq!(there.len(), 1, "no conflict copy: {there:?}");
+    }
+    sim.shutdown().await;
+}

@@ -162,7 +162,7 @@ impl Source {
 }
 
 /// What one host's first boot does.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HostBoot<'a> {
     /// Where cua comes from.
     pub source: &'a Source,
@@ -191,6 +191,26 @@ pub struct HostBoot<'a> {
     pub expires: u64,
     /// Images pulled right after it joined.
     pub prepull: &'a [String],
+}
+
+/// Without the pairing code.
+impl std::fmt::Debug for HostBoot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostBoot")
+            .field("source", &self.source)
+            .field("code", &"<redacted>")
+            .field("name", &self.name)
+            .field("relay", &self.relay)
+            .field("provider", &self.provider)
+            .field("nested_virtualization", &self.nested_virtualization)
+            .field("env", &self.env)
+            .field("usd_per_hour", &self.usd_per_hour)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("idle_poweroff_secs", &self.idle_poweroff_secs)
+            .field("expires", &self.expires)
+            .field("prepull", &self.prepull)
+            .finish()
+    }
 }
 
 /// Whether this EC2 instance type documents nested virtualization, so a
@@ -252,13 +272,20 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
             "curl -fsSL --retry 5 {INSTALL_SH} | CUA_INSTALL_NONINTERACTIVE=1 sh -s -- --cli-only --no-onboarding --version {}\n",
             env!("CARGO_PKG_VERSION")
         ),
+        // In a new directory only root can enter, so no other user can
+        // replace the file between its check and its use. The subshell's
+        // trap removes it on failure too.
         Source::Tarball { url, sha256 } => format!(
-            "curl -fsSL --retry 5 -o /tmp/cua-linux.tgz {}\n\
-             echo '{sha256}  /tmp/cua-linux.tgz' | sha256sum -c -\n\
-             tar -xzf /tmp/cua-linux.tgz -C /usr/local/bin cua cua-spacesd\n\
-             rm -f /tmp/cua-linux.tgz\n\
+            "(\n\
+             work=\"$(mktemp -d)\"\n\
+             trap 'rm -rf \"${{work:?}}\"' EXIT\n\
+             curl -fsSL --retry 5 -o \"$work/cua-linux.tgz\" {url}\n\
+             printf '%s  %s\\n' {sha256} \"$work/cua-linux.tgz\" | sha256sum -c -\n\
+             tar -xzf \"$work/cua-linux.tgz\" -C /usr/local/bin cua cua-spacesd\n\
+             )\n\
              export CUA_SPACESD_BIN=/usr/local/bin/cua-spacesd\n",
-            sh_quote(url)
+            url = sh_quote(url),
+            sha256 = sh_quote(sha256),
         ),
     };
     let env: String = b
@@ -1428,6 +1455,13 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_never_holds_the_pairing_code() {
+        let b = boot(&Source::Release, &[]);
+        let shown = format!("{b:?}");
+        assert!(!shown.contains(b.code), "{shown}");
+    }
+
+    #[test]
     fn a_setting_never_runs_as_a_command() {
         let env = ["A=x; touch /tmp/owned", "B=it's", "C;id=1", "D=ok"].map(String::from);
         let ud = user_data(&boot(&Source::Release, &env));
@@ -1552,6 +1586,89 @@ mod tests {
         let mut b = boot(&Source::Release, &[]);
         b.idle_poweroff_secs = 0;
         assert!(!user_data(&b).contains("cua-idle-poweroff"));
+    }
+
+    /// Runs the tarball install of the first-boot script with stand-ins for
+    /// `curl`, `sha256sum` and `tar` that record what they were given.
+    /// Returns whether it succeeded and the directory of the records.
+    #[cfg(unix)]
+    fn run_tarball_install(source: &Source, checksum_ok: bool) -> (bool, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let curl = "#!/bin/sh\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = -o ]; then out=$2; shift; fi\n\
+               url=$1; shift\n\
+             done\n\
+             printf %s \"$out\" > out; printf %s \"$url\" > url\n\
+             ls -ld \"$(dirname \"$out\")\" | cut -c1-10 > mode\n\
+             echo archive > \"$out\"\n";
+        let sum = format!("#!/bin/sh\ncat > sum\nexit {}\n", i32::from(!checksum_ok));
+        let tar = "#!/bin/sh\ncat \"$2\" > unpacked\n";
+        for (name, body) in [("curl", curl), ("sha256sum", &sum), ("tar", tar)] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let ud = user_data(&boot(source, &[]));
+        let (_, rest) = ud.split_once("export CUA_REQUIRE_GVISOR=1\n").unwrap();
+        let (install, _) = rest.split_once("# Your devices reach").unwrap();
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("set -euo pipefail\n{install}"))
+            .current_dir(dir.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .status()
+            .unwrap();
+        (status.success(), dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tarball_is_checked_and_unpacked_in_a_private_directory() {
+        let source = Source::Tarball {
+            url: "https://example.com/cua.tgz?a=1&b=2".into(),
+            sha256: "a".repeat(64),
+        };
+        let mut downloads = Vec::new();
+        for checksum_ok in [true, false] {
+            let (ok, dir) = run_tarball_install(&source, checksum_ok);
+            let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(ok, checksum_ok);
+            assert_eq!(read("url"), "https://example.com/cua.tgz?a=1&b=2");
+            assert_eq!(
+                read("mode").trim(),
+                "drwx------",
+                "only its owner may enter"
+            );
+            let out = read("out");
+            assert_eq!(read("sum"), format!("{}  {out}\n", "a".repeat(64)));
+            // Unpacked only after the check, and removed either way.
+            assert_eq!(dir.path().join("unpacked").exists(), checksum_ok);
+            let private = std::path::Path::new(&out).parent().unwrap();
+            assert!(!private.exists(), "{} is left behind", private.display());
+            downloads.push(out);
+        }
+        assert_ne!(downloads[0], downloads[1], "a new directory every time");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tarball_source_never_runs_as_a_command() {
+        let url = "https://example.com/a'; touch owned; '";
+        let sha256 = "b'; touch owned; echo '";
+        let source = Source::Tarball {
+            url: url.into(),
+            sha256: sha256.into(),
+        };
+        let (ok, dir) = run_tarball_install(&source, true);
+        assert!(!dir.path().join("owned").exists());
+        assert!(ok);
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("url"), url);
+        assert!(read("sum").starts_with(&format!("{sha256}  /")));
     }
 
     /// A full linked region falls back to the provider's nearby ones,

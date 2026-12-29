@@ -937,3 +937,48 @@ async fn it_erases_the_accounts_phones_and_alert_preferences() {
     let (s, v) = erase_on(&base, ADA, &[], Some(INTERNAL)).await;
     assert_eq!((s, &v["push"]), (StatusCode::OK, &json!(false)), "{v}");
 }
+
+#[tokio::test]
+async fn erasing_an_account_clears_it_from_the_team_machines_it_left() {
+    let env = Env::start().await;
+    let (ada, bob) = (env.enroll(ADA).await, env.enroll(BOB).await);
+    let (b, _) = env.machine(&bob, &[]).await;
+    let (s, team) = bob
+        .post(&env.base, "/v1/teams", json!({"name": "crew"}))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{team}");
+    let team = team["id"].as_str().unwrap().to_owned();
+    let (s, v) = bob
+        .post(
+            &env.base,
+            &format!("/v1/teams/{team}/machines"),
+            json!({"machine": b}),
+        )
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = bob
+        .post(
+            &env.base,
+            &format!("/v1/teams/{team}/invites"),
+            json!({"email": ADA_EMAIL}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (s, v) = ada
+        .post(&env.base, "/v1/teams/join", json!({"team": team}))
+        .await;
+    assert!(s.is_success(), "{v}");
+    let (s, v) = ada
+        .post(&env.base, &format!("/v1/machines/{b}/leave"), json!({}))
+        .await;
+    assert!(s.is_success(), "{v}");
+    let directory = env.dir.path().join("machines.json");
+    let raw = || std::fs::read_to_string(&directory).unwrap();
+    assert!(raw().contains(ADA), "she hid it from her list");
+
+    let (s, v) = env.erase(ADA, &[]).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(!raw().contains(ADA), "still named: {}", raw());
+    assert_eq!(bob.machines(&env.base).await.len(), 1);
+    env.stop.cancel();
+}

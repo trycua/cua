@@ -69,6 +69,14 @@ pub struct ImageLimits {
     pub desktop: u32,
 }
 
+/// Background keyboard input to a window, without an element token, a focus
+/// click or modifiers: the candidates for leaving the shared desktop lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowInput {
+    Key { window_id: u64 },
+    Text { window_id: u64 },
+}
+
 /// What a launch goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchBy {
@@ -330,6 +338,15 @@ pub struct Distorted {
 pub struct RawCapture {
     pub image: CapturedImage,
     /// Its size in capture pixels. The image is smaller when the OS already
-    /// scaled it.
+    /// scaled it, and larger when it holds the output pixels of a scaled
+    /// window, which core then delivers no larger than this.
     pub native: (u32, u32),
+}
+
+impl RawCapture {
+    /// An image whose pixels are the capture pixels.
+    pub fn whole(image: CapturedImage) -> anyhow::Result<Self> {
+        let native = image.dimensions()?;
+        Ok(Self { image, native })
+    }
 }

@@ -11,6 +11,10 @@ if TYPE_CHECKING:
     from ..computers import DesktopSession
 
 
+#: Bounds one model call. The API client itself waits forever.
+REQUEST_TIMEOUT_MS = 10 * 60 * 1000
+
+
 @register_agent("gemini")
 class GeminiAgent(BaseAgent):
     """Agent implementation using Google's Gemini API with Computer Use."""
@@ -339,7 +343,10 @@ class GeminiAgent(BaseAgent):
             bench_version = version("cua-bench")
         except PackageNotFoundError:
             bench_version = "unknown"
-        http_options = {"headers": {"x-goog-api-client": f"cua-bench/{bench_version}"}}
+        http_options = {
+            "headers": {"x-goog-api-client": f"cua-bench/{bench_version}"},
+            "timeout": REQUEST_TIMEOUT_MS,
+        }
 
         if self.api_key:
             client = genai.Client(api_key=self.api_key, http_options=http_options)
@@ -415,8 +422,8 @@ class GeminiAgent(BaseAgent):
                 step += 1
                 print(f"\n[Step {step}]")
 
-                # Generate response
-                response = client.models.generate_content(
+                # Async: the event loop also runs the other variants and `cb run stop`.
+                response = await client.aio.models.generate_content(
                     model=self.model,
                     contents=contents,
                     config=generate_content_config,

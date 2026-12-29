@@ -585,9 +585,9 @@ async fn shut_down(state: &ServerState) -> Result<bool, CuaError> {
         .await;
     let reply = match reply {
         Ok(reply) => reply,
-        // It may have exited since the check above.
-        Err(e) => match is_listening(state.port).await {
-            Ok(false) => return Ok(false),
+        // It may have been exiting since the check above.
+        Err(e) => match wait_until_closed(state.port).await {
+            Ok(true) => return Ok(false),
             _ => return Err(unclear(&format!("no answer ({})", e.without_url()))),
         },
     };
@@ -599,23 +599,45 @@ async fn shut_down(state: &ServerState) -> Result<bool, CuaError> {
         // Another service has the port, so our server no longer listens.
         return Ok(false);
     }
+    match wait_until_closed(state.port).await {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(unclear("it is still listening")),
+        Err(e) => Err(unclear(&e)),
+    }
+}
+
+/// Waits until nothing listens on loopback `port`. `false` when something
+/// still does after [`STOP_TIMEOUT`].
+async fn wait_until_closed(port: u16) -> Result<bool, String> {
     let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
-    while is_listening(state.port).await.map_err(|e| unclear(&e))? {
+    while is_listening(port).await? {
         if tokio::time::Instant::now() >= deadline {
-            return Err(unclear("it is still listening"));
+            return Ok(false);
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     Ok(true)
 }
 
-/// Whether anything accepts connections on loopback `port`; the reason when
-/// that cannot be told.
+/// Whether anything listens on loopback `port`; the reason when that cannot
+/// be told. Only a refused connection proves that nothing does.
 async fn is_listening(port: u16) -> Result<bool, String> {
+    use std::io::ErrorKind;
     let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
     match tokio::time::timeout(STOP_TIMEOUT, connect).await {
         Ok(Ok(_)) => Ok(true),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(false),
+        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Ok(false),
+        // A listener took this connection and dropped it: it closed just now,
+        // or it is another service that resets its clients. Asking again
+        // tells which.
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(true)
+        }
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("no answer".into()),
     }
@@ -965,8 +987,16 @@ pub fn cmd_clean(
         return Ok(0);
     }
     if let Some(days) = older_than {
-        let cutoff = chrono::Local::now().naive_local() - chrono::Duration::days(days);
-        sessions.retain(|s| created_of(Path::new(&s.path)) < cutoff);
+        // A negative age would match every session, the newest ones too.
+        if days < 0 {
+            return Err(CuaError::InvalidArgument(
+                "--older-than must be 0 or more days".into(),
+            ));
+        }
+        // Nothing is older than an age the calendar cannot hold.
+        let cutoff = chrono::Duration::try_days(days)
+            .and_then(|age| chrono::Local::now().naive_local().checked_sub_signed(age));
+        sessions.retain(|s| cutoff.is_some_and(|c| created_of(Path::new(&s.path)) < c));
     }
     if sessions.is_empty() {
         line(out, "No sessions match the criteria.");
@@ -982,11 +1012,15 @@ pub fn cmd_clean(
             return Ok(1);
         }
     }
-    let mut n = 0;
+    let (mut n, mut failed) = (0, 0);
     for s in &sessions {
         let p = PathBuf::from(&s.path);
-        if std::fs::remove_dir_all(&p).is_ok() {
-            n += 1;
+        match std::fs::remove_dir_all(&p) {
+            Ok(()) => n += 1,
+            Err(e) => {
+                eprintln!("Could not delete {}/{}: {e}", s.machine, s.session);
+                failed += 1;
+            }
         }
         let _ = std::fs::remove_file(p.with_file_name(format!("{}.zip", s.session)));
         if let Some(m) = p.parent()
@@ -998,7 +1032,7 @@ pub fn cmd_clean(
         }
     }
     line(out, format!("Deleted {n} session(s)."));
-    Ok(0)
+    Ok(i32::from(failed > 0))
 }
 
 #[cfg(test)]
@@ -1556,6 +1590,24 @@ mod tests {
         assert_eq!(is_listening(s.port).await, Ok(false));
     }
 
+    #[test]
+    fn clean_keeps_every_session_when_the_age_makes_no_sense() {
+        let _env = util::test_env::isolated();
+        let session = root().join("box/20260101-000000");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut out = Vec::new();
+        assert!(cmd_clean(Some(-1), None, true, &mut out).is_err());
+        assert_eq!(cmd_clean(Some(i64::MAX), None, true, &mut out).unwrap(), 0);
+        // More days than the calendar has, though not than a duration.
+        assert_eq!(
+            cmd_clean(Some(1_000_000_000), None, true, &mut out).unwrap(),
+            0
+        );
+        assert!(session.exists());
+        assert_eq!(cmd_clean(Some(0), None, true, &mut out).unwrap(), 0);
+        assert!(!session.exists());
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // The guard isolates this test's CUA_HOME.
     async fn stop_ends_the_recorded_server_only() {
@@ -1625,6 +1677,35 @@ mod tests {
             assert!(state_file().exists());
             assert!(!other.is_finished());
             other.abort();
+        }
+    }
+
+    /// Runs `probe` against the port of a listener that closes while the
+    /// connection of the probe waits to be accepted.
+    #[cfg(unix)]
+    async fn close_during<F: std::future::Future>(probe: impl FnOnce(u16) -> F) -> F::Output {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut probe = std::pin::pin!(probe(listener.local_addr().unwrap().port()));
+        std::future::poll_fn(|cx| {
+            assert!(probe.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Closed any earlier, the port would rightly refuse the connection.
+        let listener = tokio::io::unix::AsyncFd::new(listener).unwrap();
+        let _ = listener.readable().await.unwrap();
+        drop(listener);
+        probe.await
+    }
+
+    /// The system resets a connection the listener had not accepted when it
+    /// closed. That is no failure, and no proof that the port is closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listener_that_closes_during_the_check_is_asked_again() {
+        for _ in 0..20 {
+            assert_eq!(close_during(is_listening).await, Ok(true));
+            assert_eq!(close_during(wait_until_closed).await, Ok(true));
         }
     }
 

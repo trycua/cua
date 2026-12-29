@@ -26,6 +26,12 @@ export function append(el: Element, children: Child[]): void {
   }
 }
 
+/** A participant's color for a `style` attribute. The Space sends it, so
+ * anything but a hex color is replaced: it could carry other declarations. */
+export function cssColor(color: string | undefined, fallback = "#3b82f6"): string {
+  return /^#[0-9a-f]{3,8}$/i.test(color ?? "") ? (color as string) : fallback
+}
+
 const PATHS: Record<string, string> = {
   plus: "M12 5v14M5 12h14",
   search: "M20 20l-4-4M17.5 11a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0",

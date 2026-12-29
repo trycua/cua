@@ -123,61 +123,8 @@ impl TaskCommandRouter for Router_ {
                 "Cua Spaces have one container per sandbox (sidecars are not available)",
             ));
         }
-        let key = (q.task_id.clone(), q.exec_id.clone());
-        // A retried start (same exec id) starts nothing new.
-        if m.live.execs.lock().await.contains_key(&key) {
-            return Ok(Response::new(pb::TaskExecStartResponse {}));
-        }
-        m.touch(&rec.id).await;
-        let cfg = exec::Config {
-            discard_stdout: q.stdout_config == pb::TaskExecStdoutConfig::Devnull as i32,
-            discard_stderr: q.stderr_config == pb::TaskExecStderrConfig::Devnull as i32,
-            merge_stderr: q.stderr_config == pb::TaskExecStderrConfig::Stdout as i32,
-        };
-        let session = if fstools::is_tool(&q.command_args) {
-            let json = q.command_args.get(1).cloned().unwrap_or_default();
-            let (sink, rx) = fstools::channel();
-            let s = exec::internal(Some(sink), &cfg);
-            let client = m.spacesd(&rec).await.map_err(errors::from_backend)?;
-            let (driver, linux) = m.guest_of(&rec, &client).await;
-            let target = fstools::Target {
-                client,
-                user: if linux { "root".into() } else { driver.clone() },
-                driver,
-            };
-            let s2 = s.clone();
-            tokio::spawn(async move { fstools::run(target, json, s2, Some(rx)).await });
-            s
-        } else {
-            let mut env: BTreeMap<String, String> = q.env.clone().into_iter().collect();
-            let from_sources = m.resolve_secret_sources(&rec, &q.secret_sources)?;
-            env.extend(from_sources);
-            env.extend(q.env.clone());
-            let pty = q.pty_info.as_ref().filter(|p| p.enabled).map(|p| {
-                if !p.env_term.is_empty() {
-                    env.insert("TERM".into(), p.env_term.clone());
-                }
-                if !p.env_colorterm.is_empty() {
-                    env.insert("COLORTERM".into(), p.env_colorterm.clone());
-                }
-                (p.winsz_cols.max(1), p.winsz_rows.max(1))
-            });
-            let req = ExecReq {
-                argv: q.command_args.clone(),
-                env,
-                cwd: q.workdir.clone().filter(|w| !w.is_empty()),
-                user: None,
-                timeout: q
-                    .timeout_secs
-                    .filter(|t| *t > 0)
-                    .map(|t| Duration::from_secs(u64::from(t))),
-                pty,
-                stdin: true,
-                tag: None,
-            };
-            m.launch(&rec, req, cfg).await?
-        };
-        m.live.execs.lock().await.insert(key, session);
+        let me = m.clone();
+        crate::detached(async move { me.start_exec(&rec, q).await }).await?;
         Ok(Response::new(pb::TaskExecStartResponse {}))
     }
 
@@ -582,6 +529,100 @@ impl TaskCommandRouter for Router_ {
 }
 
 impl Modal {
+    /// Starts an exec once: a retry with the same id, also one that comes
+    /// while the first is still starting, starts nothing new.
+    async fn start_exec(
+        &self,
+        rec: &SandboxRec,
+        q: pb::TaskExecStartRequest,
+    ) -> Result<(), Status> {
+        let key = (q.task_id.clone(), q.exec_id.clone());
+        let turn = self
+            .live
+            .exec_starts
+            .lock()
+            .await
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let r = {
+            let _turn = turn.lock().await;
+            if self.live.execs.lock().await.contains_key(&key) {
+                Ok(())
+            } else {
+                match self.launch_exec(rec, &q).await {
+                    Ok(session) => {
+                        self.live.execs.lock().await.insert(key.clone(), session);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        let mut starts = self.live.exec_starts.lock().await;
+        // This one and the map's: nobody else waits for a turn.
+        if Arc::strong_count(&turn) <= 2 {
+            starts.remove(&key);
+        }
+        r
+    }
+
+    async fn launch_exec(
+        &self,
+        rec: &SandboxRec,
+        q: &pb::TaskExecStartRequest,
+    ) -> Result<Arc<Session>, Status> {
+        self.touch(&rec.id).await;
+        let cfg = exec::Config {
+            discard_stdout: q.stdout_config == pb::TaskExecStdoutConfig::Devnull as i32,
+            discard_stderr: q.stderr_config == pb::TaskExecStderrConfig::Devnull as i32,
+            merge_stderr: q.stderr_config == pb::TaskExecStderrConfig::Stdout as i32,
+        };
+        Ok(if fstools::is_tool(&q.command_args) {
+            let json = q.command_args.get(1).cloned().unwrap_or_default();
+            let (sink, rx) = fstools::channel();
+            let s = exec::internal(Some(sink), &cfg);
+            let client = self.spacesd(rec).await.map_err(errors::from_backend)?;
+            let (driver, linux) = self.guest_of(rec, &client).await;
+            let target = fstools::Target {
+                client,
+                user: if linux { "root".into() } else { driver.clone() },
+                driver,
+            };
+            let s2 = s.clone();
+            tokio::spawn(async move { fstools::run(target, json, s2, Some(rx)).await });
+            s
+        } else {
+            let mut env: BTreeMap<String, String> = q.env.clone().into_iter().collect();
+            let from_sources = self.resolve_secret_sources(rec, &q.secret_sources)?;
+            env.extend(from_sources);
+            env.extend(q.env.clone());
+            let pty = q.pty_info.as_ref().filter(|p| p.enabled).map(|p| {
+                if !p.env_term.is_empty() {
+                    env.insert("TERM".into(), p.env_term.clone());
+                }
+                if !p.env_colorterm.is_empty() {
+                    env.insert("COLORTERM".into(), p.env_colorterm.clone());
+                }
+                (p.winsz_cols.max(1), p.winsz_rows.max(1))
+            });
+            let req = ExecReq {
+                argv: q.command_args.clone(),
+                env,
+                cwd: q.workdir.clone().filter(|w| !w.is_empty()),
+                user: None,
+                timeout: q
+                    .timeout_secs
+                    .filter(|t| *t > 0)
+                    .map(|t| Duration::from_secs(u64::from(t))),
+                pty,
+                stdin: true,
+                tag: None,
+            };
+            self.launch(rec, req, cfg).await?
+        })
+    }
+
     /// `SecretSource`s as environment variables.
     pub fn resolve_secret_sources(
         &self,

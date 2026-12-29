@@ -45,6 +45,14 @@ struct SystemSSHOutputTests {
     }
   }
 
+  @Test("A byte that is not UTF-8 does not cost the rest of the output")
+  func invalidUTF8() throws {
+    let process = command("printf 'before\\377after'; printf 'bad\\377error' >&2; exit 3")
+    let result = try SystemSSHClient.runCommand(process, timeout: 5)
+    #expect(result.exitCode == 3)
+    #expect(result.output == "before\u{FFFD}afterbad\u{FFFD}error")
+  }
+
   @Test("Both pipes are drained and stdout precedes filtered stderr")
   func bothStreams() throws {
     let process = command(

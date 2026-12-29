@@ -319,10 +319,11 @@ fn fresh(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Replaces the database at `path` with a snapshot ([`snapshot_bytes`]).
+/// Replaces the database at `path` with a snapshot ([`snapshot_bytes`]), once
+/// all of it is on disk: one that is damaged or does not fit leaves the
+/// database as it was (the log it was made from is gone).
 fn install_snapshot(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
-    use std::io::Read as _;
-    fresh(path)?;
+    use std::io::{Read as _, Write as _};
     let mut raw = Vec::new();
     flate2::read::GzDecoder::new(data)
         .read_to_end(&mut raw)
@@ -335,7 +336,15 @@ fn install_snapshot(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
         _ => {}
     }
     let tmp = TempFile::create(tmp)?;
-    std::fs::write(&tmp.0, &raw).map_err(|e| format!("{}: {e}", tmp.0.display()))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp.0)
+        .and_then(|mut f| {
+            f.write_all(&raw)?;
+            f.sync_all()
+        })
+        .map_err(|e| format!("{}: {e}", tmp.0.display()))?;
+    fresh(path)?;
     std::fs::rename(&tmp.0, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -574,6 +583,23 @@ mod snapshot_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"data");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// A snapshot that arrives damaged costs nothing: the database it would
+    /// have replaced is still there.
+    #[test]
+    fn a_damaged_snapshot_leaves_the_database() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        std::fs::write(&path, b"mine").unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&[7; 4096]).unwrap();
+        let whole = gz.finish().unwrap();
+        super::install_snapshot(&path, &whole[..whole.len() - 6]).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+        super::install_snapshot(&path, &whole).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [7; 4096]);
     }
 
     /// A log that says it goes on but gives nothing new, or whose snapshot

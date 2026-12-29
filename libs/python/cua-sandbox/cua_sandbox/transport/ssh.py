@@ -17,7 +17,8 @@ if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
 import paramiko
-from cua_sandbox.transport._ssh import connect_ssh
+from cua_sandbox._threads import acquire
+from cua_sandbox.transport._ssh import connect_ssh, run_command
 from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
@@ -57,11 +58,7 @@ class SSHTransport(Transport):
         self._tunnels: List[_SSHTunnel] = []
 
     async def connect(self) -> None:
-        import asyncio
-
-        loop = asyncio.get_event_loop()
-        self._client = await loop.run_in_executor(
-            None,
+        self._client = await acquire(
             connect_ssh,
             self._host,
             self._port,
@@ -69,6 +66,7 @@ class SSHTransport(Transport):
             self._password,
             self._key_filename,
             self._host_key_file,
+            discard=lambda client: client.close(),
         )
         logger.info(f"SSH connected to {self._host}:{self._port}")
 
@@ -95,19 +93,9 @@ class SSHTransport(Transport):
             raise RuntimeError("SSH not connected")
 
         if action in ("shell", "run_command"):
-            command = params.get("command", "")
-            loop = asyncio.get_event_loop()
-            _, stdout, stderr = await loop.run_in_executor(
-                None, lambda: self._client.exec_command(command, timeout=params.get("timeout", 30))
+            return await asyncio.to_thread(
+                run_command, self._client, params.get("command", ""), params.get("timeout", 30)
             )
-            out = await loop.run_in_executor(None, stdout.read)
-            err = await loop.run_in_executor(None, stderr.read)
-            exit_code = stdout.channel.recv_exit_status()
-            return {
-                "stdout": out.decode(errors="replace"),
-                "stderr": err.decode(errors="replace"),
-                "returncode": exit_code,
-            }
         raise NotImplementedError(f"SSH transport does not support action: {action}")
 
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:

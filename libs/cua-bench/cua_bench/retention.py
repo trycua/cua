@@ -18,6 +18,7 @@ the runs directory grows with every benchmark.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -110,6 +111,13 @@ class Retention:
     keep_runs: Optional[int] = None
     max_age_days: Optional[float] = None
     max_bytes: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        # Every run is past a negative limit, so it would delete them all.
+        for name in ("keep_runs", "max_age_days", "max_bytes"):
+            value = getattr(self, name)
+            if value is not None and not (math.isfinite(value) and value >= 0):
+                raise ValueError(f"{name} must be zero or more, got {value}")
 
     @property
     def enabled(self) -> bool:

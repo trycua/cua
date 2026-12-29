@@ -22,7 +22,10 @@ use cua_sandbox_core::{
     InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
     RuntimeError, RuntimeResult,
 };
-use cua_sdk::{Cua, CuaError, EgressPolicy, SandboxCreateOptions, SpaceCreateOptions};
+use cua_sdk::{
+    CloudConnectOptions, CloudTarget, Cua, CuaError, EgressPolicy, SandboxCreateOptions,
+    SpaceCreateOptions,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -41,6 +44,7 @@ struct Old {
     sandbox_creates: Mutex<Vec<dpb::CreateSandboxRequest>>,
     deleted: Mutex<Vec<String>>,
     sandboxes_deleted: Mutex<Vec<String>>,
+    tools_called: Mutex<Vec<String>>,
 }
 
 type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -165,6 +169,24 @@ where
                 serve(req, move |r: dpb::DeleteSandboxRequest| {
                     old.sandboxes_deleted.lock().unwrap().push(r.name);
                     dpb::DeleteSandboxResponse::default()
+                })
+            }
+            // Its `cloud_connect` takes a sign-in and a budget, and none of
+            // the fields that came later.
+            "/cua.daemon.v1.SpaceService/ListSpaceTools" => {
+                serve(req, |_: dpb::ListSpaceToolsRequest| {
+                    dpb::ListSpaceToolsResponse {
+                        tools_json: r#"{"tools":[{"name":"cloud_connect","inputSchema":{
+                            "properties":{"provider":{},"auth":{},"budget_usd_month":{},
+                            "max_size":{},"account_id":{},"role_arn":{},"check":{}}}}]}"#
+                            .into(),
+                    }
+                })
+            }
+            "/cua.daemon.v1.SpaceService/CallSpaceTool" => {
+                serve(req, move |r: dpb::CallSpaceToolRequest| {
+                    old.tools_called.lock().unwrap().push(r.name);
+                    dpb::CallSpaceToolResponse::default()
                 })
             }
             // Everything else (progress streams, cancels, GetInfo) this old
@@ -455,6 +477,84 @@ async fn a_current_daemon_cuts_the_network_and_says_so() {
     })
     .await
     .expect("timed out");
+}
+
+/// An older daemon would drop what it does not know and link with this
+/// computer's own sign-in, or without the approval an agent's link waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cloud_link_an_old_daemon_would_do_otherwise_is_refused() {
+    let (old, cua) = old_daemon().await;
+    let text = || Some("x".to_string());
+    let none = CloudConnectOptions::default;
+    for (field, options) in [
+        (
+            "project_number",
+            CloudConnectOptions {
+                project_number: text(),
+                ..none()
+            },
+        ),
+        (
+            "service_account",
+            CloudConnectOptions {
+                service_account: text(),
+                ..none()
+            },
+        ),
+        (
+            "subscription_id",
+            CloudConnectOptions {
+                subscription_id: text(),
+                ..none()
+            },
+        ),
+        (
+            "tenant_id",
+            CloudConnectOptions {
+                tenant_id: text(),
+                ..none()
+            },
+        ),
+        (
+            "client_id",
+            CloudConnectOptions {
+                client_id: text(),
+                ..none()
+            },
+        ),
+        (
+            "resource_group",
+            CloudConnectOptions {
+                resource_group: text(),
+                ..none()
+            },
+        ),
+        (
+            "agent",
+            CloudConnectOptions {
+                agent: text(),
+                ..none()
+            },
+        ),
+    ] {
+        let target = CloudTarget {
+            provider: "gcp".into(),
+            ..Default::default()
+        };
+        let r = cua
+            .spaces()
+            .cloud_connect(target, false, None, Some(options))
+            .await;
+        assert_eq!(
+            *old.tools_called.lock().unwrap(),
+            Vec::<String>::new(),
+            "{field}: nothing is linked"
+        );
+        match r {
+            Err(CuaError::CapabilityMissing(m)) => assert!(m.contains(field), "{m}"),
+            other => panic!("{field}: expected CapabilityMissing, got {other:?}"),
+        }
+    }
 }
 
 /// A daemon that predates renaming says so (nothing was renamed).

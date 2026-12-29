@@ -2530,3 +2530,65 @@ fn a_closed_stderr_never_panics_the_caller() {
         .unwrap();
     assert_eq!(status.code(), Some(42));
 }
+
+/// A send that is under way until the test lets it end.
+struct HeldSend {
+    started: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<Result<(), SendError>>>,
+}
+
+impl Sink for HeldSend {
+    fn send(&self, _: &Value) -> Result<(), SendError> {
+        let _ = self.started.send(());
+        self.release.lock().unwrap().recv().unwrap()
+    }
+    fn endpoint(&self) -> String {
+        "test".into()
+    }
+}
+
+/// A process that exits while a batch is on its way (a slow network) keeps
+/// the batch, and what an earlier process left, for the next one. A send
+/// that still succeeds takes its events back out, so none is sent twice.
+#[test]
+fn an_exit_during_a_send_loses_nothing() {
+    for (end, kept) in [
+        (Err(SendError::Failed("slow".into())), true),
+        (Ok(()), false),
+        (Err(SendError::Forbidden), false),
+    ] {
+        let h = tempfile::tempdir().unwrap();
+        let (earlier, down) = ready(h.path(), &[]);
+        down.set_failing(true);
+        earlier.capture(events::app_active());
+        earlier.shutdown(Duration::from_secs(1));
+        let spooled = earlier.spooled();
+        assert!(spooled > 0);
+
+        let (started, on_its_way) = std::sync::mpsc::sync_channel(4);
+        let (release, held) = std::sync::mpsc::channel();
+        let t = Telemetry::builder()
+            .env(env_of(&[]))
+            .home(h.path())
+            .sink(Arc::new(HeldSend {
+                started,
+                release: std::sync::Mutex::new(held),
+            }))
+            .product("cli", "1.2.3")
+            .foreground()
+            .build();
+        assert_eq!(t.capture(events::app_active()), Captured::Queued);
+        let sender = {
+            let t = t.clone();
+            std::thread::spawn(move || t.send_once())
+        };
+        on_its_way.recv_timeout(Duration::from_secs(10)).unwrap();
+        t.shutdown(Duration::ZERO);
+        assert_eq!(t.spooled(), spooled + 1, "events on their way were lost");
+
+        release.send(end).unwrap();
+        sender.join().unwrap();
+        let expect = if kept { spooled + 1 } else { 0 };
+        assert_eq!(t.spooled(), expect, "after the send ended");
+    }
+}

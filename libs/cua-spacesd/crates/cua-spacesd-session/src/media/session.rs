@@ -276,6 +276,22 @@ impl MediaRuntime {
             .cloned()
     }
 
+    /// The open inputs of `principal`'s sessions on one window.
+    fn inputs_of(&self, target_key: &str, principal: &str) -> Vec<Arc<dyn InteractiveInputLease>> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|session| session.target_key == target_key && session.principal.id == principal)
+            .cloned()
+            .collect::<Vec<_>>();
+        sessions
+            .iter()
+            .filter_map(|session| session.input.lock().unwrap().clone())
+            .collect()
+    }
+
     pub fn session_count(&self) -> usize {
         self.sessions
             .lock()
@@ -494,7 +510,7 @@ impl MediaRuntime {
             first_frame_signal: (Mutex::new(false), std::sync::Condvar::new()),
             last_keyframe_request: Mutex::new(None),
             geometry_revision: AtomicU64::new(0),
-            capture_paused: std::sync::atomic::AtomicBool::new(false),
+            capture_paused: Mutex::new(false),
             idle_keyframe: *self
                 .idle_keyframe
                 .lock()
@@ -645,7 +661,6 @@ pub(crate) struct UplinkRuntime {
     pub(crate) grant: UplinkGrant,
     pub(crate) sink: Arc<dyn AudioUplinkSink>,
     pub(crate) muted: AtomicBool,
-    pub(crate) last_sequence: Mutex<Option<u32>>,
     pub(crate) packets: AtomicU64,
     pub(crate) lost: AtomicU64,
     pub(crate) late: AtomicU64,
@@ -690,8 +705,9 @@ pub struct MediaSession {
     pub(crate) geometry_revision: AtomicU64,
     /// Idle refresh interval (None: off).
     idle_keyframe: Option<Duration>,
-    /// Capture paused because the last socket detached.
-    capture_paused: std::sync::atomic::AtomicBool,
+    /// Capture paused because the last socket detached. Locked before
+    /// `viewers` and `capture`, and held until the capture has been told.
+    capture_paused: Mutex<bool>,
     last_idle_keyframe: Mutex<Option<Instant>>,
 }
 
@@ -860,12 +876,16 @@ impl MediaSession {
             }
         };
         let previous = {
+            let paused = self
+                .capture_paused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut capture = self
                 .capture
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Nobody is watching: `attach` resumes whatever is installed.
-            if self.capture_paused.load(Ordering::Acquire) {
+            if *paused {
                 lease.set_paused(true);
             }
             capture.replace(lease)
@@ -1020,10 +1040,7 @@ impl MediaSession {
         }
         // The first socket after an idle spell resumes a paused capture; the
         // GOP from before the pause is stale, so it asks for a fresh IDR.
-        let was_idle = self.capture_paused.swap(false, Ordering::AcqRel);
-        if was_idle {
-            self.set_capture_paused(false);
-        }
+        let was_idle = self.sync_capture_paused();
         // Keyframe on attach: replay the current GOP when it is short, else
         // force a fresh IDR. Either way the first video packet is a keyframe.
         if self.video_enabled {
@@ -1059,30 +1076,41 @@ impl MediaSession {
     }
 
     pub(crate) fn detach(&self, viewer_id: u64) {
-        let now_idle = {
-            let mut viewers = self
-                .viewers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            viewers.retain(|viewer| viewer.id != viewer_id);
-            viewers.is_empty()
-        };
-        // Nobody is watching: stop capturing and encoding until a socket
-        // attaches again (the session itself lives until its ticket expires).
-        if now_idle && !self.capture_paused.swap(true, Ordering::AcqRel) {
-            self.set_capture_paused(true);
-        }
-    }
-
-    fn set_capture_paused(&self, paused: bool) {
-        if let Some(lease) = self
-            .capture
+        self.viewers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            lease.set_paused(paused);
+            .retain(|viewer| viewer.id != viewer_id);
+        // Nobody is watching: stop capturing and encoding until a socket
+        // attaches again (the session itself lives until its ticket expires).
+        self.sync_capture_paused();
+    }
+
+    /// Pauses the capture when no socket is attached and resumes it when one
+    /// is; returns whether it was paused. The sockets are counted under the
+    /// lock, so an attach and a detach at the same time cannot leave a
+    /// watched capture paused.
+    fn sync_capture_paused(&self) -> bool {
+        let mut paused = self
+            .capture_paused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idle = self
+            .viewers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let was_paused = std::mem::replace(&mut *paused, idle);
+        if was_paused != idle {
+            if let Some(lease) = self
+                .capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                lease.set_paused(idle);
+            }
         }
+        was_paused
     }
 
     /// Ask the encoder for an IDR (used by `RequestKeyframe`, attach and
@@ -1458,7 +1486,7 @@ impl MediaSession {
             config.bitrate_kbps = config.bitrate_kbps.min(quic_bitrate_cap(config.frame_ms));
         }
         let sources = provider.sources();
-        let mut selected = Vec::new();
+        let mut selected: Vec<AudioSourceInfo> = Vec::new();
         if !request.downlink {
             // Uplink only.
         } else if request.source_ids.is_empty() {
@@ -1471,6 +1499,10 @@ impl MediaSession {
             }
         } else {
             for source_id in &request.source_ids {
+                // One capture per source, however often it is named.
+                if selected.iter().any(|source| &source.source_id == source_id) {
+                    continue;
+                }
                 let source = sources
                     .iter()
                     .find(|source| &source.source_id == source_id)
@@ -1555,7 +1587,6 @@ impl MediaSession {
                                 grant: grant.clone(),
                                 sink,
                                 muted: AtomicBool::new(false),
-                                last_sequence: Mutex::new(None),
                                 packets: AtomicU64::new(0),
                                 lost: AtomicU64::new(0),
                                 late: AtomicU64::new(0),
@@ -1861,6 +1892,19 @@ impl MediaSession {
         self.rate.lock().unwrap().current()
     }
 
+    /// Whether this session may send input at all.
+    pub(crate) fn accepts_input(&self) -> bool {
+        self.policy != SessionPolicy::ViewOnly && !self.is_closed()
+    }
+
+    /// The open inputs through which `principal` drove this session's window.
+    pub(crate) fn inputs_of(&self, principal: &str) -> Vec<Arc<dyn InteractiveInputLease>> {
+        self.runtime
+            .upgrade()
+            .map(|runtime| runtime.inputs_of(&self.target_key, principal))
+            .unwrap_or_default()
+    }
+
     /// Open (once) the native interactive input lease for this session.
     pub(crate) fn input_lease(
         &self,
@@ -1869,7 +1913,7 @@ impl MediaSession {
         if let Some(lease) = input.as_ref() {
             return Ok(Some(lease.clone()));
         }
-        if self.policy == SessionPolicy::ViewOnly || self.is_closed() {
+        if !self.accepts_input() {
             return Ok(None);
         }
         let providers = self.providers().ok_or_else(|| {

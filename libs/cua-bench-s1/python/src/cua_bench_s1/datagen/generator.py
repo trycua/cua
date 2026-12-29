@@ -568,11 +568,14 @@ def generate_dataset(apps: list[AppSpec], n_per_app: int, seed: int, modality_av
                 if deduper.accept(task, split):
                     if split:
                         task.provenance["split"] = split
+                    if task.screenshot:
+                        deduper.kept_screenshots.add(out_dir / task.screenshot)
                     tasks.append(task)
                     break
                 # A rejected attempt has already written its screenshot; drop it
                 # so a regenerated dataset directory holds exactly the images its
-                # tasks reference and nothing else.
-                if task.screenshot:
+                # tasks reference and nothing else. When the same seed was drawn
+                # twice, the image is that of the accepted task: keep it.
+                if task.screenshot and out_dir / task.screenshot not in deduper.kept_screenshots:
                     (out_dir / task.screenshot).unlink(missing_ok=True)
     return tasks

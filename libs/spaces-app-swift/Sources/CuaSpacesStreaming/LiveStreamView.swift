@@ -27,6 +27,13 @@ public struct LiveStreamView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> LiveStreamInputView {
         let view = LiveStreamInputView()
+        bind(view)
+        return view
+    }
+
+    /// Sends the view's input to this session, and reports the view to it.
+    private func bind(_ view: LiveStreamInputView) {
+        view.streamSession = session
         view.onInput = { [weak session] events in
             session?.send(events)
         }
@@ -35,10 +42,17 @@ public struct LiveStreamView: NSViewRepresentable {
         // view-layer fact, and only the view can report it.
         session.presentation.viewDidAttach()
         view.onDetach = { [weak session] in session?.presentation.viewDidDetach() }
-        return view
     }
 
     public func updateNSView(_ view: LiveStreamInputView, context: Context) {
+        // SwiftUI keeps the view when only the session changes (another Space
+        // picked in the same pane). Clicks, keys and pastes must go to the
+        // Space on screen, never to the one that was there before.
+        if view.streamSession !== session {
+            view.releaseHeldInput()
+            view.onDetach?()
+            bind(view)
+        }
         view.isInteractive = isInteractive
         view.showsCursorOverlay = showsCursorOverlay
         view.surfaceSize = session.surfaceSize
@@ -55,6 +69,7 @@ public struct LiveStreamView: NSViewRepresentable {
     }
 
     public static func dismantleNSView(_ view: LiveStreamInputView, coordinator: ()) {
+        view.releaseHeldInput()
         view.onDetach?()
     }
 }
@@ -76,7 +91,13 @@ public final class LiveStreamInputView: NSView {
     /// Called when SwiftUI tears this view down, so the presentation count
     /// falls back to zero (§18).
     public var onDetach: (() -> Void)?
-    public var isInteractive = true
+    /// The session the callbacks above are bound to (``LiveStreamView``).
+    fileprivate(set) weak var streamSession: LiveStreamSession?
+    /// Turning it off releases whatever is held: the events that would have
+    /// are ignored from then on.
+    public var isInteractive = true {
+        didSet { if oldValue, !isInteractive { releaseHeldInput() } }
+    }
     /// Whether to take the keyboard back after a reconnect.
     public let keyboardReturn = KeyboardReturn()
     /// Where keys go while no viewer has them (a web page's view), so the
@@ -96,12 +117,17 @@ public final class LiveStreamInputView: NSView {
     private let cursorLayer = CAShapeLayer()
     private var cursorPoint: CGPoint?
     private var trackingArea: NSTrackingArea?
-    private var isDragging = false
-    private var dragButton: PointerButton = .left
-    /// The last in-frame point seen during a drag. A drag that wanders outside
-    /// the frame keeps reporting this rather than dropping samples, so the
-    /// button-up still lands somewhere the user pointed at — and never at a
-    /// sentinel.
+    /// The buttons down on the Space, oldest first. Each is released by its
+    /// own mouse-up: two can be held at once.
+    private var heldButtons: [PointerButton] = []
+    /// The keys down on the Space, by key code, with the name each went down
+    /// under. The release uses that name: what the key-up event says depends
+    /// on the modifiers still held, and those are often let go first.
+    private var heldKeys: [UInt16: String] = [:]
+    /// The last in-frame point the pointer was at, normalized. A drag that
+    /// wanders outside the frame is released here, somewhere the user pointed
+    /// at and never at a sentinel; normalized, it stays on the surface when
+    /// the surface or the view changes size during the drag.
     private var lastInFramePoint: CGPoint?
     /// Claims Command chords for the Space before the app's menus see them
     /// (``KeyCapture``); installed while the view is in a window.
@@ -218,7 +244,7 @@ public final class LiveStreamInputView: NSView {
         let point = viewPoint(for: event)
         updateOverlay(point)
         if let move = encoder.pointerMove(at: point, modifiers: InputEncoder.modifiers(from: event.modifierFlags)) {
-            lastInFramePoint = point
+            lastInFramePoint = geometry.normalized(for: point)
             onInput?([move])
         }
     }
@@ -245,9 +271,8 @@ public final class LiveStreamInputView: NSView {
         let events = encoder.pointerDown(at: point, button: button,
                                          modifiers: InputEncoder.modifiers(from: event.modifierFlags))
         guard !events.isEmpty else { return }
-        isDragging = true
-        dragButton = button
-        lastInFramePoint = point
+        if !heldButtons.contains(button) { heldButtons.append(button) }
+        lastInFramePoint = geometry.normalized(for: point)
         onInput?(events)
     }
 
@@ -256,32 +281,54 @@ public final class LiveStreamInputView: NSView {
     public override func otherMouseDragged(with event: NSEvent) { continueDrag(event) }
 
     private func continueDrag(_ event: NSEvent) {
-        guard isInteractive, isDragging else { return }
+        guard isInteractive, !heldButtons.isEmpty else { return }
         let point = viewPoint(for: event)
         updateOverlay(point)
         if let drag = encoder.drag(to: point, modifiers: InputEncoder.modifiers(from: event.modifierFlags)) {
-            lastInFramePoint = point
+            lastInFramePoint = geometry.normalized(for: point)
             onInput?([drag])
         }
     }
 
-    public override func mouseUp(with event: NSEvent) { endDrag(event) }
-    public override func rightMouseUp(with event: NSEvent) { endDrag(event) }
-    public override func otherMouseUp(with event: NSEvent) { endDrag(event) }
+    public override func mouseUp(with event: NSEvent) { endDrag(event, button: .left) }
+    public override func rightMouseUp(with event: NSEvent) { endDrag(event, button: .right) }
+    public override func otherMouseUp(with event: NSEvent) { endDrag(event, button: .middle) }
 
-    private func endDrag(_ event: NSEvent) {
-        guard isInteractive, isDragging else { return }
-        isDragging = false
-        let point = viewPoint(for: event)
-        let modifiers = InputEncoder.modifiers(from: event.modifierFlags)
+    private func endDrag(_ event: NSEvent, button: PointerButton) {
+        guard isInteractive, let index = heldButtons.firstIndex(of: button) else { return }
+        heldButtons.remove(at: index)
         // Release where the pointer actually is; if that is outside the frame,
         // release at the last point inside it. Never at a synthesized sentinel.
-        if let up = encoder.pointerUp(at: point, button: dragButton, modifiers: modifiers) {
-            onInput?([up])
-        } else if let fallback = lastInFramePoint,
-                  let up = encoder.pointerUp(at: fallback, button: dragButton, modifiers: modifiers) {
-            onInput?([up])
-        }
+        release(button, at: geometry.normalized(for: viewPoint(for: event)) ?? lastInFramePoint,
+                modifiers: InputEncoder.modifiers(from: event.modifierFlags))
+    }
+
+    private func release(_ button: PointerButton, at point: CGPoint?, modifiers: [InputModifier] = []) {
+        guard let point else { return }
+        onInput?([.pointer(phase: .up, button: button, x: point.x, y: point.y, modifiers: modifiers)])
+    }
+
+    /// Releases every key and button still held, where the pointer last was:
+    /// the view is about to show another Space, to stop taking input or to go
+    /// away, and the Space it leaves would keep them down.
+    func releaseHeldInput() {
+        releaseHeldKeys()
+        let buttons = heldButtons
+        heldButtons = []
+        for button in buttons { release(button, at: lastInFramePoint) }
+        lastInFramePoint = nil
+    }
+
+    /// Another window or app gets the key-ups from here on (Command-Tab with
+    /// a key held), while this view stays its window's first responder.
+    @objc private func windowResignedKey() { releaseHeldKeys() }
+
+    /// The keyboard goes elsewhere, and the key-ups with it.
+    private func releaseHeldKeys() {
+        let keys = heldKeys.values.sorted()
+        heldKeys = [:]
+        guard !keys.isEmpty else { return }
+        onInput?(keys.map { .key(key: $0, down: false, modifiers: [], repeatKey: false) })
     }
 
     public override func scrollWheel(with event: NSEvent) {
@@ -340,6 +387,11 @@ public final class LiveStreamInputView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        if let window {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey),
+                                                   name: NSWindow.didResignKeyNotification, object: window)
+        }
         if window == nil {
             if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
             keyMonitor = nil
@@ -351,6 +403,16 @@ public final class LiveStreamInputView: NSView {
                 MainActor.assumeIsolated { self?.capture(event) ?? false } ? nil : event
             }
         }
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { releaseHeldInput() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        releaseHeldKeys()
+        return super.resignFirstResponder()
     }
 
     /// Whether the event was claimed for the Space (``KeyCapture``); the
@@ -394,12 +456,19 @@ public final class LiveStreamInputView: NSView {
 
     public override func keyDown(with event: NSEvent) {
         guard isInteractive else { return super.keyDown(with: event) }
-        onInput?(encoder.keyEvents(for: event, down: true))
+        let events = encoder.keyEvents(for: event, down: true)
+        if case let .key(name, _, _, _) = events.first { heldKeys[event.keyCode] = name }
+        onInput?(events)
     }
 
     public override func keyUp(with event: NSEvent) {
         guard isInteractive else { return super.keyUp(with: event) }
-        onInput?(encoder.keyEvents(for: event, down: false))
+        if let name = heldKeys.removeValue(forKey: event.keyCode) {
+            onInput?([.key(key: name, down: false,
+                           modifiers: InputEncoder.modifiers(from: event.modifierFlags), repeatKey: false)])
+        } else {
+            onInput?(encoder.keyEvents(for: event, down: false))
+        }
     }
 
     /// Swallow the command chords AppKit would otherwise eat, so ⌘C in the

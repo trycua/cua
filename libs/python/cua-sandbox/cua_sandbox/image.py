@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
+from cua_sandbox._download import loggable_url
 from cua_sandbox._guest_commands import check_packages, export_lines
 from cua_sandbox._paths import cua_home, patched_or
 
@@ -100,7 +101,8 @@ _DOWNLOAD_TIMEOUT = 60
 def _require_https(url: str) -> None:
     if urlsplit(url).scheme.lower() != "https":
         raise ValueError(
-            f"Refusing to download a disk image over an insecure connection: {url}. Use https://"
+            f"Refusing to download a disk image over an insecure connection: "
+            f"{loggable_url(url)}. Use https://"
         )
 
 
@@ -126,7 +128,9 @@ def _fetch(url: str, dest: Path) -> str:
             received += len(chunk)
             out.write(chunk)
     if expected is not None and received != int(expected):
-        raise RuntimeError(f"The download of {url} ended after {received} of {expected} bytes")
+        raise RuntimeError(
+            f"The download of {loggable_url(url)} ended after {received} of {expected} bytes"
+        )
     return digest.hexdigest()
 
 
@@ -177,12 +181,13 @@ def _download_image(url: str, sha256: Optional[str] = None) -> str:
                     raise ValueError(
                         f"The cached disk image {cached} cannot have its sha256 verified "
                         f"because {verified} could not be read; move it away if you need it, "
-                        f"or delete it, to download {url} again"
+                        f"or delete it, to download {loggable_url(url)} again"
                     ) from exc
                 if recorded != sha256_file(cached):
                     raise ValueError(
                         f"The cached disk image {cached} changed after its sha256 was verified; "
-                        f"move it away if you need it, or delete it, to download {url} again"
+                        f"move it away if you need it, or delete it, to download "
+                        f"{loggable_url(url)} again"
                     )
             logger.info(f"Using cached image: {cached}")
             return str(cached)
@@ -192,10 +197,10 @@ def _download_image(url: str, sha256: Optional[str] = None) -> str:
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache, prefix="download-") as tmp:
         disk = Path(tmp) / "download"
-        logger.info(f"Downloading {url}")
+        logger.info(f"Downloading {loggable_url(url)}")
         got = _fetch(url, disk)
         if sha256 is not None:
-            _require_sha256(url, got, sha256)
+            _require_sha256(loggable_url(url), got, sha256)
         if source_name.lower().endswith(".zip"):
             archive, disk = disk, Path(tmp) / "disk"
             source_name = _extract_disk(archive, disk)

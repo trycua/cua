@@ -14,10 +14,11 @@
 //! on screen by colour (no window-manager geometry assumptions) and checks
 //! the pixel under a click.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use cua_spacesd_client::diagnose::{Artifact, Check, Status};
-use cua_spacesd_client::{pb, Command, ScreenshotOptions};
+use cua_spacesd_client::{pb, Command, ScreenshotOptions, SpacesdClient};
 use serde_json::Value;
 
 use crate::{Ctx, Recorder};
@@ -57,6 +58,9 @@ pub struct Fixture {
 pub struct FixtureSet {
     /// Started fixtures.
     pub started: Vec<Fixture>,
+    /// Tag of every process asked for, whether or not its start was
+    /// confirmed: all of them are killed at the end.
+    pub tags: Vec<String>,
     /// Their log directory.
     pub log_dir: String,
 }
@@ -125,10 +129,15 @@ pub async fn start_fixture(ctx: &Ctx, name: &str) -> Result<Fixture, String> {
         .env("CUA_FORM_TITLE", &title)
         .env("CUA_TONE_CYCLES", "0")
         .tag(&tag);
+    {
+        let mut set = ctx.fixtures.lock().await;
+        set.log_dir = dir.clone();
+        set.tags.push(tag.clone());
+    }
     let handle = ctx
-        .client
-        .spawn(cmd)
+        .within(Duration::from_secs(20), ctx.client.spawn(cmd))
         .await
+        .ok_or_else(|| format!("start {name}: no answer"))?
         .map_err(|e| format!("start {name}: {e}"))?;
     let pid = handle.pid();
     handle.detach();
@@ -139,11 +148,7 @@ pub async fn start_fixture(ctx: &Ctx, name: &str) -> Result<Fixture, String> {
         log: format!("{dir}/{fixture_name}.jsonl"),
         pid,
     };
-    {
-        let mut set = ctx.fixtures.lock().await;
-        set.log_dir = dir;
-        set.started.push(fixture.clone());
-    }
+    ctx.fixtures.lock().await.started.push(fixture.clone());
     if wait_event(
         ctx,
         &fixture,
@@ -163,13 +168,16 @@ pub async fn start_fixture(ctx: &Ctx, name: &str) -> Result<Fixture, String> {
 
 /// Every record of a fixture's log (bounded).
 pub async fn events(ctx: &Ctx, fixture: &Fixture) -> Vec<Value> {
-    match ctx.client.download(&fixture.log).await {
-        Ok(bytes) => String::from_utf8_lossy(&bytes)
+    let log = ctx
+        .within(Duration::from_secs(10), ctx.client.download(&fixture.log))
+        .await;
+    match log {
+        Some(Ok(bytes)) => String::from_utf8_lossy(&bytes)
             .lines()
             .take(20_000)
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect(),
-        Err(_) => Vec::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -206,23 +214,27 @@ async fn wait_event(
 }
 
 /// Kills every fixture this run started and removes their logs.
-pub async fn teardown(ctx: &Ctx) {
+#[inline(never)]
+pub fn teardown(ctx: &Ctx) -> crate::BoxFuture<'_, ()> {
+    Box::pin(teardown_inner(ctx))
+}
+
+async fn teardown_inner(ctx: &Ctx) {
     let set = std::mem::take(&mut *ctx.fixtures.lock().await);
-    for fixture in &set.started {
-        let _ = ctx
-            .client
-            .process()
-            .signal_process(pb::SignalProcessRequest {
-                process: Some(pb::ProcessSelector {
-                    selector: Some(pb::process_selector::Selector::Tag(fixture.tag.clone())),
-                }),
-                signal: pb::Signal::Kill as i32,
-                process_group: true,
-            })
-            .await;
+    for tag in set.tags {
+        let mut process = ctx.client.process();
+        let kill = process.signal_process(pb::SignalProcessRequest {
+            process: Some(pb::ProcessSelector {
+                selector: Some(pb::process_selector::Selector::Tag(tag)),
+            }),
+            signal: pb::Signal::Kill as i32,
+            process_group: true,
+        });
+        let _ = tokio::time::timeout(crate::TIDY_TIME, kill).await;
     }
     if !set.log_dir.is_empty() {
-        let _ = ctx.client.remove(&set.log_dir, true).await;
+        let remove = ctx.client.remove(&set.log_dir, true);
+        let _ = tokio::time::timeout(crate::TIDY_TIME, remove).await;
     }
 }
 
@@ -359,7 +371,7 @@ pub fn artifact(ctx: &Ctx, name: &str, media_type: &str, data: &[u8]) -> Artifac
     let mut path = String::new();
     if let Some(dir) = &ctx.options.artifacts_dir {
         let file = dir.join(name);
-        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&file, data).is_ok() {
+        if write_private(&file, data).is_ok() {
             path = file.to_string_lossy().into_owned();
         }
     }
@@ -373,6 +385,19 @@ pub fn artifact(ctx: &Ctx, name: &str, media_type: &str, data: &[u8]) -> Artifac
         },
         path,
     }
+}
+
+/// Writes `file` readable by its owner only, replacing what has that name: a
+/// screenshot shows whatever was on the screen, and the directory is often
+/// under /tmp, where a planted link would send a root doctor's write anywhere.
+fn write_private(file: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = file.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(data)?;
+    temporary.persist(file)?;
+    Ok(())
 }
 
 fn display_claims(ctx: &Ctx) -> Vec<&'static str> {
@@ -1083,89 +1108,127 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
             "windows.launch_app",
             &["feature:launch_app"],
             Duration::from_secs(app.timeout_s.max(10) as u64 + 20),
-            async {
-                let response = ctx
-                    .client
-                    .windows()
-                    .launch_app(pb::LaunchAppRequest {
-                        app: Some(pb::AppSpec {
-                            app: Some(pb::app_spec::App::Executable(app.app.clone())),
-                        }),
-                        args: app.args.clone(),
-                        wait_for_window: Some(pbjson_types::Duration {
-                            seconds: app.timeout_s.max(10) as i64,
-                            nanos: 0,
-                        }),
-                        ..Default::default()
-                    })
-                    .await;
-                let response = match response {
-                    Ok(r) => r.into_inner(),
-                    Err(status) => {
-                        return Check::new(
-                            "windows.launch_app",
-                            Status::Fail,
-                            format!("LaunchApp {}: {}", app.app, status.message()),
-                        )
-                    }
-                };
-                let mut windows = response.windows.clone();
-                if windows.is_empty() {
-                    if let Some(w) = find_window(
-                        ctx,
-                        &app.window_match,
-                        Duration::from_secs(app.timeout_s.max(10) as u64),
-                    )
-                    .await
-                    {
-                        windows.push(w);
-                    }
-                }
-                // A crash dialog carries the app's name ("Firefox Crash
-                // Reporter"): the app did not come up.
-                let crashed: Vec<String> = windows
-                    .iter()
-                    .filter(|w| is_crash_window(&w.title))
-                    .map(|w| w.title.clone())
-                    .collect();
-                let matched = windows.iter().any(|w| {
-                    !is_crash_window(&w.title)
-                        && (w.title.contains(&app.window_match)
-                            || w.app
-                                .as_ref()
-                                .is_some_and(|a| a.name.contains(&app.window_match)))
-                });
-                // Close what we opened.
-                for w in &windows {
-                    let _ = ctx
-                        .client
-                        .windows()
-                        .close_window(pb::CloseWindowRequest {
-                            window: w.r#ref.clone(),
-                            force: true,
-                        })
-                        .await;
-                }
-                let check = Check::new(
-                    "windows.launch_app",
-                    super::verdict(matched && crashed.is_empty()),
-                    format!(
-                        "{}{} (pid {}) mapped {} window(s): {:?}",
-                        limited.as_deref().unwrap_or(""),
-                        app.app,
-                        response.pid,
-                        windows.len(),
-                        windows.iter().map(|w| w.title.clone()).collect::<Vec<_>>()
-                    ),
-                );
-                if crashed.is_empty() {
-                    check
-                } else {
-                    check.fix(format!("{} crashed on start: {crashed:?}", app.app))
-                }
-            },
+            launch_app(&ctx.client, &app, limited.as_deref()),
         )
         .await;
+    }
+}
+
+/// The windows whose title contains `title` (all when empty).
+async fn list_windows(client: &SpacesdClient, title: &str) -> Result<Vec<pb::WindowInfo>, String> {
+    let request = pb::ListWindowsRequest {
+        filter: Some(pb::WindowFilter {
+            title_contains: title.into(),
+            ..Default::default()
+        }),
+    };
+    match client.windows().list_windows(request).await {
+        Ok(listed) => Ok(listed.into_inner().windows),
+        Err(status) => Err(format!("ListWindows: {}", status.message())),
+    }
+}
+
+fn window_id(window: &pb::WindowInfo) -> &str {
+    window.r#ref.as_ref().map_or("", |r| r.id.as_str())
+}
+
+/// Launches `app`, waits for its window and closes what it opened. A window
+/// that was there before is the user's (their browser may be the same app) and
+/// is neither counted nor closed. `limited` goes in front of the result.
+pub async fn launch_app(
+    client: &SpacesdClient,
+    app: &cua_spacesd_client::manifest::LaunchApp,
+    limited: Option<&str>,
+) -> Check {
+    let id = "windows.launch_app";
+    let wait = app.timeout_s.max(10);
+    let before: HashSet<String> = match list_windows(client, "").await {
+        Ok(windows) => windows.iter().map(|w| window_id(w).to_owned()).collect(),
+        Err(e) => return Check::new(id, Status::Fail, e),
+    };
+    let opened = |windows: Vec<pb::WindowInfo>| -> Vec<pb::WindowInfo> {
+        windows
+            .into_iter()
+            .filter(|w| !before.contains(window_id(w)))
+            .collect()
+    };
+    let response = client
+        .windows()
+        .launch_app(pb::LaunchAppRequest {
+            app: Some(pb::AppSpec {
+                app: Some(pb::app_spec::App::Executable(app.app.clone())),
+            }),
+            args: app.args.clone(),
+            wait_for_window: Some(pbjson_types::Duration {
+                seconds: wait as i64,
+                nanos: 0,
+            }),
+            ..Default::default()
+        })
+        .await;
+    let response = match response {
+        Ok(r) => r.into_inner(),
+        Err(status) => {
+            return Check::new(
+                id,
+                Status::Fail,
+                format!("LaunchApp {}: {}", app.app, status.message()),
+            )
+        }
+    };
+    let mut windows = opened(response.windows);
+    let deadline = Instant::now() + crate::scaled(Duration::from_secs(wait as u64));
+    while windows.is_empty() {
+        if let Ok(listed) = list_windows(client, &app.window_match).await {
+            windows = opened(listed);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if windows.is_empty() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    // A crash dialog carries the app's name ("Firefox Crash
+    // Reporter"): the app did not come up.
+    let crashed: Vec<String> = windows
+        .iter()
+        .filter(|w| is_crash_window(&w.title))
+        .map(|w| w.title.clone())
+        .collect();
+    let matched = windows.iter().any(|w| {
+        !is_crash_window(&w.title)
+            && (w.title.contains(&app.window_match)
+                || w.app
+                    .as_ref()
+                    .is_some_and(|a| a.name.contains(&app.window_match)))
+    });
+    // Close what we opened.
+    for w in &windows {
+        let _ = client
+            .windows()
+            .close_window(pb::CloseWindowRequest {
+                window: w.r#ref.clone(),
+                force: true,
+            })
+            .await;
+    }
+    let check = Check::new(
+        id,
+        super::verdict(matched && crashed.is_empty()),
+        format!(
+            "{}{} (pid {}) mapped {} new window(s): {:?}",
+            limited.unwrap_or(""),
+            app.app,
+            response.pid,
+            windows.len(),
+            windows.iter().map(|w| w.title.clone()).collect::<Vec<_>>()
+        ),
+    );
+    if crashed.is_empty() {
+        check
+    } else {
+        check.fix(format!("{} crashed on start: {crashed:?}", app.app))
     }
 }
 
@@ -1363,6 +1426,25 @@ mod tests {
         let plain: cua_spacesd_client::manifest::LaunchApp =
             serde_json::from_value(serde_json::json!({"app": "firefox"})).unwrap();
         assert!(plain.limits.is_empty() && plain.limit_for("gvisor", "x86_64").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_files_are_private_and_replace_planted_links() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let file = dir.path().join("artifacts").join("shot.png");
+        write_private(&file, b"one").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&victim, &file).unwrap();
+        write_private(&file, b"two").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

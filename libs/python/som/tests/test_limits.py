@@ -125,6 +125,61 @@ def test_a_decompression_bomb_is_not_decoded(
     assert decoded == []
 
 
+def test_an_image_that_only_opencv_reads_is_not_decoded(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # OpenCV finds the format by content, so the name of a Radiance file does not matter.
+    # Pillow does not know it and cannot check its size.
+    path = tmp_path / "screen.png"
+    header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 20 +X 20\n"
+    path.write_bytes(header + b"\x80\x80\x80\x80" * 400)
+    assert detect.cv2.imread(str(path)).shape == (20, 20, 3)
+    with pytest.raises(OSError):
+        Image.open(path)
+    decoded = []
+    monkeypatch.setattr(detect.cv2, "imread", lambda *args: decoded.append(args))
+    assert detect.check_ocr_box(path) == ([], [])
+    assert decoded == []
+
+
+def test_readers_never_load_at_the_same_time(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads = []
+    first_loads = threading.Event()
+    first_done = threading.Event()
+    overlap = threading.Event()
+
+    def load(self: object, *_args: object, **_kwargs: object) -> None:
+        loads.append(self)
+        if len(loads) == 1:
+            first_loads.set()
+            overlap.wait(1)  # stay in the load while the others start
+            first_done.set()
+        elif not first_done.is_set():
+            overlap.set()
+
+    monkeypatch.setattr(reader, "__init__", load)
+    results: list = []
+
+    def detect_text() -> None:
+        results.append(ocr_module.OCRProcessor().detect_text(IMAGE, timeout_seconds=10))
+
+    region = detect.np.zeros((30, 70, 3), dtype="uint8")
+    corners = [[0, 0], [60, 0], [60, 20], [0, 20]]
+    threads = [threading.Thread(target=detect_text) for _ in range(3)]
+    threads.append(threading.Thread(target=detect.process_text_box, args=(corners, region)))
+    threads[0].start()
+    assert first_loads.wait(10)
+    for thread in threads[1:]:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert not overlap.is_set()
+    assert len(loads) == 2  # the shared reader once, and the one of process_text_box
+    assert [found[0]["content"] for found in results] == ["Save"] * 3
+
+
 def test_a_dumped_result_keeps_the_text() -> None:
     box = BoundingBox(x1=0, y1=0, x2=1, y2=1)
     result = ParseResult(

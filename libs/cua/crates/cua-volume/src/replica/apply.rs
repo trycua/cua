@@ -603,6 +603,7 @@ impl Inner {
             ts_ms: self.wall_ms(),
             src,
             body: None,
+            overwrite: false,
         })
     }
 
@@ -696,6 +697,7 @@ impl Inner {
                     version: meta.version.clone(),
                 },
                 body: None,
+                overwrite: false,
             });
             if let Err(e) = queued {
                 tracing::warn!(error = %e, "replica: could not join another machine's volume yet");
@@ -801,6 +803,7 @@ impl Inner {
                     ts_ms: self.wall_ms(),
                     src,
                     body: None,
+                    overwrite: false,
                 })?;
             }
         }

@@ -135,8 +135,14 @@ export function Composer({
     setError(null);
     onSend(t).then(
       () => {
-        setText("");
-        setCaret(0);
+        // What was typed while it was sent is the next message: only what was sent leaves the box.
+        const now = area.current?.value ?? text;
+        const rest = now.startsWith(text) ? now.slice(text.length).trimStart() : now;
+        if (rest !== now) {
+          nextCaret.current = rest.length;
+          setText(rest);
+          setCaret(rest.length);
+        }
         setSending(false);
       },
       (e: unknown) => {

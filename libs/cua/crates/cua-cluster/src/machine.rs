@@ -11,10 +11,11 @@
 //! (`cuaj-<hash of the run>`), which owns the run's work and data
 //! directories (under `/var/lib/cua-jobs`, which other users can pass
 //! through but not list); when an attempt ends, its user's processes are
-//! killed, its files in `/tmp`, `/var/tmp` and `/dev/shm` removed and the
-//! user deleted (the run's data becomes root's again, so whoever gets that
-//! user id next cannot read it), and the work directory goes. What stays on
-//! purpose: the run's data directory (checkpoints, for its next attempt,
+//! killed, its files in `/tmp`, `/var/tmp` and `/dev/shm` removed, the
+//! run's data given back to root (so whoever gets that user id next cannot
+//! read it) and the user deleted, and the work directory goes. The same
+//! happens after a crash, from the attempt's [`run_user::RECORD`]. What stays
+//! on purpose: the run's data directory (checkpoints, for its next attempt,
 //! whose new user gets it back), and the uv and Hugging Face caches every
 //! run on the host shares (so a second run does not download the same
 //! Python packages and models again).
@@ -78,8 +79,62 @@ pub struct MachineExecutor {
     /// A user per run (Linux, as root).
     per_run_users: bool,
     /// Members running per run user: a user goes when its run's last
-    /// member here ends.
-    users: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    /// member here ends. Held while a user is ended, so a member of the same
+    /// run that starts then waits and gets a new one.
+    users: Users,
+}
+
+type Users = Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
+
+fn lock_users(
+    users: &Users,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+    users.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One running member of a run, in the count of its run's user. Dropped
+/// without [`Counted::end`] (the member's task failed) it only leaves the
+/// count: crash recovery then ends the user.
+struct Counted {
+    users: Users,
+    user: String,
+}
+
+impl Counted {
+    /// Counts a member in (blocking: waits for a user that is being ended).
+    fn new(users: Users, user: String) -> Self {
+        *lock_users(&users).entry(user.clone()).or_default() += 1;
+        Self { users, user }
+    }
+
+    /// Takes the member off; the last one's user is ended with it, and
+    /// `data`, its run's data, becomes root's again.
+    fn end(mut self, data: &std::path::Path) {
+        let user = std::mem::take(&mut self.user);
+        let mut g = lock_users(&self.users);
+        if leave(&mut g, &user) {
+            run_user::scrub(&user, Some(data));
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        if !self.user.is_empty() {
+            leave(&mut lock_users(&self.users), &self.user);
+        }
+    }
+}
+
+/// Takes one member of `user`'s run off; whether it was the last.
+fn leave(users: &mut std::collections::HashMap<String, usize>, user: &str) -> bool {
+    let left = users.get(user).map_or(0, |n| n.saturating_sub(1));
+    if left == 0 {
+        users.remove(user);
+    } else {
+        users.insert(user.to_string(), left);
+    }
+    left == 0
 }
 
 impl std::fmt::Debug for MachineExecutor {
@@ -185,7 +240,6 @@ impl MachineExecutor {
         let dirs = self.dirs.clone();
         let isolate = self.per_run_users;
         let j = job.clone();
-        let space_owned = space.to_string();
         let user = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
             dirs.prepare(&j, isolate)?;
             let work = dirs.work_dir(&j.job_id, j.attempt);
@@ -197,16 +251,15 @@ impl MachineExecutor {
             }
             let user = run_user::name(jobdir::run_of(&j));
             let data = dirs.run_data_dir(jobdir::run_of(&j));
+            // First: a host that restarts at any point after this finds whose
+            // the attempt was, and what that user owned.
+            run_user::record(
+                &dirs.attempt_dir(&j.job_id, j.attempt),
+                &user,
+                &jobdir::run_dir_name(jobdir::run_of(&j)),
+            )?;
             run_user::ensure(&user, &work)?;
             run_user::own(&user, &[&work, &data])?;
-            // A host that restarts mid-attempt finds whose it was.
-            jobdir::append(
-                &dirs
-                    .attempt_dir(&j.job_id, j.attempt)
-                    .join(run_user::RECORD),
-                format!("{user}\n").as_bytes(),
-            );
-            let _ = space_owned;
             Ok(Some(user))
         })
         .await
@@ -274,27 +327,10 @@ impl MachineExecutor {
         Ok(end)
     }
 
-    fn end_attempt(&self, job: &JobSpec) {
-        if self.per_run_users {
-            let user = run_user::name(jobdir::run_of(job));
-            let last = {
-                let mut g = self.users.lock().expect("users");
-                let n = g.entry(user.clone()).or_default();
-                *n = n.saturating_sub(1);
-                let last = *n == 0;
-                if last {
-                    g.remove(&user);
-                }
-                last
-            };
-            // Another member of the same run still runs here as this user.
-            if last {
-                run_user::scrub(&user);
-                // The user's id goes back to the pool of free ids: what it
-                // owned (the run's data) becomes root's again, so the next
-                // user that gets that id cannot read it.
-                run_user::disown(&self.dirs.run_data_dir(jobdir::run_of(job)));
-            }
+    fn end_attempt(&self, job: &JobSpec, member: Option<Counted>) {
+        // Another member of the same run may still run here as its user.
+        if let Some(member) = member {
+            member.end(&self.dirs.run_data_dir(jobdir::run_of(job)));
         }
         self.dirs.finish(job);
     }
@@ -314,14 +350,18 @@ impl MachineExecutor {
         let t0 = Instant::now();
         // Counted before anything can refuse the member: `end_attempt` takes
         // exactly this one off again, never another member's.
-        if self.per_run_users {
-            *self
-                .users
-                .lock()
-                .expect("users")
-                .entry(run_user::name(jobdir::run_of(job)))
-                .or_default() += 1;
-        }
+        let member = if self.per_run_users {
+            let (users, user) = (self.users.clone(), run_user::name(jobdir::run_of(job)));
+            match tokio::task::spawn_blocking(move || Counted::new(users, user)).await {
+                Ok(member) => Some(member),
+                Err(e) => {
+                    out.end = ExecEnd::Error(format!("the member did not start: {e}"));
+                    return out;
+                }
+            }
+        } else {
+            None
+        };
         out.end = match self.run_inner(job, space, &cancel, &mut out, extras).await {
             Ok(end) => end,
             Err(e) => {
@@ -342,7 +382,7 @@ impl MachineExecutor {
         let t2 = Instant::now();
         let me = self.clone();
         let j = job.clone();
-        let _ = tokio::task::spawn_blocking(move || me.end_attempt(&j)).await;
+        let _ = tokio::task::spawn_blocking(move || me.end_attempt(&j, member)).await;
         out.delete_ms = t2.elapsed().as_millis() as u32;
         out
     }
@@ -371,11 +411,18 @@ impl JobExecutor for MachineExecutor {
                 )
                 .await;
         }
-        if let Ok(user) = std::fs::read_to_string(attempt.join(run_user::RECORD)) {
-            let user = user.trim().to_string();
-            if run_user::is_one(&user) {
-                let _ = tokio::task::spawn_blocking(move || run_user::scrub(&user)).await;
-            }
+        if let Some((user, data)) = run_user::recorded(&attempt) {
+            let data = data.map(|name| self.dirs.data_root().join(name));
+            let users = self.users.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let g = lock_users(&users);
+                // Members of the run that run here now keep their user; the
+                // last of them ends it.
+                if !g.contains_key(&user) {
+                    run_user::scrub(&user, data.as_deref());
+                }
+            })
+            .await;
         }
         let _ = crate::beneath::open_tree(&attempt.join(jobdir::WORK));
         let _ = std::fs::remove_dir_all(attempt.join(jobdir::WORK));
@@ -412,7 +459,8 @@ pub mod run_user {
 
     /// Every run user's name starts with this.
     pub const PREFIX: &str = "cuaj-";
-    /// The file in an attempt directory naming its run user.
+    /// The file in an attempt directory naming its run user and, on a second
+    /// line, the directory of its run's data.
     pub const RECORD: &str = ".cua-user";
 
     /// The user of `run`: `cuaj-` and 12 hex digits of its hash (system
@@ -429,6 +477,33 @@ pub mod run_user {
         user.strip_prefix(PREFIX).is_some_and(|hash| {
             hash.len() == 12 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
+    }
+
+    /// Records in `attempt` that it runs as `user`, whose run's data is the
+    /// directory `data` (a name).
+    pub fn record(attempt: &Path, user: &str, data: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        let at = attempt.join(RECORD);
+        crate::jobdir::private_file()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&at)
+            .and_then(|mut f| f.write_all(format!("{user}\n{data}\n").as_bytes()))
+            .map_err(|e| format!("{}: {e}", at.display()))
+    }
+
+    /// The run user [`record`]ed in `attempt` and the name of its run's data
+    /// directory (`None` in a record of an earlier version).
+    pub fn recorded(attempt: &Path) -> Option<(String, Option<String>)> {
+        let text = std::fs::read_to_string(attempt.join(RECORD)).ok()?;
+        let mut lines = text.lines().map(str::trim);
+        let user = lines.next().filter(|u| is_one(u))?.to_string();
+        let data = lines
+            .next()
+            .filter(|d| !d.is_empty() && !d.contains(['/', '\\']) && crate::beneath::is_inside(d))
+            .map(str::to_string);
+        Some((user, data))
     }
 
     fn run(program: &str, args: &[&str]) -> Result<(), String> {
@@ -452,7 +527,7 @@ pub mod run_user {
     /// side by side; two `useradd`s of one name at once leave the name, its
     /// group and the ids out of step (the run's directories end up owned by
     /// an id its member does not run as).
-    static ACCOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ACCOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn exists(user: &str) -> bool {
         Command::new("id")
@@ -496,9 +571,8 @@ pub mod run_user {
         Ok(())
     }
 
-    /// Gives `dir` (a run's data) back to root, owner-only, once its run's
-    /// user is gone.
-    pub fn disown(dir: &Path) {
+    /// Gives `dir` (a run's data) back to root, owner-only.
+    fn disown(dir: &Path) {
         if dir.is_dir() {
             let d = dir.display().to_string();
             let _ = run("chown", &["-Rh", "0:0", &d]);
@@ -507,18 +581,28 @@ pub mod run_user {
     }
 
     /// Ends `user`: its processes, its files in the shared temporary
-    /// directories, the user itself.
-    pub fn scrub(user: &str) {
+    /// directories, its hold on `data` (its run's data), the user itself.
+    /// In that order: once the user is gone its id is free, and the next user
+    /// that gets it must own nothing of this one's.
+    pub fn scrub(user: &str, data: Option<&Path>) {
         let _one_at_a_time = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_one(user) || !exists(user) {
+        if !is_one(user) {
             return;
         }
-        let _ = run("pkill", &["-KILL", "-u", user]);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        for tmp in ["/tmp", "/var/tmp", "/dev/shm"] {
-            let _ = run("find", &[tmp, "-xdev", "-user", user, "-delete"]);
+        let there = exists(user);
+        if there {
+            let _ = run("pkill", &["-KILL", "-u", user]);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for tmp in ["/tmp", "/var/tmp", "/dev/shm"] {
+                let _ = run("find", &[tmp, "-xdev", "-user", user, "-delete"]);
+            }
         }
-        let _ = run("userdel", &[user]);
+        if let Some(data) = data {
+            disown(data);
+        }
+        if there {
+            let _ = run("userdel", &[user]);
+        }
     }
 
     #[cfg(test)]
@@ -572,5 +656,88 @@ mod tests {
             .await;
         assert!(matches!(out.end, ExecEnd::Error(_)), "{:?}", out.end);
         assert_eq!(exec.users.lock().unwrap().get(&user), Some(&1));
+    }
+
+    /// A crash mid-attempt leaves the run's data with a user whose id is then
+    /// free: recovery takes the data back, as an attempt's own end does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovery_takes_the_runs_data_back_from_its_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let mut exec = MachineExecutor::new(home.path(), || Err("no spacesd".into()));
+        exec.dirs = JobDirs::new(home.path());
+        exec.per_run_users = true;
+        let job = JobSpec {
+            job_id: "j-3".into(),
+            attempt: 1,
+            run_id: "run-3".into(),
+            argv: vec!["true".into()],
+            ..Default::default()
+        };
+        // It gets as far as the host lets it: no spacesd runs.
+        let space = crate::model::space_name(&job.job_id, job.attempt);
+        let _ = exec
+            .run_with(&job, &space, CancellationToken::new(), None)
+            .await;
+        let data = exec.dirs.run_data_dir("run-3");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();
+        exec.remove_space(&space).await;
+        let mode = std::fs::metadata(&data).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    }
+
+    /// While a run's user is being ended no member of that run starts: it
+    /// would run as a user that is about to be killed and deleted.
+    #[test]
+    fn no_member_joins_a_run_whose_user_is_being_ended() {
+        let home = tempfile::tempdir().unwrap();
+        let mut exec = MachineExecutor::new(home.path(), || Err("no spacesd".into()));
+        exec.dirs = JobDirs::new(home.path());
+        exec.per_run_users = true;
+        let job = JobSpec {
+            job_id: "j-4".into(),
+            attempt: 1,
+            run_id: "run-4".into(),
+            ..Default::default()
+        };
+        let user = run_user::name("run-4");
+        let member = Counted::new(exec.users.clone(), user.clone());
+        // Ending the user waits here.
+        let accounts = run_user::ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let me = exec.clone();
+        let ending = std::thread::spawn(move || me.end_attempt(&job, Some(member)));
+        let joinable = || match exec.users.try_lock() {
+            Ok(g) => !g.contains_key(&user),
+            Err(_) => false,
+        };
+        // Long enough for the end to have reached the user.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!joinable(), "a member could join while the user is ended");
+        drop(accounts);
+        ending.join().unwrap();
+        assert!(joinable());
+    }
+
+    #[test]
+    fn a_record_names_the_user_and_only_a_data_directory_of_the_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = run_user::name("r");
+        run_user::record(dir.path(), &user, "r-0123").unwrap();
+        assert_eq!(
+            run_user::recorded(dir.path()),
+            Some((user.clone(), Some("r-0123".into())))
+        );
+        // One an earlier version wrote, and names that lead elsewhere.
+        for data in ["", "..", "../x", "/etc"] {
+            std::fs::write(
+                dir.path().join(run_user::RECORD),
+                format!("{user}\n{data}\n"),
+            )
+            .unwrap();
+            assert_eq!(run_user::recorded(dir.path()), Some((user.clone(), None)));
+        }
+        std::fs::write(dir.path().join(run_user::RECORD), "root\nr\n").unwrap();
+        assert_eq!(run_user::recorded(dir.path()), None);
     }
 }

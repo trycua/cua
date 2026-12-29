@@ -4,6 +4,7 @@
 //! - [`capability`]: the per-Space spawn capability this host mints.
 //! - [`home`]: what an agent home (a Space made on the first ask-first request and reused)
 //!   may reach beyond its own tree, and what the person must approve.
+//! - [`image`]: what a Space may start a child or a pool job from.
 //! - [`tree`]: who is whose child; every answer stays inside the caller's
 //!   subtree.
 //! - [`api`]: `SpaceService` and `DaemonService` answered for one Space's
@@ -20,6 +21,7 @@ pub mod bridge;
 pub mod budget;
 pub mod capability;
 pub mod home;
+mod image;
 pub mod reaper;
 pub mod runs;
 #[cfg(test)]

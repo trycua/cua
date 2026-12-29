@@ -16,11 +16,12 @@ import stat
 import subprocess
 import tarfile
 import threading
-import urllib.request
 import zipfile
 from pathlib import Path
 
 import pytest
+from cua_sandbox._atomic import publish_dir
+from cua_sandbox.builder import windows_unattend
 from cua_sandbox.runtime import android_emulator as android
 from cua_sandbox.runtime._twa_manifest import BUBBLEWRAP_VERSION
 
@@ -63,7 +64,7 @@ def host(tmp_path, monkeypatch):
         host.commands.append([str(arg) for arg in argv])
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    monkeypatch.setattr(windows_unattend, "_retrieve", retrieve)
     monkeypatch.setattr(android, "_sdk_path", lambda: host.sdk)
     monkeypatch.setattr(android, "_java_env", dict)
     monkeypatch.setattr(android._plat, "system", lambda: "Linux")
@@ -195,13 +196,13 @@ def test_a_directory_another_process_finished_is_kept(tmp_path):
     for directory, text in ((staged, "mine"), (dest, "theirs")):
         directory.mkdir()
         (directory / "marker").write_text(text)
-    android._publish_dir(staged, dest, Path("marker"))
+    publish_dir(staged, dest, Path("marker"))
     assert (dest / "marker").read_text() == "theirs"
 
 
 def test_a_failed_publish_is_an_error(tmp_path):
     with pytest.raises(FileNotFoundError):
-        android._publish_dir(tmp_path / "missing", tmp_path / "dest", Path("marker"))
+        publish_dir(tmp_path / "missing", tmp_path / "dest", Path("marker"))
 
 
 # -- bubblewrap ----------------------------------------------------------------

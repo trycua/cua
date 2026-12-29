@@ -191,6 +191,21 @@ struct MacDiskResizerGuardTests {
     }
   }
 
+  @Test("a suspended VM's disk is not resized, nor reported as resizable", arguments: [false, true])
+  func savedStateBlocksResize(dryRun: Bool) throws {
+    let (vmDir, resizer, diskURL) = try ResizerFixtures.makeVMDir(
+      oldDiskSize: oldSize, grower: NoopGrower())
+    defer { ResizerFixtures.remove(vmDir) }
+    let original = try Data(contentsOf: diskURL)
+    try Data("state".utf8).write(to: vmDir.statePath.url)
+    #expect(throws: DiskResizeError.self) {
+      try resizer.resize(to: 96 * 1024 * 1024, options: DiskResizeOptions(dryRun: dryRun))
+    }
+    #expect(try Data(contentsOf: diskURL) == original)
+    #expect(vmDir.hasSavedState())
+    #expect(!vmDir.hasResizeMarker())
+  }
+
   @Test("a shared VM-operation guard blocks resize")
   func sharedGuardBlocksResize() throws {
     let (vmDir, resizer, _) = try ResizerFixtures.makeVMDir(

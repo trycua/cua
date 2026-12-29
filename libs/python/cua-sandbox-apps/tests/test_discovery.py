@@ -189,6 +189,52 @@ def test_unusable_answers_do_not_stop_the_fetch(fetch):
     assert fetch({"records.jsonl": "\n".join(lines)}) == ["App"]
 
 
+@pytest.mark.parametrize("status", ["Failed", "Stopped", "Expired"])
+def test_a_job_without_results_is_an_error(fetch, status):
+    with pytest.raises(RuntimeError, match=status):
+        fetch({}, ["InProgress", status])
+
+
+def test_the_fetch_command_fails_with_its_job(monkeypatch, tmp_path):
+    boto3 = pytest.importorskip("boto3")
+    from click.testing import CliRunner
+    from cua_sandbox_apps.cli import cli
+
+    job = {"status": "InProgress"}
+    client = SimpleNamespace(get_model_invocation_job=lambda jobIdentifier: job)
+    monkeypatch.setattr(boto3, "client", lambda name, **kwargs: client)
+    args = ["--job-arn", "arn", "--no-poll", "--output", str(tmp_path / "out.jsonl")]
+    result = CliRunner().invoke(cli, ["discover", "batch-fetch", *args])
+    assert result.exit_code == 1 and "not finished yet" in result.output
+    assert "Done" not in result.output
+
+
+def test_each_app_is_submitted_once_with_its_best_search(monkeypatch, tmp_path):
+    boto3 = pytest.importorskip("boto3")
+    sent = []
+    client = SimpleNamespace(
+        put_object=lambda Bucket, Key, Body: sent.extend(Body.decode().splitlines()),
+        create_model_invocation_job=lambda **kwargs: {"jobArn": "arn"},
+    )
+    monkeypatch.setattr(boto3, "client", lambda name, **kwargs: client)
+    found = {"q": [{"title": "the evidence", "body": "", "href": ""}]}
+    # A search without results is repeated, and an interrupted one leaves half a line.
+    entries = [
+        {"name": "App", "_search_results": {"q": []}},
+        {"name": "app ", "_search_results": found},
+        {"name": None},
+        {"name": "Done", "_search_results": found},
+    ]
+    searches, enriched = tmp_path / "searches.jsonl", tmp_path / "enriched.jsonl"
+    lines = [json.dumps(entry) for entry in entries]
+    searches.write_text("\n".join([*lines, '{"name": "Ha']), encoding="utf-8")
+    enriched.write_text('{"name": null}\n{"name": "Done"}\n', encoding="utf-8")
+
+    batch_enrich.submit_batch(searches, s3_bucket="bucket", enriched_path=enriched)
+    [record] = sent
+    assert "the evidence" in record
+
+
 # -- verify --------------------------------------------------------------------
 
 

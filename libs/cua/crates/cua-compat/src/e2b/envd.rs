@@ -151,7 +151,7 @@ fn event_json(ev: pb::ProcessEvent) -> Option<Value> {
 /// `deadline_exceeded` (the process keeps running, as with envd).
 fn with_deadline(s: Rpc, timeout: Option<Duration>) -> Rpc {
     let Some(t) = timeout else { return s };
-    let deadline = Instant::now() + t;
+    let deadline = Instant::from_std(crate::state::instant_in(t));
     Box::pin(futures_util::stream::unfold(
         (s, false),
         move |(mut s, done)| async move {

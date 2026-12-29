@@ -134,6 +134,48 @@ is_our_wrapper() {
   [ -f "$LOCAL_BIN" ] && [ ! -L "$LOCAL_BIN" ] && grep -qF "$WRAPPER_MARKER" "$LOCAL_BIN" 2>/dev/null
 }
 
+# The VMs in the storage folder $1 that some process still uses. Lume keeps a
+# VM's lock file open while it runs, and macOS keeps its disk open, so this also
+# finds VMs that `lume ls` would miss.
+vms_in_use() {
+  local dir file
+  for dir in "$1"/*/; do
+    for file in .run.lock config.json disk.img; do
+      if [ -f "$dir$file" ] && [ -n "$(/usr/sbin/lsof -t -- "$dir$file" 2>/dev/null)" ]; then
+        basename "$dir"
+        break
+      fi
+    done
+  done
+}
+
+# stop_vms LUME STORAGE: stops the VMs in STORAGE with the command LUME, if there
+# is one. Fails when one still runs: deleting its files would destroy the disk
+# under it.
+stop_vms() {
+  local vm left tries=0
+  if [ ! -x /usr/sbin/lsof ]; then
+    echo "${RED}Error: /usr/sbin/lsof is missing, so running VMs cannot be found.${NORMAL}" >&2
+    return 1
+  fi
+  left="$(vms_in_use "$2")"
+  if [ -n "$left" ] && [ -n "$1" ] && [ -x "$1" ]; then
+    while IFS= read -r vm; do
+      echo "  Stopping VM $vm..."
+      "$1" stop "$vm" --storage "$2" </dev/null || true
+    done <<< "$left"
+  fi
+  # A VM that was just stopped takes a moment to close its files.
+  while left="$(vms_in_use "$2")"; [ -n "$left" ] && [ "$tries" -lt 10 ]; do
+    tries=$((tries + 1))
+    sleep 1
+  done
+  [ -z "$left" ] && return 0
+  echo "${RED}Error: still running in $2: $(echo "$left" | tr '\n' ' ')${NORMAL}" >&2
+  echo "Its VMs and the command were kept. Stop the VMs, then run this again." >&2
+  return 1
+}
+
 echo "${BOLD}${BLUE}Lume Local Uninstaller${NORMAL}"
 echo ""
 echo "This removes lume-local: the command, its files, its LaunchAgent ($SERVICE_NAME) and logs."
@@ -176,11 +218,10 @@ fi
 
 # VMs started outside the daemon are still running; stop them before their
 # files go.
-if [ "$DELETE_HOME" = true ] && is_our_wrapper; then
-  echo "  Attempting to stop running lume-local VMs..."
-  "$LOCAL_BIN" ls 2>/dev/null | grep -E "running|starting" | awk '{print $1}' | while read -r vm; do
-    "$LOCAL_BIN" stop "$vm" 2>/dev/null || true
-  done
+if [ "$DELETE_HOME" = true ]; then
+  STOP_BIN=""
+  if is_our_wrapper; then STOP_BIN="$LOCAL_BIN"; fi
+  stop_vms "$STOP_BIN" "$LUME_LOCAL_HOME" || exit 1
 fi
 
 echo ""

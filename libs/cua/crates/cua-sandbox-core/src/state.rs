@@ -687,8 +687,9 @@ impl StateStore {
         Ok(Some(id))
     }
 
-    /// Changes the state of sandbox `name`, if there is one.
-    fn modify(
+    /// Changes the state of sandbox `name`, if there is one, as it is now:
+    /// what another writer just changed or removed stays so.
+    pub(crate) fn modify(
         &self,
         name: &str,
         change: impl FnOnce(&mut SandboxState) -> Result<()>,

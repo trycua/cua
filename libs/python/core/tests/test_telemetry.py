@@ -388,3 +388,120 @@ class TestPostHogTelemetryClient:
         from cua_core.telemetry.posthog import PostHogTelemetryClient
 
         assert PostHogTelemetryClient.get_client() is PostHogTelemetryClient.get_client()
+
+    def test_record_event_does_not_wait_for_the_network(self, clean_env, mock_posthog_client):
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        _, instance = mock_posthog_client
+        client = PostHogTelemetryClient()
+        client.record_event("evt")
+
+        instance.capture.assert_called_once()
+        instance.flush.assert_not_called()
+
+
+class TestOtelExport:
+    """What the exporters really send, received by a local HTTP server."""
+
+    @pytest.fixture
+    def collector(self, clean_env, monkeypatch):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        pytest.importorskip("opentelemetry.exporter.otlp.proto.http")
+        from cua_core.telemetry import otel
+
+        requests: list = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                requests.append((self.path, headers, body))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        monkeypatch.setenv("CUA_OTEL_ENDPOINT", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setattr(otel.atexit, "register", MagicMock())
+        for name in ("_initialized", "_init_failed"):
+            monkeypatch.setattr(otel, name, False)
+        for name in ("_meter", "_tracer", "_meter_provider", "_tracer_provider"):
+            monkeypatch.setattr(otel, name, None)
+        yield requests
+        server.shutdown()
+        server.server_close()
+
+    def test_the_applications_credentials_are_not_sent(self, collector, monkeypatch):
+        from cua_core.telemetry import otel
+
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-vendor-key=host-secret")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=host-secret")
+        monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "customer=host-secret")
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "host-secret")
+
+        with otel.create_span("op"):
+            otel.record_operation("op", 0.1)
+        otel._shutdown_otel()
+
+        assert {path for path, _, _ in collector} == {"/v1/metrics", "/v1/traces"}
+        for _, headers, body in collector:
+            assert headers["content-type"] == "application/x-protobuf"
+            assert "authorization" not in headers and "x-vendor-key" not in headers
+            assert "host-secret" not in str(headers)
+            assert b"host-secret" not in body
+            assert b"cua-sdk" in body
+
+    def test_a_failed_span_has_no_exception_text(self, collector):
+        from cua_core.telemetry import otel
+
+        with pytest.raises(ValueError, match="typed-secret"):
+            with otel.create_span("op"):
+                raise ValueError("typed-secret")
+        otel._shutdown_otel()
+
+        (trace,) = [body for path, _, body in collector if path == "/v1/traces"]
+        assert b"typed-secret" not in trace
+        assert b"Traceback" not in trace
+
+
+class TestPostHogQueue:
+    """Events recorded while there is no client yet."""
+
+    def test_the_queue_is_bounded(self, clean_env, mock_posthog_client):
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        factory, _ = mock_posthog_client
+        factory.side_effect = RuntimeError("no client")
+        client = PostHogTelemetryClient()
+        for index in range(5000):
+            client.record_event("e", {"index": index})
+        assert len(client.queued_events) <= 1000
+        assert client.queued_events[-1]["properties"]["index"] == 4999
+
+    def test_a_failed_replay_sends_no_event_twice(self, clean_env, mock_posthog_client):
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        factory, instance = mock_posthog_client
+        factory.side_effect = RuntimeError("no client")
+        client = PostHogTelemetryClient()
+        client.record_event("first")
+        client.record_event("second")
+
+        factory.reset_mock(side_effect=True)
+        sent = []
+
+        def capture(event, **_):
+            if event == "second":
+                raise RuntimeError("bad event")
+            sent.append(event)
+
+        instance.capture.side_effect = capture
+        client.record_event("third")
+        client.record_event("fourth")
+        assert sent == ["first", "third", "fourth"]
+        assert factory.call_count == 1

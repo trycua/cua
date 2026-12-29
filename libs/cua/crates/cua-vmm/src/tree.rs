@@ -200,17 +200,30 @@ fn with_book_at<T>(path: &Path, f: impl FnOnce(&mut Book) -> Result<T>) -> Resul
         .open(path.with_extension("lock"))?;
     lock.lock()
         .map_err(|e| VmmError::other(format!("lock {}: {e}", path.display())))?;
-    let mut book: Book = std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    // Only a missing book is a new one. Taking one that can't be read for
+    // empty would erase every member and give running VMs' addresses, and
+    // with them their ingress sockets, to others.
+    let mut book: Book = match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+            VmmError::other(format!(
+                "the VM tree address book {} is damaged ({e}); stop this computer's VMs, then \
+                 move the file away to start a new one",
+                path.display()
+            ))
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Book::default(),
+        Err(e) => {
+            return Err(VmmError::other(format!(
+                "read the VM tree address book {}: {e}",
+                path.display()
+            )));
+        }
+    };
     // A deleted VM's directory is gone: so is its address.
     book.entries
         .retain(|_, e| e.dir.as_ref().is_none_or(|d| d.exists()));
     let out = f(&mut book)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&book)?)?;
-    std::fs::rename(&tmp, path)?;
+    host::write_private(path, &serde_json::to_vec_pretty(&book)?)?;
     Ok(out)
 }
 
@@ -803,33 +816,49 @@ pub fn sock_path(addr: Ipv4Addr) -> PathBuf {
 
 #[cfg(unix)]
 fn private_dir() -> PathBuf {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
-    let ours = |p: &Path| {
-        std::fs::symlink_metadata(p)
-            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.permissions().mode() & 0o077 == 0)
-    };
-    let make = |p: &Path| {
-        let _ = std::fs::create_dir(p);
-        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
-    };
-    let private = std::env::temp_dir().join(format!("cua-tree-{uid}"));
-    if !private.exists() {
-        make(&private);
-    }
-    if ours(&private) {
+    let tmp = std::env::temp_dir();
+    let private = tmp.join(format!("cua-tree-{uid}"));
+    let _ = make_private(&private);
+    if is_private(&private, uid) {
         return private;
     }
-    // Stable for this process, so a VM's address keeps one socket path.
-    static FALLBACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    FALLBACK
-        .get_or_init(|| {
-            let p = std::env::temp_dir().join(format!("cua-tree-{uid}-{}", std::process::id()));
-            make(&p);
-            p
-        })
-        .clone()
+    // Kept for this process, so a VM's address keeps one socket path.
+    static FALLBACK: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut kept = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = kept.as_ref().filter(|p| is_private(p, uid)) {
+        return p.clone();
+    }
+    *kept = fresh_dir(&tmp, uid);
+    // Without one, nothing can listen or connect: no path below a device
+    // ever exists.
+    kept.clone()
+        .unwrap_or_else(|| PathBuf::from("/dev/null/cua-tree"))
+}
+
+/// Makes folder `p` for this user only. One that exists (a symlink too) is an
+/// error and stays as it is.
+#[cfg(unix)]
+fn make_private(p: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new().mode(0o700).create(p)
+}
+
+/// Whether `p` is a folder of user `uid` that no one else can enter.
+#[cfg(unix)]
+fn is_private(p: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    std::fs::symlink_metadata(p)
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.permissions().mode() & 0o077 == 0)
+}
+
+/// A new private folder in `tmp` whose name no one could have taken before.
+#[cfg(unix)]
+fn fresh_dir(tmp: &Path, uid: u32) -> Option<PathBuf> {
+    let p = tmp.join(format!("cua-tree-{uid}-{}", host::random_hex(6).ok()?));
+    make_private(&p).ok()?;
+    Some(p)
 }
 
 #[cfg(not(unix))]
@@ -1041,6 +1070,68 @@ mod tests {
         let again = with_book_at(&p, |b| Ok(entry(b, "microvm:a", None)?.addr)).unwrap();
         assert_eq!(again, a);
         assert!(Net::parse(RANGE).unwrap().contains(a.into()));
+    }
+
+    /// A book that can't be read is not an empty one: its members would lose
+    /// their addresses to the next VMs.
+    #[test]
+    fn a_damaged_or_unreadable_book_is_kept_and_reported() {
+        let t = tempfile::tempdir().unwrap();
+        let p = book(t.path());
+        let add = |k: &str| with_book_at(&p, |b| Ok(entry(b, k, None)?.addr));
+        add("microvm:a").unwrap();
+        let whole = std::fs::read(&p).unwrap();
+        let cut = &whole[..whole.len() / 2];
+        std::fs::write(&p, cut).unwrap();
+        let e = add("microvm:b").expect_err("a damaged book").to_string();
+        assert!(e.contains("members.json"), "{e}");
+        assert_eq!(std::fs::read(&p).unwrap(), cut, "left as it was");
+
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions. Root reads any file.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |m| std::fs::Permissions::from_mode(m);
+            std::fs::write(&p, &whole).unwrap();
+            std::fs::set_permissions(&p, mode(0o000)).unwrap();
+            let e = add("microvm:b");
+            std::fs::set_permissions(&p, mode(0o600)).unwrap();
+            assert!(e.is_err(), "an unreadable book");
+            assert_eq!(std::fs::read(&p).unwrap(), whole, "left as it was");
+        }
+        // Whole again: the next VM gets an address of its own.
+        std::fs::write(&p, &whole).unwrap();
+        assert_eq!(add("microvm:b").unwrap(), Ipv4Addr::new(198, 19, 0, 2));
+    }
+
+    /// Another user of a shared `/tmp` can make any folder there first, under
+    /// a name it can guess: such a folder never holds this user's sockets.
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_socket_folder_is_never_one_that_was_there() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = tempfile::tempdir().unwrap();
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let theirs = t.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guessed = t
+            .path()
+            .join(format!("cua-tree-{uid}-{}", std::process::id()));
+        std::os::unix::fs::symlink(&theirs, &guessed).unwrap();
+
+        let got = fresh_dir(t.path(), uid).unwrap();
+        assert_ne!(got, guessed);
+        assert!(is_private(&got, uid), "{}", got.display());
+        assert_ne!(fresh_dir(t.path(), uid).unwrap(), got);
+        // What was there is as it was, and is refused.
+        let mode = std::fs::metadata(&theirs).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert!(make_private(&guessed).is_err());
+        assert!(!is_private(&guessed, uid));
+        // No folder to be had: none is claimed.
+        assert_eq!(fresh_dir(&t.path().join("missing"), uid), None);
     }
 
     #[test]

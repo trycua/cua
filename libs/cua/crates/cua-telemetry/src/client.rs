@@ -7,7 +7,7 @@
 use rand::Rng;
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -88,6 +88,9 @@ pub enum NoticeMode {
 struct Queue {
     events: VecDeque<Value>,
     in_flight: bool,
+    /// The events being sent, oldest first, until each is settled (delivered,
+    /// refused or spooled). An exiting process spools them.
+    sending: VecDeque<Value>,
     flush_requested: bool,
     spool_loaded: bool,
 }
@@ -210,6 +213,7 @@ impl Builder {
                 queue: Mutex::new(Queue {
                     events: VecDeque::new(),
                     in_flight: false,
+                    sending: VecDeque::new(),
                     flush_requested: false,
                     spool_loaded: false,
                 }),
@@ -426,7 +430,9 @@ impl Telemetry {
     /// The server offered `account_id` for the signed-in account (the
     /// `analytics_id` of `GET /v1/me`), or none: not signed in, or linking
     /// is off on the server. None (or anything that is not an account id)
-    /// unlinks. Nothing is written while usage data is off.
+    /// unlinks, and when something was linked starts over with a new install
+    /// id: the old one is part of the account's person. Nothing is written
+    /// while usage data is off.
     pub fn offer_account(&self, account_id: Option<&str>) -> LinkState {
         let Some(dir) = self.state_dir() else {
             return LinkState::NotOffered;
@@ -435,8 +441,8 @@ impl Telemetry {
             .map(str::trim)
             .filter(|id| link::valid_account_id(id));
         let Some(id) = id else {
-            let _ = fsutil::remove(&dir.join(link::ACCOUNT_FILE));
-            let _ = fsutil::remove(&dir.join(link::LINKED_FILE));
+            // The time of the last check stays: the server just answered.
+            let _ = self.unlink(&dir);
             return self.link_state();
         };
         if !self.is_enabled() {
@@ -461,14 +467,21 @@ impl Telemetry {
         let Some(dir) = self.state_dir() else {
             return Ok(());
         };
+        self.unlink(&dir)?;
+        fsutil::remove(&dir.join(link::CHECKED_FILE))?;
+        Ok(())
+    }
+
+    /// Removes the account, and the install id when it was linked to it.
+    fn unlink(&self, dir: &Path) -> std::io::Result<()> {
         let was_linked = dir.join(link::LINKED_FILE).exists();
         fsutil::remove(&dir.join(link::ACCOUNT_FILE))?;
-        fsutil::remove(&dir.join(link::LINKED_FILE))?;
-        fsutil::remove(&dir.join(link::CHECKED_FILE))?;
         if was_linked {
+            // The mark goes last: a failed reset is tried again.
             *lock(&self.inner.identity) = None;
-            identity::reset(&dir)?;
+            identity::reset(dir)?;
         }
+        fsutil::remove(&dir.join(link::LINKED_FILE))?;
         Ok(())
     }
 
@@ -602,10 +615,15 @@ impl Telemetry {
 
     pub(crate) fn identity(&self) -> Identity {
         let mut g = lock(&self.inner.identity);
-        if let Some(i) = g.as_ref() {
+        let dir = self.state_dir();
+        // Another process may have started over with a new install id (a
+        // sign-out, `reset-id`): this one must not go on with the old one.
+        if let Some(i) = g.as_ref()
+            && (!i.persisted || dir.as_deref().and_then(Identity::peek).as_ref() == Some(&i.id))
+        {
             return i.clone();
         }
-        let i = match self.state_dir() {
+        let i = match dir {
             Some(d) => Identity::load_or_create(&d),
             None => Identity::ephemeral(),
         };
@@ -1090,6 +1108,7 @@ impl Telemetry {
             let n = q.events.len().min(BATCH_SIZE);
             let batch: Vec<Value> = q.events.drain(..n).collect();
             q.in_flight = true;
+            q.sending = batch.iter().cloned().collect();
             (batch, load_spool)
         };
         let mut batch = batch;
@@ -1113,17 +1132,27 @@ impl Telemetry {
             match self.inner.sink.send(&body) {
                 Ok(()) => {
                     delivered += chunk.len();
+                    if !self.settle(chunk) {
+                        self.unspool(chunk);
+                    }
                     for e in chunk {
                         self.log_last(e, "sent");
                     }
                 }
                 Err(SendError::Forbidden) => {
+                    if !self.settle(chunk) {
+                        self.unspool(chunk);
+                    }
                     for e in chunk {
                         self.log_last(e, "refused");
                     }
                 }
                 Err(SendError::Failed(_)) => {
-                    if self.spool(chunk) {
+                    // `shutdown` may have spooled them already.
+                    let files = lock(&self.inner.files);
+                    let spooled = self.settle(chunk) && self.spool_locked(chunk, &files);
+                    drop(files);
+                    if spooled {
                         for e in chunk {
                             self.log_last(e, "spooled");
                         }
@@ -1131,7 +1160,11 @@ impl Telemetry {
                 }
             }
         }
-        lock(&self.inner.queue).in_flight = false;
+        {
+            let mut q = lock(&self.inner.queue);
+            q.in_flight = false;
+            q.sending.clear();
+        }
         self.inner.cond.notify_all();
         delivered
     }
@@ -1172,13 +1205,33 @@ impl Telemetry {
         }
     }
 
+    /// Takes `chunk` off the events being sent. False when `shutdown` took
+    /// them first: they are in the spool.
+    fn settle(&self, chunk: &[Value]) -> bool {
+        let mut q = lock(&self.inner.queue);
+        let before = q.sending.len();
+        q.sending
+            .retain(|e| !chunk.iter().any(|c| c["uuid"] == e["uuid"]));
+        q.sending.len() < before
+    }
+
     /// Process exit: flushes for at most `budget`, then moves anything
-    /// still queued to the offline spool so it is sent by a later process.
-    /// Never waits longer than `budget`.
+    /// still queued or on its way to the offline spool so it is sent by a
+    /// later process. Never waits longer than `budget`.
     pub fn shutdown(&self, budget: Duration) {
         self.flush(budget);
-        let rest: Vec<Value> = lock(&self.inner.queue).events.drain(..).collect();
-        if !rest.is_empty() && self.spool(&rest) {
+        let files = lock(&self.inner.files);
+        let rest: Vec<Value> = {
+            let mut q = lock(&self.inner.queue);
+            let mut rest: Vec<Value> = q.sending.drain(..).collect();
+            rest.extend(q.events.drain(..));
+            rest
+        };
+        // Taken and spooled under one lock, so a send that ends meanwhile
+        // finds its events in the spool ([`Self::unspool`]).
+        let kept = !rest.is_empty() && self.spool_locked(&rest, &files);
+        drop(files);
+        if kept {
             for e in &rest {
                 self.log_last(e, "spooled");
             }
@@ -1199,12 +1252,13 @@ impl Telemetry {
 
     /// Keeps `events` for a later process. Returns false, keeping nothing,
     /// when telemetry is off by now: off means nothing is kept for later.
-    fn spool(&self, events: &[Value]) -> bool {
+    /// The caller holds the files lock, and took `events` off the queue under
+    /// it, so another thread finds them in one place or the other.
+    fn spool_locked(&self, events: &[Value], _files: &std::sync::MutexGuard<'_, ()>) -> bool {
         let Some(dir) = self.state_dir() else {
             return false;
         };
         let path = dir.join(SPOOL_FILE);
-        let _files = lock(&self.inner.files);
         // Under the lock: turning telemetry off deletes the spool under it.
         if !self.is_enabled_now() {
             return false;
@@ -1220,22 +1274,50 @@ impl Telemetry {
         fsutil::write_atomic(&path, (lines.join("\n") + "\n").as_bytes()).is_ok()
     }
 
+    /// Takes `events` (delivered or refused after `shutdown` spooled them)
+    /// out of the spool again.
+    fn unspool(&self, events: &[Value]) {
+        let Some(dir) = self.state_dir() else { return };
+        let path = dir.join(SPOOL_FILE);
+        let _files = lock(&self.inner.files);
+        let Ok(text) = fsutil::read_text_capped(&path, MAX_FILE_BYTES) else {
+            return;
+        };
+        let sent: std::collections::HashSet<&str> =
+            events.iter().filter_map(|e| e["uuid"].as_str()).collect();
+        let left: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                serde_json::from_str::<Value>(l)
+                    .ok()
+                    .and_then(|v| v["uuid"].as_str().map(|u| !sent.contains(u)))
+                    .unwrap_or(true)
+            })
+            .collect();
+        let _ = if left.is_empty() {
+            fsutil::remove(&path)
+        } else {
+            fsutil::write_atomic(&path, (left.join("\n") + "\n").as_bytes())
+        };
+    }
+
+    /// Moves the spool's events to the ones being sent and returns them.
     fn take_spool(&self) -> Vec<Value> {
         let Some(dir) = self.state_dir() else {
             return vec![];
         };
         let path = dir.join(SPOOL_FILE);
-        let text = {
-            let _files = lock(&self.inner.files);
-            let text = fsutil::read_text_capped(&path, MAX_FILE_BYTES);
-            let _ = fsutil::remove(&path);
-            text.unwrap_or_default()
-        };
+        // Held to the end: `shutdown` finds the events in the spool or among
+        // the ones being sent, never in neither.
+        let _files = lock(&self.inner.files);
+        let text = fsutil::read_text_capped(&path, MAX_FILE_BYTES).unwrap_or_default();
+        let _ = fsutil::remove(&path);
         let oldest = SystemTime::now()
             .checked_sub(SPOOL_MAX_AGE)
             .map(rfc3339)
             .unwrap_or_default();
-        text.lines()
+        let events: Vec<Value> = text
+            .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| {
                 payload_ok(v)
@@ -1244,7 +1326,11 @@ impl Telemetry {
                         .is_some_and(|t| t >= oldest.as_str())
             })
             .take(MAX_SPOOL)
-            .collect()
+            .collect();
+        lock(&self.inner.queue)
+            .sending
+            .extend(events.iter().cloned());
+        events
     }
 
     /// The sink's endpoint.

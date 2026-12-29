@@ -89,7 +89,7 @@ cleanup() {
     # Attempt to clean up ephemeral storage if it's in the /private/tmp directory
     if [[ "$HOST_STORAGE_PATH" == "ephemeral" ]]; then
       # First check if VM actually exists
-      VM_INFO=$(lume_get "$VM_NAME" "$HOST_STORAGE_PATH" "json" "false")
+      VM_INFO=$(lume_get "$VM_NAME" "$HOST_STORAGE_PATH")
       
       # Only try VM deletion if VM exists and not in the middle of a pull
       if [[ "$PULL_IN_PROGRESS" != "1" && $VM_INFO != *"Virtual machine not found"* ]]; then

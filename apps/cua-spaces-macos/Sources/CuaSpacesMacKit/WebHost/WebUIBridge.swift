@@ -171,10 +171,12 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
     /// Teleport: the SDK's entries and plans the page names by id and by
     /// plan, as `TeleportModel` keeps them between its steps. Bounded as
     /// the model's are: the entries are the latest catalog read (plus the
-    /// apps picked from a window since), and a Space keeps only its latest
-    /// plan, which a finished or failed run drops.
+    /// apps picked from a window since), and a Space keeps only the plan
+    /// asked for last, which runs once.
     var teleportEntries: [String: TeleportCatalogEntry] = [:]
     var teleportPlans: [String: (json: String, plan: TeleportPlan, providerId: String?)] = [:]
+    /// The latest plan asked for per Space, while the SDK makes it.
+    var teleportPlanning: [String: UUID] = [:]
     /// Asks whether to delete (the native alert); tests answer it.
     var askDelete: (@MainActor (KvDeleteConfirm) async -> Bool)?
     /// Asks for the passphrase (the native sheet); tests fill the model's
@@ -510,48 +512,44 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             if model.servicesIn { await model.keyvault.refresh() }
             return keyvault()
         case "keyvault.lock":
-            await model.keyvault.lock(ids: try strings(args, "ids"))
-            return try keyvaultResult()
+            return try keyvaultResult(await model.keyvault.lock(ids: try strings(args, "ids")).error)
         case "keyvault.unlock":
-            try await unlockItems(try strings(args, "ids"), name: args["name"] as? String)
-            return try keyvaultResult()
+            return try keyvaultResult(try await unlockItems(try strings(args, "ids"), name: args["name"] as? String).error)
         case "keyvault.unlockVault":
-            try await unlockVault()
-            return try keyvaultResult()
+            return try keyvaultResult(try await unlockVault().error)
         case "keyvault.setup":
             let key = try await setUpVault()
             return ["recoveryKey": key.map { $0 as Any } ?? NSNull()]
         case "keyvault.setDisabled":
             guard let disabled = args["disabled"] as? Bool else { throw Failure.badArgs("disabled: boolean") }
-            await model.keyvault.setDisabled(disabled)
-            return try keyvaultResult()
+            return try keyvaultResult(await model.keyvault.setDisabled(disabled).error)
         case "keyvault.approve":
             // The daemon asks for Touch ID or the login password; the page
             // sends the item ids the user ticked (null: all, as asked).
             let request = try pendingRequest(args)
             let items: [String]? = args["items"] == nil || args["items"] is NSNull ? nil : try strings(args, "items")
-            let outcome = await model.keyvault.run(.approve(requestId: request, items: items))
-            guard case .granted(let grant) = outcome else { throw keyvaultFailure("Approve did not complete") }
+            let done = await model.keyvault.run(.approve(requestId: request, items: items))
+            guard case .granted(let grant) = done.outcome else {
+                throw Failure(code: "failed", message: done.error ?? "Approve did not complete")
+            }
             return BridgeValue.encode(grant)
         case "keyvault.deny":
-            await model.keyvault.deny(try pendingRequest(args))
-            if let error = model.keyvault.error { throw Failure(code: "failed", message: error) }
+            if let error = await model.keyvault.deny(try pendingRequest(args)).error { throw Failure(code: "failed", message: error) }
             return NSNull()
         case "keyvault.revokeGrant":
-            let outcome = await model.keyvault.run(.revokeGrant(id: try string(args, "id")))
-            guard case .revoked(let count) = outcome else { throw keyvaultFailure("Revoke did not complete") }
+            let done = await model.keyvault.run(.revokeGrant(id: try string(args, "id")))
+            guard case .revoked(let count) = done.outcome else {
+                throw Failure(code: "failed", message: done.error ?? "Revoke did not complete")
+            }
             return NSNumber(value: count)
         case "keyvault.showItems":
             // The names, behind the daemon's Touch ID (the list's "Show Items").
-            await model.keyvault.showItems()
-            return try keyvaultResult()
+            return try keyvaultResult(await model.keyvault.showItems().error)
         case "keyvault.delete":
-            try await deleteItems(try strings(args, "ids"))
-            return try keyvaultResult()
+            return try keyvaultResult(try await deleteItems(try strings(args, "ids")).error)
         case "keyvault.run":
             // An Access row's own command; nothing else runs from the page.
-            await model.keyvault.run(try accessCommand(try object(args, "command")))
-            return try keyvaultResult()
+            return try keyvaultResult(await model.keyvault.run(try accessCommand(try object(args, "command"))).error)
         case "keyvault.dismiss":
             model.keyvault.dismiss(try strings(args, "imports"))
             return keyvault()
@@ -1152,13 +1150,10 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
         return id
     }
 
-    func keyvaultFailure(_ fallback: String) -> Failure {
-        Failure(code: "failed", message: model.keyvault.error ?? fallback)
-    }
-
-    /// The Keyvault after an action, or the action's error.
-    func keyvaultResult() throws -> [String: Any] {
-        if let error = model.keyvault.error { throw Failure(code: "failed", message: error) }
+    /// The Keyvault after an action, or that action's own error (never one of
+    /// another action that ran beside it).
+    func keyvaultResult(_ error: String?) throws -> [String: Any] {
+        if let error { throw Failure(code: "failed", message: error) }
         return keyvault()
     }
 
@@ -1167,26 +1162,25 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
     /// The core's unlock prompt (unless the user chose Never ask again) as a
     /// native alert, then the same unlock command the SwiftUI list sends;
     /// the daemon asks for Touch ID once for the batch.
-    func unlockItems(_ ids: [String], name: String?) async throws {
+    func unlockItems(_ ids: [String], name: String?) async throws -> KvResult {
         guard !ids.isEmpty else { throw Failure.badArgs("ids: non-empty") }
         let kv = model.keyvault
         guard let prompt = kvUnlockPrompt(overview: kv.overview, count: UInt32(ids.count), name: name) else {
-            await kv.run(kvUnlockCommand(ids: ids))
-            return
+            return await kv.run(kvUnlockCommand(ids: ids))
         }
         switch await host?.ask(prompt) ?? .deny {
         case .deny: throw Failure(code: "cancelled", message: "Unlock cancelled")
-        case .allow: await kv.run(kvUnlockCommand(ids: ids))
+        case .allow: return await kv.run(kvUnlockCommand(ids: ids))
         case .neverAskAgain:
             await kv.run(.setSkipUnlockPrompt(on: true))
-            await kv.run(kvUnlockCommand(ids: ids))
+            return await kv.run(kvUnlockCommand(ids: ids))
         }
     }
 
     /// Delete: the core's confirmation (it says when copies in Spaces are
     /// wiped too) as a native alert, then the same delete the SwiftUI list
     /// sends. Declined: `cancelled`, nothing changes.
-    func deleteItems(_ ids: [String]) async throws {
+    func deleteItems(_ ids: [String]) async throws -> KvResult {
         guard !ids.isEmpty else { throw Failure.badArgs("ids: non-empty") }
         let kv = model.keyvault
         kv.requestDelete(ids: ids)
@@ -1198,7 +1192,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
         else { confirmed = await host?.ask(pending.confirm) ?? false }
         guard confirmed else { throw Failure(code: "cancelled", message: "Delete cancelled") }
         kv.deleteConfirm = pending
-        await kv.confirmDelete()
+        return await kv.confirmDelete()
     }
 
     /// The commands an Access row sends: revoke a grant, remove a rule, wipe
@@ -1215,11 +1209,11 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
     /// Unlocks the vault the way the core's form offers: Touch ID (the
     /// daemon's prompt), or a passphrase typed in a native sheet on this
     /// window (it never crosses the bridge).
-    func unlockVault() async throws {
+    func unlockVault() async throws -> CredentialResult {
         let kv = model.keyvault
-        guard let form = kv.page.form else { return }
+        guard let form = kv.page.form else { return CredentialResult() }
         try await askCredential(form, cancelled: "Unlock cancelled")
-        await kv.submitCredential()
+        return await kv.submitCredential()
     }
 
     /// "Set up Keyvault" on the web page: the core's setup form, Touch ID
@@ -1231,10 +1225,9 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             throw Failure(code: "failed", message: "Keyvault is already set up")
         }
         try await askCredential(form, cancelled: "Set up cancelled")
-        kv.recoveryKey = nil
-        await kv.submitCredential()
-        if let error = kv.error { throw Failure(code: "failed", message: error) }
-        return kv.recoveryKey
+        let done = await kv.submitCredential()
+        if let error = done.error { throw Failure(code: "failed", message: error) }
+        return done.recoveryKey
     }
 
     /// A passphrase form: the sheet fills the model's fields. Closed
@@ -1250,7 +1243,8 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
         } else {
             sent = false
         }
-        guard sent, kv.canSubmitCredential else {
+        // Busy is not cancelled: `submitCredential` says so.
+        guard sent, kv.busy || kv.canSubmitCredential else {
             kv.passphrase = ""
             kv.passphraseConfirm = ""
             throw Failure(code: "cancelled", message: cancelled)

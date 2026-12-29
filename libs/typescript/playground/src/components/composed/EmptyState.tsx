@@ -7,15 +7,17 @@ import { ChatInput } from '../primitives/ChatInput';
 import { ExamplePrompts } from './ExamplePrompts';
 import { ChatProvider } from '../../context/ChatProvider';
 import { useChat, useChatDispatch, usePlayground } from '../../hooks/usePlayground';
+import { useSelectedComputer } from '../../hooks/useSelectedComputer';
 import type { Chat, Computer } from '../../types';
+import { findSelectedComputer } from '../../utils/computers';
 
 interface EmptyStateWithInputProps {
-  /** Callback when user sends a message to create a new chat */
+  /** Callback when user sends a message to create a new chat. False if no chat was created. */
   onCreateAndSend: (
     message: string,
     model?: Chat['model'],
     computer?: Chat['computer']
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   /** Whether in mobile layout */
   isMobile: boolean;
   /** Draft chat for UI consistency */
@@ -73,7 +75,7 @@ interface EmptyStateContentProps {
     message: string,
     model?: Chat['model'],
     computer?: Chat['computer']
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   isMobile: boolean;
   logo?: {
     lightSrc: string;
@@ -110,8 +112,13 @@ function EmptyStateContent({
     setIsCreating(true);
     try {
       // Pass the model and computer selected in the empty state picker
-      await onCreateAndSend(chatState.currentInput.trim(), chatState.model, chatState.computer);
-      chatDispatch({ type: 'CLEAR_INPUT' });
+      const created = await onCreateAndSend(
+        chatState.currentInput.trim(),
+        chatState.model,
+        chatState.computer
+      );
+      // Otherwise the message exists only in the input
+      if (created !== false) chatDispatch({ type: 'CLEAR_INPUT' });
     } catch (error) {
       console.error('Failed to create chat:', error);
       const message = error instanceof Error ? error.message : 'Unknown error occurred';
@@ -140,7 +147,7 @@ function EmptyStateContent({
   };
 
   const handleComputerChange = (computerId: string) => {
-    const computerInfo = state.computers.find((c) => c.id === computerId);
+    const computerInfo = findSelectedComputer(computerId, state.computers);
     if (computerInfo) {
       const computer: Computer = {
         id: computerInfo.id,
@@ -149,7 +156,7 @@ function EmptyStateContent({
       };
       chatDispatch({ type: 'SET_COMPUTER', payload: computer });
       // Also update global state so VNC overlay can react to computer changes
-      playgroundDispatch({ type: 'SET_CURRENT_COMPUTER', payload: computerId });
+      playgroundDispatch({ type: 'SET_CURRENT_COMPUTER', payload: computerInfo.id });
     }
   };
 
@@ -159,6 +166,12 @@ function EmptyStateContent({
     ...c,
     url: c.agentUrl,
   })) as Computer[];
+  // The chat keeps the id of the record only, and the input identifies a VM by its vmId
+  const selectedComputer = useSelectedComputer(
+    chatState.computer?.id ?? null,
+    computers,
+    chatState.computer
+  );
 
   return (
     <motion.div
@@ -202,7 +215,7 @@ function EmptyStateContent({
             onStopResponse={() => {}}
             isGenerating={isCreating}
             computers={computers}
-            selectedComputer={chatState.computer}
+            selectedComputer={selectedComputer}
             onComputerChange={handleComputerChange}
             availableModels={state.availableModels}
             selectedModel={chatState.model}

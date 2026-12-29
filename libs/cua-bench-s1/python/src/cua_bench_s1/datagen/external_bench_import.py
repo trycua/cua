@@ -118,8 +118,9 @@ def load_external_bench_jsonl(path: str | Path) -> list[CuaTask]:
     """Reads one of jevbench's public JSONL files (e.g.
     `<clone>/datasets/public/original.jsonl`) and converts every record."""
     tasks = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line:
-            tasks.append(convert_external_bench_task(json.loads(line)))
+    # Not str.splitlines(): JSON strings may contain U+2028 and friends.
+    with Path(path).open(encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                tasks.append(convert_external_bench_task(json.loads(line)))
     return tasks

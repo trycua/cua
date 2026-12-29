@@ -14,13 +14,18 @@
 #   --require-signature  fail unless the release archive's Sigstore bundle
 #                        verifies with cosign (every archive is always checked
 #                        against the release's SHA256SUMS)
+#   --no-connect         do not connect Claude Code, Codex and Cursor, and skip
+#                        the permission guide
 #   --no-permissions     do not open the macOS permission guide
+#   --no-test            do not run `cua-driver test` at the end
 #
 # Env overrides:
 #   CUA_DRIVER_RS_VERSION=0.6.8    pin a specific Rust release tag
 #   CUA_DRIVER_RS_INSTALL_DIR=PATH same as --bin-dir
 #   CUA_DRIVER_NO_MODIFY_PATH=1    same as --no-modify-path
+#   CUA_DRIVER_NO_CONNECT=1        same as --no-connect
 #   CUA_DRIVER_NO_PERMISSIONS=1    same as --no-permissions
+#   CUA_DRIVER_NO_TEST=1           same as --no-test
 #   CUA_DRIVER_RS_HOME=PATH        package and release-channel state home
 #   CUA_DRIVER_RS_REQUIRE_SIGNATURE=1  same as --require-signature
 #

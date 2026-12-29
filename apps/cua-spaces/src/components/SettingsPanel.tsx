@@ -285,15 +285,19 @@ export function SettingsPanel({
   // restored on startup) and then driven by the shell's auth events.
   const [phase, setPhase] = useState<SignInPhase>({ kind: "idle" });
   const [identity, setIdentity] = useState<string | undefined>(signedInIdentity);
+  // Follow the prop while rendering, not in an effect: an effect commits one
+  // frame with the old account next to a sidebar that already shows the new.
+  const [seenIdentity, setSeenIdentity] = useState(signedInIdentity);
+  if (seenIdentity !== signedInIdentity) {
+    setSeenIdentity(signedInIdentity);
+    setIdentity(signedInIdentity);
+  }
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const signingOutRef = useRef(false);
   // The sign-in attempt whose answer still counts. An auth event settles it,
   // and can arrive before `beginSignIn` itself has answered.
   const signInAttempt = useRef(0);
-  useEffect(() => {
-    setIdentity(signedInIdentity);
-  }, [signedInIdentity]);
 
   useEffect(() => {
     if (!auth) return;

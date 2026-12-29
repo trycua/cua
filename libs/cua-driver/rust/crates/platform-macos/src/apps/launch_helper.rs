@@ -43,11 +43,13 @@ pub const LAUNCH_HELPER_BIN: &str = "cua-launch-helper";
 /// else on stdout is ignored, so a stray print cannot be read as a reply.
 const REPLY_MARKER: &str = "cua-launch-helper-reply ";
 
-/// How long the driver waits for the helper beyond the helper's own launch
-/// timeout, to cover process start and exit.
-const HELPER_GRACE: Duration = Duration::from_secs(10);
-
 const HELPER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Margin reserved inside the caller's deadline for helper startup, flushing
+/// the reply line, and exiting so the helper finishes before the parent kills
+/// it. Capped at one quarter of the remaining budget so short deadlines keep
+/// most of their time for the launch itself.
+const HELPER_IO_MARGIN: Duration = Duration::from_millis(500);
 
 /// Largest request the helper accepts on stdin.
 const MAX_REQUEST_BYTES: u64 = 1 << 20;
@@ -67,6 +69,35 @@ pub(crate) struct LaunchRequest {
     pub environment: BTreeMap<String, String>,
     pub creates_new_instance: bool,
     pub apple_event_bundle_id: Option<String>,
+    /// Remaining wall-clock budget in milliseconds, capped at
+    /// [`COMPLETION_TIMEOUT`]. Omitted when the default budget applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl LaunchRequest {
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        self.timeout_ms.map(Duration::from_millis)
+    }
+
+    pub(crate) fn effective_timeout(&self) -> Duration {
+        self.timeout()
+            .map_or(COMPLETION_TIMEOUT, |limit| limit.min(COMPLETION_TIMEOUT))
+    }
+
+    fn with_remaining_budget(&self, remaining: Duration) -> Self {
+        let clamped = remaining.min(self.effective_timeout());
+        let timeout_ms = if clamped.is_zero() {
+            0
+        } else {
+            u64::try_from(clamped.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        };
+        let mut bounded = self.clone();
+        bounded.timeout_ms = Some(timeout_ms);
+        bounded
+    }
 }
 
 /// The helper's answer.
@@ -187,13 +218,33 @@ pub(crate) fn launch_plan(current_exe: Option<&Path>) -> LaunchPlan {
     }
 }
 
+/// Compute the helper's internal timeout from `remaining`, reserving an I/O
+/// margin strictly inside the caller's deadline so the helper can flush its
+/// reply before the parent's `wait_or_kill` deadline elapses.
+fn helper_budget(remaining: Duration) -> Duration {
+    if remaining.is_zero() {
+        return Duration::ZERO;
+    }
+    let margin = HELPER_IO_MARGIN.min(remaining / 4);
+    remaining
+        .saturating_sub(margin)
+        .max(Duration::from_millis(1))
+}
+
 /// Run the launch and return the launched app's pid: from the dedicated
 /// `cua-launch-helper` executable when present alongside this executable,
 /// otherwise in-process (never re-executing `current_exe`).
-pub(crate) fn launch(request: &LaunchRequest) -> Result<i32, LaunchError> {
+pub(crate) fn launch_until(request: &LaunchRequest, deadline: Instant) -> Result<i32, LaunchError> {
+    let now = Instant::now();
+    let deadline = deadline.min(now + request.effective_timeout());
+    if now >= deadline {
+        return Err(LaunchError::Timeout);
+    }
     let current_exe = std::env::current_exe().ok();
     match launch_plan(current_exe.as_deref()) {
-        LaunchPlan::CleanHelper(helper) => launch_with_helper(&helper, &[], request),
+        LaunchPlan::CleanHelper(helper) => {
+            launch_clean_helper_until(&helper, &[], request, deadline)
+        }
         LaunchPlan::InProcess => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
@@ -203,9 +254,25 @@ pub(crate) fn launch(request: &LaunchRequest) -> Result<i32, LaunchError> {
                      own environment variables"
                 );
             });
-            super::nsworkspace::open_in_this_process(request)
+            super::nsworkspace::open_in_this_process_until(request, deadline)
         }
     }
+}
+
+fn launch_clean_helper_until(
+    helper: &Path,
+    args: &[&str],
+    request: &LaunchRequest,
+    deadline: Instant,
+) -> Result<i32, LaunchError> {
+    let now = Instant::now();
+    let deadline = deadline.min(now + request.effective_timeout());
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err(LaunchError::Timeout);
+    }
+    let bounded = request.with_remaining_budget(helper_budget(remaining));
+    launch_with_helper_until(helper, args, &bounded, deadline)
 }
 
 /// The command that starts the helper: `helper args...` with the driver's
@@ -225,13 +292,35 @@ pub(crate) fn helper_command(helper: &Path, args: &[&str], request: &LaunchReque
     command
 }
 
-/// [`launch`] with an explicit helper executable and arguments, so tests can
-/// stand in for the driver binary.
+/// [`launch_until`] with an explicit helper executable and arguments, so tests
+/// can stand in for the driver binary.
+#[cfg(test)]
 pub(crate) fn launch_with_helper(
     helper: &Path,
     args: &[&str],
     request: &LaunchRequest,
 ) -> Result<i32, LaunchError> {
+    let deadline = Instant::now() + request.effective_timeout();
+    launch_with_helper_until(helper, args, request, deadline)
+}
+
+/// Spawn `helper` with `request` and wait up to `deadline` (capped at
+/// `now + COMPLETION_TIMEOUT`).
+///
+/// The parent keeps the full caller `deadline` rather than shrinking it down to
+/// `request.effective_timeout()` so an internal I/O margin carved into
+/// `request.timeout_ms` lets the helper finish and flush its reply first.
+pub(crate) fn launch_with_helper_until(
+    helper: &Path,
+    args: &[&str],
+    request: &LaunchRequest,
+    deadline: Instant,
+) -> Result<i32, LaunchError> {
+    let now = Instant::now();
+    let deadline = deadline.min(now + COMPLETION_TIMEOUT);
+    if now >= deadline {
+        return Err(LaunchError::Timeout);
+    }
     let payload = serde_json::to_vec(request)
         .map_err(|error| LaunchError::Helper(format!("cannot encode launch request: {error}")))?;
     let mut child = helper_command(helper, args, request)
@@ -255,21 +344,35 @@ pub(crate) fn launch_with_helper(
     let stdout = child.stdout.take().map(drain);
     let stderr = child.stderr.take().map(drain);
 
-    let deadline = Instant::now() + COMPLETION_TIMEOUT + HELPER_GRACE;
     // `child` is the handle of the helper this call started and has not reaped
     // yet, so a kill cannot reach another process.
-    let status = cua_driver_core::process::wait_or_kill(&mut child, deadline, HELPER_POLL_INTERVAL)
-        .map_err(|error| LaunchError::Helper(format!("cannot wait for launch helper: {error}")))?
-        .ok_or(LaunchError::Timeout)?;
+    let wait_result =
+        cua_driver_core::process::wait_or_kill(&mut child, deadline, HELPER_POLL_INTERVAL);
+    collect_and_decode(wait_result, stdout, stderr)
+}
 
+fn collect_and_decode(
+    wait_result: std::io::Result<Option<std::process::ExitStatus>>,
+    stdout: Option<std::thread::JoinHandle<String>>,
+    stderr: Option<std::thread::JoinHandle<String>>,
+) -> Result<i32, LaunchError> {
+    // `wait_or_kill` either reaped the exited helper or killed and reaped it on
+    // timeout or error, closing its pipe write ends, so always join both drain
+    // threads before returning.
     let stdout = stdout.map(join_drain).unwrap_or_default();
     let stderr = stderr.map(join_drain).unwrap_or_default();
+
+    let status = wait_result
+        .map_err(|error| LaunchError::Helper(format!("cannot wait for launch helper: {error}")))?;
     match parse_reply(&stdout) {
         Some(reply) => reply.into_result(),
-        None => Err(LaunchError::Helper(format!(
-            "launch helper exited with {status} and no reply: {}",
-            stderr.trim()
-        ))),
+        None => match status {
+            Some(status) => Err(LaunchError::Helper(format!(
+                "launch helper exited with {status} and no reply: {}",
+                stderr.trim()
+            ))),
+            None => Err(LaunchError::Timeout),
+        },
     }
 }
 
@@ -497,6 +600,7 @@ mod tests {
             environment,
             creates_new_instance: false,
             apple_event_bundle_id: None,
+            timeout_ms: None,
         }
     }
 
@@ -702,6 +806,253 @@ mod tests {
         assert_eq!(read_request(&mut json.as_slice()).unwrap(), request);
     }
 
+    #[test]
+    fn request_timeout_clamps_to_completion_timeout_and_round_trips_optionally() {
+        let mut request = request_with_env(BTreeMap::new());
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(!json.contains("timeout_ms"));
+        assert_eq!(request.effective_timeout(), COMPLETION_TIMEOUT);
+
+        request.timeout_ms = Some(250);
+        let encoded = serde_json::to_vec(&request).unwrap();
+        let decoded = read_request(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded.effective_timeout(), Duration::from_millis(250));
+
+        request.timeout_ms = Some(120_000);
+        assert_eq!(request.effective_timeout(), COMPLETION_TIMEOUT);
+
+        let sub_ms =
+            request_with_env(BTreeMap::new()).with_remaining_budget(Duration::from_micros(200));
+        assert_eq!(sub_ms.timeout_ms, Some(1));
+
+        let zero = request_with_env(BTreeMap::new()).with_remaining_budget(Duration::ZERO);
+        assert_eq!(zero.timeout_ms, Some(0));
+    }
+
+    #[test]
+    fn helper_launch_honors_shared_deadline_without_additive_grace() {
+        let request = request_with_env(BTreeMap::new());
+        let expired =
+            launch_with_helper_until(Path::new("/bin/sleep"), &["5"], &request, Instant::now());
+        assert!(matches!(expired, Err(LaunchError::Timeout)));
+
+        let started = Instant::now();
+        let budget = Duration::from_millis(80);
+        let timed_out =
+            launch_with_helper_until(Path::new("/bin/sleep"), &["5"], &request, started + budget);
+        let elapsed = started.elapsed();
+        assert!(matches!(timed_out, Err(LaunchError::Timeout)));
+        assert!(elapsed >= budget);
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    /// Fake helper: sleeps for the full `request.timeout_ms` it received, then
+    /// prints `LaunchReply::Launched` and exits. A no-op unless started by a test.
+    #[test]
+    fn fake_helper_replies_at_its_timeout() {
+        if std::env::var(ROLE_ENV).as_deref() != Ok("reply-at-timeout") {
+            return;
+        }
+        let request = read_request(&mut std::io::stdin().lock()).expect("request");
+        let budget_ms = request.timeout_ms.expect("bounded timeout_ms");
+        std::thread::sleep(Duration::from_millis(budget_ms));
+        if let Some(out) = std::env::var_os(OUT_ENV) {
+            std::fs::write(out, budget_ms.to_string()).unwrap();
+        }
+        print_reply(&LaunchReply::Launched { pid: 4242 });
+    }
+
+    #[test]
+    fn helper_working_up_to_its_timeout_flushes_reply_within_shared_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("budget-ms.txt");
+        let request = request_with_env(BTreeMap::from([
+            (ROLE_ENV.to_owned(), "reply-at-timeout".to_owned()),
+            (OUT_ENV.to_owned(), out.to_string_lossy().into_owned()),
+        ]));
+        let total = Duration::from_millis(2000);
+        let exe = test_exe();
+        let args =
+            child_test_args("apps::launch_helper::tests::fake_helper_replies_at_its_timeout");
+        let deadline = Instant::now() + total;
+        let result = launch_clean_helper_until(&exe, &args, &request, deadline);
+        let finished = Instant::now();
+        assert_eq!(result.unwrap(), 4242);
+        let seen_ms: u64 = std::fs::read_to_string(&out).unwrap().parse().unwrap();
+        assert!(
+            (1000..=1500).contains(&seen_ms),
+            "expected helper budget in 1000..=1500 ms, got {seen_ms} ms"
+        );
+        assert!(
+            finished <= deadline,
+            "finished {:?} past shared deadline",
+            finished.saturating_duration_since(deadline)
+        );
+    }
+
+    #[test]
+    fn helper_budget_reserves_internal_margin_without_shrinking_parent_deadline() {
+        assert_eq!(helper_budget(Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            helper_budget(Duration::from_micros(200)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            helper_budget(Duration::from_millis(1)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            helper_budget(Duration::from_millis(4)),
+            Duration::from_millis(3)
+        );
+        assert_eq!(
+            helper_budget(Duration::from_millis(100)),
+            Duration::from_millis(75)
+        );
+        assert_eq!(
+            helper_budget(Duration::from_millis(1000)),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            helper_budget(Duration::from_millis(2000)),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            helper_budget(COMPLETION_TIMEOUT),
+            COMPLETION_TIMEOUT - HELPER_IO_MARGIN
+        );
+
+        // Zero remaining budget (expired deadline or timeout_ms == 0) returns
+        // Timeout immediately without attempting to spawn the helper.
+        let mut request = request_with_env(BTreeMap::new());
+        let expired = launch_clean_helper_until(
+            Path::new("/nonexistent/cua-driver"),
+            &[],
+            &request,
+            Instant::now(),
+        );
+        assert!(matches!(expired, Err(LaunchError::Timeout)));
+
+        request.timeout_ms = Some(0);
+        let zero = launch_clean_helper_until(
+            Path::new("/nonexistent/cua-driver"),
+            &[],
+            &request,
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert!(matches!(zero, Err(LaunchError::Timeout)));
+
+        // `launch_with_helper_until` must keep the full outer deadline even
+        // when `request.timeout_ms` was reduced to a smaller helper budget.
+        request.timeout_ms = Some(40);
+        let started = Instant::now();
+        let outer = Duration::from_millis(250);
+        let timed_out =
+            launch_with_helper_until(Path::new("/bin/sleep"), &["5"], &request, started + outer);
+        let elapsed = started.elapsed();
+        assert!(matches!(timed_out, Err(LaunchError::Timeout)));
+        assert!(
+            elapsed >= outer,
+            "parent stopped after {elapsed:?}, before outer deadline {outer:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn helper_timeout_joins_drains_and_honors_flushed_reply() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let request = request_with_env(BTreeMap::new());
+        let reply_script = format!(
+            "/usr/bin/printf '%s\\n' '{REPLY_MARKER}{}'; /usr/bin/printf '%s\\n' 'stderr note' >&2; exec /bin/sleep 10",
+            r#"{"result":"launched","pid":9001}"#,
+        );
+        let started = Instant::now();
+        let launched = launch_with_helper_until(
+            Path::new("/bin/sh"),
+            &["-c", &reply_script],
+            &request,
+            started + Duration::from_millis(300),
+        );
+        assert_eq!(launched.unwrap(), 9001);
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let truncated_script = format!(
+            "/usr/bin/printf '%s' '{REPLY_MARKER}{}'; exec /bin/sleep 10",
+            r#"{"result":"laun"#,
+        );
+        let started = Instant::now();
+        let truncated = launch_with_helper_until(
+            Path::new("/bin/sh"),
+            &["-c", &truncated_script],
+            &request,
+            started + Duration::from_millis(120),
+        );
+        assert!(matches!(truncated, Err(LaunchError::Timeout)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let spawn_flagged = |payload: &str| {
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&done);
+            let text = payload.to_owned();
+            let handle = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                flag.store(true, Ordering::SeqCst);
+                text
+            });
+            (done, handle)
+        };
+
+        let (out_done, out_h) = spawn_flagged(&format!(
+            "{REPLY_MARKER}{}\n",
+            r#"{"result":"launched","pid":77}"#
+        ));
+        let (err_done, err_h) = spawn_flagged("stderr");
+        assert_eq!(
+            collect_and_decode(Ok(None), Some(out_h), Some(err_h)).unwrap(),
+            77
+        );
+        assert!(out_done.load(Ordering::SeqCst));
+        assert!(err_done.load(Ordering::SeqCst));
+
+        let (out_done, out_h) = spawn_flagged(&format!(
+            "{REPLY_MARKER}{}\n",
+            r#"{"result":"failed","kind":"no_app","message":""}"#
+        ));
+        let (err_done, err_h) = spawn_flagged("");
+        assert!(matches!(
+            collect_and_decode(Ok(None), Some(out_h), Some(err_h)),
+            Err(LaunchError::NoApp)
+        ));
+        assert!(out_done.load(Ordering::SeqCst));
+        assert!(err_done.load(Ordering::SeqCst));
+
+        let (out_done, out_h) = spawn_flagged("no reply here\n");
+        let (err_done, err_h) = spawn_flagged("stderr");
+        assert!(matches!(
+            collect_and_decode(Ok(None), Some(out_h), Some(err_h)),
+            Err(LaunchError::Timeout)
+        ));
+        assert!(out_done.load(Ordering::SeqCst));
+        assert!(err_done.load(Ordering::SeqCst));
+
+        let (out_done, out_h) = spawn_flagged("");
+        let (err_done, err_h) = spawn_flagged("");
+        assert!(matches!(
+            collect_and_decode(
+                Err(std::io::Error::other("wait failed")),
+                Some(out_h),
+                Some(err_h)
+            ),
+            Err(LaunchError::Helper(_))
+        ));
+        assert!(out_done.load(Ordering::SeqCst));
+        assert!(err_done.load(Ordering::SeqCst));
+    }
+
     // ── End to end through LaunchServices ─────────────────────────────────
     //
     // These start a real app, so they need a logged-in GUI session and are
@@ -771,6 +1122,7 @@ mod tests {
             ]),
             creates_new_instance: true,
             apple_event_bundle_id: None,
+            timeout_ms: None,
         };
 
         let exe = test_exe();

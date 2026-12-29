@@ -231,7 +231,11 @@ public struct TeleportManifest: Sendable, Hashable {
                 "approved entries that are not in this manifest: "
                 + unknown.map(\.relativePath).joined(separator: ", "))
         }
-        let sensitive = selected.filter(\.isSensitive)
+        // What is sensitive is the manifest's word, never the caller's copy of
+        // an item: a copy built by hand, or kept from an earlier manifest, can
+        // name the logged-in session without its flag.
+        let paths = Set(selected.map(\.relativePath))
+        let sensitive = items.filter { $0.isSensitive && paths.contains($0.relativePath) }
         guard sensitive.isEmpty || acknowledgingSensitiveItems else {
             throw SpacesError.teleportRefused(
                 "\(sensitive.count) approved entries are sensitive "
@@ -334,6 +338,9 @@ public struct SessionTeleport: Sendable {
     /// Space imported. It throws `teleportRefused` when the user declines,
     /// when the wait runs out, or with `requires_cua_app` when no Keyvault is
     /// reachable (an embedded runtime: the user needs the Cua app).
+    ///
+    /// Cancelling the task ends the wait with `CancellationError`: nobody is
+    /// left to want the session, so an approval given later moves nothing.
     @discardableResult
     public func send(_ approval: TeleportManifest.Approval,
                      consentTimeout: Duration = .seconds(120)) async throws -> TeleportReceipt {
@@ -356,6 +363,8 @@ public struct SessionTeleport: Sendable {
             args["acknowledge_sensitive"] = .bool(true)
         }
         let deadline = ContinuousClock.now + consentTimeout
+        try Task.checkCancellation()
+        var asked = ContinuousClock.now
         var raw = try await space.connection.callTool("teleport_app", args)
         // Bounded: each retry waits on the Keyvault (up to 20 s server side),
         // and the deadline ends the loop.
@@ -390,10 +399,19 @@ public struct SessionTeleport: Sendable {
                     "Keyvault request \(request) is still waiting for the user's approval in Cua")
             }
             args["request_id"] = .string(request)
+            // Each of these calls can deliver the credentials, so a cancelled
+            // send makes no more of them. One answered at once is not asked
+            // again at once.
+            try await Task.sleep(until: min(asked + Self.retryPace, deadline), clock: .continuous)
+            try Task.checkCancellation()
+            asked = ContinuousClock.now
             raw = try await space.connection.callTool("teleport_app", args)
         }
         throw SpacesError.teleportRefused("the Keyvault did not answer")
     }
+
+    /// The least time between two asks about one consent request.
+    static let retryPace: Duration = .milliseconds(250)
 
     /// The Keyvault's `RequiresCuaApp` refusal (cua-keyvault `embedded`).
     static let requiresCuaApp = "requires_cua_app: Teleport requires the Cua app, which keeps your "

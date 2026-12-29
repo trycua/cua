@@ -41,6 +41,7 @@ through a shared auth.json symlink.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import selectors
@@ -52,7 +53,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import arms
-from desktop_runtime import record_or_reap, record_pid
+from desktop_runtime import record_or_reap, record_pid, stop_on_error
 from browser_use_cli import Invocation
 
 ARM = "cx-codex-cu"
@@ -529,11 +530,14 @@ def run_codex(
     responses: dict[int, dict[str, Any]] = {}
     got = threading.Condition()
     elicitations: list[dict[str, Any]] = []
-    elog = elicitation_path.open("w", encoding="utf-8") if elicitation_path else None
     with (
         raw_path.open("w", encoding="utf-8") as raw,
         stream_path.open("w", encoding="utf-8") as stream,
         stderr_path.open("wb") as err,
+        elicitation_path.open("w", encoding="utf-8")
+        if elicitation_path
+        else contextlib.nullcontext() as elog,
+        contextlib.ExitStack() as cleanup,
     ):
         proc = subprocess.Popen(
             cmd,
@@ -547,6 +551,7 @@ def run_codex(
             start_new_session=True,
         )
         record_or_reap(proc, "codex")
+        cleanup.push(stop_on_error(proc))
         lock = threading.Lock()
         next_id = [0]
 
@@ -674,8 +679,6 @@ def run_codex(
         if translator.turn_status == "completed" and not (timed_out or capped or aborted)
         else proc.returncode
     )
-    if elog:
-        elog.close()
     return {
         "returncode": returncode,
         "timed_out": timed_out,

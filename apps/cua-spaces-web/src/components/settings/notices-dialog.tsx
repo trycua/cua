@@ -3,10 +3,10 @@
 
 import { useEffect, useState } from "react";
 
-import { useSession } from "@/bridge";
 import { Markdown } from "@/components/markdown";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogPopup, DialogTitle } from "@/components/ui/dialog";
+import { useOpenLink } from "@/hooks/use-open-link";
 import { useT } from "@/i18n";
 
 /** Where the Mac app serves its own bundled notices (`WebUISchemeHandler`, from the app bundle, never the network). */
@@ -52,7 +52,7 @@ export const tablesAsLists = (md: string) => {
  */
 export function NoticesDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const t = useT();
-  const { openExternal } = useSession();
+  const openLink = useOpenLink();
   // What was read, worded when drawn, so the headings and the missing note follow the language.
   const [read, setRead] = useState<{ app: string | null; web: string | null } | null>(null);
   useEffect(() => {
@@ -83,7 +83,7 @@ export function NoticesDialog({ open, onOpenChange }: { open: boolean; onOpenCha
           {text === null ? (
             <p className="text-[13px] text-muted-foreground">{t("settings.notices.loading")}</p>
           ) : (
-            <Markdown text={text} onOpenLink={(url) => void openExternal(url)} />
+            <Markdown text={text} onOpenLink={openLink} />
           )}
         </div>
         <div /* design-ok: full-width dialog footer */ className="flex justify-end border-t bg-muted/60 px-5 py-3">

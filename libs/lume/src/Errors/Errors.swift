@@ -282,6 +282,7 @@ enum ResticError: Error {
 /// values, whether the disk was modified or rolled back, and one next step.
 enum DiskResizeError: Error, LocalizedError {
     case vmRunning(String)
+    case savedState(String)
     case resizeInProgress(String)
     case invalidResizeMarker(String)
     case rollbackFailed(original: String, restore: String)
@@ -302,6 +303,9 @@ enum DiskResizeError: Error, LocalizedError {
         switch self {
         case .vmRunning(let name):
             return "Cannot modify \(name): the VM is running. Stop it first."
+        case .savedState(let name):
+            return
+                "Cannot resize the disk of \(name): the VM is suspended, and its saved memory only matches the disk as it is. Run the VM, shut it down, and retry; the disk was not modified."
         case .resizeInProgress(let name):
             return
                 "A previous disk resize of \(name) did not finish. Re-run the same command to roll it back and restore the disk from its backup."

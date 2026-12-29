@@ -3935,6 +3935,12 @@ mod require_fields_tests {
             "role_arn",
             "check",
             "agent",
+            "project_number",
+            "service_account",
+            "subscription_id",
+            "tenant_id",
+            "client_id",
+            "resource_group",
         ];
         assert!(missing_fields(&ours, "cloud_connect", &all).is_empty());
     }

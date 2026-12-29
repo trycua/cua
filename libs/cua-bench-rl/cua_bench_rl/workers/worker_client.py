@@ -114,14 +114,18 @@ def jpg_string_to_rgb(jpg_string):
 
 
 def parse_action(action_string):
-    pattern = r"(\w+)\((.*?)\)"
-    match = re.match(pattern, action_string)
+    # The text of type() may hold parentheses and newlines: it ends at the last ")".
+    match = re.match(r"(type)\((.*)\)", action_string, re.DOTALL) or re.match(
+        r"(\w+)\((.*?)\)", action_string
+    )
     if not match:
         return None, None
     function_name = match.group(1)
     args_string = match.group(2)
     if not args_string:
         return function_name, []
+    if function_name in ("type", "key"):
+        return function_name, [args_string]  # one literal string, not a list
     args = []
     for arg in re.split(r",\s*", args_string):
         try:
@@ -344,6 +348,8 @@ class CBEnvWorkerClient:
 
         elif fn_name == "hotkey":
             keys = [str(arg) for arg in args]  # parse_action turns digits into ints
+            if not keys or not all(keys):
+                return "wait()", default_action
             return f"hotkey({','.join(keys)})", HotkeyAction(keys=keys)
 
         elif fn_name == "key":
@@ -464,8 +470,8 @@ class CBEnvWorkerClient:
         action_pattern = (
             re.escape(self.action_start_token) + r"(.*?)" + re.escape(self.action_end_token)
         )
-        think_match = re.search(think_pattern, response)
-        action_match = re.search(action_pattern, response)
+        think_match = re.search(think_pattern, response, re.DOTALL)
+        action_match = re.search(action_pattern, response, re.DOTALL)
         think_str = think_match.group(1).strip() if think_match else ""
         action_str = action_match.group(1).strip() if action_match else ""
 

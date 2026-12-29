@@ -1,7 +1,7 @@
 // Chat panel component
 // Adapted from cloud/src/website/app/components/playground/panels/ChatPanel.tsx
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, type FormEvent } from 'react';
 import { motion } from 'motion/react';
 import { StopCircle, Send } from 'lucide-react';
 import {
@@ -16,6 +16,7 @@ import { ToolCallsGroup } from '../primitives/ToolCallsGroup';
 import { ThinkingIndicator } from '../primitives/ThinkingIndicator';
 import type { Computer } from '../../types';
 import { cn } from '../../utils/cn';
+import { isSendKey } from '../../utils/keyboard';
 
 interface ChatPanelProps {
   /** Optional class name for styling */
@@ -44,7 +45,6 @@ export function ChatPanel({
 
   const isGenerating = useIsChatGenerating(chatState.id);
   const chatContainerEnd = useRef<HTMLDivElement | null>(null);
-  const [stopping, setStopping] = useState(false);
 
   // Scroll to bottom when messages change
   useEffect(() => {
@@ -64,18 +64,7 @@ export function ChatPanel({
   const onSend = (e: FormEvent) => {
     e.preventDefault();
     if (!chatState.currentInput.trim()) return;
-    setStopping(false);
     handleSendMessage();
-  };
-
-  const onRetry = () => {
-    setStopping(false);
-    handleRetry();
-  };
-
-  const onStop = () => {
-    setStopping(true);
-    handleStopResponse();
   };
 
   const handleModelChange = (modelId: string) => {
@@ -185,17 +174,15 @@ export function ChatPanel({
             {/* Generating indicator */}
             {isGenerating && (
               <div className="flex w-fit items-center gap-2 rounded-md border bg-neutral-50 p-2 dark:bg-neutral-800">
-                {!stopping && (
-                  <button
-                    type="button"
-                    onClick={onStop}
-                    className="rounded-md border p-1 hover:bg-neutral-100 dark:hover:bg-neutral-700"
-                    title="Stop the Agent"
-                  >
-                    <StopCircle className="h-5 w-5" />
-                  </button>
-                )}
-                <p>{!stopping ? 'Processing' : 'Stopping'}</p>
+                <button
+                  type="button"
+                  onClick={handleStopResponse}
+                  className="rounded-md border p-1 hover:bg-neutral-100 dark:hover:bg-neutral-700"
+                  title="Stop the Agent"
+                >
+                  <StopCircle className="h-5 w-5" />
+                </button>
+                <p>Processing</p>
                 <ThinkingIndicator />
               </div>
             )}
@@ -208,7 +195,7 @@ export function ChatPanel({
                 {chatState.messages.length > 0 && (
                   <button
                     type="button"
-                    onClick={onRetry}
+                    onClick={handleRetry}
                     className="mt-2 rounded-md border border-red-300 px-3 py-1.5 text-sm hover:bg-red-100 dark:border-red-800 dark:hover:bg-red-900/40"
                   >
                     Try Again
@@ -230,7 +217,7 @@ export function ChatPanel({
           value={chatState.currentInput}
           onChange={(e) => chatDispatch({ type: 'SET_INPUT', payload: e.target.value })}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (isSendKey(e)) {
               e.preventDefault();
               onSend(e);
             }

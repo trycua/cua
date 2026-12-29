@@ -105,15 +105,17 @@ impl FakeProvider {
         self.account.lock().unwrap().calls.clone()
     }
 
-    fn guard(&self, r: &Resource, owner: &str, verb: &str) -> Result<()> {
+    /// Whether `r` is there for `conn` to `verb`: like a regional cloud API,
+    /// what lives in another region is not there.
+    fn guard(&self, conn: &Connection, r: &Resource, owner: &str, verb: &str) -> Result<bool> {
         let a = self.account.lock().unwrap();
-        match a.resources.get(&r.id) {
-            Some(x) if model::is_ours(&x.tags, owner) => Ok(()),
+        match a.resources.get(&r.id).filter(|x| in_region(x, conn)) {
+            Some(x) if model::is_ours(&x.tags, owner) => Ok(true),
             Some(_) => Err(Error::Cloud(format!(
                 "refusing to {verb} {}: not tagged as this Cua owner's",
                 r.id
             ))),
-            None => Ok(()),
+            None => Ok(false),
         }
     }
 }
@@ -264,8 +266,10 @@ impl CloudApi for FakeProvider {
             .map(|x| (x.state.clone(), x.tags.clone())))
     }
 
-    async fn stop(&self, _: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        self.guard(r, owner, "stop")?;
+    async fn stop(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
+        if !self.guard(conn, r, owner, "stop")? {
+            return Err(Error::NotFound(format!("fake instance {}", r.id)));
+        }
         let mut a = self.account.lock().unwrap();
         a.calls.push(format!("stop {}", r.id));
         if let Some(x) = a.resources.get_mut(&r.id) {
@@ -274,8 +278,10 @@ impl CloudApi for FakeProvider {
         Ok(())
     }
 
-    async fn start(&self, _: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        self.guard(r, owner, "start")?;
+    async fn start(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
+        if !self.guard(conn, r, owner, "start")? {
+            return Err(Error::NotFound(format!("fake instance {}", r.id)));
+        }
         let mut a = self.account.lock().unwrap();
         a.calls.push(format!("start {}", r.id));
         if let Some(x) = a.resources.get_mut(&r.id) {
@@ -284,14 +290,17 @@ impl CloudApi for FakeProvider {
         Ok(())
     }
 
-    async fn delete(&self, _: &Connection, r: &Resource, owner: &str) -> Result<()> {
-        self.guard(r, owner, "delete")?;
+    async fn delete(&self, conn: &Connection, r: &Resource, owner: &str) -> Result<()> {
+        let there = self.guard(conn, r, owner, "delete")?;
         let mut a = self.account.lock().unwrap();
         a.calls.push(format!("delete {}", r.id));
         if a.fail_delete {
             return Err(Error::Cloud(format!("fake: cannot delete {}", r.id)));
         }
-        a.resources.remove(&r.id);
+        // Not there is deleted already, as every real cloud here answers.
+        if there {
+            a.resources.remove(&r.id);
+        }
         Ok(())
     }
 

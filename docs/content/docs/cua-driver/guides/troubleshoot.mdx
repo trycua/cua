@@ -37,13 +37,15 @@ usernames, paths, and process IDs: sanitize it before sharing.
 macOS can hold several copies of the app (an old release in Downloads, the Trash
 or a benchmark folder) and picks one of them when something asks for
 `com.trycua.driver`. That copy can start instead of the installed one and label
-the permission rows with its own name. List the copies Spotlight knows:
+the permission rows with its own name. `doctor` lists the extra copies:
 
-```bash skip="host-macos-permissions"
-mdfind "kMDItemCFBundleIdentifier == 'com.trycua.driver'"
+```bash test="cli-shape" id="cua-driver-doctor-copies"
+cua-driver doctor
+cua-driver doctor --fix
 ```
 
-Keep `/Applications/CuaDriver.app` and delete the others. A stale permission row
+`doctor --fix` makes macOS forget the extra copies. It deletes no files, so
+remove the old copies yourself if you no longer need them. A stale permission row
 has to be removed in System Settings: select the extra Cua Driver entry and click
 the minus button.
 

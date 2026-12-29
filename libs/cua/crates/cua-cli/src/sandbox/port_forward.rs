@@ -912,6 +912,21 @@ mod tests {
         (addr, task)
     }
 
+    /// Greets every connection, then keeps it open until the peer closes it.
+    async fn holding_server(greeting: &'static [u8]) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.write_all(greeting).await;
+                    let _ = s.read(&mut [0u8; 1]).await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
     async fn read_all(addr: &str) -> Vec<u8> {
         let mut s = TcpStream::connect(addr).await.unwrap();
         let mut buf = Vec::new();
@@ -980,20 +995,16 @@ mod tests {
 
         assert_eq!(read_all(&listen).await, b"from-a");
 
-        // Hold an open connection to a silent upstream so we can verify
+        // Hold a connection that is known to be relayed, so we can verify
         // `clear_upstream` drops it promptly.
-        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let silent_addr = silent.local_addr().unwrap().to_string();
-        let _silent_task = tokio::spawn(async move {
-            let (_s, _) = silent.accept().await.unwrap();
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        });
-        proxy.set_upstream(silent_addr, 1);
+        let (held_addr, task_held) = holding_server(b"ready").await;
+        proxy.set_upstream(held_addr, 1);
         let mut held = TcpStream::connect(&listen).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut buf = [0u8; 8];
+        held.read_exact(&mut buf[..5]).await.unwrap();
+        assert_eq!(&buf[..5], b"ready");
 
         proxy.clear_upstream();
-        let mut buf = [0u8; 8];
         let closed = tokio::time::timeout(Duration::from_secs(2), held.read(&mut buf))
             .await
             .expect("held connection stayed open after clear_upstream");
@@ -1009,18 +1020,36 @@ mod tests {
         proxy.set_upstream(addr_b, 2);
         assert_eq!(read_all(&listen).await, b"from-b");
 
+        let (addr_open, task_open) = holding_server(b"ready").await;
+        proxy.set_upstream(addr_open, 3);
+        // `close` returns only once the accept task, the sole owner of the
+        // listener, is gone, and it takes the relayed connections with it.
+        // Binding the port again would not show that: any other process or
+        // test may take the free port, and a child being spawned by another
+        // thread holds a copy of the listener until it execs.
+        let mut relayed = TcpStream::connect(&listen).await.unwrap();
+        relayed.read_exact(&mut buf[..5]).await.unwrap();
+        assert_eq!(&buf[..5], b"ready");
+        let accept_task = proxy.task.as_ref().unwrap().abort_handle();
         proxy.close().await;
-        // Listener is released cleanly.
-        let _rebound = TcpListener::bind(&listen).await.unwrap();
+        assert!(accept_task.is_finished(), "the listener outlived close");
+        let closed = tokio::time::timeout(Duration::from_secs(2), relayed.read(&mut buf))
+            .await
+            .expect("relayed connection stayed open after close");
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
         task_a.abort();
+        task_held.abort();
         task_b.abort();
+        task_open.abort();
     }
 
     #[tokio::test]
     async fn local_proxy_notifies_once_for_dead_upstream_generation() {
-        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = unused.local_addr().unwrap().to_string();
-        drop(unused);
+        // The local port of an open outgoing connection refuses connections:
+        // nothing listens on it, and it goes to no one else while it is held.
+        let (peer_addr, task_peer) = holding_server(b"ready").await;
+        let dead = TcpStream::connect(&peer_addr).await.unwrap();
+        let dead_addr = dead.local_addr().unwrap().to_string();
 
         let mut proxy = LocalProxy::bind(0, dead_addr).await.unwrap();
         let _c = TcpStream::connect(&proxy.local_addr).await.unwrap();
@@ -1035,5 +1064,7 @@ mod tests {
                 .is_err()
         );
         proxy.close().await;
+        drop(dead);
+        task_peer.abort();
     }
 }

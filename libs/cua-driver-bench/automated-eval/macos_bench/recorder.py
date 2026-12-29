@@ -72,7 +72,7 @@ class McpStdioClient:
             if reply.get("error"):
                 raise RuntimeError(str(reply["error"])[:300])
             self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -83,12 +83,18 @@ class McpStdioClient:
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(obj, dict):
+                continue
             if "id" in obj and obj.get("method") == "elicitation/create" and self.elicitation:
                 answer = self.elicitation((obj.get("params") or {}).get("message", ""))
                 self._send({"jsonrpc": "2.0", "id": obj["id"], "result": answer})
             elif "id" in obj and ("result" in obj or "error" in obj):
+                try:
+                    ident = int(obj["id"])
+                except (TypeError, ValueError):
+                    continue  # a null id answers a line the server could not parse
                 with self._cond:
-                    self._responses[int(obj["id"])] = obj
+                    self._responses[ident] = obj
                     self._cond.notify_all()
 
     def _send(self, obj: dict[str, Any]) -> None:
@@ -160,15 +166,20 @@ class CuaRecorder:
     def __init__(self, binary: Path, socket: str, env: dict[str, str]) -> None:
         self.binary, self.socket, self.env = binary, socket, env
         self.client: McpStdioClient | None = None
+        self.broken = False  # the client failed a call: replace it before the next one
         self.active_dir: Path | None = None
         self.last_video: Path | None = None
         self.last_error: str | None = None
 
     def _connect(self) -> McpStdioClient:
-        if self.client is None or self.client.proc.poll() is not None:
+        if self.client is not None and (self.broken or self.client.proc.poll() is not None):
+            failed, self.client = self.client, None
+            failed.close()
+        if self.client is None:
             self.client = McpStdioClient(
                 [str(self.binary), "mcp", "--socket", self.socket], self.env
             )
+            self.broken = False
         return self.client
 
     def start(self, out_dir: Path) -> bool:
@@ -184,7 +195,7 @@ class CuaRecorder:
             return bool(state.get("video_active"))
         except (OSError, TimeoutError, RuntimeError) as error:
             self.last_error = f"{type(error).__name__}: {error}"
-            self.client = None
+            self.broken = True
             return False
 
     def stop(self) -> Path | None:
@@ -204,7 +215,7 @@ class CuaRecorder:
                 return self.last_video
         except (OSError, TimeoutError, RuntimeError) as error:
             self.last_error = f"{type(error).__name__}: {error}"
-            self.client = None
+            self.broken = True
         return None
 
     def close(self) -> None:

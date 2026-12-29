@@ -1070,6 +1070,9 @@ extension WebUIBridge {
                 return NSNull()
             }
         case "teleport.plan":
+            let planKey = try spaceId(args)
+            let asked = UUID()
+            teleportPlanning[planKey] = asked
             let (teleport, space) = try await teleportContext(args)
             let entry = try object(args, "entry")
             guard let sdk = teleportEntries[try string(entry, "id")] else { throw Failure.notFound("Read the catalog again") }
@@ -1091,7 +1094,11 @@ extension WebUIBridge {
                 moves: move, files: args["files"] as? [String] ?? [], stateItems: nil,
                 sensitiveGroups: groups, scope: nil, launch: true))
             let view = appTeleportPlan(plan: plan)
-            teleportPlans[try spaceId(args)] = (view.json, plan, view.app.providerId)
+            // One a later ask overtook is dropped: the page shows that one.
+            if teleportPlanning[planKey] == asked {
+                teleportPlanning[planKey] = nil
+                teleportPlans[planKey] = (view.json, plan, view.app.providerId)
+            }
             return BridgeValue.encode(view)
         case "teleport.run":
             let (teleport, space) = try await teleportContext(args)
@@ -1100,9 +1107,9 @@ extension WebUIBridge {
             guard let kept = teleportPlans[planKey], kept.json == (try string(planArg, "json")) else {
                 throw Failure.notFound("Plan the teleport again")
             }
+            // Spent as it starts: a plan runs once.
+            teleportPlans[planKey] = nil
             let plan = kept.plan
-            // Finished, failed or cancelled: the plan is spent.
-            defer { if teleportPlans[planKey]?.json == kept.json { teleportPlans[planKey] = nil } }
             let runId = try string(args, "runId")
             let consentArgs = try object(args, "consent")
             let consent = Self.teleportConsent(consentArgs)

@@ -192,6 +192,65 @@ test("a file that cannot be deleted is an error, not silently left", { skip: pro
   }
 })
 
+const rootReads = { skip: process.getuid?.() === 0 && "root ignores modes" }
+
+test("a file that cannot be read is refused, not dropped from the image", rootReads, async () => {
+  const { cwd, spacesd } = space()
+  write(cwd, "a.txt", "alpha")
+  write(cwd, "it's.key", "precious", 0)
+  await assert.rejects(scan(spacesd, cwd, limits), (e) => e instanceof TransactionalUnsupported && /it's\.key cannot be read/.test(e.message))
+  assert.deepEqual([...(await scan(spacesd, cwd, { ...limits, exclude: ["*.key"] })).keys()], ["a.txt"])
+})
+
+test("a directory that cannot be listed is refused, not taken for empty", rootReads, async () => {
+  const { cwd, spacesd } = space()
+  write(cwd, "a.txt", "alpha")
+  write(cwd, "locked/data.db", "precious")
+  chmodSync(join(cwd, "locked"), 0)
+  try {
+    await assert.rejects(scan(spacesd, cwd, limits), (e) => e instanceof TransactionalUnsupported && /cannot be listed.*locked/.test(e.message))
+    assert.deepEqual([...(await scan(spacesd, cwd, { ...limits, exclude: ["locked"] })).keys()], ["a.txt"])
+  } finally {
+    chmodSync(join(cwd, "locked"), 0o755)
+  }
+})
+
+test("a file that vanishes or is replaced between the scan's passes is neither an error nor lost", async () => {
+  const { cwd, spacesd } = space()
+  write(cwd, "gone.txt", "x")
+  write(cwd, "saved.txt", "before")
+  // Between the passes one file goes for good and the other is away for the hashing pass only.
+  const spawn = spacesd.spawn.bind(spacesd)
+  let pass = 0
+  spacesd.spawn = async (command) => {
+    pass++
+    if (pass === 2) {
+      rmSync(join(cwd, "gone.txt"))
+      rmSync(join(cwd, "saved.txt"))
+    }
+    if (pass === 3) write(cwd, "saved.txt", "after")
+    return spawn(command)
+  }
+  const manifest = await scan(spacesd, cwd, limits)
+  assert.deepEqual([...manifest].map(([path, entry]) => [path, entry.s]), [["saved.txt", 5]])
+})
+
+test("a call that makes a file unreadable ends transactional mode instead of dropping the file from the image", rootReads, async () => {
+  const { dir, cwd, spacesd } = space()
+  write(cwd, "secret.db", "precious")
+  const s = await open({ dir, cwd, spacesd, mode: "auto", plan: [BASH("chmod 0 secret.db")] })
+  try {
+    await s.run()
+    const state = await s.harness.snapshot(SpaceDoc, s.root.id, context)
+    assert.equal(state.mode, "checkpoint")
+    assert.match(state.modeReason, /secret\.db cannot be read/)
+    const image = await s.harness.snapshot(ImageDoc, s.root.id, context)
+    assert.ok(image.files["secret.db"], "the image still has it")
+  } finally {
+    await s.close()
+  }
+})
+
 test("names the scan refuses can still be deleted", async () => {
   const { dir, cwd, spacesd } = space()
   write(cwd, "a.txt", "alpha")

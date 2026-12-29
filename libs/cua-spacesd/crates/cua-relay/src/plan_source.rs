@@ -517,15 +517,16 @@ impl Inner {
         self.write_snapshot().detach();
     }
 
-    /// Queues the snapshot as the cache holds it now (nothing without one).
+    /// Queues the snapshot as the cache holds it now (nothing without one),
+    /// under the cache lock, so snapshots reach the disk in the order of the
+    /// changes and none taken before a user was forgotten follows the one
+    /// without them.
     fn write_snapshot(&self) -> crate::persist::Durable {
         if !self.snapshot.is_persisted() {
             return crate::persist::Durable::ready();
         }
-        let known: HashMap<String, Assignment> = self
-            .cache
-            .lock()
-            .expect("plan cache")
+        let cache = self.cache.lock().expect("plan cache");
+        let known: HashMap<String, Assignment> = cache
             .iter()
             .filter_map(|(u, c)| c.assignment.clone().map(|a| (u.clone(), a)))
             .collect();
@@ -798,6 +799,51 @@ mod tests {
         assert!(plans.inner.inflight.lock().unwrap().is_empty());
         assert!(plans.flush_blocking(Duration::from_secs(10)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    /// A snapshot being taken while a user is forgotten must not reach the
+    /// disk after the one without them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_snapshot_taken_meanwhile_does_not_bring_a_forgotten_user_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.plans.json");
+        let saved = r#"{"ada":{"plan":"pro","team":null}}"#;
+        for round in 0..60 {
+            std::fs::write(&path, saved).unwrap();
+            let plans = EntitlementPlans::with_snapshot(
+                Arc::new(OrgAccess::default()),
+                None,
+                Some(path.clone()),
+            );
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let writers: Vec<_> = (0..3)
+                .map(|_| {
+                    let (inner, start) = (plans.inner.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for _ in 0..20 {
+                            inner.write_snapshot().detach();
+                            // Stops at the first one without her: a later one
+                            // would put the file right again.
+                            if inner.cache.lock().unwrap().is_empty() {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            start.wait();
+            assert!(plans.forget("ada").await.unwrap());
+            for w in writers {
+                w.join().unwrap();
+            }
+            assert!(plans.flush_blocking(Duration::from_secs(10)));
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "{}",
+                "round {round}"
+            );
+        }
     }
 
     #[tokio::test]

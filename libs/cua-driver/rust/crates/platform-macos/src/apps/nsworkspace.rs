@@ -139,6 +139,28 @@ const COLD_LAUNCH_FINISH_TIMEOUT: Duration = Duration::from_millis(2500);
 /// concluding the cold launch left the app windowless.
 const COLD_WINDOW_SETTLE: Duration = Duration::from_millis(500);
 
+/// Compute the single shared deadline for a launch operation, honoring
+/// `COMPLETION_TIMEOUT` or a smaller caller-provided limit.
+pub(crate) fn launch_deadline(started: Instant, timeout: Option<Duration>) -> Instant {
+    let budget = timeout.map_or(COMPLETION_TIMEOUT, |limit| limit.min(COMPLETION_TIMEOUT));
+    started + budget
+}
+
+/// Remaining time before `deadline`, saturating at zero once expired.
+pub(crate) fn remaining_budget(deadline: Instant, now: Instant) -> Duration {
+    deadline.saturating_duration_since(now)
+}
+
+/// Clamp a sub-phase deadline to `overall_deadline` without overflow.
+pub(crate) fn clamped_phase_deadline(
+    now: Instant,
+    phase_limit: Duration,
+    overall_deadline: Instant,
+) -> Instant {
+    now.checked_add(phase_limit)
+        .map_or(overall_deadline, |at| at.min(overall_deadline))
+}
+
 /// Errors returned by the NSWorkspace launch helpers.
 #[derive(Debug, thiserror::Error)]
 pub enum LaunchError {
@@ -174,6 +196,7 @@ impl LaunchRequest {
             environment,
             creates_new_instance: cfg.creates_new_instance,
             apple_event_bundle_id: cfg.apple_event_bundle_id.clone(),
+            timeout_ms: None,
         }
     }
 }
@@ -202,7 +225,32 @@ impl LaunchRequest {
 /// call is made by the launch helper, so the app gets exactly the launch
 /// environment and none of the driver's own variables.
 pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchError> {
-    super::launch_helper::launch(&LaunchRequest::new(app_url, &[], cfg))
+    open_application_within(app_url, cfg, COMPLETION_TIMEOUT)
+}
+
+/// Like [`open_application`], bounded by the smaller of `timeout` and
+/// `COMPLETION_TIMEOUT` (30 s) across all launch phases.
+pub fn open_application_within(
+    app_url: &str,
+    cfg: &OpenConfig,
+    timeout: Duration,
+) -> Result<i32, LaunchError> {
+    let deadline = launch_deadline(Instant::now(), Some(timeout));
+    open_application_until(app_url, cfg, deadline)
+}
+
+pub(crate) fn open_application_until(
+    app_url: &str,
+    cfg: &OpenConfig,
+    deadline: Instant,
+) -> Result<i32, LaunchError> {
+    let now = Instant::now();
+    let deadline = deadline.min(launch_deadline(now, None));
+    if remaining_budget(deadline, now).is_zero() {
+        return Err(LaunchError::Timeout);
+    }
+    let request = LaunchRequest::new(app_url, &[], cfg);
+    super::launch_helper::launch_until(&request, deadline)
 }
 
 /// Make the LaunchServices call for `request` from this process.
@@ -211,6 +259,15 @@ pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchEr
 /// request's, so only the launch helper, whose environment is the request's
 /// environment, may call this.
 pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, LaunchError> {
+    let deadline = launch_deadline(Instant::now(), request.timeout());
+    open_in_this_process_until(request, deadline)
+}
+
+pub(crate) fn open_in_this_process_until(
+    request: &LaunchRequest,
+    deadline: Instant,
+) -> Result<i32, LaunchError> {
+    let deadline = deadline.min(launch_deadline(Instant::now(), request.timeout()));
     let cfg = OpenConfig {
         arguments: request.arguments.clone(),
         environment: Default::default(),
@@ -218,13 +275,14 @@ pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, Launc
         apple_event_bundle_id: request.apple_event_bundle_id.clone(),
     };
     let running = if request.urls.is_empty() {
-        open_application_in_this_process(&request.app, &cfg, &request.environment)?
+        open_application_in_this_process(&request.app, &cfg, &request.environment, deadline)?
     } else {
         open_urls_with_application_in_this_process(
             &request.urls,
             &request.app,
             &cfg,
             &request.environment,
+            deadline,
         )?
     };
     Ok(unsafe { running.processIdentifier() })
@@ -234,11 +292,17 @@ fn open_application_in_this_process(
     app_url: &str,
     cfg: &OpenConfig,
     environment: &BTreeMap<String, String>,
+    deadline: Instant,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
-    let started = Instant::now();
+    if remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(LaunchError::Timeout);
+    }
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
     let reconciliation = Reconciliation::new(cfg);
+    if remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(LaunchError::Timeout);
+    }
     let event = application_event(
         reconciliation.target_already_running(),
         cfg.creates_new_instance,
@@ -249,15 +313,14 @@ fn open_application_in_this_process(
     tracing::debug!(target: "platform_macos::apps::nsworkspace",
         ?app_url, "calling openApplicationAtURL");
 
-    let running =
-        dispatch_open_application(&ws, &url, &config, reconciliation, COMPLETION_TIMEOUT)?;
+    let running = dispatch_open_application(&ws, &url, &config, reconciliation, deadline)?;
     if reopening {
         unhide_without_activating(&running);
     } else if let Some(bundle_id) = cold_reopen_bundle_id(
         cfg.apple_event_bundle_id.as_deref(),
         cfg.creates_new_instance,
     ) {
-        reopen_windowless_cold_launch(&ws, &url, &running, bundle_id, environment, started);
+        reopen_windowless_cold_launch(&ws, &url, &running, bundle_id, environment, deadline);
     }
     Ok(running)
 }
@@ -267,8 +330,11 @@ fn dispatch_open_application(
     url: &NSURL,
     config: &NSWorkspaceOpenConfiguration,
     reconciliation: Reconciliation,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
+    if remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(LaunchError::Timeout);
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
     // callback ownership even though objc2 does not mark the retained app Send.
@@ -281,7 +347,7 @@ fn dispatch_open_application(
         ws.openApplicationAtURL_configuration_completionHandler(url, config, Some(&block));
     }
 
-    wait_for_completion_within(rx, reconciliation, timeout)
+    wait_for_completion_until(rx, reconciliation, deadline)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,11 +383,35 @@ fn cold_reopen_bundle_id(
     apple_event_bundle_id.filter(|bundle_id| !bundle_id.is_empty())
 }
 
-fn cold_reopen_finish_timeout(remaining: Duration) -> Option<Duration> {
+#[derive(Clone, Copy, Debug)]
+struct ColdLaunchReopenBudgets {
+    finish: Duration,
+    settle_after_finish: Duration,
+    poll_interval: Duration,
+    reopen: Duration,
+}
+
+const DEFAULT_COLD_REOPEN_BUDGETS: ColdLaunchReopenBudgets = ColdLaunchReopenBudgets {
+    finish: COLD_LAUNCH_FINISH_TIMEOUT,
+    settle_after_finish: COLD_WINDOW_SETTLE,
+    poll_interval: COMPLETION_POLL_INTERVAL,
+    reopen: EXISTING_TARGET_GRACE,
+};
+
+fn cold_reopen_finish_timeout_with(
+    remaining: Duration,
+    finish_limit: Duration,
+    settle_after_finish: Duration,
+) -> Option<Duration> {
     remaining
-        .checked_sub(COLD_WINDOW_SETTLE)
+        .checked_sub(settle_after_finish)
         .filter(|budget| !budget.is_zero())
-        .map(|budget| COLD_LAUNCH_FINISH_TIMEOUT.min(budget))
+        .map(|budget| finish_limit.min(budget))
+}
+
+#[cfg(test)]
+fn cold_reopen_finish_timeout(remaining: Duration) -> Option<Duration> {
+    cold_reopen_finish_timeout_with(remaining, COLD_LAUNCH_FINISH_TIMEOUT, COLD_WINDOW_SETTLE)
 }
 
 fn should_send_cold_reopen(pid: i32, running_pids: &HashSet<i32>) -> bool {
@@ -329,15 +419,26 @@ fn should_send_cold_reopen(pid: i32, running_pids: &HashSet<i32>) -> bool {
 }
 
 fn wait_for_cold_launch_window(
-    finish_timeout: Duration,
+    overall_deadline: Instant,
+    finish_limit: Duration,
     settle_after_finish: Duration,
     poll_interval: Duration,
     mut probe: impl FnMut() -> ColdLaunchProbe,
 ) -> ColdLaunchWindowOutcome {
-    let finish_deadline = Instant::now() + finish_timeout;
+    let started = Instant::now();
+    let remaining = remaining_budget(overall_deadline, started);
+    let Some(finish_timeout) =
+        cold_reopen_finish_timeout_with(remaining, finish_limit, settle_after_finish)
+    else {
+        return ColdLaunchWindowOutcome::ReadyOrSkip;
+    };
+    let finish_deadline = clamped_phase_deadline(started, finish_timeout, overall_deadline);
     let mut settle_deadline: Option<Instant> = None;
 
     loop {
+        if Instant::now() >= overall_deadline {
+            return ColdLaunchWindowOutcome::ReadyOrSkip;
+        }
         match probe() {
             ColdLaunchProbe::WindowVisible
             | ColdLaunchProbe::Exited
@@ -346,7 +447,17 @@ fn wait_for_cold_launch_window(
             }
             ColdLaunchProbe::FinishedRegularWindowless => {
                 let now = Instant::now();
-                let deadline = *settle_deadline.get_or_insert_with(|| now + settle_after_finish);
+                let deadline = *settle_deadline.get_or_insert_with(|| {
+                    now.checked_add(settle_after_finish)
+                        .unwrap_or(overall_deadline)
+                });
+                // Skip reopen unless the full settle window can finish with
+                // budget left before `overall_deadline`: reopening early can
+                // duplicate a restoring window, and reaching the deadline leaves
+                // no budget to dispatch the reopen request.
+                if now >= overall_deadline || deadline >= overall_deadline {
+                    return ColdLaunchWindowOutcome::ReadyOrSkip;
+                }
                 if now >= deadline {
                     return ColdLaunchWindowOutcome::NeedsReopen;
                 }
@@ -363,6 +474,35 @@ fn wait_for_cold_launch_window(
             }
         }
     }
+}
+
+fn run_cold_launch_reopen<S, T>(
+    overall_deadline: Instant,
+    budgets: ColdLaunchReopenBudgets,
+    probe: impl FnMut() -> ColdLaunchProbe,
+    prepare_reopen: impl FnOnce() -> Option<S>,
+    dispatch_reopen: impl FnOnce(S, Instant) -> T,
+) -> Option<T> {
+    let outcome = wait_for_cold_launch_window(
+        overall_deadline,
+        budgets.finish,
+        budgets.settle_after_finish,
+        budgets.poll_interval,
+        probe,
+    );
+    if outcome != ColdLaunchWindowOutcome::NeedsReopen {
+        return None;
+    }
+    if remaining_budget(overall_deadline, Instant::now()).is_zero() {
+        return None;
+    }
+    let state = prepare_reopen()?;
+    let now = Instant::now();
+    if remaining_budget(overall_deadline, now).is_zero() {
+        return None;
+    }
+    let reopen_deadline = clamped_phase_deadline(now, budgets.reopen, overall_deadline);
+    Some(dispatch_reopen(state, reopen_deadline))
 }
 
 fn cold_launch_state(pid: i32) -> ColdLaunchState {
@@ -427,53 +567,44 @@ fn reopen_windowless_cold_launch(
     running: &NSRunningApplication,
     bundle_id: &str,
     environment: &BTreeMap<String, String>,
-    started: Instant,
+    deadline: Instant,
 ) {
     let pid = unsafe { running.processIdentifier() };
     if pid <= 0 {
         return;
     }
-    let remaining = COMPLETION_TIMEOUT.saturating_sub(started.elapsed());
-    let Some(finish_timeout) = cold_reopen_finish_timeout(remaining) else {
-        return;
-    };
-    let outcome = wait_for_cold_launch_window(
-        finish_timeout,
-        COLD_WINDOW_SETTLE,
-        COMPLETION_POLL_INTERVAL,
+    let result = run_cold_launch_reopen(
+        deadline,
+        DEFAULT_COLD_REOPEN_BUDGETS,
         || probe_cold_launch(pid),
+        || {
+            let running_pids = running_pids_for_bundle(bundle_id);
+            should_send_cold_reopen(pid, &running_pids).then_some(running_pids)
+        },
+        |running_pids, reopen_deadline| {
+            let reopen_cfg = OpenConfig {
+                apple_event_bundle_id: Some(bundle_id.to_owned()),
+                ..Default::default()
+            };
+            let reopen_config =
+                build_configuration(&reopen_cfg, ApplicationEvent::Reopen, environment);
+            let reconciliation = Reconciliation {
+                bundle_id: Some(bundle_id.to_owned()),
+                pids_before_request: running_pids,
+                require_new_pid: false,
+            };
+            tracing::debug!(
+                target: "platform_macos::apps::nsworkspace",
+                pid,
+                bundle_id,
+                "cold-launched regular app finished without an on-screen window; sending background reopen"
+            );
+            dispatch_open_application(ws, url, &reopen_config, reconciliation, reopen_deadline)
+        },
     );
-    if outcome != ColdLaunchWindowOutcome::NeedsReopen {
-        return;
-    }
-    let remaining = COMPLETION_TIMEOUT.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return;
-    }
-    let running_pids = running_pids_for_bundle(bundle_id);
-    if !should_send_cold_reopen(pid, &running_pids) {
-        return;
-    }
-    let reopen_cfg = OpenConfig {
-        apple_event_bundle_id: Some(bundle_id.to_owned()),
-        ..Default::default()
-    };
-    let reopen_config = build_configuration(&reopen_cfg, ApplicationEvent::Reopen, environment);
-    let reconciliation = Reconciliation {
-        bundle_id: Some(bundle_id.to_owned()),
-        pids_before_request: running_pids,
-        require_new_pid: false,
-    };
-    let reopen_timeout = EXISTING_TARGET_GRACE.min(remaining);
-    tracing::debug!(
-        target: "platform_macos::apps::nsworkspace",
-        pid,
-        bundle_id,
-        "cold-launched regular app finished without an on-screen window; sending background reopen"
-    );
-    match dispatch_open_application(ws, url, &reopen_config, reconciliation, reopen_timeout) {
-        Ok(reopened) => unhide_without_activating(&reopened),
-        Err(error) => {
+    match result {
+        Some(Ok(reopened)) => unhide_without_activating(&reopened),
+        Some(Err(error)) => {
             tracing::debug!(
                 target: "platform_macos::apps::nsworkspace",
                 pid,
@@ -482,6 +613,7 @@ fn reopen_windowless_cold_launch(
                 "background reopen after windowless cold launch did not complete"
             );
         }
+        None => {}
     }
 }
 
@@ -514,7 +646,34 @@ pub fn open_urls_with_application(
     app_url: &str,
     cfg: &OpenConfig,
 ) -> Result<i32, LaunchError> {
-    super::launch_helper::launch(&LaunchRequest::new(app_url, urls, cfg))
+    open_urls_with_application_within(urls, app_url, cfg, COMPLETION_TIMEOUT)
+}
+
+/// Like [`open_urls_with_application`], bounded by the smaller of `timeout` and
+/// `COMPLETION_TIMEOUT` (30 s) across all launch phases.
+pub fn open_urls_with_application_within(
+    urls: &[String],
+    app_url: &str,
+    cfg: &OpenConfig,
+    timeout: Duration,
+) -> Result<i32, LaunchError> {
+    let deadline = launch_deadline(Instant::now(), Some(timeout));
+    open_urls_with_application_until(urls, app_url, cfg, deadline)
+}
+
+pub(crate) fn open_urls_with_application_until(
+    urls: &[String],
+    app_url: &str,
+    cfg: &OpenConfig,
+    deadline: Instant,
+) -> Result<i32, LaunchError> {
+    let now = Instant::now();
+    let deadline = deadline.min(launch_deadline(now, None));
+    if remaining_budget(deadline, now).is_zero() {
+        return Err(LaunchError::Timeout);
+    }
+    let request = LaunchRequest::new(app_url, urls, cfg);
+    super::launch_helper::launch_until(&request, deadline)
 }
 
 fn open_urls_with_application_in_this_process(
@@ -522,7 +681,11 @@ fn open_urls_with_application_in_this_process(
     app_url: &str,
     cfg: &OpenConfig,
     environment: &BTreeMap<String, String>,
+    deadline: Instant,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
+    if remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(LaunchError::Timeout);
+    }
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
     let config = build_configuration(cfg, ApplicationEvent::Open, environment);
@@ -534,6 +697,9 @@ fn open_urls_with_application_in_this_process(
         .collect::<Result<_, _>>()?;
     let ns_array = NSArray::from_vec(ns_urls);
 
+    if remaining_budget(deadline, Instant::now()).is_zero() {
+        return Err(LaunchError::Timeout);
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
     // callback ownership even though objc2 does not mark the retained app Send.
@@ -554,7 +720,7 @@ fn open_urls_with_application_in_this_process(
         );
     }
 
-    wait_for_completion(rx, reconciliation)
+    wait_for_completion_until(rx, reconciliation, deadline)
 }
 
 // ── Internal helpers ─────────────────────────────────────────────────────────
@@ -793,21 +959,14 @@ fn make_completion_block(
 /// targeting an already-running instance without creating a new one, defer
 /// reconciliation for [`EXISTING_TARGET_GRACE`] so the completion handler can
 /// settle first and deliver the open or reopen event before the helper exits.
-fn wait_for_completion(
+fn wait_for_completion_until(
     rx: std::sync::mpsc::Receiver<CompletionResult>,
     reconciliation: Reconciliation,
-) -> Result<Retained<NSRunningApplication>, LaunchError> {
-    wait_for_completion_within(rx, reconciliation, COMPLETION_TIMEOUT)
-}
-
-fn wait_for_completion_within(
-    rx: std::sync::mpsc::Receiver<CompletionResult>,
-    reconciliation: Reconciliation,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     wait_for_launch_signal(
         rx,
-        timeout,
+        deadline,
         COMPLETION_POLL_INTERVAL,
         reconciliation.grace(),
         || reconciliation.running_application(),
@@ -816,14 +975,13 @@ fn wait_for_completion_within(
 
 fn wait_for_launch_signal<T>(
     rx: std::sync::mpsc::Receiver<Result<T, LaunchError>>,
-    timeout: Duration,
+    deadline: Instant,
     poll_interval: Duration,
     reconcile_grace: Duration,
     mut reconcile: impl FnMut() -> Option<T>,
 ) -> Result<T, LaunchError> {
     let started = Instant::now();
-    let deadline = started + timeout;
-    let reconcile_at = started + reconcile_grace.min(timeout);
+    let reconcile_at = clamped_phase_deadline(started, reconcile_grace, deadline);
     let mut callback_disconnected = false;
 
     loop {
@@ -872,12 +1030,15 @@ fn wait_for_launch_signal<T>(
 #[cfg(test)]
 mod tests {
     use super::{
-        application_event, cold_reopen_bundle_id, cold_reopen_finish_timeout, reconciliation_grace,
-        reconciliation_pid, should_send_cold_reopen, wait_for_cold_launch_window,
-        wait_for_launch_signal, ApplicationEvent, ColdLaunchProbe, ColdLaunchWindowOutcome,
-        LaunchError, Reconciliation, COLD_LAUNCH_FINISH_TIMEOUT, COLD_WINDOW_SETTLE,
-        EXISTING_TARGET_GRACE, K_AE_OPEN_APPLICATION, K_AE_REOPEN_APPLICATION,
+        application_event, clamped_phase_deadline, cold_reopen_bundle_id,
+        cold_reopen_finish_timeout, launch_deadline, open_in_this_process_until,
+        reconciliation_grace, reconciliation_pid, remaining_budget, run_cold_launch_reopen,
+        should_send_cold_reopen, wait_for_cold_launch_window, wait_for_launch_signal,
+        ApplicationEvent, ColdLaunchProbe, ColdLaunchReopenBudgets, ColdLaunchWindowOutcome,
+        LaunchError, LaunchRequest, Reconciliation, COLD_LAUNCH_FINISH_TIMEOUT, COLD_WINDOW_SETTLE,
+        COMPLETION_TIMEOUT, EXISTING_TARGET_GRACE, K_AE_OPEN_APPLICATION, K_AE_REOPEN_APPLICATION,
     };
+    use std::collections::BTreeMap;
     use std::collections::HashSet;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -888,7 +1049,7 @@ mod tests {
         let mut polls = 0;
         let result = wait_for_launch_signal(
             rx,
-            Duration::from_millis(100),
+            Instant::now() + Duration::from_millis(100),
             Duration::from_millis(1),
             Duration::ZERO,
             || {
@@ -908,7 +1069,7 @@ mod tests {
 
         let result = wait_for_launch_signal(
             rx,
-            Duration::from_millis(100),
+            Instant::now() + Duration::from_millis(100),
             Duration::from_millis(1),
             Duration::ZERO,
             || Some(4242),
@@ -922,7 +1083,7 @@ mod tests {
         let (_tx, rx) = mpsc::sync_channel::<Result<i32, LaunchError>>(1);
         let result = wait_for_launch_signal(
             rx,
-            Duration::from_millis(5),
+            Instant::now() + Duration::from_millis(5),
             Duration::from_millis(1),
             Duration::ZERO,
             || None,
@@ -981,7 +1142,7 @@ mod tests {
 
         let result = wait_for_launch_signal(
             rx,
-            Duration::from_secs(5),
+            started + Duration::from_secs(5),
             Duration::from_millis(5),
             grace,
             || {
@@ -1003,7 +1164,7 @@ mod tests {
         let mut polls = 0;
         let cold = wait_for_launch_signal(
             rx,
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             Duration::from_millis(50),
             reconciliation_grace(false, false),
             || {
@@ -1019,7 +1180,7 @@ mod tests {
         let mut polls = 0;
         let new_instance = wait_for_launch_signal(
             rx,
-            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
             Duration::from_millis(1),
             reconciliation_grace(true, true),
             || {
@@ -1048,7 +1209,7 @@ mod tests {
 
         let result = wait_for_launch_signal(
             rx,
-            Duration::from_secs(10),
+            started + Duration::from_secs(10),
             Duration::from_millis(50),
             EXISTING_TARGET_GRACE,
             || {
@@ -1076,7 +1237,7 @@ mod tests {
 
         let result = wait_for_launch_signal(
             rx,
-            Duration::from_secs(10),
+            started + Duration::from_secs(10),
             Duration::from_millis(50),
             EXISTING_TARGET_GRACE,
             || {
@@ -1100,7 +1261,7 @@ mod tests {
         let mut polls = 0;
         let running = wait_for_launch_signal(
             rx,
-            timeout,
+            started + timeout,
             Duration::from_millis(5),
             EXISTING_TARGET_GRACE,
             || {
@@ -1119,7 +1280,7 @@ mod tests {
         let mut polls = 0;
         let timed_out = wait_for_launch_signal(
             rx,
-            timeout,
+            started + timeout,
             Duration::from_millis(5),
             EXISTING_TARGET_GRACE,
             || {
@@ -1137,7 +1298,7 @@ mod tests {
         let mut polls = 0;
         let immediate = wait_for_launch_signal(
             rx,
-            Duration::ZERO,
+            Instant::now(),
             Duration::from_millis(5),
             EXISTING_TARGET_GRACE,
             || {
@@ -1159,7 +1320,7 @@ mod tests {
 
         let result = wait_for_launch_signal(
             rx,
-            Duration::from_secs(5),
+            started + Duration::from_secs(5),
             Duration::from_millis(5),
             grace,
             || {
@@ -1240,6 +1401,7 @@ mod tests {
         let settle = Duration::from_millis(25);
         let started = Instant::now();
         let outcome = wait_for_cold_launch_window(
+            started + Duration::from_secs(10),
             Duration::from_secs(2),
             settle,
             Duration::from_millis(5),
@@ -1261,6 +1423,7 @@ mod tests {
     fn cold_launch_skips_reopen_when_window_appears_during_settle_or_launch() {
         let mut polls = 0;
         let during_launch = wait_for_cold_launch_window(
+            Instant::now() + Duration::from_secs(10),
             Duration::from_secs(2),
             Duration::from_millis(50),
             Duration::from_millis(5),
@@ -1278,6 +1441,7 @@ mod tests {
 
         let mut polls = 0;
         let during_settle = wait_for_cold_launch_window(
+            Instant::now() + Duration::from_secs(10),
             Duration::from_secs(2),
             Duration::from_secs(2),
             Duration::from_millis(5),
@@ -1299,6 +1463,7 @@ mod tests {
         for terminal in [ColdLaunchProbe::Exited, ColdLaunchProbe::FinishedBackground] {
             let mut polls = 0;
             let outcome = wait_for_cold_launch_window(
+                Instant::now() + Duration::from_secs(10),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
                 Duration::from_millis(5),
@@ -1314,6 +1479,7 @@ mod tests {
         let finish = Duration::from_millis(25);
         let started = Instant::now();
         let still_launching = wait_for_cold_launch_window(
+            started + Duration::from_secs(10),
             finish,
             Duration::from_secs(2),
             Duration::from_millis(5),
@@ -1321,6 +1487,258 @@ mod tests {
         );
         assert_eq!(still_launching, ColdLaunchWindowOutcome::ReadyOrSkip);
         assert!(started.elapsed() >= finish);
+    }
+
+    #[test]
+    fn launch_deadline_uses_completion_timeout_or_smaller_caller_limit() {
+        assert_eq!(COMPLETION_TIMEOUT, Duration::from_secs(30));
+
+        let started = Instant::now();
+        assert_eq!(launch_deadline(started, None), started + COMPLETION_TIMEOUT);
+        assert_eq!(
+            launch_deadline(started, Some(Duration::from_secs(5))),
+            started + Duration::from_secs(5)
+        );
+        assert_eq!(
+            launch_deadline(started, Some(Duration::from_secs(90))),
+            started + COMPLETION_TIMEOUT
+        );
+
+        let overall = started + Duration::from_millis(100);
+        assert_eq!(
+            clamped_phase_deadline(started, Duration::from_millis(40), overall),
+            started + Duration::from_millis(40)
+        );
+        assert_eq!(
+            clamped_phase_deadline(started, Duration::from_secs(5), overall),
+            overall
+        );
+        assert_eq!(
+            clamped_phase_deadline(started, Duration::MAX, overall),
+            overall
+        );
+        assert_eq!(
+            clamped_phase_deadline(
+                overall + Duration::from_millis(20),
+                Duration::from_secs(5),
+                overall,
+            ),
+            overall
+        );
+        assert_eq!(
+            remaining_budget(overall, overall + Duration::from_millis(1)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn cold_launch_sub_phase_budgets_clamp_to_shared_deadline() {
+        let started = Instant::now();
+        let total_budget = Duration::from_millis(120);
+        let overall_deadline = started + total_budget;
+        let budgets = ColdLaunchReopenBudgets {
+            finish: COLD_LAUNCH_FINISH_TIMEOUT,
+            settle_after_finish: Duration::from_millis(20),
+            poll_interval: Duration::from_millis(5),
+            reopen: EXISTING_TARGET_GRACE,
+        };
+        let mut polls = 0;
+        let mut observed_reopen_deadline = None;
+
+        let result = run_cold_launch_reopen(
+            overall_deadline,
+            budgets,
+            || {
+                polls += 1;
+                if polls == 1 {
+                    ColdLaunchProbe::Launching
+                } else {
+                    ColdLaunchProbe::FinishedRegularWindowless
+                }
+            },
+            || Some(42),
+            |pid, reopen_deadline| {
+                observed_reopen_deadline = Some(reopen_deadline);
+                let (_tx, rx) = mpsc::sync_channel::<Result<i32, LaunchError>>(1);
+                wait_for_launch_signal(
+                    rx,
+                    reopen_deadline,
+                    Duration::from_millis(5),
+                    EXISTING_TARGET_GRACE,
+                    || Some(pid),
+                )
+            },
+        );
+
+        let elapsed = started.elapsed();
+        assert_eq!(result.unwrap().unwrap(), 42);
+        assert_eq!(observed_reopen_deadline, Some(overall_deadline));
+        assert!(elapsed >= total_budget);
+        assert!(elapsed < Duration::from_secs(2));
+
+        // If a slow probe leaves less than the settle window before the shared
+        // deadline, skip settling instead of sleeping past overall_deadline.
+        let slow_started = Instant::now();
+        let slow_deadline = slow_started + Duration::from_millis(80);
+        let mut slow_polls = 0;
+        let outcome = wait_for_cold_launch_window(
+            slow_deadline,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            || {
+                slow_polls += 1;
+                std::thread::sleep(Duration::from_millis(45));
+                ColdLaunchProbe::FinishedRegularWindowless
+            },
+        );
+        assert_eq!(outcome, ColdLaunchWindowOutcome::ReadyOrSkip);
+        assert_eq!(slow_polls, 1);
+        assert!(slow_started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn exhausted_deadline_after_phase_one_skips_reopen_and_settle_without_waiting() {
+        let started = Instant::now();
+        let phase_one_budget = Duration::from_millis(30);
+        let overall_deadline = started + phase_one_budget;
+
+        let (_tx, rx) = mpsc::sync_channel::<Result<i32, LaunchError>>(1);
+        let pid = wait_for_launch_signal(
+            rx,
+            overall_deadline,
+            Duration::from_millis(5),
+            EXISTING_TARGET_GRACE,
+            || Some(42),
+        )
+        .unwrap();
+        assert_eq!(pid, 42);
+
+        let after_phase_one = Instant::now();
+        let mut probe_calls = 0;
+        let mut prepare_calls = 0;
+        let mut dispatch_calls = 0;
+        let reopened = run_cold_launch_reopen(
+            overall_deadline,
+            ColdLaunchReopenBudgets {
+                finish: Duration::from_secs(5),
+                settle_after_finish: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(5),
+                reopen: Duration::from_secs(5),
+            },
+            || {
+                probe_calls += 1;
+                ColdLaunchProbe::FinishedRegularWindowless
+            },
+            || {
+                prepare_calls += 1;
+                Some(pid)
+            },
+            |_, _| {
+                dispatch_calls += 1;
+            },
+        );
+        assert_eq!(reopened, None);
+        assert_eq!(probe_calls, 0);
+        assert_eq!(prepare_calls, 0);
+        assert_eq!(dispatch_calls, 0);
+        assert!(after_phase_one.elapsed() < Duration::from_millis(200));
+
+        // Exhausting the deadline while preparing reopen also skips dispatch.
+        let prep_deadline = Instant::now() + Duration::from_millis(60);
+        let mut prep_dispatch_calls = 0;
+        let prep_reopened = run_cold_launch_reopen(
+            prep_deadline,
+            ColdLaunchReopenBudgets {
+                finish: Duration::from_secs(2),
+                settle_after_finish: Duration::from_millis(10),
+                poll_interval: Duration::from_millis(5),
+                reopen: Duration::from_secs(5),
+            },
+            || ColdLaunchProbe::FinishedRegularWindowless,
+            || {
+                std::thread::sleep(Duration::from_millis(70));
+                Some(pid)
+            },
+            |_, _| {
+                prep_dispatch_calls += 1;
+            },
+        );
+        assert_eq!(prep_reopened, None);
+        assert_eq!(prep_dispatch_calls, 0);
+
+        // open_in_this_process_until fails immediately when already expired.
+        let request = LaunchRequest {
+            app: "com.example.App".to_owned(),
+            urls: Vec::new(),
+            arguments: Vec::new(),
+            environment: BTreeMap::new(),
+            creates_new_instance: false,
+            apple_event_bundle_id: None,
+            timeout_ms: None,
+        };
+        assert!(matches!(
+            open_in_this_process_until(&request, Instant::now()),
+            Err(LaunchError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn normal_cold_launch_with_ample_deadline_runs_full_reopen_and_settle_flow() {
+        let started = Instant::now();
+        let overall_deadline = launch_deadline(started, None);
+        let settle = Duration::from_millis(25);
+        let reopen_limit = Duration::from_millis(40);
+        let mut probe_calls = 0;
+        let mut prepared = false;
+        let mut dispatched = false;
+        let mut reopen_budget_seen = Duration::ZERO;
+
+        let result = run_cold_launch_reopen(
+            overall_deadline,
+            ColdLaunchReopenBudgets {
+                finish: Duration::from_secs(2),
+                settle_after_finish: settle,
+                poll_interval: Duration::from_millis(5),
+                reopen: reopen_limit,
+            },
+            || {
+                probe_calls += 1;
+                if probe_calls < 3 {
+                    ColdLaunchProbe::Launching
+                } else {
+                    ColdLaunchProbe::FinishedRegularWindowless
+                }
+            },
+            || {
+                prepared = true;
+                Some(77)
+            },
+            |pid, reopen_deadline| {
+                dispatched = true;
+                assert!(reopen_deadline < overall_deadline);
+                reopen_budget_seen = remaining_budget(reopen_deadline, Instant::now());
+                let (tx, rx) = mpsc::sync_channel(1);
+                tx.send(Ok(pid)).unwrap();
+                wait_for_launch_signal(
+                    rx,
+                    reopen_deadline,
+                    Duration::from_millis(5),
+                    EXISTING_TARGET_GRACE,
+                    || None,
+                )
+            },
+        );
+
+        let elapsed = started.elapsed();
+        assert_eq!(result.unwrap().unwrap(), 77);
+        assert!(probe_calls >= 3);
+        assert!(prepared);
+        assert!(dispatched);
+        assert!(reopen_budget_seen > Duration::ZERO);
+        assert!(reopen_budget_seen <= reopen_limit);
+        assert!(elapsed >= settle);
+        assert!(elapsed < Duration::from_secs(2));
     }
 }
 

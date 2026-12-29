@@ -278,17 +278,21 @@ impl SpacesdClient {
             .as_str()
             .into_client_request()
             .map_err(|e| Error::Protocol(format!("invalid WebSocket URL: {e}")))?;
-        HeaderInjector::new(&options.channel_config())?
-            .apply(&mut request)
+        // Same proxy routing as RPC; the deadline covers the whole setup,
+        // fetching the gateway credentials included.
+        let deadline = options.connect_timeout.max(Duration::from_secs(5));
+        let started = tokio::time::Instant::now();
+        let injector = HeaderInjector::new(&options.channel_config())?;
+        tokio::time::timeout(deadline, injector.apply(&mut request))
             .await
+            .map_err(|_| Error::Transport(format!("WebSocket {url}: timed out")))?
             .map_err(|e| Error::Transport(e.to_string()))?;
         ensure_crypto_provider();
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_TUNNEL_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_TUNNEL_MESSAGE_BYTES));
-        // Same proxy routing as RPC; the deadline covers the whole setup.
-        let deadline = options.connect_timeout.max(Duration::from_secs(5));
-        match crate::connect_websocket(request, Some(config), deadline).await {
+        let left = deadline.saturating_sub(started.elapsed());
+        match crate::connect_websocket(request, Some(config), left).await {
             Ok((ws, _)) => Ok(ws),
             Err(tungstenite::Error::Http(resp)) => {
                 let status = resp.status();

@@ -2,6 +2,8 @@
 scoring must produce the expected accuracy/ECE/validity."""
 from __future__ import annotations
 
+import pytest
+
 from cua_bench_s1.eval.adapter import OracleAdapter, RandomAdapter, option_key
 from cua_bench_s1.eval.runner import run, summarize
 from cua_bench_s1.eval.scoring import (accuracy, element_accuracy,
@@ -84,3 +86,69 @@ def test_random_adapter_produces_valid_distributions():
     tasks = [_make_task("t1", "click")]
     results = run(tasks, RandomAdapter(seed=0), "text")
     assert results[0].valid
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_probability_is_invalid_not_a_lucky_answer(bad):
+    task = _make_task("t1", "click")
+    result = score_task(task, {option_key("el_0", "click"): bad, option_key("el_0", "skip"): 0.0})
+    assert not result.valid
+    assert not result.correct
+    assert result.reason == "non-finite probability"
+    assert expected_calibration_error([result]) == 0.0
+
+
+@pytest.mark.parametrize("output", [
+    None,
+    ["click"],
+    {None: 1.0, "x": 0.0},
+    {option_key("el_0", "click"): None, option_key("el_0", "skip"): 0.0},
+    {option_key("el_0", "click"): "1.0", option_key("el_0", "skip"): 0.0},
+    {option_key("el_0", "click"): 10**400, option_key("el_0", "skip"): 0.0},
+])
+def test_malformed_adapter_output_is_a_wrong_answer_not_a_crash(output):
+    task = _make_task("t1", "click")
+    result = score_task(task, output)
+    assert not result.valid
+    assert not result.correct
+    assert result.reason
+
+
+@pytest.mark.parametrize("gold", ["click", "skip"])
+def test_a_tie_is_never_a_correct_answer(gold):
+    uniform = {option_key("el_0", "click"): 0.5, option_key("el_0", "skip"): 0.5}
+    result = score_task(_make_task("t1", gold), uniform)
+    assert result.valid
+    assert not result.correct
+    assert result.per_element_predicted["el_0"] not in ("click", "skip")
+    assert result.confidence == 0.5
+
+
+@pytest.mark.parametrize("modality", ["text", "multimodal"])
+def test_a_model_under_test_never_sees_the_gold(modality):
+    task = _make_task("t1", "click")
+    task.modality_available = ["text", "multimodal"]
+    task.screenshot = "shot.png"
+    task.provenance = {
+        "request": "Send the form",
+        "subtask": "Press Submit",
+        "prior_actions": ["fill"],
+        "gold_action": "click",
+        "raw_action": "{}",
+        "dom_elements": [{"label": "Submit"}],
+    }
+    seen = []
+
+    class Spy:
+        name = "spy"
+
+        def predict(self, task, modality):
+            seen.append(task)
+            return {option_key("el_0", "click"): 1.0, option_key("el_0", "skip"): 0.0}
+
+    results = run([task], Spy(), modality)
+    assert seen[0].expected == {}
+    assert set(seen[0].provenance) == {"request", "subtask", "prior_actions"}
+    assert seen[0].goal == task.goal
+    assert results[0].correct
+    assert task.expected == {"el_0": "click"}

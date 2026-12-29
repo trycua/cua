@@ -2,9 +2,9 @@
 //! comes from the end of a long log, an attachment is never replaced, a run
 //! id is never a path, and a repository's credentials are not kept.
 
-use cua_agents::{Agents, Attachment, RunOptions};
+use cua_agents::{Agents, Attachment, RunOptions, RunStatus};
 use cua_spacesd_client::testing::{MockAuth, MockServer};
-use cua_spacesd_client::{ConnectOptions, SpacesdClient};
+use cua_spacesd_client::{Command, ConnectOptions, SpacesdClient};
 use serde_json::{Value, json};
 
 async fn agents(server: &MockServer) -> Agents {
@@ -125,4 +125,163 @@ async fn a_runs_record_does_not_keep_the_repos_credentials() {
     let meta = server.state.file(&format!("{}/meta.json", run.run_dir));
     let meta: Value = serde_json::from_slice(&meta.unwrap()).unwrap();
     assert_eq!(meta["repo"], "https://git.example/o/r");
+}
+
+/// A run's files as [`Agents::start`] leaves them, with `state` as its state.
+fn put_run(server: &MockServer, agents: &Agents, state: Vec<u8>) -> String {
+    let dir = agents.run_dir("run-1");
+    let meta = json!({"run_id": "run-1", "harness": "goose", "prompt": "hi", "cwd": "/w",
+        "created_at": 1.0});
+    server
+        .state
+        .put_file(&format!("{dir}/meta.json"), meta.to_string().into());
+    server.state.put_file(&format!("{dir}/state.json"), state);
+    dir
+}
+
+/// A process that holds the run's tag, as its runner does.
+fn runner() -> Command {
+    Command::new("sleep").arg("600000").tag("cua-agent/run-1")
+}
+
+#[tokio::test]
+async fn a_huge_state_file_is_not_read_into_memory() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let mut state = br#"{"status":"idle","turn":2,"pad":""#.to_vec();
+    state.resize(17 * 1024 * 1024, b'x');
+    state.extend_from_slice(b"\"}");
+    put_run(&server, &agents, state);
+    let s = agents.status("run-1").await.unwrap();
+    assert_eq!(s.status, RunStatus::Unknown);
+    assert!(s.reason.contains("is over 16 MB"), "{}", s.reason);
+    // It can still be stopped and removed.
+    agents.guest().spawn(runner()).await.unwrap().detach();
+    agents.remove("run-1").await.unwrap();
+    assert!(
+        server
+            .state
+            .last_pid()
+            .is_some_and(|p| server.state.process_end(p).is_some())
+    );
+    assert!(server.state.files().is_empty());
+}
+
+#[tokio::test]
+async fn an_install_that_never_stops_reporting_keeps_only_the_newest_reports() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let line = |n: u32| {
+        format!(
+            "CUA_PROGRESS {}\n",
+            json!({"id": "node", "phase": "download", "detail": n.to_string()})
+        )
+    };
+    let flood: String = (0..5000).map(line).collect();
+    server
+        .state
+        .canned_output
+        .lock()
+        .unwrap()
+        .push(("node".into(), flood));
+    let mut told = 0;
+    let kept = agents.ensure(&["node"], |_| told += 1).await.unwrap();
+    assert_eq!(told, 5000);
+    assert_eq!(kept.len(), 1000);
+    assert_eq!(kept.last().unwrap().detail, "4999");
+}
+
+#[tokio::test]
+async fn a_run_that_could_not_start_leaves_no_credentials_behind() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let quick = ConnectOptions::parse(&server.url())
+        .unwrap()
+        .start_timeout(std::time::Duration::from_secs(1));
+    let guest = SpacesdClient::connect(quick).await.unwrap();
+    let agents = Agents::new(guest).await.unwrap();
+    // Once the credentials are written, no process starts any more.
+    let state = server.state.clone();
+    let watch = tokio::spawn(async move {
+        while !state
+            .files()
+            .iter()
+            .any(|(p, _)| p.ends_with("/secrets.json"))
+        {
+            tokio::task::yield_now().await;
+        }
+        state
+            .silent_start
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    agents
+        .start(
+            "claude-code",
+            "look",
+            options(vec![file("notes.txt", "one")]),
+        )
+        .await
+        .unwrap_err();
+    watch.await.unwrap();
+    let left: Vec<String> = server
+        .state
+        .files()
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| p.contains("/.cua/agents/run-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
+async fn a_message_sent_as_another_restarts_the_run_is_accepted() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = put_run(
+        &server,
+        &agents,
+        br#"{"status":"exited","turn":1}"#.to_vec(),
+    );
+    let before = agents.status("run-1").await.unwrap();
+    assert_eq!(before.alive, Some(false));
+    // The other message's restart comes in between.
+    agents.guest().spawn(runner()).await.unwrap().detach();
+    agents
+        .send_after("run-1", "and this", vec![], &before, None)
+        .await
+        .unwrap();
+    let inbox = format!("{dir}/inbox/");
+    let waiting = server.state.files();
+    assert_eq!(
+        waiting
+            .iter()
+            .filter(|(p, _)| p.starts_with(&inbox))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_does_not_stop_is_not_removed() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = put_run(
+        &server,
+        &agents,
+        br#"{"status":"running","turn":1}"#.to_vec(),
+    );
+    let guest = agents.guest().clone();
+    guest.spawn(runner()).await.unwrap().detach();
+    // Whatever ends it, it is there again at once.
+    let back = tokio::spawn(async move {
+        loop {
+            if let Ok(h) = guest.spawn(runner()).await {
+                h.detach();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    let e = agents.remove("run-1").await.unwrap_err();
+    back.abort();
+    assert!(e.to_string().contains("did not stop"), "{e}");
+    assert!(server.state.file(&format!("{dir}/meta.json")).is_some());
 }

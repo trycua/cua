@@ -656,3 +656,36 @@ mod bounded_reads {
         );
     }
 }
+
+#[test]
+fn a_forked_subagent_does_not_pass_for_its_parent() {
+    const PARENT: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const CHILD: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+    let d = tempfile::tempdir().unwrap();
+    let day = d.path().join(".codex/sessions/2026/11/05");
+    std::fs::create_dir_all(&day).unwrap();
+    let own = |id: &str, source: serde_json::Value| serde_json::json!({"type": "session_meta", "payload": {"id": id, "source": source}});
+    let said = |text: &str| {
+        serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}]}})
+    };
+    let parent = own(PARENT, "cli".into());
+    let spawned = own(CHILD, serde_json::json!({"subagent": "review"}));
+    std::fs::write(
+        day.join(format!("rollout-2026-11-05T10-00-00-{PARENT}.jsonl")),
+        format!("{parent}\n{}\n", said("mend the kettle")),
+    )
+    .unwrap();
+    // A fork starts with its own record, then its parent's history.
+    std::fs::write(
+        day.join(format!("rollout-2026-11-05T10-05-00-{CHILD}.jsonl")),
+        format!("{spawned}\n{parent}\n{}\n", said("mend the kettle")),
+    )
+    .unwrap();
+    let roots = Roots::under_home(d.path());
+    let ids: Vec<_> = recent(&roots, &ListOptions::default())
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, [PARENT]);
+}

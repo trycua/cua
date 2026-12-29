@@ -79,6 +79,8 @@ use std::{
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(CAPTURE_TIMEOUT_MS_DEFAULT);
 const DISPLAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Trailing budget reserved for `SkyLight` on-Space fallback during both
+/// `ScreenCaptureKit` busy-waits and live execution.
 const SKYLIGHT_NEEDS: Duration = Duration::from_secs(1);
 
 type Gate = LazyLock<Arc<SingleFlight>>;
@@ -175,11 +177,43 @@ impl ShotBackend {
     }
 }
 
+/// Execution share for `ScreenCaptureKit`. When `SkyLight` fallback is
+/// eligible and strictly more than [`SKYLIGHT_NEEDS`] remains, subtract
+/// [`SKYLIGHT_NEEDS`] so a slow capture leaves time for `SkyLight` without
+/// extending the outer deadline.
+fn sck_execution_share(left: Duration, skylight_eligible: bool) -> Duration {
+    if skylight_eligible && left > SKYLIGHT_NEEDS {
+        left.saturating_sub(SKYLIGHT_NEEDS)
+    } else {
+        left
+    }
+}
+
+/// Portion of `share_deadline` still overlapping the trailing
+/// [`SKYLIGHT_NEEDS`] reserve before `outer_deadline`, so a `Busy` wait stops
+/// at `outer_deadline - SKYLIGHT_NEEDS` without subtracting the reserve a
+/// second time after [`route_recording`] already carved it out.
+fn sck_busy_wait_reserve(
+    share_deadline: Instant,
+    outer_deadline: Instant,
+    off_space: bool,
+) -> Duration {
+    if off_space {
+        return Duration::ZERO;
+    }
+    let Some(reserved_cutoff) = outer_deadline.checked_sub(SKYLIGHT_NEEDS) else {
+        return SKYLIGHT_NEEDS;
+    };
+    share_deadline.saturating_duration_since(reserved_cutoff)
+}
+
 /// Ask one backend after the other within `deadline`, each with a share of
 /// what is left, until one has an image. `None` when none had.
 ///
-/// Once ScreenCaptureKit hangs, WindowServer is likely saturated: another
-/// blocking capture would only add to it.
+/// A prior stalled ScreenCaptureKit worker skips both remaining backends so
+/// callers do not pile onto a wedged capture path. When a running on-Space
+/// ScreenCaptureKit capture hits its capped deadline, `screencapture` is
+/// skipped and `SkyLight` runs within the reserved [`SKYLIGHT_NEEDS`] window.
 #[cfg(test)]
 fn route<T>(
     off_space: bool,
@@ -216,7 +250,8 @@ fn route_recording<T>(
         [Screencapturekit, Screencapture, Skylight]
     };
     let mut attempts = Vec::with_capacity(order.len());
-    let mut hung = false;
+    let mut sck_stalled = false;
+    let mut sck_timed_out = false;
     let mut sck_busy = false;
     for (index, backend) in order.into_iter().enumerate() {
         let started = now();
@@ -230,7 +265,7 @@ fn route_recording<T>(
             skip("capture deadline expired")
         } else if backend == Screencapture && tool_off {
             Err(tool::off())
-        } else if hung {
+        } else if sck_stalled || (backend == Screencapture && sck_timed_out) {
             skip("skipped after ScreenCaptureKit timeout or stall")
         } else if backend == Screencapture && sck_busy {
             skip("skipped screencapture while ScreenCaptureKit capture is busy")
@@ -239,8 +274,7 @@ fn route_recording<T>(
         } else {
             let share = match backend {
                 _ if last => left,
-                // Everything after it is worse, or as slow.
-                Screencapturekit if !off_space => left,
+                Screencapturekit if !off_space => sck_execution_share(left, true),
                 Screencapture => left - SKYLIGHT_NEEDS.min(left * 2 / 3),
                 _ => left * 7 / 10,
             };
@@ -251,8 +285,8 @@ fn route_recording<T>(
             Ok(image) => (Some(image), AttemptOutcome::Ok, None),
             Err(miss) => (None, miss.outcome, Some(miss.detail)),
         };
-        hung |= backend == Screencapturekit
-            && matches!(outcome, AttemptOutcome::Timeout | AttemptOutcome::Stalled);
+        sck_stalled |= backend == Screencapturekit && outcome == AttemptOutcome::Stalled;
+        sck_timed_out |= backend == Screencapturekit && outcome == AttemptOutcome::Timeout;
         sck_busy |= backend == Screencapturekit && outcome == AttemptOutcome::Busy;
         let ms = now().saturating_duration_since(started).as_millis();
         let attempt = ShotAttempt {
@@ -272,9 +306,11 @@ fn route_recording<T>(
     (None, attempts)
 }
 
-/// Run native capture routing after a `shared_display` skip, skipping native
-/// fallback when `shared_display` already exhausted the full capture deadline
-/// (`AttemptOutcome::SkippedBudget`).
+/// Run native capture routing after a `shared_display` skip. When
+/// `shared_display` timed out under its sub-budget
+/// (`AttemptOutcome::SkippedBudget`) while budget remains before `deadline`,
+/// native fallback still runs; routing is skipped only once `deadline` itself
+/// has been exhausted.
 fn route_after_shared_display<T>(
     off_space: bool,
     tool_off: bool,
@@ -284,10 +320,11 @@ fn route_after_shared_display<T>(
     ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
     recorder: &ShotRecorder,
 ) -> (Option<T>, Vec<ShotAttempt>) {
-    let (taken, mut attempts) = if shared_display_skip
+    let exhausted = shared_display_skip
         .as_ref()
         .is_some_and(|skip| skip.outcome == AttemptOutcome::SkippedBudget)
-    {
+        && deadline.saturating_duration_since(now()).is_zero();
+    let (taken, mut attempts) = if exhausted {
         (None, Vec::new())
     } else {
         route_recording(off_space, tool_off, deadline, now, ask, recorder)
@@ -300,8 +337,19 @@ fn route_after_shared_display<T>(
 
 /// Why no backend had an image.
 fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duration) -> Refusal {
-    use AttemptOutcome::{SkippedBudget, Timeout};
-    let late = |attempt: &ShotAttempt| matches!(attempt.outcome, Timeout | SkippedBudget);
+    use AttemptOutcome::{Disabled, SkippedBudget, Timeout};
+    // `shared_display` runs under an opportunistic sub-budget so its own
+    // `SkippedBudget` counts as `timed_out` only when no native backend ran or
+    // when a native backend itself returned `Timeout` or `SkippedBudget`.
+    let is_native = |attempt: &ShotAttempt| attempt.backend != shared_display::BACKEND_NAME;
+    let native_ran = attempts
+        .iter()
+        .any(|attempt| is_native(attempt) && attempt.outcome != Disabled);
+    let late = |attempt: &ShotAttempt| match attempt.outcome {
+        Timeout => true,
+        SkippedBudget => is_native(attempt) || !native_ran,
+        _ => false,
+    };
     if attempts.iter().any(late) {
         let detail = format!("the capture took over {} ms", took.as_millis());
         return no_image(detail).reason("timed_out");
@@ -387,18 +435,12 @@ fn capture_window(
         let elapsed_ms =
             || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match shared_display::try_crop_window(seen, off_space, &root, &path, deadline) {
-            Ok((pixels, now)) => {
+            Ok((pixels, now, timings)) => {
                 // `try_crop_window` already resolved and cached `seen`'s parent
                 // via `parent::query_window_parent_cached_within` and confirmed
                 // `now` matches `seen` (`window_id`, `pid`, `layer`, bounds),
                 // so skip calling `parent::prewarm_if_eligible` a second time.
-                let attempt = ShotAttempt {
-                    backend: shared_display::BACKEND_NAME,
-                    ms: elapsed_ms(),
-                    outcome: AttemptOutcome::Ok,
-                    retake: false,
-                    detail: None,
-                };
+                let attempt = shared_display::ok_attempt(elapsed_ms(), &timings);
                 recorder.record(attempt.clone());
                 let b = now.bounds.clone();
                 return (
@@ -414,8 +456,9 @@ fn capture_window(
                     Some(now),
                 );
             }
-            Err(reason) => {
-                let skip = shared_display::skip_attempt(reason, elapsed_ms());
+            Err((reason, timings)) => {
+                let skip =
+                    shared_display::skip_attempt_with_timings(reason, elapsed_ms(), Some(&timings));
                 recorder.record(skip.clone());
                 shared_display_skip = Some(skip);
             }
@@ -426,23 +469,19 @@ fn capture_window(
         let native = image.dimensions().map_err(Miss::error)?;
         Ok((RawCapture { image, native }, None))
     };
-    let ask = |backend, deadline| match backend {
-        ShotBackend::Screencapture => tool::capture(Some(id), deadline).and_then(unplaced),
+    let ask = |backend, share_deadline| match backend {
+        ShotBackend::Screencapture => tool::capture(Some(id), share_deadline).and_then(unplaced),
         ShotBackend::Skylight => {
             let expected = off_space.then_some((seen.bounds.width, seen.bounds.height));
-            bounded(&SKYLIGHT, "SkyLight", deadline, move |_| {
+            bounded(&SKYLIGHT, "SkyLight", share_deadline, move |_| {
                 backing_store(id, expected)
             })
             .and_then(unplaced)
         }
         ShotBackend::Screencapturekit => {
             let asked = Instant::now();
-            let reserve = if off_space {
-                Duration::ZERO
-            } else {
-                SKYLIGHT_NEEDS
-            };
-            let captured = coalesce::capture_window(seen, cap, deadline, reserve)?;
+            let reserve = sck_busy_wait_reserve(share_deadline, deadline, off_space);
+            let captured = coalesce::capture_window(seen, cap, share_deadline, reserve)?;
             WARMUP.mark_ready(asked.elapsed().as_millis() as u64);
             Ok((
                 RawCapture {

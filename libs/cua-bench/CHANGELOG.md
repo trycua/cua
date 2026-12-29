@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.61](https://github.com/trycua/cua/compare/bench-v0.4.60...bench-v0.4.61) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop false scores, deleted runs and hung agents ([#11176](https://github.com/trycua/cua/issues/11176)) ([6bce5d5](https://github.com/trycua/cua/commit/6bce5d555d964219e1c74d4f7855a3eb521dfd1f))
+
 ## [0.4.60](https://github.com/trycua/cua/compare/bench-v0.4.59...bench-v0.4.60) (2026-12-29)
 
 

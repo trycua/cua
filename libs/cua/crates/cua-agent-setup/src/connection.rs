@@ -302,7 +302,7 @@ pub(crate) fn base_command(env: &HostEnv, program: &Path) -> Command {
     // The agent and cua read their homes from HOME; a GUI app has no shell
     // PATH, so the dirs the agent was found in come along.
     cmd.env("HOME", &env.home);
-    if let Ok(path) = std::env::join_paths(&env.path) {
+    if let Some(path) = env.path_var() {
         cmd.env("PATH", path);
     }
     for (k, v) in &env.vars {

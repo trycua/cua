@@ -238,6 +238,6 @@ describe("input mapping", () => {
     expect(normalizePoint(-5, 500, rect)).toEqual({ x_normalized: 0, y_normalized: 1 });
     expect(pointerButton(0)).toBe("left");
     expect(pointerButton(2)).toBe("right");
-    expect(pointerButton(9)).toBe("left");
+    expect(pointerButton(3)).toBeNull(); // back: not a left click
   });
 });

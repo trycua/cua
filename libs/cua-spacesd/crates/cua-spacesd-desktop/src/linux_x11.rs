@@ -538,9 +538,34 @@ pub(crate) fn close(
     )
 }
 
+/// Where the client sits inside its window manager frame. A client whose
+/// parent is the root (no window manager, or one that does not reparent) has
+/// no frame: its geometry is then its own position on the screen.
+fn frame_offset(
+    conn: &RustConnection,
+    root: Window,
+    window: Window,
+) -> Result<(i32, i32), ProviderError> {
+    let parent = conn
+        .query_tree(window)
+        .map_err(x_error)?
+        .reply()
+        .map_err(x_error)?
+        .parent;
+    if parent == root {
+        return Ok((0, 0));
+    }
+    let geometry = conn
+        .get_geometry(window)
+        .map_err(x_error)?
+        .reply()
+        .map_err(x_error)?;
+    Ok((i32::from(geometry.x), i32::from(geometry.y)))
+}
+
 pub(crate) fn set_bounds(
     conn: &RustConnection,
-    _root: Window,
+    root: Window,
     window: Window,
     position: Option<(i32, i32)>,
     size: Option<(u32, u32)>,
@@ -552,21 +577,7 @@ pub(crate) fn set_bounds(
     if let Some((x, y)) = position {
         // Keep the client (not the frame) at the requested point: offset by
         // the decoration the WM added above/left of the client.
-        let (frame_dx, frame_dy) = conn
-            .translate_coordinates(window, _root, 0, 0)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .zip(
-                conn.get_geometry(window)
-                    .ok()
-                    .and_then(|cookie| cookie.reply().ok()),
-            )
-            .map(|(absolute, geometry)| {
-                // `geometry` is relative to the parent (the WM frame).
-                let _ = absolute;
-                (i32::from(geometry.x), i32::from(geometry.y))
-            })
-            .unwrap_or((0, 0));
+        let (frame_dx, frame_dy) = frame_offset(conn, root, window)?;
         aux = aux.x(x - frame_dx).y(y - frame_dy);
     }
     if let Some((width, height)) = size {
@@ -590,9 +601,180 @@ pub(crate) fn sync(conn: &RustConnection) -> Result<(), ProviderError> {
     Ok(())
 }
 
+/// A scripted X server on a socket pair, so requests are tested as they go
+/// over the wire without a display.
+#[cfg(test)]
+pub(crate) mod fake_server {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use x11rb::protocol::xproto::{Setup, Window};
+    use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+    pub(crate) const ROOT: Window = 1;
+    pub(crate) const CLIENT: Window = 0x20_0001;
+
+    /// Core request opcodes, and the ones given to the extensions.
+    pub(crate) const CONFIGURE_WINDOW: u8 = 12;
+    const GET_GEOMETRY: u8 = 14;
+    const QUERY_TREE: u8 = 15;
+    const GET_INPUT_FOCUS: u8 = 43;
+    pub(crate) const FREE_PIXMAP: u8 = 54;
+    pub(crate) const CLEAR_AREA: u8 = 61;
+    pub(crate) const GET_IMAGE: u8 = 73;
+    const QUERY_EXTENSION: u8 = 98;
+    const EXTENSIONS: u8 = 140;
+    pub(crate) const NAME_WINDOW_PIXMAP: (u8, u8) = (EXTENSIONS, 6);
+
+    /// One request as the server read it.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Request {
+        pub opcode: u8,
+        /// An extension's own request code.
+        pub minor: u8,
+        pub body: Vec<u8>,
+        pub at: Instant,
+    }
+
+    impl Request {
+        pub(crate) fn word(&self, index: usize) -> u32 {
+            u32::from_ne_bytes(self.body[index * 4..index * 4 + 4].try_into().unwrap())
+        }
+    }
+
+    pub(crate) type Requests = Arc<Mutex<Vec<Request>>>;
+
+    /// What the server answers for its one client window.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Script {
+        pub parent: Window,
+        /// Relative to the parent; 2x2 pixels.
+        pub position: (i16, i16),
+        /// `GetImage` requests refused (BadMatch) before one succeeds.
+        pub failed_images: usize,
+        /// Requests served before the server goes away.
+        pub requests: usize,
+    }
+
+    impl Default for Script {
+        fn default() -> Self {
+            Self {
+                parent: ROOT,
+                position: (0, 0),
+                failed_images: 0,
+                requests: usize::MAX,
+            }
+        }
+    }
+
+    pub(crate) fn connect(script: Script) -> (RustConnection, Requests) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let requests = Requests::default();
+        let log = requests.clone();
+        std::thread::spawn(move || serve(server, script, &log));
+        let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+        let setup = Setup {
+            resource_id_base: 0x40_0000,
+            resource_id_mask: 0x1f_ffff,
+            maximum_request_length: u16::MAX,
+            ..Setup::default()
+        };
+        let conn = RustConnection::for_connected_stream(stream, setup).unwrap();
+        (conn, requests)
+    }
+
+    fn serve(mut socket: UnixStream, script: Script, log: &Requests) {
+        let mut images = 0;
+        for sequence in 1..=script.requests {
+            let mut header = [0u8; 4];
+            if socket.read_exact(&mut header).is_err() {
+                return;
+            }
+            let length = u16::from_ne_bytes([header[2], header[3]]) as usize * 4;
+            let mut body = vec![0u8; length - 4];
+            if socket.read_exact(&mut body).is_err() {
+                return;
+            }
+            let opcode = header[0];
+            log.lock().unwrap().push(Request {
+                opcode,
+                minor: header[1],
+                body,
+                at: Instant::now(),
+            });
+            // Every reply here is 32 bytes and a payload.
+            let mut reply = vec![0u8; 32];
+            reply[0] = 1;
+            reply[2..4].copy_from_slice(&(sequence as u16).to_ne_bytes());
+            match opcode {
+                GET_GEOMETRY => {
+                    reply[1] = 24;
+                    reply[8..12].copy_from_slice(&ROOT.to_ne_bytes());
+                    reply[12..14].copy_from_slice(&script.position.0.to_ne_bytes());
+                    reply[14..16].copy_from_slice(&script.position.1.to_ne_bytes());
+                    reply[16..18].copy_from_slice(&2u16.to_ne_bytes());
+                    reply[18..20].copy_from_slice(&2u16.to_ne_bytes());
+                }
+                QUERY_TREE => {
+                    reply[8..12].copy_from_slice(&ROOT.to_ne_bytes());
+                    reply[12..16].copy_from_slice(&script.parent.to_ne_bytes());
+                }
+                QUERY_EXTENSION => {
+                    reply[8] = 1;
+                    reply[9] = EXTENSIONS;
+                }
+                GET_IMAGE => {
+                    images += 1;
+                    if images <= script.failed_images {
+                        reply[0] = 0;
+                        reply[1] = 8;
+                        reply[10] = GET_IMAGE;
+                    } else {
+                        reply[1] = 24;
+                        reply[4..8].copy_from_slice(&4u32.to_ne_bytes());
+                        reply.extend_from_slice(&[7u8; 16]);
+                    }
+                }
+                GET_INPUT_FOCUS => {}
+                _ => continue,
+            }
+            if socket.write_all(&reply).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ConfigureWindow` positions are relative to the parent. Without a
+    /// frame around it, a window's own position is not a decoration size.
+    #[test]
+    fn set_bounds_offsets_by_the_frame_only_when_there_is_one() {
+        use fake_server::{Script, CLIENT, CONFIGURE_WINDOW, ROOT};
+        let configured = |parent, position| {
+            let (conn, requests) = fake_server::connect(Script {
+                parent,
+                position,
+                ..Script::default()
+            });
+            set_bounds(&conn, ROOT, CLIENT, Some((500, 300)), None).unwrap();
+            let requests = requests.lock().unwrap();
+            let request = requests
+                .iter()
+                .find(|request| request.opcode == CONFIGURE_WINDOW)
+                .expect("a ConfigureWindow");
+            // Window, value mask, then x and y.
+            (request.word(2) as i32, request.word(3) as i32)
+        };
+        assert_eq!(configured(ROOT, (200, 100)), (500, 300));
+        // In a frame with a 4 px border and a 24 px title bar.
+        assert_eq!(configured(0x30_0001, (4, 24)), (496, 276));
+    }
 
     fn window() -> X11Window {
         X11Window {

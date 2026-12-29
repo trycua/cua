@@ -1408,11 +1408,15 @@ def tree_state() -> Tuple[str, bool]:
     return git_checked("rev-parse", "HEAD").strip(), worktree_clean()
 
 
-def save_state(results: List[Result], mode: str, seconds: float, *, start: Tuple[str, bool], base: Optional[str] = None) -> dict:
+def save_state(results: List[Result], mode: str, seconds: float, *, start: Optional[Tuple[str, bool]] = None, base: Optional[str] = None) -> dict:
     # `start` is the tree the checks began on. A commit made while they ran was not tested.
-    head, _ = start
+    if start is None:
+        head, clean = tree_state()
+    else:
+        head, _ = start
+        clean = start == (head, True) == tree_state()
     data = {
-        "head": head, "clean": start == (head, True) == tree_state(), "mode": mode,
+        "head": head, "clean": clean, "mode": mode,
         "base": base, "seconds": round(seconds, 1),
         "passed": [r.check.id for r in results if r.status in ("pass", "fixed")],
         "failed": [r.check.id for r in results if r.status == "FAIL"],

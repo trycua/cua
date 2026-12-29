@@ -362,6 +362,22 @@ class ChangeSet(unittest.TestCase):
         tested, state = self.run_with_check("true")
         self.assertEqual((state["head"], state["clean"]), (tested, True))
 
+    def test_save_state_defaults_to_current_tree_and_rejects_drift_from_start(self):
+        results = [ci.Result(ci.Check("t", "t", "true"), "pass")]
+        default_clean = ci.save_state(results, "quick", 1.0, base=self.base)
+        self.assertEqual((default_clean["head"], default_clean["clean"]), (self.base, True))
+
+        start_clean = ci.tree_state()
+        (self.repo / "dirty.txt").write_text("x\n")
+        self.assertFalse(ci.save_state(results, "quick", 1.0)["clean"])
+        self.assertFalse(ci.save_state(results, "quick", 1.0, start=start_clean)["clean"])
+
+        start_dirty = ci.tree_state()
+        self.commit("later")
+        for start in (start_clean, start_dirty):
+            state = ci.save_state(results, "quick", 1.0, start=start, base=self.base)
+            self.assertEqual((state["head"], state["clean"]), (self.base, False))
+
 
 class Sync(unittest.TestCase):
     def test_every_mirrored_command_is_still_in_its_workflow(self):

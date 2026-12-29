@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { InteractiveInputEvent } from "./core/mediaWire";
-import { ActionLog, frameRecording, isRecorderUrl } from "./recorder";
+import { ActionLog, frameRecording, isRecorderUrl, SkillRecorder } from "./recorder";
 
 describe("skill recording", () => {
   it("turns input into click, double click, drag, type and key steps", () => {
@@ -49,4 +49,81 @@ describe("skill recording", () => {
       expect(isRecorderUrl(url), url).toBe(false);
     }
   });
+});
+
+describe("sending a recording", () => {
+  afterEach(() => void vi.unstubAllGlobals());
+
+  /** A recorder with one chunk recorded, and a CLI that takes `takes` bytes. */
+  function setup(takes: number) {
+    const track = { stop: vi.fn() };
+    const recorders: FakeRecorder[] = [];
+    class FakeRecorder {
+      static isTypeSupported = () => true;
+      state = "recording";
+      mimeType = "video/webm";
+      ondataavailable: ((event: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      constructor(readonly stream: unknown) {
+        recorders.push(this);
+      }
+      start() {}
+      /** As engines do: nothing more happens to one that is stopped. */
+      stop() {
+        if (this.state === "inactive") return;
+        this.state = "inactive";
+        queueMicrotask(() => this.onstop?.());
+      }
+    }
+    let received = 0;
+    class FakeSocket {
+      binaryType = "";
+      bufferedAmount = 0;
+      onopen: (() => void) | null = null;
+      onclose: ((event: { code: number }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        queueMicrotask(() => {
+          this.onopen?.();
+          received = Math.min(takes, this.bufferedAmount);
+          this.bufferedAmount -= received;
+          this.onclose?.({ code: 1006 });
+        });
+      }
+      send(data: Uint8Array) {
+        this.bufferedAmount += data.byteLength;
+      }
+      close() {}
+    }
+    vi.stubGlobal("MediaRecorder", FakeRecorder);
+    vi.stubGlobal("WebSocket", FakeSocket);
+    // jsdom blobs have no `arrayBuffer`.
+    vi.stubGlobal("Blob", class {
+      constructor(readonly parts: Uint8Array[]) {}
+      arrayBuffer = async () => new Uint8Array(this.parts.length).buffer;
+    });
+    const canvas = { width: 10, height: 10, captureStream: () => ({ getTracks: () => [track] }) };
+    const recorder = new SkillRecorder(canvas as unknown as HTMLCanvasElement, "ws://127.0.0.1:1/", false);
+    recorders[0]!.ondataavailable!({ data: { size: 1 } as Blob });
+    return { recorder, media: recorders[0]!, track, received: () => received };
+  }
+
+  it("resolves once the CLI took everything, and stops the capture", async () => {
+    const { recorder, track, received } = setup(Infinity);
+    const bytes = await recorder.finish();
+    expect(bytes).toBeGreaterThan(0);
+    expect(received()).toBe(bytes);
+    expect(track.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails when the CLI goes away in the middle", async () => {
+    await expect(setup(10).recorder.finish()).rejects.toThrow("before it had the whole recording");
+  });
+
+  it("sends what a recorder that failed had recorded", async () => {
+    const { recorder, media, received } = setup(Infinity);
+    media.stop();
+    await Promise.resolve();
+    expect(await recorder.finish()).toBe(received());
+  }, 2000);
 });

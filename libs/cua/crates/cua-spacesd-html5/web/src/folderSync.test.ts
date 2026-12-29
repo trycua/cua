@@ -320,6 +320,85 @@ describe("folder sync engine", () => {
     expect(p.local.text()).toEqual({ a: "guest" });
   });
 
+  /** A guest whose `readFile` goes on for `chunks` after the file's bytes. */
+  function babbling(remote: Disk, chunks: number, onChunk: (sent: number) => void = () => {}) {
+    const api = guest(remote);
+    const files = api.files as unknown as Record<string, unknown>;
+    const calls = { sent: 0, signals: [] as AbortSignal[] };
+    files.readFile = async function* ({ path }: { path: string }, options: { signal: AbortSignal }) {
+      calls.signals.push(options.signal);
+      const data = new TextEncoder().encode(remote.files.get(path.replace(/^\/g\//, ""))!.data);
+      yield { message: { case: "chunk", value: { data } } };
+      while (calls.sent < chunks) {
+        onChunk(++calls.sent);
+        yield { message: { case: "chunk", value: { data: new TextEncoder().encode("junk") } } };
+      }
+    };
+    return { api, calls };
+  }
+
+  it("takes no more of a guest file than its size", async () => {
+    const local = new Disk();
+    const remote = new Disk();
+    local.set("same", "both");
+    remote.set("same", "both");
+    remote.set("new", "guest");
+    const { api, calls } = babbling(remote, 1000);
+    const share = new FolderShare(new LocalSide(folder(local)), new RemoteSide(api, "/g"), null);
+    await share.syncOnce();
+    expect(local.text()).toEqual({ new: "guest", same: "both" });
+    // One chunk too many ended each read, and the call with it.
+    expect(calls.sent).toBe(2);
+    expect(calls.signals.map((s) => s.aborted)).toEqual([true, true]);
+  });
+
+  it("stops in the middle of a download", async () => {
+    const local = new Disk();
+    const remote = new Disk();
+    remote.set("a", "x".repeat(4000));
+    let share: FolderShare | null = null;
+    const api = guest(remote);
+    let sent = 0;
+    (api.files as unknown as Record<string, unknown>).readFile = async function* () {
+      for (; sent < 1000; sent++) {
+        if (sent === 3) share!.stop();
+        yield { message: { case: "chunk", value: { data: new TextEncoder().encode("xxxx") } } };
+      }
+    };
+    share = new FolderShare(new LocalSide(folder(local)), new RemoteSide(api, "/g"), null);
+    await share.syncOnce();
+    expect(sent).toBe(3);
+    expect(local.text()).toEqual({});
+  });
+
+  it("syncs the rest when a file goes away during the scan", async () => {
+    const local = new Disk();
+    const remote = new Disk();
+    for (const name of ["a", "b"]) local.set(name, name);
+    const root = folder(local);
+    const missing = { kind: "file", getFile: async () => Promise.reject(notFound()) };
+    const emptied = {
+      kind: "directory",
+      async *[Symbol.asyncIterator]() {
+        throw notFound();
+      },
+    };
+    const listed = root as unknown as { [Symbol.asyncIterator]: () => AsyncIterableIterator<[string, unknown]> };
+    const list = listed[Symbol.asyncIterator];
+    listed[Symbol.asyncIterator] = async function* () {
+      yield ["tmp", missing];
+      yield ["dir", emptied];
+      yield* list();
+    };
+    const errors: string[] = [];
+    const share = new FolderShare(new LocalSide(root), new RemoteSide(guest(remote), "/g"), null, { onError: (m) => errors.push(m) });
+    await share.syncOnce();
+    expect(errors).toEqual([]);
+    expect(remote.text()).toEqual({ a: "a", b: "b" });
+    // A folder that is gone itself is no empty folder.
+    await expect(new LocalSide(emptied as unknown as FileSystemDirectoryHandle).scan()).rejects.toThrow("gone");
+  });
+
   it("can be stopped while the first sync runs", async () => {
     const local = new Disk();
     const remote = new Disk();

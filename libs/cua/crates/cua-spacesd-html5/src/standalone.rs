@@ -350,6 +350,10 @@ async fn open(
     if !query && !cookie {
         return (StatusCode::UNAUTHORIZED, "missing viewer server key").into_response();
     }
+    // Every ticket given out pushes out an older one, whose page then stops.
+    if !query && !is_same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "not a page of this viewer server").into_response();
+    }
     match shared.sandboxes.viewer_fragment(&id).await {
         Ok(fragment) => {
             shared.remember_ticket(&id, &fragment);
@@ -482,8 +486,15 @@ fn upstream_url(base: &url::Url, path: &str, query: Option<&str>) -> Option<url:
 }
 
 /// Whether the request comes from a page of this server, or from no page at
-/// all: a page on another port of this computer is sent the cookie too.
+/// all: a page on another port of this computer is sent the cookie too. A
+/// plain GET carries no `Origin`, but browsers say where it comes from.
 fn is_same_origin(headers: &HeaderMap) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return false;
+    }
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -874,6 +885,38 @@ mod tests {
             let r = with(r, "origin", origin);
             assert_eq!(status(&app, r).await, StatusCode::FORBIDDEN, "{origin}");
         }
+    }
+
+    /// An image or a link of a page on another port: a GET without `Origin`,
+    /// which the browser sends the cookie with.
+    #[tokio::test]
+    async fn a_page_on_another_port_opens_nothing() {
+        let (base, seen) = spacesd().await;
+        let app = router(Arc::new(One(base)), "k".into());
+        for path in ["open", "files?path=%2Fx"] {
+            for (site, foreign) in [
+                ("same-site", true),
+                ("cross-site", true),
+                ("same-origin", false),
+                ("none", false),
+            ] {
+                let r = with(
+                    req(&format!("/s/local:dev/{path}")),
+                    "cookie",
+                    "cua_viewer_key=k",
+                );
+                let status = status(&app, with(r, "sec-fetch-site", site)).await;
+                assert_eq!(status == StatusCode::FORBIDDEN, foreign, "{path} {site}");
+            }
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Whoever has the key itself may.
+        let r = with(
+            req("/s/local:dev/open?key=k"),
+            "sec-fetch-site",
+            "cross-site",
+        );
+        assert_eq!(status(&app, r).await, StatusCode::SEE_OTHER);
     }
 
     #[tokio::test]

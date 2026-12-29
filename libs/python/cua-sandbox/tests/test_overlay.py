@@ -8,6 +8,8 @@ cua-sandbox action's local lane.
 from __future__ import annotations
 
 import importlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -80,3 +82,23 @@ async def test_no_overlay_is_a_no_op():
     fake = _Fake(_Handle())
     assert await sandbox_mod._with_overlays(fake, None) is fake
     assert fake.handle.calls == [] and not fake.destroyed
+
+
+@pytest.mark.asyncio
+async def test_a_failed_overlay_deletes_a_persistent_sandbox():
+    # Only stopped, it would keep the name and the disk of a sandbox nobody got.
+    runtime = AsyncMock()
+    info = SimpleNamespace(name="box", native=_Handle(fail=True), environment="linux")
+    transport = AsyncMock(native_handle=None)
+    sandbox = Sandbox(
+        transport,
+        name="box",
+        _runtime=runtime,
+        _runtime_info=info,
+        _ephemeral=False,
+        _telemetry_enabled=False,
+    )
+    with pytest.raises(RuntimeError, match="no root"):
+        await sandbox_mod._with_overlays(sandbox, {"cua-driver": "./cua-driver"})
+    runtime.delete.assert_awaited_once_with("box")
+    runtime.stop.assert_not_awaited()

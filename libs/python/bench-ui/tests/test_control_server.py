@@ -253,6 +253,26 @@ def test_launch_window_skips_warnings_before_the_startup_line(monkeypatch):
         child.wait()
 
 
+def test_a_window_that_prints_a_lot_after_its_start_does_not_stop(monkeypatch, tmp_path):
+    done = tmp_path / "done"
+    code = (
+        "import json, os, pathlib, sys\n"
+        "print(json.dumps({'pid': os.getpid(), 'port': 1234}))\n"
+        "sys.stdout.buffer.write(b'\\xff\\n')\n"  # not text
+        "for _ in range(4000): print('Gtk-WARNING: ' + 'x' * 100)\n"  # more than a pipe holds
+        f"pathlib.Path({str(done)!r}).touch()"
+    )
+    _, child = _launch(monkeypatch, code)
+    try:
+        child.wait(20)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the window is blocked on its own output")
+    finally:
+        child.kill()
+        child.wait()
+    assert done.exists()
+
+
 @pytest.mark.parametrize(
     "code, message",
     [

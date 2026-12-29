@@ -96,10 +96,30 @@ async def test_a_command_without_a_reply_times_out(server, qmp, monkeypatch):
     assert (await qmp._execute("next"))["return"] == {"command": "next"}
 
 
-async def test_concurrent_screenshots_do_not_share_a_file(server, qmp):
+@pytest.fixture
+def temp(tmp_path, monkeypatch):
+    """The directory that temporary files go to."""
+    monkeypatch.setattr(qmp_module.tempfile, "tempdir", str(tmp_path))
+    return tmp_path
+
+
+async def test_concurrent_screenshots_do_not_share_a_file(temp, server, qmp):
     shots = await asyncio.gather(qmp.screenshot(), qmp.screenshot())
     assert shots[0] != shots[1]
-    assert list(qmp._tmpdir.iterdir()) == []
+    assert list(temp.iterdir()) == []
+
+
+async def test_a_transport_that_is_never_connected_leaves_nothing_behind(temp):
+    # The fallback of a sandbox whose cua-spacesd answers is one.
+    QMPTransport(qmp_port=1)
+    assert list(temp.iterdir()) == []
+
+
+async def test_a_screenshot_works_after_connecting_again(temp, server, qmp):
+    await qmp.disconnect()
+    await qmp.connect()
+    assert (await qmp.screenshot()).startswith(b"\x89PNG")
+    assert list(temp.iterdir()) == []
 
 
 async def test_a_failed_negotiation_closes_the_connection(server):

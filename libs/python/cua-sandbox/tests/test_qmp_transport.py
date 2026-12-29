@@ -48,16 +48,6 @@ async def qmp():
         await transport.disconnect()
 
 
-async def test_disconnect_removes_tmpdir() -> None:
-    transport = _RecordingQMP()
-    tmpdir = transport._tmpdir
-    try:
-        assert tmpdir.is_dir()
-    finally:
-        await transport.disconnect()
-    assert not tmpdir.exists()
-
-
 async def test_mouse_drag_presses_moves_and_releases(qmp: _RecordingQMP) -> None:
     await Mouse(qmp).drag(10, 10, 200, 100, button="right")
     assert qmp.calls[0] == ("down", 10, 10, "right")

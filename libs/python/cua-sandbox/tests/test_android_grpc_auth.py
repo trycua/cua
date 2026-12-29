@@ -7,6 +7,7 @@ import email
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -823,3 +824,20 @@ async def test_adb_forwards_are_bounded(monkeypatch):
     transport._adb = "adb"
     await transport.close_tunnel(await transport.forward_tunnel(80))
     assert len(timeouts) == 2 and all(timeouts)
+
+
+async def test_a_stopped_emulator_is_not_running_because_of_a_longer_name(monkeypatch):
+    processes = ["/sdk/emulator/qemu/qemu-system-aarch64 -avd box-2 -port 5554", "qemu -avd my.vm"]
+    names = ["box", "box-2", "my.vm", "my-vm"]
+    states = [
+        {"name": name, "runtime_type": "androidemulator", "status": "running"} for name in names
+    ]
+    monkeypatch.setattr(sandbox_state, "list_all", lambda: states)
+
+    def pgrep(command, **kwargs):
+        found = any(re.search(command[-1], line) for line in processes)
+        return subprocess.CompletedProcess(command, 0 if found else 1)
+
+    monkeypatch.setattr(subprocess, "run", pgrep)
+    vms = await android.AndroidEmulatorRuntime().list()
+    assert [vm["name"] for vm in vms if vm["status"] == "running"] == ["box-2", "my.vm"]

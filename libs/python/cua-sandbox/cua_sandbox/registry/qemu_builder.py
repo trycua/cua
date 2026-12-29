@@ -213,14 +213,17 @@ def _guest_daemon_answers(port: int) -> bool:
 
     Any status counts (cua-spacesd answers 401 without a token): the build
     only needs to know the base-layer setup finished and the daemon is up.
+    Never through a proxy: its error page would pass for the daemon's answer.
     """
     import urllib.error
     import urllib.request
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5)
-        return True
-    except urllib.error.HTTPError:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=5):
+            return True
+    except urllib.error.HTTPError as error:
+        error.close()
         return True
     except Exception:
         return False

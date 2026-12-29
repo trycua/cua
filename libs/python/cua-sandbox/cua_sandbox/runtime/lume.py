@@ -756,11 +756,21 @@ class LumeRuntime(NativeRuntime):
         try:
             async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms")
-                vms = resp.json()
-                if isinstance(vms, dict):
-                    vms = vms.get("vms", [])
-        except Exception:
-            return []
+        except httpx.ConnectError:
+            return []  # no server runs, so no VM does
+        # An error of the server does not mean that there are no VMs.
+        except httpx.HTTPError as error:
+            raise RuntimeError(f"Lume could not list its VMs: {error!r}") from error
+        if resp.status_code != 200:
+            raise RuntimeError(f"Lume could not list its VMs: HTTP {resp.status_code}")
+        try:
+            vms = resp.json()
+        except ValueError as error:
+            raise RuntimeError("Lume did not answer with a list of VMs") from error
+        if isinstance(vms, dict):
+            vms = vms.get("vms")
+        if not isinstance(vms, list):
+            raise RuntimeError("Lume did not answer with a list of VMs")
         result = []
         for vm in vms:
             raw = vm.get("status", "").lower()

@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import platform as _plat
+import re
 import shutil
 import socket
 import stat
@@ -810,7 +811,6 @@ class AndroidEmulatorRuntime(Runtime):
         # Write image env vars to a persistent file so every subsequent
         # adb shell command (including those from the transport) can source it.
         if image._env:
-            import re
             import shlex
 
             lines = []
@@ -1008,7 +1008,6 @@ class AndroidEmulatorRuntime(Runtime):
 
         # ── 3. Determine package ID and cache directory ──────────────────────
         if not package_name:
-            import re
 
             host = urlparse(manifest_url).hostname or ""
             parts = [p for p in reversed(host.split(".")) if p]
@@ -1201,8 +1200,6 @@ class AndroidEmulatorRuntime(Runtime):
         if not apk_path.lower().startswith(("http://", "https://")):
             return Path(apk_path)
 
-        import re
-
         _check_apk_url(apk_path)
 
         cache = cua_home() / "cua-sandbox" / "apk-cache"
@@ -1278,7 +1275,8 @@ class AndroidEmulatorRuntime(Runtime):
                 try:
                     alive = (
                         subprocess.run(
-                            ["pgrep", "-f", f"qemu.*-avd {name}"],
+                            # The whole name: "box" is not running because "box-2" is.
+                            ["pgrep", "-f", f"qemu.*-avd {re.escape(name)}( |$)"],
                             capture_output=True,
                         ).returncode
                         == 0

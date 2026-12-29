@@ -3850,6 +3850,40 @@ fn window_chrome_changed_pixel_center(
     })
 }
 
+const MINIMUM_DESKTOP_TO_WINDOW_RATIO: u64 = 2;
+
+fn permission_window_lags_desktop(
+    platform: &str,
+    window_pixels: u64,
+    desktop_pixels: u64,
+    minimum_prompt_pixels: u64,
+) -> bool {
+    desktop_pixels >= minimum_prompt_pixels
+        && match platform {
+            "linux" => {
+                window_pixels.saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO) < desktop_pixels
+            }
+            "macos" => window_pixels < minimum_prompt_pixels,
+            // On Windows a separate browser surface is expected.
+            _ => false,
+        }
+}
+
+#[test]
+fn permission_window_refresh_requires_a_visible_desktop_prompt() {
+    // A hosted Helium run caught an unchanged window just before the bubble appeared.
+    assert!(permission_window_lags_desktop("macos", 0, 19_529, 1_000));
+    assert!(!permission_window_lags_desktop("macos", 0, 999, 1_000));
+    assert!(!permission_window_lags_desktop(
+        "macos", 1_000, 19_529, 1_000
+    ));
+    assert!(permission_window_lags_desktop("linux", 1_000, 2_001, 1_000));
+    assert!(!permission_window_lags_desktop(
+        "linux", 1_000, 2_000, 1_000
+    ));
+    assert!(!permission_window_lags_desktop("windows", 0, 19_529, 1_000));
+}
+
 fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-browser-owned-permission",
@@ -3884,30 +3918,24 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
                 "screenshot_out_file": window_before_path,
             }),
         );
-        let assert_linux_coverage = |window: &ToolResponse| {
-            assert!(
-                window.structured()["capture_coverage"]["browser_chrome"].is_null(),
-                "Linux window capture already includes the browser-owned prompt surface: {}",
-                window.raw
-            );
+        let assert_window_coverage = |window: &ToolResponse| {
+            let chrome = &window.structured()["capture_coverage"]["browser_chrome"];
+            if cfg!(target_os = "linux") {
+                assert!(
+                    chrome.is_null(),
+                    "Linux window capture already includes the browser-owned prompt surface: {}",
+                    window.raw
+                );
+            } else {
+                let expected = if cfg!(target_os = "macos") {
+                    "may_be_incomplete_in_window_scope"
+                } else {
+                    "not_observable_in_window_scope"
+                };
+                assert_eq!(chrome["status"], expected, "{}", window.raw);
+            }
         };
-        if cfg!(target_os = "linux") {
-            assert_linux_coverage(&before);
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(
-                before.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "may_be_incomplete_in_window_scope",
-                "{}",
-                before.raw
-            );
-        } else {
-            assert_eq!(
-                before.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "not_observable_in_window_scope",
-                "{}",
-                before.raw
-            );
-        }
+        assert_window_coverage(&before);
         if !cfg!(target_os = "linux") {
             assert_eq!(
                 before.structured()["capture_coverage"]["recovery"]["when"],
@@ -3973,23 +4001,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         let window = fixture
             .driver
             .call("get_window_state", window_after_args.clone());
-        if cfg!(target_os = "linux") {
-            assert_linux_coverage(&window);
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(
-                window.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "may_be_incomplete_in_window_scope",
-                "{}",
-                window.raw
-            );
-        } else {
-            assert_eq!(
-                window.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "not_observable_in_window_scope",
-                "{}",
-                window.raw
-            );
-        }
+        assert_window_coverage(&window);
         assert!(
             !window
                 .raw
@@ -4027,7 +4039,6 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         let minimum_prompt_pixels = (compared_pixels / 1_000).max(1_000);
         let initial_desktop_changed_pixels =
             changed_pixel_count(&desktop_crop_before, &desktop_crop_after);
-        let minimum_desktop_to_window_ratio = 2_u64;
         let mut quiet_prompt_expanded = false;
         let mut quiet_prompt_indicator = None;
 
@@ -4046,7 +4057,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         } else if cfg!(target_os = "windows")
             && (initial_desktop_changed_pixels < minimum_prompt_pixels
                 || changed_pixel_count(&window_before, &window_after)
-                    .saturating_mul(minimum_desktop_to_window_ratio)
+                    .saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO)
                     >= initial_desktop_changed_pixels)
         {
             let centers = quiet_permission_indicator_centers(
@@ -4182,28 +4193,29 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             .expect("write normalized desktop permission capture");
 
         let desktop_changed_pixels = changed_pixel_count(&desktop_crop_before, &desktop_crop_after);
-        let desktop_has_more = |window_pixels: u64| {
-            window_pixels.saturating_mul(minimum_desktop_to_window_ratio) < desktop_changed_pixels
-        };
         let mut window_changed_pixels = changed_pixel_count(&window_before, &window_after);
-        // Linux captures the window in parallel with the AT-SPI walk. The
-        // bubble can finish painting during that walk, before the desktop
-        // capture. Compare once more against the same desktop in that case.
-        if cfg!(target_os = "linux")
-            && desktop_changed_pixels >= minimum_prompt_pixels
-            && desktop_has_more(window_changed_pixels)
-        {
+        // A browser can paint the bubble between the window and desktop captures.
+        // Once the desktop shows it, sample the same window once more against
+        // that fixed desktop. A persistent omission must still fail below.
+        if permission_window_lags_desktop(
+            std::env::consts::OS,
+            window_changed_pixels,
+            desktop_changed_pixels,
+            minimum_prompt_pixels,
+        ) {
             let recaptured = fixture.driver.call("get_window_state", window_after_args);
             assert!(
                 !recaptured.is_error(),
                 "recapture permission window after desktop: {}",
                 recaptured.raw
             );
-            assert_linux_coverage(&recaptured);
+            assert_window_coverage(&recaptured);
             window_after = load_capture(&window_after_path);
             window_changed_pixels = changed_pixel_count(&window_before, &window_after);
         }
-        let desktop_has_materially_more_prompt_pixels = desktop_has_more(window_changed_pixels);
+        let desktop_has_materially_more_prompt_pixels = window_changed_pixels
+            .saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO)
+            < desktop_changed_pixels;
         let metrics = serde_json::json!({
             "platform": std::env::consts::OS,
             "browser": spec.name,
@@ -4221,7 +4233,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             "initial_desktop_changed_pixels": initial_desktop_changed_pixels,
             "desktop_changed_pixels": desktop_changed_pixels,
             "window_changed_pixels": window_changed_pixels,
-            "minimum_desktop_to_window_ratio": minimum_desktop_to_window_ratio,
+            "minimum_desktop_to_window_ratio": MINIMUM_DESKTOP_TO_WINDOW_RATIO,
             "quiet_prompt_expanded": quiet_prompt_expanded,
             "quiet_prompt_indicator": quiet_prompt_indicator.map(|(x, y)| {
                 serde_json::json!({"x": x, "y": y})

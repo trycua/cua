@@ -256,6 +256,36 @@ pub struct JobSummary {
     pub result: Option<String>,
 }
 
+/// The most of a console log that is read: the start and the end, which
+/// hold the job's name, its first output and its result.
+const CONSOLE_PART: u64 = 8 << 20;
+
+/// Reads a console log copied out of a guest. The job can write to it, so
+/// its size and its bytes are not trusted: a log past twice
+/// `CONSOLE_PART` loses its middle, and what is not UTF-8 is replaced.
+pub fn read_console(path: &std::path::Path) -> std::io::Result<String> {
+    read_ends(path, CONSOLE_PART)
+}
+
+fn read_ends(path: &std::path::Path, part: u64) -> std::io::Result<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut buf = Vec::new();
+    if len <= part.saturating_mul(2) {
+        f.take(part.saturating_mul(2)).read_to_end(&mut buf)?;
+        return Ok(String::from_utf8_lossy(&buf).into_owned());
+    }
+    f.by_ref().take(part).read_to_end(&mut buf)?;
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    text.push_str(&format!("\n[{} bytes left out]\n", len - 2 * part));
+    buf.clear();
+    f.seek(SeekFrom::Start(len - part))?;
+    f.take(part).read_to_end(&mut buf)?;
+    text.push_str(&String::from_utf8_lossy(&buf));
+    Ok(text)
+}
+
 /// Reads [`JobSummary`] from the console log.
 pub fn parse_console(log: &str) -> JobSummary {
     let mut s = JobSummary::default();
@@ -342,6 +372,24 @@ mod tests {
             jit_path("/Users/lume/"),
             "/Users/lume/actions-runner/.cua-jitconfig"
         );
+    }
+
+    #[test]
+    fn a_console_log_past_the_limit_keeps_its_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("cua-run.log");
+        let mut log = b"Running job: build\n".to_vec();
+        log.extend(vec![b'x'; 10_000]);
+        log.extend(b"\n\xff\nJob build completed with result: Succeeded\n");
+        std::fs::write(&p, &log).unwrap();
+        let t = read_ends(&p, 64).unwrap();
+        assert!(t.len() < 300, "{}", t.len());
+        assert!(t.contains("bytes left out"));
+        let s = parse_console(&t);
+        assert_eq!(s.job.as_deref(), Some("build"));
+        assert_eq!(s.result.as_deref(), Some("Succeeded"));
+        // One within the limit is whole.
+        assert!(read_ends(&p, 10_000).unwrap().len() >= log.len());
     }
 
     #[test]

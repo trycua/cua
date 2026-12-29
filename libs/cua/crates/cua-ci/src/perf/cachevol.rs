@@ -369,6 +369,9 @@ pub struct PromoteLimits {
     pub max_bytes: u64,
     /// Files in it.
     pub max_files: u64,
+    /// The store with the delta in it. A store that would grow past this
+    /// starts again from the delta alone.
+    pub max_store_bytes: u64,
 }
 
 impl Default for PromoteLimits {
@@ -376,6 +379,7 @@ impl Default for PromoteLimits {
         Self {
             max_bytes: 4 << 30,
             max_files: 1_000_000,
+            max_store_bytes: u64::MAX,
         }
     }
 }
@@ -497,15 +501,17 @@ impl CacheRoot {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let pending = base.join(format!(".incoming-{n}"));
+        // Each delta is unpacked into an empty folder of its own and checked
+        // there: `tar` never writes over the store, so no link in it (or in
+        // another delta) can lead a write elsewhere, and the limits are the
+        // delta's.
+        let staging = base.join(format!(".incoming-{n}.delta"));
         let fin = base.join(format!("v-{n}"));
         let result = (|| {
-            if let Some(cur) = self.current(key, st.name, tc) {
-                copy_tree(&cur, &pending)?;
-            } else {
-                std::fs::create_dir_all(&pending)?;
-            }
-            for (sub, tar) in deltas {
-                let into = pending.join(sub);
+            let mut found = Promoted { bytes: 0, files: 0 };
+            for (i, (sub, tar)) in deltas.iter().enumerate() {
+                let root = staging.join(i.to_string());
+                let into = root.join(sub);
                 std::fs::create_dir_all(&into)?;
                 let out = std::process::Command::new("tar")
                     .arg("-xf")
@@ -521,8 +527,17 @@ impl CacheRoot {
                         String::from_utf8_lossy(&out.stderr).trim()
                     )));
                 }
+                check_tree(&root, limits, &mut found)?;
             }
-            let found = check_tree(&pending, limits)?;
+            std::fs::create_dir_all(&pending)?;
+            if let Some(cur) = self.current(key, st.name, tc)
+                && dir_size(&cur).saturating_add(found.bytes) <= limits.max_store_bytes
+            {
+                copy_tree(&cur, &pending)?;
+            }
+            for i in 0..deltas.len() {
+                merge_tree(&staging.join(i.to_string()), &pending)?;
+            }
             std::fs::rename(&pending, &fin)?;
             let tmp = base.join("current.tmp");
             let _ = std::fs::remove_file(&tmp);
@@ -530,6 +545,7 @@ impl CacheRoot {
             std::fs::rename(&tmp, base.join("current"))?;
             Ok(found)
         })();
+        let _ = std::fs::remove_dir_all(&staging);
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&pending);
         } else {
@@ -640,8 +656,35 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Moves everything in `from` into `to`, replacing what is there. Links in
+/// `to` are replaced, never followed.
+fn merge_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let dst = to.join(e.file_name());
+        let there = match std::fs::symlink_metadata(&dst) {
+            Ok(m) => Some(m.is_dir()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        match (e.file_type()?.is_dir(), there) {
+            (true, Some(true)) => {
+                merge_tree(&e.path(), &dst)?;
+                continue;
+            }
+            (true, Some(false)) => std::fs::remove_file(&dst)?,
+            (false, Some(true)) => std::fs::remove_dir_all(&dst)?,
+            // A rename replaces a file or a link itself.
+            (false, Some(false)) | (_, None) => {}
+        }
+        std::fs::rename(e.path(), &dst)?;
+    }
+    Ok(())
+}
+
 /// Walks a tree: only folders, regular files and links that stay inside it.
-fn check_tree(root: &Path, limits: PromoteLimits) -> Result<Promoted, PromoteError> {
+/// Adds what it holds to `acc`, which is held to `limits`.
+fn check_tree(root: &Path, limits: PromoteLimits, acc: &mut Promoted) -> Result<(), PromoteError> {
     fn walk(
         root: &Path,
         dir: &Path,
@@ -662,18 +705,28 @@ fn check_tree(root: &Path, limits: PromoteLimits) -> Result<Promoted, PromoteErr
                         path.strip_prefix(root).unwrap_or(&path).display()
                     )));
                 }
-                // Resolve lexically from the link's folder: it must stay under root.
+                // From the link's folder it must stay under root. That folder
+                // is a real one, so leading `..` can be counted; a `..` after
+                // a name cannot, because the name may be a link itself.
                 let mut depth = path
                     .strip_prefix(root)
-                    .map(|p| p.components().count().saturating_sub(1) as i64)
+                    .map(|p| p.components().count().saturating_sub(1))
                     .unwrap_or(0);
+                let mut named = false;
                 for c in target.components() {
-                    match c {
-                        std::path::Component::ParentDir => depth -= 1,
-                        std::path::Component::Normal(_) => depth += 1,
-                        _ => {}
-                    }
-                    if depth < 0 {
+                    let ok = match c {
+                        std::path::Component::ParentDir if named || depth == 0 => false,
+                        std::path::Component::ParentDir => {
+                            depth -= 1;
+                            true
+                        }
+                        std::path::Component::Normal(_) => {
+                            named = true;
+                            true
+                        }
+                        _ => true,
+                    };
+                    if !ok {
                         return Err(PromoteError::Unsafe(format!(
                             "a link out of the cache ({})",
                             path.strip_prefix(root).unwrap_or(&path).display()
@@ -704,9 +757,7 @@ fn check_tree(root: &Path, limits: PromoteLimits) -> Result<Promoted, PromoteErr
         }
         Ok(())
     }
-    let mut acc = Promoted { bytes: 0, files: 0 };
-    walk(root, root, limits, &mut acc)?;
-    Ok(acc)
+    walk(root, root, limits, acc)
 }
 
 #[cfg(test)]

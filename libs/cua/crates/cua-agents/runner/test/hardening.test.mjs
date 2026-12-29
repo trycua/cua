@@ -33,7 +33,8 @@ async function run(t, { request = "throw new Error('no');", agent = "setInterval
      export const PROTOCOL_VERSION = 1;
      export const methods = {agent: {initialize: 'initialize', session: {new: 'new', prompt: 'prompt'}}, client: {session: {requestPermission: 'permission', update: 'update'}}};
      export const ndJsonStream = () => null;
-     export function client() { return {onRequest(_, h) {ask = h; return this}, onNotification() {return this}, connectWith: async (_, callback) => callback({request: async (method) => {${request}}})}; }`,
+     let tell;
+     export function client() { return {onRequest(_, h) {ask = h; return this}, onNotification(_, h) {tell = h; return this}, connectWith: async (_, callback) => callback({request: async (method) => {${request}}})}; }`,
   );
   fs.copyFileSync(path.join(here, "..", "acp-runner.mjs"), path.join(root, "runner.mjs"));
   const dir = path.join(root, "run");
@@ -105,4 +106,78 @@ test("an agent that ignores SIGTERM does not outlive its run", { timeout: 20_000
   });
   const { pid } = records(read("events.jsonl")).find((e) => e.type === "agent_spawned");
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+// Text is cut to size in several places. A key the cut falls inside must be
+// gone before the cut, or the part that is left reaches the journal.
+const KEY = "sk-live-" + "0123456789abcdefghijklmnopqrstuvwxyz".repeat(2) + "s";
+const leaked = (text) => text.includes(KEY.slice(0, 12)) || text.includes(KEY.slice(-12));
+const oneTurn = (steps) => `
+  const KEY = JSON.parse((await import('node:fs')).readFileSync(process.argv[2] + '/secrets.json', 'utf8')).KEY;
+  const update = (u) => tell({params: {update: u}});
+  if (method === 'initialize') return {};
+  if (method === 'new') return {sessionId: 's'};
+  ${steps}
+  return {stopReason: 'end_turn'};`;
+
+test("a key that a cut falls inside leaves no part in the journal", { timeout: 20_000 }, async (t) => {
+  const read = await run(t, {
+    request: oneTurn(`
+      const rawInput = {cmd: 'i'.repeat(370) + ' ' + KEY};
+      await ask({params: {toolCall: {toolCallId: 'a', title: 'run a', kind: 'execute', rawInput}, options: [{kind: 'allow_once', optionId: 'y'}]}});
+      update({sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed', rawOutput: 'o'.repeat(140) + ' ' + KEY});
+      update({sessionUpdate: 'tool_call_update', toolCallId: 'a', rawOutput: 'e '.repeat(16 * 1024 - 10) + KEY});`),
+    config: { prompt: "go", durable: { epoch: 1, maxAgentRestarts: 0 } },
+    files: { "secrets.json": JSON.stringify({ KEY }) },
+  });
+  const kinds = records(read("tools.jsonl")).map((r) => r.kind);
+  assert.deepEqual(kinds, ["intent", "outcome"]);
+  assert.equal(leaked(read("tools.jsonl")), false, "tools.jsonl");
+  assert.equal(leaked(read("events.jsonl")), false, "events.jsonl");
+});
+
+test("a key with line breaks never reaches a one-line tool summary", { timeout: 20_000 }, async (t) => {
+  const key = "-----BEGIN KEY-----\nMIIEvQIBADANBg\n-----END KEY-----";
+  const read = await run(t, {
+    request: oneTurn(`
+      update({sessionUpdate: 'tool_call', toolCallId: 'a', title: 'Run command', kind: 'execute', status: 'in_progress', rawInput: {command: 'echo ' + KEY}});
+      update({sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed', rawOutput: 'got ' + KEY});`),
+    config: { prompt: "go", durable: { epoch: 1, maxAgentRestarts: 0 } },
+    files: { "secrets.json": JSON.stringify({ KEY: key }) },
+  });
+  const outcome = records(read("tools.jsonl")).find((r) => r.kind === "outcome");
+  assert.equal(outcome.summary, "got [redacted]");
+  assert.equal(outcome.name, "Run command: echo [redacted]");
+  assert.equal(read("tools.jsonl").includes("MIIEvQIBADANBg"), false);
+});
+
+test("a key the agent writes in pieces never reaches the journal", { timeout: 20_000 }, async (t) => {
+  const read = await run(t, {
+    request: oneTurn(`
+      const say = (text) => update({sessionUpdate: 'agent_message_chunk', content: {type: 'text', text}});
+      say('the key is ' + KEY.slice(0, 30));
+      await new Promise((r) => setTimeout(r, 400));
+      say(KEY.slice(30) + ', done');
+      await new Promise((r) => setTimeout(r, 400));
+      say(' again ' + KEY);
+      await new Promise((r) => setTimeout(r, 400));`),
+    config: { prompt: "go", idleExitSecs: 0.01 },
+    files: { "secrets.json": JSON.stringify({ KEY }) },
+  });
+  const said = records(read("events.jsonl")).filter((e) => e.type === "update").map((e) => e.update.content.text);
+  assert.deepEqual(said, ["the key is ", "[redacted], done", " again [redacted]"]);
+});
+
+test("a key at the start of the agent log's tail leaves no part in the error", { timeout: 20_000 }, async (t) => {
+  const read = await run(t, {
+    // The last 4096 bytes begin 20 bytes into the key.
+    agent: "const fs = require('fs'); const {KEY} = JSON.parse(fs.readFileSync('secrets.json', 'utf8')); process.stderr.write('x'.repeat(5000) + KEY + 'y'.repeat(4096 - KEY.length + 20)); process.exitCode = 1;",
+    request: "return new Promise(() => {});",
+    files: { "secrets.json": JSON.stringify({ KEY }) },
+  });
+  assert.equal(read("agent.log").includes(KEY), true);
+  const { message } = records(read("events.jsonl")).find((e) => e.type === "error");
+  assert.match(message, /exited unexpectedly[\s\S]*y{4000}/);
+  assert.equal(leaked(message), false);
+  assert.equal(leaked(read("state.json")), false);
 });

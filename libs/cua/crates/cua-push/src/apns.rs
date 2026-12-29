@@ -28,7 +28,7 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 
 use crate::event::Payload;
 use crate::provider::{ProviderError, PushProvider};
-use crate::registry::{Platform, Registration};
+use crate::registry::{Platform, Registration, is_apns_token};
 
 pub const PRODUCTION: &str = "https://api.push.apple.com";
 pub const SANDBOX: &str = "https://api.sandbox.push.apple.com";
@@ -273,6 +273,10 @@ impl PushProvider for ApnsProvider {
     }
 
     async fn send(&self, reg: &Registration, payload: &Payload) -> Result<(), ProviderError> {
+        // One saved before registration checked this: the hub removes it.
+        if !is_apns_token(&reg.token) {
+            return Err(ProviderError::InvalidToken);
+        }
         let url = format!("{}/3/device/{}", self.base(reg), reg.token);
         let expires = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -726,6 +730,21 @@ mod tests {
         let got = send_to(addr, &"ab".repeat(32)).await;
         assert!(matches!(got, Err(ProviderError::Rejected(_))), "{got:?}");
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A token saved before registration refused it never becomes a path on
+    /// Apple's host: nothing is sent, and the hub removes the registration.
+    #[tokio::test]
+    async fn a_token_that_would_change_the_path_is_never_sent() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        let (addr, served) =
+            apple_that_answers(|_| hyper::Response::new(Full::new(Bytes::new()))).await;
+        for token in ["../../4/broadcasts/apps/ai.cua.spaces.mobile", ""] {
+            let got = send_to(addr, token).await;
+            assert_eq!(got, Err(ProviderError::InvalidToken), "{token}");
+        }
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -155,6 +155,8 @@ const secretValues = longestFirst(
 // is escaped there, and twice when an error's data was already JSON text.
 const jsonInner = (s) => JSON.stringify(s).slice(1, -1);
 const secretJson = longestFirst(secretValues.flatMap((v) => [jsonInner(v), jsonInner(jsonInner(v))]));
+// Every way a secret reads inside a text.
+const secretForms = longestFirst([...secretValues, ...secretJson]);
 
 // ---- the epoch fence -----------------------------------------------------------
 
@@ -342,10 +344,26 @@ const state = {
   ...(durable ? { epoch: durable.epoch, degraded: false, agentRestarts: 0 } : {}),
 };
 
-function redact(s, values = secretValues) {
+function redact(s, values = secretForms) {
   let out = s;
   for (const v of values) out = out.split(v).join("[redacted]");
   return out;
+}
+// A value with the secrets gone from its texts. Before any cut or whitespace
+// change: afterwards a secret no longer reads as itself and part of it stays.
+function scrub(v) {
+  if (typeof v === "string") return redact(v);
+  if (Array.isArray(v)) return v.map(scrub);
+  if (v === null || typeof v !== "object") return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrub(x)]));
+}
+// How much of the end of `s` may be the start of a secret still being written.
+function secretStart(s) {
+  let held = 0;
+  for (const v of secretForms) {
+    for (let n = Math.min(v.length - 1, s.length); n > held; n--) if (s.endsWith(v.slice(0, n))) held = n;
+  }
+  return held;
 }
 // A record's JSON line.
 const redactLine = (line) => redact(line, secretJson);
@@ -376,13 +394,14 @@ const SYNC_EVENTS = new Set(["prompt_queued", "turn_started", "turn_ended", "ses
 function emit(type, fields = {}) {
   checkFence();
   seq += 1;
+  const safe = scrub(fields);
   // A queued prompt is journaled whole: after a crash it is sent from here.
-  const kept = type === "prompt_queued" ? fields : shrink(fields);
+  const kept = type === "prompt_queued" ? safe : shrink(safe);
   const line = redactLine(
     JSON.stringify({ seq, ts: Date.now(), turn: state.turn, ...(durable ? { epoch: durable.epoch } : {}), type, ...kept }),
   );
   appendJournal("events.jsonl", line, Boolean(durable) && SYNC_EVENTS.has(type));
-  if (durable) logActivity({ turn: state.turn, epoch: durable.epoch, type, ...fields });
+  if (durable) logActivity({ turn: state.turn, epoch: durable.epoch, type, ...safe });
 }
 
 // A short readable line on stdout for what happens in a durable run, so
@@ -434,7 +453,7 @@ export function activityLine(ev, toolStatusSeen = toolSeen) {
 function logActivity(ev) {
   try {
     const line = activityLine(ev);
-    if (line) process.stdout.write(`${new Date().toISOString().slice(11, 19)} ${redact(line)}\n`);
+    if (line) process.stdout.write(`${new Date().toISOString().slice(11, 19)} ${line}\n`);
   } catch {}
 }
 
@@ -552,10 +571,11 @@ function toolLabel(title, raw) {
 
 function noteTool(tc) {
   const old = toolInfo.get(tc.toolCallId) ?? {};
+  const input = scrub(tc.rawInput);
   const info = {
-    name: toolLabel(tc.title, tc.rawInput) ?? old.name ?? tc.kind ?? "tool",
+    name: toolLabel(scrub(tc.title), input) ?? old.name ?? tc.kind ?? "tool",
     toolKind: tc.kind ?? old.toolKind ?? "other",
-    input: tc.rawInput !== undefined ? tc.rawInput : old.input,
+    input: input !== undefined ? input : old.input,
   };
   info.digest = tc.rawInput !== undefined ? digestOf(tc.rawInput) : (old.digest ?? digestOf(info.name));
   toolInfo.set(tc.toolCallId, info);
@@ -564,10 +584,10 @@ function noteTool(tc) {
 
 function resultSummary(update) {
   let s = "";
-  const raw = update.rawOutput;
+  const raw = scrub(update.rawOutput);
   if (raw !== undefined && raw !== null) s = typeof raw === "string" ? raw : JSON.stringify(raw);
   else {
-    s = (update.content ?? [])
+    s = scrub(update.content ?? [])
       .map((c) => (c?.content?.type === "text" ? c.content.text : c?.type === "diff" ? `diff ${c.path}` : ""))
       .filter(Boolean)
       .join(" ");
@@ -704,6 +724,19 @@ function flush() {
     update: { sessionUpdate: p.kind, content: { type: "text", text: p.text }, ...(p.messageId ? { messageId: p.messageId } : {}) },
   });
 }
+// The timer's flush: an end that may be the start of a secret waits for the
+// text that follows it, or the two halves would be journaled apart.
+function flushSettled() {
+  pendingTimer = null;
+  if (!pending) return;
+  const { text: written, ...rest } = pending;
+  const text = redact(written); // a whole secret is not cut by its own last letters
+  const at = text.length - secretStart(text);
+  if (at === 0) return;
+  pending = { ...rest, text: text.slice(0, at) };
+  flush();
+  if (at < text.length) pending = { ...rest, text: text.slice(at) };
+}
 function onUpdate(update) {
   const kind = update.sessionUpdate;
   const chunk = (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk") && update.content?.type === "text";
@@ -711,7 +744,7 @@ function onUpdate(update) {
     if (pending && (pending.kind !== kind || pending.messageId !== update.messageId)) flush();
     if (!pending) pending = { kind, text: "", messageId: update.messageId };
     pending.text += update.content.text;
-    if (!pendingTimer) pendingTimer = setTimeout(flush, 250);
+    if (!pendingTimer) pendingTimer = setTimeout(flushSettled, 250);
     return;
   }
   flush();
@@ -817,15 +850,30 @@ function spawnProblem(error) {
   return "";
 }
 
-function diagnostic(error, phase) {
+// The last 4 KB this agent wrote to its log. It starts after a secret that
+// lies across that point: half a secret would not be redacted.
+const LOG_TAIL = 4096;
+function agentLogTail() {
+  const secrets = secretForms.map((v) => Buffer.from(v));
+  const longest = Math.max(0, ...secrets.map((b) => b.length));
   const size = fs.fstatSync(agentLog).size;
-  const tail = Buffer.alloc(Math.min(4096, size - logStart));
+  const buf = Buffer.alloc(Math.min(LOG_TAIL + longest, size - logStart));
   const fd = fs.openSync(P("agent.log"), "r");
   try {
-    fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+    fs.readSync(fd, buf, 0, buf.length, size - buf.length);
   } finally {
     fs.closeSync(fd);
   }
+  let start = Math.max(0, buf.length - LOG_TAIL);
+  for (const b of secrets) {
+    const at = start > 0 ? buf.lastIndexOf(b, start - 1) : -1;
+    if (at >= 0) start = Math.max(start, at + b.length);
+  }
+  return buf.subarray(start);
+}
+
+function diagnostic(error, phase) {
+  const tail = agentLogTail();
   // macOS reports a missing shebang interpreter as exit 127 from env, not ENOENT.
   const why = phase === "spawn" ? spawnProblem(error) : error?.exit127 ? spawnProblem({ code: "ENOENT" }) : "";
   return redact((why ? `${why}\n` : "")

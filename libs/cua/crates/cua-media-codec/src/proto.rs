@@ -224,5 +224,11 @@ mod tests {
             ..Default::default()
         };
         assert!(negotiate(Some(&bad), Direction::Downlink, &[AudioCodecKind::Opus]).is_err());
+        // PCM frames are bounded too: the duration sizes the sender's buffer.
+        let huge = pb::AudioEncoding {
+            frame_ms: u32::MAX,
+            ..req
+        };
+        assert!(negotiate(Some(&huge), Direction::Uplink, &[AudioCodecKind::PcmS16le]).is_err());
     }
 }

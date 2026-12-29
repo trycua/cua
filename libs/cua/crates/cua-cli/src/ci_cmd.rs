@@ -14,7 +14,7 @@ use cua_ci::secret::{APP_KEY_SERVICE, KeySource, Secret, SecretStore, StoreKind,
 use cua_ci::{CiPaths, Pool, PoolDeps, SystemClock};
 use cua_sdk::CuaError;
 
-use crate::util::line;
+use crate::util::{boxed, line};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CiCmd {
@@ -764,27 +764,29 @@ pub async fn run(
 ) -> Result<i32, CuaError> {
     let paths = CiPaths::from_env();
     match cmd {
-        CiCmd::Connect(a) => connect(*a, &paths, cua, json, out).await,
-        CiCmd::Add(a) => crate::ci_targets::add(a.into_add(), &paths, cua, json, out).await,
+        CiCmd::Connect(a) => boxed(|| connect(*a, &paths, cua, json, out)).await,
+        CiCmd::Add(a) => {
+            boxed(|| crate::ci_targets::add(a.into_add(), &paths, cua, json, out)).await
+        }
         CiCmd::Remove {
             target,
             address,
             yes,
-        } => crate::ci_targets::remove(target, address, yes, &paths, json, out).await,
-        CiCmd::Overview { live } => crate::ci_overview::run(&paths, live, out).await,
-        CiCmd::App { op } => crate::ci_app::run(&op, &paths, out).await,
+        } => boxed(|| crate::ci_targets::remove(target, address, yes, &paths, json, out)).await,
+        CiCmd::Overview { live } => boxed(|| crate::ci_overview::run(&paths, live, out)).await,
+        CiCmd::App { op } => boxed(|| crate::ci_app::run(&op, &paths, out)).await,
         CiCmd::Why { target } => crate::ci_targets::why(target, &paths, json, out),
         CiCmd::Serve { pool, once } => {
             let cua = cua.ok_or_else(|| CuaError::Internal("no Spaces handle".into()))?;
             if hosted_target(&paths, pool.as_deref()) {
-                return crate::ci_hosted::serve(&paths, cua, out).await;
+                return boxed(|| crate::ci_hosted::serve(&paths, cua, out)).await;
             }
             let pool = pick_pool(&paths, pool)?;
-            serve(&paths, &pool, cua, once, out).await
+            boxed(|| serve(&paths, &pool, cua, once, out)).await
         }
         CiCmd::Status { pool } => {
             if hosted_target(&paths, pool.as_deref()) {
-                crate::ci_hosted::status(&paths, json, out).await
+                boxed(|| crate::ci_hosted::status(&paths, json, out)).await
             } else {
                 status(&paths, pool, json, out)
             }
@@ -807,7 +809,7 @@ pub async fn run(
                 egress: a.egress,
                 yes: a.yes,
             };
-            crate::ci_hosted::config(&paths, c, json, out).await
+            boxed(|| crate::ci_hosted::config(&paths, c, json, out)).await
         }
         CiCmd::Cache {
             cmd: CacheCmd::Clear { pool },
@@ -823,7 +825,7 @@ pub async fn run(
             events,
         } => {
             if pool.is_none() && slot.is_none() && hosted_target(&paths, None) {
-                crate::ci_hosted::logs(&paths, job, repo, follow, limit, json, out).await
+                boxed(|| crate::ci_hosted::logs(&paths, job, repo, follow, limit, json, out)).await
             } else {
                 logs(&paths, pool, slot, events, json, out)
             }
@@ -863,7 +865,7 @@ pub async fn run(
                     remove: repo,
                     ..Default::default()
                 };
-                return crate::ci_hosted::config(&paths, c, json, out).await;
+                return boxed(|| crate::ci_hosted::config(&paths, c, json, out)).await;
             }
             let cua = cua.ok_or_else(|| CuaError::Internal("no Spaces handle".into()))?;
             if hosted_target(&paths, pool.as_deref()) {
@@ -872,10 +874,10 @@ pub async fn run(
                     unlink,
                     uninstall,
                 };
-                return crate::ci_hosted::disconnect(&paths, d, cua, json, out).await;
+                return boxed(|| crate::ci_hosted::disconnect(&paths, d, cua, json, out)).await;
             }
             let pool = pick_pool(&paths, pool)?;
-            remove(&paths, &pool, cua, yes, json, out).await
+            boxed(|| remove(&paths, &pool, cua, yes, json, out)).await
         }
     }
 }

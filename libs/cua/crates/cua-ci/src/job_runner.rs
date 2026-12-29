@@ -22,6 +22,7 @@ use crate::egress;
 use crate::guest::{self, GuestState};
 use crate::hosted::{JobHandle, JobOutcome, JobRunner, rfc3339};
 use crate::paths::CiPaths;
+use crate::pool::GUEST_UNREACHABLE_CHECKS;
 use crate::service_api::*;
 use crate::spaces::{SpaceSpec, Spaces, SpacesError};
 
@@ -482,6 +483,7 @@ impl SpaceJobRunner {
         let deadline = started + self.job_timeout;
         let mut announced_online = false;
         let mut running = false;
+        let mut misses = 0;
         let exit: Option<i32>;
         loop {
             tokio::select! {
@@ -492,27 +494,46 @@ impl SpaceJobRunner {
                 }
                 _ = tokio::time::sleep(self.poll) => {}
             }
+            // `None`: no answer. One failed check says nothing about the job,
+            // which goes on in the guest; only a guest that stays silent is
+            // lost.
             let st = match self
                 .spaces
                 .sh(space, &guest::status_script(&home), SH_TIMEOUT)
                 .await
             {
-                Ok(o) => guest::parse_status(&o.stdout),
-                Err(e) => {
+                Ok(o) if o.ok() => {
+                    misses = 0;
+                    Some(guest::parse_status(&o.stdout))
+                }
+                Err(e @ SpacesError::NotFound(_)) => {
                     return infra(format!("checking the runner: {e}"));
+                }
+                other => {
+                    misses += 1;
+                    let why = match other {
+                        Ok(o) => format!("exit {:?}: {}", o.exit_code, o.stderr.trim()),
+                        Err(e) => e.to_string(),
+                    };
+                    if misses >= GUEST_UNREACHABLE_CHECKS {
+                        return infra(format!("checking the runner {misses} times: {why}"));
+                    }
+                    tracing::warn!(%space, "checking the runner: {why}");
+                    None
                 }
             };
             match st {
-                GuestState::Exited(code) => {
+                None => {}
+                Some(GuestState::Exited(code)) => {
                     exit = Some(code);
                     break;
                 }
-                GuestState::Gone => {
+                Some(GuestState::Gone) => {
                     exit = None;
                     break;
                 }
-                GuestState::Running | GuestState::Starting => {
-                    if st == GuestState::Running && !announced_online {
+                Some(GuestState::Running | GuestState::Starting) => {
+                    if st == Some(GuestState::Running) && !announced_online {
                         announced_online = true;
                         tl.register_ms = Some(crate::unix_ms().saturating_sub(t_register));
                         handle.state(ReportState::RunnerOnline).await;
@@ -602,7 +623,7 @@ impl SpaceJobRunner {
         )
         .await;
         let text = match copied {
-            Ok(Ok(())) => std::fs::read_to_string(dir.join("cua-run.log")).unwrap_or_default(),
+            Ok(Ok(())) => guest::read_console(&dir.join("cua-run.log")).unwrap_or_default(),
             _ => String::new(),
         };
         let _ = std::fs::remove_dir_all(&dir);
@@ -868,6 +889,70 @@ mod tests {
             panic!("{out:?}")
         };
         assert!(infra, "{detail}");
+        assert!(r.spaces.ids().is_empty());
+    }
+
+    /// Changes the guest once its runner has started.
+    fn once_started(
+        spaces: Arc<FakeSpaces>,
+        f: impl FnOnce(&mut crate::testing::FakeSpace) + Send + 'static,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                if let Some(id) = spaces.ids().first()
+                    && spaces.get(id).runner == FakeRunner::Running
+                {
+                    return spaces.edit(id, f);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_failed_status_check_does_not_fail_the_job() {
+        let r = rig();
+        let j = job(Class::Linux, false);
+        let (h, _tx) = handle(&r, &j);
+        once_started(r.spaces.clone(), |s| {
+            s.status_failures = 3;
+            s.console = "Job build completed with result: Succeeded\n".into();
+            s.runner = FakeRunner::Exited(0);
+        });
+        let out = r.runner.run(&j, &h).await;
+        assert!(
+            matches!(&out, JobOutcome::Finished { result, .. } if result == "success"),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_that_is_not_utf8_does_not_fail_the_job() {
+        let r = rig();
+        let j = job(Class::Linux, false);
+        let (h, _tx) = handle(&r, &j);
+        once_started(r.spaces.clone(), |s| {
+            s.console_bytes = Some(b"\xff\nJob build completed with result: Succeeded\n".to_vec());
+            s.runner = FakeRunner::Exited(0);
+        });
+        let out = r.runner.run(&j, &h).await;
+        assert!(
+            matches!(&out, JobOutcome::Finished { result, .. } if result == "success"),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_stays_silent_is_an_infrastructure_failure() {
+        let r = rig();
+        let j = job(Class::Linux, false);
+        let (h, _tx) = handle(&r, &j);
+        once_started(r.spaces.clone(), |s| s.unreachable = true);
+        let out = r.runner.run(&j, &h).await;
+        let JobOutcome::Failed { infra, detail, .. } = out else {
+            panic!("{out:?}")
+        };
+        assert!(infra && detail.contains("20 times"), "{detail}");
         assert!(r.spaces.ids().is_empty());
     }
 

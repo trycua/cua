@@ -647,6 +647,13 @@ fn bind_window(
         *inherited = inherited.or(own);
         return own;
     }
+    // With window ids, desktop coordinates target that window instead of the screen.
+    if args["scope"] == "desktop"
+        && args.get("window_id").is_none()
+        && args.get("element_token").is_none()
+    {
+        return None;
+    }
     // A token the runtime no longer holds names nothing (fail closed).
     let token = || {
         let (pid, id) = registry.observations().window_for_token(args)?;

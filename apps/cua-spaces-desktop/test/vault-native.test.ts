@@ -690,8 +690,8 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
           scope: undefined,
           launch: true,
         });
-        expect(cache.plan(aurora)?.json).toBe(plan.json);
         expect(cache.planCount).toBe(1);
+        expect(cache.takePlan(aurora, plan.json)?.json).toBe(plan.json);
       });
 
       it("maps the move words, and the app alone for anything else", async () => {
@@ -721,7 +721,7 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
         expect(cache.planCount).toBe(1);
         // The earlier plan is not the one the host holds.
         expect(await code("teleport.run", { spaceId: aurora, plan: { json: first.json }, consent: { approved: true }, runId: "r" })).toBe("not_found");
-        expect(cache.plan(aurora)?.json).toBe(second.json);
+        expect(cache.takePlan(aurora, second.json)?.json).toBe(second.json);
       });
 
       it("runs the plan: progress as teleport.progress events, then the report, and the plan is spent", async () => {

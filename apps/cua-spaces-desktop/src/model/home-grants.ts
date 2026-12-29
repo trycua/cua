@@ -20,7 +20,6 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, rename, rm, type FileHandle } from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -29,11 +28,6 @@ export interface HomeGrantsArg {
   machines?: string[];
   /** Spaces and machines @mentioned in a later request (ids and names): an @mention counts as the grant. */
   mentions?: string[];
-}
-
-/** The cua home the daemon uses (`CUA_HOME`, else `~/.cua`). */
-export function cuaHomeOf(env: NodeJS.ProcessEnv): string {
-  return env.CUA_HOME && env.CUA_HOME !== "" ? env.CUA_HOME : path.join(os.homedir(), ".cua");
 }
 
 /** The grants in a `spaces.setAccess` request's `home`; the wrong types are ignored. */

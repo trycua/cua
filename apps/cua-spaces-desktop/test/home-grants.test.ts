@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { cuaHomeOf, homeGrantsOf, writeHomeGrants } from "../src/model/home-grants";
+import { spacesMethods } from "../src/bridge/spaces";
+import { homeGrantsOf, writeHomeGrants } from "../src/model/home-grants";
 
 const dir = mkdtempSync(path.join(tmpdir(), "cua-home-grants-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -41,9 +42,24 @@ describe("a home's grants file", () => {
     expect(read()["local:home-m"]).toEqual({ list_all: true, machines: [], mentions: ["ci", "local:ci", "studio"] });
   });
 
-  it("uses CUA_HOME, else ~/.cua", () => {
-    expect(cuaHomeOf({ CUA_HOME: "/x/y" })).toBe("/x/y");
-    expect(cuaHomeOf({})).toMatch(/\.cua$/);
+  it("goes to the cua home this environment's daemon reads: CUA_HOME, staging's own, else ~/.cua", async () => {
+    const home = mkdtempSync(path.join(dir, "env-"));
+    const write = (env: NodeJS.ProcessEnv, spaceId: string) => {
+      const methods = spacesMethods({ model: { native: {}, backend: {} }, env } as unknown as Parameters<typeof spacesMethods>[0]);
+      return methods["spaces.setAccess"]!({ spaceId, home: { listAll: true } }, {} as never);
+    };
+    const spacesIn = (cua: string) => {
+      const file = path.join(cua, "agent-home", "grants.json");
+      return existsSync(file) ? Object.keys(JSON.parse(readFileSync(file, "utf8"))) : [];
+    };
+    await write({ CUA_HOME: path.join(home, "chosen") }, "local:chosen");
+    await write({ HOME: home, CUA_ENV: "staging" }, "local:staging");
+    expect(spacesIn(path.join(home, "chosen"))).toEqual(["local:chosen"]);
+    expect(spacesIn(path.join(home, ".cua", "envs", "staging"))).toEqual(["local:staging"]);
+    // Production's homes got none of it.
+    expect(spacesIn(path.join(home, ".cua"))).toEqual([]);
+    await write({ HOME: home }, "local:production");
+    expect(spacesIn(path.join(home, ".cua"))).toEqual(["local:production"]);
   });
 });
 

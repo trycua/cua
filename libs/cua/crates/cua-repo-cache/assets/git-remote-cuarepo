@@ -70,8 +70,12 @@ done <"$root/m/$key.ok"
 mkdir -p "$GIT_DIR/objects/info" 2>/dev/null || plain
 printf '%s\n' "$mirror/objects" >"$GIT_DIR/objects/info/alternates" 2>/dev/null || plain
 
-# Copy the mirror's packs into the clone and let go of the alternate. A
-# shallow or filtered clone repacks instead (it must not take every object).
+# Copy the mirror's packs into the clone and let go of the alternate: every
+# pack that is there now, not only the ones on the stamp. The daemon may be
+# fetching, and then the refs this clone just read can need a pack that is not
+# on the stamp yet. Git names a pack's index last, so a pack with an index is
+# whole. Copying none, or not all, keeps the alternate. A shallow or filtered
+# clone repacks instead (it must not take every object).
 dissociate() {
   if [ -f "$GIT_DIR/shallow" ] || [ -f "$GIT_DIR/objects/info/promisor" ] || git -C "$GIT_DIR" config --get remote.origin.promisor >/dev/null 2>&1; then
     git --git-dir="$GIT_DIR" repack -a -d -q 2>/dev/null && rm -f "$GIT_DIR/objects/info/alternates" && return 0
@@ -80,18 +84,20 @@ dissociate() {
   dst=$GIT_DIR/objects/pack
   mkdir -p "$dst" || return 1
   ok=1
-  while read -r size name; do
-    [ -n "$name" ] || continue
-    base=${name%.pack}
+  copied=0
+  for idx in "$mirror/objects/pack"/pack-*.idx; do
+    [ -f "$idx" ] || continue
+    base=${idx##*/}
+    base=${base%.idx}
     if cp "$mirror/objects/pack/$base.pack" "$dst/tmp_cuarepo_$$_$base.pack" 2>/dev/null \
       && cp "$mirror/objects/pack/$base.idx" "$dst/tmp_cuarepo_$$_$base.idx" 2>/dev/null; then
-      mv "$dst/tmp_cuarepo_$$_$base.pack" "$dst/$base.pack" && mv "$dst/tmp_cuarepo_$$_$base.idx" "$dst/$base.idx" || ok=0
+      mv "$dst/tmp_cuarepo_$$_$base.pack" "$dst/$base.pack" && mv "$dst/tmp_cuarepo_$$_$base.idx" "$dst/$base.idx" && copied=$((copied + 1)) || ok=0
     else
       ok=0
     fi
     rm -f "$dst/tmp_cuarepo_$$_$base.pack" "$dst/tmp_cuarepo_$$_$base.idx" 2>/dev/null
-  done <"$root/m/$key.ok"
-  [ $ok -eq 1 ] || return 1
+  done
+  [ $ok -eq 1 ] && [ $copied -gt 0 ] || return 1
   rm -f "$GIT_DIR/objects/info/alternates"
 }
 
@@ -106,6 +112,12 @@ finish() {
   if dissociate; then
     now=$(date +%s 2>/dev/null || echo 0)
     note "$kind" "$((now - started))"
+  elif [ ! -d "$mirror/objects" ]; then
+    # The mirror went away before it was copied: there is no whole clone.
+    rm -f "$GIT_DIR/objects/info/alternates" 2>/dev/null
+    note failed 0
+    echo "fatal: the cached copy of the repository went away, clone it again" >&2
+    exit 1
   else
     # Could not copy (a full disk): the clone keeps the alternate, which
     # works while the mount does.

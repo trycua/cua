@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agents"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "base64 0.22.1",
  "cua-agent-setup",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "cua-chromium-storage"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "base64 0.22.1",
  "crc32c",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "cua-connections"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "serde",
  "serde_json",
@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "cua-hotspot"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "futures-util",
  "tokio",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "cua-icon-cache"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "cua-home",
  "hex",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "cua-machine-seal"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "cua-home",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "cua-mesh"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "cua-proto"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "pbjson-build",
  "pbjson-types",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "cua-push"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "cua-snapshot-sync"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "async-trait",
  "axum",
@@ -1509,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-client"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-html5"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "axum",
  "http",
@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "aes",
  "block2 0.6.2",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport-bundle"
-version = "0.36.10"
+version = "0.36.11"
 dependencies = [
  "aes",
  "aes-gcm",

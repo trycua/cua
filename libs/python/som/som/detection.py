@@ -246,6 +246,9 @@ class DetectionProcessor:
 
         Returns:
             List of icon detection dictionaries
+
+        Raises:
+            RuntimeError: If detection failed at every scale
         """
         # Load model if not already loaded
         if self.model is None:
@@ -274,6 +277,8 @@ class DetectionProcessor:
             scales = [scales[0]]
 
         # Run detection at each scale
+        last_error: Optional[Exception] = None
+        failed_scales = 0
         for scale in scales:
             try:
                 if self.model is None:
@@ -330,7 +335,15 @@ class DetectionProcessor:
 
             except Exception as e:
                 logger.warning(f"Detection failed at scale {scale['size']}: {str(e)}")
+                last_error = e
+                failed_scales += 1
                 continue
+
+        # An empty list means that the screen has no icons, not that nothing looked.
+        if failed_scales == len(scales):
+            raise RuntimeError(
+                f"Icon detection failed at every scale: {last_error}"
+            ) from last_error
 
         # Merge detections using NMS
         if len(all_detections) > 0:

@@ -3,20 +3,18 @@ import time
 from typing import Any, List, Optional, Sequence, Tuple, Union, cast
 
 import cv2
-import easyocr
 import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
-from ..ocr import TimeoutException, run_with_timeout
+from ..ocr import TimeoutException, load_reader, run_with_timeout
 
 logger = logging.getLogger(__name__)
 
 
 # Initialize EasyOCR with optimized settings
 logger.info("Initializing EasyOCR with optimized settings...")
-reader = easyocr.Reader(
-    ["en"],
+reader = load_reader(
     gpu=True,  # Use GPU if available
     model_storage_directory=None,  # Use default directory
     download_enabled=True,

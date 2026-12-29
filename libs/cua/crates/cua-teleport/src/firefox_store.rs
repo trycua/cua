@@ -144,6 +144,18 @@ pub fn partition_of(origin_attributes: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// Whether `origin_attributes` are those of ordinary browsing: no container
+/// (`userContextId`), no private window. A container is a separate identity
+/// (its own sign-ins), and neither the bundle nor the destination has one:
+/// its data would be merged into the default identity's.
+fn is_default_identity(origin_attributes: &str) -> bool {
+    origin_attributes
+        .trim_start_matches('^')
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .all(|(k, v)| !matches!(k, "userContextId" | "privateBrowsingId") || v == "0")
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -167,9 +179,10 @@ fn percent_decode(s: &str) -> String {
 /// ones (Firefox 141 and before, ESR) hold seconds.
 const EXPIRY_IN_MS_SCHEMA: i64 = 16;
 
-/// Every cookie of `profile` as the bundle's cookie rows: `expiry` and the
-/// microsecond times become Chromium's microseconds since 1601; a partitioned
-/// cookie keeps its partition.
+/// Every cookie of `profile`'s default identity ([`is_default_identity`]) as
+/// the bundle's cookie rows: `expiry` and the microsecond times become
+/// Chromium's microseconds since 1601; a partitioned cookie keeps its
+/// partition.
 pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
     let src = profile.join("cookies.sqlite");
     if !src.is_file() {
@@ -215,8 +228,11 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
             let last: i64 = r.get(5)?;
             let created: i64 = r.get(6)?;
             let attrs: String = r.get::<_, Option<String>>(10)?.unwrap_or_default();
+            if !is_default_identity(&attrs) {
+                return Ok(None);
+            }
             let micros = |us: i64| (us > 0).then(|| us.saturating_add(CHROME_EPOCH_OFFSET_MICROS));
-            Ok(CookieItem {
+            Ok(Some(CookieItem {
                 host_key: r.get(2)?,
                 name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 value: r
@@ -241,10 +257,12 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
                     partition_key: partition_of(&attrs),
                     ..Default::default()
                 },
-            })
+            }))
         })
         .map_err(perr)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(perr)
+    rows.filter_map(Result::transpose)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(perr)
 }
 
 // ---- localStorage -----------------------------------------------------------
@@ -293,7 +311,10 @@ fn decode_value(conversion: i64, compression: i64, blob: &[u8]) -> Result<String
     }
 }
 
-/// Every localStorage value under `storage/default/*/ls/data.sqlite`.
+/// Every localStorage value under `storage/default/*/ls/data.sqlite` of the
+/// default identity's own origins. A directory with origin attributes is a
+/// container's, or an embedded site's partition: an item has only its origin,
+/// so its values would replace the ones the site itself keeps.
 pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, TeleportError> {
     let root = profile.join("storage").join("default");
     let Ok(dirs) = std::fs::read_dir(&root) else {
@@ -306,6 +327,9 @@ pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, Telep
             continue;
         }
         let name = d.file_name().to_string_lossy().into_owned();
+        if name.contains('^') {
+            continue;
+        }
         let copy = PrivateCopy::of("a Firefox database", &db)?;
         let conn = open(&copy)?;
         // The exact origin is in the database; the directory name is the
@@ -651,6 +675,64 @@ mod tests {
         );
         assert!(gh.is_secure && gh.is_httponly && gh.samesite == 1);
         assert_eq!(partition_of("^userContextId=1"), None);
+    }
+
+    #[test]
+    fn a_containers_cookies_are_not_merged_into_the_default_identity() {
+        let p = tempfile::tempdir().unwrap();
+        let row = |value, attrs| ("a.test", "sid", value, "/", 0, attrs);
+        write_cookies(
+            p.path(),
+            &[
+                row("own", ""),
+                row("work", "^userContextId=2"),
+                row("private", "^privateBrowsingId=1"),
+                row(
+                    "work-embedded",
+                    "^userContextId=2&partitionKey=%28https%2Ctop.example%29",
+                ),
+                row("embedded", "^partitionKey=%28https%2Ctop.example%29"),
+            ],
+        );
+        let mut cookies: Vec<_> = read_cookies(p.path())
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                (
+                    String::from_utf8(c.value.clone()).unwrap(),
+                    c.extra.partition_key.clone(),
+                )
+            })
+            .collect();
+        cookies.sort();
+        assert_eq!(
+            cookies,
+            [
+                ("embedded".into(), Some("https://top.example".into())),
+                ("own".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_containers_storage_is_not_merged_into_the_default_identity() {
+        let p = tempfile::tempdir().unwrap();
+        for (dir, value) in [
+            ("https+++a.test", "own"),
+            ("https+++a.test^userContextId=2", "work"),
+            (
+                "https+++a.test^partitionKey=%28https%2Ctop.example%29",
+                "embedded",
+            ),
+        ] {
+            write_local_storage(p.path(), dir, "https://a.test", &[("token", value, false)]);
+        }
+        let values: Vec<_> = read_local_storage(p.path())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.value.clone())
+            .collect();
+        assert_eq!(values, ["own"]);
     }
 
     #[test]

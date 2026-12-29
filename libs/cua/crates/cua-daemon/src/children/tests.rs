@@ -417,6 +417,26 @@ async fn a_create_becomes_a_child_or_a_plain_refusal() {
         ),
         Code::InvalidArgument
     );
+    // An image of the computer it runs on (a file, a saved machine), wherever
+    // the child goes; a published one is fine.
+    for location in ["", "auto", "aws"] {
+        let from = |image: &str| pb::CreateSpaceRequest {
+            image: image.into(),
+            location: location.into(),
+            ..Default::default()
+        };
+        for image in ["disk:/data/a.qcow2", "/data/a", "checkpoint:a", "build:a"] {
+            assert_eq!(
+                refuse(1, from(image)),
+                Code::PermissionDenied,
+                "{image} at {location:?}"
+            );
+        }
+        let r = scoped.child_request(&claims(1), from("etc/hosts")).unwrap();
+        assert_eq!(r.image, "docker.io/etc/hosts:latest");
+        let r = scoped.child_request(&claims(1), from("linux")).unwrap();
+        assert_eq!(r.image, "linux");
+    }
     // A forged tree position.
     assert_eq!(
         refuse(
@@ -1456,7 +1476,7 @@ async fn a_child_in_a_cloud_without_a_price_is_refused() {
     assert!(e.message().contains("no machine can take"), "{e}");
 }
 
-/// A runtime whose Spaces are names, and whose forks wait for `open`.
+/// A runtime whose Spaces are names, and whose starts and forks wait for `open`.
 struct Engine {
     instances: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Forks under way or done.
@@ -1503,6 +1523,8 @@ impl cua_sandbox_core::LocalRuntime for Engine {
         &self,
         spec: &cua_sandbox_core::LocalStartSpec,
     ) -> cua_sandbox_core::RuntimeResult<cua_sandbox_core::LocalInstance> {
+        let mut open = self.open.subscribe();
+        open.wait_for(|o| *o).await.unwrap();
         Ok(self.instance(&spec.name))
     }
     async fn stop(&self, _: &str) -> cua_sandbox_core::RuntimeResult<()> {
@@ -1662,4 +1684,50 @@ async fn a_fork_whose_caller_hangs_up_is_still_adopted() {
         budget.reserved("local:root").spaces == 0
     })
     .await;
+}
+
+/// A child asked for with `wait = false`: the answer comes at once, but the
+/// child holds its room in the tree's budget while it is made, and ends up
+/// with a parent, a lifetime and its cost like any other.
+#[tokio::test]
+async fn a_child_made_in_the_background_stays_in_its_trees_budget() {
+    let engine = Engine::new(false);
+    let w = world_on(vec![], Some(engine.clone()));
+    let cap = mint(&w.shared, "local:a", "local:root", 1);
+    let mut c = SpaceServiceClient::new(channel(&w.shared, "local:a").await);
+    let budget = &w.shared.children.as_deref().unwrap().budget;
+    let made = c
+        .create_space(with(
+            &cap,
+            pb::CreateSpaceRequest {
+                name: "kid".into(),
+                image: "container:ghcr.io/org/tool:1".into(),
+                wait: Some(false),
+                spacesd: Some(false),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(made.phase, "starting");
+    assert_eq!(made.space.unwrap().id, "local:kid");
+    assert_eq!(budget.reserved("local:root").spaces, 1, "still being made");
+    engine.open.send_replace(true);
+    let spaces = w.shared.runtime.spaces();
+    let mut adopted = false;
+    for _ in 0..500 {
+        adopted = spaces
+            .registry()
+            .meta("local:kid")
+            .is_some_and(|m| m.parent.as_deref() == Some("local:a"))
+            && spaces.lifetime("local:kid").is_some()
+            && budget.cost("local:kid").is_some()
+            && budget.reserved("local:root").spaces == 0;
+        if adopted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(adopted, "a parent, a lifetime, a cost and no reservation");
 }

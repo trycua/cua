@@ -627,6 +627,7 @@ impl Scoped {
         }
         r.location = on.to_string();
         let local = matches!(on, On::Local);
+        r.image = super::image::published(&r.image).map_err(|why| refused(&why))?;
         if r.reuse {
             return Err(Status::invalid_argument(
                 "a child is always a new Space (reuse is not available here)",
@@ -699,6 +700,45 @@ impl Scoped {
             r.labels.insert(LABEL_DEPTH.into(), depth.to_string());
         }
         Ok(r)
+    }
+
+    /// A create that answers before its child is ready (`wait = false`): the
+    /// stream's create, left to run once it says it began. The owner's own
+    /// answers at once and goes on where nothing here sees it end: the
+    /// child would hold no room in the tree's budget while it is made, and
+    /// get no lifetime and no cost once it is.
+    async fn start_child(
+        &self,
+        req: Request<pb::CreateSpaceRequest>,
+    ) -> R<pb::CreateSpaceResponse> {
+        use pb::create_space_stream_response::Event;
+        use tokio_stream::StreamExt as _;
+        let network = cua_sandbox_core::NetworkMode::parse(&req.get_ref().network)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut events = self
+            .create_space_stream(req.map(|create| pb::CreateSpaceStreamRequest {
+                create: Some(create),
+            }))
+            .await?
+            .into_inner();
+        while let Some(item) = events.next().await {
+            match item?.event {
+                Some(Event::Progress(p)) => {
+                    return Ok(Response::new(pb::CreateSpaceResponse {
+                        space: Some(pb::Space {
+                            id: p.space,
+                            ..Default::default()
+                        }),
+                        phase: "starting".into(),
+                        reused: false,
+                        network: crate::spaces_svc::network_word(network).into(),
+                    }));
+                }
+                Some(Event::Result(r)) => return Ok(Response::new(r)),
+                None => {}
+            }
+        }
+        Err(Status::internal("the create ended early"))
     }
 
     /// The caller's network settings (or what it would move to).
@@ -1280,6 +1320,9 @@ impl SpaceService for Scoped {
         &self,
         req: Request<pb::CreateSpaceRequest>,
     ) -> R<pb::CreateSpaceResponse> {
+        if req.get_ref().wait == Some(false) {
+            return self.start_child(req).await;
+        }
         let claims = claims(&req)?;
         let child = self.child_request(&claims, req.into_inner())?;
         let ask = priced(self.spaces(), &child, ask_of(&child)).await?;

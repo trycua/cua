@@ -302,18 +302,20 @@ fn fetch_tabs_applescript(host: &dyn HostEffects, browser: &str) -> Result<Vec<S
     if !running {
         return Ok(Vec::new());
     }
-    // The first output line is the front window's *active* tab URL (empty when
-    // it can't be read); the remaining lines are every tab in window order. The
-    // active tab is reordered to the front below so the guest opens with the
-    // same tab focused (Chrome activates the first URL argument on launch).
+    // One block per window, front to back: `window <mode>`, the URL of its
+    // active tab (empty when it can't be read), then every tab in order. A
+    // mode that cannot be read fails the script: a window is never taken for
+    // an ordinary one without being asked.
     let script = format!(
         r#"tell application "{browser}"
-set activeURL to ""
-try
-  set activeURL to URL of active tab of front window
-end try
-set out to activeURL & linefeed
+set out to ""
 repeat with w in windows
+  set out to out & "window " & (mode of w) & linefeed
+  set activeURL to ""
+  try
+    set activeURL to URL of active tab of w
+  end try
+  set out to out & activeURL & linefeed
   repeat with t in tabs of w
     set out to out & (URL of t) & linefeed
   end repeat
@@ -322,7 +324,7 @@ return out
 end tell"#
     );
     match run_osascript_bounded(host, &script, APPLESCRIPT_BUDGET) {
-        Ok(raw) => Ok(reorder_active_tab_first(&raw)),
+        Ok(raw) => Ok(ordinary_tabs(&raw)),
         Err(why) => Err(TeleportError::Provider(
             crate::privacy::plain_words(&why).unwrap_or_else(|| {
                 format!("{browser} is running but its open tabs could not be read: {why}")
@@ -381,32 +383,37 @@ fn run_osascript_bounded(
     String::from_utf8(output.stdout).map_err(|e| format!("could not read osascript output: {e}"))
 }
 
-/// Parse `fetch_tabs_applescript`'s output — active-tab URL on the first line,
-/// then every tab in window order — into a de-duplicated tab list whose first
-/// entry is the source's active tab. Falls back to the existing order when the
-/// active tab can't be determined. Pure, so it is unit-testable off macOS.
+/// The tabs to reopen, from `fetch_tabs_applescript`'s output: those of the
+/// ordinary windows, front to back, with the frontmost one's active tab
+/// first (the guest then opens on it: Chrome activates the first URL
+/// argument on launch). A private window's tabs are never listed. Pure, so it
+/// is unit-testable without a browser.
 #[cfg(target_os = "macos")]
-fn reorder_active_tab_first(raw: &str) -> Vec<String> {
+fn ordinary_tabs(raw: &str) -> Vec<String> {
     fn is_real(url: &str) -> bool {
         !url.is_empty() && !url.starts_with("chrome://") && !url.starts_with("chrome-extension://")
     }
-    let mut lines = raw.lines();
-    let active = lines.next().map(str::trim).unwrap_or("").to_string();
-    let mut tabs: Vec<String> = lines
-        .map(str::trim)
-        .filter(|url| is_real(url))
-        .map(str::to_string)
-        .collect();
-    // Move the active tab to the front (it also appears in the repeat above, so
-    // remove the duplicate rather than listing the URL twice).
-    if is_real(&active) {
-        match tabs.iter().position(|url| url == &active) {
-            Some(pos) => {
-                let url = tabs.remove(pos);
-                tabs.insert(0, url);
+    let mut tabs: Vec<String> = Vec::new();
+    let mut active: Option<String> = None;
+    let mut lines = raw.lines().map(str::trim);
+    let mut ordinary = false;
+    while let Some(line) = lines.next() {
+        if let Some(mode) = line.strip_prefix("window ") {
+            ordinary = mode == "normal";
+            let url = lines.next().unwrap_or_default();
+            if ordinary && active.is_none() {
+                active = Some(url.to_string());
             }
-            None => tabs.insert(0, active),
+        } else if ordinary && is_real(line) {
+            tabs.push(line.to_string());
         }
+    }
+    // The active tab is also one of its window's: moved, not listed twice.
+    if let Some(active) = active.filter(|url| is_real(url)) {
+        if let Some(pos) = tabs.iter().position(|url| url == &active) {
+            tabs.remove(pos);
+        }
+        tabs.insert(0, active);
     }
     tabs
 }
@@ -904,9 +911,9 @@ mod tests {
     fn active_tab_is_reordered_first_without_duplication() {
         // Active tab (line 1) also appears among the tabs; it should move to the
         // front exactly once, junk (chrome://, blanks) dropped.
-        let raw = "https://b.example\nhttps://a.example\nchrome://newtab\nhttps://b.example\n\nhttps://c.example\n";
+        let raw = "window normal\nhttps://b.example\nhttps://a.example\nchrome://newtab\nhttps://b.example\n\nhttps://c.example\n";
         assert_eq!(
-            reorder_active_tab_first(raw),
+            ordinary_tabs(raw),
             vec![
                 "https://b.example".to_string(),
                 "https://a.example".to_string(),
@@ -919,14 +926,42 @@ mod tests {
     #[test]
     fn missing_active_tab_keeps_existing_order() {
         // Empty active line -> no reordering, original order preserved.
-        let raw = "\nhttps://a.example\nhttps://b.example\n";
+        let raw = "window normal\n\nhttps://a.example\nhttps://b.example\n";
         assert_eq!(
-            reorder_active_tab_first(raw),
+            ordinary_tabs(raw),
             vec![
                 "https://a.example".to_string(),
                 "https://b.example".to_string()
             ]
         );
+    }
+
+    /// A private window is in front: neither its tabs nor its active tab are
+    /// listed, and the ordinary window behind it says which tab is active.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_private_windows_tabs_are_never_listed() {
+        use crate::host::{EffectKind, FakeHost, HostOutput};
+
+        let host = Arc::new(FakeHost::new().with_responder(|command| {
+            Ok(match command.kind {
+                EffectKind::ProcessLookup => HostOutput::ok(""),
+                EffectKind::AppleScript => HostOutput::ok(
+                    "window incognito\nhttps://private.example/\nhttps://private.example/\n\
+                     https://private.example/2\n\
+                     window normal\nhttps://b.example/\nhttps://a.example/\nhttps://b.example/\n\
+                     window incognito\n\nhttps://private.example/3\n",
+                ),
+                _ => HostOutput::failed(),
+            })
+        }));
+        let tabs = ChromeProvider::new()
+            .with_host(host.clone())
+            .fetch_tabs(false)
+            .unwrap();
+        assert_eq!(tabs, ["https://b.example/", "https://a.example/"]);
+        let script = &host.calls_of(EffectKind::AppleScript)[0].args[1];
+        assert!(script.contains("mode of w"), "{script}");
     }
 
     #[test]
@@ -1410,9 +1445,9 @@ mod tests {
         let host = Arc::new(FakeHost::new().with_responder(|command| {
             Ok(match command.kind {
                 EffectKind::ProcessLookup => HostOutput::ok(""),
-                EffectKind::AppleScript => {
-                    HostOutput::ok("https://b.example/\nhttps://a.example/\nhttps://b.example/\n")
-                }
+                EffectKind::AppleScript => HostOutput::ok(
+                    "window normal\nhttps://b.example/\nhttps://a.example/\nhttps://b.example/\n",
+                ),
                 _ => HostOutput::failed(),
             })
         }));
@@ -1449,8 +1484,12 @@ mod tests {
             let asks_edge = command.args.iter().any(|a| a.contains("Microsoft Edge"));
             Ok(match command.kind {
                 EffectKind::ProcessLookup => HostOutput::ok(""),
-                EffectKind::AppleScript if asks_edge => HostOutput::ok("\nhttps://edge.example/\n"),
-                EffectKind::AppleScript => HostOutput::ok("\nhttps://chrome.example/\n"),
+                EffectKind::AppleScript if asks_edge => {
+                    HostOutput::ok("window normal\n\nhttps://edge.example/\n")
+                }
+                EffectKind::AppleScript => {
+                    HostOutput::ok("window normal\n\nhttps://chrome.example/\n")
+                }
                 _ => HostOutput::failed(),
             })
         }));

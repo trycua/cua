@@ -313,7 +313,8 @@ pub struct Submitting<'a> {
 /// none to escape, and with it a job that leaves its kind out (a dedicated
 /// host would run it natively); host services (`services`, they make Spaces on
 /// the host's own terms) and a cloud provider (the owner's money, outside the
-/// tree's budget). Set, over anything the request said (the Space's own
+/// tree's budget), or an image that is not a published one
+/// ([`super::image`]). Set, over anything the request said (the Space's own
 /// say-so is never believed): the run every job belongs to, and the parent,
 /// root, depth, network and submitter the job's Space is bound to
 /// ([`cua_cluster::model::ENV_PARENT_SPACE`]).
@@ -366,6 +367,7 @@ pub fn confine_submit(params: &mut Value, by: &Submitting<'_>) -> Result<(), Str
                 "place a run on {on:?}: it spends the owner's cloud account outside the tree's budget"
             ));
         }
+        super::image::published(&word(v, "image")?)?;
         Ok(())
     };
     object(params, "a submit")?;
@@ -386,6 +388,10 @@ pub fn confine_submit(params: &mut Value, by: &Submitting<'_>) -> Result<(), Str
     // The row's name: the agent's own, cut to a pet-name shape, else one made from the run.
     let name = cua_cluster::model::job_display_name(params["env"][ENV_JOB_NAME].as_str(), by.run);
     let stamp = |v: &mut Value| {
+        // Checked above: the reference in full, never a path of the host.
+        if let Some(Ok(image)) = v["image"].as_str().map(super::image::published) {
+            v["image"] = Value::String(image);
+        }
         if !v["env"].is_object() {
             v["env"] = serde_json::json!({});
         }
@@ -637,6 +643,27 @@ mod tests {
         ] {
             assert!(confine(&mut p.clone(), "p-1", 0, &open).is_err(), "{p}");
         }
+        // So is what only the host has: its files and its saved machines.
+        for image in ["disk:/data/a.qcow2", "/data/a", "checkpoint:a", "build:a"] {
+            for p in [
+                json!({"kind": "vm", "image": image, "command": ["x"]}),
+                json!({"jobs": [{"spec": {"kind": "vm", "image": image, "argv": ["x"]}}]}),
+            ] {
+                let e = confine(&mut p.clone(), "p-1", 0, &open).unwrap_err();
+                assert!(e.contains("published image"), "{p}: {e}");
+            }
+        }
+        assert!(confine(&mut json!({"image": ["linux"]}), "p-1", 0, &open).is_err());
+        let mut short = json!({
+            "kind": "container", "image": "etc/hosts",
+            "jobs": [{"spec": {"kind": "container", "image": "python:3.12", "argv": ["x"]}}],
+        });
+        confine(&mut short, "p-1", 0, &open).unwrap();
+        assert_eq!(short["image"], "docker.io/etc/hosts:latest");
+        assert_eq!(
+            short["jobs"][0]["spec"]["image"],
+            "docker.io/library/python:3.12"
+        );
         // A host of the owner's by name, and a container job, are fine.
         let ok = json!({"on": "host:mac1", "kind": "container", "command": ["x"]});
         assert!(confine(&mut ok.clone(), "p-1", 0, &closed).is_ok());

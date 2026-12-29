@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.11...cua-spacesd-v0.27.12) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** keep Keyvault history readable, shred leftovers and carry browser data exactly ([#11212](https://github.com/trycua/cua/issues/11212)) ([f5bca91](https://github.com/trycua/cua/commit/f5bca911f02a7846f2afe103dddb57ea948f5949))
+
 ## [0.27.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.10...cua-spacesd-v0.27.11) (2026-12-29)
 
 

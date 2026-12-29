@@ -18,7 +18,8 @@ uv run --project docs/scripts/docs-mcp-server --locked docs/scripts/generate_db.
 The crawler writes `docs/crawled_data/_corpus.json` only after every discovered
 URL succeeds. The snapshot records the source, capture time, content hash, pages,
 and expected URL set. Individual crawl JSON files and `_all_pages.json` are
-diagnostic outputs, not indexing inputs. A failed crawl retains the last completed
+diagnostic outputs, not indexing inputs. A page that redirects off the docs is
+left out of the snapshot and listed in `_summary.json`. A failed crawl retains the last completed
 snapshot and stops the scheduled workflow before generation.
 
 Both `generate_db.py` and the compatibility entry point `generate_sqlite.py`
@@ -51,7 +52,9 @@ uv lock --project docs/scripts/docs-mcp-server --check --offline
 
 ## Scheduled generation and publication
 
-`modal_app.py` schedules a docs crawl at 6 AM UTC. It calls
+`modal_app.py` schedules a docs crawl at 6 AM UTC with the crawler in
+`crawl_docs.py`. Its MCP endpoint serves `docs-mcp-server/main.py`, so both
+deployments apply the same query limits and origin checks. The schedule calls
 `generate_docs_indexes` once to create and validate both indexes on local
 temporary storage, then copies the immutable generation to the volume and commits
 it before committing `current.json`. The old generation is retained.
@@ -148,6 +151,8 @@ SELECT DISTINCT version FROM code_files WHERE component = 'agent';
 ```
 
 The scheduled code index runs at 5 AM UTC. Per-component SQLite and LanceDB shards
-are aggregated into `code_index.sqlite` and `code_index.lancedb`. This schedule
+are aggregated into `code_index.sqlite` and `code_index.lancedb`. A component
+that fails to index keeps its last good shard and marks the scheduled run as
+failed; a failed aggregation publishes nothing. This schedule
 does not prove that a tag, component, or source language is present in the
 serving index.

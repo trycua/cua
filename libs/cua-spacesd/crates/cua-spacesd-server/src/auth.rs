@@ -1279,6 +1279,13 @@ where
                         .into_http::<R>();
                         return Box::pin(async move { Ok(response) });
                     }
+                    let phone_guard = match self.auth.check_phone(&grant, &path) {
+                        Ok(guard) => guard,
+                        Err(status) => {
+                            let response = status.into_http::<R>();
+                            return Box::pin(async move { Ok(response) });
+                        }
+                    };
                     self.auth.record_call(
                         req.extensions_mut(),
                         via_of(&grant.principal),
@@ -1297,7 +1304,7 @@ where
                     });
                     let mut inner = self.inner.clone();
                     std::mem::swap(&mut self.inner, &mut inner);
-                    return Box::pin(inner.call(req));
+                    return guarded_call(inner.call(req), phone_guard);
                 }
                 Ok(grant) => {
                     let path = req.uri().path().to_owned();
@@ -1348,43 +1355,13 @@ where
                         .into_http::<R>();
                         return Box::pin(async move { Ok(response) });
                     }
-                    let mut phone_guard = None;
-                    if let Some(caller) = grant.account.as_ref().filter(|a| a.phone.is_some()) {
-                        let external = self.auth.external.read().expect("external lock").clone();
-                        match phone_verdict(&path) {
-                            PhoneVerdict::Look | PhoneVerdict::Touch => {
-                                if let Some(external) = external {
-                                    let scope = if phone_verdict(&path) == PhoneVerdict::Touch {
-                                        crate::phone_control::Scope::Control
-                                    } else {
-                                        crate::phone_control::Scope::View
-                                    };
-                                    external.phone_used(caller, scope);
-                                    // A call that streams is looked at again
-                                    // while it runs (see `PhoneGuardBody`).
-                                    phone_guard = Some((external, caller.clone(), path.clone()));
-                                }
-                            }
-                            PhoneVerdict::Refuse => {
-                                let who = principal_label(&grant.principal);
-                                self.auth.record_access(
-                                    via_of(&grant.principal),
-                                    &who,
-                                    &format!("refused {} (phone)", grpc_service(&path)),
-                                );
-                                if let Some(external) = external {
-                                    external.phone_refused(caller, &path);
-                                }
-                                let response = crate::error::status(
-                                    tonic::Code::PermissionDenied,
-                                    cua_proto::env::v1::ErrorReason::PermissionDenied,
-                                    "a phone cannot make this call: it reaches Spaces, not this computer's own services",
-                                )
-                                .into_http::<R>();
-                                return Box::pin(async move { Ok(response) });
-                            }
+                    let phone_guard = match self.auth.check_phone(&grant, &path) {
+                        Ok(guard) => guard,
+                        Err(status) => {
+                            let response = status.into_http::<R>();
+                            return Box::pin(async move { Ok(response) });
                         }
-                    }
+                    };
                     let owner = grant.account.as_ref().is_some_and(|a| a.role == "owner");
                     // Only an owner keeps the agent kind (`principal_for`):
                     // name which of its agent sessions this is.
@@ -1435,14 +1412,7 @@ where
                     });
                     let mut inner = self.inner.clone();
                     std::mem::swap(&mut self.inner, &mut inner);
-                    let call = inner.call(req);
-                    return match phone_guard {
-                        None => Box::pin(call),
-                        Some((external, caller, path)) => Box::pin(async move {
-                            let response = call.await?;
-                            Ok(guard_phone_response(response, external, caller, path))
-                        }),
-                    };
+                    return guarded_call(inner.call(req), phone_guard);
                 }
                 Err(reason) => {
                     self.auth.record_access(
@@ -1507,14 +1477,7 @@ where
                     });
                     let mut inner = self.inner.clone();
                     std::mem::swap(&mut self.inner, &mut inner);
-                    let call = inner.call(req);
-                    return match phone_guard {
-                        None => Box::pin(call),
-                        Some((external, caller, path)) => Box::pin(async move {
-                            let response = call.await?;
-                            Ok(guard_phone_response(response, external, caller, path))
-                        }),
-                    };
+                    return guarded_call(inner.call(req), phone_guard);
                 }
                 Ok(_) => crate::error::status(
                     tonic::Code::PermissionDenied,
@@ -1603,6 +1566,44 @@ where
 }
 
 impl Auth {
+    /// Whether the call of `grant` to `path` may go on when a phone made it,
+    /// whatever its account may do: only what is on the phone's list
+    /// ([`phone_verdict`]). One that may is looked at again while it runs
+    /// (see [`guarded_call`]). `Ok(None)` for a caller that is not a phone.
+    fn check_phone(
+        &self,
+        grant: &ExternalGrant,
+        path: &str,
+    ) -> Result<Option<PhoneGuard>, tonic::Status> {
+        let Some(caller) = grant.account.as_ref().filter(|a| a.phone.is_some()) else {
+            return Ok(None);
+        };
+        let external = self.external.read().expect("external lock").clone();
+        let scope = match phone_verdict(path) {
+            PhoneVerdict::Look => crate::phone_control::Scope::View,
+            PhoneVerdict::Touch => crate::phone_control::Scope::Control,
+            PhoneVerdict::Refuse => {
+                self.record_access(
+                    via_of(&grant.principal),
+                    &principal_label(&grant.principal),
+                    &format!("refused {} (phone)", grpc_service(path)),
+                );
+                if let Some(external) = external {
+                    external.phone_refused(caller, path);
+                }
+                return Err(crate::error::status(
+                    tonic::Code::PermissionDenied,
+                    cua_proto::env::v1::ErrorReason::PermissionDenied,
+                    "a phone cannot make this call: it reaches Spaces, not this computer's own services",
+                ));
+            }
+        };
+        Ok(external.map(|external| {
+            external.phone_used(caller, scope);
+            (external, caller.clone(), path.to_owned())
+        }))
+    }
+
     /// Watches a long-lived thing a phone's call opened (a media socket
     /// opened by `OpenMedia`, which the response guard cannot reach): once a
     /// second, until `done` says it ended, ask whether this computer still
@@ -1641,6 +1642,26 @@ impl Auth {
 
 /// How often a phone's running call is looked at again.
 const PHONE_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Who a phone's running call is checked with, its caller and its path.
+type PhoneGuard = (Arc<dyn ExternalAuthenticator>, RelayCaller, String);
+
+/// `call`, its response looked at again while it runs when a phone made it.
+fn guarded_call<R, E>(
+    call: impl Future<Output = Result<Response<R>, E>> + Send + 'static,
+    phone: Option<PhoneGuard>,
+) -> Pin<Box<dyn Future<Output = Result<Response<R>, E>> + Send>>
+where
+    R: http_body::Body<Data = bytes::Bytes> + From<axum::body::Body> + Send + 'static,
+    R::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match phone {
+        None => Box::pin(call),
+        Some((external, caller, path)) => {
+            Box::pin(async move { Ok(guard_phone_response(call.await?, external, caller, path)) })
+        }
+    }
+}
 
 /// The response of a phone's call, ended with `PermissionDenied` the moment
 /// the computer stops allowing it (it stopped sharing its desktop, the phones
@@ -1852,6 +1873,62 @@ mod tests {
                 .map(|m| m.is_none())
                 .unwrap_or(true)
         );
+    }
+
+    /// A phone keeps to its list whatever its account may do: one whose account
+    /// may only watch is refused what other view-only callers may call.
+    #[tokio::test]
+    async fn a_view_only_accounts_phone_keeps_to_the_phones_list() {
+        struct Watcher {
+            phone: bool,
+            refused: Mutex<Vec<String>>,
+        }
+        impl ExternalAuthenticator for Watcher {
+            fn authenticate(&self, _: &http::HeaderMap) -> Option<Result<ExternalGrant, String>> {
+                Some(Ok(ExternalGrant {
+                    view_only: true,
+                    account: Some(RelayCaller {
+                        phone: self.phone.then(|| PhoneCaller {
+                            device: "dev_1".into(),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..ExternalGrant::full(Principal::default())
+                }))
+            }
+            fn phone_refused(&self, _: &RelayCaller, path: &str) {
+                self.refused.lock().unwrap().push(path.to_owned());
+            }
+        }
+        let join = "/cua.env.v1.PresenceService/Join";
+        let look = "/cua.env.v1.ComputerService/ListDisplays";
+        for (phone, path, allowed) in [
+            (false, join, true),
+            (false, look, true),
+            (true, join, false),
+            (true, look, true),
+        ] {
+            let watcher = Arc::new(Watcher {
+                phone,
+                refused: Mutex::default(),
+            });
+            let auth = Arc::new(Auth::new(Some("t".into())));
+            auth.set_external(watcher.clone());
+            let answer = tower::service_fn(|_: Request<axum::body::Body>| async {
+                Ok::<_, std::convert::Infallible>(Response::new(axum::body::Body::empty()))
+            });
+            let mut service = AuthLayer::new(auth, AccessMode::OpenLoopback).layer(answer);
+            let request = Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = service.call(request).await.unwrap();
+            // Only a refusal has a status in its headers.
+            let refused = response.headers().contains_key("grpc-status");
+            assert_eq!(refused, !allowed, "phone {phone}: {path}");
+            let noted = watcher.refused.lock().unwrap().clone();
+            assert_eq!(noted.is_empty(), allowed, "phone {phone}: {noted:?}");
+        }
     }
 
     #[test]

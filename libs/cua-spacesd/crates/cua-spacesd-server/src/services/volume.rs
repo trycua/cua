@@ -213,8 +213,10 @@ impl Session {
 pub struct VolumeShared {
     ctx: ServerContext,
     current: Arc<Mutex<Option<Arc<Session>>>>,
-    /// Held while a detach unmounts, so shutdown can wait for it.
-    unmounting: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the session in `current` is replaced or ended, unmount
+    /// included: shutdown can wait for it, and two attaches at once cannot
+    /// both find no session and store theirs over the other's.
+    changing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl VolumeShared {
@@ -223,7 +225,7 @@ impl VolumeShared {
         let state = Self {
             ctx,
             current: Arc::default(),
-            unmounting: Arc::default(),
+            changing: Arc::default(),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let mut revoked = state.ctx.session_revocations();
@@ -250,7 +252,12 @@ impl VolumeShared {
     /// Unmounts and forgets the session (`id` must match when given).
     /// Returns whether one was attached.
     async fn detach(&self, id: Option<&str>) -> bool {
-        let _unmounting = self.unmounting.lock().await;
+        let _changing = self.changing.lock().await;
+        self.detach_locked(id).await
+    }
+
+    /// [`Self::detach`] for a caller that holds `changing`.
+    async fn detach_locked(&self, id: Option<&str>) -> bool {
         let session = {
             let mut slot = self.current.lock().expect("volume");
             match slot.as_ref() {
@@ -755,7 +762,9 @@ impl VolumeService for VolumeServiceImpl {
             return Err(crate::error::invalid("mount_path must be absolute"));
         }
         let binds = volume_bind::plan(&mount_path, &body.binds).map_err(crate::error::invalid)?;
-        self.state.detach(None).await;
+        // Until the new session is stored.
+        let _changing = self.state.changing.lock().await;
+        self.state.detach_locked(None).await;
         // Windows: the NFS port where a client that skips the portmapper
         // looks, when it is free.
         let preferred = if cfg!(windows) {
@@ -1002,6 +1011,55 @@ mod tests {
             .unwrap();
         server.await.unwrap();
         assert!(stat, "the call was answered by the runtime's own task");
+    }
+
+    /// Two attaches at once: the session that loses ends with its listener,
+    /// instead of being overwritten with the listener left running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn attaches_at_once_leave_no_listener_behind() {
+        if backend().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::ServerConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let state = VolumeShared::new(ServerContext::new(config, None));
+        let service = Arc::new(VolumeServiceImpl::new(state.clone()));
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = tasks();
+        for _ in 0..50 {
+            let together = Arc::new(tokio::sync::Barrier::new(8));
+            let attaches: Vec<_> = (0..8)
+                .map(|_| {
+                    let (service, together) = (service.clone(), together.clone());
+                    let mount_path = dir.path().join("volume").to_string_lossy().into_owned();
+                    tokio::spawn(async move {
+                        let request = Request::new(AttachVolumeRequest {
+                            mount_path,
+                            ..Default::default()
+                        });
+                        together.wait().await;
+                        service.attach_volume(request).await.unwrap();
+                    })
+                })
+                .collect();
+            for attach in attaches {
+                attach.await.unwrap();
+            }
+        }
+        assert!(state.detach(None).await);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while tasks() > before {
+            let left = tasks() - before;
+            assert!(std::time::Instant::now() < deadline, "{left} still running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

@@ -180,7 +180,8 @@ def _has_lume() -> bool:
 
 async def _lume_ssh(name: str, command: str) -> None:
     """Run ``command`` in the VM ``name``; it does not outlive a timeout or a
-    cancelled caller. Every local user can read ``command``: no secrets in it."""
+    cancelled caller. Raises when it fails. Every local user can read
+    ``command``: no secrets in it."""
     proc = await asyncio.create_subprocess_exec(
         _lume_path() or "lume",
         "ssh",
@@ -191,12 +192,14 @@ async def _lume_ssh(name: str, command: str) -> None:
         stderr=asyncio.subprocess.DEVNULL,
     )
     try:
-        await asyncio.wait_for(proc.wait(), timeout=30)
+        code = await asyncio.wait_for(proc.wait(), timeout=30)
     except BaseException:
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
         raise
+    if code != 0:
+        raise RuntimeError(f"A command in Lume VM {name!r} failed (exit {code})")
 
 
 class LumeRuntime(NativeRuntime):

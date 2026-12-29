@@ -367,11 +367,12 @@ async def test_popen_is_ready_failure_terminates_and_removes_overlay(
     [
         FileNotFoundError("qemu missing"),
         OSError("spawn failed"),
+        # Cut short: QEMU may still come up on the overlay, so that has to stay.
         subprocess.TimeoutExpired(cmd="qemu", timeout=30),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"),
     ],
 )
-async def test_daemonize_run_exception_removes_overlay_without_pkill(
+async def test_daemonize_run_exception_keeps_only_an_overlay_that_may_be_in_use(
     runtime, monkeypatch, launches, tmp_path, exc
 ):
     real_run = qemu.subprocess.run
@@ -387,7 +388,7 @@ async def test_daemonize_run_exception_removes_overlay_without_pkill(
     with pytest.raises(type(exc)):
         await runtime.start(_layered(tmp_path), "vm")
 
-    assert not (tmp_path / "ovl" / "vm.q").exists()
+    assert (tmp_path / "ovl" / "vm.q").exists() != isinstance(exc, OSError)
     assert not _stop_commands(launches)
     assert (tmp_path / "base.qcow2").read_bytes() == b"caller data"
 

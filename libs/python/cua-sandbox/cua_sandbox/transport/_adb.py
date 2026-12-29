@@ -1,0 +1,61 @@
+"""``adb forward`` rules, which the adb server keeps after this process."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import subprocess
+from collections.abc import Callable
+
+from cua_sandbox._threads import acquire
+from cua_sandbox.interfaces.tunnel import TunnelInfo
+
+logger = logging.getLogger(__name__)
+
+#: A rule goes with its device, so either answer means that it is gone.
+_GONE = re.compile(r"\b(listener|device) '[^']*' not found")
+
+
+class AdbForwards:
+    """The forwards of one device. ``run`` runs ``adb`` with the given
+    arguments for that device and blocks until it is done."""
+
+    def __init__(self, run: Callable[..., subprocess.CompletedProcess]) -> None:
+        self._run = run
+        self._open: list[TunnelInfo] = []
+
+    async def open(self, sandbox_port: int | str) -> TunnelInfo:
+        """Forward a TCP port or abstract socket of the device to a free host port."""
+        kind = "localabstract" if isinstance(sandbox_port, str) else "tcp"
+        port = await acquire(self._add, f"{kind}:{sandbox_port}", discard=self._remove)
+        info = TunnelInfo(host="localhost", port=port, sandbox_port=sandbox_port)
+        self._open.append(info)
+        return info
+
+    async def close(self, info: TunnelInfo) -> None:
+        """Remove the forward. Raises when the port may still be reachable."""
+        await asyncio.to_thread(self._remove, info.port)
+        self._open = [i for i in self._open if i is not info]
+
+    async def close_all(self) -> None:
+        """Remove what is left of the forwards: the adb server would keep them,
+        and the device's ports reachable on this machine, after this process."""
+        for info in list(self._open):
+            try:
+                await self.close(info)
+            except Exception as error:  # noqa: BLE001 - the others are still to close
+                logger.warning("Failed to remove the adb forward of port %s: %s", info.port, error)
+        self._open.clear()
+
+    def _add(self, target: str) -> int:
+        result = self._run("forward", "tcp:0", target)
+        if result.returncode != 0:
+            raise RuntimeError(f"adb forward failed: {result.stderr.decode(errors='replace')}")
+        return int(result.stdout.decode().strip())
+
+    def _remove(self, port: int) -> None:
+        result = self._run("forward", "--remove", f"tcp:{port}")
+        error = result.stderr.decode(errors="replace").strip()
+        if result.returncode != 0 and not _GONE.search(error):
+            raise RuntimeError(f"adb forward --remove failed: {error}")

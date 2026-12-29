@@ -1049,62 +1049,6 @@ async fn the_feed_never_answers_more_than_a_client_takes() {
     panic!("only {got:?}");
 }
 
-/// A newer attempt supersedes a running one, the old one stops, and only then
-/// does the ledger write of the newer one fail. The old attempt recorded no
-/// end (it was superseded), so taking the newer one back must end it: nothing
-/// else ever would, and the host would report it running for good.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_failed_acceptance_leaves_no_job_running_that_already_ended() {
-    use std::io::{Read as _, Write as _};
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let dir = tempfile::tempdir().unwrap();
-    let ledger = dir.path().join("ledger.jsonl");
-    // A FIFO: its writes work while it is read, wait while it is full, and
-    // fail once its reader is gone.
-    let made = std::process::Command::new("mkfifo").arg(&ledger).status();
-    assert!(made.unwrap().success());
-    let mut reader = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&ledger)
-        .unwrap();
-    let exec = FakeExec::new();
-    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(exec.clone())).unwrap();
-    let a = jobs.run_batch(vec![spec("j", 1, &["hang"])], "s").await;
-    assert_eq!(a[0].outcome, "accepted", "{}", a[0].reason);
-    while exec.starts("j") == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let mut fill = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&ledger)
-        .unwrap();
-    while fill.write(&[b' '; 512]).is_ok() {}
-    while fill.write(b" ").is_ok() {}
-
-    let newer = tokio::spawn({
-        let jobs = jobs.clone();
-        async move { jobs.run_batch(vec![spec("j", 2, &["hang"])], "s").await }
-    });
-    // The write of attempt 2 waits; attempt 1 stops meanwhile.
-    while !exec.seen.lock().unwrap().live.is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!newer.is_finished(), "the ledger write should be waiting");
-    let _ = reader.read(&mut [0; 0]);
-    drop(reader);
-    let acks = newer.await.unwrap();
-    assert_eq!(acks[0].outcome, "rejected");
-
-    let end = wait_state(&jobs, "j", "canceled").await;
-    assert_eq!(end.attempt, 1);
-    assert!(end.finished_at_ms > 0);
-    assert_eq!(jobs.status().jobs_running, 0);
-}
-
 /// The newest record passing its retention does not make a scheduler's
 /// cursor look ahead of the ledger: nothing is served to it again.
 #[tokio::test(start_paused = true)]

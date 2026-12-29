@@ -2144,3 +2144,132 @@ mod exit_reason_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    /// Every job runs until it is canceled.
+    struct UntilCanceled;
+
+    #[async_trait]
+    impl JobExecutor for UntilCanceled {
+        async fn run(&self, _: &JobSpec, _: &str, cancel: CancellationToken) -> ExecOutcome {
+            cancel.cancelled().await;
+            ExecOutcome::ended(ExecEnd::Canceled)
+        }
+
+        async fn remove_space(&self, _: &str) {}
+
+        fn offers(&self) -> Offers {
+            Offers {
+                kinds: vec!["container".into()],
+                runtimes: vec!["runc".into()],
+            }
+        }
+    }
+
+    async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..2000 {
+            if let Some(t) = ready() {
+                return t;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    async fn next_batch(batches: &Receiver<ledger::Batch>) -> ledger::Batch {
+        until("a ledger write", || batches.try_recv().ok()).await
+    }
+
+    fn deliver(jobs: &Arc<NodeJobs>, attempt: u32) -> tokio::task::JoinHandle<Vec<pb::HostJobAck>> {
+        let jobs = jobs.clone();
+        let spec = pb::HostJobSpec {
+            job_id: "j".into(),
+            attempt,
+            argv: vec!["hang".into()],
+            millicpus: 1000,
+            memory_mb: 256,
+            timeout_secs: 60,
+            ..Default::default()
+        };
+        tokio::spawn(async move { jobs.run_batch(vec![spec], "s").await })
+    }
+
+    /// A newer attempt supersedes a running one, the old one stops, and only
+    /// then does the ledger write of the newer one fail. The old attempt
+    /// recorded no end (it was superseded), so taking the newer one back must
+    /// end it: nothing else ever would, and the host would report it running
+    /// for good.
+    #[tokio::test]
+    async fn a_failed_acceptance_leaves_no_job_running_that_already_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = NodeConfig {
+            dir: dir.path().to_path_buf(),
+            millicpus_total: 4000,
+            memory_total_mb: 64 * 1024,
+            jobs_max: 0,
+            min_available_mb: 0,
+            retention: Duration::from_secs(3600),
+            output_retention: Duration::from_secs(3600),
+            boot_id: "boot".into(),
+        };
+        let mut host = Arc::into_inner(NodeJobs::open(cfg, Arc::new(UntilCanceled)).unwrap())
+            .expect("nothing to recover holds the runner");
+        let (writer, batches, disk) = host.writer.intercept();
+        host.writer = writer;
+        let jobs = Arc::new(host);
+
+        let first = deliver(&jobs, 1);
+        disk.send(next_batch(&batches).await).unwrap();
+        let acks = first.await.unwrap();
+        assert_eq!(acks[0].outcome, "accepted", "{}", acks[0].reason);
+        assert_eq!(jobs.status().jobs_running, 1);
+
+        // The write of attempt 2 waits while attempt 1 stops and gives back
+        // what it held.
+        let newer = deliver(&jobs, 2);
+        let held = next_batch(&batches).await;
+        assert_eq!(held.records[0].attempt, 2);
+        until("attempt 1 to stop", || {
+            (jobs.status().jobs_running == 1).then_some(())
+        })
+        .await;
+        assert!(!newer.is_finished(), "the ledger write should be waiting");
+        assert_eq!(jobs.get("j").unwrap().attempt, 2);
+
+        // It fails; the disk takes what comes after it.
+        held.done.send(Err("no space left".into())).unwrap();
+        std::thread::spawn(move || {
+            for batch in batches {
+                let _ = disk.send(batch);
+            }
+        });
+        let acks = newer.await.unwrap();
+        assert_eq!(acks[0].outcome, "rejected");
+        assert!(
+            acks[0].reason.contains("no space left"),
+            "{}",
+            acks[0].reason
+        );
+
+        let end = until("attempt 1 to be canceled", || {
+            jobs.get("j")
+                .filter(|r| r.state() == HostJobState::Canceled)
+        })
+        .await;
+        assert_eq!(end.attempt, 1);
+        assert!(end.finished_at_ms > 0);
+        assert_eq!(jobs.status().jobs_running, 0);
+        // The end is on disk too: a restart does not bring the job back.
+        let kept = ledger::load(dir.path(), Duration::from_secs(3600)).unwrap();
+        let kept: Vec<_> = kept
+            .records
+            .iter()
+            .map(|r| (r.attempt, r.state()))
+            .collect();
+        assert_eq!(kept, [(1, HostJobState::Canceled)]);
+    }
+}

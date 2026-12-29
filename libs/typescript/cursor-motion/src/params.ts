@@ -24,7 +24,7 @@ export interface MotionParams {
   spring: number;
   /** Fixed move time in ms (0 = 1430 for `fixed` timing; > 0 with `native` also fixes it). */
   glideDurationMs: number;
-  /** `classic` peak speed, pt/s. */
+  /** `classic` peak speed, pt/s. Never slower than 50, like the two floors below. */
   peakSpeed: number;
   /** `classic` speed floor at the start, pt/s. */
   minStartSpeed: number;
@@ -50,9 +50,10 @@ export const DEFAULT_PARAMS: Readonly<MotionParams> = Object.freeze({
   turnRadius: 80,
 });
 
+/** Complete `p` with the defaults. A param that is `undefined` counts as unset. */
 export const motionParams = (p: Partial<MotionParams> = {}): MotionParams => ({
   ...DEFAULT_PARAMS,
-  ...p,
+  ...Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined)),
   effects: { ...(p.effects ?? {}) },
 });
 

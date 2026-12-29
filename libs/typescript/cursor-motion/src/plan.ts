@@ -33,6 +33,8 @@ export const DEFAULT_TARGET_PT = 24;
 export const REST_HEADING = Math.PI / 4;
 const ARRIVAL_TOLERANCE_PT = 1;
 const REDUCED_MOTION_MS = 120;
+/** `classic` never goes slower, pt/s: near 0 it would take minutes to leave or to arrive. */
+const MIN_CLASSIC_SPEED = 50;
 
 interface Raw {
   t: number;
@@ -304,7 +306,10 @@ export class Trajectory {
     readonly trail: TrailSpec,
     /** The built-in style, or `null` for a custom spec. */
     readonly style: MotionStyle | null
-  ) {}
+  ) {
+    // The request is checked before planning; this catches a param or a spec value.
+    for (const s of samples) requireFinite('planned motion', s.t, s.x, s.y, s.heading);
+  }
 
   duration(): number {
     return this.samples.length ? this.samples[this.samples.length - 1]!.t : 0;
@@ -316,10 +321,11 @@ export class Trajectory {
 
   /** Interpolated sample at `t` seconds, clamped to the ends. */
   sampleAt(t: number): Sample {
-    const first = this.samples[0]!;
-    if (t <= first.t) return first;
+    // The end first: a move that takes no time is over at 0.
     const last = this.end();
     if (t >= last.t) return last;
+    const first = this.samples[0]!;
+    if (t <= first.t) return first;
     let lo = 0;
     let hi = this.samples.length;
     while (lo < hi) {
@@ -532,7 +538,9 @@ function planClassic(
     const u = Math.min(d / pathLen, 1);
     const profile = (30 * u * u * (1 - u) * (1 - u)) / 1.875;
     const floor = u < 0.5 ? p.minStartSpeed : p.minEndSpeed;
-    speed = fixed ? pathLen / (fixedMs / 1000) : floor + (p.peakSpeed - floor) * profile;
+    speed = fixed
+      ? pathLen / (fixedMs / 1000)
+      : Math.max(floor + (p.peakSpeed - floor) * profile, MIN_CLASSIC_SPEED);
     d += speed * dt;
     t += dt;
     if (d >= pathLen) break;

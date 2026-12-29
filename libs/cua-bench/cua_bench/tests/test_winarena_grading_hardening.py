@@ -360,7 +360,7 @@ def test_thunderbird_folders_are_compared(monkeypatch, tmp_path):
     metric = _load_metric(
         monkeypatch,
         "thunderbird",
-        **{"waa_metrics.utils": {"_match_record": None, "_match_value_to_rule": None}},
+        **{"waa_evaluators.metrics.utils": {"_match_record": None, "_match_value_to_rule": None}},
     )
     mail = "From - Mon Jan 01 00:00:00 2026\nX-Mozilla-Status: 0001\nSubject: {}\n\nhi\n"
     for name in ("one", "two"):
@@ -434,6 +434,231 @@ def test_an_emptied_document_has_not_the_font(docs):
     assert docs.compare_font_names(_document([("a", "Arial", None)]), rules) == 1
     assert docs.compare_font_names(_document([("a", "Times", None)]), rules) == 0
     assert docs.compare_font_names(_document([]), rules) == 0
+
+
+def _docx(path, *highlighted):
+    word = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    runs = "".join(
+        f'<w:r><w:rPr><w:highlight w:val="yellow"/></w:rPr><w:t>{text}</w:t></w:r>'
+        for text in highlighted
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "word/document.xml",
+            f'<w:document xmlns:w="{word}"><w:body><w:p>{runs}</w:p></w:body></w:document>',
+        )
+    return str(path)
+
+
+def test_an_emptied_document_is_not_centered(docs):
+    assert docs.is_first_line_centered(_document()) == 0
+
+
+def test_highlights_of_a_file_that_is_not_a_document(docs, tmp_path):
+    gold = _docx(tmp_path / "gold.docx", "a")
+    broken = tmp_path / "broken.docx"
+    broken.write_bytes(b"")
+    with zipfile.ZipFile(tmp_path / "bare.docx", "w"):
+        pass
+    assert docs.compare_highlighted_text(_docx(tmp_path / "same.docx", "a"), gold) == 1
+    assert docs.compare_highlighted_text(_docx(tmp_path / "other.docx", "b"), gold) == 0
+    assert docs.compare_highlighted_text(str(broken), gold) == 0
+    assert docs.compare_highlighted_text(str(tmp_path / "bare.docx"), gold) == 0
+    with pytest.raises(zipfile.BadZipFile):
+        docs.compare_highlighted_text(gold, str(broken))
+
+
+@pytest.mark.parametrize(
+    ("content", "score"),
+    [
+        ("caf\u00e9\nend\n".encode(), 1.0),
+        ("caf\u00e9\r\nend\r\n".encode("utf-8-sig"), 1.0),
+        ("caf\u00e9\r\nend\r\n".encode("utf-16"), 1.0),
+        (b"caf\xe9\nend\n", 0.0),
+        (b"\xff\xfe\x00", 0.0),
+        (b"", 0.0),
+    ],
+)
+def test_text_is_compared_in_the_encodings_of_windows(monkeypatch, tmp_path, content, score):
+    vscode = _load_metric(monkeypatch, "vscode", pypdf={})
+    actual, expected = tmp_path / "actual.txt", tmp_path / "expected.txt"
+    actual.write_bytes(content)
+    expected.write_bytes("caf\u00e9\nend\n".encode())
+    assert vscode.compare_text_file(str(actual), str(expected)) == score
+
+
+def test_a_moved_original_is_a_wrong_answer(monkeypatch, tmp_path):
+    vscode = _load_metric(monkeypatch, "vscode", pypdf={})
+    (tmp_path / "copy.txt").write_text("text")
+    assert vscode.compare_text_file(str(tmp_path / "copy.txt"), None) == 0.0
+
+
+def _zip(path, **members):
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(name.replace("_", "."), content)
+    return str(path)
+
+
+def test_archives_that_cannot_be_read_are_a_wrong_answer(monkeypatch, tmp_path):
+    def reader(stream):
+        text = stream.read().decode()
+        if text == "damaged":
+            raise ValueError(text)
+        return SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: text)])
+
+    compare = _load_metric(monkeypatch, "vscode", pypdf={"PdfReader": reader}).compare_zip_files
+    gold = _zip(tmp_path / "gold.zip", a_txt="content", b_pdf="page")
+    assert compare(_zip(tmp_path / "same.zip", b_pdf="page", a_txt="content"), gold) == 1.0
+    assert compare(_zip(tmp_path / "other.zip", a_txt="x", b_pdf="page"), gold) == 0.0
+    assert compare(_zip(tmp_path / "fewer.zip", a_txt="content"), gold) == 0.0
+    assert compare(_zip(tmp_path / "pdf.zip", a_txt="content", b_pdf="damaged"), gold) == 0.0
+
+    garbage = tmp_path / "garbage.zip"
+    garbage.write_bytes(b"not a zip")
+    corrupt = tmp_path / "corrupt.zip"
+    corrupt.write_bytes(Path(gold).read_bytes().replace(b"content", b"CONTENT"))
+    encrypted = tmp_path / "encrypted.zip"
+    data = bytearray(Path(gold).read_bytes())
+    data[6] |= 1
+    data[data.index(b"PK\x01\x02") + 8] |= 1
+    encrypted.write_bytes(data)
+    for path in (garbage, corrupt, encrypted):
+        assert compare(str(path), gold) == 0.0
+    with pytest.raises(zipfile.BadZipFile):
+        compare(gold, str(garbage))
+
+
+@pytest.mark.parametrize("examples", ["examples", "examples_noctxt"])
+def test_the_backup_is_graded_under_the_name_the_task_asks_for(examples):
+    task = "file_explorer/5548314e-d807-4e9e-97e9-b3a4f9fd634f-WOS.json"
+    config = json.loads((ADAPTER / "data" / examples / task).read_text())
+    name = config["evaluator"]["result"]["path"].split("\\")[-1]
+    assert name.removesuffix(".zip") in config["instruction"]
+
+
+# ----------------------------------------------------------------------- VLC
+
+
+@pytest.fixture
+def vlc(monkeypatch):
+    names = (
+        "acoustid cv2 imagehash librosa numpy fastdtw PIL PIL.Image scipy scipy.spatial "
+        "scipy.spatial.distance skimage skimage.metrics"
+    )
+    module = _load_metric(monkeypatch, "vlc", **_mocks(*names.split()))
+    module.Image.DecompressionBombError = type("DecompressionBombError", (Exception,), {})
+    return module
+
+
+BLACK = ";".join(["10"] * 12)
+
+
+@pytest.mark.parametrize(
+    ("check", "rule", "right", "default"),
+    [
+        (
+            "is_vlc_recordings_folder",
+            {"recording_file_path": "D:\\x"},
+            "input-record-path=D:\\x",
+            0,
+        ),
+        ("check_qt_bgcone", {"expected_qt_bgcone": 0}, "qt-bgcone=0", 0),
+        ("check_qt_max_volume", {"expected_qt_max_volume": 100}, "qt-max-volume=100", 0),
+        ("check_qt_minimal_view", {"expected_qt_minimal_view": 1}, "qt-minimal-view=1", 0),
+        ("check_qt_video_resize", {"qt-video-autoresize": 0}, "qt-video-autoresize=0", 0),
+        ("check_qt_video_resize", {"qt-video-autoresize": 1}, "qt-video-autoresize=1", 1),
+        ("check_qt_slider_colours", {"type": "blackish"}, f"qt-slider-colours={BLACK}", 0),
+        (
+            "check_qt_slider_colours",
+            {"type": "match", "expected_qt_slider_colours": BLACK},
+            f"qt-slider-colours={BLACK}",
+            0,
+        ),
+        (
+            "check_global_key_play_pause",
+            {"expected_global_key_play_pause": 1},
+            "global-key-play-pause=Ctrl+p",
+            0,
+        ),
+        (
+            "check_one_instance_when_started_from_file",
+            {"expected_one_instance_when_started_from_file": 0},
+            "one-instance-when-started-from-file=0",
+            0,
+        ),
+    ],
+)
+def test_vlc_settings_in_comments_are_not_set(vlc, tmp_path, check, rule, right, default):
+    config = tmp_path / "vlcrc"
+
+    def score(text):
+        config.write_bytes(text)
+        return getattr(vlc, check)(str(config), rule)
+
+    line = right.encode()
+    assert score(b"[qt]\n" + line + b"\r\n") == 1
+    assert score(b"title=\xe9\n" + line + b"\n") == 1
+    assert score(b"#" + line + b"\n") == default
+    assert score(b"other-" + line + b"\n") == default
+    assert score(b"") == default
+
+
+@pytest.mark.parametrize("colours", ["", "10;10", "10;x", ";".join(["10"] * 11 + ["100"])])
+def test_slider_colours_that_are_not_all_dark(vlc, tmp_path, colours):
+    (tmp_path / "vlcrc").write_text(f"qt-slider-colours={colours}\n")
+    assert vlc.check_qt_slider_colours(str(tmp_path / "vlcrc"), {"type": "blackish"}) == 0
+
+
+def test_an_unreadable_image_is_a_wrong_answer(vlc):
+    images = {"gold": (640, 480), "tiny": (6, 400), "good": (640, 480)}
+
+    def load(path):
+        if path not in images:
+            raise OSError("cannot identify image file")
+        image = mock.MagicMock(size=images[path])
+        image.convert.return_value = image
+        return image
+
+    vlc.Image.open = load
+    vlc.ssim = lambda a, b: 0.75
+    assert vlc.compare_images("good", "gold") == 0.75
+    assert vlc.compare_images("garbage", "gold") == 0
+    assert vlc.compare_images("tiny", "gold") == 0
+    vlc.ssim = lambda a, b: -0.5
+    assert vlc.compare_images("good", "gold") == 0
+    with pytest.raises(OSError):
+        vlc.compare_images("good", "garbage")
+
+
+def test_unreadable_audio_is_a_wrong_answer(vlc):
+    def load(path):
+        if path == "garbage":
+            raise RuntimeError("Format not recognised")
+        return "samples", 22050
+
+    vlc.librosa.load = load
+    vlc.fastdtw = lambda a, b, dist: (0, [])
+    assert vlc.compare_audios("good", "gold") == 1
+    assert vlc.compare_audios("garbage", "gold") == 0
+    with pytest.raises(RuntimeError):
+        vlc.compare_audios("good", "garbage")
+
+
+def test_two_unreadable_videos_are_not_a_match(vlc):
+    frames = {"gold": 3, "good": 3, "short": 2, "garbage": 0}
+
+    def capture(path):
+        left = iter(range(frames[path]))
+        return SimpleNamespace(read=lambda: (next(left, None) is not None, None))
+
+    vlc.cv2.VideoCapture = capture
+    vlc.imagehash.phash = lambda frame: 0
+    assert vlc.compare_videos("good", "gold")
+    assert not vlc.compare_videos("short", "gold")
+    assert not vlc.compare_videos("garbage", "gold")
+    with pytest.raises(ValueError, match="no readable frame"):
+        vlc.compare_videos("garbage", "garbage")
 
 
 # --------------------------------------------------------- metrics on real books

@@ -172,6 +172,7 @@ Windows native harnesses are repo-local applications built from source:
 | WinForms | `harness_wpf_test.rs` (WPF binary's `--winforms-keyboard` mode) | Exact native-control background keys and posted text without activation; windowless-link pre-effect refusal; explicit foreground keys to the exact control |
 | Win32 | `menu_hotkey_windows_test.rs` | Background shortcut delivery to a classic menu, checked against the window's command, key, activation and z-order messages and the desktop cursor |
 | WinUI3 | `harness_winui3_test.rs` | XAML controls, text, checkbox/radio, slider, combo, popup; foreground single-line and multiline text integrity |
+| File Explorer | `launch_windows_test.rs` | A folder path written to the address bar opens on Enter |
 | WebView2 | `harness_web_test.rs` | Window discovery, CDP page access, JavaScript, DOM click path |
 | Desktop target | `desktop_scope_windows_test.rs` | Per-call window/desktop modality, full-display capture, screen-absolute click/scroll, and strict rejection |
 | Desktop invariants | Testkit `DesktopObserver` plus typed launch/capture/cursor owners | Cross-cutting focus, z-order, minimized-launch, screenshot, cursor, and desktop checks |

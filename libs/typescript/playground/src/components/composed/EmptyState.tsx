@@ -10,12 +10,12 @@ import { useChat, useChatDispatch, usePlayground } from '../../hooks/usePlaygrou
 import type { Chat, Computer } from '../../types';
 
 interface EmptyStateWithInputProps {
-  /** Callback when user sends a message to create a new chat */
+  /** Callback when user sends a message to create a new chat. False if no chat was created. */
   onCreateAndSend: (
     message: string,
     model?: Chat['model'],
     computer?: Chat['computer']
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   /** Whether in mobile layout */
   isMobile: boolean;
   /** Draft chat for UI consistency */
@@ -73,7 +73,7 @@ interface EmptyStateContentProps {
     message: string,
     model?: Chat['model'],
     computer?: Chat['computer']
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   isMobile: boolean;
   logo?: {
     lightSrc: string;
@@ -110,8 +110,13 @@ function EmptyStateContent({
     setIsCreating(true);
     try {
       // Pass the model and computer selected in the empty state picker
-      await onCreateAndSend(chatState.currentInput.trim(), chatState.model, chatState.computer);
-      chatDispatch({ type: 'CLEAR_INPUT' });
+      const created = await onCreateAndSend(
+        chatState.currentInput.trim(),
+        chatState.model,
+        chatState.computer
+      );
+      // Otherwise the message exists only in the input
+      if (created !== false) chatDispatch({ type: 'CLEAR_INPUT' });
     } catch (error) {
       console.error('Failed to create chat:', error);
       const message = error instanceof Error ? error.message : 'Unknown error occurred';

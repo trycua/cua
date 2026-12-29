@@ -333,7 +333,9 @@ public struct RunEventPage: Sendable, Hashable {
 
     init(_ d: [String: JSONValue]) {
         events = (d["events"]?.arrayValue ?? []).compactMap(\.objectValue)
-        cursor = UInt64(max(0, d["cursor"]?.doubleValue ?? 0))
+        // Not a cursor (negative, past UInt64): from the start again. A plain
+        // conversion traps on it, and the number came from another machine.
+        cursor = d["cursor"]?.doubleValue.flatMap { UInt64(exactly: $0.rounded(.towardZero)) } ?? 0
         caughtUp = d["caught_up"]?.boolValue ?? false
         status = d["status"]?.stringValue ?? ""
     }

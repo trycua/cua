@@ -12,9 +12,7 @@ import SwiftUI
 /// below it — the RCDP client, the decoder, the coordinate mapping, the PiP
 /// panel — is private to `Streaming/`.
 public struct SpaceScreenView: View {
-    @ObservedObject public var session: LiveStreamSession
-    @StateObject private var pip = StreamPiPController()
-    @Environment(\.presenceName) private var presenceName
+    public var session: LiveStreamSession
 
     /// Whether the stream accepts input, or is a read-only preview. Tier 2
     /// (pinned preview) wants `false`; tier 3 (takeover) wants `true`.
@@ -23,12 +21,28 @@ public struct SpaceScreenView: View {
 
     public init(session: LiveStreamSession, isInteractive: Bool = true,
                 showsControls: Bool = true) {
-        _session = ObservedObject(wrappedValue: session)
+        self.session = session
         self.isInteractive = isInteractive
         self.showsControls = showsControls
     }
 
     public var body: some View {
+        // Another session is another screen: without its own identity, SwiftUI
+        // keeps this one's lifecycle, so the new stream never starts and the
+        // old one never stops.
+        SessionScreen(session: session, isInteractive: isInteractive, showsControls: showsControls)
+            .id(ObjectIdentifier(session))
+    }
+}
+
+/// The screen of one session, from its first appearance to its last.
+private struct SessionScreen: View {
+    @ObservedObject var session: LiveStreamSession
+    @Environment(\.presenceName) private var presenceName
+    let isInteractive: Bool
+    let showsControls: Bool
+
+    var body: some View {
         VStack(spacing: 0) {
             if showsControls {
                 controls
@@ -50,22 +64,15 @@ public struct SpaceScreenView: View {
             }
         }
         .background(Color.black)
-        .task {
-            if let presenceName { await session.joinPresence(as: presenceName) }
-            await session.refreshWindows()
-            if session.status == .idle { await session.start() }
-        }
+        .task { await session.screenAppeared(as: presenceName) }
         // A stream whose view is gone is a poll loop nobody is looking at: the
         // desktop source keeps pulling a ~1.6 MB PNG twice a second forever
         // (§10), and the RCDP source keeps a WebSocket and a decoder alive.
         // Navigating away from the Agent Computer used to leave both running
         // for the life of the process. The one exception is the PiP — being
         // popped out is *precisely* the case where the session must outlive the
-        // view that started it. `FRICTION.md` §52.
-        .onDisappear {
-            guard !session.isPoppedOut else { return }
-            Task { await session.stop() }
-        }
+        // view that started it, until the panel closes. `FRICTION.md` §52.
+        .onDisappear { Task { await session.screenDisappeared() } }
     }
 
     // MARK: - Controls
@@ -78,10 +85,10 @@ public struct SpaceScreenView: View {
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
             Button {
-                pip.toggle(session: session)
+                if session.isPoppedOut { popIn() } else { StreamPiPController().popOut(session: session) }
             } label: {
-                Label(pip.isOpen ? "Pop in" : "Pop out",
-                      systemImage: pip.isOpen ? "pip.exit" : "pip.enter")
+                Label(session.isPoppedOut ? "Pop in" : "Pop out",
+                      systemImage: session.isPoppedOut ? "pip.exit" : "pip.enter")
             }
             .help("Detach this stream into a floating always-on-top window. The session keeps running.")
         }
@@ -89,6 +96,9 @@ public struct SpaceScreenView: View {
         .padding(.vertical, 8)
         .background(.regularMaterial)
     }
+
+    /// The panel outlives the view that opened it, so it is found by session.
+    private func popIn() { StreamPiPController.presenting(session)?.popIn() }
 
     /// The desktop's size ("1280×800"). The decoded-frame count is debug
     /// detail, not for people: it stays on the session.
@@ -101,7 +111,7 @@ public struct SpaceScreenView: View {
         VStack(spacing: 8) {
             Image(systemName: "pip").font(.system(size: 28)).foregroundStyle(.secondary)
             Text("Playing in a floating window").font(.system(size: 12)).foregroundStyle(.secondary)
-            Button("Bring it back") { pip.popIn() }.controlSize(.small)
+            Button("Bring it back") { popIn() }.controlSize(.small)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

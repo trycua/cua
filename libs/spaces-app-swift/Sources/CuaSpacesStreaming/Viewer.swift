@@ -143,8 +143,11 @@ public final class Viewer {
 
     /// Decoded frames. Paired with `snapshot`, which answers the same question
     /// without awaiting.
+    ///
+    /// A reader that falls behind gets the newest frame, not a backlog: each
+    /// frame waiting would hold a full decoded surface in memory.
     public var frames: AsyncStream<CVPixelBuffer> {
-        AsyncStream { continuation in
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task { @MainActor in
                 var lastCount = -1
                 while !Task.isCancelled {

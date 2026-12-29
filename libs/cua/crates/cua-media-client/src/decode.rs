@@ -21,6 +21,7 @@ use cua_media_codec::audio::codec::{
 };
 use cua_media_codec::audio::AudioFormat;
 use cua_media_protocol::v2::{AudioCodecName, AudioConfig, AudioDirection};
+use cua_media_transport::audio::track_restarted;
 
 use crate::v2::check_track_limit;
 
@@ -281,6 +282,7 @@ struct Track {
     config_epoch: u8,
     format: AudioFormat,
     last_sequence: Option<u32>,
+    last_pts_us: u64,
 }
 
 /// Longest gap filled by concealment; longer gaps just resume.
@@ -331,6 +333,7 @@ impl AudioDecoders {
                 config_epoch: config.config_epoch,
                 format,
                 last_sequence: None,
+                last_pts_us: 0,
             },
         );
         Ok(())
@@ -359,7 +362,8 @@ impl AudioDecoders {
         let frame_samples = usize::from(packet.frame_samples);
         let frame_us = u64::from(packet.frame_samples) * 1_000_000
             / u64::from(track.format.sample_rate.max(1));
-        if let Some(last) = track.last_sequence {
+        let restarted = track_restarted(packet.discontinuity, packet.pts_us, track.last_pts_us);
+        if let Some(last) = track.last_sequence.filter(|_| !restarted) {
             let gap = packet.sequence.wrapping_sub(last).wrapping_sub(1);
             if gap >= 0x8000_0000 {
                 // Older than what was already played.
@@ -383,6 +387,7 @@ impl AudioDecoders {
             }
         }
         track.last_sequence = Some(packet.sequence);
+        track.last_pts_us = packet.pts_us;
         if packet.dtx || packet.data.is_empty() {
             return out;
         }
@@ -616,6 +621,37 @@ mod tests {
         let frames = decoders.decode(packet(4, 65_520));
         assert!(frames.iter().all(|frame| !frame.concealed));
         assert_eq!(frames.len(), 1, "the packet itself still plays");
+    }
+
+    #[test]
+    fn audio_resumes_after_the_track_restarts() {
+        let mut decoders = AudioDecoders::new();
+        decoders
+            .configure(&AudioConfig {
+                codec: AudioCodecName::PcmS16le,
+                ..opus_track(1)
+            })
+            .unwrap();
+        let mut packet = |discontinuity, sequence, pts_us| {
+            decoders
+                .decode(EncodedAudio {
+                    track_id: 1,
+                    sequence,
+                    pts_us,
+                    frame_samples: 960,
+                    config_epoch: 0,
+                    discontinuity,
+                    dtx: false,
+                    data: &[0; 960 * 2 * 2],
+                })
+                .len()
+        };
+        assert_eq!(packet(false, 1_000, 1_000_000), 1);
+        // The restarted track starts its sequence anywhere.
+        assert_eq!(packet(true, 5, 2_000_000), 1);
+        assert_eq!(packet(false, 6, 2_020_000), 1);
+        // A reordered packet from before the restart stays dropped.
+        assert_eq!(packet(true, 4, 1_980_000), 0);
     }
 
     #[test]

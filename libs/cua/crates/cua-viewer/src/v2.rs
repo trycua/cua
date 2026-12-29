@@ -24,6 +24,7 @@ use cua_media_protocol::{
     ClientMessage, Hello, ServerErrorCode, ServerMessage, SessionOpened, SurfaceGeometry,
     TargetEpoch, TargetHandle, VideoCodec, WindowDescriptor, WindowGeometryControl, WireHeader,
 };
+use cua_media_transport::audio::{track_restarted, MAX_AUDIO_TRACKS};
 use cua_media_transport::quic::{MediaQuic, QuicItem};
 use cua_proto::env::v1 as pb;
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -559,6 +560,12 @@ impl V2Link {
                         self.audio.configure(&config);
                         return None;
                     }
+                    v2::ServerMessage::AudioTrackState(track) => {
+                        if track.state == v2::AudioTrackStateKind::Ended {
+                            self.audio.tracks.remove(&track.track_id);
+                        }
+                        return None;
+                    }
                     v2::ServerMessage::KeyframeRequested { session_id } => {
                         ServerMessage::KeyframeRequested { session_id }
                     }
@@ -753,6 +760,11 @@ impl AudioPlayer {
             frame_us: u64::from(config.frame_ms) * 1_000,
             ..AudioEncodingConfig::default()
         };
+        // Each track holds decoder state, and the ids are the server's to choose.
+        if self.tracks.len() >= MAX_AUDIO_TRACKS && !self.tracks.contains_key(&config.track_id) {
+            tracing::warn!(target: "cua_spacesd_client::v2", track = config.track_id, "too many audio tracks");
+            return;
+        }
         match cua_media_codec::audio::codec::open_audio_decoder(&encoding) {
             Ok(decoder) => {
                 self.tracks.insert(
@@ -805,9 +817,7 @@ impl AudioPlayer {
         }
         self.stats.packets += 1;
         let frame_samples = usize::from(header.frame_samples);
-        // A restarted track may start its sequence anywhere, also behind the
-        // last one. Its media time still advances, unlike a late packet's.
-        let restarted = header.discontinuity && header.pts_us > track.last_pts_us;
+        let restarted = track_restarted(header.discontinuity, header.pts_us, track.last_pts_us);
         if let Some(last) = track.last_sequence.filter(|_| !restarted) {
             let gap = header.sequence.wrapping_sub(last).wrapping_sub(1);
             if !header.discontinuity

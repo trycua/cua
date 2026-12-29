@@ -131,6 +131,19 @@ pub fn sequence_after(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
 }
 
+/// Whether a packet belongs to a track that restarted after the last packet
+/// played. A restarted track may start its sequence anywhere, also behind the
+/// last one (MEDIA.md §12.2). Its media time still advances, unlike a late
+/// packet's.
+pub fn track_restarted(discontinuity: bool, pts_us: u64, last_pts_us: u64) -> bool {
+    discontinuity && pts_us > last_pts_us
+}
+
+/// Most audio tracks one session has: the desktop mix, one per app that
+/// plays sound, and the microphone. Each holds decoder state, and the ids are
+/// the server's to choose.
+pub const MAX_AUDIO_TRACKS: usize = 256;
+
 #[cfg(test)]
 mod tests {
     use super::*;

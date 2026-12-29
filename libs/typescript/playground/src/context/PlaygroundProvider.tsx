@@ -184,6 +184,10 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
 // =============================================================================
 
 interface PlaygroundProviderProps {
+  /**
+   * Where chats, computers and credentials come from. Keep the same object between renders:
+   * a different one can belong to another user, so it stops all agents and starts over.
+   */
   adapters: PlaygroundAdapters;
   children: ReactNode;
   /** Optional initial chats (for SSR or pre-loading) */
@@ -196,7 +200,24 @@ interface PlaygroundProviderProps {
 // Provider Component
 // =============================================================================
 
-export function PlaygroundProvider({
+const adapterKeys = new WeakMap<PlaygroundAdapters, number>();
+let nextAdapterKey = 0;
+
+function adapterKey(adapters: PlaygroundAdapters): number {
+  let key = adapterKeys.get(adapters);
+  if (key === undefined) {
+    key = nextAdapterKey++;
+    adapterKeys.set(adapters, key);
+  }
+  return key;
+}
+
+/** The key gives other adapters their own state, so nothing of the previous user carries over. */
+export function PlaygroundProvider(props: PlaygroundProviderProps) {
+  return <AdaptersPlaygroundProvider key={adapterKey(props.adapters)} {...props} />;
+}
+
+function AdaptersPlaygroundProvider({
   adapters,
   children,
   initialChats,
@@ -258,13 +279,8 @@ export function PlaygroundProvider({
     if (initialChats) dispatch({ type: 'MERGE_CHATS', payload: initialChats });
   }, [initialChats, dispatch]);
 
-  // The adapters the chats in the state belong to
-  const chatsAdaptersRef = useRef(adapters);
-  const initializeFailedRef = useRef(false);
-
   // Initialize from adapters
   useEffect(() => {
-    // Set when other adapters replace these: a slow answer must not show the previous user's data
     let cancelled = false;
 
     async function initialize() {
@@ -276,13 +292,8 @@ export function PlaygroundProvider({
         ]);
         if (cancelled) return;
 
-        // Other adapters can belong to another user, so their chats replace the current ones.
-        // Otherwise keep the chats that arrived from elsewhere while this was loading.
-        dispatch({
-          type: chatsAdaptersRef.current === adapters ? 'MERGE_CHATS' : 'SET_CHATS',
-          payload: initialChatsRef.current ?? chats,
-        });
-        chatsAdaptersRef.current = adapters;
+        // Keep the chats that arrived from elsewhere while this was loading
+        dispatch({ type: 'MERGE_CHATS', payload: initialChatsRef.current ?? chats });
         dispatch({ type: 'SET_COMPUTERS', payload: computers });
         dispatch({ type: 'SET_MODELS', payload: models });
 
@@ -296,15 +307,10 @@ export function PlaygroundProvider({
           dispatch({ type: 'SET_SELECTED_MODEL', payload: models[0].models[0].id });
         }
 
-        if (initializeFailedRef.current) {
-          initializeFailedRef.current = false;
-          dispatch({ type: 'SET_ERROR', payload: null });
-        }
         dispatch({ type: 'SET_LOADING', payload: false });
         dispatch({ type: 'SET_INITIALIZED', payload: true });
       } catch (error) {
         if (cancelled) return;
-        initializeFailedRef.current = true;
         dispatch({
           type: 'SET_ERROR',
           payload: error instanceof Error ? error.message : 'Failed to initialize',

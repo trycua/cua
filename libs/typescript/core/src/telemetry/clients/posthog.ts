@@ -197,11 +197,8 @@ export class PostHogTelemetryClient {
   };
   private installationId?: string;
   private initialized = false;
-  private queuedEvents: {
-    name: string;
-    properties: Record<string, unknown>;
-    timestamp: number;
-  }[] = [];
+  /** disable() calls that have not finished dropping the pending events. */
+  private dropping = 0;
   private startTime: number; // seconds
   private posthogClient?: PostHogLike;
   private counters: Record<string, number> = {};
@@ -280,11 +277,10 @@ export class PostHogTelemetryClient {
         disableGeoip: true,
         // PostHog holds events for up to 30 seconds and still sends them after an opt-out, so check
         // again when they are sent. Answering for the server makes it drop them.
-        fetch: async (url, init) => (this._isActive() ? fetch(url, init) : new Response('{}')),
+        fetch: async (url, init) => (this._maySend() ? fetch(url, init) : new Response('{}')),
       });
       this.initialized = true;
       this.logger.debug('PostHog client initialized');
-      this._processQueuedEvents();
       return true;
     } catch (error) {
       this.logger.debug(
@@ -292,16 +288,6 @@ export class PostHogTelemetryClient {
       );
       return false;
     }
-  }
-
-  private _processQueuedEvents(): void {
-    if (!this.posthogClient || this.queuedEvents.length === 0) {
-      return;
-    }
-    for (const event of this.queuedEvents) {
-      this._captureEvent(event.name, event.properties);
-    }
-    this.queuedEvents = [];
   }
 
   private _captureEvent(eventName: string, properties?: Record<string, unknown>): void {
@@ -342,6 +328,17 @@ export class PostHogTelemetryClient {
     return this.config.enabled;
   }
 
+  /**
+   * Whether collected events may leave the machine now. Also reads the machine setting, which the
+   * user can turn off while the program runs, but only here because that reads a file.
+   */
+  private _maySend(): boolean {
+    if (this.config.enabled && telemetryChoice(this.env, this.homeDir) === false) {
+      void this.disable();
+    }
+    return this.config.enabled && this.dropping === 0;
+  }
+
   increment(counterName: string, value = 1) {
     if (!this._isActive()) {
       return;
@@ -359,19 +356,12 @@ export class PostHogTelemetryClient {
 
     this.increment(`event:${eventName}`);
 
-    if (Math.random() * 100 > this.config.sampleRate) {
+    if (Math.random() * 100 >= this.config.sampleRate) {
       return;
     }
 
-    if (this.initialized && this.posthogClient) {
+    if (this._initializePosthog()) {
       this._captureEvent(eventName, properties);
-    } else {
-      this.queuedEvents.push({
-        name: eventName,
-        properties: properties || {},
-        timestamp: Date.now() / 1000,
-      });
-      this._initializePosthog();
     }
   }
 
@@ -379,6 +369,7 @@ export class PostHogTelemetryClient {
   private _captureCounters(): void {
     const counters = this.counters;
     this.counters = {};
+    if (this.config.sampleRate <= 0) return;
     if (Object.keys(counters).length > 0) {
       this._captureEvent('telemetry_counters', {
         counters,
@@ -415,8 +406,9 @@ export class PostHogTelemetryClient {
       return;
     }
     this.config.enabled = true;
-    // disable() also opted the PostHog client out, and it drops events until told otherwise
-    void this.posthogClient?.enable?.();
+    // disable() also opted the PostHog client out, and it drops events until told otherwise.
+    // A disable() still in progress does this when it is done, so that it drops only older events.
+    if (this.dropping === 0) void this.posthogClient?.enable?.();
     if (!this.initialized) {
       this._initializePosthog();
     }
@@ -424,14 +416,20 @@ export class PostHogTelemetryClient {
 
   /** Stop collecting, and drop what was collected but not sent yet. */
   async disable(): Promise<void> {
+    // shutdown() may let go of the client while its events are being dropped
+    const client = this.posthogClient;
     this.config.enabled = false;
     this.counters = {};
+    this.dropping += 1;
     try {
-      await this.posthogClient?.disable?.();
-      await this.posthogClient?.flush();
+      await client?.disable?.();
+      await client?.flush();
     } catch (error) {
       this.logger.debug(`Failed to disable telemetry: ${(error as Error)?.name ?? 'Error'}`);
+    } finally {
+      this.dropping -= 1;
     }
+    if (this.config.enabled && this.dropping === 0) void client?.enable?.();
   }
 
   get enabled(): boolean {

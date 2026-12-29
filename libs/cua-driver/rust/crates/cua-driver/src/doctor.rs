@@ -1808,10 +1808,7 @@ mod tests {
         append_legacy_cleanup_probes(&mut report, &plist, &script);
         assert!(!script.exists(), "the stale script is removed");
         let labels: Vec<_> = report.probes.iter().map(|p| p.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            ["legacy LaunchAgent", "legacy update script", "permissions"]
-        );
+        assert_eq!(labels, ["legacy LaunchAgent", "legacy update script"]);
         assert_eq!(report.probes[0].message, "not present");
         assert!(report.probes[1].message.starts_with("removed stale "));
     }

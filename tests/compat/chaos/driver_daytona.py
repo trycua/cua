@@ -85,7 +85,7 @@ try:
         )
         t.start()
         time.sleep(0.3)
-        for sb in dt.list().items:
+        for sb in dt.list():
             try:
                 sb.delete()
             except Exception:

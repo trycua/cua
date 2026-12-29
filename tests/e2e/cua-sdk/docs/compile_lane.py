@@ -225,20 +225,23 @@ def attribute(output: str, names: list[str], blocks: list[extract.Block]) -> dic
 def build(lane: str, blocks: list[extract.Block], work: Path) -> tuple[int, str, list[str]]:
     if lane == "swift":
         names = swift_package(work, blocks)
-        cmd = ["swift", "build", "--package-path", str(work)]
-        for n in names:
-            cmd += ["--target", n]
+        # `--target` takes one value (the last one wins), so one build per block.
+        cmds = [["swift", "build", "--package-path", str(work), "--target", n] for n in names]
     elif lane == "rust":
         names = rust_package(work, blocks)
-        cmd = ["cargo", "check", "--bins", "--manifest-path", str(work / "Cargo.toml")]
+        cmds = [["cargo", "check", "--bins", "--manifest-path", str(work / "Cargo.toml")]]
     else:
         names = kotlin_project(work, blocks)
         gradle = shutil.which("gradle")
         if not gradle:
             raise SystemExit("gradle is required for the kotlin lane")
-        cmd = [gradle, "-q", "--no-daemon", "-p", str(work), "compileKotlin"]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-    return out.returncode, out.stdout + out.stderr, names
+        cmds = [[gradle, "-q", "--no-daemon", "-p", str(work), "compileKotlin"]]
+    code, output = 0, ""
+    for cmd in cmds:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        code = code or out.returncode
+        output += out.stdout + out.stderr
+    return code, output, names
 
 
 def main() -> int:

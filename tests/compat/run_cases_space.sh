@@ -26,7 +26,10 @@ cleanup() { kill "$GW" 2>/dev/null || true; wait "$GW" 2>/dev/null || true; }
 trap cleanup EXIT
 for _ in $(seq 3000); do grep -q "Clients export" "$WORK/gateway.out" 2>/dev/null && break; sleep 0.2; done
 grep -q "Clients export" "$WORK/gateway.out" || { cat "$WORK/gateway.log"; exit 1; }
-eval "$("$CUA" compat env --provider e2b ${EXTRA_SERVE[@]+"${EXTRA_SERVE[@]}"})"
+# A plain assignment, so a failure stops the run: `eval "$(...)"` hides it, and the
+# SDK would then use the caller's own provider settings.
+gw_env="$("$CUA" compat env --provider e2b ${EXTRA_SERVE[@]+"${EXTRA_SERVE[@]}"})"
+eval "$gw_env"
 # The first Space of a fresh daemon boots cold: make it here, outside the checks.
 warm=$(curl -s --max-time 600 -X POST "$E2B_API_URL/sandboxes" -H "X-API-KEY: $E2B_API_KEY" \
     -H 'Content-Type: application/json' -d '{"templateID":"base","timeout":120}' || true)

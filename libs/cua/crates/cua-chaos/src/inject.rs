@@ -50,13 +50,31 @@ fn fill(tpl: &str, args: &BTreeMap<String, serde_json::Value>) -> String {
     s
 }
 
+/// Defines the `kill` of every script [`run_sh`] runs: the part of the KILL
+/// RULE that only holds at run time, when the target is known.
+const KILL_GUARD: &str = include_str!("kill_guard.sh");
+
+/// Commands that run another one themselves, past the `kill` of
+/// [`KILL_GUARD`].
+const WRAPPERS: &[&str] = &[
+    "builtin", "busybox", "command", "doas", "env", "exec", "ionice", "nice", "nohup", "setsid",
+    "stdbuf", "sudo", "time", "timeout", "xargs",
+];
+
+/// Commands with a `kill` of their own, for what they manage.
+const MANAGERS: &[&str] = &["docker", "nerdctl", "podman"];
+
 /// The KILL RULE: a chaos script may signal only a PID it recorded when it
-/// started the target (`kill -KILL "$(cat "$CHAOS_ROOT/x.pid")"`). Pattern
+/// started the target (`kill -KILL "$(cat "$CHAOS_ROOT/x.pid")"`), and only
+/// while that same process runs, which its recorded start time tells. Pattern
 /// kills (`pkill`, `killall`, `pgrep`) and process-group or all-process
 /// signals (`kill 0`, `kill -1`, `kill -- -N`) are refused, so a typo in a
 /// pattern can never signal a process the run did not start. (A broad
 /// `pkill -f x` once terminated most of a developer laptop's processes.)
-/// [`run_sh`] applies it to every script the runner executes.
+/// This reads the text; the target itself is checked as the script runs, by
+/// the `kill` that `kill_guard.sh` defines, so a `kill` that would go past
+/// that one (`/bin/kill`, `sudo kill`, `sh -c 'kill ...'`) is refused too.
+/// [`run_sh`] applies both to every script the runner executes.
 pub fn lint_script(script: &str) -> Result<(), String> {
     for word in ["pkill", "killall", "pgrep", "skill "] {
         if script.contains(word) {
@@ -65,10 +83,32 @@ pub fn lint_script(script: &str) -> Result<(), String> {
             ));
         }
     }
+    let name = |w: &String| w.rsplit('/').next().unwrap_or_default().to_string();
+    let among = |ws: &[String], list: &[&str]| ws.iter().any(|w| list.contains(&&*name(w)));
+    // Once a shell was given a script (`sh -c '...'`), what follows may be
+    // that script.
+    let mut nested = false;
     for words in commands(script) {
         for (i, w) in words.iter().enumerate() {
-            if w.rsplit('/').next() == Some("kill") {
-                lint_kill(&words[i + 1..])?;
+            let before = &words[..i];
+            if w.starts_with('-')
+                && !w.starts_with("--")
+                && w.contains('c')
+                && among(before, &["sh", "bash", "dash", "ksh", "zsh"])
+            {
+                nested = true;
+            }
+            if name(w) != "kill" {
+                continue;
+            }
+            lint_kill(&words[i + 1..])?;
+            if among(before, MANAGERS) {
+                continue;
+            }
+            if nested || w != "kill" || among(before, WRAPPERS) {
+                return Err(format!(
+                    "refusing '{w}' through another command: only the script's own `kill` checks its target"
+                ));
             }
         }
     }
@@ -148,7 +188,9 @@ fn lint_kill(args: &[String]) -> Result<(), String> {
         if a == "--" {
             continue;
         }
-        if a.starts_with('-') || a.parse::<i64>().is_ok_and(|n| n <= 1) {
+        // A number no PID has wraps around to a negative one.
+        let number = !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit());
+        if a.starts_with('-') || number && !a.parse::<i32>().is_ok_and(|n| n > 1) {
             return refuse(a);
         }
     }
@@ -253,11 +295,12 @@ pub(crate) fn run_child(
 }
 
 /// Runs a script with a deadline; its standard output, or why it failed
-/// (with what it printed). A script the KILL RULE refuses never runs.
+/// (with what it printed). A script the KILL RULE refuses never runs, and
+/// its `kill` signals only a recorded process ([`lint_script`]).
 pub fn run_sh(script: &str, env: &[(String, String)], timeout: Duration) -> Result<String, String> {
     lint_script(script)?;
     let mut c = Command::new("sh");
-    c.arg("-c").arg(script);
+    c.arg("-c").arg(format!("{KILL_GUARD}\n{script}"));
     for (k, v) in env {
         c.env(k, v);
     }
@@ -275,9 +318,10 @@ impl FaultTable {
     }
 
     /// Generic Linux faults. `$CHAOS_DIR` holds pidfiles written by the
-    /// scenario (`gateway.pid`, `daemon.pid`) and start scripts
-    /// (`gateway.start`, `daemon.start`); nothing here matches processes by
-    /// name, so a campaign only ever kills what it started.
+    /// scenario (`gateway.pid`, `daemon.pid`), each with the start time of
+    /// its process (`gateway.pid.started`, see `kill_guard.sh`), and start
+    /// scripts (`gateway.start`, `daemon.start`); nothing here matches
+    /// processes by name, so a campaign only ever kills what it started.
     pub fn host_defaults() -> Self {
         let mut f = BTreeMap::new();
         let mut add = |n: &str, a: &str, u: &str| {
@@ -400,6 +444,12 @@ mod tests {
             "kill -KILL $(cat a.pid) $(cat b.pid) $(cat c.pid) 0",
             "kill -KILL \\\n -1",
             "kill -KILL 00",
+            "kill -KILL 4294967295",
+            "/bin/kill -KILL \"$pid\"",
+            "command kill -KILL \"$pid\"",
+            "sudo -n kill -KILL \"$pid\"",
+            "cat x.pid | xargs kill -KILL",
+            "sh -c 'sleep 1; kill -KILL \"$0\"' \"$pid\"",
         ] {
             assert!(lint_script(bad).is_err(), "{bad}");
         }
@@ -412,6 +462,9 @@ mod tests {
             "kill -s TERM 4242",
             "kill -l",
             "case \"$p\" in \"\"|0|1) ;; *) kill -KILL \"$p\";; esac",
+            "if kill -0 \"$p\"; then kill -KILL \"$p\"; fi",
+            "sudo docker kill -s KILL web",
+            "bash \"$CHAOS_ROOT/space.exec\" 'for p in $x; do kill -KILL \"$p\"; done'",
         ] {
             assert!(lint_script(good).is_ok(), "{good}");
         }
@@ -428,6 +481,104 @@ mod tests {
                 .unwrap_err()
                 .contains("refusing")
         );
+    }
+
+    /// A process of the test's own, stopped at the end.
+    #[cfg(unix)]
+    struct Sleeper(std::process::Child);
+
+    #[cfg(unix)]
+    impl Sleeper {
+        fn new() -> Self {
+            Sleeper(Command::new("sleep").arg("60").spawn().unwrap())
+        }
+
+        /// Whether it still runs a moment from now.
+        fn runs(&mut self) -> bool {
+            std::thread::sleep(Duration::from_millis(200));
+            self.0.try_wait().unwrap().is_none()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A pid file outlives its process, and the number may be another's.
+    #[cfg(unix)]
+    #[test]
+    fn a_fault_kills_the_recorded_process_and_no_other_with_its_pid() {
+        let d = tempfile::tempdir().unwrap();
+        let env = [("CHAOS_DIR".to_string(), d.path().display().to_string())];
+        let kill = || FaultTable::host_defaults().apply("gateway_kill", &Default::default(), &env);
+        let (pid_file, started) = (
+            d.path().join("gateway.pid"),
+            d.path().join("gateway.pid.started"),
+        );
+        let mut p = Sleeper::new();
+        let pid = p.0.id();
+        std::fs::write(&pid_file, format!("{pid}\n")).unwrap();
+        // Another process had this number when it was recorded.
+        std::fs::write(&started, "another time\n").unwrap();
+        let e = kill().unwrap_err();
+        assert!(p.runs(), "signalled a process the run did not start");
+        assert!(e.contains("another has its PID"), "{e}");
+        // Without a start time nobody can tell.
+        std::fs::remove_file(&started).unwrap();
+        let e = kill().unwrap_err();
+        assert!(e.contains("no record"), "{e}");
+        assert!(p.runs());
+        // The recorded process itself.
+        let record = format!("_chaos_started {pid} >\"$CHAOS_DIR/gateway.pid.started\"");
+        run_sh(&record, &env, Duration::from_secs(20)).unwrap();
+        kill().unwrap();
+        assert!(!p.runs());
+    }
+
+    /// What a pid file holds is only known when the script runs. Signal 0
+    /// and CONT: nothing happens to anyone if this fails.
+    #[cfg(unix)]
+    #[test]
+    fn broad_targets_and_the_run_itself_are_refused_at_run_time() {
+        let d = tempfile::tempdir().unwrap();
+        let env = [("CHAOS_DIR".to_string(), d.path().display().to_string())];
+        let sh = |script: &str| run_sh(script, &env, Duration::from_secs(20));
+        for target in [
+            "0",
+            "-1",
+            "1",
+            "00",
+            "-0",
+            "%1",
+            "2147483648",
+            "4294967295",
+            "99999999999999999999",
+        ] {
+            std::fs::write(d.path().join("x.pid"), target).unwrap();
+            let out = sh("kill -0 \"$(cat \"$CHAOS_DIR/x.pid\")\" || true");
+            let err = out.unwrap_err();
+            assert!(
+                err.contains("broad signal, or not a PID"),
+                "{target}: {err}"
+            );
+        }
+        for own in ["$$", "$PPID"] {
+            // `|| true` does not hide a refusal.
+            let e = sh(&format!("kill -CONT {own} || true")).unwrap_err();
+            assert!(e.contains("the chaos run itself"), "{own}: {e}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_without_a_process_fails_and_leaves_the_script_alone() {
+        let script = "pid=7; sig=x; kill -KILL \"$(cat /nonexistent.pid)\" || true; echo $pid$sig";
+        let out = run_sh(script, &[], Duration::from_secs(20));
+        assert_eq!(out, Ok("7x\n".into()));
     }
 
     #[test]

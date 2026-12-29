@@ -649,7 +649,7 @@ async fn restart_daemon(
                 last = if sha.is_empty() {
                     format!("pid {pid}: its executable's sha256 could not be read")
                 } else {
-                    format!("pid {pid} runs sha256 {}", &sha[..sha.len().min(12)])
+                    other_build(pid, sha)
                 };
             }
             Err(e) => last = e.to_string(),
@@ -705,9 +705,26 @@ impl Sandbox {
     }
 }
 
+/// What a daemon that is not the injected build runs. `sha` is whatever the
+/// guest printed, so it is cut by characters, not bytes.
+fn other_build(pid: &str, sha: &str) -> String {
+    let short: String = sha.chars().take(12).collect();
+    format!("pid {pid} runs sha256 {short}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_builds_hash_is_cut_by_characters() {
+        // Byte 12 is inside the last character.
+        assert_eq!(
+            other_build("7", "0123456789a\u{e9}xyz"),
+            "pid 7 runs sha256 0123456789a\u{e9}"
+        );
+        assert_eq!(other_build("7", "abc"), "pid 7 runs sha256 abc");
+    }
 
     /// An engine that hangs is given up on, and its command does not run on:
     /// this one would write a file after the limit.

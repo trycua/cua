@@ -3,6 +3,14 @@
 use cua_proto::env::v1 as pb;
 use std::collections::HashMap;
 
+/// The names in `values`, in order: what a `Debug` shows of a map whose
+/// values may be secrets.
+pub(crate) fn sorted_names(values: &HashMap<String, String>) -> Vec<&String> {
+    let mut names: Vec<_> = values.keys().collect();
+    names.sort_unstable();
+    names
+}
+
 /// One capability flag.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpacesdFeature {
@@ -92,7 +100,7 @@ pub struct PtySize {
 }
 
 /// A command to run in the guest.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpacesdCommand {
     /// Program (absolute path or `PATH` lookup).
     pub program: String,
@@ -144,6 +152,44 @@ pub struct SpacesdCommand {
     /// reattached by tag.
     #[uniffi(default = false)]
     pub kill_on_disconnect: bool,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpacesdCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            program,
+            args,
+            env,
+            cwd,
+            user,
+            timeout_ms,
+            tag,
+            stdin,
+            pty,
+            request_id,
+            epoch,
+            scrollback_bytes,
+            kill_on_disconnect,
+        } = self;
+        f.debug_struct("SpacesdCommand")
+            .field("program", program)
+            .field("args", args)
+            .field("env", &sorted_names(env))
+            .field("cwd", cwd)
+            .field("user", user)
+            .field("timeout_ms", timeout_ms)
+            .field("tag", tag)
+            .field("stdin", stdin)
+            .field("pty", pty)
+            .field("request_id", request_id)
+            .field("epoch", epoch)
+            .field("scrollback_bytes", scrollback_bytes)
+            .field("kill_on_disconnect", kill_on_disconnect)
+            .finish()
+    }
 }
 
 /// How a process ended.

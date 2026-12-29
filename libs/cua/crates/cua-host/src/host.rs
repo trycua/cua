@@ -112,7 +112,7 @@ fn refused_saved_registration(id: &str, e: Error) -> Error {
         "the relay did not accept this computer's saved registration ({}): {reason} ({e}). \
          It was not registered as a new computer, so no duplicate is listed; fix that and \
          try again, or remove the computer from your account first.",
-        &id[..id.len().min(8)],
+        id.chars().take(8).collect::<String>(),
     );
     match e {
         Error::Unauthenticated(_) => Error::Unauthenticated(message),
@@ -4079,6 +4079,15 @@ async fn remove_dir_retrying(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_registration_is_named_whatever_its_id_holds() {
+        let e = super::refused_saved_registration(
+            "machine\u{e9}-1",
+            super::Error::Conflict("taken".into()),
+        );
+        assert!(e.to_string().contains("(machine\u{e9})"), "{e}");
+    }
+
     #[test]
     fn missing_libraries_are_read_from_ldd() {
         let out = "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibXi.so.6 => not found\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\n\tlibXtst.so.6 => not found\n";

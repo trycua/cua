@@ -137,7 +137,7 @@ mod disclaimed {
     use std::os::fd::FromRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     unsafe extern "C" {
         // libsystem_secinit; used by Chromium, LLDB and Xcode for the same
@@ -146,6 +146,33 @@ mod disclaimed {
             attrs: *mut libc::posix_spawnattr_t,
             disclaim: libc::c_int,
         ) -> libc::c_int;
+    }
+
+    /// Whether child `pid` exits 0 by `deadline`. One still running then is
+    /// killed; it is reaped either way.
+    fn exits_ok(pid: libc::pid_t, deadline: Instant) -> bool {
+        let interrupted =
+            || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+        let mut status = 0;
+        loop {
+            // SAFETY: `pid` is this process's own child, not reaped yet.
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if r == pid {
+                return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            }
+            if r < 0 && !interrupted() {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                // SAFETY: as above, so the id still names that child.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    while libc::waitpid(pid, &mut status, 0) < 0 && interrupted() {}
+                }
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Runs `program arg` responsible for itself; its stdout when it exits
@@ -167,6 +194,10 @@ mod disclaimed {
                 return None;
             }
             let (read_fd, write_fd) = (fds[0], fds[1]);
+            // A process another thread starts meanwhile must not hold the
+            // pipe open.
+            libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC);
             let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
             let mut attrs: libc::posix_spawnattr_t = std::mem::zeroed();
             libc::posix_spawn_file_actions_init(&mut actions);
@@ -205,6 +236,7 @@ mod disclaimed {
             if spawned != 0 {
                 return None;
             }
+            let deadline = Instant::now() + timeout;
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let mut out = Vec::new();
@@ -212,12 +244,9 @@ mod disclaimed {
                 let _ = tx.send(out);
             });
             let out = rx.recv_timeout(timeout).ok();
-            if out.is_none() {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            let mut status = 0;
-            libc::waitpid(pid, &mut status, 0);
-            let ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            // The end of its output is not its exit: it may have closed
+            // stdout and run on.
+            let ok = exits_ok(pid, deadline);
             out.filter(|_| ok)
         }
     }
@@ -362,6 +391,24 @@ mod tests {
             .is_none()
         );
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disclaimed_child_that_closes_stdout_and_runs_on_is_killed_in_time() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("driver");
+        std::fs::write(&bin, "#!/bin/sh\necho '{}'\nexec sleep 20 >&-\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        let out = super::disclaimed::output(&bin, "x", std::time::Duration::from_millis(500));
+        assert!(out.is_none());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "waited {:?} for a child given 500 ms",
+            t.elapsed()
+        );
     }
 
     #[test]

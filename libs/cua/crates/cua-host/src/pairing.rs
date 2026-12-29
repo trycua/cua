@@ -85,35 +85,67 @@ pub fn display_pairing_code(code: &str) -> String {
 /// [`DEFAULT_RELAY_URL`] (a staging relay is always named, since the
 /// machine being added has no `CUA_ENV`).
 pub fn add_machine_url(code: &str, relay: &str) -> String {
+    add_machine_url_at(&add_machine_base_url(), code, relay)
+}
+
+/// [`add_machine_url`] under `base`, which is a setting and may not be a URL.
+fn add_machine_url_at(base: &str, code: &str, relay: &str) -> String {
     let code = display_pairing_code(code);
     let relay = relay.trim().trim_end_matches('/');
-    let base = add_machine_base_url();
     if relay.is_empty() || relay == DEFAULT_RELAY_URL {
         format!("{base}/{code}")
     } else {
-        let mut url = url::Url::parse(&format!("{base}/{code}")).expect("static add-machine URL");
-        url.query_pairs_mut().append_pair("relay", relay);
-        url.to_string()
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("relay", relay)
+            .finish();
+        format!("{base}/{code}?{query}")
     }
 }
 
+/// `word` quoted for PowerShell when it needs it.
+fn powershell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/%+=".contains(c))
+    {
+        return word.to_string();
+    }
+    let mut quoted = String::from("'");
+    for c in word.chars() {
+        // PowerShell also ends a quoted string at a typographic quote.
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// The one-line command that installs `cua` and adds the machine:
-/// `os` is `windows` for PowerShell, anything else for sh.
+/// `os` is `windows` for PowerShell, anything else for sh. The code and the
+/// relay are quoted: a person pastes the line into a shell.
 pub fn install_command(code: &str, relay: &str, os: &str) -> String {
     let code = display_pairing_code(code);
     let relay = relay.trim().trim_end_matches('/');
     let custom = !relay.is_empty() && relay != DEFAULT_RELAY_URL;
     if os.eq_ignore_ascii_case("windows") {
-        let mut cmd =
-            format!("& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair {code}");
+        let mut cmd = format!(
+            "& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair {}",
+            powershell_quote(&code)
+        );
         if custom {
-            cmd.push_str(&format!(" -Relay {relay}"));
+            cmd.push_str(&format!(" -Relay {}", powershell_quote(relay)));
         }
         cmd
     } else {
-        let mut cmd = format!("curl -fsSL https://cua.ai/install.sh | sh -s -- --pair {code}");
+        let mut cmd = format!(
+            "curl -fsSL https://cua.ai/install.sh | sh -s -- --pair {}",
+            crate::direct::shell_quote(&code)
+        );
         if custom {
-            cmd.push_str(&format!(" --relay {relay}"));
+            cmd.push_str(&format!(" --relay {}", crate::direct::shell_quote(relay)));
         }
         cmd
     }
@@ -417,6 +449,38 @@ mod tests {
         assert_eq!(
             install_command("K7QM4XPB2RHD", "https://r.example", "windows"),
             "& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair K7QM-4XPB-2RHD -Relay https://r.example"
+        );
+    }
+
+    #[test]
+    fn install_commands_quote_what_a_shell_would_act_on() {
+        let relay = "https://r.example/?a=1&b=$(id);x";
+        assert_eq!(
+            install_command("K7QM4XPB2RHD", relay, "linux"),
+            "curl -fsSL https://cua.ai/install.sh | sh -s -- --pair K7QM-4XPB-2RHD --relay 'https://r.example/?a=1&b=$(id);x'"
+        );
+        assert_eq!(
+            install_command("K7QM4XPB2RHD", relay, "windows"),
+            "& ([scriptblock]::Create((irm https://cua.ai/install.ps1))) -Pair K7QM-4XPB-2RHD -Relay 'https://r.example/?a=1&b=$(id);x'"
+        );
+        // A quote does not end the quoting, a typographic one included.
+        assert!(
+            install_command("x", "https://r/';id;'", "linux")
+                .ends_with(r"'https://r/'\'';id;'\'''")
+        );
+        assert!(
+            install_command("x", "https://r/';id;\u{2019}", "windows")
+                .ends_with("'https://r/'';id;\u{2019}\u{2019}'")
+        );
+        // A code that is not one is shown as it came, and quoted too.
+        assert!(install_command("a;id", "", "linux").ends_with("--pair 'a;id'"));
+    }
+
+    #[test]
+    fn a_site_setting_that_is_not_a_url_still_makes_a_link() {
+        assert_eq!(
+            add_machine_url_at("cua.test/add", "K7QM4XPB2RHD", "https://r.example"),
+            "cua.test/add/K7QM-4XPB-2RHD?relay=https%3A%2F%2Fr.example"
         );
     }
 

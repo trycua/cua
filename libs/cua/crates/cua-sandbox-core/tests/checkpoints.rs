@@ -33,6 +33,8 @@ struct Runtime {
     live_endpoints: Mutex<Option<LocalEndpoints>>,
     /// Pinning waits for a permit (`None`: it does not).
     pin_gate: Option<tokio::sync::Semaphore>,
+    /// Deleting a checkpoint waits for a permit (`None`: it does not).
+    delete_gate: Option<tokio::sync::Semaphore>,
     /// Makes the record this path names impossible to write, once the
     /// engine has made the checkpoint or started the fork.
     unwritable: Option<std::path::PathBuf>,
@@ -134,6 +136,9 @@ impl LocalRuntime for Runtime {
 
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         self.log(format!("delete {runtime_type} {checkpoint}"));
+        if let Some(gate) = &self.delete_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         if self.vanished.iter().any(|n| n == checkpoint) {
             return Err(RuntimeError::NotFound(checkpoint.into()));
         }
@@ -595,4 +600,82 @@ async fn pinning_keeps_the_hold_of_a_fork_started_meanwhile() {
     let now = sbx.checkpoint_record(&rec.name).unwrap();
     assert!(now.pinned);
     assert!(now.holders.contains("f1"), "{:?}", now.holders);
+}
+
+/// Waits until the engine is asked to delete a checkpoint.
+async fn deleting(rt: &Runtime) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !rt.calls().iter().any(|c| c.starts_with("delete ")) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the engine is asked to delete");
+}
+
+/// A pin that succeeds keeps the checkpoint: one made while a delete is under
+/// way must not say it pinned what is then deleted.
+#[tokio::test]
+async fn a_checkpoint_is_not_pinned_while_it_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime {
+        delete_gate: Some(tokio::sync::Semaphore::new(0)),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    sbx.checkpoint("bake", "world").await.unwrap();
+    let delete = tokio::spawn({
+        let sbx = sbx.clone();
+        async move { sbx.delete_checkpoint("world").await }
+    });
+    deleting(&rt).await;
+    let pin = tokio::spawn({
+        let sbx = sbx.clone();
+        async move { sbx.pin_checkpoint("world", true).await }
+    });
+    // Time for a pin that does not wait for the delete to go through.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    rt.delete_gate.as_ref().unwrap().add_permits(1);
+    delete.await.unwrap().unwrap();
+    let pinned = pin.await.unwrap();
+    assert!(
+        matches!(pinned, Err(Error::NotFound(_))),
+        "a deleted checkpoint was pinned: {pinned:?}"
+    );
+    assert!(sbx.checkpoint_record("world").is_none());
+}
+
+/// Prune reads its list once: a checkpoint a fork takes hold of while an
+/// earlier one is deleted is kept.
+#[tokio::test]
+async fn prune_keeps_a_checkpoint_a_fork_takes_hold_of_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime {
+        only_bake: true,
+        forks: true,
+        delete_gate: Some(tokio::sync::Semaphore::new(0)),
+        live_endpoints: Mutex::new(Some(LocalEndpoints::default())),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    sbx.checkpoint("bake", "older").await.unwrap();
+    // Later in the list, which is by creation time.
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let source = sbx.checkpoint_for_forks("bake").await.unwrap().name;
+    let prune = tokio::spawn({
+        let sbx = sbx.clone();
+        async move { sbx.prune_checkpoints().await }
+    });
+    deleting(&rt).await;
+    let fork = tokio::spawn({
+        let (sbx, source) = (sbx.clone(), source.clone());
+        async move { sbx.fork(&source, "f1").await }
+    });
+    // Time for the fork to take hold, or to be next to.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    rt.delete_gate.as_ref().unwrap().add_permits(10);
+    assert_eq!(prune.await.unwrap().unwrap(), ["older"]);
+    fork.await.unwrap().unwrap();
+    let kept = sbx.checkpoint_record(&source).expect("its fork holds it");
+    assert!(kept.holders.contains("f1"));
 }

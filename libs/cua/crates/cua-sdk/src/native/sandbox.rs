@@ -662,7 +662,7 @@ impl std::fmt::Debug for SandboxCreateOptions {
             .field("services", &self.services)
             .field("wait_for", &self.wait_for)
             .field("ready_timeout_ms", &self.ready_timeout_ms)
-            .field("env", &self.env)
+            .field("env", &crate::types::sorted_names(&self.env))
             .field("ttl_seconds", &self.ttl_seconds)
             .field("command", &self.command)
             .field("sidecars", &self.sidecars)
@@ -1534,7 +1534,7 @@ impl Sandboxes {
 /// What a pool's sandboxes are and how many it keeps ready
 /// ([`Sandboxes::create_pool`]). The shape fields mean what they mean in
 /// [`SandboxCreateOptions`].
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PoolCreateOptions {
     /// Pool name (lower-case letters, digits and `-`). `None`: a new name.
     /// The name of an existing pool updates it.
@@ -1587,6 +1587,48 @@ pub struct PoolCreateOptions {
     /// until the next create (default: never).
     #[uniffi(default = None)]
     pub idle_ms: Option<u64>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for PoolCreateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            on,
+            kind,
+            runtime,
+            os,
+            cpus,
+            memory_mb,
+            env,
+            ports,
+            services,
+            command,
+            headless,
+            min,
+            max,
+            idle_ms,
+        } = self;
+        f.debug_struct("PoolCreateOptions")
+            .field("name", name)
+            .field("on", on)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("os", os)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("env", &crate::types::sorted_names(env))
+            .field("ports", ports)
+            .field("services", services)
+            .field("command", command)
+            .field("headless", headless)
+            .field("min", min)
+            .field("max", max)
+            .field("idle_ms", idle_ms)
+            .finish()
+    }
 }
 
 impl Default for PoolCreateOptions {
@@ -2660,6 +2702,73 @@ impl Drop for PortForward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_are_shown_without_environment_values() {
+        let env: HashMap<String, String> = [("API_KEY".to_string(), "s3cret".to_string())].into();
+        let mut create = SandboxCreateOptions::auto("img");
+        create.env = env.clone();
+        let pool = PoolCreateOptions {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let command = crate::SpacesdCommand {
+            program: "true".into(),
+            args: vec![],
+            env: env.clone(),
+            cwd: None,
+            user: None,
+            timeout_ms: None,
+            tag: None,
+            stdin: false,
+            pty: None,
+            request_id: None,
+            epoch: None,
+            scrollback_bytes: None,
+            kill_on_disconnect: false,
+        };
+        let run = crate::AgentRunOptions {
+            env: env.clone(),
+            mcp_servers: vec![crate::AgentRunMcpServer {
+                name: "m".into(),
+                headers: env.clone(),
+                env: env.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let server = crate::AgentMcpServer {
+            name: "cua".into(),
+            command: "cua".into(),
+            args: vec![],
+            env: env.clone(),
+        };
+        let space = crate::SpaceCreateOptions {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let service = crate::SpaceServiceDef {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let agent = crate::SpaceAgentOptions {
+            env,
+            ..Default::default()
+        };
+        for shown in [
+            format!("{create:?}"),
+            format!("{pool:?}"),
+            format!("{command:?}"),
+            format!("{run:?}"),
+            format!("{server:?}"),
+            format!("{space:?}"),
+            format!("{service:?}"),
+            format!("{agent:?}"),
+        ] {
+            assert!(shown.contains("API_KEY"), "{shown}");
+            assert!(!shown.contains("s3cret"), "{shown}");
+        }
+    }
 
     #[test]
     fn links_that_grant_access_are_not_printed() {

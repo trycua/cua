@@ -828,36 +828,11 @@ impl ShareHub {
 
     /// One share by handle or unique name.
     pub fn find(&self, id: &str) -> Result<Share> {
-        if let Some(s) = self.store.by_handle(id) {
-            return Ok(s);
-        }
-        let named: Vec<Share> = self
-            .store
-            .list()
-            .into_iter()
-            .filter(|s| s.name.as_deref() == Some(id))
-            .collect();
-        match named.len() {
-            0 => Err(Error::NotFound(format!(
-                "no share {id}; `cua share ls` lists them"
-            ))),
-            1 => Ok(named.into_iter().next().unwrap()),
-            _ => Err(Error::InvalidArgument(format!(
-                "{id:?} names {} shares; use the id from `cua share ls`",
-                named.len()
-            ))),
-        }
+        pick(id, self.store.list())
     }
 
     /// Stops one share (by id or name) or all of them.
     pub fn stop(&self, rt: &Runtime, id: Option<&str>, all: bool) -> Result<Vec<Share>> {
-        // A share still waiting for the owner just goes away.
-        if !all
-            && let Some(id) = id
-            && self.pending().iter().any(|p| p.share.handle == id)
-        {
-            return Ok(vec![self.deny(id)?]);
-        }
         if all {
             for p in self.pending() {
                 let _ = self.deny(&p.share.handle);
@@ -867,7 +842,14 @@ impl ShareHub {
             self.store.remove_where(|_| true)
         } else {
             let id = id.ok_or_else(|| Error::InvalidArgument("say which share to stop".into()))?;
-            let handle = self.find(id)?.handle;
+            let waiting: Vec<Share> = self.pending().into_iter().map(|p| p.share).collect();
+            let mut shares = self.store.list();
+            shares.extend(waiting.iter().cloned());
+            let handle = pick(id, shares)?.handle;
+            // A share still waiting for the owner just goes away.
+            if waiting.iter().any(|s| s.handle == handle) {
+                return Ok(vec![self.deny(&handle)?]);
+            }
             self.store.remove_where(|s| s.handle == handle)
         };
         for s in &gone {
@@ -1136,6 +1118,27 @@ pub fn check_tcp_request(req: &CreateShare) -> Result<()> {
 /// setting for the whole process.
 #[cfg(test)]
 static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The one of `shares` with handle or unique name `id`.
+fn pick(id: &str, shares: Vec<Share>) -> Result<Share> {
+    if let Some(s) = shares.iter().find(|s| s.handle == id) {
+        return Ok(s.clone());
+    }
+    let mut named: Vec<Share> = shares
+        .into_iter()
+        .filter(|s| s.name.as_deref() == Some(id))
+        .collect();
+    match (named.pop(), named.len()) {
+        (None, _) => Err(Error::NotFound(format!(
+            "no share {id}; `cua share ls` lists them"
+        ))),
+        (Some(s), 0) => Ok(s),
+        (Some(_), more) => Err(Error::InvalidArgument(format!(
+            "{id:?} names {} shares; use the id from `cua share ls`",
+            more + 1
+        ))),
+    }
+}
 
 #[cfg(test)]
 mod tcp_tests {
@@ -1902,6 +1905,37 @@ mod forward_tests {
         set_enabled(Gate::TcpShares, None);
         assert_eq!((r.hub.pending().len(), refused), (8, 32));
         again.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_share_that_waits_is_stopped_by_its_name() {
+        let _gate = GATE.lock().await;
+        use cua_vmm::experiments::{Gate, set_enabled};
+        set_enabled(Gate::TcpShares, Some(true));
+        let r = Rig::new().await;
+        let asked = r
+            .hub
+            .create(
+                &r.rt,
+                CreateShare {
+                    target: Target::SpacePort {
+                        space: KEY.into(),
+                        port: 8000,
+                    },
+                    access: Access::Public,
+                    ttl: None,
+                    name: Some("game".into()),
+                    tcp: Some(TcpRequest::default()),
+                    origin: Some(KEY.into()),
+                },
+            )
+            .await;
+        set_enabled(Gate::TcpShares, None);
+        let handle = asked.unwrap().handle;
+        assert_eq!(r.hub.pending().len(), 1);
+        let gone = r.hub.stop(&r.rt, Some("game"), false).unwrap();
+        assert_eq!(gone[0].handle, handle);
+        assert!(r.hub.pending().is_empty());
     }
 
     #[tokio::test]

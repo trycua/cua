@@ -697,7 +697,7 @@ fn sanitize_claude_config(bytes: &[u8], with_credentials: bool) -> Option<Vec<u8
         obj.remove("primaryApiKey");
     }
     if let Some(projects) = obj.get_mut("projects").and_then(|p| p.as_object_mut()) {
-        projects.retain(|key, _| !key.starts_with('/'));
+        projects.retain(|key, _| !is_absolute_path(key));
         for project in projects.values_mut().filter_map(|p| p.as_object_mut()) {
             project.remove("mcpServers");
         }
@@ -705,9 +705,30 @@ fn sanitize_claude_config(bytes: &[u8], with_credentials: bool) -> Option<Vec<u8
     serde_json::to_vec(&v).ok()
 }
 
+/// Whether `path` is absolute on the computer it came from, which need not be
+/// this one's system: `/x`, `C:/x`, `C:\x` or `\\server\x`.
+fn is_absolute_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with(['/', '\\']) || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
 #[cfg(test)]
 mod claude_config_sanitize_tests {
     use super::*;
+
+    #[test]
+    fn drops_windows_host_paths_too() {
+        let raw = br#"{"projects": {
+            "C:/work/repo": {"history": [1]},
+            "d:\\work": {"history": [1]},
+            "\\\\server\\share": {"history": [1]},
+            "relative-key": {"keep": true}
+        }}"#;
+        let out = sanitize_claude_config(raw, true).expect("valid json");
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let keys: Vec<_> = v["projects"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["relative-key"]);
+    }
 
     #[test]
     fn drops_host_paths_and_mcp_servers_but_keeps_the_rest() {

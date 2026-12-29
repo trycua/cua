@@ -79,6 +79,9 @@ pub struct Limits {
 /// What one child holds, or asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ask {
+    /// New Spaces: 1 for a create or a fork, 0 for turning on children that
+    /// exist (they count as Spaces while they are off).
+    pub spaces: u32,
     /// vCPUs.
     pub vcpus: u32,
     /// Memory (MiB).
@@ -106,7 +109,7 @@ impl Usage {
     fn plus(mut self, a: &Ask) -> Self {
         // What a child asks for is its own word: a sum that wrapped would
         // read as room left.
-        self.spaces = self.spaces.saturating_add(1);
+        self.spaces = self.spaces.saturating_add(a.spaces);
         self.vcpus = self.vcpus.saturating_add(a.vcpus);
         self.memory_mb = self.memory_mb.saturating_add(a.memory_mb);
         self.usd_per_hour += a.usd_per_hour;
@@ -122,7 +125,7 @@ pub struct Refusal(pub String);
 /// Checks `ask` against `limits` given what is used and reserved.
 pub fn fits(limits: &Limits, used: &Usage, ask: &Ask) -> Result<(), Refusal> {
     let after = used.plus(ask);
-    if after.spaces > limits.max_spaces {
+    if ask.spaces > 0 && after.spaces > limits.max_spaces {
         return Err(Refusal(format!(
             "this tree may hold {} child Spaces at once and holds {}; delete one, or ask the \
              owner to raise it (`cua spaces budget <root> --spaces N`)",
@@ -419,6 +422,7 @@ mod tests {
 
     fn ask(vcpus: u32, memory_mb: u64, usd: f64) -> Ask {
         Ask {
+            spaces: 1,
             vcpus,
             memory_mb,
             usd_per_hour: usd,

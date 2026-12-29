@@ -96,7 +96,7 @@ pub(crate) async fn run_holder(
 
 /// The records of this computer's Spaces can't be read: what this Space may
 /// do is not known, which is not "no limits".
-fn records_unread(e: cua_spaces::Error) -> Status {
+pub(crate) fn records_unread(e: cua_spaces::Error) -> Status {
     tracing::warn!(error = %e, "a request from a Space was refused: the Spaces' records could not be read");
     Status::unavailable(
         "the records of this computer's Spaces could not be read, so what this Space may do is \
@@ -1083,6 +1083,7 @@ fn agent_words(msg: &str) -> Option<String> {
 
 fn ask_of(r: &pb::CreateSpaceRequest) -> super::budget::Ask {
     super::budget::Ask {
+        spaces: 1,
         vcpus: if r.cpus == 0 { 2 } else { r.cpus },
         memory_mb: if r.memory_mb == 0 { 4096 } else { r.memory_mb },
         usd_per_hour: 0.0,
@@ -1182,7 +1183,7 @@ async fn to_the_end<T: Send + 'static>(
 ) -> Result<T, Status> {
     tokio::spawn(work)
         .await
-        .unwrap_or_else(|e| Err(Status::internal(format!("the create ended early: {e}"))))
+        .unwrap_or_else(|e| Err(Status::internal(format!("the work ended early: {e}"))))
 }
 
 /// A tree's budget and use, as the API reports it.
@@ -1558,6 +1559,7 @@ impl SpaceService for Scoped {
             &self.shared,
             &claims.root,
             super::budget::Ask {
+                spaces: 1,
                 vcpus,
                 memory_mb,
                 usd_per_hour: 0.0,
@@ -1823,6 +1825,7 @@ impl SpaceService for Scoped {
         &self,
         req: Request<pb::CallSpaceToolRequest>,
     ) -> R<pb::CallSpaceToolResponse> {
+        let claims = claims(&req)?;
         let r = req.into_inner();
         let mut args: Value = if r.arguments_json.trim().is_empty() {
             Value::Object(Default::default())
@@ -1831,12 +1834,23 @@ impl SpaceService for Scoped {
                 .map_err(|e| Status::invalid_argument(format!("arguments_json: {e}")))?
         };
         self.scoped_tool_args(&r.name, &mut args)?;
-        self.owner()
-            .call_space_tool(Request::new(pb::CallSpaceToolRequest {
-                name: r.name,
-                arguments_json: args.to_string(),
-            }))
-            .await
+        let call = pb::CallSpaceToolRequest {
+            name: r.name,
+            arguments_json: args.to_string(),
+        };
+        // A stopped child gave its room back: it takes it again to start.
+        if call.name == "start_space" {
+            let child = args["space"].as_str().unwrap_or_default();
+            let held = super::admit_start(&self.shared, &claims.root, child)
+                .inspect_err(|e| self.audit("refuse", child, e.message()))?;
+            let owner = self.owner();
+            return to_the_end(async move {
+                let _held = held;
+                owner.call_space_tool(Request::new(call)).await
+            })
+            .await;
+        }
+        self.owner().call_space_tool(Request::new(call)).await
     }
 
     async fn list_hosts(&self, _: Request<pb::ListHostsRequest>) -> R<pb::ListHostsResponse> {

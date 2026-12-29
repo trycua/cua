@@ -121,6 +121,11 @@ pub struct UnavailableCookie {
 pub const APP_BOUND_REASON: &str =
     "Chrome protects it with app-bound encryption, which only Chrome itself can unlock on this PC";
 
+/// The reason shown for a cookie whose name or path is not text: a site may
+/// send any bytes, and a changed name is another cookie.
+pub const NOT_TEXT_REASON: &str =
+    "its name or path is not valid text, so it cannot be copied exactly";
+
 /// What one read produced: the cookies that decrypted and the ones that
 /// cannot (and why).
 #[derive(Debug, Default)]
@@ -363,7 +368,14 @@ impl ChromeCookies {
     /// decrypt fails the whole read: a partial import would silently drop a
     /// cookie the destination needs and still report success.
     pub fn read(&self, sites: &[String]) -> Result<Vec<DecryptedCookie>, TeleportError> {
-        self.read_report(sites).map(|r| r.cookies)
+        let read = self.read_report(sites)?;
+        if !read.unavailable.is_empty() {
+            tracing::warn!(
+                count = read.unavailable.len(),
+                "cookies that cannot be read were left out"
+            );
+        }
+        Ok(read.cookies)
     }
 
     /// [`Self::read`], also reporting the cookies that cannot be read (a
@@ -401,12 +413,17 @@ impl ChromeCookies {
             if !wanted.is_empty() && !wanted.iter().any(|w| host_key_in_site(&r.host_key, w)) {
                 continue;
             }
-            if is_app_bound(&r.encrypted_value) {
+            let why = if r.not_text {
+                Some(NOT_TEXT_REASON)
+            } else {
+                is_app_bound(&r.encrypted_value).then_some(APP_BOUND_REASON)
+            };
+            if let Some(why) = why {
                 out.unavailable.push(UnavailableCookie {
                     host_key: r.host_key,
                     name: r.name,
                     site,
-                    reason: APP_BOUND_REASON.into(),
+                    reason: why.into(),
                 });
                 continue;
             }
@@ -483,6 +500,20 @@ struct Row {
     is_httponly: bool,
     samesite: i64,
     extra: CookieExtras,
+    /// `name` or `path` was not text: what they hold is only to show.
+    not_text: bool,
+}
+
+/// Column `idx` as text (empty for NULL), or why it is not: the same with
+/// what is not UTF-8 replaced.
+pub(crate) fn text_or_lossy(
+    r: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Result<String, String>> {
+    let bytes = r.get_ref(idx)?.as_bytes_or_null()?.unwrap_or_default();
+    Ok(std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| String::from_utf8_lossy(bytes).into_owned()))
 }
 
 /// Reads every row of `db`'s `cookies` table. Selects columns by name (not
@@ -551,9 +582,11 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
                     }
                 }
             }
+            let (name, path) = (text_or_lossy(r, 1)?, text_or_lossy(r, 4)?);
             Ok(Row {
                 host_key: r.get(0)?,
-                name: r.get(1)?,
+                not_text: name.is_err() || path.is_err(),
+                name: name.unwrap_or_else(|shown| shown),
                 value: Zeroizing::new(
                     r.get_ref(2)?
                         .as_bytes_or_null()?
@@ -561,7 +594,7 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
                         .to_vec(),
                 ),
                 encrypted_value: r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default(),
-                path: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                path: path.unwrap_or_else(|shown| shown),
                 expires_utc: r.get(5)?,
                 is_secure: r.get::<_, i64>(6)? != 0,
                 is_httponly: r.get::<_, i64>(7)? != 0,
@@ -783,6 +816,40 @@ mod tests {
             listed.is_empty(),
             "the export copy carries xattrs: {listed:?}"
         );
+    }
+
+    /// A site may name a cookie with any bytes: one such cookie is reported,
+    /// and the others still travel.
+    #[test]
+    fn a_cookie_name_that_is_not_utf8_does_not_fail_the_read() {
+        let p = tempfile::tempdir().unwrap();
+        let row = |name| TestCookieRow {
+            host_key: "a.test",
+            name,
+            encrypted_value: Vec::new(),
+            path: "/",
+            expires_utc: 0,
+            is_secure: true,
+            is_httponly: true,
+            samesite: 0,
+        };
+        write_cookies_db_for_tests(p.path(), &[row("sid"), row("odd")]).unwrap();
+        rusqlite::Connection::open(p.path().join("Cookies"))
+            .unwrap()
+            .execute(
+                "UPDATE cookies SET name = CAST(X'636166e9' AS TEXT) WHERE name = 'odd'",
+                [],
+            )
+            .unwrap();
+        let read = ChromeCookies::new(std::sync::Arc::new(crate::host::FakeHost::new()))
+            .with_platform(Platform::Linux)
+            .with_profile_dir(p.path())
+            .read_report(&[])
+            .unwrap();
+        let names: Vec<_> = read.cookies.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["sid"]);
+        assert_eq!(read.unavailable.len(), 1);
+        assert_eq!(read.unavailable[0].reason, NOT_TEXT_REASON);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::{
     collections::HashSet,
     io::{IsTerminal, Write},
     path::PathBuf,
+    pin::Pin,
     sync::atomic::{AtomicU8, Ordering},
     time::Duration,
 };
@@ -23,6 +24,20 @@ pub fn cloud_ended() -> CuaError {
 pub struct EndedArgs {
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     _args: Vec<String>,
+}
+
+/// Builds a future on the heap, in a frame that is gone before the future is
+/// first polled.
+///
+/// An unoptimized build gives every `.await` its own stack slots for the
+/// future it awaits, in the one frame of the function that polls them. A
+/// command with twenty subcommands that each await a 50 KiB SDK call then takes
+/// 2 MiB of stack whichever one runs. `Box::pin(f())` alone does not help: the
+/// future is still built in the caller's frame, then moved. Command functions
+/// await `boxed(|| call(..))` instead, which leaves them one pointer.
+#[inline(never)]
+pub(crate) fn boxed<F: Future>(build: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(build())
 }
 
 /// `~/.cua` (or `$CUA_HOME`).

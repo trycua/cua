@@ -1138,9 +1138,11 @@ pub async fn run_all(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let (tx, rx) = watch::channel(false);
+    let tx = Arc::new(tx);
+    let stop = tx.clone();
     tokio::spawn(async move {
         shutdown.await;
-        let _ = tx.send(true);
+        stop.send_replace(true);
     });
     let mut set = tokio::task::JoinSet::new();
     for a in agents {
@@ -1157,11 +1159,19 @@ pub async fn run_all(
         match done {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                tracing::warn!("an agent stopped, ending the others: {e}");
+                tx.send_replace(true);
                 if first.is_ok() {
                     first = Err(e);
                 }
             }
-            Err(e) => tracing::warn!("an agent task ended: {e}"),
+            Err(e) => {
+                tracing::warn!("an agent task ended, ending the others: {e}");
+                tx.send_replace(true);
+                if first.is_ok() {
+                    first = Err(Error::Io(std::io::Error::other(e)));
+                }
+            }
         }
     }
     first
@@ -1711,6 +1721,40 @@ mod tests {
         until(|| svc.registrations.load(Ordering::SeqCst) == 2).await;
         let _ = tx.send(());
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_all_ends_with_the_first_agent_that_fails() {
+        let good = FakeService::new(vec![]);
+        let bad = FakeService::new(vec![]);
+        *bad.register_error.lock().unwrap() = Some(ApiError {
+            status: 426,
+            code: "client_too_old".into(),
+            detail: "update cua".into(),
+            ..Default::default()
+        });
+        let mk = |svc: Arc<FakeService>, m: &str| {
+            Arc::new(HostedAgent::new(
+                svc,
+                Arc::new(GatedRunner {
+                    gate: Arc::new(tokio::sync::Notify::new()),
+                    started: AtomicU32::new(0),
+                    max_parallel: AtomicU32::new(0),
+                    running: AtomicU32::new(0),
+                }),
+                m,
+                registration(0, 1),
+                fast(),
+            ))
+        };
+        let e = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_all(vec![mk(good, "a"), mk(bad, "b")], std::future::pending()),
+        )
+        .await
+        .expect("the other agent is told to stop")
+        .unwrap_err();
+        assert!(e.to_string().contains("update cua"), "{e}");
     }
 
     #[test]

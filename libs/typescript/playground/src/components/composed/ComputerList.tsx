@@ -47,23 +47,32 @@ export function ComputerList({
   const confirmDelete = async () => {
     if (!selectedComputer) return;
 
+    setShowDeleteModal(false);
+    setSelectedComputer(null);
+
+    const reportError = (error: unknown) => {
+      console.error('Failed to remove computer:', error);
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
+    };
+
     // Remove from adapter if it supports it
     if (selectedComputer.isCustom && adapters.computer.removeCustomComputer) {
       try {
         await adapters.computer.removeCustomComputer(selectedComputer.id);
       } catch (error) {
-        console.error('Failed to remove computer:', error);
-        dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
+        reportError(error);
+        return;
       }
     }
 
     // Refresh computer list
-    const computers = await adapters.computer.listComputers();
-    dispatch({ type: 'SET_COMPUTERS', payload: computers });
+    try {
+      dispatch({ type: 'SET_COMPUTERS', payload: await adapters.computer.listComputers() });
+    } catch (error) {
+      reportError(error);
+    }
 
     onDeleteComputer?.(selectedComputer);
-    setShowDeleteModal(false);
-    setSelectedComputer(null);
   };
 
   const confirmRename = async () => {

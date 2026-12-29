@@ -245,8 +245,20 @@ jobs:
         with:
           packages: >-
             build-essential pkg-config perl libx11-dev libxkbcommon-dev libwayland-dev libdbus-1-dev libxcb1-dev libx11-xcb-dev libxkbcommon-x11-dev libxrandr-dev libxi-dev libxtst-dev libxfixes-dev libxdamage-dev libudev-dev x11-utils sway xwayland
+      # `cargo fmt --all --check` passes every target in this workspace and its
+      # local path dependencies (libs/cua, libs/cua-driver, already checked by
+      # their own workflows) to rustfmt on a single command line per edition,
+      # which exceeds Windows' 32,767-character CreateProcess limit (os error
+      # 206). Check each workspace member individually without --all so rustfmt
+      # only receives that crate's own targets.
       - name: Format
-        run: cargo fmt --all --check
+        run: |
+          set -euo pipefail
+          status=0
+          for m in crates/*/Cargo.toml; do
+            cargo fmt --manifest-path "$m" -- --check || status=1
+          done
+          exit "$status"
       - uses: ./.github/actions/nextest
       # One retry; a test that passes only on the retry is reported and gets a
       # `flaky` issue (see .github/flaky/). Doctests are not run by nextest.

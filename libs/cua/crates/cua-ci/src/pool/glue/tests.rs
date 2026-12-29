@@ -412,6 +412,12 @@ async fn claims_the_pool_cannot_take_are_refused_plainly() {
 
 // ---- the golden image ----------------------------------------------------------
 
+fn checkpoints_of(spec: &GoldenSpec) -> Vec<String> {
+    (0..2)
+        .map(|i| format!("cua-ci-golden-test-{}-v{i}", spec.short()))
+        .collect()
+}
+
 fn golden(h: &H) -> GoldenRecord {
     let spec = GoldenSpec::basic(
         GuestOs::Macos,
@@ -422,7 +428,7 @@ fn golden(h: &H) -> GoldenRecord {
     );
     let rec = GoldenRecord {
         digest: spec.digest(),
-        checkpoints: vec![spec.checkpoint_name(0), spec.checkpoint_name(1)],
+        checkpoints: checkpoints_of(&spec),
         spec,
         built_ms: T0,
         verified_ms: Some(T0),
@@ -466,7 +472,10 @@ async fn job_vms_are_forks_of_the_golden_checkpoint_one_variant_per_slot() {
             "a fork keeps the checkpoint's size"
         );
         assert_eq!(s.perf.start_mode, Some(StartMode::Fork));
-        assert_eq!(s.perf.image_key.as_deref(), Some(rec.digest.as_str()));
+        assert_eq!(
+            s.perf.image_key.as_deref(),
+            Some(rec.checkpoints[0].as_str())
+        );
         // The fixup ran before the probe.
         let calls = h.spaces.calls();
         let fix = calls.iter().position(|c| matches!(c, Call::Sh(i, sc) if Some(i) == s.space_id.as_ref() && sc.starts_with("# cua-ci:fixup"))).unwrap();
@@ -516,7 +525,7 @@ async fn a_warm_vm_from_an_old_golden_image_is_replaced_not_claimed_first() {
     spec.xcode = Some("26.1".into());
     let new = GoldenRecord {
         digest: spec.digest(),
-        checkpoints: vec![spec.checkpoint_name(0), spec.checkpoint_name(1)],
+        checkpoints: checkpoints_of(&spec),
         spec,
         ..old.clone()
     };
@@ -541,7 +550,10 @@ async fn a_warm_vm_from_an_old_golden_image_is_replaced_not_claimed_first() {
     h.advance(3);
     h.warm_up().await;
     let fresh = h.slot_with(Phase::Warm);
-    assert_eq!(fresh.perf.image_key.as_deref(), Some(new.digest.as_str()));
+    assert_eq!(
+        fresh.perf.image_key.as_deref(),
+        Some(new.checkpoints[0].as_str())
+    );
 }
 
 #[tokio::test]
@@ -600,13 +612,106 @@ async fn the_golden_cycle_builds_when_missing_and_retires_the_old_image_when_unu
     h.advance(61);
     pool.clone().golden_task().unwrap().await;
     assert!(h.perf.golden_state().previous.is_none());
-    assert!(
-        !h.spaces
-            .checkpoints
-            .lock()
-            .unwrap()
-            .contains(&spec.checkpoint_name(0))
+    assert_eq!(
+        *h.spaces.checkpoints.lock().unwrap(),
+        st.current.unwrap().checkpoints,
+        "only the current image is left"
     );
+}
+
+fn mac_spec() -> GoldenSpec {
+    GoldenSpec::basic(
+        GuestOs::Macos,
+        "arm64",
+        "ghcr.io/trycua/macos:26",
+        "2.338.2",
+        true,
+    )
+}
+
+#[tokio::test]
+async fn a_weekly_rebuild_of_the_same_spec_survives_retiring_the_old_image() {
+    let h = H::new("max_runners = 2\nwarm = 0");
+    h.perf.set_golden_spec(mac_spec());
+    let pool = Arc::new(h.reopen());
+    pool.clone().golden_task().unwrap().await;
+    h.advance(8 * 86_400);
+    pool.clone().golden_task().unwrap().await;
+    let builds = || {
+        h.of(K::Golden)
+            .iter()
+            .filter(|e| e.reason.as_deref() == Some("building"))
+            .count()
+    };
+    assert_eq!(builds(), 2, "the image is past its maximum age");
+    h.advance(61);
+    pool.clone().golden_task().unwrap().await;
+    let st = h.perf.golden_state();
+    assert!(st.previous.is_none(), "the old image is retired");
+    assert_eq!(
+        *h.spaces.checkpoints.lock().unwrap(),
+        st.current.unwrap().checkpoints,
+        "the new image keeps its checkpoints"
+    );
+    assert_eq!(builds(), 2, "and is not built again");
+}
+
+#[tokio::test]
+async fn a_golden_build_cut_off_by_a_restart_leaves_no_vm() {
+    let h = H::new("max_runners = 2\nwarm = 0");
+    h.perf.set_golden_spec(mac_spec());
+    *h.spaces.recipe_hangs.lock().unwrap() = true;
+    let pool = Arc::new(h.reopen());
+    let task = pool.clone().golden_task().unwrap();
+    // The process ends while the recipe runs.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), task)
+            .await
+            .is_err()
+    );
+    assert_eq!(h.spaces.ids().len(), 1, "the build VM runs");
+    pool.tick().await;
+    assert_eq!(h.spaces.ids().len(), 1, "a running build is left alone");
+    // Another pool's build on this computer goes on.
+    h.spaces.insert(SpaceRow {
+        id: "local:other-build".into(),
+        name: "other-build".into(),
+        labels: BTreeMap::from([
+            (SPACE_LABEL_POOL.to_string(), "cua-ci-golden".to_string()),
+            ("cua-ci-golden-pool".to_string(), "other".to_string()),
+        ]),
+        ..Default::default()
+    });
+    let perf = Arc::new(PerfRuntime::new(
+        perf_cfg(),
+        h.perf.root.clone(),
+        h.clock_now(),
+    ));
+    let next = H::open(
+        pool.config().clone(),
+        &h.paths,
+        &h.clock,
+        &h.spaces,
+        &h.gh,
+        &h.tar,
+        &perf,
+    );
+    next.tick().await;
+    assert_eq!(h.spaces.ids(), ["local:other-build"]);
+}
+
+#[tokio::test]
+async fn the_checkpoints_of_a_build_cut_off_by_a_restart_are_deleted() {
+    let h = H::new("max_runners = 2\nwarm = 0");
+    *h.perf.golden.lock().unwrap() =
+        serde_json::from_value(serde_json::json!({"building": ["half-built-v0"]})).unwrap();
+    h.spaces
+        .checkpoints
+        .lock()
+        .unwrap()
+        .extend(["half-built-v0".to_string(), "mine".to_string()]);
+    h.pool.golden_cycle(&h.perf).await;
+    assert_eq!(*h.spaces.checkpoints.lock().unwrap(), ["mine"]);
 }
 
 // ---- the end of a job ----------------------------------------------------------
@@ -691,6 +796,71 @@ async fn a_finished_job_emits_every_phase_the_bench_reads() {
             .iter()
             .any(|s| s.space_id.as_ref() == Some(i))
     }));
+}
+
+#[tokio::test]
+async fn a_guest_with_made_up_stamps_cannot_stop_the_pool() {
+    let h = H::new("max_runners = 2\nwarm = 1");
+    h.warm_up().await;
+    h.pool.claim(main_job("11/22")).await.unwrap();
+    let slot = h.slot_with(Phase::Idle);
+    h.spaces.edit(slot.space_id.as_ref().unwrap(), |g| {
+        g.status_extra = "assigned=2027-01-15 08:00:03.\u{e9}\u{e9}Z\n".into();
+    });
+    h.pool.tick().await;
+    let collect = marks(h.clock_now()).replace("12:00:01.000Z", "12:00:01.\u{e9}\u{e9}Z");
+    finish_job(&h, &slot, collect);
+    h.advance(60);
+    h.pool.tick().await;
+    assert!(h.pool.slot_phase(&slot.id).is_none(), "torn down");
+    assert_eq!(
+        h.of(K::JobFinished)[0].result.as_deref(),
+        Some("success"),
+        "the job's result does not depend on its stamps"
+    );
+}
+
+#[tokio::test]
+async fn a_console_log_that_is_not_utf8_still_gives_the_result() {
+    let h = H::new("max_runners = 2\nwarm = 1");
+    h.warm_up().await;
+    h.pool.claim(main_job("11/22")).await.unwrap();
+    let slot = h.slot_with(Phase::Idle);
+    finish_job(&h, &slot, marks(h.clock_now()));
+    h.spaces.edit(slot.space_id.as_ref().unwrap(), |g| {
+        g.console_bytes = Some(
+            b"Running job: build\n\xff\xfe\nJob build completed with result: Succeeded\n".to_vec(),
+        );
+    });
+    h.advance(60);
+    h.pool.tick().await;
+    let fin = &h.of(K::JobFinished)[0];
+    assert_eq!(fin.result.as_deref(), Some("success"));
+    assert_eq!(fin.job.as_deref(), Some("build"));
+}
+
+#[tokio::test]
+async fn how_a_job_ended_is_known_by_the_time_its_slot_is_gone() {
+    let h = H::new("max_runners = 2\nwarm = 0");
+    let pool = Arc::new(h.reopen());
+    let c = pool.claim(main_job("11/22")).await.unwrap();
+    let slot = pool.slots().into_iter().find(|s| s.id == c.slot).unwrap();
+    finish_job(&h, &slot, marks(h.clock_now()));
+    // Removing the slot's folder takes a while.
+    let dir = h.perf.create_slot_dir(&slot.id).unwrap();
+    for i in 0..2_000 {
+        std::fs::write(dir.join("cache").join(i.to_string()), b"").unwrap();
+    }
+    let (p, perf, id) = (pool.clone(), h.perf.clone(), slot.id.clone());
+    let waiter = std::thread::spawn(move || {
+        while p.slot_phase(&id).is_some() {
+            std::thread::yield_now();
+        }
+        perf.take_end(&id)
+    });
+    pool.tick().await;
+    let end = waiter.join().unwrap().expect("how the job ended");
+    assert_eq!(end.runner_result.as_deref(), Some("Succeeded"));
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ truth.
 | TypeScript SDKs              | Package Vitest/typecheck scripts                           | Package-owned integration tests                                                   |
 | cua-driver                   | Rust unit, schema, protocol, and compile tests             | Canonical Rust desktop harnesses on Windows, macOS, Linux X11, and Linux Wayland  |
 | Lume                         | Swift package tests                                        | VM and unattended-setup checks documented by Lume                                 |
-| Cua Spaces app               | Vitest, Tauri Rust tests                                   | **CI: Cua Spaces**                                                                |
+| Cua Spaces app               | Vitest, Swift package tests                                | **CI: Cua Spaces web UI and Electron shell**, **CI: Cua Spaces for macOS (SwiftUI)** |
 | Installers                   | `scripts/install/tests`                                    | **CI: Installers** smoke jobs on Linux, macOS, and Windows                        |
 | Public docs                  | Generator drift, hygiene, links, and production build      | Rendered Fumadocs site                                                            |
 | Images and sandboxes         | Component build and schema tests; the image-refs check in `bin/ci --quick` (`python3 scripts/images/check-image-refs.py`: every image ref comes from `libs/images/sandbox-images.json`, a bench lock or the allowlist; frozen legacy names only in their listed paths) | **CD: Image linux**, image smoke tests  |

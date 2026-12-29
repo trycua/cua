@@ -331,7 +331,7 @@ jobs:
           # IGNORE_RE (from the scope step) names workflow files that belong only to areas this PR
           # did not touch. Empty means wait for every run.
           # contributor-attribution enforces the CLA, so the gate never waits on cla.yml.
-          scope_jq='(.path | test("claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|(^|/)cla[.]yml($|@)") | not) and ((env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not))'
+          scope_jq='(.path | test("claude-auto-fix|(^|/)cla[.]yml($|@)") | not) and ((env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not))'
           list_runs() {
             api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$1&per_page=100" \
               --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status, .created_at // \"\", (.path | sub(\"@.*\"; \"\") | split(\"/\") | last)] | @tsv"

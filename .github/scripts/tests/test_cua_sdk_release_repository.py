@@ -227,16 +227,6 @@ def test_images_never_push_off_trycua_cua(name: str) -> None:
     assert 'if [ "$publish" = true ] && [ "$GITHUB_REPOSITORY" != trycua/cua ]; then' in text(name)
 
 
-def test_docker_hub_pushes_only_from_trycua_cua() -> None:
-    wf = workflow("docker-reusable-publish.yml")
-    build = wf["jobs"]["build-and-push"]["steps"]
-    pushes = [s for s in build if s.get("with", {}).get("push") is True]
-    assert len(pushes) == 2
-    assert all(CANONICAL in s["if"] for s in pushes)
-    merge = [j for n, j in wf["jobs"].items() if n != "build-and-push"]
-    assert all(CANONICAL in j["if"] for j in merge)
-
-
 RELEASE_CONFIG = ROOT / "apps/cua-spaces/scripts/release-config.py"
 
 

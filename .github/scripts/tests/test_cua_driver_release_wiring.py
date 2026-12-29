@@ -239,21 +239,6 @@ fi
         self.assertNotIn("    paths:", trigger)
         self.assertIn("--require-release", workflow)
 
-    def test_legacy_release_routes_exclude_driver_and_lume(self) -> None:
-        workflow = self.read(".github/workflows/release-bump-version.yml")
-        self.assertNotIn("          - cua-driver-rs\n", workflow)
-        self.assertNotIn("          - lume\n", workflow)
-        self.assertNotIn("gh api -X DELETE", workflow)
-
-        for path in (
-            ".github/workflows/release-on-merge.yml",
-            ".github/workflows/ci-release-reminder.yml",
-            ".github/workflows/release-unreleased-digest.yml",
-        ):
-            legacy = self.read(path)
-            self.assertNotIn('="cua-driver-rs"', legacy, path)
-            self.assertNotIn('SERVICE_TAG_DIR["lume"]', legacy, path)
-
     def test_distro_compat_does_not_run_for_unreleased_source_changes(self) -> None:
         workflow = self.read(".github/workflows/ci-distro-compat-cua-driver.yml")
 

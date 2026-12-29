@@ -101,7 +101,7 @@ name: "CD: Cua Spaces"
 # broken) is rebuilt by a dispatch from main with rebuild_tag and rebuild_sha:
 # it builds the tagged commit with main's workflow files, refuses a release
 # that is already published, and runs every gate (signing, notarization,
-# staging smoke, verify-release, staged rollout) exactly as the tag push does.
+# staging smoke, verify-release) exactly as the tag push does.
 # Its Sigstore identity is this workflow at refs/heads/main, which names no
 # tag, so it also signs rebuild-claim.txt (the tag and every asset's sha256);
 # the installers accept that identity only with the claim. The macOS app takes the tag's version:

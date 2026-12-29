@@ -22,8 +22,7 @@ next to the code you plan to change.
 
 The repository changes quickly. Directory listings in this root guide are an
 orientation aid, not a package registry. Release targets come from
-[`.github/releases/components.json`](../../.github/releases/components.json) and
-[`.github/workflows/release-bump-version.yml`](../../.github/workflows/release-bump-version.yml),
+[`.github/releases/components.json`](../../.github/releases/components.json),
 and test ownership comes from CI plus the component guides.
 
 Two boundaries to keep in mind:
@@ -189,11 +188,8 @@ SDK, cua-spacesd, cua-sandbox and the Python and npm packages; the table in
 path, tag and publishing workflow. Their pull request titles decide the
 release; see [`CONTRIBUTING.md`](../../.github/CONTRIBUTING.md#agent-assisted-contributions).
 
-The Docker images are still released through the
-[Legacy packages: Bump Version](https://github.com/trycua/cua/actions/workflows/release-bump-version.yml)
-workflow. Its `service` input is the current target list. Each image's
-`.bumpversion.cfg` owns its version and tag format, and tag-triggered CD
-workflows publish.
+The Lumier and QEMU Docker images (`libs/lumier`, `libs/qemu-docker`) are no
+longer released: no workflow bumps or publishes them.
 
 The root `Makefile` prints the Release Please versions (`make show-versions`).
 It does not publish releases.

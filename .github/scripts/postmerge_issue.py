@@ -14,7 +14,7 @@ Only runs on the default branch from a push or a manual dispatch count; a pull
 request or feature-branch run says nothing about main. Standard library only,
 talks to GitHub through the gh CLI.
 
-    postmerge_issue.py --workflow "CI: Cua Spaces" --conclusion failure --event push \
+    postmerge_issue.py --workflow "CI: Cua Spaces for macOS (SwiftUI)" --conclusion failure --event push \
         --branch main --default-branch main --sha <sha> --run-url <url> --repo trycua/cua
 """
 

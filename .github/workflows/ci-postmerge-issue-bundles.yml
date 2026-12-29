@@ -1,8 +1,7 @@
 name: "Alerts: post-merge bundles and XCUITest issue"
 
-# The heavy installer bundles (Tauri NSIS, MSI, DMG, deb, AppImage) and the SwiftUI app
-# bundle with its XCUITests run after merge (a push to main), and on a pull request only
-# when it changes a packaging path. A red run on main is already merged, so it is fixed
+# The SwiftUI app bundle with its XCUITests runs after merge (a push to main), and on a
+# pull request only when it changes a packaging path. A red run on main is already merged, so it is fixed
 # forward. The alert goes out through workflow-failure-alerts.yml; this opens or updates ONE
 # issue per workflow (label ci-postmerge) and closes it on the next green run.
 # Script: .github/scripts/postmerge_issue.py. It reads only the finished run's metadata and
@@ -11,7 +10,6 @@ name: "Alerts: post-merge bundles and XCUITest issue"
 on:
   workflow_run:
     workflows:
-      - "CI: Cua Spaces"
       - "CI: Cua Spaces for macOS (SwiftUI)"
     types: [completed]
 

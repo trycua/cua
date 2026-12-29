@@ -7,6 +7,7 @@
 use super::{held, Aimed, Committed, Sent, Written};
 use crate::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
+    desktop_state::Dispatch,
     os::{notes, wait_for_effect, DeliveryOutcome, Effect, Os, Refusal, RefusalCode, Signal},
     typed_text::{probe_and_burst, values_agree, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT},
 };
@@ -60,6 +61,10 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
             return;
         }
         if sent.record.effect != ActionEffect::SuspectedNoop {
+            return;
+        }
+        // The caller may have cancelled during the watch.
+        if Dispatch::current().stopped().is_some() {
             return;
         }
         // Without a second write, `sent` says already that the value is gone.

@@ -78,6 +78,11 @@ struct TextField {
     grabs_focus: bool,
     focused: bool,
     reads: usize,
+    /// Tells the test that the app put its text back, and waits for its answer.
+    on_reload: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 
 impl TextField {
@@ -90,6 +95,10 @@ impl TextField {
         if self.focused && !self.reloads.is_empty() {
             if self.reload_after == 0 {
                 self.text = self.reloads.remove(0).to_owned();
+                if let Some((reloaded, go_on)) = self.on_reload.take() {
+                    reloaded.send(()).unwrap();
+                    go_on.recv().unwrap();
+                }
             } else {
                 self.reload_after -= 1;
             }
@@ -972,6 +981,38 @@ async fn a_failed_second_write_leaves_nothing_confirmed() {
     assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
     assert!(sent.record.evidence.is_empty());
     assert_eq!(sent.notes[0], notes::reads_back("C:\\old"));
+}
+
+#[tokio::test]
+async fn a_cancelled_request_never_writes_the_value_again() {
+    let (reloaded, seen) = tokio::sync::oneshot::channel();
+    let (go_on, wait) = std::sync::mpsc::channel();
+    let desk = os(Acts {
+        a11y: true,
+        focus_written: true,
+        field: Mutex::new(TextField {
+            reloads: vec!["C:\\old"],
+            reload_after: 1,
+            on_reload: Some((reloaded, wait)),
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let set = desk.set_value(input("C:\\new".to_owned(), FRONT));
+    let mut request = Box::pin(crate::desktop_state::request(set));
+    tokio::select! {
+        _ = &mut request => panic!("the app put its text back too late"),
+        seen = seen => seen.unwrap(),
+    }
+    drop(request);
+    go_on.send(()).unwrap();
+    let mut done = Vec::new();
+    while !done.contains(&"give back".to_owned()) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        done.extend(steps(&desk));
+    }
+    assert!(!done[3..].contains(&"a11y".to_owned()), "{done:?}");
+    assert_eq!(desk.0.acts.field.lock().unwrap().text, "C:\\old");
 }
 
 #[tokio::test]

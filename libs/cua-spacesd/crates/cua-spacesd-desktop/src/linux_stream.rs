@@ -335,15 +335,15 @@ impl Grabber {
             }
         };
         let changed = (width, height) != (self.width, self.height);
+        if changed {
+            self.release_pixmap();
+        }
         if changed || self.pixmap.is_none() {
             self.width = width;
             self.height = height;
             self.depth = depth;
             if let StreamSource::Window(window) = self.source {
                 if self.composite && self.mapped {
-                    if let Some(old) = self.pixmap.take() {
-                        let _ = self.conn.free_pixmap(old);
-                    }
                     let pixmap = self.conn.generate_id().map_err(capture_error)?;
                     if self
                         .conn
@@ -363,6 +363,15 @@ impl Grabber {
             }
         }
         Ok(changed)
+    }
+
+    /// Forget the named Composite pixmap, so the next refresh names the
+    /// current one. The server keeps a named pixmap (a full window image)
+    /// until it is freed.
+    fn release_pixmap(&mut self) {
+        if let Some(pixmap) = self.pixmap.take() {
+            let _ = self.conn.free_pixmap(pixmap);
+        }
     }
 
     fn ensure_shm(&mut self, bytes: usize) -> bool {
@@ -471,9 +480,7 @@ impl Drop for Grabber {
         if let Some(shm) = self.shm.take() {
             let _ = self.conn.shm_detach(shm.segment);
         }
-        if let Some(pixmap) = self.pixmap.take() {
-            let _ = self.conn.free_pixmap(pixmap);
-        }
+        self.release_pixmap();
         if let Some(damage) = self.damage.take() {
             let _ = self.conn.damage_destroy(damage);
         }
@@ -502,8 +509,16 @@ fn drain_events(grabber: &mut Grabber) -> Vec<Observed> {
     let mut observed = Vec::new();
     // Bounded per tick so an event storm cannot starve the capture loop.
     for _ in 0..4096 {
-        let Ok(Some(event)) = grabber.conn.poll_for_event() else {
-            break;
+        let event = match grabber.conn.poll_for_event() {
+            Ok(Some(event)) => event,
+            Ok(None) => break,
+            // The connection is dead (the X server went away), so nothing
+            // will ever change again.
+            Err(error) => {
+                tracing::warn!(target: "cua_spacesd_client::linux_stream", %error, "the X connection ended");
+                observed.push(Observed::Closed);
+                break;
+            }
         };
         match (event, grabber.source) {
             (Event::DamageNotify(_), _) => observed.push(Observed::Damaged),
@@ -570,6 +585,9 @@ fn capture_loop(
     let mut suspended = false;
     let mut last_geometry_check = Instant::now();
     let mut last_frame = Instant::now() - Duration::from_secs(1);
+    // Consecutive failed grabs: each is retried, since a static display
+    // reports no damage that would ask for another.
+    let mut failed_grabs = 0u32;
     let damage_driven = grabber.damage.is_some();
     // Without XDamage fall back to a slow poll so the stream still updates.
     let poll_without_damage = Duration::from_millis(250);
@@ -594,7 +612,7 @@ fn capture_loop(
                 }
                 Observed::Mapped => {
                     grabber.mapped = true;
-                    grabber.pixmap = None;
+                    grabber.release_pixmap();
                     dirty = true;
                 }
                 Observed::Closed => {
@@ -607,8 +625,9 @@ fn capture_loop(
         if !damage_driven && last_frame.elapsed() >= poll_without_damage {
             dirty = true;
         }
-        // Display resolution changes (xrandr) are polled once a second.
-        if last_geometry_check.elapsed() >= Duration::from_secs(1) || dirty {
+        let due = last_frame.elapsed() >= grab_delay(interval, failed_grabs);
+        // The geometry is read before every grab, and once a second.
+        if last_geometry_check.elapsed() >= Duration::from_secs(1) || (dirty && due) {
             last_geometry_check = Instant::now();
             match grabber.refresh_geometry() {
                 Ok(true) => dirty = true,
@@ -631,12 +650,8 @@ fn capture_loop(
             // Raw frames are independent: resend the current image.
             dirty = true;
         }
-        let due = last_frame.elapsed() >= interval;
         if let Some(requested) = grabber.repaint_requested {
-            let waited = requested.elapsed();
-            let repainted =
-                damaged_since(requested, &mut dirty_at) && waited >= Duration::from_millis(50);
-            if waited < Duration::from_millis(300) && !repainted {
+            if !repaint_settled(requested, dirty_at) {
                 std::thread::sleep(Duration::from_millis(4));
                 continue;
             }
@@ -648,6 +663,7 @@ fn capture_loop(
             last_frame = Instant::now();
             match grabber.grab() {
                 Ok(bgra) => {
+                    failed_grabs = 0;
                     if suspended {
                         suspended = false;
                         sink.on_event(CaptureEvent::Resumed);
@@ -669,7 +685,9 @@ fn capture_loop(
                         suspended = true;
                         sink.on_event(CaptureEvent::Suspended("capture_failed".into()));
                     }
-                    grabber.pixmap = None;
+                    grabber.release_pixmap();
+                    failed_grabs = failed_grabs.saturating_add(1);
+                    dirty = true;
                 }
             }
         } else {
@@ -678,8 +696,22 @@ fn capture_loop(
     }
 }
 
-fn damaged_since(since: Instant, dirty_at: &mut Option<Instant>) -> bool {
-    dirty_at.is_some_and(|at| at > since)
+/// How long after a grab the next one may start: the frame interval, or
+/// longer after failures (0.1 s doubling to 1.6 s).
+fn grab_delay(interval: Duration, failed_grabs: u32) -> Duration {
+    match failed_grabs {
+        0 => interval,
+        failures => interval.max(Duration::from_millis(100 << (failures - 1).min(4))),
+    }
+}
+
+/// Whether a window asked at `requested` to repaint its new pixmap can be
+/// grabbed: it was damaged since (`damaged_at`) and had 50 ms to finish, or it
+/// has not reacted for 300 ms.
+fn repaint_settled(requested: Instant, damaged_at: Option<Instant>) -> bool {
+    let waited = requested.elapsed();
+    waited >= Duration::from_millis(300)
+        || (waited >= Duration::from_millis(50) && damaged_at.is_some_and(|at| at > requested))
 }
 
 fn publish(
@@ -754,13 +786,190 @@ fn publish(
 /// display region or a window (Composite-backed when available).
 pub(crate) fn grab_once(source: StreamSource) -> Result<(Vec<u8>, u32, u32), ProviderError> {
     let mut grabber = Grabber::new(source)?;
-    let bgra = grabber.grab()?;
+    let bgra = grab_settled(&mut grabber)?;
     Ok((bgra, grabber.width, grabber.height))
+}
+
+/// Grab once the window has painted the pixmap it was just given: until then
+/// the pixmap holds what the screen showed there, other windows included.
+fn grab_settled(grabber: &mut Grabber) -> Result<Vec<u8>, ProviderError> {
+    if let Some(requested) = grabber.repaint_requested.take() {
+        let mut damaged_at = None;
+        while !repaint_settled(requested, damaged_at) {
+            for event in drain_events(grabber) {
+                match event {
+                    Observed::Damaged => damaged_at = Some(Instant::now()),
+                    Observed::Closed => {
+                        return Err(ProviderError::new(
+                            ProviderErrorCode::TargetUnavailable,
+                            "window is gone",
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    grabber.grab()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linux_x11::fake_server::{
+        self, Requests, Script, CLEAR_AREA, CLIENT, FREE_PIXMAP, GET_IMAGE, NAME_WINDOW_PIXMAP,
+        ROOT,
+    };
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<CaptureEvent>>);
+
+    impl CaptureSink for Events {
+        fn on_event(&self, event: CaptureEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    impl Events {
+        fn count(&self, pred: impl Fn(&CaptureEvent) -> bool) -> usize {
+            self.0.lock().unwrap().iter().filter(|e| pred(e)).count()
+        }
+    }
+
+    /// A Composite-backed 2x2 window on a scripted X server without XDamage
+    /// events: nothing but the capture itself asks for a grab.
+    fn grabber(script: Script) -> (Grabber, Requests) {
+        let (conn, requests) = fake_server::connect(script);
+        let mut grabber = Grabber {
+            conn,
+            root: ROOT,
+            source: StreamSource::Window(CLIENT),
+            damage: Some(1),
+            composite: true,
+            pixmap: None,
+            shm: None,
+            shm_supported: false,
+            width: 0,
+            height: 0,
+            depth: 24,
+            title: String::new(),
+            mapped: true,
+            repaint_requested: None,
+        };
+        grabber.refresh_geometry().unwrap();
+        (grabber, requests)
+    }
+
+    /// Run the capture loop until `done` holds or it ends, for at most 4 s.
+    /// Returns whether it ended by itself.
+    fn capture(grabber: &mut Grabber, events: &Arc<Events>, done: impl Fn() -> bool) -> bool {
+        let control = Control {
+            stop: AtomicBool::new(false),
+            keyframe: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            max_fps: AtomicU16::new(30),
+            bitrate_kbps: AtomicU32::new(0),
+            frames: AtomicU64::new(0),
+        };
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| capture_loop(grabber, &control, None, events.clone(), 0));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !done() && !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let ended = worker.is_finished();
+            control.stop.store(true, Ordering::Release);
+            worker.join().unwrap();
+            ended
+        })
+    }
+
+    const DISPLAY: StreamSource = StreamSource::Display {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 2,
+    };
+
+    /// A failed grab of a static display is tried again, though no damage
+    /// asks for it.
+    #[test]
+    fn a_failed_display_grab_is_retried() {
+        let (mut grabber, _) = grabber(Script {
+            failed_images: 2,
+            ..Script::default()
+        });
+        grabber.release_pixmap();
+        grabber.repaint_requested = None;
+        grabber.source = DISPLAY;
+        let events = Arc::new(Events::default());
+        let frames = |e: &CaptureEvent| matches!(e, CaptureEvent::Frame(_));
+        capture(&mut grabber, &events, || events.count(frames) > 0);
+        assert_eq!(events.count(frames), 1);
+        assert_eq!(events.count(|e| matches!(e, CaptureEvent::Suspended(_))), 1);
+        assert_eq!(events.count(|e| matches!(e, CaptureEvent::Resumed)), 1);
+    }
+
+    /// Each pixmap named while grabs of a window fail is freed.
+    #[test]
+    fn failed_window_grabs_leak_no_pixmap() {
+        let (mut grabber, requests) = grabber(Script {
+            failed_images: 2,
+            ..Script::default()
+        });
+        let events = Arc::new(Events::default());
+        let frames = |e: &CaptureEvent| matches!(e, CaptureEvent::Frame(_));
+        capture(&mut grabber, &events, || events.count(frames) > 0);
+        assert_eq!(events.count(frames), 1);
+        drop(grabber);
+        let requests = requests.lock().unwrap();
+        let named = |r: &&fake_server::Request| (r.opcode, r.minor) == NAME_WINDOW_PIXMAP;
+        let freed = |r: &&fake_server::Request| r.opcode == FREE_PIXMAP;
+        assert_eq!(requests.iter().filter(named).count(), 3);
+        assert_eq!(requests.iter().filter(freed).count(), 3);
+    }
+
+    /// When the X server goes away the stream ends; it does not stay on its
+    /// last picture.
+    #[test]
+    fn a_dead_x_connection_ends_the_stream() {
+        let (mut grabber, _) = grabber(Script::default());
+        // Another connection, to a server that is already gone.
+        grabber.conn = fake_server::connect(Script {
+            requests: 0,
+            ..Script::default()
+        })
+        .0;
+        grabber.source = DISPLAY;
+        grabber.pixmap = None;
+        let events = Arc::new(Events::default());
+        assert!(capture(&mut grabber, &events, || false), "still running");
+        assert_eq!(events.count(|e| matches!(e, CaptureEvent::Closed)), 1);
+    }
+
+    /// A one-shot grab waits for the window to paint its new pixmap, as the
+    /// stream does.
+    #[test]
+    fn a_one_shot_grab_waits_for_the_repaint() {
+        let (mut grabber, requests) = grabber(Script::default());
+        grab_settled(&mut grabber).unwrap();
+        let requests = requests.lock().unwrap();
+        let at = |opcode| requests.iter().find(|r| r.opcode == opcode).unwrap().at;
+        let waited = at(GET_IMAGE).duration_since(at(CLEAR_AREA));
+        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+    }
+
+    #[test]
+    fn a_repaint_settles_on_damage_or_a_timeout() {
+        let ago = |ms| Instant::now() - Duration::from_millis(ms);
+        assert!(!repaint_settled(ago(10), Some(Instant::now())));
+        assert!(repaint_settled(ago(60), Some(Instant::now())));
+        // Damage from before the request is not the repaint.
+        assert!(!repaint_settled(ago(60), Some(ago(70))));
+        assert!(!repaint_settled(ago(60), None));
+        assert!(repaint_settled(ago(300), None));
+    }
 
     /// Run under `scripts/ci/linux/with-rootless-xwayland.sh`.
     #[test]

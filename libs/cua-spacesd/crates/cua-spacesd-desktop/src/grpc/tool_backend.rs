@@ -222,16 +222,23 @@ fn number(value: &Value, key: &str) -> f64 {
 }
 
 /// BGRA sink that keeps the first frame.
-struct FirstFrame(Mutex<Option<mpsc::SyncSender<OwnedFrame>>>);
+struct FirstFrame(Mutex<Option<mpsc::SyncSender<Result<OwnedFrame, ProviderError>>>>);
 
 impl CaptureSink for FirstFrame {
     fn on_event(&self, event: CaptureEvent) {
-        if let CaptureEvent::Frame(frame) = event {
-            if frame.format == PixelFormat::Bgra8 {
-                if let Some(sender) = self.0.lock().unwrap().take() {
-                    let _ = sender.try_send(frame);
-                }
+        let answer = match event {
+            CaptureEvent::Frame(frame) if frame.format == PixelFormat::Bgra8 => Ok(frame),
+            // The compositor is not drawing the window, so no frame is coming.
+            CaptureEvent::Suspended(reason) if reason == "window_unavailable" => {
+                Err(ProviderError::new(
+                    ProviderErrorCode::TargetUnavailable,
+                    "the window is not on screen (it may be on another workspace)",
+                ))
             }
+            _ => return,
+        };
+        if let Some(sender) = self.0.lock().unwrap().take() {
+            let _ = sender.try_send(answer);
         }
     }
 }
@@ -423,7 +430,7 @@ impl ToolBackend {
         lease.stop();
         frame.map_err(|_| {
             ProviderError::new(ProviderErrorCode::DeliveryFailed, "no frame within 15 s")
-        })
+        })?
     }
 }
 
@@ -1236,6 +1243,19 @@ mod registry_tools_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A screenshot of a window that is not drawn fails at once, not after
+    /// waiting for a frame that never comes. Other suspensions may pass.
+    #[test]
+    fn a_grab_of_a_window_that_is_not_drawn_fails_at_once() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let sink = FirstFrame(Mutex::new(Some(sender)));
+        sink.on_event(CaptureEvent::Suspended("capture_failed".into()));
+        assert!(receiver.try_recv().is_err());
+        sink.on_event(CaptureEvent::Suspended("window_unavailable".into()));
+        let error = receiver.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ProviderErrorCode::TargetUnavailable);
+    }
 
     /// Records tool calls and answers from canned results.
     #[derive(Default)]

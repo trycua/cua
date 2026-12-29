@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use cua_driver_core::cursor_shape::{ResizeAxis, SystemCursorShape};
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2_app_kit::NSCursor;
 use objc2_foundation::NSData;
 
@@ -92,90 +92,114 @@ fn fingerprint(cursor: &NSCursor) -> Option<Fingerprint> {
     ))
 }
 
-/// The standard-cursor fingerprint table, built once on first use.
+/// The standard-cursor fingerprint table, built once AppKit supplies the
+/// cursors; `None` until then. A table read too early is not kept: it is empty,
+/// and would leave every later cursor unknown.
 ///
 /// Built from AppKit's own accessors rather than from hardcoded bytes, so it
 /// tracks whatever the running OS version actually draws (cursor artwork has
 /// changed across releases) and across accessibility cursor-size settings, as
 /// long as the size does not change mid-process.
-fn standard_table() -> &'static HashMap<Fingerprint, SystemCursorShape> {
-    static TABLE: OnceLock<HashMap<Fingerprint, SystemCursorShape>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = HashMap::new();
-        // Each entry: an AppKit accessor and the neutral shape it means.
-        // `resizeUpDown`/`resizeLeftRight` are the portable resize cursors;
-        // the diagonal ones are not public API on macOS, so a window-corner
-        // resize falls through to `Custom` and still renders correctly.
-        // Nothing to fingerprint until AppKit is up. Leaving the table
-        // empty here is what makes `current_shape` report Unknown rather than
-        // mislabelling every cursor as Custom.
-        if !appkit_cursors_available() {
-            return table;
+fn standard_table() -> Option<&'static CursorTable> {
+    static TABLE: OnceLock<CursorTable> = OnceLock::new();
+    table_once_ready(&TABLE, build_standard_table)
+}
+
+type CursorTable = HashMap<Fingerprint, SystemCursorShape>;
+
+fn table_once_ready(
+    kept: &OnceLock<CursorTable>,
+    build: impl FnOnce() -> CursorTable,
+) -> Option<&CursorTable> {
+    if kept.get().is_none() {
+        let table = build();
+        if table.is_empty() {
+            return None;
         }
-        let entries: Vec<(Option<Retained<NSCursor>>, SystemCursorShape)> = vec![
-            (standard_cursor!(arrowCursor), SystemCursorShape::Default),
-            (standard_cursor!(IBeamCursor), SystemCursorShape::Text),
-            (
-                standard_cursor!(IBeamCursorForVerticalLayout),
-                SystemCursorShape::VerticalText,
-            ),
-            (
-                standard_cursor!(pointingHandCursor),
-                SystemCursorShape::Pointer,
-            ),
-            (standard_cursor!(openHandCursor), SystemCursorShape::Grab),
-            (
-                standard_cursor!(closedHandCursor),
-                SystemCursorShape::Grabbing,
-            ),
-            (
-                standard_cursor!(crosshairCursor),
-                SystemCursorShape::Crosshair,
-            ),
-            (
-                standard_cursor!(operationNotAllowedCursor),
-                SystemCursorShape::NotAllowed,
-            ),
-            (
-                standard_cursor!(resizeUpDownCursor),
-                SystemCursorShape::Resize(ResizeAxis::NorthSouth),
-            ),
-            (
-                standard_cursor!(resizeLeftRightCursor),
-                SystemCursorShape::Resize(ResizeAxis::EastWest),
-            ),
-            (
-                standard_cursor!(resizeUpCursor),
-                SystemCursorShape::Resize(ResizeAxis::NorthSouth),
-            ),
-            (
-                standard_cursor!(resizeDownCursor),
-                SystemCursorShape::Resize(ResizeAxis::NorthSouth),
-            ),
-            (
-                standard_cursor!(resizeLeftCursor),
-                SystemCursorShape::Resize(ResizeAxis::EastWest),
-            ),
-            (
-                standard_cursor!(resizeRightCursor),
-                SystemCursorShape::Resize(ResizeAxis::EastWest),
-            ),
-        ];
-        for (cursor, shape) in entries {
-            let Some(cursor) = cursor else { continue };
-            if let Some(print) = fingerprint(&cursor) {
-                // First writer wins: `resizeUpCursor` and `resizeDownCursor`
-                // can share artwork with `resizeUpDownCursor`, and they all
-                // mean the same neutral shape anyway.
-                table.entry(print).or_insert(shape);
-            }
+        let _ = kept.set(table);
+    }
+    kept.get()
+}
+
+fn build_standard_table() -> CursorTable {
+    let mut table = HashMap::new();
+    // Each entry: an AppKit accessor and the neutral shape it means.
+    // `resizeUpDown`/`resizeLeftRight` are the portable resize cursors;
+    // the diagonal ones are not public API on macOS, so a window-corner
+    // resize falls through to `Custom` and still renders correctly.
+    // Nothing to fingerprint until AppKit is up.
+    if !appkit_cursors_available() {
+        return table;
+    }
+    let entries: Vec<(Option<Retained<NSCursor>>, SystemCursorShape)> = vec![
+        (standard_cursor!(arrowCursor), SystemCursorShape::Default),
+        (standard_cursor!(IBeamCursor), SystemCursorShape::Text),
+        (
+            standard_cursor!(IBeamCursorForVerticalLayout),
+            SystemCursorShape::VerticalText,
+        ),
+        (
+            standard_cursor!(pointingHandCursor),
+            SystemCursorShape::Pointer,
+        ),
+        (standard_cursor!(openHandCursor), SystemCursorShape::Grab),
+        (
+            standard_cursor!(closedHandCursor),
+            SystemCursorShape::Grabbing,
+        ),
+        (
+            standard_cursor!(crosshairCursor),
+            SystemCursorShape::Crosshair,
+        ),
+        (
+            standard_cursor!(operationNotAllowedCursor),
+            SystemCursorShape::NotAllowed,
+        ),
+        (
+            standard_cursor!(resizeUpDownCursor),
+            SystemCursorShape::Resize(ResizeAxis::NorthSouth),
+        ),
+        (
+            standard_cursor!(resizeLeftRightCursor),
+            SystemCursorShape::Resize(ResizeAxis::EastWest),
+        ),
+        (
+            standard_cursor!(resizeUpCursor),
+            SystemCursorShape::Resize(ResizeAxis::NorthSouth),
+        ),
+        (
+            standard_cursor!(resizeDownCursor),
+            SystemCursorShape::Resize(ResizeAxis::NorthSouth),
+        ),
+        (
+            standard_cursor!(resizeLeftCursor),
+            SystemCursorShape::Resize(ResizeAxis::EastWest),
+        ),
+        (
+            standard_cursor!(resizeRightCursor),
+            SystemCursorShape::Resize(ResizeAxis::EastWest),
+        ),
+    ];
+    for (cursor, shape) in entries {
+        let Some(cursor) = cursor else { continue };
+        if let Some(print) = fingerprint(&cursor) {
+            // First writer wins: `resizeUpCursor` and `resizeDownCursor`
+            // can share artwork with `resizeUpDownCursor`, and they all
+            // mean the same neutral shape anyway.
+            table.entry(print).or_insert(shape);
         }
-        table
-    })
+    }
+    table
 }
 
 /// Read the shape the Window Server is currently drawing.
 pub fn current_shape() -> SystemCursorShape {
+    // Called from plain threads, which have no pool: without one, every read
+    // leaks the image data AppKit autoreleases.
+    autoreleasepool(|_| read_shape())
+}
+
+fn read_shape() -> SystemCursorShape {
     let Some(cursor) = (unsafe { NSCursor::currentSystemCursor() }) else {
         // No Window Server session, or AppKit declined to describe the
         // cursor. "I cannot tell" -- not "it is an arrow".
@@ -184,13 +208,13 @@ pub fn current_shape() -> SystemCursorShape {
     let Some(print) = fingerprint(&cursor) else {
         return SystemCursorShape::Unknown;
     };
-    if standard_table().is_empty() {
-        // AppKit came up after the table was first built, or fingerprinting
-        // failed wholesale. Reporting Custom for every cursor here would look
-        // like it worked while being useless, so say Unknown.
+    let Some(table) = standard_table() else {
+        // AppKit is not up yet, or fingerprinting failed wholesale. Reporting
+        // Custom for every cursor here would look like it worked while being
+        // useless, so say Unknown.
         return SystemCursorShape::Unknown;
-    }
-    if let Some(shape) = standard_table().get(&print) {
+    };
+    if let Some(shape) = table.get(&print) {
         return shape.clone();
     }
     // An application-specific cursor. Ship its pixels so the viewer can draw
@@ -204,12 +228,15 @@ pub fn current_shape() -> SystemCursorShape {
 fn custom_shape(cursor: &NSCursor) -> Option<SystemCursorShape> {
     unsafe {
         let image = cursor.image();
-        let tiff: Retained<NSData> = objc2::msg_send_id![&*image, TIFFRepresentation];
+        // Either is nil for an image AppKit cannot render as a bitmap.
+        let tiff: Option<Retained<NSData>> = objc2::msg_send_id![&*image, TIFFRepresentation];
+        let tiff = tiff?;
         // NSBitmapImageRep -> PNG. NSBitmapImageFileTypePNG = 4.
-        let rep: Retained<objc2::runtime::AnyObject> = objc2::msg_send_id![
+        let rep: Option<Retained<objc2::runtime::AnyObject>> = objc2::msg_send_id![
             objc2::class!(NSBitmapImageRep),
             imageRepWithData: &*tiff
         ];
+        let rep = rep?;
         let empty: Retained<objc2_foundation::NSDictionary> =
             objc2::msg_send_id![objc2::class!(NSDictionary), dictionary];
         let png: Option<Retained<NSData>> = objc2::msg_send_id![
@@ -265,7 +292,18 @@ mod tests {
             return;
         }
         assert_eq!(current_shape(), SystemCursorShape::Unknown);
-        assert!(standard_table().is_empty());
+        assert!(standard_table().is_none());
+    }
+
+    /// A probe that runs before AppKit is up must not decide for good that no
+    /// cursor can be recognised.
+    #[test]
+    fn an_empty_cursor_table_is_built_again() {
+        let kept = OnceLock::new();
+        let full = || CursorTable::from([((0, 0, 1), SystemCursorShape::Default)]);
+        assert!(table_once_ready(&kept, CursorTable::new).is_none());
+        assert_eq!(table_once_ready(&kept, full), Some(&full()));
+        assert_eq!(table_once_ready(&kept, || unreachable!()), Some(&full()));
     }
 
     /// The fingerprint must discriminate. Runs only where AppKit answers; it
@@ -289,11 +327,11 @@ mod tests {
              collapse to one value"
         );
         assert_eq!(
-            standard_table().get(&arrow_print),
+            standard_table().unwrap().get(&arrow_print),
             Some(&SystemCursorShape::Default)
         );
         assert_eq!(
-            standard_table().get(&ibeam_print),
+            standard_table().unwrap().get(&ibeam_print),
             Some(&SystemCursorShape::Text)
         );
     }

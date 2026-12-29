@@ -614,7 +614,6 @@ async fn register(
             .and_then(|g| g.device().map(str::to_owned)),
     };
     let is_new = existing.is_none();
-    let old_allow = existing.map(|r| r.allow).unwrap_or_default();
     // A brand-new machine still needs only the account token (hosting never
     // enrolls the host as a client), but one that arrives with neither an
     // enrolled device's signature (the device session already verified
@@ -657,6 +656,24 @@ async fn register(
     if !crate::valid_machine_id(&body.id) {
         return directory_error(DirectoryError::Invalid("invalid machine id".into()));
     }
+    // Team-only sharing (hosted relay): the people a registration shares with
+    // are checked like the ones a `PATCH` adds.
+    #[cfg(feature = "hosted")]
+    if let Err(r) = crate::team_sharing::check_added_shares(
+        &relay,
+        &body.id,
+        &who.account,
+        existing.as_ref().filter(|r| r.owner.id == who.account),
+        &crate::directory::MachinePatch {
+            allow: body.allow.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        return r;
+    }
+    let old_allow = existing.map(|r| r.allow).unwrap_or_default();
     // Single use: of two registrations racing on one code only one spends it.
     if let Some(p) = &pairing {
         // Re-check after body extraction: the minting device may have been
@@ -1035,7 +1052,15 @@ async fn patch_one(
     }
     // Team-only sharing (hosted relay).
     #[cfg(feature = "hosted")]
-    if let Err(r) = crate::team_sharing::check_added_shares(&relay, &id, &before, &patch).await {
+    if let Err(r) = crate::team_sharing::check_added_shares(
+        &relay,
+        &id,
+        &before.owner.id,
+        Some(&before),
+        &patch,
+    )
+    .await
+    {
         return r;
     }
     let actor = caller.actor();

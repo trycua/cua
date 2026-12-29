@@ -13,6 +13,7 @@ use std::time::Duration;
 use axum::routing::{any, get};
 use axum::Router;
 use cua_driver_core::server::ToolProvider;
+use cua_proto::env::v1::ShutdownMode;
 use cua_spacesd_teleport::Receiver;
 use http::header::HeaderName;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -77,7 +78,12 @@ pub struct ServerBuilder {
     tools: Option<Arc<dyn ToolProvider>>,
     teleport_receiver: Option<Arc<Receiver>>,
     diagnoser: Option<Arc<dyn Diagnoser>>,
+    power: PowerCommand,
 }
+
+/// Powers the guest off or reboots it.
+pub type PowerCommand =
+    Box<dyn Fn(ShutdownMode) -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
 impl ServerBuilder {
     /// Starts a builder.
@@ -88,7 +94,14 @@ impl ServerBuilder {
             tools: None,
             teleport_receiver: None,
             diagnoser: None,
+            power: Box::new(|mode| Box::pin(crate::services::system::run_power_command(mode))),
         }
+    }
+
+    /// Replaces the command that powers the guest off or reboots it.
+    pub fn power_command(mut self, power: PowerCommand) -> Self {
+        self.power = power;
+        self
     }
 
     /// Adds an extension provider (desktop services).
@@ -479,6 +492,7 @@ impl ServerBuilder {
             app,
             manifest,
             volume: volume_state,
+            power: self.power,
         }
     }
 }
@@ -526,6 +540,7 @@ pub struct Server {
     app: Router,
     manifest: RouteManifest,
     volume: VolumeShared,
+    power: PowerCommand,
 }
 
 impl Server {
@@ -545,7 +560,10 @@ impl Server {
     }
 
     /// Serves on `listener` until the context's shutdown token is cancelled,
-    /// then drains in-flight connections for the configured grace period.
+    /// then drains in-flight connections for the configured grace period. A
+    /// requested guest power-off or reboot ([`ServerContext::guest_power`])
+    /// happens after that, before this returns: the caller exits the process
+    /// next, which would end anything still running in the background.
     pub async fn serve(self, listener: TcpListener) -> std::io::Result<()> {
         if let Ok(addr) = listener.local_addr() {
             self.ctx.set_local_addr(addr);
@@ -642,7 +660,10 @@ impl Server {
         }
         tracing::info!("shutting down: draining connections");
         drop(listener);
-        if tokio::time::timeout(grace, graceful.shutdown())
+        let power = self.ctx.guest_power();
+        let grace = power.map_or(grace, |power| power.grace);
+        let deadline = tokio::time::Instant::now() + grace;
+        if tokio::time::timeout_at(deadline, graceful.shutdown())
             .await
             .is_err()
         {
@@ -651,6 +672,15 @@ impl Server {
         // Unmount the volume before the process exits: a daemon that leaves
         // its NFS mount behind leaves a dead mount that hangs `ls`.
         self.volume.finish().await;
+        if let Some(power) = power {
+            let managed = self.ctx.managed_processes();
+            while managed.load(std::sync::atomic::Ordering::SeqCst) > 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            (self.power)(power.mode).await;
+        }
         Ok(())
     }
 }

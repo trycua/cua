@@ -1311,15 +1311,17 @@ async fn splice_tcp(socket: WebSocket, target: tokio::net::TcpStream, forward: A
     let up = {
         let forward = forward.clone();
         async move {
+            let mut target_reads = true;
             while let Some(Ok(message)) = ws_rx.next().await {
                 match message {
+                    // The target reads no more but may still be sending: only
+                    // the client leaving, or the target hanging up, ends this.
+                    Message::Binary(_) if !target_reads => {}
                     Message::Binary(data) => {
                         forward
                             .bytes_in
                             .fetch_add(data.len() as u64, Ordering::Relaxed);
-                        if tcp_tx.write_all(&data).await.is_err() {
-                            break;
-                        }
+                        target_reads = tcp_tx.write_all(&data).await.is_ok();
                     }
                     Message::Close(_) => break,
                     _ => {}
@@ -1350,14 +1352,30 @@ async fn splice_tcp(socket: WebSocket, target: tokio::net::TcpStream, forward: A
             let _ = ws_tx.send(Message::Close(None)).await;
         }
     };
-    // Half-close aware: finish when the guest side is done sending, or when
-    // the forward is revoked.
+    let spliced = async {
+        tokio::pin!(up);
+        tokio::pin!(down);
+        tokio::select! {
+            // The target is done and the client has been told: what it had
+            // already sent still goes through, up to its own close.
+            _ = &mut down => up.await,
+            // The client left and takes nothing more. A target that never
+            // hangs up must not hold the connection, and with it the forward,
+            // forever.
+            _ = &mut up => {
+                let _ = tokio::time::timeout(TARGET_LINGER, down).await;
+            }
+        }
+    };
     tokio::select! {
-        _ = async { tokio::join!(up, down) } => {}
+        _ = spliced => {}
         _ = closed.cancelled() => {}
     }
     forward.active.fetch_sub(1, Ordering::SeqCst);
 }
+
+/// How long a forward's target gets to finish once its client is gone.
+const TARGET_LINGER: Duration = Duration::from_secs(10);
 
 /// Serves `socket` as `hub`'s peer until it closes or `stop`. A stop ends
 /// the peer's messages rather than the hub's loop, so the hub also closes
@@ -1521,6 +1539,104 @@ mod tests {
                 ..Default::default()
             });
         request
+    }
+
+    /// A connected client of a forward to a guest server that does `serve`.
+    async fn spliced<F, Fut>(
+        serve: F,
+    ) -> (
+        Arc<Forward>,
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio::task::JoinHandle<Fut::Output>,
+    )
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future + Send + 'static,
+        Fut::Output: Send + 'static,
+    {
+        let guest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = guest.local_addr().unwrap().port();
+        let served = tokio::spawn(async move { serve(guest.accept().await.unwrap().0).await });
+        let forward = Arc::new(Forward {
+            id: "f".into(),
+            host: "127.0.0.1".into(),
+            port,
+            expires_at: SystemTime::now(),
+            active: AtomicU32::new(0),
+            bytes_in: AtomicU64::new(0),
+            bytes_out: AtomicU64::new(0),
+            closed: CancellationToken::new(),
+        });
+        let state = forward.clone();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |upgrade: WebSocketUpgrade| async move {
+                let target = tokio::net::TcpStream::connect((state.host.as_str(), state.port))
+                    .await
+                    .unwrap();
+                upgrade.on_upgrade(move |socket| splice_tcp(socket, target, state))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        (forward, ws, served)
+    }
+
+    async fn becomes_idle(forward: &Forward, within: Duration) {
+        tokio::time::timeout(within, async {
+            while forward.active.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the connection ended with its client");
+    }
+
+    /// A guest server that keeps its end open after the client left (a
+    /// database, a chat server) must not keep the forward in use: it would
+    /// never be collected.
+    #[tokio::test]
+    async fn a_quiet_target_does_not_outlive_its_client() {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let (forward, mut ws, served) = spliced(|target| async move {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            drop(target);
+        })
+        .await;
+        ws.send(Ws::Binary(b"hi".to_vec())).await.unwrap();
+        while forward.bytes_in.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(forward.active.load(Ordering::SeqCst), 1);
+        ws.close(None).await.unwrap();
+        drop(ws);
+        becomes_idle(&forward, TARGET_LINGER + Duration::from_secs(5)).await;
+        served.abort();
+    }
+
+    /// The target's end of output does not cut off what the client had sent.
+    #[tokio::test]
+    async fn a_target_that_is_done_sending_still_gets_its_input() {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        const SENT: usize = 4 * 1024 * 1024;
+        let (forward, mut ws, served) = spliced(|mut target| async move {
+            target.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut got = Vec::new();
+            target.read_to_end(&mut got).await.unwrap();
+            got.len()
+        })
+        .await;
+        for _ in 0..SENT / 65536 {
+            ws.feed(Ws::Binary(vec![7; 65536])).await.unwrap();
+        }
+        ws.close(None).await.unwrap();
+        assert_eq!(served.await.unwrap(), SENT);
+        becomes_idle(&forward, Duration::from_secs(5)).await;
     }
 
     async fn becomes_free(port: u16) {

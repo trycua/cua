@@ -2362,6 +2362,28 @@ impl LumeRuntime {
                 }
             }
         }
+        // One at a time across processes too (the app's daemon and the CLI).
+        // Whoever waited finds the base the other one built.
+        let work = host::cua_home().join("vmm").join("lume").join("derive");
+        let building_here = derive::lock(&work).await?;
+        // (An error here is the pull that just failed; the clone at the end
+        // refuses a name that is taken.)
+        if matches!(self.client.get(base_name).await, Ok(Some(vm)) if vm.status == "stopped") {
+            OwnedVms::default().touch(base_name);
+            return Ok(info());
+        }
+        // Built under a temporary name and cloned into place only once it is
+        // complete, so no Space is ever a clone of a half-built base. One that
+        // a cut off build left goes first (it may hold the disk needed below).
+        let building = format!("{base_name}-new");
+        if self.client.get(&building).await?.is_some() {
+            self.verify_owned_vm(&building).map_err(|e| match e {
+                VmmError::NotFound(name) => VmmError::AlreadyExists(name),
+                e => e,
+            })?;
+            let _ = self.client.stop_for_delete(&building).await;
+            delete_and_forget(&self.client, &building).await?;
+        }
         // The full image the build starts from: a base the SDK already holds
         // for this macOS version (no second download), else the image itself.
         let version = parent
@@ -2421,25 +2443,31 @@ impl LumeRuntime {
                 .detail("Building the macOS Space with developer tools (first time only)"),
         );
         // Recorded before the build, as for a pull: a build cut off still
-        // leaves a VM the cache GC may remove; a failed one's record goes.
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
-        let work = host::cua_home().join("vmm").join("lume").join("derive");
-        let built = derive::Derive {
-            lume: &lume,
-            storage: &self.vm_dir(),
-            base_vm: &parent_base,
-            name: base_name,
-            work: &work,
-        }
-        .run()
-        .await;
-        if let Err(e) = built {
-            if !matches!(self.client.get(base_name).await, Ok(Some(_))) {
-                owned.forget(base_name);
+        // leaves a VM the cache GC may remove.
+        owned.mark(&building, OwnedKind::Base, Some(reference));
+        let made = async {
+            derive::Derive {
+                lume: &lume,
+                storage: &self.vm_dir(),
+                base_vm: &parent_base,
+                name: &building,
+                work: &work,
+                lock: &building_here,
             }
-            return Err(e);
+            .run()
+            .await?;
+            self.clone_recorded(&building, base_name, false, OwnedKind::Base, reference)
+                .await
         }
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
+        .await;
+        if matches!(self.client.get(&building).await, Ok(Some(_))) {
+            let _ = self.client.stop_for_delete(&building).await;
+        }
+        // Still recorded when it fails: the next build deletes it.
+        if let Err(e) = delete_and_forget(&self.client, &building).await {
+            tracing::warn!(vm = %building, error = %e, "could not delete the VM the base was built in");
+        }
+        made?;
         owned.touch(&parent_base);
         Ok(info())
     }

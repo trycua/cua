@@ -82,11 +82,14 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           inputs.component != 'automatic'
+        env:
+          INPUT_COMPONENT: ${{ inputs.component }}
+          INPUT_BUMP: ${{ inputs.bump }}
         run: |
           REQUEST=$(python3 .github/scripts/resolve_release_please_request.py \
             --manifest .release-please-manifest.json \
-            --component "${{ inputs.component }}" \
-            --bump "${{ inputs.bump }}")
+            --component "$INPUT_COMPONENT" \
+            --bump "$INPUT_BUMP")
           echo "path=$(jq -r .path <<<"$REQUEST")" >> "$GITHUB_OUTPUT"
           echo "current_version=$(jq -r .current_version <<<"$REQUEST")" >> "$GITHUB_OUTPUT"
           echo "release_as=$(jq -r '.release_as // ""' <<<"$REQUEST")" >> "$GITHUB_OUTPUT"
@@ -682,7 +685,8 @@ jobs:
           set -euo pipefail
           RELEASE_BRANCH=release-please--branches--main--components--cua-driver-rs
           BOUND_BRANCH=automation/cua-sandbox-driver-bound
-          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          . .github/actions/push-generated/git-app-auth.sh
+          REMOTE="${GITHUB_SERVER_URL}/${REPO}.git"
           if ! git ls-remote --exit-code --heads "$REMOTE" "$RELEASE_BRANCH" > /dev/null; then
             echo "No open Driver release branch; nothing to do"
             exit 0

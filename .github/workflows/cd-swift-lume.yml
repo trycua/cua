@@ -83,20 +83,23 @@ jobs:
 
       - name: Set version
         id: set_version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
         run: |
           # Determine version from tag or input
           if [[ "$GITHUB_REF" == refs/tags/lume-v* ]]; then
             VERSION="${GITHUB_REF#refs/tags/lume-v}"
             echo "Using version from tag: $VERSION"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            VERSION="$INPUT_VERSION"
             echo "Using version from input: $VERSION"
           else
             echo "Error: No version found in tag or input"
             exit 1
           fi
 
-          if [[ "${{ inputs.channel }}" == "nightly" ]]; then
+          if [[ "$INPUT_CHANNEL" == "nightly" ]]; then
             python3 .github/scripts/release_channels.py parse-tag \
               --component lume \
               --channel nightly \
@@ -115,7 +118,9 @@ jobs:
 
       - name: Stage nightly artifact version
         if: inputs.channel == 'nightly'
-        run: python3 .github/scripts/release_channels.py apply-version --component lume --version "${{ inputs.version }}"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/release_channels.py apply-version --component lume --version "$INPUT_VERSION"
 
       - name: Select Xcode 16.3
         run: |
@@ -303,7 +308,7 @@ jobs:
             --product lume \
             --display-name Lume \
             --version "${{ needs.notarize.outputs.version }}" \
-            --tag "${{ github.ref_name }}" \
+            --tag "$GITHUB_REF_NAME" \
             --tag-prefix lume-v \
             --sha "${{ github.sha }}" \
             --path libs/lume \
@@ -344,7 +349,7 @@ jobs:
         run: |
           python3 .github/scripts/github_release.py \
             --repository "${{ github.repository }}" \
-            --tag "${{ github.ref_name }}" \
+            --tag "$GITHUB_REF_NAME" \
             --sha "${{ github.sha }}" \
             --body release-metadata/release-body.md \
             --asset-dir release-upload

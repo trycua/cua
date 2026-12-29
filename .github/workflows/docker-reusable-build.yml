@@ -33,8 +33,10 @@ jobs:
       platforms: ${{ steps.set-platforms.outputs.platforms }}
     steps:
       - id: set-platforms
+        env:
+          INPUT_SKIP_ARM64: ${{ inputs.skip_arm64 }}
         run: |
-          if [ "${{ inputs.skip_arm64 }}" == "true" ]; then
+          if [ "$INPUT_SKIP_ARM64" == "true" ]; then
             echo 'platforms=["linux/amd64"]' >> $GITHUB_OUTPUT
           else
             echo 'platforms=["linux/amd64", "linux/arm64"]' >> $GITHUB_OUTPUT
@@ -99,5 +101,7 @@ jobs:
           build-args: ${{ steps.spacesd.outputs.build_args }}
 
       - name: Verify build
+        env:
+          INPUT_IMAGE_NAME: ${{ inputs.image_name }}
         run: |
-          echo "Successfully built ${{ inputs.image_name }} for ${{ matrix.platform }}"
+          echo "Successfully built ${INPUT_IMAGE_NAME} for ${{ matrix.platform }}"

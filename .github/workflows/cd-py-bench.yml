@@ -31,13 +31,15 @@ jobs:
 
       - name: Determine version
         id: get-version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           # Check if version was provided via workflow_call first
-          if [ -n "${{ inputs.version }}" ]; then
-            VERSION=${{ inputs.version }}
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
           elif [ "${{ github.event_name }}" == "push" ]; then
             # Extract version from tag (for package-specific tags)
-            if [[ "${{ github.ref }}" =~ ^refs/tags/bench-v([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            if [[ "$GITHUB_REF" =~ ^refs/tags/bench-v([0-9]+\.[0-9]+\.[0-9]+) ]]; then
               VERSION=${BASH_REMATCH[1]}
             else
               echo "Invalid tag format for bench"
@@ -45,7 +47,7 @@ jobs:
             fi
           elif [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
             # Use version from workflow dispatch (direct trigger)
-            VERSION=${{ github.event.inputs.version }}
+            VERSION="$INPUT_VERSION"
           else
             echo "Unable to determine version"
             exit 1

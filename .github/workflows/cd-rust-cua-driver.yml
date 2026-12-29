@@ -197,6 +197,8 @@ jobs:
           else
             VERSION="$INPUT_VERSION"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -370,7 +372,9 @@ jobs:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
         if: inputs.channel == 'nightly'
-        run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "${{ inputs.version }}"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "$INPUT_VERSION"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -379,14 +383,19 @@ jobs:
       - name: Determine version
         id: version
         shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ inputs.channel }}" == "nightly" ]]; then
-            VERSION="${{ inputs.version }}"
+          if [[ "$INPUT_CHANNEL" == "nightly" ]]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "$RELEASE_REF" == refs/tags/cua-driver-rs-v* ]]; then
             VERSION="${RELEASE_REF#refs/tags/cua-driver-rs-v}"
           else
-            VERSION="${{ inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -483,7 +492,9 @@ jobs:
       - name: Stage nightly artifact version
         if: inputs.channel == 'nightly'
         shell: bash
-        run: python .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "${{ inputs.version }}"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: python .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "$INPUT_VERSION"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -492,14 +503,19 @@ jobs:
       - name: Determine version
         id: version
         shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ inputs.channel }}" == "nightly" ]]; then
-            VERSION="${{ inputs.version }}"
+          if [[ "$INPUT_CHANNEL" == "nightly" ]]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "$RELEASE_REF" == refs/tags/cua-driver-rs-v* ]]; then
             VERSION="${RELEASE_REF#refs/tags/cua-driver-rs-v}"
           else
-            VERSION="${{ inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -760,7 +776,9 @@ jobs:
           ref: ${{ inputs.rebuild_sha || inputs.source_ref || github.ref }}
       - name: Stage nightly artifact version
         if: inputs.channel == 'nightly'
-        run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "${{ inputs.version }}"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "$INPUT_VERSION"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -852,18 +870,25 @@ jobs:
           }
       - name: Stage nightly artifact version
         if: inputs.channel == 'nightly'
-        run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "${{ inputs.version }}"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: python3 .github/scripts/release_channels.py apply-version --component cua-driver-rs --version "$INPUT_VERSION"
       - name: Determine version
         id: version
         shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ inputs.channel }}" == "nightly" ]]; then
-            VERSION="${{ inputs.version }}"
+          if [[ "$INPUT_CHANNEL" == "nightly" ]]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "$RELEASE_REF" == refs/tags/cua-driver-rs-v* ]]; then
             VERSION="${RELEASE_REF#refs/tags/cua-driver-rs-v}"
           else
-            VERSION="${{ inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Import code-signing certificate
         if: env.DO_NOTARIZE == 'true'
@@ -1039,6 +1064,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APP_SPECIFIC_PASSWORD: ${{ secrets.APP_SPECIFIC_PASSWORD }}
         run: |
+          set -o pipefail
           IDENTITY="Developer ID Application: ${DEVELOPER_NAME} (${TEAM_ID})"
 
           sign_and_stage_app() {
@@ -1293,14 +1319,19 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ inputs.channel }}" == "nightly" ]]; then
-            VERSION="${{ inputs.version }}"
+          if [[ "$INPUT_CHANNEL" == "nightly" ]]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "$RELEASE_REF" == refs/tags/cua-driver-rs-v* ]]; then
             VERSION="${RELEASE_REF#refs/tags/cua-driver-rs-v}"
           else
-            VERSION="${{ inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Download candidate archives
@@ -1342,14 +1373,19 @@ jobs:
 
       - name: Determine version
         id: version
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${{ inputs.channel }}" == "nightly" ]]; then
-            VERSION="${{ inputs.version }}"
+          if [[ "$INPUT_CHANNEL" == "nightly" ]]; then
+            VERSION="$INPUT_VERSION"
           elif [[ "$RELEASE_REF" == refs/tags/cua-driver-rs-v* ]]; then
             VERSION="${RELEASE_REF#refs/tags/cua-driver-rs-v}"
           else
-            VERSION="${{ inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Download Linux x86_64 candidate
@@ -1658,6 +1694,8 @@ jobs:
             echo "$TAG ($SHA) is not the E2E-certified commit ($CERTIFIED_SHA)" >&2
             exit 1
           fi
+          # Later steps paste this into scripts, and a tag name can hold shell syntax.
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] || { echo "::error::the version must look like 1.2.3 or 1.2.3-beta.1" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
@@ -1963,8 +2001,7 @@ jobs:
           GH_TOKEN: ${{ steps.post-publish-app-token.outputs.token }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
-          git remote set-url origin \
-            "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          . .github/actions/push-generated/git-app-auth.sh
           TEMP_BRANCH="post-publish-installer-${GITHUB_RUN_ID}"
 
           for ATTEMPT in 1 2 3 4 5; do

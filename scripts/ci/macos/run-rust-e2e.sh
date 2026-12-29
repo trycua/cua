@@ -425,6 +425,9 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   run_test web-set-value-numeric-text "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
     --ignored --exact web_set_value_keeps_numeric_text_exact \
     --nocapture --test-threads=1
+  run_test chromium-date-segments "${test_runner[@]}" test -p cua-driver-e2e --test cross_platform_behavior_test -- \
+    --ignored --exact chromium_date_segments_take_focus_and_typed_text \
+    --nocapture --test-threads=1
 fi
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   NATIVE_FILTER_MATCHES=0

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.21](https://github.com/trycua/cua/compare/lume-v0.11.20...lume-v0.11.21) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume, qemu-docker:** start VMs on Macs without a logged-in user ([#11268](https://github.com/trycua/cua/issues/11268)) ([4491455](https://github.com/trycua/cua/commit/4491455ea846b450a5cc48e01c2c8e98e3acba80))
+
 ## [0.11.20](https://github.com/trycua/cua/compare/lume-v0.11.19...lume-v0.11.20) (2026-12-29)
 
 

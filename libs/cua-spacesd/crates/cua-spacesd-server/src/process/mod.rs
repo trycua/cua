@@ -112,6 +112,10 @@ pub struct ProcessEntry {
     output: Arc<Output>,
     input: tokio::sync::Mutex<InputState>,
     end: Mutex<Option<(ProcessEnd, Instant)>>,
+    /// Set as the process is reaped, which is before `end` is: its pid may
+    /// belong to another process from then on.
+    #[cfg(unix)]
+    reaped: Mutex<bool>,
     attached: AtomicU32,
     timed_out: AtomicBool,
     #[cfg(not(unix))]
@@ -222,33 +226,58 @@ impl ProcessEntry {
         }
     }
 
-    /// Sends `signal` to the process or its group. Refuses once the process
-    /// has been reaped, so a recycled pid is never signalled.
+    /// Runs `wait`, which reaps the process, and sets `reaped` in the same
+    /// step, so a signal is sent either before it or not at all.
+    #[cfg(unix)]
+    async fn reap<T>(&self, wait: impl std::future::Future<Output = T>) -> T {
+        let mut wait = std::pin::pin!(wait);
+        std::future::poll_fn(|cx| {
+            let mut reaped = self.reaped.lock().expect("reaped lock");
+            let polled = wait.as_mut().poll(cx);
+            *reaped = polled.is_ready();
+            polled
+        })
+        .await
+    }
+
+    /// Sends `signal` to the process or its group. The process itself is not
+    /// signalled once it has been reaped, so a recycled pid never is. Its
+    /// group still is while its output drains: members it left behind keep
+    /// the group id taken.
     fn send_signal(&self, signal: Signal, group: bool) -> Result<(), Status> {
-        let end = self.end.lock().expect("end lock");
-        if end.is_some() {
-            return Err(status(
+        let exited = || {
+            status(
                 Code::FailedPrecondition,
                 ErrorReason::ProcessNotFound,
                 format!("process {} has already exited", self.pid),
-            ));
+            )
+        };
+        let end = self.end.lock().expect("end lock");
+        if end.is_some() {
+            return Err(exited());
         }
         #[cfg(unix)]
         {
             let Some(native) = spawn::native_signal(signal) else {
                 return Err(crate::error::invalid("signal is required"));
             };
+            let reaped = self.reaped.lock().expect("reaped lock");
+            if *reaped && !group {
+                return Err(exited());
+            }
             let target = if group {
                 -(self.pid as i32)
             } else {
                 self.pid as i32
             };
-            // SAFETY: kill(2) with a pid we spawned and have not reaped (the
-            // end lock is held, and the waiter takes it before recording the
-            // exit), so the pid cannot have been recycled.
+            // SAFETY: kill(2) with the group of a process we spawned, or with
+            // its pid while it is not reaped (the lock is held).
             let rc = unsafe { libc::kill(target, native) };
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) && *reaped {
+                    return Err(exited());
+                }
                 if error.raw_os_error() == Some(libc::ESRCH) && group {
                     // Group already gone; fall back to the leader.
                     // SAFETY: as above.
@@ -562,9 +591,7 @@ impl ProcessManager {
             .or_else(crate::config::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
 
-        let mut env: BTreeMap<String, String> = std::env::vars()
-            .filter(|(k, _)| !spawn::SCRUBBED_ENV.contains(&k.as_str()))
-            .collect();
+        let mut env = inherited_env(std::env::vars_os());
         if let Some(user) = &switch_user {
             env.insert("HOME".into(), user.home.display().to_string());
             env.insert("USER".into(), user.name.clone());
@@ -639,19 +666,22 @@ impl ProcessManager {
         let request_id = request.request_id.as_str();
 
         let mut entries = self.entries.lock().expect("registry lock");
+        if request.epoch != 0 {
+            // Again under the registry lock: the epoch may have advanced since
+            // `fence`, and whoever advanced it has then listed the processes
+            // to kill without this one.
+            let current = self.with_ledger(|ledger| ledger.epoch())?;
+            if request.epoch < current {
+                return Err(stale_epoch(request.epoch, current));
+            }
+        }
         if !request_id.is_empty() {
             if let Some(existing) = entries.iter().rev().find(|e| e.request_id == request_id) {
                 return Ok(Started::Attached(existing.clone()));
             }
             // Under the registry lock, so a concurrent start of the same key
             // cannot slip between the lookup and the `started` record.
-            let known = self.with_ledger(|ledger| {
-                let current = ledger.epoch();
-                if request.epoch != 0 && request.epoch < current {
-                    return Err(stale_epoch(request.epoch, current));
-                }
-                Ok(ledger.get(request_id).cloned())
-            })??;
+            let known = self.with_ledger(|ledger| ledger.get(request_id).cloned())?;
             if let Some(record) = known {
                 return Ok(Started::Replay(record.to_proto()));
             }
@@ -760,6 +790,8 @@ impl ProcessManager {
             }),
             input: tokio::sync::Mutex::new(InputState::new(writer)),
             end: Mutex::new(None),
+            #[cfg(unix)]
+            reaped: Mutex::new(false),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
             #[cfg(not(unix))]
@@ -813,7 +845,7 @@ impl ProcessManager {
             #[cfg(unix)]
             let status = {
                 let mut child = child;
-                child.wait().await
+                waited.reap(child.wait()).await
             };
             #[cfg(not(unix))]
             let status = {
@@ -835,6 +867,9 @@ impl ProcessManager {
             // Drain what the readers still have, bounded.
             let drain = futures_util::future::join_all(readers);
             let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, drain).await;
+            // Before the end is recorded, so the ledger's byte count, digest
+            // and tail are of the same output that subscribers get.
+            waited.output.seal();
             let mut end = ProcessEnd {
                 timed_out: waited.timed_out.load(Ordering::SeqCst),
                 ended_at: Some(crate::util::now_ts()),
@@ -973,6 +1008,8 @@ impl ProcessManager {
                     Instant::now() - ago,
                 )
             })),
+            #[cfg(unix)]
+            reaped: Mutex::new(exited_ago.is_some()),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
             #[cfg(not(unix))]
@@ -981,6 +1018,16 @@ impl ProcessManager {
         self.entries.lock().unwrap().push(entry.clone());
         entry
     }
+}
+
+/// The driver's own environment as a managed process inherits it. Variables
+/// that are not UTF-8 are left out: the contract's environment is text.
+fn inherited_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> BTreeMap<String, String> {
+    vars.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(key, _)| !spawn::SCRUBBED_ENV.contains(&key.as_str()))
+        .collect()
 }
 
 async fn pump(
@@ -2008,5 +2055,89 @@ mod tests {
             panic!("no end");
         };
         assert_eq!(end.exit_code, Some(3));
+    }
+
+    /// A command can leave something running that never stops writing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn output_of_what_was_left_behind_does_not_hide_the_end() {
+        use futures_util::StreamExt as _;
+        let service = ProcessServiceImpl::new(manager());
+        let request = shell("yes & left=$!; (sleep 12; kill $left) & exit 3");
+        let events = service.start_process(Request::new(request)).await.unwrap();
+        let end = events.into_inner().filter_map(|event| async move {
+            // Slower than the writer, as a client over a network is.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            match event.unwrap().event.unwrap().event {
+                Some(Event::End(end)) => Some(end),
+                _ => None,
+            }
+        });
+        let mut end = std::pin::pin!(end);
+        let end = tokio::time::timeout(Duration::from_secs(8), end.next())
+            .await
+            .expect("the end was never sent");
+        assert_eq!(end.unwrap().exit_code, Some(3));
+    }
+
+    /// The pid is free for others as soon as the process is reaped, which is
+    /// before its output has drained and its end is recorded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reaped_process_is_not_signalled() {
+        let manager = manager();
+        let entry = started(&manager, "sleep 30 & exit 0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(entry.pid as i32, 0) } == 0 {
+            assert!(Instant::now() < deadline, "never reaped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entry.running(), "its output still drains");
+        let refused = entry.send_signal(Signal::Term, false).unwrap_err();
+        assert_eq!(refused.code(), Code::FailedPrecondition);
+        // What it left in its group can still be stopped.
+        entry.send_signal(Signal::Kill, true).unwrap();
+        assert_eq!(entry.ended().await.exit_code, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_overtaken_by_a_newer_epoch_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        manager.fence(1).unwrap();
+        let starting = {
+            let entries = manager.entries.lock().unwrap();
+            let advancing = &manager;
+            let (manager, request) = (manager.clone(), sh(dir.path(), "true", "", 1));
+            let starting = tokio::task::spawn_blocking(move || manager.start(&request).map(|_| ()));
+            // It has passed `fence` and waits for the registry when the epoch
+            // advances.
+            std::thread::sleep(Duration::from_millis(500));
+            advancing
+                .with_ledger(|ledger| ledger.advance(2))
+                .unwrap()
+                .unwrap();
+            drop(entries);
+            starting
+        };
+        let refused = starting.await.unwrap().unwrap_err();
+        let info = crate::error::error_info(&refused).unwrap();
+        assert_eq!(info.reason, ErrorReason::StaleEpoch as i32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_text_is_not_inherited() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let odd = std::ffi::OsString::from_vec(vec![b'x', 0xff]);
+        let vars = [
+            ("KEPT".into(), "value".into()),
+            ("ODD".into(), odd.clone()),
+            (odd, "value".into()),
+        ];
+        let env = inherited_env(vars.into_iter());
+        assert_eq!(env, BTreeMap::from([("KEPT".into(), "value".into())]));
     }
 }

@@ -817,14 +817,16 @@ async fn get(
             Ok(r) => r.into_inner(),
             Err(status) => return *failure(&status),
         };
-        let bytes = stream.filter_map(|message| async move {
-            match message {
+        let bytes = stream.filter_map(move |message| {
+            // The helper is in use until the whole file was read.
+            let _in_use = &client;
+            std::future::ready(match message {
                 Ok(ReadFileResponse {
                     message: Some(ReadMessage::Chunk(chunk)),
                 }) => Some(Ok(bytes::Bytes::from(chunk.data))),
                 Ok(_) => None,
                 Err(status) => Some(Err(std::io::Error::other(status.message().to_owned()))),
-            }
+            })
         });
         return builder.body(Body::from_stream(bytes)).expect("response");
     }
@@ -1352,6 +1354,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_through_a_helper_that_is_cut_off_changes_nothing() {
+        use crate::filesystem::runas::HelperClient;
         use crate::filesystem::tests::{partial_files, served};
         let client = served(ServerConfig::default()).await;
         let user = crate::process::spawn::UserInfo {
@@ -1370,7 +1373,7 @@ mod tests {
             create_parents: false,
         };
         let upload = |body: Body| {
-            let acting = Acting::Other(user.clone(), client.clone());
+            let acting = Acting::Other(user.clone(), HelperClient::for_test(client.clone()));
             let (dest, verified) = (dest.clone(), &verified);
             async move { put(acting, dest, verified, &mut body.into_data_stream()).await }
         };

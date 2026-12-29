@@ -145,13 +145,19 @@ impl JoinConfig {
     }
 }
 
-/// Loads the machine id at `path`, creating a random one on first use.
+/// Loads the machine id at `path`, creating a random one on first use. An id
+/// that is there but cannot be read is an error, never a reason to replace it:
+/// this computer would come back to the relay as another one.
 pub fn load_or_create_machine_id(path: &Path) -> std::io::Result<String> {
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        let id = existing.trim().to_owned();
-        if crate::valid_machine_id(&id) {
-            return Ok(id);
+    match std::fs::read(path) {
+        Ok(existing) => {
+            let id = String::from_utf8_lossy(&existing).trim().to_owned();
+            if crate::valid_machine_id(&id) {
+                return Ok(id);
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
     if let Some(parent) = path.parent() {
@@ -791,6 +797,23 @@ mod tests {
         let path = dir.path().join("spacesd/id");
         let first = load_or_create_machine_id(&path).unwrap();
         assert!(crate::valid_machine_id(&first));
+        assert_eq!(load_or_create_machine_id(&path).unwrap(), first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_id_that_cannot_be_read_is_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id");
+        let first = load_or_create_machine_id(&path).unwrap();
+        let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+        mode(0o000).unwrap();
+        // Root reads it all the same.
+        if std::fs::read(&path).is_err() {
+            assert!(load_or_create_machine_id(&path).is_err());
+        }
+        mode(0o600).unwrap();
         assert_eq!(load_or_create_machine_id(&path).unwrap(), first);
     }
 }

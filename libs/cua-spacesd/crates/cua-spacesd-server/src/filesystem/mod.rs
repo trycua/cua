@@ -46,7 +46,7 @@ use crate::util::{duration, hex_digest, random_id, timestamp};
 
 use paths::entry_info_with_metadata;
 use relay_write::RelayedWrite;
-use runas::{Acting, RunAs};
+use runas::{Acting, HelperClient, RunAs};
 use write::{AtomicWriter, WriteTarget};
 use xattr::Attributes;
 
@@ -181,7 +181,11 @@ impl FsState {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (id, upload) in uploads {
-            let mut guard = upload.lock().await;
+            // Locked: in use, so not abandoned. Its file system may be stuck,
+            // and nothing else here may wait for that.
+            let Ok(mut guard) = upload.try_lock() else {
+                continue;
+            };
             if guard.expires <= Instant::now() {
                 if let Some(writer) = guard.writer.take() {
                     writer.abort().await;
@@ -334,6 +338,31 @@ impl FilesystemServiceImpl {
         };
         Ok((acting, path))
     }
+}
+
+/// Answers `BeginUpload` for an upload that was already begun.
+async fn resume_upload(
+    existing: &tokio::sync::Mutex<Upload>,
+    upload_id: String,
+    path: &Path,
+) -> Result<Response<BeginUploadResponse>, Status> {
+    let mut upload = existing.lock().await;
+    if upload.path != path {
+        return Err(StatusBuilder::new(
+            Code::FailedPrecondition,
+            ErrorReason::Unspecified,
+            format!("upload id {upload_id:?} is in use for another path"),
+        )
+        .build());
+    }
+    upload.expires = Instant::now() + upload.ttl;
+    let received = upload.writer.as_ref().map(|w| w.written()).unwrap_or(0);
+    Ok(Response::new(BeginUploadResponse {
+        upload_id,
+        received_bytes: received,
+        max_chunk_bytes: MAX_CHUNK_BYTES,
+        expires_at: Some(timestamp(SystemTime::now() + upload.ttl)),
+    }))
 }
 
 /// Keeps a viewer inside its grant's `files_root`: the lexical path must be
@@ -499,6 +528,15 @@ fn list_dir_blocking(
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+/// A helper's stream, with the helper in use until it is dropped.
+fn relayed<T: Send + 'static>(client: HelperClient, stream: Streaming<T>) -> BoxStream<T> {
+    use futures_util::StreamExt as _;
+    Box::pin(stream.map(move |message| {
+        let _in_use = &client;
+        message
+    }))
+}
 
 #[tonic::async_trait]
 impl FilesystemService for FilesystemServiceImpl {
@@ -732,7 +770,7 @@ impl FilesystemService for FilesystemServiceImpl {
             body.path = path.display().to_string();
             body.run_as.clear();
             let stream = client.watch_dir(body).await?.into_inner();
-            return Ok(Response::new(Box::pin(stream)));
+            return Ok(Response::new(relayed(client, stream)));
         }
         let namespace = xattr::namespace(&body.xattr_namespace)?;
         let meta = tokio::fs::metadata(&path)
@@ -918,7 +956,7 @@ impl FilesystemService for FilesystemServiceImpl {
             body.path = path.display().to_string();
             body.run_as.clear();
             let stream = client.read_file(body).await?.into_inner();
-            return Ok(Response::new(Box::pin(stream)));
+            return Ok(Response::new(relayed(client, stream)));
         }
         let namespace = xattr::namespace(&body.xattr_namespace)?;
         let meta = tokio::fs::metadata(&path)
@@ -1122,23 +1160,7 @@ impl FilesystemService for FilesystemServiceImpl {
                 .get(&body.upload_id)
                 .cloned();
             if let Some(existing) = existing {
-                let mut upload = existing.lock().await;
-                if upload.path != path {
-                    return Err(StatusBuilder::new(
-                        Code::FailedPrecondition,
-                        ErrorReason::Unspecified,
-                        format!("upload id {:?} is in use for another path", body.upload_id),
-                    )
-                    .build());
-                }
-                upload.expires = Instant::now() + upload.ttl;
-                let received = upload.writer.as_ref().map(|w| w.written()).unwrap_or(0);
-                return Ok(Response::new(BeginUploadResponse {
-                    upload_id: body.upload_id,
-                    received_bytes: received,
-                    max_chunk_bytes: MAX_CHUNK_BYTES,
-                    expires_at: Some(timestamp(SystemTime::now() + upload.ttl)),
-                }));
+                return resume_upload(&existing, body.upload_id, &path).await;
             }
         }
         let id = if body.upload_id.is_empty() {
@@ -1148,17 +1170,31 @@ impl FilesystemService for FilesystemServiceImpl {
         };
         let writer = AtomicWriter::create(target_for(path.clone(), &header)?).await?;
         let upload = Upload {
-            path,
+            path: path.clone(),
             header,
             writer: Some(writer),
             ttl,
             expires: Instant::now() + ttl,
         };
-        self.state
-            .uploads
-            .lock()
-            .expect("uploads lock")
-            .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(upload)));
+        let raced = {
+            use std::collections::hash_map::Entry;
+            let mut uploads = self.state.uploads.lock().expect("uploads lock");
+            match uploads.entry(id.clone()) {
+                Entry::Occupied(entry) => Some((entry.get().clone(), upload)),
+                Entry::Vacant(entry) => {
+                    entry.insert(Arc::new(tokio::sync::Mutex::new(upload)));
+                    None
+                }
+            }
+        };
+        // Another request began the same upload meanwhile, and may have sent
+        // some of it already: that one goes on.
+        if let Some((existing, unused)) = raced {
+            if let Some(writer) = unused.writer {
+                writer.abort().await;
+            }
+            return resume_upload(&existing, id, &path).await;
+        }
         Ok(Response::new(BeginUploadResponse {
             upload_id: id,
             received_bytes: 0,

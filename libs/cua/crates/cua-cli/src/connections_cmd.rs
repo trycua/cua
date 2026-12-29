@@ -215,6 +215,9 @@ pub struct Row {
     pub detail: Option<String>,
 }
 
+/// The longest key read from stdin.
+const MAX_KEY: u64 = 16 * 1024;
+
 /// The key from stdin: piped, never typed (a terminal would echo it).
 pub fn read_key(
     stdin: &mut dyn Read,
@@ -233,9 +236,14 @@ pub fn read_key(
     }
     let mut s = String::new();
     stdin
-        .take(16 * 1024)
+        .take(MAX_KEY + 1)
         .read_to_string(&mut s)
         .map_err(|e| CuaError::InvalidArgument(format!("reading the key from stdin: {e}")))?;
+    if s.len() as u64 > MAX_KEY {
+        return Err(CuaError::InvalidArgument(format!(
+            "what is on stdin is longer than {MAX_KEY} bytes: that is no key"
+        )));
+    }
     let s = s.trim().to_string();
     if s.is_empty() && required {
         return Err(CuaError::InvalidArgument("no key on stdin".into()));
@@ -820,5 +828,13 @@ mod tests {
         assert!(l.iter().any(|x| x.contains("* ada (gh's own)")));
         assert!(l.iter().any(|x| x.contains("  bob")));
         assert!(l.iter().all(|x| !x.contains('\u{b7}')));
+    }
+
+    #[test]
+    fn a_key_too_long_to_read_is_refused_and_not_cut() {
+        let longest = "k".repeat(MAX_KEY as usize);
+        let read = |s: &str| read_key(&mut s.as_bytes(), false, true);
+        assert_eq!(read(&longest).unwrap(), longest);
+        assert!(read(&format!("{longest}k")).is_err());
     }
 }

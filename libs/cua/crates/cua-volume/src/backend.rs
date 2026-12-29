@@ -41,6 +41,23 @@ pub(crate) fn has_version_id(version: &str) -> bool {
     !version.is_empty() && version != "null"
 }
 
+/// What lies directly in `folder`, from everything under it: its files and
+/// its subfolders.
+pub(crate) fn split_folder(folder: &str, all: Vec<ObjectMeta>) -> (Vec<ObjectMeta>, Vec<String>) {
+    let mut files = vec![];
+    let mut folders = std::collections::BTreeSet::new();
+    for m in all {
+        let rest = &m.key[folder.len()..];
+        match rest.find('/') {
+            Some(i) => {
+                folders.insert(format!("{folder}{}/", &rest[..i]));
+            }
+            None => files.push(m),
+        }
+    }
+    (files, folders.into_iter().collect())
+}
+
 /// One entry in an object's history (newest first).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
@@ -94,18 +111,7 @@ pub trait Backend: Send + Sync {
     /// One level of `folder` (`""` or ending in `/`): the objects directly
     /// in it and the names of its sub-folders (each ending in `/`), sorted.
     async fn list_dir(&self, folder: &str) -> Result<(Vec<ObjectMeta>, Vec<String>)> {
-        let mut files = vec![];
-        let mut folders = std::collections::BTreeSet::new();
-        for m in self.list(folder).await? {
-            let rest = &m.key[folder.len()..];
-            match rest.find('/') {
-                Some(i) => {
-                    folders.insert(format!("{folder}{}/", &rest[..i]));
-                }
-                None => files.push(m),
-            }
-        }
-        Ok((files, folders.into_iter().collect()))
+        Ok(split_folder(folder, self.list(folder).await?))
     }
     /// Current objects under `prefix` whose key sorts after `start_after`,
     /// at most `max`, sorted (a change feed's cursor read).

@@ -79,6 +79,9 @@ pub struct Children {
     pub authority: capability::Authority,
     /// Trees' budgets and the reservations of creates in flight.
     pub budget: budget::Ledger,
+    /// Runs the pool said are over and no longer lists: not asked about
+    /// again ([`bridge::write_job_rows`]).
+    pub(crate) runs_over: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Children {
@@ -92,6 +95,7 @@ impl Children {
         Ok(Self {
             authority: capability::Authority::open(home)?,
             budget: budget::Ledger::open(home),
+            runs_over: Default::default(),
         })
     }
 }
@@ -112,10 +116,11 @@ impl Drop for Held {
 }
 
 /// What the children of `root`'s tree hold now: each counts as a Space;
-/// the ones not stopped hold their vCPUs and memory.
-pub(crate) fn tree_usage(shared: &Shared, root: &str) -> budget::Usage {
+/// the ones not stopped hold their vCPUs and memory. An error when the
+/// records can't be read: that is no empty tree.
+pub(crate) fn tree_usage(shared: &Shared, root: &str) -> cua_spaces::Result<budget::Usage> {
     let spaces = shared.runtime.spaces();
-    let links = api::links_of(spaces);
+    let links = api::links_of(spaces)?;
     let mut u = budget::Usage::default();
     let ledger = shared.children.as_deref().map(|c| &c.budget);
     for id in tree::subtree(&links, root) {
@@ -134,7 +139,7 @@ pub(crate) fn tree_usage(shared: &Shared, root: &str) -> budget::Usage {
     if let Some(l) = ledger {
         (u.usd_per_hour, u.usd_spent) = l.spend(root, unix_now());
     }
-    u
+    Ok(u)
 }
 
 fn unix_now() -> u64 {
@@ -180,9 +185,19 @@ pub(crate) fn admit(
         });
     };
     let limits = c.budget.budget(root).effective();
+    let used = || {
+        tree_usage(shared, root).map_err(|e| {
+            tracing::warn!(%root, error = %e, "refused a child: what its tree uses could not be read");
+            budget::Refusal(
+                "what this tree uses could not be read on this computer, so no child is made; \
+                 try again, and tell the owner if it stays"
+                    .into(),
+            )
+        })
+    };
     let ticket = c
         .budget
-        .reserve(root, &limits, || tree_usage(shared, root), ask)
+        .reserve(root, &limits, used, ask)
         .map_err(|r| tonic::Status::resource_exhausted(r.0))?;
     Ok(Held {
         shared: shared.clone(),

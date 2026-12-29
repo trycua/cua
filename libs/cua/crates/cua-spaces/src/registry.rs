@@ -555,6 +555,12 @@ impl Registry {
         Ok(self.read_meta()?.remove(&crate::id::canonical_id(id)))
     }
 
+    /// [`Self::all_meta`], or why the records can't be read.
+    pub fn try_all_meta(&self) -> Result<BTreeMap<String, SpaceMeta>> {
+        let _g = self.lock.lock().expect("registry lock");
+        self.read_meta()
+    }
+
     /// Changes what is kept about a Space (atomic; an empty record is
     /// dropped). Works for relay-listed Spaces, which have no registry
     /// entry.

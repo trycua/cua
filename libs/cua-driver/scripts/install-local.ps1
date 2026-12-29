@@ -312,9 +312,7 @@ if (-not $NoPathUpdate) {
     Write-Step "skipping User PATH update (-NoPathUpdate)"
 }
 
-# Agent skill pack symlinks: NOT auto-created. Run
-# `cua-driver skills install --local` to symlink agent dirs to the
-# staged copy at $StagedSkills above.
+# Run `cua-driver-local skills install` to link the skill pack to detected agents.
 
 # ---------- Done -----------------------------------------------------------
 

@@ -557,9 +557,7 @@ if [ "$OS" = "Darwin" ]; then
     fi
 fi
 
-# Agent skill pack symlinks: NOT auto-created. Run
-# `cua-driver skills install --local` to symlink agent dirs to the
-# staged copy at $VERSIONED_DIR/Skills/cua-driver above.
+# Run `cua-driver-local skills install` to link the skill pack to detected agents.
 echo ""
 
 # --- Autostart (optional) ----------------------------------------------

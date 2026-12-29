@@ -77,6 +77,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::bundle::cli_name;
 use crate::cli::args::{SkillsCommand, SkillsFetchArgs};
 
 const SKILL_PACK_NAME: &str = "cua-driver";
@@ -400,7 +401,7 @@ pub fn run(command: SkillsCommand) {
         // `anyhow::Error`'s default Display only prints the outermost
         // context. Use alternate Display so failures include the source
         // URL and the underlying HTTP, extraction, or filesystem error.
-        eprintln!("cua-driver skills {name}: {e:#}");
+        eprintln!("{} skills {name}: {e:#}", cli_name());
         crate::cli::exit(1);
     }
 }
@@ -429,8 +430,9 @@ fn install(fetch: &SkillsFetchArgs, force: bool) -> Result<()> {
         println!("✅ Skill pack at {}", local.display());
     } else {
         println!(
-            "✅ Skill pack already at {} (use `cua-driver skills update` to refresh)",
-            local.display()
+            "✅ Skill pack already at {} (use `{} skills update` to refresh)",
+            local.display(),
+            cli_name()
         );
     }
 
@@ -799,6 +801,7 @@ pub fn install_for_client_line(client: &str) -> Option<String> {
 }
 
 fn client_skills_line(client: &str, outcome: Result<ClientSkills>) -> Option<String> {
+    let cli = cli_name();
     match outcome {
         Ok(ClientSkills::Unsupported) => None,
         Ok(ClientSkills::Installed(links)) => {
@@ -813,22 +816,22 @@ fn client_skills_line(client: &str, outcome: Result<ClientSkills>) -> Option<Str
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(if links.iter().all(|(_, _, created)| !created) {
-                format!("cua-driver: the skill pack for {names} is already installed at {paths}.")
+                format!("{cli}: the skill pack for {names} is already installed at {paths}.")
             } else {
                 format!(
-                    "cua-driver: installed the skill pack for {names} at {paths} \
-                     (skip with --no-skills, remove with `cua-driver skills uninstall`)."
+                    "{cli}: installed the skill pack for {names} at {paths} \
+                     (skip with --no-skills, remove with `{cli} skills uninstall`)."
                 )
             })
         }
         Ok(ClientSkills::NotFound(labels)) => Some(format!(
-            "cua-driver: no {} folder found yet, so the skill pack was not installed. \
-             Run `cua-driver skills install` once the agent has started.",
+            "{cli}: no {} folder found yet, so the skill pack was not installed. \
+             Run `{cli} skills install` once the agent has started.",
             labels.join(" or ")
         )),
         Err(error) => Some(format!(
-            "cua-driver: could not install the skill pack for {client}: {error:#}. \
-             Run `cua-driver skills install` to retry."
+            "{cli}: could not install the skill pack for {client}: {error:#}. \
+             Run `{cli} skills install` to retry."
         )),
     }
 }
@@ -1075,7 +1078,10 @@ fn status() -> Result<()> {
     if local.exists() && local.join("SKILL.md").exists() {
         println!("Local skill pack: {} ✅", local.display());
     } else {
-        println!("Local skill pack: not installed (`cua-driver skills install` to fetch)");
+        println!(
+            "Local skill pack: not installed (`{} skills install` to fetch)",
+            cli_name()
+        );
     }
     println!();
     println!("Agent links:");

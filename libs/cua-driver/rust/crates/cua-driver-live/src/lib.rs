@@ -89,7 +89,7 @@ type Windows = BTreeMap<u64, Value>;
 
 /// Labels are shared by every connection on the daemon, and a label belongs
 /// to the connection that used it first. Give each connection its own.
-/// Browser calls name the transport session, which is already unique.
+/// The transport ID itself represents the connection's unnamed session.
 fn scope_label(args: &mut Value, scope: &str, transport: &str) {
     if let Some(Value::String(label)) = args.get_mut("session") {
         if label != transport {

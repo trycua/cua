@@ -16,6 +16,7 @@ from typing import Any
 
 from ..agent_options import web_agent_options
 from .file_lock import file_lock
+from .onet import write_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -127,9 +128,7 @@ def _make_ingress_tool(catalog_path: Path):
                 new_entries.append(entry)
 
             if new_entries:
-                with open(catalog_path, "a", encoding="utf-8") as f:
-                    for e in new_entries:
-                        f.write(json.dumps(e, default=str) + "\n")
+                write_jsonl(new_entries, catalog_path)
 
         total = _count_catalog(catalog_path)
         msg = (

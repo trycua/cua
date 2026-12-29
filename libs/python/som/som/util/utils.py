@@ -56,8 +56,8 @@ def check_ocr_box(
     if isinstance(image_source, str):
         logger.info(f"Loading image from path: {image_source}")
         image_source = Image.open(image_source)
-    if image_source.mode == "RGBA":
-        logger.info("Converting RGBA image to RGB")
+    if image_source.mode != "RGB":
+        logger.info(f"Converting {image_source.mode} image to RGB")
         image_source = image_source.convert("RGB")
     image_np = np.array(image_source)
     w, h = image_source.size
@@ -108,10 +108,8 @@ def check_ocr_box(
     if display_img:
         logger.info("Creating visualization of OCR results...")
         opencv_img = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)
-        bb = []
         for item in coord:
             x, y, a, b = get_xywh(item)
-            bb.append((x, y, a, b))
             # Convert float coordinates to integers for cv2.rectangle
             x_val = cast(float, x)
             y_val = cast(float, y)
@@ -123,11 +121,11 @@ def check_ocr_box(
                 opencv_img, (x_int, y_int), (x_int + a_int, y_int + b_int), (0, 255, 0), 2
             )
         plt.imshow(cv2.cvtColor(opencv_img, cv2.COLOR_BGR2RGB))
-    else:
-        if output_bb_format == "xywh":
-            bb = [get_xywh(item) for item in coord]
-        elif output_bb_format == "xyxy":
-            bb = [get_xyxy(item) for item in coord]
+
+    if output_bb_format == "xywh":
+        bb = [get_xywh(item) for item in coord]
+    elif output_bb_format == "xyxy":
+        bb = [get_xyxy(item) for item in coord]
 
     # Cast the bounding boxes to the expected type
     bb = cast(List[Tuple[float, float, float, float]], bb)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -88,11 +89,19 @@ def compute_gdp_per_occupation(
 
 
 def write_jsonl(records: list[dict], path: Path) -> None:
-    """Append records to a JSONL file."""
+    """Append records to a JSONL file, each on its own line.
+
+    An interrupted run can leave a half-written last line; a record added to
+    that line would be lost with it.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
+    with open(path, "ab+") as f:
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
         for rec in records:
-            f.write(json.dumps(rec, default=str) + "\n")
+            f.write((json.dumps(rec, default=str) + "\n").encode("utf-8"))
 
 
 def read_jsonl(path: Path) -> list[dict]:

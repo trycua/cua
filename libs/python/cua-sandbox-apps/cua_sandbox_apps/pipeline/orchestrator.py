@@ -154,7 +154,7 @@ async def run_orchestrator(
         if entry.get("app_type") in ("webapp", "library"):
             skipped_webapp += 1
             continue
-        entry_os = entry.get("os_support", [])
+        entry_os = entry.get("os_support") or []
         for os_type in supported_os:
             if os_type not in entry_os:
                 skipped_os += 1

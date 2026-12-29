@@ -281,7 +281,7 @@ async def run_search(
     brave_api_key: str | None = None,
 ) -> None:
     """Phase 1: gather N web searches per app entry."""
-    from .onet import read_jsonl
+    from .onet import read_jsonl, write_jsonl
 
     raw_entries = read_jsonl(input_path)
 
@@ -331,8 +331,7 @@ async def run_search(
                     brave_bucket=brave_bucket,
                     session=session,
                 )
-                with open(output_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(result, default=str) + "\n")
+                write_jsonl([result], output_path)
                 logger.info("Searched: %s", entry.get("name"))
 
             await asyncio.gather(*[_run_one(e) for e in remaining])
@@ -340,8 +339,7 @@ async def run_search(
 
         async def _run_one(entry: dict) -> None:  # type: ignore[no-redef]
             result = await _search_one(entry, n, sem)
-            with open(output_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(result, default=str) + "\n")
+            write_jsonl([result], output_path)
             logger.info("Searched: %s", entry.get("name"))
 
         await asyncio.gather(*[_run_one(e) for e in remaining])
@@ -515,6 +513,8 @@ def fetch_results(
     """
     import boto3
 
+    from .onet import write_jsonl
+
     bedrock = boto3.client("bedrock", region_name=region)
     s3 = boto3.client("s3", region_name=region)
 
@@ -556,35 +556,35 @@ def fetch_results(
     already_done = _already_enriched(output_path)
     logger.info("Skipping %d already-enriched entries on write", len(already_done))
 
-    with open(output_path, "a", encoding="utf-8") as out_f:
-        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
-            for obj in page.get("Contents", []):
-                key = obj["Key"]
-                if not key.endswith(_OUTPUT_SUFFIXES):
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if not key.endswith(_OUTPUT_SUFFIXES):
+                continue
+
+            logger.debug("Fetching %s", key)
+            s3_obj = s3.get_object(Bucket=bucket, Key=key)
+            raw = s3_obj["Body"].read()
+
+            if key.endswith(".gz"):
+                raw = gzip.decompress(raw)
+
+            # Not splitlines(): JSON text can hold other line separators, such as U+2028.
+            for line in raw.decode("utf-8").split("\n"):
+                line = line.strip()
+                if not line:
                     continue
-
-                logger.debug("Fetching %s", key)
-                s3_obj = s3.get_object(Bucket=bucket, Key=key)
-                raw = s3_obj["Body"].read()
-
-                if key.endswith(".gz"):
-                    raw = gzip.decompress(raw)
-
-                for line in raw.decode("utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
+                try:
+                    entry = _parse_batch_line(line)
+                    name_key = entry["name"].lower().strip()
+                    if name_key in already_done:
                         continue
-                    try:
-                        entry = _parse_batch_line(line)
-                        name_key = entry["name"].lower().strip()
-                        if name_key in already_done:
-                            continue
-                        already_done.add(name_key)
-                        out_f.write(json.dumps(entry, default=str) + "\n")
-                        count += 1
-                    except ValueError as e:
-                        logger.debug("Parse error on record: %s", e)
-                        errors += 1
+                    already_done.add(name_key)
+                    write_jsonl([entry], output_path)
+                    count += 1
+                except ValueError as e:
+                    logger.debug("Parse error on record: %s", e)
+                    errors += 1
 
     logger.info("Fetched %d entries (%d errors) → %s", count, errors, output_path)
     return count

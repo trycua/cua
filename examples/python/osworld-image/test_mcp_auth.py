@@ -189,6 +189,19 @@ class Example(unittest.TestCase):
             self.assertEqual(headers["authorization"], f"Bearer {TOKEN}")
         self.assertTrue(all(o["trust_env"] is False for o in self.httpx.options))
 
+    def test_a_failed_tool_is_an_error_not_text(self):
+        mcp = self.example.Mcp(self.sandbox(""), TOKEN)
+        reply = {"content": [{"type": "text", "text": "no such app"}], "isError": True}
+
+        async def call(method, params):
+            return reply
+
+        mcp.call = call
+        with self.assertRaisesRegex(RuntimeError, "launch_app failed: no such app"):
+            asyncio.run(mcp.tool("launch_app", name="x"))
+        reply["isError"] = False
+        self.assertEqual(asyncio.run(mcp.tool("launch_app", name="x")), "no such app")
+
 
 if __name__ == "__main__":
     unittest.main()

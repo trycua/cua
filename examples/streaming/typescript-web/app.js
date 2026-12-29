@@ -137,6 +137,9 @@ class Stream {
     await new Promise((ok, fail) => {
       this.ws.onopen = ok
       this.ws.onerror = () => fail(new Error(`media socket ${wsUrl} failed`))
+    }).catch(async (e) => {
+      await this.closeSession()
+      throw e
     })
   }
 
@@ -343,11 +346,15 @@ class Stream {
     this.playhead += n / rate
   }
 
+  async closeSession() {
+    try { await this.env.callJson("StreamService/CloseMedia", JSON.stringify({ mediaSessionId: this.sessionId })) } catch {}
+  }
+
   async close() {
     const endAt = performance.now()
     this.ws.close(1000)
     await Promise.race([this.closed, new Promise((ok) => setTimeout(ok, 2000))])
-    try { await this.env.callJson("StreamService/CloseMedia", JSON.stringify({ mediaSessionId: this.sessionId })) } catch {}
+    await this.closeSession()
     const flush = (d) => (d && d.state === "configured" ? Promise.race([d.flush().catch(() => {}), new Promise((ok) => setTimeout(ok, 1000))]) : null)
     await Promise.all([flush(this.decoder), ...[...this.tracks.values()].map((t) => flush(t.decoder))])
     this.decoder?.state !== "closed" && this.decoder?.close()
@@ -371,13 +378,18 @@ async function runStream(env, cfg, target, opts, during) {
   const s = new Stream(env, cfg, target, opts)
   await s.open()
   const deadline = s.openedAt + cfg.seconds * 1000
-  if (during) {
-    for (let i = 0; i < 100 && s.frames === 0 && performance.now() < deadline; i++) await sleep(50)
-    await during(s)
+  let endAt
+  try {
+    if (during) {
+      for (let i = 0; i < 100 && s.frames === 0 && performance.now() < deadline; i++) await sleep(50)
+      await during(s)
+    }
+    const left = deadline - performance.now()
+    if (left > 0) await sleep(left)
+  } finally {
+    // The page outlives a failed run: an open stream would keep recording.
+    endAt = await s.close()
   }
-  const left = deadline - performance.now()
-  if (left > 0) await sleep(left)
-  const endAt = await s.close()
   const first = s.firstFrameAt === null ? null : s.firstFrameAt - s.openedAt
   const span = s.firstFrameAt === null ? 0 : (endAt - s.firstFrameAt) / 1000
   let wav = null

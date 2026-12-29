@@ -170,9 +170,9 @@
       },
       {
        "aliases": [],
-       "default_value": "100",
+       "default_value": null,
        "env": null,
-       "help": "Maximum number of steps for agent execution (default: 100)",
+       "help": "Maximum number of steps for agent execution (default: the project's .cua/ config, else 100)",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,
@@ -648,9 +648,9 @@
       },
       {
        "aliases": [],
-       "default_value": "100",
+       "default_value": null,
        "env": null,
-       "help": "Maximum number of steps for agent execution (default: 100)",
+       "help": "Maximum number of steps for agent execution (default: the project's .cua/ config, else 100)",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,

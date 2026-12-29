@@ -38,18 +38,17 @@ pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; decoder.total_bytes() as usize];
     decoder.read_image(&mut buf)?;
 
-    // RGBA → RGB if needed (drop the alpha channel — JPEG can't store it).
-    let rgb_buf: Vec<u8> = if color == ColorType::Rgba8 {
-        buf.chunks_exact(4)
-            .flat_map(|px| [px[0], px[1], px[2]])
-            .collect()
+    if color == ColorType::Rgba8 {
+        encode_rgba(&buf, w, h, ScreenshotEncoding::Jpeg { quality })
     } else {
-        buf
-    };
+        encode_rgb_to_jpeg(&buf, w, h, quality)
+    }
+}
 
+fn encode_rgb_to_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     let mut jpeg_bytes = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
-    enc.encode(&rgb_buf, w, h, ColorType::Rgb8.into())?;
+    enc.encode(rgb, w, h, ColorType::Rgb8.into())?;
     Ok(jpeg_bytes)
 }
 
@@ -297,14 +296,14 @@ impl CapturedImage {
         } = match self {
             Self::Png(bytes) => {
                 let (w, h) = png_dimensions(&bytes)?;
-                if encoding == ScreenshotEncoding::Png && !needs_resize(w, h, max_dim) {
-                    return Ok((bytes, w, h));
+                if needs_resize(w, h, max_dim) {
+                    let (out_w, out_h) = resized_dimensions(w, h, max_dim);
+                    let out = encode_resized_png(&bytes, (w, h), (out_w, out_h), encoding)?;
+                    return Ok((out, out_w, out_h));
                 }
-                let png = resize_png_if_needed(&bytes, max_dim)?;
-                let (w, h) = png_dimensions(&png)?;
                 let out = match encoding {
-                    ScreenshotEncoding::Png => png,
-                    ScreenshotEncoding::Jpeg { quality } => png_bytes_to_jpeg(&png, quality)?,
+                    ScreenshotEncoding::Png => bytes,
+                    ScreenshotEncoding::Jpeg { quality } => png_bytes_to_jpeg(&bytes, quality)?,
                 };
                 return Ok((out, w, h));
             }
@@ -320,21 +319,21 @@ impl CapturedImage {
         } else {
             resize_rgba8(&rgba, w, h, out_w, out_h)
         };
-        let out = match encoding {
-            ScreenshotEncoding::Png => encode_rgba_to_png(&pixels, out_w, out_h)?,
-            ScreenshotEncoding::Jpeg { quality } => {
-                let rgb: Vec<u8> = pixels
-                    .chunks_exact(4)
-                    .flat_map(|px| [px[0], px[1], px[2]])
-                    .collect();
-                let mut jpeg_bytes = Vec::new();
-                let mut enc =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
-                enc.encode(&rgb, out_w, out_h, ColorType::Rgb8.into())?;
-                jpeg_bytes
-            }
-        };
+        let out = encode_rgba(&pixels, out_w, out_h, encoding)?;
         Ok((out, out_w, out_h))
+    }
+}
+
+fn encode_rgba(pixels: &[u8], w: u32, h: u32, encoding: ScreenshotEncoding) -> Result<Vec<u8>> {
+    match encoding {
+        ScreenshotEncoding::Png => encode_rgba_to_png(pixels, w, h),
+        ScreenshotEncoding::Jpeg { quality } => {
+            let rgb: Vec<u8> = pixels
+                .chunks_exact(4)
+                .flat_map(|px| [px[0], px[1], px[2]])
+                .collect();
+            encode_rgb_to_jpeg(&rgb, w, h, quality)
+        }
     }
 }
 
@@ -580,10 +579,24 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     if !needs_resize(w, h, max_dim) {
         return Ok(png_bytes.to_vec());
     }
+    encode_resized_png(
+        png_bytes,
+        (w, h),
+        resized_dimensions(w, h, max_dim),
+        ScreenshotEncoding::Png,
+    )
+}
+
+/// Keep each color type's existing resampler, then encode only the requested format.
+fn encode_resized_png(
+    png_bytes: &[u8],
+    (w, h): (u32, u32),
+    (new_w, new_h): (u32, u32),
+    encoding: ScreenshotEncoding,
+) -> Result<Vec<u8>> {
     if w == 0 || h == 0 {
         bail!("invalid image dimensions for resize: {w}x{h}");
     }
-    let (new_w, new_h) = resized_dimensions(w, h, max_dim);
 
     let cursor = std::io::Cursor::new(png_bytes);
     let decoder = image::codecs::png::PngDecoder::new(cursor)?;
@@ -595,13 +608,16 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
         ColorType::Rgba8 => {
             ensure_rgba_len(buf.len(), w, h, "resize_png_if_needed")?;
             let resized = resize_rgba8(&buf, w, h, new_w, new_h);
-            encode_rgba_to_png(&resized, new_w, new_h)
+            encode_rgba(&resized, new_w, new_h, encoding)
         }
         ColorType::Rgb8 => {
             let img = DynamicImage::ImageRgb8(
                 ImageBuffer::from_raw(w, h, buf).ok_or_else(|| anyhow!("invalid RGB buffer"))?,
             );
             let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
+            if let ScreenshotEncoding::Jpeg { quality } = encoding {
+                return encode_rgb_to_jpeg(resized.as_bytes(), new_w, new_h, quality);
+            }
             let mut out = Vec::new();
             resized.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
             Ok(out)
@@ -855,6 +871,36 @@ mod tests {
             let expected = resize_png_if_needed(&png, max_dim).unwrap();
             assert_eq!(bytes, expected, "max_dim {max_dim}");
             assert_eq!((w, h), png_dimensions(&expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn jpeg_from_png_matches_the_png_round_trip_for_rgb_and_rgba() {
+        let frame = gradient_frame(79, 43);
+        let rgba = encode_rgba_to_png(&frame.rgba, frame.width, frame.height).unwrap();
+        let rgb = image::load_from_memory_with_format(&rgba, ImageFormat::Png)
+            .unwrap()
+            .into_rgb8();
+        let mut rgb_png = Vec::new();
+        PngEncoder::new(&mut rgb_png)
+            .write_image(
+                rgb.as_raw(),
+                frame.width,
+                frame.height,
+                ColorType::Rgb8.into(),
+            )
+            .unwrap();
+        for source in [rgb_png, rgba] {
+            for cap in [0, 79, 37, 1] {
+                let resized = resize_png_if_needed(&source, cap).unwrap();
+                for quality in [45, 95] {
+                    let (bytes, w, h) = CapturedImage::Png(source.clone())
+                        .encode(cap, ScreenshotEncoding::Jpeg { quality })
+                        .unwrap();
+                    assert_eq!((w, h), png_dimensions(&resized).unwrap());
+                    assert_eq!(bytes, png_bytes_to_jpeg(&resized, quality).unwrap());
+                }
+            }
         }
     }
 

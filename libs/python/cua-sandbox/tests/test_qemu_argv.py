@@ -163,6 +163,30 @@ async def test_baremetal_start_and_resume(host, monkeypatch, tmp_path, os_type, 
     assert not any(socket.parent.exists() for socket in host.sockets)
 
 
+async def test_android_x86_forwards_its_exposed_ports(host, tmp_path):
+    image = Image.from_file(str(_disk(tmp_path)), os_type="android").expose(8080).expose(8000)
+    info = await QEMUBaremetalRuntime().start(image, "vm")
+    [cmd] = host.launched
+    [netdev] = [arg for arg in cmd if arg.startswith("user,")]
+    assert info.guest_server_port == 8000
+    assert info.exposed_ports == {8080: info.exposed_ports[8080], 8000: info.api_port}
+    # One forward each: a second one on the same host port stops QEMU.
+    forwards = [part for part in netdev.split(",") if part.startswith("hostfwd=")]
+    assert forwards == [
+        f"hostfwd=tcp:127.0.0.1:{info.api_port}-:8000",
+        f"hostfwd=tcp:127.0.0.1:{info.api_port + 1}-:5555",
+        f"hostfwd=tcp:127.0.0.1:{info.exposed_ports[8080]}-:8080",
+    ]
+
+
+async def test_an_exposed_port_leaves_the_adb_port_of_android_alone(host, monkeypatch, tmp_path):
+    ports = iter(range(9001, 9100))
+    monkeypatch.setattr("cua_sandbox.runtime.docker._find_free_port", lambda *_: next(ports))
+    image = Image.from_file(str(_disk(tmp_path)), os_type="android").expose(9001)
+    info = await QEMUBaremetalRuntime().start(image, "vm", api_port=9000)
+    assert info.exposed_ports == {9001: 9002}
+
+
 async def test_aarch64_paths_are_escaped(host, monkeypatch, tmp_path):
     code = tmp_path / "code,x=y.fd"
     code.write_bytes(b"code")
@@ -210,8 +234,10 @@ async def test_a_callers_disk_is_only_a_backing_file(host, tmp_path, runtime_cla
     else:
         image, opts = Image.linux(kind="vm"), {"disk_path": str(disk)}
     runtime = runtime_class(**({"use_sdk": False} if runtime_class is QEMUBaremetalRuntime else {}))
-    for _ in range(2):  # a name that is used again gets a new overlay
-        await runtime.start(image, "vm", ephemeral=ephemeral, **opts)
+    # An ephemeral name that is used again gets a new overlay.
+    names = ["vm", "vm" if ephemeral else "vm-2"]
+    for name in names:
+        await runtime.start(image, name, ephemeral=ephemeral, **opts)
     drives = [cmd[cmd.index("-drive") + 1] for cmd in host.launched]
     assert len(set(drives)) == 2
     for drive in drives:
@@ -219,7 +245,8 @@ async def test_a_callers_disk_is_only_a_backing_file(host, tmp_path, runtime_cla
         assert booted.parent == overlay.images_dir().resolve() / "sessions"
         backing = Path(overlay.read_header(booted).backing)
         assert backing != booted and backing.samefile(disk)
-    await runtime.stop("vm")
+    for name in names:
+        await runtime.stop(name)
     assert disk.read_bytes() == original
 
 

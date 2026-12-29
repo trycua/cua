@@ -48,6 +48,7 @@ import asyncio
 import logging
 import os
 import random
+import secrets
 import time
 import warnings
 from contextlib import asynccontextmanager
@@ -148,12 +149,19 @@ def _overlay_specs(overlay: Any) -> list:
 
 async def _with_overlays(sandbox: "Sandbox", overlay: Any) -> "Sandbox":
     """Applies ``overlay`` to a new sandbox; deletes it if that fails (a
-    sandbox that cannot run the build under test is not returned)."""
+    sandbox that cannot run the build under test is not returned). One that was
+    there before is kept."""
     if not overlay:
         return sandbox
     try:
         await sandbox.overlay(overlay)
     except BaseException:
+        if getattr(getattr(sandbox, "_runtime_info", None), "preexisting", False):
+            try:
+                await sandbox.disconnect()
+            except Exception:  # noqa: BLE001 - the overlay error is the one to raise
+                logger.warning("could not disconnect from sandbox %r", sandbox.name)
+            raise
         # Nobody gets this sandbox. destroy() only stops a persistent one, which
         # would keep its name and its disk.
         sandbox._ephemeral = True
@@ -2274,7 +2282,8 @@ _NOUNS = [
 
 
 def _random_name() -> str:
-    return f"{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}"
+    # The words alone are 10,000 names: 100 sandboxes would often share one.
+    return f"{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}-{secrets.token_hex(4)}"
 
 
 def _fallback_transport(

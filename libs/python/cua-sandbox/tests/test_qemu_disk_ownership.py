@@ -1480,56 +1480,35 @@ async def test_baremetal_popen_concurrent_first_wins_second_fails_keeps_first_pr
     assert rt._session_disks == {}
 
 
-async def test_cross_backend_native_to_legacy_with_stale_native_state_routes_and_cleans_up(
+async def test_a_legacy_vm_does_not_take_the_name_of_a_native_sandbox(
     runtime, monkeypatch, launches, tmp_path
 ):
     monkeypatch.delenv("CUA_SANDBOX_LEGACY_QEMU", raising=False)
-    _patch_uuid_tokens(monkeypatch, "12121212" * 4, "56565656" * 4)
     deleted = _patch_native_sdk(monkeypatch)
-    states: dict[str, dict] = {
-        "vm": {"name": "vm", "runtime_type": "qemu", "services": {"env": 3211}},
-        "vm-direct": {"name": "vm-direct", "runtime_type": "qemu", "services": {"env": 3211}},
-    }
+    states: dict[str, dict] = {}
     monkeypatch.setattr(sandbox_state, "load", lambda name: states.get(name))
     monkeypatch.setattr(sandbox_state, "delete", lambda name: states.pop(name, None))
 
     native_img = Image.from_file(str(_disk(tmp_path / "linux.qcow2")), os_type="linux").run("true")
-    android_disk = _disk(tmp_path / "android.qcow2")
-    legacy_layered = Image.from_file(str(android_disk), os_type="android").run("true")
-    ovl_native = tmp_path / "ovl" / "vm.q"
-    ovl_legacy = tmp_path / "ovl" / "vm-12121212.q"
+    android_disk = Image.from_file(str(_disk(tmp_path / "android.qcow2")), os_type="android")
+    native_overlay = tmp_path / "ovl" / "vm.q"
 
     await runtime.start(native_img, "vm")
-    assert ovl_native.exists()
+    states["vm"] = {"name": "vm", "runtime_type": "qemu", "services": {"env": 3211}}
 
-    # Unstopped native -> legacy ephemeral=True leaves native state intact on disk.
-    await runtime.start(legacy_layered, "vm", ephemeral=True)
-    assert ovl_legacy.exists()
-    assert sandbox_state.load("vm") is not None
-
+    # Stopping a second VM of that name would delete the disk of the first.
     launches.clear()
+    for image in (android_disk.run("true"), android_disk):
+        with pytest.raises(RuntimeError, match="'vm' already exists"):
+            await runtime.start(image, "vm", ephemeral=True)
+    assert launches == [] and deleted == []
+    assert [p.name for p in native_overlay.parent.iterdir()] == ["vm.q"]
+    assert "vm" in states
+
+    # stop() still goes to the backend that has the sandbox.
     await runtime.stop("vm")
-    assert deleted == []
-    assert _stop_commands(launches)
-    assert not ovl_legacy.exists()
-    assert not ovl_native.exists()
-    assert runtime._session_disks == {}
-    assert runtime._retired_session_disks == {}
-    assert runtime._native._session_disks == {}
-    assert runtime._native._retired_session_disks == {}
-    assert "vm" not in runtime._legacy_names
-
-    # A caller's disk without layers (no Popen entry) also overrides stale state.
-    launches.clear()
-    await runtime.start(Image.from_file(str(android_disk), os_type="android"), "vm-direct")
-    ovl_direct = runtime._session_disks["vm-direct"]
-    assert ovl_direct.exists() and ovl_direct != android_disk
-    assert "vm-direct" not in runtime._processes
-    await runtime.stop("vm-direct")
-    assert deleted == []
-    assert _stop_commands(launches)
-    assert android_disk.read_bytes() == b"caller data" and not ovl_direct.exists()
-    assert "vm-direct" not in runtime._legacy_names
+    assert deleted == ["vm"]
+    assert not native_overlay.exists()
 
 
 async def test_cross_backend_unstopped_legacy_to_native_cleans_up_both_overlays(

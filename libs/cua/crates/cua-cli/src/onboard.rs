@@ -587,7 +587,9 @@ mod tests {
         std::fs::create_dir(&tmp).unwrap();
         let bin = home.path().join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
-        std::os::unix::fs::symlink("/bin/echo", bin.join("cua")).unwrap();
+        let stub = bin.join("cua");
+        std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let src = InstallSource::Tarball {
             url: "https://b/x.tgz".into(),
             sha256: SHA.into(),

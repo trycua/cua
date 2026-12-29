@@ -30,10 +30,10 @@ use crate::audit::{AuditEntry, Verification};
 #[cfg(any(unix, windows))]
 use crate::broker::StageSink;
 use crate::broker::{
-    AccessRequest, ApproveOptions, Broker, Decision, ImportReport, ImportSpec, InitRequest,
-    Inventory, ItemPage, LockOutcome, LoginOutcome, LoginRequest, PasswordImportSpec, PendingView,
-    RuleSpec, SiteIcon, Status, TeleportOutcome, TeleportRequest, TeleportStage, UnlockRequest,
-    VerifyPassphraseRequest,
+    AccessRequest, ApproveOptions, Broker, Decision, DeliveryOptions, ImportReport, ImportSpec,
+    InitRequest, Inventory, ItemPage, LockOutcome, LoginOutcome, LoginRequest, PasswordImportSpec,
+    PendingView, RuleSpec, SiteIcon, Status, TeleportOutcome, TeleportRequest, TeleportStage,
+    UnlockRequest, VerifyPassphraseRequest,
 };
 use crate::caller::{CallerIdentity, TrustPolicy};
 use crate::model::{Delivery, Grant, ItemPolicy, UnattendedRule, UnlockPolicy};
@@ -185,7 +185,15 @@ pub enum Request {
         id: String,
     },
     /// Teleport items to a target.
-    Teleport(TeleportRequest),
+    Teleport {
+        /// What to deliver, and where.
+        #[serde(flatten)]
+        request: TeleportRequest,
+        /// The user's choices. Older clients never sent any: the strict
+        /// ones. An older daemon ignores them, which is as strict.
+        #[serde(default)]
+        options: DeliveryOptions,
+    },
     /// Import and immediately teleport, as one call with one presence
     /// confirmation (`Broker::import_and_teleport`): what a direct
     /// (non-MCP) teleport uses instead of exporting and uploading on its
@@ -206,6 +214,9 @@ pub enum Request {
         /// says otherwise (older clients never sent it).
         #[serde(default = "default_true")]
         launch: bool,
+        /// The user's choices, as in [`Request::Teleport`].
+        #[serde(default)]
+        options: DeliveryOptions,
     },
     /// Wipe deliveries on a target.
     Release {
@@ -424,17 +435,22 @@ pub async fn dispatch(broker: &Broker, caller: &CallerIdentity, req: Request) ->
         Request::ListRules => reply!(broker.list_rules(caller).await),
         Request::AddRule(spec) => reply!(broker.add_rule(caller, spec).await),
         Request::RemoveRule { id } => reply!(broker.remove_rule(caller, &id).await),
-        Request::Teleport(r) => reply!(broker.teleport(caller, r).await),
+        Request::Teleport { request, options } => {
+            reply!(broker.teleport_with_options(caller, request, options).await)
+        }
         Request::ImportAndTeleport {
             spec,
             target,
             save,
             launch,
-            ..
+            options,
+            progress: _,
         } => {
             reply!(
                 broker
-                    .import_and_teleport_launching(caller, spec, target, save, launch, None)
+                    .import_and_teleport_with_options(
+                        caller, spec, target, save, launch, options, None
+                    )
                     .await
             )
         }
@@ -1144,9 +1160,19 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                 save,
                 progress: true,
                 launch,
+                options,
             }) => {
-                match teleport_streaming(&mut stream, &broker, &caller, spec, target, save, launch)
-                    .await
+                match teleport_streaming(
+                    &mut stream,
+                    &broker,
+                    &caller,
+                    spec,
+                    target,
+                    save,
+                    launch,
+                    options,
+                )
+                .await
                 {
                     Some(r) => r,
                     None => return,
@@ -1172,6 +1198,7 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 /// the reply is returned for the caller to write. None when the client went
 /// away (the teleport still finishes).
 #[cfg(any(unix, windows))]
+#[allow(clippy::too_many_arguments)]
 async fn teleport_streaming<S: AsyncWriteExt + Unpin>(
     stream: &mut S,
     broker: &Broker,
@@ -1180,12 +1207,21 @@ async fn teleport_streaming<S: AsyncWriteExt + Unpin>(
     target: String,
     save: bool,
     launch: bool,
+    options: DeliveryOptions,
 ) -> Option<Response> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TeleportStage>();
     let sink: StageSink = Arc::new(move |s| {
         let _ = tx.send(s);
     });
-    let work = broker.import_and_teleport_launching(caller, spec, target, save, launch, Some(sink));
+    let work = broker.import_and_teleport_with_options(
+        caller,
+        spec,
+        target,
+        save,
+        launch,
+        options,
+        Some(sink),
+    );
     tokio::pin!(work);
     let mut connected = true;
     let mut sent = 0usize;
@@ -1619,7 +1655,16 @@ impl KeyvaultClient {
     }
     /// Teleport.
     pub async fn teleport(&mut self, req: TeleportRequest) -> Result<TeleportOutcome> {
-        self.typed(&Request::Teleport(req)).await
+        self.teleport_with_options(req, DeliveryOptions::default())
+            .await
+    }
+    /// [`Self::teleport`] with the user's [`DeliveryOptions`].
+    pub async fn teleport_with_options(
+        &mut self,
+        request: TeleportRequest,
+        options: DeliveryOptions,
+    ) -> Result<TeleportOutcome> {
+        self.typed(&Request::Teleport { request, options }).await
     }
     /// Import and immediately teleport in one call, one presence
     /// confirmation (first party). `save`: keep the captured item(s) in the
@@ -1636,6 +1681,7 @@ impl KeyvaultClient {
             save,
             progress: false,
             launch: true,
+            options: DeliveryOptions::default(),
         })
         .await
     }
@@ -1659,6 +1705,27 @@ impl KeyvaultClient {
         target: String,
         save: bool,
         launch: bool,
+        on: impl FnMut(TeleportStage) + Send,
+    ) -> Result<TeleportOutcome> {
+        self.import_and_teleport_with_options(
+            spec,
+            target,
+            save,
+            launch,
+            DeliveryOptions::default(),
+            on,
+        )
+        .await
+    }
+    /// [`Self::import_and_teleport_launching`] with the user's
+    /// [`DeliveryOptions`].
+    pub async fn import_and_teleport_with_options(
+        &mut self,
+        spec: ImportSpec,
+        target: String,
+        save: bool,
+        launch: bool,
+        options: DeliveryOptions,
         mut on: impl FnMut(TeleportStage) + Send,
     ) -> Result<TeleportOutcome> {
         let v = self
@@ -1669,6 +1736,7 @@ impl KeyvaultClient {
                     save,
                     progress: true,
                     launch,
+                    options,
                 },
                 &mut on,
             )
@@ -2184,6 +2252,10 @@ mod tests {
             Request::ImportAndTeleport {
                 progress: false,
                 launch: true,
+                options: DeliveryOptions {
+                    close_running_app: false,
+                    relay_plaintext_ack: false,
+                },
                 ..
             }
         ));

@@ -4,8 +4,7 @@ GitHub checks this statically when it starts a run, including for jobs whose
 `if:` is false. A violation does not fail a job. The whole run ends as
 `startup_failure` with no jobs, no log and no annotation reachable from the
 API. `nightly-cua-driver` sat in that state from 20 to 24 Oct 2026 because
-`cd-rust-cua-driver.yml` gained a `staging-gate` job that asks for
-`statuses: read` (#5539) while the nightly caller grants no `statuses` scope.
+a skipped job requested `statuses: read` (#5539) without a matching grant.
 actionlint does not check this, so this test does.
 
 Only callers that declare `permissions` (at workflow or job level) are checked.

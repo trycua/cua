@@ -1,19 +1,12 @@
 #!/usr/bin/env bash
-# Driver records a pending status before dispatch, then checks it once after
-# verifying the archives. Only that gate may defer. Publication must recheck
-# the same green status ID and full digest. See cua_driver_staging.py.
+# Wait for a green staging smoke on the exact Spaces release commit.
+# A break-glass override requires a reason and is recorded in the job summary.
 #
-# Spaces retains its own bounded wait and explicit break-glass inputs.
-# Usage: require_staging_smoke.sh <component> <sha> [--defer]
+# Usage: require_staging_smoke.sh <component> <sha>
 set -euo pipefail
 
 component="${1:?component}"
 sha="${2:?sha}"
-if [[ "$component" == cua-driver ]]; then
-  mode=require
-  if [[ "${3:-}" == --defer ]]; then mode=gate; fi
-  exec python3 "$(dirname "$0")/cua_driver_staging.py" "$mode" "$sha"
-fi
 repo="${GITHUB_REPOSITORY:?}"
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 

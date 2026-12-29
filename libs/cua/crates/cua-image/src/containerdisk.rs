@@ -292,7 +292,7 @@ pub async fn pull(
             continue;
         }
         let blob = cache.blob_path(&layer.digest)?;
-        if !blob.exists() {
+        if !cache.has_intact_blob(layer).await? {
             tracing::info!(reference, digest = %layer.digest, size = layer.size, "pulling containerDisk layer");
             client
                 .blob_to_file_with_progress(&pinned, layer, &blob, |n| progress.downloaded(n))

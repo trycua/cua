@@ -456,7 +456,11 @@ impl RegistryClient {
         })
         .await
         .map_err(|e| ImageError::Registry(e.to_string()))??;
-        if tokio::fs::metadata(dest).await.is_ok() {
+        // One of another size was cut short: it is replaced.
+        if tokio::fs::metadata(dest)
+            .await
+            .is_ok_and(|m| m.len() == desc.size)
+        {
             return Ok(());
         }
         let layer = oci_client::manifest::OciDescriptor {
@@ -498,6 +502,14 @@ impl RegistryClient {
                 actual,
             });
         }
+        // On disk before it gets its name: a power cut must not leave the
+        // name on a file with none, or half, of its bytes.
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .await?
+            .sync_all()
+            .await?;
         tokio::fs::rename(&partial, dest).await?;
         Ok(())
     }

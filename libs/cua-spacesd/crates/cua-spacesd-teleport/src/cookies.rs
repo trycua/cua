@@ -525,9 +525,9 @@ mod tests {
         );
     }
     use super::*;
+    use crate::host::FakeHost;
     #[cfg(target_os = "macos")]
-    use crate::host::EffectKind;
-    use crate::host::{FakeHost, HostOutput};
+    use crate::host::{EffectKind, HostOutput};
     use std::sync::Arc;
 
     /// A `Cookies` database shaped the way a real Chrome first-run creates
@@ -577,6 +577,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn keychain_fake(home: &Path) -> Arc<FakeHost> {
         // No pre-existing item: a secret READ (`find-generic-password ... -w`)
         // fails, so `ensure_safe_storage_secret` takes the create path. Every
@@ -886,6 +887,7 @@ mod tests {
         assert_eq!((prio, scheme, port, key.as_str()), (1, 0, -1, ""));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn never_launched_profile_creates_the_keychain_key_on_macos() {
         let dir = tempfile::tempdir().unwrap();

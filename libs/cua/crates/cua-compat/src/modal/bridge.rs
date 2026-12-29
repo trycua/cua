@@ -12,9 +12,10 @@ use bytes::{Buf, Bytes, BytesMut};
 use cua_proto::env::v1 as pb;
 use cua_spacesd_client::{ProcessEvent, ProcessHandle, SpacesdClient};
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 /// The guest side, placed at `/__modal/_cua_bridge.py`.
 pub const SCRIPT: &str = include_str!("_cua_bridge.py");
@@ -27,6 +28,11 @@ const EXIT: u8 = 5;
 
 /// The largest frame taken from the guest; the script sends 64 KiB pieces.
 const MAX_FRAME: usize = 1 << 20;
+
+/// Most connections one container has open to the gateway. The code in it
+/// picks how many it asks for, and each takes sockets of this process, which
+/// every sandbox shares.
+const MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FrameTooLarge(pub usize);
@@ -164,6 +170,7 @@ pub async fn serve(
 ) -> Option<i32> {
     let mut dec = Decoder::default();
     let mut conns: HashMap<u32, mpsc::UnboundedSender<Option<Bytes>>> = HashMap::new();
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut lines = [String::new(), String::new()];
     let mut entry_exit: Option<i32> = None;
     let mut bridge_exit: Option<i32> = None;
@@ -185,9 +192,17 @@ pub async fn serve(
                     };
                     match kind {
                         OPEN => {
+                            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                                let _ = to_guest.send(frame(CLOSE, conn, &[]));
+                                continue;
+                            };
                             let (tx, rx) = mpsc::unbounded_channel();
                             conns.insert(conn, tx);
-                            tokio::spawn(connection(conn, rx, api.clone(), to_guest.clone()));
+                            let relay = connection(conn, rx, api.clone(), to_guest.clone());
+                            tokio::spawn(async move {
+                                relay.await;
+                                drop(slot);
+                            });
                         }
                         DATA => {
                             if let Some(tx) = conns.get(&conn) {
@@ -309,6 +324,39 @@ mod tests {
         let end = serve(&mut rx, to_guest, "127.0.0.1:1".into(), logs);
         let code = tokio::time::timeout(std::time::Duration::from_secs(5), end).await;
         assert_eq!(code.expect("the bridge ended"), None);
+    }
+
+    /// Code in a container cannot use up the sockets of the gateway.
+    #[tokio::test]
+    async fn a_container_has_a_bounded_number_of_connections() {
+        const ACCEPTED: u32 = 40;
+        const OPENED: u32 = 160;
+        let gw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = gw.local_addr().unwrap().to_string();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (to_guest, mut guest) = mpsc::unbounded_channel();
+        let open = |conn| tx.send(Out::Stdout(frame(OPEN, conn, &[]))).unwrap();
+        let logs: LogSink = std::sync::Arc::new(|_, _| {});
+        let bridge = tokio::spawn(async move { serve(&mut rx, to_guest, api, logs).await });
+        // The gateway keeps every connection it gets. It accepts some first:
+        // the system refuses connections past 128 that wait to be accepted,
+        // which is not the limit tested here.
+        let mut kept = Vec::new();
+        for conn in 0..ACCEPTED {
+            open(conn);
+            kept.push(gw.accept().await.unwrap());
+        }
+        (ACCEPTED..OPENED).for_each(open);
+        // The ones past the limit are closed at once.
+        let wait = std::time::Duration::from_secs(5);
+        for conn in 128..OPENED {
+            let got = tokio::time::timeout(wait, guest.recv()).await;
+            assert_eq!(got.expect("refused"), Some(frame(CLOSE, conn, &[])));
+        }
+        assert!(guest.try_recv().is_err());
+        tx.send(Out::Exit(Some(0))).unwrap();
+        bridge.await.unwrap();
+        drop((gw, kept));
     }
 
     #[test]

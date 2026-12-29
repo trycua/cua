@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing_subscriber::EnvFilter;
@@ -39,7 +40,11 @@ impl Drop for DiagnosticsGuard {
 
 pub fn init(component: &str) -> Result<DiagnosticsGuard, Box<dyn Error + Send + Sync>> {
     let directory = log_directory();
-    create_log_directory(&directory)?;
+    if directory == shared_log_directory() {
+        create_shared_log_directory(&directory)?;
+    } else {
+        create_log_directory(&directory)?;
+    }
     archive_legacy_log(&directory, component)?;
     restrict_existing_logs(&directory, component)?;
     let path = directory.join(format!("{component}.panic.log"));
@@ -172,6 +177,50 @@ fn create_log_directory(directory: &Path) -> io::Result<()> {
     builder.create(directory)
 }
 
+/// [`create_log_directory`] for the one under the system's temporary
+/// directory, where another user can make it first and fill it with links to
+/// this user's files: each folder of it must be a real one of this user's.
+fn create_shared_log_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let user = own_uid()?;
+        for folder in directory.parent().into_iter().chain([directory]) {
+            create_log_directory(folder)?;
+            let metadata = fs::symlink_metadata(folder)?;
+            if !metadata.is_dir() || metadata.uid() != user {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} belongs to another user or is a link: remove it, or set CUA_ENV_LOG_DIR",
+                        folder.display()
+                    ),
+                ));
+            }
+            if metadata.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    create_log_directory(directory)
+}
+
+/// The user this process makes files as: the owner of one it just made.
+#[cfg(unix)]
+fn own_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let path = std::env::temp_dir().join(format!(".cua-log-{}-{nanos}", std::process::id()));
+    let file = open_private(OpenOptions::new().write(true).create_new(true), &path)?;
+    let user = file.metadata().map(|metadata| metadata.uid());
+    fs::remove_file(&path)?;
+    user
+}
+
 /// Opens a log file only the user can read, whatever the umask is and
 /// whatever mode an older version left it with.
 fn open_private(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
@@ -229,13 +278,19 @@ fn cap_panic_log(path: &Path) -> std::io::Result<()> {
     f.seek(SeekFrom::Start(len - keep))?;
     let mut tail = Vec::with_capacity(keep as usize);
     f.take(keep).read_to_end(&mut tail)?;
-    let tmp = path.with_extension("log.tmp");
-    open_private(
-        OpenOptions::new().create(true).write(true).truncate(true),
-        &tmp,
-    )?
-    .write_all(&tail)?;
-    fs::rename(tmp, path)
+    // This process's own, and a new file: never one another process is
+    // writing, or what a link at this name points to.
+    let tmp = path.with_extension(format!("log.{}.tmp", std::process::id()));
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    open_private(OpenOptions::new().create_new(true).write(true), &tmp)?
+        .write_all(&tail)
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 fn archive_legacy_log(directory: &Path, component: &str) -> std::io::Result<()> {
@@ -313,8 +368,17 @@ fn log_directory() -> PathBuf {
     if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|path| !path.is_empty()) {
         return PathBuf::from(state).join("cua-spacesd/logs");
     }
+    shared_log_directory()
+}
+
+/// Where logs go when the environment names no place of the user's own.
+fn shared_log_directory() -> PathBuf {
     std::env::temp_dir().join("cua-spacesd/logs")
 }
+
+/// Held while the panic log is written and capped: threads can panic at the
+/// same time.
+static PANIC_LOG: Mutex<()> = Mutex::new(());
 
 fn install_panic_hook(path: PathBuf) {
     std::panic::set_hook(Box::new(move |panic| {
@@ -340,6 +404,7 @@ fn install_panic_hook(path: PathBuf) {
             .map(|duration| duration.as_millis())
             .unwrap_or(0);
         let backtrace = Backtrace::force_capture();
+        let writing = PANIC_LOG.lock().unwrap_or_else(PoisonError::into_inner);
         if let Ok(mut file) = open_private(OpenOptions::new().create(true).append(true), &path) {
             let _ = writeln!(
                 file,
@@ -348,6 +413,9 @@ fn install_panic_hook(path: PathBuf) {
             );
             let _ = file.flush();
         }
+        // A process that survives its panics never comes back to `init`.
+        let _ = cap_panic_log(&path);
+        drop(writing);
         tracing::error!(%location, %payload, %backtrace, "RCDP process panicked");
     }));
 }

@@ -353,8 +353,10 @@ impl Telemetry {
                 let _files = lock(&self.inner.files);
                 fsutil::remove(&dir.join(SPOOL_FILE))?;
                 // Off also stops linking; the next sign-in offers it again.
-                fsutil::remove(&dir.join(link::ACCOUNT_FILE))?;
-                fsutil::remove(&dir.join(link::LINKED_FILE))?;
+                // An install id that was linked is part of the account's
+                // person, so it goes too: events after opting back in are
+                // not that person's.
+                self.unlink(&dir)?;
                 fsutil::remove(&dir.join(link::CHECKED_FILE))?;
             }
         }

@@ -96,6 +96,16 @@ fn all_categories() -> Vec<String> {
 }
 
 impl Registration {
+    /// Whether this registration is of the phone `token` names. An APNs
+    /// token is hex: its case says nothing.
+    fn holds(&self, token: &str) -> bool {
+        let hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit());
+        self.token == token
+            || (self.platform == Platform::Ios
+                && hex(token)
+                && self.token.eq_ignore_ascii_case(token))
+    }
+
     /// Whether this phone takes alerts of `kind`.
     pub fn takes(&self, kind: EventKind) -> bool {
         let c = match kind {
@@ -228,12 +238,12 @@ impl State {
             let replaces_bound = mine.is_some_and(|a| {
                 a.phones
                     .iter()
-                    .any(|p| p.bound && (p.id == reg.id || p.token == reg.token))
+                    .any(|p| p.bound && (p.id == reg.id || p.holds(&reg.token)))
             });
             let unbound = mine.map_or(0, |a| {
                 a.phones
                     .iter()
-                    .filter(|p| !p.bound && p.id != reg.id && p.token != reg.token)
+                    .filter(|p| !p.bound && p.id != reg.id && !p.holds(&reg.token))
                     .count()
             });
             if replaces_bound || unbound >= MAX_UNBOUND {
@@ -246,7 +256,7 @@ impl State {
                 if same_phone {
                     reg.created_at = p.created_at;
                 }
-                !(same_phone || p.token == reg.token)
+                !(same_phone || p.holds(&reg.token))
             });
         }
         let mine = self.accounts.entry(account.to_string()).or_default();
@@ -485,7 +495,7 @@ impl Registry {
         st.accounts.iter().find_map(|(acct, a)| {
             a.phones
                 .iter()
-                .find(|p| p.token == token)
+                .find(|p| p.holds(token))
                 .map(|p| (acct.clone(), p.id.clone()))
         })
     }
@@ -504,7 +514,7 @@ impl Registry {
     /// Removes the registration with `token` of `account`, if any.
     pub fn unregister_token(&self, account: &str, token: &str) -> Result<bool, RegistryError> {
         let removed = self.change(|st| {
-            if st.remove_phones(account, |p| p.token == token) {
+            if st.remove_phones(account, |p| p.holds(token)) {
                 Ok(())
             } else {
                 Err(RegistryError::NotFound)
@@ -932,6 +942,41 @@ mod tests {
         reg(&r, "a", 1, 1).unwrap();
         let padded = format!(" {}\n", tok(1));
         assert_eq!(r.holder(&padded), Some(("a".to_string(), dev(1))));
+    }
+
+    /// The relay refuses to move a token another account's enrolled phone
+    /// holds: writing its hex in the other case does not hide the holder.
+    #[test]
+    fn an_apns_token_is_one_phone_in_either_case() {
+        let r = Registry::in_memory();
+        let upper = tok(0xab).to_uppercase();
+        let register = |acct: &str, n: u8, platform, token: &str, bound| {
+            r.register(
+                acct,
+                &dev(n),
+                platform,
+                token,
+                "",
+                false,
+                "",
+                None,
+                "",
+                bound,
+            )
+        };
+        reg(&r, "a", 1, 0xab).unwrap();
+        assert_eq!(r.holder(&upper), Some(("a".to_string(), dev(1))));
+        // Nobody unenrolled replaces the enrolled phone's registration.
+        assert!(register("a", 2, Platform::Ios, &upper, false).is_err());
+        // The phone signed in as someone else: it has one registration.
+        register("b", 3, Platform::Ios, &upper, true).unwrap();
+        assert!(r.phones("a").is_empty());
+        assert_eq!(r.phones("b").len(), 1);
+        assert!(r.unregister_token("b", &tok(0xab)).unwrap());
+
+        // The case of an Android token is part of it.
+        register("a", 4, Platform::Android, &upper, true).unwrap();
+        assert_eq!(r.holder(&tok(0xab)), None);
     }
 
     #[cfg(unix)]

@@ -577,12 +577,18 @@ impl IconCache {
             return;
         };
         let written = std::fs::create_dir_all(dir).and_then(|_| {
+            // The files of the other form are of an icon the app no longer
+            // has, and a lookup could still find them.
             if icon.content_type == "image/svg+xml" {
-                write_atomic(&svg, &icon.bytes)
+                write_atomic(&svg, &icon.bytes)?;
+                let _ = std::fs::remove_file(&png2);
+                let _ = std::fs::remove_file(&png1);
             } else {
                 write_atomic(&png2, &icon.bytes)?;
-                write_atomic(&png1, &icon.bytes_1x)
+                write_atomic(&png1, &icon.bytes_1x)?;
+                let _ = std::fs::remove_file(&svg);
             }
+            Ok(())
         });
         if let Some(none) = self.negative_path(key) {
             let _ = std::fs::remove_file(none);
@@ -698,10 +704,15 @@ fn touch(path: &Path) {
 #[cfg(test)]
 mod tests;
 
+/// Most memory the previews of a [`Thumbnails`] take. The guest picks a
+/// preview's bytes, so their number alone bounds nothing.
+const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
+
 /// Live window previews (the teleport picker's tiles, window-drag
 /// previews): kept in memory only and only for a few seconds, so a grid
 /// that redraws or scrolls asks the window once, and a preview is never
-/// more than [`Thumbnails::ttl`] old.
+/// more than [`Thumbnails::ttl`] old. An expired one is dropped at the next
+/// call, and all of them together stay under [`MAX_PREVIEW_BYTES`].
 pub struct Thumbnails {
     ttl: Duration,
     capacity: usize,
@@ -735,19 +746,25 @@ impl Thumbnails {
     /// A fresh cached preview for `key`, if any (`Some(None)`: captured,
     /// nothing to show).
     pub fn get(&self, key: &str) -> Option<Option<Arc<Vec<u8>>>> {
-        let entries = self.entries.lock().expect("thumbnails");
-        entries
-            .get(key)
-            .filter(|(at, _)| at.elapsed() < self.ttl)
-            .map(|(_, v)| v.clone())
+        let mut entries = self.entries.lock().expect("thumbnails");
+        entries.retain(|_, (at, _)| at.elapsed() < self.ttl);
+        entries.get(key).map(|(_, v)| v.clone())
     }
 
-    /// Stores a capture (`None`: the window gave nothing).
+    /// Stores a capture (`None`: the window gave nothing). One larger than
+    /// the whole budget is returned and not kept.
     pub fn put(&self, key: &str, png: Option<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
         let value = png.map(Arc::new);
         let mut entries = self.entries.lock().expect("thumbnails");
-        entries.retain(|_, (at, _)| at.elapsed() < self.ttl);
-        while entries.len() >= self.capacity {
+        entries.retain(|k, (at, _)| k != key && at.elapsed() < self.ttl);
+        let size = |v: &Option<Arc<Vec<u8>>>| v.as_ref().map_or(0, |b| b.len());
+        let new = size(&value);
+        if new > MAX_PREVIEW_BYTES {
+            return value;
+        }
+        while entries.len() >= self.capacity
+            || entries.values().map(|(_, v)| size(v)).sum::<usize>() + new > MAX_PREVIEW_BYTES
+        {
             let Some(oldest) = entries
                 .iter()
                 .min_by_key(|(_, (at, _))| *at)

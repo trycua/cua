@@ -43,8 +43,10 @@ rm -f "/tmp/.X${N}-lock" "/tmp/.X11-unix/X${N}"
 SECURITY_ARGS=(-SecurityTypes None)
 if [ "$X_SERVER" = xvnc ] && [ -n "${VNC_PASSWORD:-}" ]; then
     mkdir -p "$HOME/.vnc"
-    printf '%s\n' "$VNC_PASSWORD" | vncpasswd -f >"$HOME/.vnc/passwd"
-    chmod 600 "$HOME/.vnc/passwd"
+    # Private from its first byte; a file left by an earlier start keeps its
+    # mode when it is written over, so replace it.
+    rm -f "$HOME/.vnc/passwd"
+    (umask 077; printf '%s\n' "$VNC_PASSWORD" | vncpasswd -f >"$HOME/.vnc/passwd")
     SECURITY_ARGS=(-SecurityTypes VncAuth -PasswordFile "$HOME/.vnc/passwd")
 fi
 unset VNC_PASSWORD

@@ -116,6 +116,19 @@ class EntrypointTest(ScriptTest):
         (self.tmp / "vm.crash").touch()
         self.assertEqual(process.wait(timeout=5), 7)
 
+    def test_the_windows_container_ends_with_the_vm(self):
+        process = self.boot("windows")
+        self.wait_for_output(self.READY)
+        (self.tmp / "vm.crash").touch()
+        self.assertEqual(process.wait(timeout=5), 7)
+
+    def test_a_vm_that_dies_before_it_has_an_address_ends_the_wait(self):
+        for flavor in ("linux", "windows"):
+            with self.subTest(flavor):
+                script = self.entrypoint(flavor)
+                self.stub("grep", "exit 1")
+                self.assertEqual(self.start(script, VM_EXITS="7").wait(timeout=5), 7)
+
     def test_a_vm_that_dies_while_booting_is_an_error(self):
         for flavor in ("linux", "windows"):
             for code, expected in (("0", 1), ("3", 3)):
@@ -218,19 +231,29 @@ class LinuxSetupTest(ScriptTest):
         (self.oem / "setup-spacesd.sh").unlink()
         self.assertNotEqual(self.run_setup("setup.sh"), 0)
 
+    def test_the_status_of_a_failed_setup_step_is_passed_on(self):
+        (self.oem / "setup.sh").write_text("exit 4\n")
+        self.assertEqual(self.run_setup("install.sh"), 4)
+        self.assertIn("exit code: 4", self.log.read_text())
+        (self.oem / "setup-spacesd.sh").write_text("exit 5\n")
+        self.assertEqual(self.run_setup("setup.sh"), 5)
+
     def test_working_setup_steps_complete(self):
         (self.oem / "setup.sh").write_text("true\n")
         self.assertEqual(self.run_setup("install.sh"), 0, self.log.read_text())
         (self.oem / "setup-spacesd.sh").write_text("true\n")
         self.assertEqual(self.run_setup("setup.sh"), 0, self.log.read_text())
 
-    def install_spacesd(self, checksum=None):
+    def install_spacesd(self, checksum=None, pinned=True, **env):
         archive = self.tmp / "archive"
         with tarfile.open(archive, "w:gz") as tar:
             member = tarfile.TarInfo("cua-spacesd")
             member.size = 6
             tar.addfile(member, io.BytesIO(b"daemon"))
-        digest = checksum or hashlib.sha256(archive.read_bytes()).hexdigest()
+        actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+        digest = checksum or actual
+        if pinned:
+            env["CUA_SPACESD_SHA256"] = actual
         (self.tmp / "archive.sha256").write_text(f"{digest}  asset\n")
         self.stub(
             "curl",
@@ -242,7 +265,7 @@ class LinuxSetupTest(ScriptTest):
         self.stub("ufw", "true")
         self.stub("uname", "echo x86_64")
         for name in ("local", "etc/systemd/system", "etc/X11/Xsession.d"):
-            (self.tmp / name).mkdir(parents=True)
+            (self.tmp / name).mkdir(parents=True, exist_ok=True)
         text = (ROOT / self.SETUP / "setup-spacesd.sh").read_text(encoding="utf-8")
         for old, new in {
             "/usr/local/bin": f"{self.tmp}/local",
@@ -253,7 +276,8 @@ class LinuxSetupTest(ScriptTest):
             text = text.replace(old, new)
         script = self.tmp / "script.sh"
         script.write_text(text)
-        return self.start(script, CHOWN_LOG=str(self.tmp / "chown.log")).wait(timeout=30)
+        env["CHOWN_LOG"] = str(self.tmp / "chown.log")
+        return self.start(script, **env).wait(timeout=30)
 
     @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
     def test_spacesd_with_the_published_checksum_is_installed(self):
@@ -269,6 +293,61 @@ class LinuxSetupTest(ScriptTest):
     def test_spacesd_with_another_checksum_is_refused(self):
         self.assertNotEqual(self.install_spacesd("0" * 64), 0)
         self.assertFalse((self.tmp / "local" / "cua-spacesd").exists())
+
+    @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
+    def test_a_replaced_spacesd_is_refused_with_its_own_checksum(self):
+        # Whoever can replace the archive of a release can replace its .sha256.
+        self.assertNotEqual(self.install_spacesd(pinned=False), 0)
+        self.assertIn("Checksum mismatch", self.log.read_text())
+        self.assertFalse((self.tmp / "local" / "cua-spacesd").exists())
+
+    @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
+    def test_another_spacesd_version_needs_its_digest(self):
+        version = {"CUA_SPACESD_VERSION": "0.2.0"}
+        self.assertNotEqual(self.install_spacesd(pinned=False, **version), 0)
+        self.assertIn("CUA_SPACESD_SHA256", self.log.read_text())
+        self.assertFalse((self.tmp / "local" / "cua-spacesd").exists())
+        self.assertEqual(self.install_spacesd(**version), 0, self.log.read_text())
+        self.assertTrue((self.tmp / "local" / "cua-spacesd").exists())
+
+    @unittest.skipUnless(shutil.which("shasum"), "needs shasum")
+    def test_the_new_token_is_never_where_others_can_read_it(self):
+        self.stub(
+            "install",
+            'for a in "$@"; do case "$a" in */env-token)'
+            f' ls -ld "$(dirname "$a")" >>"{self.tmp}/token-dirs"; break ;; esac; done\n'
+            'exec /usr/bin/install "$@"',
+        )
+        self.assertEqual(self.install_spacesd(), 0, self.log.read_text())
+        self.assertRegex((self.tmp / "token-dirs").read_text(), r"\Adrwx------")
+
+
+class AndroidBuildTest(ScriptTest):
+    def test_replaced_downloads_stop_the_build(self):
+        used = self.tmp / "used"
+        self.stub("sha256sum", 'exec shasum -a 256 "$@"')
+        for tool in ("apt-get", "dos2unix"):
+            self.stub(tool, "true")
+        self.stub("wget", 'for url; do :; done; echo replaced >"${url##*/}"')
+        self.stub("curl", 'while [ "$1" != -o ]; do shift; done; echo replaced >"$2"')
+        self.stub("unzip", f'echo used >>"{used}"; mkdir -p cmdline-tools')
+        self.stub("chmod", f'echo used >>"{used}"')
+        for dockerfile in ("Dockerfile", "dev.Dockerfile"):
+            text = (ROOT / "android" / dockerfile).read_text(encoding="utf-8")
+            runs = re.findall(r"(?m)^RUN ((?:.*\\\n)*.*)$", text)
+            for file in ("commandlinetools", "gradle-wrapper.jar"):
+                with self.subTest(dockerfile, file=file):
+                    work = Path(tempfile.mkdtemp(dir=self.tmp))
+                    (work / "gradle" / "wrapper").mkdir(parents=True)
+                    code = next(run for run in runs if file in run)
+                    result = subprocess.run(
+                        ["sh", "-c", code.replace("/opt/android-sdk", f"{work}/sdk")],
+                        cwd=work,
+                        env={"PATH": f"{self.tmp}/bin:{os.environ['PATH']}"},
+                        capture_output=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(used.exists(), "a replaced download was used")
 
 
 class AndroidImageTest(unittest.TestCase):
@@ -293,9 +372,10 @@ class WindowsSetupTest(unittest.TestCase):
         for name, tool in tools.items():
             with self.subTest(name):
                 self.assertRegex(tool.get("sha256", ""), r"\A[0-9a-f]{64}\Z")
+                self.assertTrue(tool["mirrors"])
                 for url in tool["mirrors"]:
                     self.assertTrue(url.startswith("https://"), url)
-                    self.assertNotIn("latest", url)
+                    self.assertNotRegex(url, "latest|release-essentials")
 
     def test_a_failed_setup_script_fails_the_installation(self):
         install = (WINDOWS_SETUP / "install.bat").read_text(encoding="utf-8")
@@ -312,6 +392,8 @@ class WindowsSetupTest(unittest.TestCase):
         for path in WINDOWS_SETUP.glob("*.ps*1"):
             text = path.read_text(encoding="utf-8")
             self.assertNotRegex(text, r"Invoke-Expression|DownloadString|\biex\b", path.name)
+            # Its install script has no fixed version, so nothing to check it against.
+            self.assertNotRegex(text, r"(?i)choco", path.name)
 
     def test_gimp_is_looked_up_where_its_installer_puts_it(self):
         tools = json.loads((WINDOWS_SETUP / "tools_config.json").read_text(encoding="utf-8"))
@@ -413,12 +495,105 @@ class WindowsSetupTest(unittest.TestCase):
                 $script:LogFile = '{root}/log'
                 $InstallDir = '{root}/{name}'
                 $Url = 'http://127.0.0.1:{server.server_port}/spacesd.zip'
+                $PinnedSha256 = '{hashlib.sha256((root / "spacesd.zip").read_bytes()).hexdigest()}'
                 {step}
                 """
             )
         finally:
             server.shutdown()
             server.server_close()
+
+    # Functions win over cmdlets of the same name, also inside the module.
+    FAKES = """
+        $ErrorActionPreference = 'Continue'
+        function global:Start-Sleep { }
+        function global:Invoke-RestMethod {
+            [CmdletBinding()] param($Uri, $OutFile, $Headers)
+            if ($env:ARCHIVE) { Copy-Item $env:ARCHIVE $OutFile }
+            else { Set-Content -Path $OutFile -Value $Uri -NoNewline }
+        }
+        function global:Invoke-WebRequest {
+            [CmdletBinding()] param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec)
+            (Get-FileHash $env:ARCHIVE).Hash + '  asset' | Set-Content $OutFile
+        }
+        function global:icacls { $global:LASTEXITCODE = 0 }
+    """
+
+    def download(self, mirrors, sha256):
+        """What the mirror function left at its target; each fake file holds its URL."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "installer.exe"
+            urls = ", ".join(f"'{url}'" for url in mirrors)
+            result = self.pwsh(
+                f"""
+                {self.FAKES}
+                Import-Module '{WINDOWS_SETUP / "setup-utils.psm1"}'
+                $ok = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls {urls} `
+                    -sha256 '{sha256}' -outfile '{out}'
+                "RESULT=$ok"
+                """
+            )
+            self.assertIn(f"RESULT={out.exists()}", result.stdout, result.stderr)
+            self.assertLessEqual(len(list(Path(tmp).iterdir())), 1)
+            return out.read_text() if out.exists() else None
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_the_first_mirror_with_the_expected_file_is_used(self):
+        mirrors = ["https://one.example/a.exe", "https://two.example/a.exe"]
+        digest = hashlib.sha256(mirrors[1].encode()).hexdigest()
+        self.assertEqual(self.download(mirrors, digest), mirrors[1])
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_unexpected_or_unverifiable_files_are_refused(self):
+        for digest in ("0" * 64, ""):
+            with self.subTest(digest):
+                self.assertIsNone(self.download(["https://one.example/a.exe"], digest))
+
+    def setup_spacesd(self, archive, **env):
+        """setup-spacesd.ps1 up to the firewall rule; whether it got there and installed."""
+        text = (WINDOWS_SETUP / "setup-spacesd.ps1").read_text(encoding="utf-8")
+        text = text[: text.index("try {\n  netsh")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for old, new in {
+                "C:\\OEM": WINDOWS_SETUP,
+                "C:\\Windows\\Temp": root / "log",
+                "C:\\Program Files\\cua-spacesd": root / "app",
+                "C:\\ProgramData\\cua": root / "data",
+            }.items():
+                self.assertIn(old, text)
+                text = text.replace(old, str(new))
+            (root / "setup.ps1").write_text(text + "\n'SETUP DONE'\n")
+            (root / "archive.zip").write_bytes(archive)
+            env = {"TEMP": tmp, "ARCHIVE": f"{tmp}/archive.zip", **env}
+            variables = "\n".join(f"$env:{name} = '{value}'" for name, value in env.items())
+            result = self.pwsh(f"{self.FAKES}\n{variables}\n& '{tmp}/setup.ps1'")
+            installed = (root / "app" / "cua-spacesd.exe").exists()
+            return "SETUP DONE" in result.stdout, installed, result.stdout + result.stderr
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_only_the_pinned_windows_spacesd_is_installed(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("cua-spacesd.exe", "daemon")
+        good = data.getvalue()
+        broken = b"not a zip"
+        version = {"CUA_SPACESD_VERSION": "0.2.0"}
+
+        def pin(content):
+            return {"CUA_SPACESD_SHA256": hashlib.sha256(content).hexdigest()}
+
+        for name, content, env, works, message in (
+            ("pinned", good, pin(good), True, "installed at"),
+            ("another version", good, {**version, **pin(good)}, True, "installed at"),
+            ("no digest for it", good, version, False, "needs CUA_SPACESD_SHA256"),
+            ("replaced with its checksum", good, {}, False, "is published with SHA-256"),
+            ("broken archive", broken, pin(broken), False, "Failed to download"),
+        ):
+            with self.subTest(name):
+                done, installed, output = self.setup_spacesd(content, **env)
+                self.assertEqual((done, installed), (works, works), output)
+                self.assertIn(message, output)
 
     def pwsh(self, script):
         return subprocess.run(

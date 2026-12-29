@@ -591,10 +591,14 @@ RUN set -eu; \
 
 # Firefox from Mozilla's APT repo (full tier only), with a policy that turns
 # off updates, telemetry and first-run pages.
-RUN curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc \
- && echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main" \
+# As for Chromium and Docker: the key must have the pinned fingerprint, and
+# only the firefox package may come from the repo.
+ARG MOZILLA_APT_KEY=35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3
+RUN curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg | gpg --dearmor >/etc/apt/keyrings/packages.mozilla.org.gpg \
+ && gpg --show-keys --with-colons /etc/apt/keyrings/packages.mozilla.org.gpg | grep -q "^fpr:::::::::${MOZILLA_APT_KEY}:" \
+ && echo "deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.gpg] https://packages.mozilla.org/apt mozilla main" \
       >/etc/apt/sources.list.d/mozilla.list \
- && printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' >/etc/apt/preferences.d/mozilla \
+ && printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: -1\n\nPackage: firefox\nPin: origin packages.mozilla.org\nPin-Priority: 1001\n' >/etc/apt/preferences.d/mozilla \
  && apt-get update \
  && apt-get install -y --no-install-recommends firefox \
  && rm -rf /var/lib/apt/lists/* \

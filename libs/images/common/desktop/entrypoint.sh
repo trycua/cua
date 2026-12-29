@@ -31,10 +31,16 @@ fi
 # Same knobs as the plain ubuntu-server image, so any image can be reached over
 # SSH when the harness asks for it.
 if [ -n "${SSH_AUTHORIZED_KEYS:-}" ]; then
-    install -d -m 0700 -o "$DESKTOP_USER" -g "$DESKTOP_USER" "/home/$DESKTOP_USER/.ssh"
-    printf '%s\n' "$SSH_AUTHORIZED_KEYS" >"/home/$DESKTOP_USER/.ssh/authorized_keys"
-    chown "$DESKTOP_USER:$DESKTOP_USER" "/home/$DESKTOP_USER/.ssh/authorized_keys"
-    chmod 600 "/home/$DESKTOP_USER/.ssh/authorized_keys"
+    # As the desktop user, who owns the home: root would follow a link the
+    # user left there and write, or give away, a file outside it.
+    printf '%s\n' "$SSH_AUTHORIZED_KEYS" | runuser -u "$DESKTOP_USER" -- sh -c '
+        set -eu
+        umask 077
+        mkdir -p "$1"
+        chmod 700 "$1"
+        new="$(mktemp "$1/.authorized_keys.XXXXXX")"
+        cat >"$new"
+        mv -f "$new" "$1/authorized_keys"' sh "/home/$DESKTOP_USER/.ssh"
 fi
 
 # Hook for image-specific preparation (e.g. spacesd token).

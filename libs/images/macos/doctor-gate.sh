@@ -40,9 +40,11 @@ for _ in $(seq 1 60); do
 done
 [ "$ready" = 1 ] || echo "warning: cua-spacesd /health never answered 204; running the doctor anyway" >&2
 
+# Quoted for the guest's shell: the arguments reach the doctor as given.
+expect_args="$(printf ' %q' --effects "$EFFECTS" ${STRICT:+"$STRICT"} --expect-runtime lume ${EXPECT[@]+"${EXPECT[@]}"})"
 set +e
 guest "rm -rf /tmp/cua-doctor && mkdir -p /tmp/cua-doctor && /usr/local/bin/cua-spacesd doctor --format human \
-    --effects $EFFECTS $STRICT --expect-runtime lume ${EXPECT[*]:-} --out /tmp/cua-doctor/report.json \
+    $expect_args --out /tmp/cua-doctor/report.json \
     --junit /tmp/cua-doctor/report.xml --artifacts /tmp/cua-doctor/artifacts 2>/tmp/cua-doctor/stderr.txt \
     >/tmp/cua-doctor/report.txt; echo \$? >/tmp/cua-doctor/exit" 600 >/dev/null
 set -e

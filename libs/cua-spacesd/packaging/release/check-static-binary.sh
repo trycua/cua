@@ -13,14 +13,18 @@ bin="$1"
 
 # A static-pie executable reads as "dynamically linked" to older `file`
 # (debian:11), so ask the program headers: no interpreter means static.
-if readelf -l "$bin" 2>/dev/null | grep -q "INTERP"; then
+# Read first, matched after: a readelf that is missing or fails ends the check
+# instead of passing for "no match".
+headers="$(readelf -l "$bin")"
+dynamic="$(readelf -d "$bin")"
+if grep -q INTERP <<<"$headers"; then
   echo "$bin is dynamically linked; the injected daemon must be static" >&2
   file "$bin" >&2
   exit 1
 fi
-if readelf -d "$bin" 2>/dev/null | grep -q NEEDED; then
+if grep -q NEEDED <<<"$dynamic"; then
   echo "$bin has NEEDED libraries" >&2
-  readelf -d "$bin" | grep NEEDED >&2
+  grep NEEDED <<<"$dynamic" >&2
   exit 1
 fi
 file "$bin"

@@ -13,6 +13,8 @@ pub mod watch;
 pub mod write;
 pub mod xattr;
 
+pub(crate) use relocate::rename_new;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

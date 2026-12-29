@@ -80,6 +80,8 @@ struct TextField {
     watch_reload: bool,
     /// The control loses focus to a sibling when the app replaces its text.
     blur_on_reload: bool,
+    /// The control loses focus to a sibling after this many reads while keeping its text.
+    blur_after: Option<usize>,
     /// A write gives the field the focus by itself.
     grabs_focus: bool,
     focused: bool,
@@ -92,10 +94,23 @@ impl TextField {
         self.focused |= self.grabs_focus;
         if self.focused && !self.reloads_on_write.is_empty() {
             self.text = self.reloads_on_write.remove(0).to_owned();
+            if self.blur_on_reload {
+                self.focused = false;
+            }
         }
     }
     fn read(&mut self) -> String {
         self.reads += 1;
+        if self.focused {
+            if let Some(remaining) = self.blur_after.as_mut() {
+                if *remaining == 0 {
+                    self.focused = false;
+                    self.blur_after = None;
+                } else {
+                    *remaining -= 1;
+                }
+            }
+        }
         if self.focused && !self.reloads.is_empty() {
             if self.reload_after == 0 {
                 self.text = self.reloads.remove(0).to_owned();
@@ -236,9 +251,13 @@ impl<const OS: char> Fake<OS> {
             field.watch_reload && !field.done && !field.focused
         };
         let written = self.control_set_value(&mut act).await?;
-        let (act, sent) = act
-            .confirm(self, written, Self::control_read_value, Self::watch_value)
-            .await?;
+        let (act, sent) = if watched {
+            act.confirm_exact(self, written, Self::control_read_value, Self::watch_value)
+                .await?
+        } else {
+            act.confirm(self, written, Self::control_read_value, Self::watch_value)
+                .await?
+        };
         let Some(sent) = sent else {
             return act
                 .deliver(self, Self::front, Self::type_behind, |os, guard, act| {
@@ -275,8 +294,17 @@ impl<const OS: char> Fake<OS> {
                                 "the control lost the keyboard focus",
                             ));
                         }
+                        crate::desktop_state::Dispatch::current().admit()?;
                         os.write_value(&aimed.input.action)
                     });
+                    if sent.record.effect == ActionEffect::Confirmed
+                        && !os.0.acts.field.lock().unwrap().focused
+                    {
+                        return Err(Refusal::new(
+                            RefusalCode::ForegroundUnavailable,
+                            "the control lost the keyboard focus while verifying the value",
+                        ));
+                    }
                 }
                 Ok(())
             })
@@ -1076,6 +1104,104 @@ async fn a_numeric_text_replacement_within_float_tolerance_is_never_confirmed() 
             "{label}: {:?}",
             sent.notes
         );
+    }
+}
+
+#[tokio::test]
+async fn a_watched_numeric_edit_after_blur_neither_reclaims_focus_nor_overwrites() {
+    let desk = os(Acts {
+        a11y: true,
+        focus_written: true,
+        field: Mutex::new(TextField {
+            watch_reload: true,
+            reloads_on_write: vec!["12345679"],
+            grabs_focus: true,
+            blur_on_reload: true,
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let sent = desk
+        .set_value(input("12345678".to_owned(), FRONT))
+        .await
+        .unwrap();
+    assert_eq!(desk.0.acts.field.lock().unwrap().text, "12345679");
+    assert!(!desk.0.acts.field.lock().unwrap().focused);
+    assert_eq!(steps(&desk), ["aim", "show", "a11y"]);
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert!(sent.record.evidence.is_empty());
+}
+
+#[tokio::test]
+async fn losing_focus_while_watching_unchanged_text_marks_commit_unproven() {
+    let (sent, steps, held) = set_in_front(TextField {
+        blur_after: Some(2),
+        ..TextField::default()
+    })
+    .await;
+    assert_eq!(held, "C:\\new");
+    assert_eq!(steps, ["take window", "focus", "give back", "look"]);
+    assert_eq!(sent.record.effect, ActionEffect::Confirmed);
+    assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
+    assert!(
+        sent.notes
+            .iter()
+            .any(|note| note.contains("keyboard focus could not be confirmed")),
+        "{:?}",
+        sent.notes
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_request_never_rewrites_a_watched_value() {
+    for (label, field, expected_text, expected_effect) in [
+        (
+            "delayed reload",
+            TextField {
+                watch_reload: true,
+                reloads: vec!["C:\\old"],
+                reload_after: 1,
+                ..TextField::default()
+            },
+            "C:\\new",
+            ActionEffect::Confirmed,
+        ),
+        (
+            "fast replacement",
+            TextField {
+                watch_reload: true,
+                reloads_on_write: vec!["C:\\old"],
+                grabs_focus: true,
+                ..TextField::default()
+            },
+            "C:\\old",
+            ActionEffect::SuspectedNoop,
+        ),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            field: Mutex::new(field),
+            ..Acts::default()
+        });
+        let sent = crate::desktop_state::request(async {
+            crate::desktop_state::Dispatch::current().interrupt("request timed out");
+            desk.set_value(input("C:\\new".to_owned(), FRONT)).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            desk.0.acts.field.lock().unwrap().text,
+            expected_text,
+            "{label}"
+        );
+        assert!(
+            !steps(&desk)[3..].contains(&"a11y".to_owned()),
+            "{label}: {:?}",
+            steps(&desk)
+        );
+        assert_eq!(sent.record.effect, expected_effect, "{label}");
     }
 }
 

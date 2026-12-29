@@ -30,6 +30,31 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         read: fn(&O, &Self) -> Option<String>,
         watch: fn(&O, &Self) -> Signal,
     ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
+        self.confirm_with(os, written, read, watch, values_agree)
+            .await
+    }
+
+    /// Same as [`Self::confirm`], comparing text exactly after newline
+    /// normalization without numeric tolerance.
+    pub async fn confirm_exact(
+        self,
+        os: &O,
+        written: Written,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
+    ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
+        self.confirm_with(os, written, read, watch, exact_text)
+            .await
+    }
+
+    async fn confirm_with(
+        self,
+        os: &O,
+        written: Written,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
+        matches: fn(&str, &str) -> bool,
+    ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
         let sent = match written {
             Written::Done(sent) => return Ok((self, Some(sent))),
             Written::NeedsTyping => return Ok((self, None)),
@@ -38,8 +63,14 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         let os = os.clone();
         crate::desktop_state::spawn_blocking(move || {
             let value = &self.input.action;
-            shows(&|| read(&os, &self), watch(&os, &self), value, WRITE_SETTLE);
-            let sent = judged(sent, value, read(&os, &self));
+            shows_with(
+                &|| read(&os, &self),
+                watch(&os, &self),
+                value,
+                WRITE_SETTLE,
+                matches,
+            );
+            let sent = judged_with(sent, value, read(&os, &self), matches);
             (self, Some(sent))
         })
         .await
@@ -62,6 +93,9 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
             return;
         }
         if sent.record.effect != ActionEffect::SuspectedNoop {
+            return;
+        }
+        if crate::desktop_state::Dispatch::current().check().is_err() {
             return;
         }
         // Without a second write, `sent` says already that the value is gone.
@@ -93,13 +127,21 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         watch: fn(&O, &Self) -> Signal,
         cap: Duration,
     ) -> bool {
+        let dispatch = crate::desktop_state::Dispatch::current();
         let other = wait_for_effect(
             watch(os, self),
             |_| Ok::<_, Refusal>(()),
-            |_| read(os, self).filter(|now| !exact_text(&self.input.action, now)),
+            |_| {
+                if dispatch.check().is_err() {
+                    return Some(None);
+                }
+                read(os, self)
+                    .filter(|now| !exact_text(&self.input.action, now))
+                    .map(Some)
+            },
             cap,
         );
-        let Ok(Some(shown)) = other else {
+        let Ok(Some(Some(shown))) = other else {
             return false;
         };
         sent.record.evidence.clear();

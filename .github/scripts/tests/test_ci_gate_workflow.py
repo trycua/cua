@@ -29,6 +29,19 @@ def test_required_workflow_queue_wiring(filename):
         )
 
 
+@pytest.mark.parametrize(('filename', 'name'), [
+    ('ci-check-docs-links.yml', 'check-code-blocks'),
+    ('ci-check-docs-links.yml', 'check-internal-links'),
+    ('ci-check-docs-links.yml', 'check-external-links'),
+    ('ci-cua-spaces.yml', 'frontend'),
+])
+def test_stalled_checkout_fails_before_the_job_deadline(filename, name):
+    job = yaml.safe_load((WORKFLOWS / filename).read_text())['jobs'][name]
+    checkout, = [step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@')]
+    assert 0 < checkout['timeout-minutes'] < job['timeout-minutes']
+    assert not checkout.get('continue-on-error')
+
+
 def test_gate_wiring():
     assert set(GATE[True]) == {'pull_request', 'merge_group'}
     assert GATE[True]['pull_request']['types'] == [

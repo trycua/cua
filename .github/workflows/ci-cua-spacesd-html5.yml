@@ -44,6 +44,7 @@ jobs:
     if: ${{ !startsWith(github.head_ref, 'release-please--branches--') }}
     name: vitest + typecheck + drift
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: libs/cua/crates/cua-spacesd-html5/web
@@ -70,6 +71,7 @@ jobs:
     if: ${{ !startsWith(github.head_ref, 'release-please--branches--') }}
     name: cargo test
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: libs/cua

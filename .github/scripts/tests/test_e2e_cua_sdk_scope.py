@@ -254,6 +254,8 @@ def test_docs_files_that_are_not_pages_skip(path):
         "libs/images/linux/Dockerfile",
         "libs/python/cua-sandbox/cua_sandbox/__init__.py",
         "libs/cua-driver/rust/crates/cua-driver-core/src/lib.rs",
+        "libs/cua-driver/rust/crates/cua-driver-core/src/tests/example.rs",
+        "libs/cua-driver/rust/crates/cua-driver-contract/tests/fixtures/example.json",
         "libs/cua-driver/rust/crates/cua-driver-core/src/mcp_skills.rs",
         "libs/cua-driver/rust/crates/cua-driver-sdk/Cargo.toml",
         "libs/cua-driver/rust/crates/platform-linux/src/wayland/shell_helper.rs",
@@ -311,6 +313,7 @@ def test_docs_prose_beside_a_driver_dependency_runs():
     [
         # Driver code the static cua-spacesd build does not compile.
         "libs/cua-driver/rust/crates/cua-driver/src/main.rs",
+        "libs/cua-driver/rust/crates/cua-driver-core/tests/contract_parity.rs",
         "libs/cua-driver/rust/crates/platform-macos/src/lib.rs",
         "libs/cua-driver/rust/crates/platform-windows/src/lib.rs",
         "libs/cua-driver/rust/crates/cua-perception/src/lib.rs",

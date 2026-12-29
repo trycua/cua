@@ -8,7 +8,7 @@
 //! on interactive desktops where the requested browser is installed.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -543,22 +543,73 @@ fn browser_http_json(port: u16, path: &str) -> Result<serde_json::Value, String>
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )
     .map_err(|error| format!("request harness CDP endpoint {path}: {error}"))?;
-    let mut response = Vec::new();
-    if let Err(error) = stream.read_to_end(&mut response) {
-        if !matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ) {
-            return Err(format!("read harness CDP endpoint {path}: {error}"));
+    read_browser_http_json(stream)
+        .map_err(|error| format!("read harness CDP endpoint {path}: {error}"))
+}
+
+fn read_browser_http_json(stream: impl Read) -> io::Result<serde_json::Value> {
+    // Chromium can keep a discovery connection open despite Connection: close.
+    // Waiting for EOF then costs a full socket timeout on every /json/list poll.
+    let mut reader = BufReader::new(stream);
+    let mut length = None;
+    for line in reader.by_ref().lines() {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<u64>().map_err(io::Error::other)?);
+            }
         }
     }
-    let body_start = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index + 4)
-        .ok_or_else(|| format!("CDP endpoint {path} returned no HTTP headers"))?;
-    serde_json::from_slice(&response[body_start..])
-        .map_err(|error| format!("parse CDP endpoint {path}: {error}"))
+    let mut body = Vec::new();
+    let mut payload = reader.take(length.unwrap_or(u64::MAX));
+    match payload.read_to_end(&mut body) {
+        Ok(_) if length.is_some() && payload.limit() != 0 => {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // Keep the old timeout fallback only for responses without a length.
+        Err(e)
+            if length.is_none()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    serde_json::from_slice(&body).map_err(io::Error::other)
+}
+
+#[test]
+fn browser_discovery_finishes_at_content_length_without_waiting_for_eof() {
+    struct StillOpen;
+    impl Read for StillOpen {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("read past the complete CDP response")
+        }
+    }
+
+    let headers = b"HTTP/1.1 200 OK\r\nContent-Length:2\r\n\r\n";
+    let response = headers.as_slice().chain(b"[]".as_slice()).chain(StillOpen);
+    assert_eq!(
+        read_browser_http_json(response).unwrap(),
+        serde_json::json!([])
+    );
+    let truncated = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n[]";
+    assert_eq!(
+        read_browser_http_json(truncated.as_slice())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+
+    let closed = b"HTTP/1.0 200 OK\r\n\r\n{}";
+    assert_eq!(
+        read_browser_http_json(closed.as_slice()).unwrap(),
+        serde_json::json!({})
+    );
 }
 
 fn browser_endpoint_url(port: u16) -> String {
@@ -3232,10 +3283,17 @@ fn run_multi_tab(spec: &BrowserSpec) {
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("standalone-multi-tab-{}", fixture.pid);
         let _ = bind(&mut fixture, &session);
+        // The journal keeps the entire history. Publish the loaded URL so
+        // the first document cannot satisfy the post-navigation wait.
         let second_html = standalone_fixture_html()
             .replace(
                 "<title>cua-driver Web Harness</title>",
-                "<title>cua-driver Background Harness</title>",
+                r#"<title>cua-driver Background Harness</title>
+                <script>
+                  window.addEventListener("load", () => {
+                    document.querySelector('[data-cua-id="page-marker"]').textContent = location.href;
+                  });
+                </script>"#,
             )
             .replace(
                 "</style>",
@@ -3252,7 +3310,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
             }),
         );
         assert!(created["targetId"].is_string(), "{created}");
-        wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+        wait_for_observed(&second_server, second_server.page_url());
 
         // The multi-tab fixture launches Chromium with a non-1 device scale so
         // screenshot/coordinate parity is exercised consistently in headful
@@ -3346,7 +3404,7 @@ fn run_multi_tab(spec: &BrowserSpec) {
                 "Page.navigate",
                 serde_json::json!({"url":navigated_url}),
             );
-            wait_for_observed(&second_server, "WEB_HARNESS_MARKER_v1");
+            wait_for_observed(&second_server, &navigated_url);
             let viewport = evaluate(
                 &mut fixture.driver,
                 &session,
@@ -3850,6 +3908,40 @@ fn window_chrome_changed_pixel_center(
     })
 }
 
+const MINIMUM_DESKTOP_TO_WINDOW_RATIO: u64 = 2;
+
+fn permission_window_lags_desktop(
+    platform: &str,
+    window_pixels: u64,
+    desktop_pixels: u64,
+    minimum_prompt_pixels: u64,
+) -> bool {
+    desktop_pixels >= minimum_prompt_pixels
+        && match platform {
+            "linux" => {
+                window_pixels.saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO) < desktop_pixels
+            }
+            "macos" => window_pixels < minimum_prompt_pixels,
+            // On Windows a separate browser surface is expected.
+            _ => false,
+        }
+}
+
+#[test]
+fn permission_window_refresh_requires_a_visible_desktop_prompt() {
+    // A hosted Helium run caught an unchanged window just before the bubble appeared.
+    assert!(permission_window_lags_desktop("macos", 0, 19_529, 1_000));
+    assert!(!permission_window_lags_desktop("macos", 0, 999, 1_000));
+    assert!(!permission_window_lags_desktop(
+        "macos", 1_000, 19_529, 1_000
+    ));
+    assert!(permission_window_lags_desktop("linux", 1_000, 2_001, 1_000));
+    assert!(!permission_window_lags_desktop(
+        "linux", 1_000, 2_000, 1_000
+    ));
+    assert!(!permission_window_lags_desktop("windows", 0, 19_529, 1_000));
+}
+
 fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-browser-owned-permission",
@@ -3884,30 +3976,24 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
                 "screenshot_out_file": window_before_path,
             }),
         );
-        let assert_linux_coverage = |window: &ToolResponse| {
-            assert!(
-                window.structured()["capture_coverage"]["browser_chrome"].is_null(),
-                "Linux window capture already includes the browser-owned prompt surface: {}",
-                window.raw
-            );
+        let assert_window_coverage = |window: &ToolResponse| {
+            let chrome = &window.structured()["capture_coverage"]["browser_chrome"];
+            if cfg!(target_os = "linux") {
+                assert!(
+                    chrome.is_null(),
+                    "Linux window capture already includes the browser-owned prompt surface: {}",
+                    window.raw
+                );
+            } else {
+                let expected = if cfg!(target_os = "macos") {
+                    "may_be_incomplete_in_window_scope"
+                } else {
+                    "not_observable_in_window_scope"
+                };
+                assert_eq!(chrome["status"], expected, "{}", window.raw);
+            }
         };
-        if cfg!(target_os = "linux") {
-            assert_linux_coverage(&before);
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(
-                before.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "may_be_incomplete_in_window_scope",
-                "{}",
-                before.raw
-            );
-        } else {
-            assert_eq!(
-                before.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "not_observable_in_window_scope",
-                "{}",
-                before.raw
-            );
-        }
+        assert_window_coverage(&before);
         if !cfg!(target_os = "linux") {
             assert_eq!(
                 before.structured()["capture_coverage"]["recovery"]["when"],
@@ -3973,23 +4059,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         let window = fixture
             .driver
             .call("get_window_state", window_after_args.clone());
-        if cfg!(target_os = "linux") {
-            assert_linux_coverage(&window);
-        } else if cfg!(target_os = "macos") {
-            assert_eq!(
-                window.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "may_be_incomplete_in_window_scope",
-                "{}",
-                window.raw
-            );
-        } else {
-            assert_eq!(
-                window.structured()["capture_coverage"]["browser_chrome"]["status"],
-                "not_observable_in_window_scope",
-                "{}",
-                window.raw
-            );
-        }
+        assert_window_coverage(&window);
         assert!(
             !window
                 .raw
@@ -4027,7 +4097,6 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         let minimum_prompt_pixels = (compared_pixels / 1_000).max(1_000);
         let initial_desktop_changed_pixels =
             changed_pixel_count(&desktop_crop_before, &desktop_crop_after);
-        let minimum_desktop_to_window_ratio = 2_u64;
         let mut quiet_prompt_expanded = false;
         let mut quiet_prompt_indicator = None;
 
@@ -4046,7 +4115,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         } else if cfg!(target_os = "windows")
             && (initial_desktop_changed_pixels < minimum_prompt_pixels
                 || changed_pixel_count(&window_before, &window_after)
-                    .saturating_mul(minimum_desktop_to_window_ratio)
+                    .saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO)
                     >= initial_desktop_changed_pixels)
         {
             let centers = quiet_permission_indicator_centers(
@@ -4182,28 +4251,29 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             .expect("write normalized desktop permission capture");
 
         let desktop_changed_pixels = changed_pixel_count(&desktop_crop_before, &desktop_crop_after);
-        let desktop_has_more = |window_pixels: u64| {
-            window_pixels.saturating_mul(minimum_desktop_to_window_ratio) < desktop_changed_pixels
-        };
         let mut window_changed_pixels = changed_pixel_count(&window_before, &window_after);
-        // Linux captures the window in parallel with the AT-SPI walk. The
-        // bubble can finish painting during that walk, before the desktop
-        // capture. Compare once more against the same desktop in that case.
-        if cfg!(target_os = "linux")
-            && desktop_changed_pixels >= minimum_prompt_pixels
-            && desktop_has_more(window_changed_pixels)
-        {
+        // A browser can paint the bubble between the window and desktop captures.
+        // Once the desktop shows it, sample the same window once more against
+        // that fixed desktop. A persistent omission must still fail below.
+        if permission_window_lags_desktop(
+            std::env::consts::OS,
+            window_changed_pixels,
+            desktop_changed_pixels,
+            minimum_prompt_pixels,
+        ) {
             let recaptured = fixture.driver.call("get_window_state", window_after_args);
             assert!(
                 !recaptured.is_error(),
                 "recapture permission window after desktop: {}",
                 recaptured.raw
             );
-            assert_linux_coverage(&recaptured);
+            assert_window_coverage(&recaptured);
             window_after = load_capture(&window_after_path);
             window_changed_pixels = changed_pixel_count(&window_before, &window_after);
         }
-        let desktop_has_materially_more_prompt_pixels = desktop_has_more(window_changed_pixels);
+        let desktop_has_materially_more_prompt_pixels = window_changed_pixels
+            .saturating_mul(MINIMUM_DESKTOP_TO_WINDOW_RATIO)
+            < desktop_changed_pixels;
         let metrics = serde_json::json!({
             "platform": std::env::consts::OS,
             "browser": spec.name,
@@ -4221,7 +4291,7 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             "initial_desktop_changed_pixels": initial_desktop_changed_pixels,
             "desktop_changed_pixels": desktop_changed_pixels,
             "window_changed_pixels": window_changed_pixels,
-            "minimum_desktop_to_window_ratio": minimum_desktop_to_window_ratio,
+            "minimum_desktop_to_window_ratio": MINIMUM_DESKTOP_TO_WINDOW_RATIO,
             "quiet_prompt_expanded": quiet_prompt_expanded,
             "quiet_prompt_indicator": quiet_prompt_indicator.map(|(x, y)| {
                 serde_json::json!({"x": x, "y": y})

@@ -138,12 +138,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.97.1
+      # The browser build seeds release dependencies. The desktop tests
+      # seed an unoptimized profile that the release driver cannot reuse.
       - uses: ./.github/actions/rust-cache
+        if: matrix.part == 'driver'
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          shared-key: ${{ matrix.part == 'driver' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}
+          shared-key: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}
           fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-          save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          save-if: "false"
+      - uses: ./.github/actions/rust-cache
+        if: matrix.part == 'tests'
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-e2e-shared
+          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.source.outputs.sha == github.sha }}
       - name: Install Rust build dependencies
         uses: ./.github/actions/apt-install
         with:

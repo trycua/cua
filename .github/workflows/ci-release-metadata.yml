@@ -22,6 +22,7 @@ jobs:
     needs: installer-compatibility
     if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # 0.88.0 removed public commands under a breaking title nobody had to
       # approve. A maintainer adds the label to allow one.

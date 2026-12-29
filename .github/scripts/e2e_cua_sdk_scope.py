@@ -2,8 +2,9 @@
 """Decide whether a pull request needs the `E2E: cua SDK` suite.
 
 The workflow's `paths:` filter (e2e-cua-sdk.yml) decides whether the workflow
-starts at all. Every entry in it is an input of the suite except one:
-`docs/content/docs/**`. The suite runs the test= blocks from
+starts at all. The package graph narrows the libraries the suite builds,
+and standalone driver test targets never enter the reference images.
+For `docs/content/docs/**`, the suite runs the test= blocks from
 tests/e2e/cua-sdk/docs/extract.py in page order and joins results by block ID.
 Prose, skipped examples and unassociated illustrations can change independently.
 CI: Check Docs Links already validates standalone cli-shape blocks on MDX pages.
@@ -13,8 +14,7 @@ Output (stdout and $GITHUB_OUTPUT): `run=true|false` and `reason=...`.
 It runs the suite (fails closed) when:
   * the event is not a pull request (nightly, manual dispatch);
   * the changed-file list is empty, or any file or git object cannot be read;
-  * any changed path matches PATHS (the suite's non-docs inputs; a test pins
-    this list to the workflow's `paths:`);
+  * a changed path matches PATHS and is an input of the build or suite;
   * a changed docs page changes a runnable block or its linked output, outside
     the standalone CLI check;
   * a tagged page is renamed or copied, or a required guide loses its last tag.
@@ -150,6 +150,10 @@ def _graph_input(path: str, graph: "ci_graph.Graph", closed: set[str]) -> bool:
 
 def is_input(path: str, graph: Optional["ci_graph.Graph"] = None) -> bool:
     if not any(rx.match(path) for rx in _INPUTS):
+        return False
+    # The reference images link the driver libraries through cua-spacesd.
+    # Cargo never builds a path dependency's standalone test targets.
+    if ci_graph.is_integration_test(path, "libs/cua-driver/rust"):
         return False
     if graph is not None and path.startswith(GRAPH_SCOPED):
         return _graph_input(path, graph, closure(graph))

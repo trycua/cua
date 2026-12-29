@@ -16,9 +16,12 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Stop the sccache server so the directory is complete
+    - name: Report cache use and stop sccache before saving
       shell: bash
-      run: sccache --stop-server >/dev/null 2>&1 || true
+      # The install action's post step sees a fresh server after shutdown.
+      run: |
+        sccache --show-stats || true
+        sccache --stop-server >/dev/null 2>&1 || true
     - name: Save the sccache directory
       if: inputs.exact-hit != 'true'
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

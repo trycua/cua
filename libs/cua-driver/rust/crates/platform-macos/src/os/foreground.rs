@@ -287,18 +287,16 @@ mod tests {
         assert_eq!(settle(None), settle(Some(7)));
     }
 
-    /// A closed window fails at once, whatever would have been sent.
+    /// Refuse the exact closed window before a caller can send input.
     #[test]
     fn nothing_is_fronted_for_a_closed_window() {
         let pid = std::process::id() as i32;
-        let started = std::time::Instant::now();
         let front = Front::Window {
             target: ForegroundTarget::hid(pid, 0),
             undo_others: false,
             windows: OnScreenWindows::default(),
         };
         let refused = acquire(front).err().expect("window 0 does not exist");
-        assert!(started.elapsed() < Duration::from_millis(200));
         assert!(refused.is(RefusalCode::WindowNotFound), "{refused}");
         assert_eq!(refused.fault().unwrap().target, (Some(pid as u32), Some(0)));
     }

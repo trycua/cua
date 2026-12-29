@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +42,11 @@ JS_DEP_TABLES = ('dependencies', 'devDependencies', 'peerDependencies', 'optiona
 # Files at a workspace root that every member builds with.
 CARGO_WORKSPACE_FILES = ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', '.cargo/')
 PNPM_WORKSPACE_FILES = ('pnpm-workspace.yaml', 'pnpm-lock.yaml', 'package.json', '.npmrc')
+
+
+def is_integration_test(path: str, workspace: str) -> bool:
+    """Cargo's standalone test targets. Keep fixtures and src/tests/ in scope."""
+    return re.fullmatch(re.escape(workspace.rstrip("/")) + r"/crates/[^/]+/tests/[^/]+\.rs", path) is not None
 
 
 @dataclass

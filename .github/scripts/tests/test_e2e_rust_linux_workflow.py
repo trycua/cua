@@ -464,26 +464,24 @@ class VerifySkillTests(unittest.TestCase):
 
 
 def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> None:
-    """A PR must not save its own sccache entry, but a dispatch still may.
+    """Only the desktop test build may seed a cache for this exact revision."""
+    # The X server unittest lane imports this file without the pytest dependencies.
+    import yaml
 
-    `github.ref_type == 'branch'` is true on pull_request too, so it never gated
-    a PR save. The in-repo rust-cache action decides `save` itself and only drops
-    a save when `save-if` is the literal "false", so these guards must evaluate
-    false on pull_request and true otherwise. Swatinem/rust-cache honours
-    `save-if` directly and was the one site writing PR-scoped entries.
-    """
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    # Only the save guards: setup-node's `cache:` inputs are a separate decision.
-    save_guards = [line for line in workflow.splitlines() if 'save-if:' in line]
-    assert not any("ref_type == 'branch'" in line for line in save_guards)
-
-    # `needs.source.outputs.sha == github.sha` must survive: a dispatch can
-    # certify an older SHA, and that run must not seed main's scope with it.
     assert "Swatinem/rust-cache" not in workflow
-    assert len(save_guards) == 2
-    assert save_guards.count('          save-if: "false"') == 1
-    assert (
-        "save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request'"
-        " && needs.source.outputs.sha == github.sha }}"
-        in workflow
-    )
+    writers = [
+        (job_id, step.get("if"), step["with"]["save-if"])
+        for job_id, job in yaml.safe_load(workflow)["jobs"].items()
+        for step in job.get("steps", [])
+        if step.get("uses") == "./.github/actions/rust-cache"
+        and step["with"].get("save-if") != "false"
+    ]
+
+    # ref_type is also 'branch' on PRs. A dispatch may certify an older SHA.
+    assert writers == [(
+        "desktop-build",
+        "matrix.part == 'tests'",
+        "${{ github.event_name != 'pull_request' && github.event_name != 'merge_group'"
+        " && needs.source.outputs.sha == github.sha }}",
+    )]

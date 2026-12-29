@@ -17,6 +17,28 @@ logger = logging.getLogger(__name__)
 _GONE = re.compile(r"\b(listener|device) '[^']*' not found")
 
 
+#: The env of the image, on the device: the runtime writes it before the image's steps run.
+GUEST_ENV = "/data/local/tmp/.cua_env"
+
+
+def with_image_env(command: str) -> str:
+    """``command`` for ``adb shell``, run with the env of the image."""
+    return f"[ -f {GUEST_ENV} ] && . {GUEST_ENV}; {command}"
+
+
+def screen_size(wm_size: str) -> tuple[int, int] | None:
+    """Width and height in the output of ``wm size``, or None when it has none.
+
+    An override is what apps and touches use, whatever the physical panel has.
+    """
+    sizes = dict(re.findall(r"^\s*(\w+) size: *(\d+x\d+)\s*$", wm_size, re.MULTILINE))
+    size = sizes.get("Override") or sizes.get("Physical")
+    if size is None:
+        return None
+    width, height = size.split("x")
+    return int(width), int(height)
+
+
 class AdbForwards:
     """The forwards of one device. ``run`` runs ``adb`` with the given
     arguments for that device and blocks until it is done."""

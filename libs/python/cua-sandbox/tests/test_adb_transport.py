@@ -158,3 +158,19 @@ async def test_screen_size_keeps_its_existing_adb_timeout(recorded_adb):
     assert len(calls) == 1
     assert calls[0][0][-3:] == ["shell", "wm", "size"]
     assert calls[0][1] == 15
+
+
+async def test_an_override_of_the_screen_size_is_the_size_of_the_screen(recorded_adb):
+    sandbox, transport, calls, result, _ = recorded_adb
+    result.stdout = b"Physical size: 1440x3120\r\nOverride size: 1080x2340\r\n"
+
+    assert await transport.get_screen_size() == {"width": 1080, "height": 2340}
+    assert await sandbox.mobile._get_screen_size() == (1080, 2340)
+
+
+async def test_an_unreadable_screen_size_is_an_error(recorded_adb):
+    _, transport, _, result, _ = recorded_adb
+    result.stdout = b"cmd: Can't find service: window size\n"
+
+    with pytest.raises(RuntimeError, match="Could not parse screen size"):
+        await transport.get_screen_size()

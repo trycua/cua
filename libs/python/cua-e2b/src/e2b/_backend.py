@@ -779,17 +779,21 @@ class CuaMachine:
             return CuaDownload(await self._env.open_download(path, None, user="root"))
         stage = self._stage()
         me = await self.driver_user()
-        await self._as(
-            "root", ["sh", "-c", 'cp -- "$1" "$2" && chown "$3": "$2"', "_", path, stage, me]
-        )
 
         async def cleanup():
             try:
-                await self._env.remove(stage, False)
-            except Exception:  # noqa: BLE001
-                pass
+                await self._as("root", ["rm", "-f", "--", stage])
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cua-e2b: could not remove the copy %s of a file: %s", stage, e)
 
-        return CuaDownload(await self._env.open_download(stage, None), cleanup)
+        try:
+            await self._as(
+                "root", ["sh", "-c", 'cp -- "$1" "$2" && chown "$3": "$2"', "_", path, stage, me]
+            )
+            return CuaDownload(await self._env.open_download(stage, None), cleanup)
+        except BaseException:
+            await cleanup()
+            raise
 
     async def remove(self, path: str, user: Optional[str] = None) -> None:
         try:
@@ -1203,10 +1207,21 @@ class CuaMachine:
             try:
                 sb = await self._c.sandboxes().fork(ck, name)
             finally:
-                await self._c.sandboxes().delete_checkpoint(ck)
-        return CuaMachine(
-            self._c, sb.name(), await sb.spacesd(None), sandbox=sb, embedded=self._embedded
-        )
+                # Neither the fork nor its error is undone by a checkpoint that stays.
+                try:
+                    await self._c.sandboxes().delete_checkpoint(ck)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("cua-e2b: could not delete the checkpoint %s: %s", ck, e)
+        try:
+            env = await sb.spacesd(None)
+        except BaseException:
+            # The caller gets no handle to end the running copy with.
+            try:
+                await sb.delete()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cua-e2b: could not delete the failed fork %s: %s", name, e)
+            raise
+        return CuaMachine(self._c, sb.name(), env, sandbox=sb, embedded=self._embedded)
 
     async def _is_paused(self) -> bool:
         return await CuaBackend(self._c).state(self.sandbox_id) == "paused"

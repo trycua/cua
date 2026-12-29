@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
-from cua_sandbox.transport._adb import AdbForwards
+from cua_sandbox.transport._adb import AdbForwards, screen_size, with_image_env
 from cua_sandbox.transport.base import Transport
 
 #: Seconds starting the adb server may take.
@@ -84,8 +84,7 @@ class ADBTransport(Transport):
 
     async def send(self, action: str, **params: Any) -> Any:
         if action in ("shell", "execute", "run_command"):
-            cmd = params.get("command", "")
-            cmd = f"[ -f /data/local/tmp/.cua_env ] && . /data/local/tmp/.cua_env; {cmd}"
+            cmd = with_image_env(params.get("command", ""))
             result = await self._adb_cmd_async("shell", cmd, timeout=params.get("timeout", 15))
             return {
                 "stdout": result.stdout.decode(errors="replace"),
@@ -205,14 +204,11 @@ class ADBTransport(Transport):
 
     async def get_screen_size(self) -> Dict[str, int]:
         result = await self._adb_cmd_async("shell", "wm", "size")
-        # Output: "Physical size: 1080x1920"
-        output = result.stdout.decode().strip()
-        for line in output.splitlines():
-            if "size" in line.lower():
-                parts = line.split(":")[-1].strip()
-                w, h = parts.split("x")
-                return {"width": int(w), "height": int(h)}
-        raise RuntimeError(f"Could not parse screen size: {output}")
+        output = result.stdout.decode(errors="replace").strip()
+        size = screen_size(output)
+        if size is None:
+            raise RuntimeError(f"Could not parse screen size: {output}")
+        return {"width": size[0], "height": size[1]}
 
     async def get_environment(self) -> str:
         return "android"

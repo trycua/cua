@@ -524,7 +524,14 @@ class LumeRuntime(NativeRuntime):
                 f"'{checkpoint_name}' does not look like a checkpoint "
                 f"(expected 'cua-base-' or '{self._CHECKPOINT_PREFIX}' prefix)"
             )
-        await self.delete(checkpoint_name)
+        # By the same server that made and lists it, which need not be this Mac's.
+        lume_url = f"http://{self.lume_host}:{self.lume_port}"
+        async with self._client(timeout=60) as client:
+            resp = await client.delete(f"{lume_url}/lume/vms/{checkpoint_name}")
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Lume could not delete checkpoint '{checkpoint_name}': {_resp_detail(resp)}"
+            )
 
     # ── Internal pull helper ──────────────────────────────────────────────────
 

@@ -32,7 +32,7 @@ from google.protobuf import empty_pb2  # noqa: F401 isort: skip
 
 # isort: split
 from cua_sandbox._emulator_discovery import find_endpoint
-from cua_sandbox.transport._adb import AdbForwards
+from cua_sandbox.transport._adb import AdbForwards, with_image_env
 from cua_sandbox.transport._grpc_emulator import emulator_controller_pb2 as pb2
 from cua_sandbox.transport._grpc_emulator import (
     emulator_controller_pb2_grpc as pb2_grpc,
@@ -265,8 +265,7 @@ class GRPCEmulatorTransport(Transport):
 
         if action in ("shell", "execute", "run_command"):
             assert self._adb is not None, "Transport not connected"
-            cmd = params.get("command", "")
-            cmd = f"[ -f /data/local/tmp/.cua_env ] && . /data/local/tmp/.cua_env; {cmd}"
+            cmd = with_image_env(params.get("command", ""))
             timeout = float(params.get("timeout", 15))
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(
@@ -292,53 +291,35 @@ class GRPCEmulatorTransport(Transport):
             duration_ms: float = float(params.get("duration_ms", 400))
             delay = (duration_ms / 1000.0) / steps
 
-            # Press all fingers simultaneously
-            await self._send_touch(
-                pb2.TouchEvent(
+            def frame(t: float, pressure: int) -> pb2.TouchEvent:
+                """All fingers at the fraction ``t`` of their paths."""
+                return pb2.TouchEvent(
                     touches=[
                         pb2.Touch(
-                            x=int(f["start"][0]),
-                            y=int(f["start"][1]),
+                            x=int(f["start"][0] + t * (f["end"][0] - f["start"][0])),
+                            y=int(f["start"][1] + t * (f["end"][1] - f["start"][1])),
                             identifier=i,
-                            pressure=1,
+                            pressure=pressure,
                         )
                         for i, f in enumerate(fingers)
                     ]
                 )
-            )
 
-            # Interpolate movement frames
-            for step in range(1, steps + 1):
-                t = step / steps
-                await self._send_touch(
-                    pb2.TouchEvent(
-                        touches=[
-                            pb2.Touch(
-                                x=int(f["start"][0] + t * (f["end"][0] - f["start"][0])),
-                                y=int(f["start"][1] + t * (f["end"][1] - f["start"][1])),
-                                identifier=i,
-                                pressure=1,
-                            )
-                            for i, f in enumerate(fingers)
-                        ]
-                    )
-                )
-                await asyncio.sleep(delay)
-
-            # Release all fingers simultaneously
-            await self._send_touch(
-                pb2.TouchEvent(
-                    touches=[
-                        pb2.Touch(
-                            x=int(f["end"][0]),
-                            y=int(f["end"][1]),
-                            identifier=i,
-                            pressure=0,
-                        )
-                        for i, f in enumerate(fingers)
-                    ]
-                )
-            )
+            t = 0.0
+            try:
+                await self._send_touch(frame(t, 1))
+                for step in range(1, steps + 1):
+                    t = step / steps
+                    await self._send_touch(frame(t, 1))
+                    await asyncio.sleep(delay)
+            except BaseException:
+                # Fingers left on the screen would be part of every later touch.
+                try:
+                    await self._send_touch(frame(t, 0))
+                except Exception:
+                    logger.warning("Could not lift the fingers of a failed gesture", exc_info=True)
+                raise
+            await self._send_touch(frame(1.0, 0))
             return {}
 
         raise NotImplementedError(f"GRPCEmulatorTransport.send({action!r}) not implemented")

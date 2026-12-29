@@ -365,8 +365,9 @@ def _make_batch_record(entry: dict, model_id: str) -> dict:
     for query, results in searches.items():
         search_text += f"\nSearch: {query}\n"
         for r in results[:3]:
-            title = r.get("title", "")
-            body = r.get("body", "")[:300]
+            # Search engines answer with null for a result without a text.
+            title = r.get("title") or ""
+            body = (r.get("body") or "")[:300]
             search_text += f"  - {title}: {body}\n"
 
     user_prompt = (

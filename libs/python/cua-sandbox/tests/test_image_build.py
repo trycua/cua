@@ -588,6 +588,12 @@ async def test_android_steps_run_in_order(adb):
     assert [call[0] for call in adb.calls] == ["push", "push", "install", "shell"]
 
 
+async def test_android_run_steps_have_the_env_of_the_image(adb):
+    await _apply(Image.android().env(A="1").run("echo $A"))
+    written, command = adb.calls[0][2], adb.calls[1][1]
+    assert command == f"[ -f {written} ] && . {written}; echo $A"
+
+
 ANDROID_STEPS = {
     "env": (Image.android().env(A="1"), ".cua_env"),
     "copy": (Image.android().copy("a.txt", "/sdcard/a.txt"), "/sdcard/a.txt"),

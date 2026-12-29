@@ -495,7 +495,7 @@ class EnvTransport(Transport):
         )
         return httpx.Response(
             response.status,
-            headers={h.name: h.value for h in response.headers},
+            headers=[(h.name, h.value) for h in response.headers],
             content=bytes(response.body),
             request=httpx.Request(method, f"https://service.invalid{path}"),
         )
@@ -579,7 +579,9 @@ class EnvTransport(Transport):
                 command=command, cols=cols, rows=rows, cwd=cwd, envs=envs
             )
         n = native()
-        windows = (self._environment or "").lower() == "windows"
+        # Without a hint (a sandbox reached by its URL) the guest says what it is.
+        family = self._environment or (await client.capabilities()).os_family or ""
+        windows = family.lower() == "windows"
         if windows:
             program = "powershell.exe"
             args = ["-NoLogo"] + (["-Command", command] if command else [])

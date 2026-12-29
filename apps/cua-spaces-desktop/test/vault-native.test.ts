@@ -549,6 +549,7 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
           setKeyvault: (label, signedIn) => void sent.push([label, signedIn]),
           setPinned: () => {},
           setActivity: () => {},
+          dropThumbnail: () => {},
         },
         model,
       );

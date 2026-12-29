@@ -5,7 +5,7 @@ import AppKit
 import CuaSDK
 import CuaSpacesFFI
 @testable import CuaSpacesMacKit
-import CuaSpacesNotchUI
+@testable import CuaSpacesNotchUI
 import Foundation
 import SwiftUI
 import Testing
@@ -570,6 +570,52 @@ struct NotchTests {
         #expect(notch.view.showTab)
         #expect(notch.view.tab.count == "1" && notch.view.tab.word == "Space")
         #expect(notch.view.countLabel == "1 Space")
+    }
+
+    // MARK: - The keyboard
+
+    /// A panel that never goes on screen.
+    final class OffscreenPanel: NotchPanel {
+        var key = false
+        var onScreen = false
+        override var isKeyWindow: Bool { key }
+        override func makeKey() { key = true }
+        override func orderFrontRegardless() { onScreen = true }
+        override func orderOut(_ sender: Any?) {
+            onScreen = false
+            key = false
+        }
+    }
+
+    /// The search made the panel key; closed, it must not keep swallowing
+    /// what is typed into the app in front.
+    @Test func closingGivesTheKeyboardBackAndKeepsThePanelUp() async {
+        _ = NSApplication.shared
+        let notch = NotchModel(scheduler: ManualScheduler())
+        notch.spaces = await spaces()
+        let c = NotchController(model: notch)
+        let panel = OffscreenPanel()
+        c.newPanel = { panel }
+        c.show()
+        notch.send(.click)
+        #expect(notch.view.phase == .tiles)
+        c.takeKeyboard()
+        notch.search("a")
+        #expect(panel.isKeyWindow, "still open: the search keeps the keyboard")
+        notch.send(.dismiss)
+        #expect(notch.view.phase == .closed)
+        #expect(!panel.isKeyWindow, "the app in front has the keyboard again")
+        #expect(panel.onScreen, "the tab still shows")
+        // A click on the search that lands as the panel closes.
+        c.takeKeyboard()
+        #expect(!panel.isKeyWindow)
+        // Hiding the notch while its search has the keyboard takes it away
+        // for good: releasing must not put the panel back.
+        notch.send(.click)
+        c.takeKeyboard()
+        #expect(panel.isKeyWindow)
+        c.hide()
+        #expect(!panel.isKeyWindow && !panel.onScreen)
     }
 
     // MARK: - The notch setting

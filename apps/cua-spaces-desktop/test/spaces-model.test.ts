@@ -61,6 +61,49 @@ describe("SpaceThumbnails", () => {
     expect(t.totalBytes).toBe(400);
   });
 
+  it("drops the answer of a request the Space was removed during", async () => {
+    const answers: ((v: SpaceThumbnailData) => void)[] = [];
+    const t = new SpaceThumbnails(policy, () => new Promise((r) => answers.push(r)));
+    const old = t.refresh("a", 15);
+    t.remove("a");
+    // Made again under the same name: its own request, not the old one's answer.
+    const next = t.refresh("a", 15);
+    expect(answers).toHaveLength(2);
+    answers[0]!(thumb(9, 10, 1));
+    await old;
+    expect(t.has("a")).toBe(false);
+    answers[1]!(thumb(5, 10, 2));
+    expect((await next)?.image[2]).toBe(2);
+    // Gone from the list before the first image came.
+    const listed = t.refresh("b", 15);
+    t.retain(new Set(["a"]));
+    answers[2]!(thumb(9));
+    expect(await listed).toBeNull();
+    expect(t.size).toBe(1);
+  });
+
+  it("lets an image go for the byte cap without ending that Space's request", async () => {
+    let answer: (v: SpaceThumbnailData) => void = () => {};
+    const t = new SpaceThumbnails(policy, () => new Promise((r) => (answer = r)));
+    t.byteCap = 400;
+    t.set("a", thumb(1));
+    const asked = t.refresh("a", 15);
+    t.set("b", thumb(1));
+    expect(t.has("a")).toBe(false);
+    answer(thumb(2));
+    expect((await asked)?.capturedAtMs).toBe(2);
+  });
+
+  it("warms a Space made again after it was removed", async () => {
+    const asks: string[] = [];
+    const t = new SpaceThumbnails(policy, async (id) => (asks.push(id), null));
+    await t.warm(["a", "b"]);
+    t.remove("a");
+    t.retain(new Set());
+    await t.warm(["a", "b"]);
+    expect(asks).toEqual(["a", "b", "a", "b"]);
+  });
+
   it("asks the SDK once per Space at a time, with the age in milliseconds", async () => {
     const asks: [string, number | null][] = [];
     let release: (v: SpaceThumbnailData) => void = () => {};

@@ -73,8 +73,8 @@ public final class NotchController {
     /// The dragged window's number: `start` and `end` carry it, `move`
     /// doesn't, and the rows' cover check needs it on every event.
     @ObservationIgnored private var draggedWindowId: UInt32?
-    /// A Space's screenshot for its tile (the SDK's `Space.screenshot`).
-    @ObservationIgnored public var thumbnail: ((String) async -> NSImage?)?
+    /// Brings a Space's image in the store the tiles read up to date.
+    @ObservationIgnored public var refreshThumbnail: ((String) async -> Void)?
     /// Opens a URL (System Settings); tests capture it.
     @ObservationIgnored var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// The permission check; defaults to the SDK's.
@@ -87,20 +87,36 @@ public final class NotchController {
             self.onTeleport?(spaceId, self.draggedApp)
             self.draggedApp = nil
         }
+        model.onSent = { [weak self] in self?.releaseKeyboardWhenClosed() }
     }
 
     /// The panel's window (captures and tests).
     var window: NSWindow? { panel }
 
     /// The search field takes the keyboard: the non-activating panel becomes
-    /// key without bringing the app forward.
-    public func takeKeyboard() { panel?.makeKey() }
+    /// key without bringing the app forward. Only an open one: a closed panel
+    /// has no search to type in.
+    public func takeKeyboard() {
+        guard isShown, model.view.phase != .closed else { return }
+        panel?.makeKey()
+    }
+
+    /// Closing gives the keyboard back to the app in front: a panel that
+    /// stayed key would swallow what is typed there. It goes with the phase,
+    /// not with the closing animation. A hidden panel already left the
+    /// screen, and releasing would put it back.
+    private func releaseKeyboardWhenClosed() {
+        guard isShown, let panel, panel.isKeyWindow, model.view.phase == .closed else { return }
+        panel.releaseKeyboard()
+    }
 
     /// Whether the notch shows ("Spaces tab in the notch"). Hidden, nothing
     /// is on screen and neither hover nor window drags are followed.
     public private(set) var isShown = true
     /// Tests turn this off so `show()` never puts a panel on screen.
     @ObservationIgnored var makesPanel = true
+    /// Makes the panel; tests make one that never goes on screen.
+    @ObservationIgnored var newPanel: () -> NotchPanel = { NotchPanel() }
 
     /// Shows or hides the notch (the setting), immediately.
     public func setShown(_ shown: Bool) {
@@ -131,7 +147,7 @@ public final class NotchController {
 
     /// The panel, made once and put on screen.
     private func makePanel() {
-        let panel = NotchPanel()
+        let panel = newPanel()
         let view = NotchHostingView(rootView: NotchContentView(surface: self))
         view.sizingOptions = []
         panel.contentView = view
@@ -247,7 +263,7 @@ public final class NotchController {
 
     /// While open: every tile's screenshot now, then every 3 s.
     private func startThumbnails() {
-        guard thumbnail != nil, thumbnailTask == nil else { return }
+        guard refreshThumbnail != nil, thumbnailTask == nil else { return }
         thumbnailTask = Task { [weak self] in
             // Bounded: stops when the panel closes (cancel) or after 10 min.
             for _ in 0..<200 {
@@ -260,22 +276,19 @@ public final class NotchController {
 
     /// The hover cue warms the thumbnails before the panel opens.
     private func refreshThumbnailsSoon() {
-        guard thumbnail != nil, Date().timeIntervalSince(lastThumbnails) > 3 else { return }
+        guard refreshThumbnail != nil, Date().timeIntervalSince(lastThumbnails) > 3 else { return }
         Task { await refreshThumbnails() }
     }
 
     private func refreshThumbnails() async {
-        guard let thumbnail else { return }
+        guard let refreshThumbnail else { return }
         lastThumbnails = Date()
         var open = appNotchInitial()
         open.open = true
         let live = appNotchView(state: open, spaces: model.spaces).tiles.filter { $0.dropTarget && !$0.dim }
-        await withTaskGroup(of: (String, NSImage?).self) { group in
+        await withTaskGroup(of: Void.self) { group in
             for tile in live {
-                group.addTask { (tile.id, await thumbnail(tile.id)) }
-            }
-            for await (id, image) in group {
-                if let image { model.thumbnails[id] = image }
+                group.addTask { await refreshThumbnail(tile.id) }
             }
         }
     }

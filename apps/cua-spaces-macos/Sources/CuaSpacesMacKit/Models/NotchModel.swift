@@ -48,6 +48,8 @@ public final class NotchModel {
     public var highlight: NotchHighlight?
     /// Called when a drag commits to a Space (`spaceId`, dragged window id).
     @ObservationIgnored public var onCommit: ((String, UInt32?) -> Void)?
+    /// Called after every event, once its effects ran.
+    @ObservationIgnored var onSent: (() -> Void)?
     /// Captures a window's image (the SDK's thumbnail capture).
     @ObservationIgnored public var capture: ((UInt32) -> NSImage?)?
     @ObservationIgnored private let scheduler: NotchScheduler
@@ -65,6 +67,7 @@ public final class NotchModel {
         let t = appNotchReduce(state: state, event: event)
         if t.state != state { state = t.state }
         for effect in t.effects { run(effect, draggedWindow: draggedWindow) }
+        onSent?()
     }
 
     /// A hotspot started by hand is running (what `setActivity(hotspot:)`

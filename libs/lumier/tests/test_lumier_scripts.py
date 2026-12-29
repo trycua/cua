@@ -278,5 +278,17 @@ class LumierScripts(unittest.TestCase):
         self.assertEqual(self.changes(), ["vm", "run", "stop"])
 
 
+class LumierImage(unittest.TestCase):
+    def test_novnc_and_websockify_are_built_in_at_fixed_commits(self):
+        dockerfile = (SRC.parent / "Dockerfile").read_text(encoding="utf-8")
+        self.assertNotRegex(dockerfile, r"refs/heads|/(master|main)\b")
+        for name in ("NOVNC", "WEBSOCKIFY"):
+            self.assertRegex(dockerfile, rf"(?m)^ARG {name}_COMMIT=[0-9a-f]{{40}}$")
+        # Where novnc_proxy looks before it clones the default branch.
+        self.assertRegex(
+            dockerfile, r'"\$WEBSOCKIFY_COMMIT" /opt/noVNC/utils/websockify;'
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

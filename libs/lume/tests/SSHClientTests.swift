@@ -194,3 +194,28 @@ func executeFailsWhenPeerClosesBeforeHandshake() async throws {
         }
     }
 }
+
+@Test("Input that ended is reported once instead of keeping a CPU busy")
+func endedInputStopsTheSource() async throws {
+    var fds: [Int32] = [-1, -1]
+    try #require(pipe(&fds) == 0)
+    defer { close(fds[0]) }
+    let received = NIOLockedValueBox(Data())
+    let ends = NIOLockedValueBox(0)
+    let source = SSHInput.forward(
+        fds[0],
+        onData: { data in received.withLockedValue { $0.append(data) } },
+        onEnd: { ends.withLockedValue { $0 += 1 } })
+    defer { source.cancel() }
+
+    #expect(write(fds[1], "exit\n", 5) == 5)
+    close(fds[1])
+    let deadline = ContinuousClock.now + .seconds(10)
+    while ends.withLockedValue({ $0 }) == 0, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    try await Task.sleep(for: .milliseconds(200))
+
+    #expect(received.withLockedValue { $0 } == Data("exit\n".utf8))
+    #expect(ends.withLockedValue { $0 } == 1)
+}

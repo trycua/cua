@@ -271,6 +271,21 @@ class LinuxSetupTest(ScriptTest):
         self.assertFalse((self.tmp / "local" / "cua-spacesd").exists())
 
 
+class AndroidImageTest(unittest.TestCase):
+    def test_every_build_download_is_verified(self):
+        for name in ("Dockerfile", "dev.Dockerfile"):
+            text = (ROOT / "android" / name).read_text(encoding="utf-8")
+            downloads = re.findall(r"(?:wget|curl) .*?https://\S+/(\S+)", text, re.DOTALL)
+            self.assertEqual(len(downloads), 2)
+            for file in downloads:
+                with self.subTest(name, file=file):
+                    self.assertRegex(
+                        text, rf'echo "[0-9a-f]{{64}}  \S*{re.escape(file)}" \| sha256sum -c -'
+                    )
+        wrapper = ROOT / "android/src/wallpaper-manager/gradle/wrapper/gradle-wrapper.properties"
+        self.assertRegex(wrapper.read_text(), r"(?m)^distributionSha256Sum=[0-9a-f]{64}$")
+
+
 class WindowsSetupTest(unittest.TestCase):
     def test_every_tool_is_pinned(self):
         tools = json.loads((WINDOWS_SETUP / "tools_config.json").read_text(encoding="utf-8"))
@@ -297,6 +312,58 @@ class WindowsSetupTest(unittest.TestCase):
         for path in WINDOWS_SETUP.glob("*.ps*1"):
             text = path.read_text(encoding="utf-8")
             self.assertNotRegex(text, r"Invoke-Expression|DownloadString|\biex\b", path.name)
+
+    def test_gimp_is_looked_up_where_its_installer_puts_it(self):
+        tools = json.loads((WINDOWS_SETUP / "tools_config.json").read_text(encoding="utf-8"))
+        major, minor = re.search(r"gimp-(\d+)\.(\d+)", tools["GIMP"]["mirrors"][0]).groups()
+        setup = (WINDOWS_SETUP / "setup.ps1").read_text(encoding="utf-8")
+        folders = re.findall(r"C:\\Program Files\\(GIMP [^\\]+)\\bin(\S*)\"", setup)
+        self.assertEqual(
+            folders, [(f"GIMP {major}", f"\\gimp-{major}.{minor}.exe"), (f"GIMP {major}", "")]
+        )
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_the_spacesd_token_is_private_and_never_empty(self):
+        text = (WINDOWS_SETUP / "setup-spacesd.ps1").read_text(encoding="utf-8")
+        step = text[text.index("# Persistent token") : text.index("try {\n  netsh")]
+        for name, oem, existing, expected in (
+            ("generated", None, None, r"[0-9a-f]{64}"),
+            ("empty", None, "", r"[0-9a-f]{64}"),
+            ("kept", None, "kept-token", "kept-token"),
+            ("chosen", "chosen-token\r\n", "kept-token", "chosen-token"),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if oem is not None:
+                    (root / "env-token").write_text(oem)
+                if existing is not None:
+                    (root / "token").write_text(existing)
+                result = self.pwsh(
+                    f"""
+                    Set-StrictMode -Version Latest
+                    $ErrorActionPreference = 'Continue'
+                    function Write-Log {{}}
+                    # Records the grants, and what the file held by then.
+                    function icacls {{
+                        "$args" | Set-Content '{root}/acl'
+                        (Get-Item $args[0]).Length | Set-Content '{root}/size'
+                        $global:LASTEXITCODE = 0
+                    }}
+                    $script:LogFile = '{root}/log'
+                    $scriptFolder = '{root}'
+                    $TokenFile = '{root}/token'
+                    $Username = 'Docker'
+                    {step}
+                    """
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertRegex((root / "token").read_bytes().decode(), rf"\A{expected}\Z")
+                self.assertTrue((root / "acl").exists(), "every local user can read the token")
+                self.assertEqual((root / "size").read_text().strip(), "0")
+                self.assertEqual(
+                    (root / "acl").read_text().strip(),
+                    f"{root}/token /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F Docker:R",
+                )
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
     def test_powershell_scripts_parse(self):

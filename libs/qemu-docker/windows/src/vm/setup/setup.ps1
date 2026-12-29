@@ -181,14 +181,14 @@ if ($installWinarenaApps) {
     # --- GIMP ---
     Write-Host "Installing GIMP..."
     $gimpToolDetails = Get-ToolDetails -toolsList $toolsList -toolName "GIMP"
-    $gimpExecutablePath = "C:\Program Files\GIMP 2\bin\gimp-2.10.exe"
+    $gimpExecutablePath = "C:\Program Files\GIMP 3\bin\gimp-3.0.exe"
     if ($gimpToolDetails -and -not (Test-Path $gimpExecutablePath)) {
         $gimpInstallerFilePath = "$env:TEMP\gimp_installer.exe"
         $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gimpToolDetails.mirrors -sha256 $gimpToolDetails.sha256 -outfile $gimpInstallerFilePath
         if ($downloadResult) {
             Start-Process -FilePath $gimpInstallerFilePath -ArgumentList "/VERYSILENT /ALLUSERS" -Verb RunAs -Wait
             Remove-Item -Path $gimpInstallerFilePath -ErrorAction SilentlyContinue
-            Add-ToEnvPath -NewPath "C:\Program Files\GIMP 2\bin"
+            Add-ToEnvPath -NewPath "C:\Program Files\GIMP 3\bin"
             Write-Host "[OK] GIMP installed"
         }
     } else {

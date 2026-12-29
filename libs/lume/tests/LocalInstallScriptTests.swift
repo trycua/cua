@@ -11,6 +11,14 @@ private let isolationScript = scriptTest("local-install-isolation-test.sh")
 /// unverified is installed, and a failed install keeps the previous one.
 private let verificationScript = scriptTest("install-verification-test.sh")
 
+/// Runs the steps of `setup-cua.sh` with stubs: passwords stay data and private,
+/// and only pinned or verified downloads are installed.
+private let guestSetupScript = scriptTest("setup-cua-test.sh")
+
+/// Runs the source build scripts with a stubbed swift and the real codesign: the
+/// signed lume launches and may start VMs.
+private let localSigningScript = scriptTest("local-signing-test.sh")
+
 private func scriptTest(_ name: String) -> URL {
     URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()  // tests/
@@ -32,6 +40,22 @@ func localInstallIsolation() throws {
 )
 func installVerification() throws {
     try run(verificationScript)
+}
+
+@Test(
+    "setup-cua.sh keeps the VM password private and installs only fixed or verified downloads",
+    .enabled(if: FileManager.default.isExecutableFile(atPath: guestSetupScript.path))
+)
+func guestSetup() throws {
+    try run(guestSetupScript)
+}
+
+@Test(
+    "Source builds launch and keep the virtualization entitlement",
+    .enabled(if: FileManager.default.isExecutableFile(atPath: localSigningScript.path))
+)
+func localSigning() throws {
+    try run(localSigningScript)
 }
 
 private func run(_ script: URL) throws {

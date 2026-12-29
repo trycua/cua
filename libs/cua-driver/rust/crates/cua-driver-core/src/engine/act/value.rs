@@ -20,9 +20,6 @@ const WRITE_SETTLE: Duration = Duration::from_millis(150);
 /// How long one key may take to show in the field.
 const KEY_SETTLE: Duration = Duration::from_millis(500);
 
-type Read<O, A> = fn(&O, &Aimed<O, String, A>) -> Option<String>;
-type Watch<O, A> = fn(&O, &Aimed<O, String, A>) -> Signal;
-
 impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
     /// Read an accepted accessibility write back on a worker. Only a
     /// control that accepted nothing may fall back to typing.
@@ -30,37 +27,14 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         self,
         os: &O,
         written: Written,
-        read: Read<O, A>,
-        watch: Watch<O, A>,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
     ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
-        self.confirm_with(os, written, read, watch, values_agree)
-            .await
-    }
-
-    /// Same as [`Self::confirm`], using exact newline-normalized text equality.
-    pub async fn confirm_exact(
-        self,
-        os: &O,
-        written: Written,
-        read: Read<O, A>,
-        watch: Watch<O, A>,
-    ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
-        self.confirm_with(os, written, read, watch, exact_text)
-            .await
-    }
-
-    async fn confirm_with(
-        self,
-        os: &O,
-        written: Written,
-        read: Read<O, A>,
-        watch: Watch<O, A>,
-        matches: fn(&str, &str) -> bool,
-    ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
-        let sent = match written {
+        let (sent, matches): (_, fn(&str, &str) -> bool) = match written {
             Written::Done(sent) => return Ok((self, Some(sent))),
             Written::NeedsTyping => return Ok((self, None)),
-            Written::Accepted(sent) => sent,
+            Written::Accepted(sent) => (sent, values_agree),
+            Written::AcceptedExact(sent) => (sent, exact_text),
         };
         let os = os.clone();
         crate::desktop_state::spawn_blocking(move || {
@@ -75,8 +49,8 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         &self,
         os: &O,
         sent: DeliveryOutcome,
-        read: Read<O, A>,
-        watch: Watch<O, A>,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
         matches: fn(&str, &str) -> bool,
     ) -> DeliveryOutcome {
         let v = &self.input.action;
@@ -96,8 +70,8 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         &self,
         os: &O,
         sent: &mut DeliveryOutcome,
-        read: Read<O, A>,
-        watch: Watch<O, A>,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
         rewrite: impl FnOnce() -> Result<Written, Refusal>,
     ) {
         if (sent.record.effect == ActionEffect::Confirmed
@@ -107,7 +81,7 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         {
             return;
         }
-        let Ok(Written::Accepted(again)) = rewrite() else {
+        let Ok(Written::Accepted(again) | Written::AcceptedExact(again)) = rewrite() else {
             return;
         };
         *sent = self
@@ -123,11 +97,12 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         &self,
         os: &O,
         sent: &mut DeliveryOutcome,
-        read: Read<O, A>,
-        watch: Watch<O, A>,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
         cap: Duration,
     ) -> bool {
         let dispatch = crate::desktop_state::Dispatch::current();
+        let mut last = None;
         let other = wait_for_effect(
             watch(os, self),
             |_| Ok::<_, Refusal>(()),
@@ -135,19 +110,31 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
                 if dispatch.check().is_err() {
                     return Some(None);
                 }
-                read(os, self)
+                last = read(os, self);
+                last.as_ref()
                     .filter(|now| !exact_text(&self.input.action, now))
+                    .cloned()
                     .map(Some)
             },
             cap,
         );
-        let Ok(Some(Some(shown))) = other else {
-            return false;
-        };
-        sent.record.evidence.clear();
-        sent.record.effect = ActionEffect::SuspectedNoop;
-        sent.notes.push(notes::reads_back(&shown).into());
-        true
+        match other {
+            Ok(Some(Some(shown))) => {
+                sent.record.evidence.clear();
+                sent.record.effect = ActionEffect::SuspectedNoop;
+                sent.notes.push(notes::reads_back(&shown).into());
+                true
+            }
+            Ok(None) if last.is_none() => {
+                sent.record.evidence.clear();
+                sent.record.effect = ActionEffect::Unverifiable;
+                if sent.record.committed != Some(ActionCommit::NotCommitted) {
+                    sent.record.committed = Some(ActionCommit::Unproven);
+                }
+                false
+            }
+            _ => false,
+        }
     }
 }
 

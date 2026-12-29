@@ -243,13 +243,13 @@ impl<const OS: char> Fake<OS> {
             field.watch_reload && !field.done && !field.focused
         };
         let written = self.control_set_value(&mut act).await?;
-        let (act, sent) = if watched {
-            act.confirm_exact(self, written, Self::control_read_value, Self::watch_value)
-                .await?
-        } else {
-            act.confirm(self, written, Self::control_read_value, Self::watch_value)
-                .await?
+        let written = match (written, watched) {
+            (Written::Accepted(sent), true) => Written::AcceptedExact(sent),
+            (written, _) => written,
         };
+        let (act, sent) = act
+            .confirm(self, written, Self::control_read_value, Self::watch_value)
+            .await?;
         let Some(sent) = sent else {
             return act
                 .deliver(self, Self::front, Self::type_behind, |os, guard, act| {
@@ -1178,6 +1178,37 @@ async fn losing_focus_while_watching_unchanged_text_marks_commit_unproven() {
                 .any(|note| note.contains("keyboard focus could not be confirmed")),
             "{label}: {:?}",
             sent.notes
+        );
+    }
+}
+
+#[tokio::test]
+async fn unavailable_readback_during_watch_clears_confirmation_and_marks_unproven() {
+    for (label, field) in [
+        (
+            "after first write",
+            TextField {
+                silent_after: Some(2),
+                ..TextField::default()
+            },
+        ),
+        (
+            "after second reload",
+            TextField {
+                reloads: vec!["C:\\old"],
+                reload_after: 0,
+                silent_after: Some(5),
+                ..TextField::default()
+            },
+        ),
+    ] {
+        let (sent, _, _) = set_in_front(field).await;
+        assert_eq!(sent.record.effect, ActionEffect::Unverifiable, "{label}");
+        assert!(sent.record.evidence.is_empty(), "{label}");
+        assert_eq!(
+            sent.record.committed,
+            Some(ActionCommit::Unproven),
+            "{label}"
         );
     }
 }

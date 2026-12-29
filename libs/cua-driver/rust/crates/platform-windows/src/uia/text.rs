@@ -133,44 +133,35 @@ pub(crate) enum ValueRefused {
 ///
 /// When `shield` is true, wraps the call in the `EnableWindow` foreground-steal
 /// bypass (for background writes, or foreground writes whose window is not yet
-/// in front).
+/// in front). Runs `before_write` immediately before `SetValue`.
 pub(crate) fn set(
     element: &RetainedElement,
     hwnd: u64,
     value: &str,
     shield: bool,
+    mut before_write: impl FnMut() -> Result<(), Refusal>,
 ) -> Result<ValueSet, ValueRefused> {
     let elem = view(element);
     let is_combo = unsafe { elem.CurrentControlType() }
         .is_ok_and(|control_type| control_type == UIA_ComboBoxControlTypeId);
     let shield_hwnd = if shield { hwnd as isize } else { 0 };
-    // Try ValuePattern first (text inputs, editable combos, etc).
-    // When shielded, the SetValue uses the EnableWindow bypass: a
-    // Chromium/Electron (or XAML) SetValue handler self-foregrounds via
-    // SetForegroundWindow, which WS_EX_NOACTIVATE alone does not stop;
-    // disabling the host for the duration does, while the a11y-channel
-    // write still lands. (No-op shield for non-XAML/non-Chromium hosts.)
     let mut refused = None;
-    if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
-        if let Ok(vp) = pattern.cast::<IUIAutomationValuePattern>() {
-            let set =
-                run_with_uwp_bypass(shield_hwnd, || unsafe { vp.SetValue(&BSTR::from(value)) });
-            match set {
-                Ok(()) if is_combo => return Ok(ValueSet::ComboBox),
-                Ok(()) => return Ok(ValueSet::ValuePattern),
-                Err(error) => refused = Some(error),
-            }
+    if let Ok(vp) = resolve_value_pattern(element) {
+        before_write().map_err(ValueRefused::Failed)?;
+        let set = run_with_uwp_bypass(shield_hwnd, || unsafe { vp.SetValue(&BSTR::from(value)) });
+        match set {
+            Ok(()) if is_combo => return Ok(ValueSet::ComboBox),
+            Ok(()) => return Ok(ValueSet::ValuePattern),
+            Err(error) => refused = Some(error),
         }
     }
-    // Fall through to RangeValuePattern for Sliders / ProgressBars /
-    // numeric ranges. RangeValue.SetValue takes a double, so coerce
-    // the string. Documented gap-closer (PR #1699 harness exposed).
     if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_RangeValuePatternId) } {
         if let Ok(rv) = pattern.cast::<IUIAutomationRangeValuePattern>() {
             let parsed: f64 = value.parse().map_err(|_| {
                 let detail = format!("the element is a numeric range, and {value:?} is no number");
                 ValueRefused::Failed(Refusal::new(RefusalCode::InvalidArguments, detail))
             })?;
+            before_write().map_err(ValueRefused::Failed)?;
             run_with_uwp_bypass(shield_hwnd, || unsafe { rv.SetValue(parsed) })
                 .map_err(|error| ValueRefused::Failed(Refusal::failed(error.to_string())))?;
             return Ok(ValueSet::RangeValuePattern);
@@ -182,6 +173,12 @@ pub(crate) fn set(
     }))
 }
 
+fn resolve_value_pattern(
+    element: &RetainedElement,
+) -> windows::core::Result<IUIAutomationValuePattern> {
+    unsafe { view(element).GetCurrentPattern(UIA_ValuePatternId) }.and_then(|p| p.cast())
+}
+
 /// Resolve `ValuePattern` first, run `before_write` immediately before
 /// `SetValue`, and write `value` without repeating control classification.
 pub(crate) fn rewrite_value_pattern(
@@ -189,10 +186,8 @@ pub(crate) fn rewrite_value_pattern(
     value: &str,
     before_write: impl FnOnce() -> Result<(), Refusal>,
 ) -> Result<(), Refusal> {
-    let vp: IUIAutomationValuePattern =
-        unsafe { view(element).GetCurrentPattern(UIA_ValuePatternId) }
-            .and_then(|p| p.cast())
-            .map_err(|e| Refusal::failed(format!("UIA ValuePattern unavailable ({e})")))?;
+    let vp = resolve_value_pattern(element)
+        .map_err(|e| Refusal::failed(format!("UIA ValuePattern unavailable ({e})")))?;
     before_write()?;
     unsafe { vp.SetValue(&BSTR::from(value)) }
         .map_err(|e| Refusal::failed(format!("UIA ValuePattern rewrite failed ({e})")))

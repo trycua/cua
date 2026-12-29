@@ -44,18 +44,14 @@ impl Native {
     pub(super) async fn send_value(&self, input: Input<Self, String>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
         let written = self.control_set_value(&mut act).await?;
-        let exact = act.aim.watch.is_some();
         let (read, watch_fn) = (Self::control_read_value, Self::watch_value);
-        let (act, sent) = if exact {
-            act.confirm_exact(self, written, read, watch_fn).await?
-        } else {
-            act.confirm(self, written, read, watch_fn).await?
-        };
+        let (act, sent) = act.confirm(self, written, read, watch_fn).await?;
         let Some(sent) = sent else {
             return act
                 .deliver(self, Self::value_front, Self::type_behind, Self::retype)
                 .await;
         };
+        let exact = act.aim.watch.is_some();
         let front = act.front(self, Self::value_front);
         let replaced = sent.record.effect == ActionEffect::SuspectedNoop
             && exact
@@ -222,17 +218,39 @@ impl Native {
         let front = mode.is_foreground();
         let (written, at, watch) = blocking(move || {
             let el = target.element().expect("set_value names an element");
+            let mut pre_walk_input = None;
             let watch_input = crate::value_focus::should_watch_value_reload(
                 front,
                 el.in_web_content || crate::input::is_chromium_target_window(target.hwnd),
-                || crate::win32::is_explorer_window(target.hwnd) && el.is_explorer_address_bar(),
+                || {
+                    if !crate::win32::is_explorer_window(target.hwnd) {
+                        return false;
+                    }
+                    pre_walk_input = Some(crate::focus::last_input());
+                    el.is_explorer_address_bar()
+                },
                 || el.element_has_keyboard_focus(),
             )
-            .then(crate::focus::last_input);
-            let (written, at) = write(&target, &value, front, still)?;
+            .then(|| pre_walk_input.flatten());
+            let (written, at) = write(&target, &value, front, still, || {
+                let Some(before) = pre_walk_input else {
+                    return Ok(());
+                };
+                if before.is_some() && crate::focus::last_input() != before {
+                    return Err(foreground_refused(
+                        HWND(target.hwnd as *mut _),
+                        "user input occurred before writing the value",
+                    ));
+                }
+                Ok(Dispatch::current().admit()?)
+            })?;
             let watch = matches!(written, Written::Accepted(_))
                 .then_some(watch_input)
                 .flatten();
+            let written = match (written, watch) {
+                (Written::Accepted(sent), Some(_)) => Written::AcceptedExact(sent),
+                (written, _) => written,
+            };
             Ok::<_, Refusal>((written, at, watch))
         })
         .await??;
@@ -274,6 +292,7 @@ fn write(
     value: &str,
     foreground: bool,
     _still: Option<NoActivateGuard>,
+    before_write: impl FnMut() -> Result<(), Refusal>,
 ) -> Result<(Written, Option<(i32, i32)>), Refusal> {
     let element = target.element().expect("set_value names an element");
     // A native Win32 combo box (or its edit field): select the option and
@@ -303,7 +322,7 @@ fn write(
     let sent = |mode| DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode);
     let in_front = foreground && target_is_foreground(target.hwnd);
     let shield = crate::value_focus::should_shield_value_write(foreground, in_front);
-    let written = match text::set(element, target.hwnd, value, shield) {
+    let written = match text::set(element, target.hwnd, value, shield, before_write) {
         // Chromium echoes the write whether or not the page took it, so a
         // read-back proves nothing there.
         Ok(ValueSet::ValuePattern)

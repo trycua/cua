@@ -130,6 +130,8 @@ pub enum Written {
     Done(DeliveryOutcome),
     /// The write was accepted, which proves nothing. Core reads it back.
     Accepted(DeliveryOutcome),
+    /// Same as `Accepted`, verified with exact newline-normalized text equality.
+    AcceptedExact(DeliveryOutcome),
     /// Nothing was written: the control takes its value from keys alone.
     NeedsTyping,
 }

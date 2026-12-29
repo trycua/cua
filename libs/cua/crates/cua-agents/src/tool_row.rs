@@ -172,9 +172,11 @@ fn short_command(cmd: &str) -> String {
 fn host_of(url: &str) -> String {
     let u = url.trim();
     let rest = u.split_once("://").map(|x| x.1).unwrap_or(u);
-    rest.split(['/', '?', '#'])
-        .next()
-        .unwrap_or(rest)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // A URL can carry `user:password@` or `token@`: never on a row.
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
         .to_string()
 }
 
@@ -784,6 +786,21 @@ mod tests {
             tool_row("", "", "", &Value::Null, "").line,
         ] {
             assert!(!l.contains('\u{b7}') && !l.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn a_fetched_page_is_named_without_the_sign_in_its_url_carries() {
+        for (url, line) in [
+            ("https://me:s3cret@example.org/a", "Fetched example.org"),
+            (
+                "https://tok@en@example.org:8443?q=1",
+                "Fetched example.org:8443",
+            ),
+            ("https://example.org/@someone", "Fetched example.org"),
+        ] {
+            let r = tool_row("WebFetch", "fetch", "", &json!({"url": url}), "");
+            assert_eq!(r.line, line);
         }
     }
 

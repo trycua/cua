@@ -405,6 +405,7 @@ impl AgentEvent {
                     format!("Plan: {}", entries.join("; "))
                 }
             }
+            "permission" if self.refused() => format!("Refused {}", tool()),
             "permission" => match &self.text {
                 Some(c) => format!("Allowed {} ({c})", tool()),
                 None => format!("Permission for {}", tool()),
@@ -423,6 +424,12 @@ impl AgentEvent {
             _ => return None,
         };
         Some(one_line(&line, SUMMARY_MAX))
+    }
+
+    /// Whether a `permission` event is the runner's refusal of the call (a
+    /// durable run's repeat, or an intent that was not saved in time).
+    fn refused(&self) -> bool {
+        self.raw["action"] == "deny"
     }
 
     /// One human-readable line (CLI logs, the MCP `output_tail`).
@@ -475,6 +482,7 @@ impl AgentEvent {
                     .unwrap_or_default();
                 format!("[plan] {entries}")
             }
+            "permission" if self.refused() => format!("[refused] {}", t(&self.tool_title)),
             "permission" => format!("[approved {}] {}", t(&self.text), t(&self.tool_title)),
             "install" => format!("[install] {}", t(&self.text)),
             "error" => format!("[error] {}", t(&self.text)),
@@ -610,6 +618,25 @@ mod tests {
         assert_eq!(end.stop_reason.as_deref(), Some("end_turn"));
         let seqs: Vec<u64> = p.events.iter().map(|e| e.seq).collect();
         assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+    }
+
+    /// A durable run refuses a repeat of a call that may have run, and records
+    /// the reject option it chose: that is not an approval.
+    #[test]
+    fn a_refused_tool_call_does_not_read_as_allowed() {
+        let line = |chosen: &str, action: &str| {
+            format!(
+                r#"{{"seq":1,"type":"permission","toolCall":{{"toolCallId":"t","title":"rm x"}},"chosen":{chosen},"action":"{action}"}}"#
+            )
+        };
+        for chosen in [r#""reject""#, "null"] {
+            let e = AgentEvent::parse(&line(chosen, "deny")).unwrap();
+            assert_eq!(e.summary.as_deref(), Some("Refused rm x"));
+            assert_eq!(e.render().unwrap(), "[refused] rm x");
+        }
+        let e = AgentEvent::parse(&line(r#""allow""#, "approve")).unwrap();
+        assert_eq!(e.summary.as_deref(), Some("Allowed rm x (allow)"));
+        assert_eq!(e.render().unwrap(), "[approved allow] rm x");
     }
 
     #[test]

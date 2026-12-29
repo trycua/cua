@@ -308,16 +308,30 @@ impl AgentSetupBackend for CliAgentSetup {
 /// (the installed `cua`, or the bundled one).
 pub struct SdkAgentSetup {
     setup: cua_agent_setup::AgentSetup,
-    mcp_command: Option<PathBuf>,
+    cli: CliInstaller,
+}
+
+/// The CLI an agent's MCP entry launches: the installed one when present,
+/// else the bundled one, else one on PATH. Ask at setup time: the first run
+/// installs the CLI after the app starts, and a bundled path does not outlive
+/// the app when it runs from an AppImage mount or a translocated copy.
+pub fn mcp_command(cli: &CliInstaller) -> Option<PathBuf> {
+    let target = cli.target();
+    if target.is_file() {
+        return Some(target);
+    }
+    cli.bundled
+        .clone()
+        .or_else(|| first_on_path(&cli.path_env, &cli.installed_name()))
 }
 
 impl SdkAgentSetup {
-    pub fn new(setup: cua_agent_setup::AgentSetup, mcp_command: Option<PathBuf>) -> Self {
-        Self { setup, mcp_command }
+    pub fn new(setup: cua_agent_setup::AgentSetup, cli: CliInstaller) -> Self {
+        Self { setup, cli }
     }
 
     fn server(&self) -> cua_agent_setup::McpServer {
-        match &self.mcp_command {
+        match mcp_command(&self.cli) {
             Some(p) => cua_agent_setup::McpServer::new(p.display().to_string()),
             None => cua_agent_setup::McpServer::default_for(self.setup.env()),
         }
@@ -439,21 +453,12 @@ impl InstallerCommands {
         Self { cli, agents }
     }
 
-    /// The real machine: agent setup in-process through the SDK; the MCP
-    /// entry launches the installed CLI when present, else the bundled one.
+    /// The real machine: agent setup in-process through the SDK.
     pub fn from_env(exe: &Path) -> Self {
         let cli = CliInstaller::from_env(exe);
-        let target = cli.target();
-        let mcp_command = if target.exists() {
-            Some(target)
-        } else {
-            cli.bundled
-                .clone()
-                .or_else(|| first_on_path(&cli.path_env, &cli.installed_name()))
-        };
         let agents: Arc<dyn AgentSetupBackend> = Arc::new(SdkAgentSetup::new(
             cua_agent_setup::AgentSetup::from_env(),
-            mcp_command,
+            cli.clone(),
         ));
         Self::new(cli, agents)
     }
@@ -481,8 +486,49 @@ impl InstallerCommands {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A CLI installer whose folders are all in `home`, with `bundled` in the app.
+    pub(crate) fn cli_in(home: &Path, bundled: &str) -> CliInstaller {
+        CliInstaller {
+            channel: Default::default(),
+            bundled: Some(PathBuf::from(bundled)),
+            bin_dir: home.join(".local/bin"),
+            path_env: String::new(),
+            profile: home.join(".profile"),
+            prefer_symlink: false,
+            search_dirs: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_entry_launches_the_cli_installed_after_the_app_started() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".codex")).unwrap();
+        let cli = cli_in(d.path(), "/tmp/.mount_CuaSpaces/usr/bin/cua");
+        let target = cli.target();
+        let b = SdkAgentSetup::new(
+            cua_agent_setup::AgentSetup::new(cua_agent_setup::HostEnv::isolated(d.path())),
+            cli,
+        );
+        // The first run installs the CLI while the app is open.
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "cli").unwrap();
+        let rep = b
+            .setup(AgentSetupRequest {
+                agents: vec!["codex".into()],
+                skills: false,
+                mcp: true,
+                driver: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rep.failed(), 0, "{rep:?}");
+        let toml = std::fs::read_to_string(d.path().join(".codex/config.toml")).unwrap();
+        assert!(!toml.contains(".mount_"), "{toml}");
+        assert!(toml.contains(&target.display().to_string()), "{toml}");
+    }
 
     #[tokio::test]
     async fn sdk_backend_detects_and_sets_up_in_a_temp_home() {
@@ -490,7 +536,7 @@ mod tests {
         std::fs::create_dir_all(d.path().join(".codex")).unwrap();
         let b = SdkAgentSetup::new(
             cua_agent_setup::AgentSetup::new(cua_agent_setup::HostEnv::isolated(d.path())),
-            Some(PathBuf::from("/usr/local/bin/cua")),
+            cli_in(d.path(), "/usr/local/bin/cua"),
         );
         let r = b.detect().await.unwrap();
         let codex = r.agents.iter().find(|a| a.id == "codex").unwrap();
@@ -541,7 +587,7 @@ mod tests {
         std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
         let b = SdkAgentSetup::new(
             cua_agent_setup::AgentSetup::new(cua_agent_setup::HostEnv::isolated(d.path())),
-            Some(PathBuf::from("/usr/local/bin/cua")),
+            cli_in(d.path(), "/usr/local/bin/cua"),
         );
         let only = b
             .setup(AgentSetupRequest {

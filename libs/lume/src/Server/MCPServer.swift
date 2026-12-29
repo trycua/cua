@@ -708,11 +708,11 @@ final class LumeMCPServer {
                 isError: true)
         }
 
-        var sharedDirectories: [SharedDirectory] = []
-        if let sharedDir = args?["shared_dir"]?.stringValue {
-            // Expand ~ to home directory
-            let expandedPath = (sharedDir as NSString).expandingTildeInPath
-            sharedDirectories.append(SharedDirectory(hostPath: expandedPath, tag: "shared", readOnly: false))
+        let sharedDirectories: [SharedDirectory]
+        do {
+            sharedDirectories = try Self.sharedDirectories(args)
+        } catch {
+            return CallTool.Result(content: [.text("Error: \(error)")], isError: true)
         }
 
         if controller.isGuestRunning(name: name, storage: storage) {
@@ -781,6 +781,15 @@ final class LumeMCPServer {
         }
 
         return CallTool.Result(content: [.text(response)])
+    }
+
+    /// The directory `lume_run_vm` shares with the guest, from its `shared_dir`.
+    static func sharedDirectories(_ args: [String: Value]?) throws -> [SharedDirectory] {
+        guard let path = args?["shared_dir"]?.stringValue else { return [] }
+        return [
+            try .automounted(
+                hostPath: (path as NSString).expandingTildeInPath, readOnly: false)
+        ]
     }
 
     enum VMStart: Equatable {

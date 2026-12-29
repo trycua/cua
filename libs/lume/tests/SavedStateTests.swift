@@ -75,6 +75,25 @@ func runResumesSavedState() async throws {
 }
 
 @MainActor
+@Test("The disk of a suspended guest of any system is not grown", arguments: [false, true])
+func savedStateBlocksDiskGrowth(dryRun: Bool) throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+  try Data("state".utf8).write(to: context.dir.statePath.url)
+
+  let (vm, _) = makeVM(context, services: [])
+  #expect(throws: DiskResizeError.self) {
+    try vm.resizeDiskSafely(to: 4096, options: DiskResizeOptions(dryRun: dryRun))
+  }
+  #expect(try Data(contentsOf: context.dir.diskPath.url).count == 1024)
+  #expect(context.dir.hasSavedState())
+
+  context.dir.discardSavedState()
+  try vm.resizeDiskSafely(to: 4096, options: DiskResizeOptions(dryRun: dryRun))
+  #expect(try Data(contentsOf: context.dir.diskPath.url).count == (dryRun ? 1024 : 4096))
+}
+
+@MainActor
 @Test("A state that does not restore boots the VM instead and is dropped")
 func unrestorableStateBoots() async throws {
   let (root, context) = try makeStateTestDirectory()

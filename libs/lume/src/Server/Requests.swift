@@ -2,6 +2,25 @@ import ArgumentParser
 import Foundation
 import Virtualization
 
+extension SharedDirectory {
+    /// A host directory that a macOS guest mounts by itself in
+    /// `/Volumes/My Shared Files`; it does not mount one with any other tag.
+    static func automounted(hostPath: String, readOnly: Bool) throws -> SharedDirectory {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: hostPath, isDirectory: &isDirectory),
+            isDirectory.boolValue
+        else {
+            throw ValidationError(
+                "Host path does not exist or is not a directory: \(hostPath)")
+        }
+        return SharedDirectory(
+            hostPath: hostPath,
+            tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
+            readOnly: readOnly
+        )
+    }
+}
+
 private func parseNetworkModeString(_ value: String) throws -> NetworkMode {
     guard let mode = NetworkMode.parse(value) else {
         throw ValidationError(
@@ -51,20 +70,7 @@ struct RunVMRequest: Codable {
         guard let sharedDirectories = sharedDirectories else { return [] }
 
         return try sharedDirectories.map { dir -> SharedDirectory in
-            // Validate that the host path exists and is a directory
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: dir.hostPath, isDirectory: &isDirectory),
-                isDirectory.boolValue
-            else {
-                throw ValidationError(
-                    "Host path does not exist or is not a directory: \(dir.hostPath)")
-            }
-
-            return SharedDirectory(
-                hostPath: dir.hostPath,
-                tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
-                readOnly: dir.readOnly ?? false
-            )
+            try SharedDirectory.automounted(hostPath: dir.hostPath, readOnly: dir.readOnly ?? false)
         }
     }
 

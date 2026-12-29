@@ -108,6 +108,8 @@ final class MacDiskResizer {
         metadata: ["name": vmName])
     }
 
+    try vmDir.requireNoSavedState(vmName: vmName)
+
     let handle = try FileHandle(forUpdating: diskPath)
     defer { try? handle.close() }
 

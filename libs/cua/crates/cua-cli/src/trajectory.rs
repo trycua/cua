@@ -585,9 +585,9 @@ async fn shut_down(state: &ServerState) -> Result<bool, CuaError> {
         .await;
     let reply = match reply {
         Ok(reply) => reply,
-        // It may have exited since the check above.
-        Err(e) => match is_listening(state.port).await {
-            Ok(false) => return Ok(false),
+        // It may have been exiting since the check above.
+        Err(e) => match wait_until_closed(state.port).await {
+            Ok(true) => return Ok(false),
             _ => return Err(unclear(&format!("no answer ({})", e.without_url()))),
         },
     };
@@ -599,23 +599,45 @@ async fn shut_down(state: &ServerState) -> Result<bool, CuaError> {
         // Another service has the port, so our server no longer listens.
         return Ok(false);
     }
+    match wait_until_closed(state.port).await {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(unclear("it is still listening")),
+        Err(e) => Err(unclear(&e)),
+    }
+}
+
+/// Waits until nothing listens on loopback `port`. `false` when something
+/// still does after [`STOP_TIMEOUT`].
+async fn wait_until_closed(port: u16) -> Result<bool, String> {
     let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
-    while is_listening(state.port).await.map_err(|e| unclear(&e))? {
+    while is_listening(port).await? {
         if tokio::time::Instant::now() >= deadline {
-            return Err(unclear("it is still listening"));
+            return Ok(false);
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     Ok(true)
 }
 
-/// Whether anything accepts connections on loopback `port`; the reason when
-/// that cannot be told.
+/// Whether anything listens on loopback `port`; the reason when that cannot
+/// be told. Only a refused connection proves that nothing does.
 async fn is_listening(port: u16) -> Result<bool, String> {
+    use std::io::ErrorKind;
     let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
     match tokio::time::timeout(STOP_TIMEOUT, connect).await {
         Ok(Ok(_)) => Ok(true),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(false),
+        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => Ok(false),
+        // A listener took this connection and dropped it: it closed just now,
+        // or it is another service that resets its clients. Asking again
+        // tells which.
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(true)
+        }
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("no answer".into()),
     }
@@ -1625,6 +1647,35 @@ mod tests {
             assert!(state_file().exists());
             assert!(!other.is_finished());
             other.abort();
+        }
+    }
+
+    /// Runs `probe` against the port of a listener that closes while the
+    /// connection of the probe waits to be accepted.
+    #[cfg(unix)]
+    async fn close_during<F: std::future::Future>(probe: impl FnOnce(u16) -> F) -> F::Output {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut probe = std::pin::pin!(probe(listener.local_addr().unwrap().port()));
+        std::future::poll_fn(|cx| {
+            assert!(probe.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Closed any earlier, the port would rightly refuse the connection.
+        let listener = tokio::io::unix::AsyncFd::new(listener).unwrap();
+        let _ = listener.readable().await.unwrap();
+        drop(listener);
+        probe.await
+    }
+
+    /// The system resets a connection the listener had not accepted when it
+    /// closed. That is no failure, and no proof that the port is closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listener_that_closes_during_the_check_is_asked_again() {
+        for _ in 0..20 {
+            assert_eq!(close_during(is_listening).await, Ok(true));
+            assert_eq!(close_during(wait_until_closed).await, Ok(true));
         }
     }
 

@@ -249,8 +249,14 @@ struct Flush {
     saving: Mutex<()>,
 }
 
-fn save(path: &std::path::Path, data: &Mutex<Data>, saving: &Mutex<()>) {
-    let _saving = saving.lock().unwrap_or_else(|e| e.into_inner());
+fn save(path: &std::path::Path, data: &Mutex<Data>, flush: &Flush, only_if_dirty: bool) {
+    let _saving = flush.saving.lock().unwrap_or_else(|e| e.into_inner());
+    // Cleared under `saving`: whoever holds that lock and finds the state
+    // clean knows that no save is still to come.
+    let dirty = std::mem::take(&mut flush.state.lock().expect("flush").0);
+    if only_if_dirty && !dirty {
+        return;
+    }
     let body = serde_json::to_vec(&*data.lock().expect("db lock")).expect("objects");
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -278,20 +284,13 @@ impl Db {
                         while !st.0 && !st.1 {
                             st = flush.cv.wait(st).expect("flush");
                         }
-                        let stop = st.1;
-                        if !stop {
-                            // Let a burst of writes land before saving.
-                            drop(st);
-                            std::thread::sleep(std::time::Duration::from_millis(25));
-                            st = flush.state.lock().expect("flush");
-                        }
-                        let dirty = std::mem::take(&mut st.0);
-                        drop(st);
-                        if dirty {
-                            save(&p, &data, &flush.saving);
-                        }
-                        stop
+                        st.1
                     };
+                    if !stop {
+                        // Let a burst of writes land before saving.
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    save(&p, &data, &flush, true);
                     if stop {
                         return;
                     }
@@ -323,8 +322,16 @@ impl Db {
     /// Saves now (what a graceful stop and the tests use).
     pub fn flush(&self) {
         if let Some(p) = &self.path {
-            self.flush.state.lock().expect("flush").0 = false;
-            save(p, &self.data, &self.flush.saving);
+            save(p, &self.data, &self.flush, false);
+        }
+    }
+
+    /// Returns once every write so far is saved, and saves nothing when there
+    /// was none: no save follows until the next write.
+    #[cfg(test)]
+    pub fn settle(&self) {
+        if let Some(p) = &self.path {
+            save(p, &self.data, &self.flush, true);
         }
     }
 }
@@ -379,6 +386,31 @@ mod tests {
         let again = Db::open(Some(path)).unwrap();
         assert_eq!(again.read(|d| d.environments.len()), 201);
         assert!(again.read(|d| d.environments.contains_key("k/last")));
+    }
+
+    /// However late the saver runs, nothing is saved after `settle`.
+    #[test]
+    fn no_save_follows_once_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("objects.json");
+        let db = Db::open(Some(path.clone())).unwrap();
+        let saving = db.flush.saving.lock().unwrap();
+        db.write(|d| {
+            d.environments.insert("k/x".into(), env("x"));
+        });
+        // The saver wakes up and waits for its turn. A write it has not saved
+        // yet must still count as unsaved.
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(db.flush.state.lock().unwrap().0, "an unsaved write is lost");
+        }
+        assert!(!path.exists());
+        drop(saving);
+        db.settle();
+        std::fs::remove_file(&path).unwrap();
+        db.settle();
+        drop(db); // the saver ends, after any save it still had to make
+        assert!(!path.exists(), "saved again without a write");
     }
 
     #[test]

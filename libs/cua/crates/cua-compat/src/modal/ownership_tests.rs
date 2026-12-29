@@ -523,8 +523,8 @@ async fn an_idle_queue_poll_saves_nothing() {
     };
     let made = x.api().h_queue_get_or_create(req(&c, q)).await.unwrap();
     let id = made.into_inner().queue_id;
-    // Let the save of the creation land, then see whether another comes.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Once the creation is saved, see whether another save comes.
+    x.m.db.settle();
     let file = x.m.cfg.dir.join("objects.json");
     std::fs::remove_file(&file).unwrap();
     let get = pb::QueueGetRequest {
@@ -534,7 +534,7 @@ async fn an_idle_queue_poll_saves_nothing() {
     };
     let got = x.api().h_queue_get(req(&c, get)).await.unwrap();
     assert!(got.into_inner().values.is_empty());
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    x.m.db.settle();
     assert!(!file.exists(), "polling saved the state");
 }
 

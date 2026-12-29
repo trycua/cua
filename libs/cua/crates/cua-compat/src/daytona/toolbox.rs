@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 
@@ -663,6 +664,8 @@ pub struct Cmd {
     /// Marked when `logs` grew.
     pub grown: watch::Sender<()>,
     pub pid: Mutex<Option<u32>>,
+    /// Its session was deleted: it is not to start, or run on.
+    pub cancelled: AtomicBool,
 }
 
 #[derive(Default)]
@@ -676,8 +679,36 @@ pub struct Sessions(Mutex<HashMap<(String, String), Session>>);
 
 impl Sessions {
     pub async fn drop_sandbox(&self, id: &str) {
-        self.0.lock().await.retain(|(sid, _), _| sid != id);
+        self.0.lock().await.retain(|(sid, _), s| {
+            if sid == id {
+                s.cancel();
+            }
+            sid != id
+        });
     }
+}
+
+impl Session {
+    /// None of its commands starts any more; those that run are the caller's
+    /// to kill.
+    fn cancel(&self) {
+        for c in &self.commands {
+            c.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+async fn kill_group(c: &cua_spacesd_client::SpacesdClient, pid: u32) {
+    let _ = c
+        .process()
+        .signal_process(pb::SignalProcessRequest {
+            process: Some(pb::ProcessSelector {
+                selector: Some(pb::process_selector::Selector::Pid(pid)),
+            }),
+            signal: pb::Signal::Kill as i32,
+            process_group: true,
+        })
+        .await;
 }
 
 fn command_json(c: &Cmd) -> Value {
@@ -786,20 +817,14 @@ async fn delete_session(
     else {
         return error(StatusCode::NOT_FOUND, format!("session {sid} not found"));
     };
+    // Before the pids are read: a command that starts meanwhile finds itself
+    // cancelled once it has its pid.
+    sess.cancel();
     for cmd in sess.commands {
         if cmd.exit.borrow().is_none()
             && let Some(pid) = *cmd.pid.lock().await
         {
-            let _ = c
-                .process()
-                .signal_process(pb::SignalProcessRequest {
-                    process: Some(pb::ProcessSelector {
-                        selector: Some(pb::process_selector::Selector::Pid(pid)),
-                    }),
-                    signal: pb::Signal::Kill as i32,
-                    process_group: true,
-                })
-                .await;
+            kill_group(&c, pid).await;
         }
     }
     let _ = c
@@ -968,6 +993,7 @@ async fn session_exec(
         logs: Mutex::default(),
         grown: watch::channel(()).0,
         pid: Mutex::new(None),
+        cancelled: AtomicBool::new(false),
     });
     // Registered in submission order, with the command it must wait for: a
     // session is one shell, so its commands run strictly one after another
@@ -993,6 +1019,10 @@ async fn session_exec(
             if let Some(p) = prev {
                 wait_exit(p).await;
             }
+            if cmd.cancelled.load(Ordering::SeqCst) {
+                let _ = exit_tx.send(Some(-1));
+                return Ok(());
+            }
             let mut stream = match c.process().start_process(req).await {
                 Ok(s) => s.into_inner(),
                 Err(s) => {
@@ -1004,7 +1034,12 @@ async fn session_exec(
             while let Some(m) = stream.next().await {
                 let Ok(m) = m else { break };
                 match m.event.and_then(|e| e.event) {
-                    Some(Event::Start(s)) => *cmd.pid.lock().await = Some(s.pid),
+                    Some(Event::Start(s)) => {
+                        *cmd.pid.lock().await = Some(s.pid);
+                        if cmd.cancelled.load(Ordering::SeqCst) {
+                            kill_group(&c, s.pid).await;
+                        }
+                    }
                     Some(Event::Data(dd)) => {
                         let (is_err, b) = match dd.output {
                             Some(Output::Stdout(b)) | Some(Output::Pty(b)) => (false, b),

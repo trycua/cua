@@ -43,6 +43,15 @@ fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
 }
 
+fn check_name(n: &str) -> Result<(), Status> {
+    if valid_name(n) {
+        return Ok(());
+    }
+    Err(errors::invalid(format!(
+        "Invalid Volume name '{n}': names are up to 64 letters, digits, dashes, periods and underscores"
+    )))
+}
+
 fn vol_meta(v: &crate::modal::db::VolumeRec) -> pb::VolumeMetadata {
     pb::VolumeMetadata {
         version: pb::VolumeFsVersion::V1 as i32,
@@ -89,7 +98,7 @@ impl Api {
                     )));
                 }
                 (Some(v), T::CreateOverwriteIfExists) => {
-                    m.vol_purge(&c, &v).await;
+                    m.vol_purge(&c, &v).await?;
                     m.init_volume(&c, &v).await?;
                     return Ok(Response::new(pb::VolumeGetOrCreateResponse {
                         volume_id: v.id.clone(),
@@ -119,12 +128,10 @@ impl Api {
             named.then(|| q.deployment_name.clone()),
             &env,
             1,
+            kind == T::Ephemeral,
         );
-        if !v.name.as_deref().is_none_or(valid_name) {
-            return Err(errors::invalid(format!(
-                "Invalid Volume name '{}': names are up to 64 letters, digits, dashes, periods and underscores",
-                q.deployment_name
-            )));
+        if named {
+            check_name(&q.deployment_name)?;
         }
         // The record takes its folder in one step with the checks, so two
         // volumes never share (and purge) one folder.
@@ -219,18 +226,13 @@ impl Api {
     pub(super) async fn h_volume_delete(&self, r: Request<pb::VolumeDeleteRequest>) -> Resp<()> {
         let c = caller(&r)?;
         let v = self.0.volume_of(&c, &r.into_inner().volume_id)?;
-        let mounted = self.0.db.read(|d| {
-            d.sandboxes
-                .values()
-                .any(|s| s.running() && s.def().volume_mounts.iter().any(|m| m.volume_id == v.id))
-        });
-        if mounted {
+        if self.0.volume_mounted(&v.id) {
             return Err(errors::conflict(format!(
-                "Volume {} is mounted in a running Sandbox",
+                "Volume {} is mounted in a running Sandbox or Function",
                 v.id
             )));
         }
-        self.0.vol_purge(&c, &v).await;
+        self.0.vol_purge(&c, &v).await?;
         self.0.db.write(|d| d.volumes.remove(&v.id));
         Ok(Response::new(()))
     }
@@ -239,6 +241,7 @@ impl Api {
         let c = caller(&r)?;
         let q = r.into_inner();
         let v = self.0.volume_of(&c, &q.volume_id)?;
+        check_name(&q.name)?;
         let taken = self.0.db.read(|d| {
             d.volumes.values().any(|x| {
                 x.key_id == c.key_id()

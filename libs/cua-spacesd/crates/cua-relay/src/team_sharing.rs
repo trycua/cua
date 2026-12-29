@@ -7,7 +7,8 @@
 //! team (Keycloak organizations, with Stripe Entitlements for the plan) and
 //! the relay enforces the answer:
 //!
-//! - when a share is created (`PATCH` of `allow` or `viewers`), through
+//! - when a share is created (`PATCH` of `allow` or `viewers`, or `allow` in
+//!   the `POST` that registers a computer), through
 //!   `POST /internal/v1/share-check` ([`OrgAccess::share_check`]);
 //! - each time a shared person connects (same call, cached 60 s, fail closed
 //!   for a person never asked about while the API is down);
@@ -179,14 +180,16 @@ pub fn spawn(relay: &Relay) {
     });
 }
 
-/// Refuses a `PATCH` that shares `before` with someone outside the owner's
-/// team, when team-only sharing is on: the Spaces API says who is in the
-/// owner's team. Removing people is never refused.
+/// Refuses a `patch` to a computer of `owner` that shares it with someone
+/// outside the owner's team, when team-only sharing is on: the Spaces API says
+/// who is in the owner's team. `before` is the computer as it was, `None` for
+/// one being registered. Removing people is never refused.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn check_added_shares(
     relay: &Relay,
     id: &str,
-    before: &MachineRecord,
+    owner: &str,
+    before: Option<&MachineRecord>,
     patch: &MachinePatch,
 ) -> Result<(), Response> {
     if !relay.org.team_only_sharing() {
@@ -196,7 +199,7 @@ pub(crate) async fn check_added_shares(
     if added.is_empty() {
         return Ok(());
     }
-    match relay.org.share_check(&before.owner.id, &added).await {
+    match relay.org.share_check(owner, &added).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(crate::org_access::ShareRefusal::NeedsTeam)) => Err(error_code(
             StatusCode::FORBIDDEN,
@@ -234,12 +237,11 @@ fn outside_team_message(who: &[String]) -> String {
     }
 }
 
-fn added_shares(before: &MachineRecord, patch: &MachinePatch) -> Vec<String> {
+fn added_shares(before: Option<&MachineRecord>, patch: &MachinePatch) -> Vec<String> {
     let known = |n: &String| {
         before
-            .allow
             .iter()
-            .chain(before.viewers.iter())
+            .flat_map(|b| b.allow.iter().chain(b.viewers.iter()))
             .any(|b| b.eq_ignore_ascii_case(n))
     };
     let mut added: Vec<String> = Vec::new();

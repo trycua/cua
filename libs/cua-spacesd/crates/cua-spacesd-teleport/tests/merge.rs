@@ -375,10 +375,10 @@ fn the_key_of_a_live_session_outlives_the_delivery_that_made_it() {
             if has("-i") {
                 installed.store(true, Ordering::SeqCst);
             }
-            Ok(match has("find-generic-password") && has("-w") {
-                true if installed.load(Ordering::SeqCst) => HostOutput::ok("the-key\n"),
-                true => HostOutput::failed(),
-                false => HostOutput::ok(""),
+            Ok(match has("find-generic-password") {
+                true if !installed.load(Ordering::SeqCst) => HostOutput::failed(),
+                true if has("-w") => HostOutput::ok("the-key\n"),
+                _ => HostOutput::ok(""),
             })
         });
     let s = Space::with_host(home, host);

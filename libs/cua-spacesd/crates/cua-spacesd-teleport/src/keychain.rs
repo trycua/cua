@@ -119,68 +119,6 @@ fn security(
     }
 }
 
-/// `security` with plain `&str` arguments, reporting only whether it succeeded.
-#[cfg(target_os = "macos")]
-fn security_ok(host: &dyn HostEffects, kind: EffectKind, args: &[&str]) -> bool {
-    security(
-        host,
-        kind,
-        args.iter().map(|a| a.to_string()).collect(),
-        None,
-    )
-    .map(|o| o.success)
-    .unwrap_or(false)
-}
-
-/// Reads a generic-password item's secret from spacesd's OWN keychain
-/// (`cua.keychain-db`) -- never the login keychain or the search list.
-/// That keychain's password is known, so the read never prompts; the login
-/// keychain's is not, and an item an app created there trusts only that app, so
-/// reading it with `security` raises a dialog nobody can answer. `None` when no
-/// such item exists there (spacesd has not installed one yet), when the keychain
-/// cannot be opened, or off macOS. Used to reuse the key a previous teleport
-/// installed, so a re-teleport re-encrypts under the same key instead of minting
-/// a second, conflicting one.
-pub fn read_generic(
-    host: &dyn HostEffects,
-    service: &str,
-    account: Option<&str>,
-) -> Option<Vec<u8>> {
-    #[cfg(target_os = "macos")]
-    {
-        let keychain = existing_cua_keychain(host)?;
-        let mut args = vec![
-            "find-generic-password".to_string(),
-            "-s".to_string(),
-            service.to_string(),
-        ];
-        if let Some(a) = account {
-            args.push("-a".to_string());
-            args.push(a.to_string());
-        }
-        args.push("-w".to_string());
-        args.push(keychain);
-        let output = security(host, EffectKind::KeychainRead, args, None).ok()?;
-        if !output.success {
-            return None;
-        }
-        let mut secret = output.stdout;
-        if secret.last() == Some(&b'\n') {
-            secret.pop();
-        }
-        if secret.is_empty() {
-            None
-        } else {
-            Some(secret)
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (host, service, account);
-        None
-    }
-}
-
 /// Remove a generic-password item (by service and account) that spacesd
 /// installed, from spacesd's own keychain. Never touches the login keychain or
 /// any other: an item an app made there (Chrome's own Safe Storage key) is not
@@ -197,7 +135,7 @@ pub fn remove_generic(
         if !cua_keychain_path(host).is_some_and(|path| path.exists()) {
             return Ok(false);
         }
-        let keychain = existing_cua_keychain(host).ok_or_else(|| {
+        let keychain = existing_cua_keychain(host)?.ok_or_else(|| {
             std::io::Error::other("the keychain that holds it could not be opened")
         })?;
         let removed = security(
@@ -247,15 +185,59 @@ fn is_present(
     Ok(security(host, EffectKind::KeychainRead, args, None)?.success)
 }
 
-/// Reads a generic-password item's secret from the DESTINATION's own
-/// Keychain (this machine's, never the source's -- nothing in this crate ever
-/// receives a source secret to read). `None` when spacesd has not installed one
-/// yet. Used by [`crate::cookies::ensure_safe_storage_secret`] to tell "a
-/// previous teleport already gave this app its key, reuse it" from "none exists,
-/// create one" -- the destination's re-encryption always uses a key that either
-/// already lived here or was generated here, never one carried on the wire.
-pub fn read_secret(host: &dyn HostEffects, service: &str, account: &str) -> Option<Vec<u8>> {
-    read_generic(host, service, Some(account))
+/// Reads a generic-password item's secret from spacesd's OWN keychain on the
+/// DESTINATION (`cua.keychain-db`) -- never the source's, the login keychain
+/// or the search list. That keychain's password is known, so the read never
+/// prompts; the login keychain's is not, and an item an app created there
+/// trusts only that app, so reading it with `security` raises a dialog nobody
+/// can answer.
+///
+/// `Ok(None)` when there is no such item to read (none installed yet, no
+/// keychain or one that takes no known password, or off macOS). An item that is
+/// there but could not be read is an error, never `None`:
+/// [`crate::cookies::ensure_safe_storage_secret`] makes a new key when there is
+/// none, and a new key in place of an existing one leaves everything the
+/// browser already encrypted unreadable.
+pub fn read_secret(
+    host: &dyn HostEffects,
+    service: &str,
+    account: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(keychain) = existing_cua_keychain(host)? else {
+            return Ok(None);
+        };
+        let args = [
+            "find-generic-password",
+            "-s",
+            service,
+            "-a",
+            account,
+            "-w",
+            &keychain,
+        ];
+        let args = args.map(str::to_string).to_vec();
+        let output = security(host, EffectKind::KeychainRead, args, None)?;
+        if !output.success {
+            if is_present(host, service, account, &keychain)? {
+                return Err(std::io::Error::other(format!(
+                    "the saved key {service:?} is in {keychain} but could not be read"
+                )));
+            }
+            return Ok(None);
+        }
+        let mut secret = output.stdout;
+        if secret.last() == Some(&b'\n') {
+            secret.pop();
+        }
+        Ok((!secret.is_empty()).then_some(secret))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (host, service, account);
+        Ok(None)
+    }
 }
 
 /// The `security -i` line that adds `item` to `keychain`: every argument
@@ -632,50 +614,47 @@ fn cua_keychain_path(host: &dyn HostEffects) -> Option<std::path::PathBuf> {
 
 /// Unlocks `path` with the first of `passwords` it takes and gives it no
 /// auto-lock: `set-keychain-settings` without `-l` (lock on sleep) or `-u`
-/// (lock after a timeout) leaves it open until logout. Whether it opened.
+/// (lock after a timeout) leaves it open until logout. Whether it opened:
+/// `Ok(false)` means it refused every password. A `security` that could not run
+/// or did not finish is an error, since it says nothing about the keychain.
 /// `unlock-keychain -p` is non-interactive by construction: with a password
 /// given it either opens the keychain or fails, it never shows a dialog.
 #[cfg(target_os = "macos")]
-fn unlock_and_unlimit(host: &dyn HostEffects, path: &str, passwords: &[String]) -> bool {
-    let mut opened = false;
+fn unlock_and_unlimit(
+    host: &dyn HostEffects,
+    path: &str,
+    passwords: &[String],
+) -> std::io::Result<bool> {
     for pw in passwords {
-        if security_ok(
-            host,
-            EffectKind::KeychainWrite,
-            &["unlock-keychain", "-p", pw, path],
-        ) {
-            opened = true;
-            break;
+        let args = ["unlock-keychain", "-p", pw, path];
+        let args = args.map(str::to_string).to_vec();
+        if security(host, EffectKind::KeychainWrite, args, None)?.success {
+            let args = vec!["set-keychain-settings".into(), path.into()];
+            let _ = security(host, EffectKind::KeychainWrite, args, None);
+            return Ok(true);
         }
     }
-    if opened {
-        security_ok(
-            host,
-            EffectKind::KeychainWrite,
-            &["set-keychain-settings", path],
-        );
-    }
-    opened
+    Ok(false)
 }
 
 /// Re-opens `keychain` (a keychain spacesd owns) with the passwords this guest
 /// knows. Cheap and silent; called after anything that re-locks it.
 #[cfg(target_os = "macos")]
 fn keep_unlocked(host: &dyn HostEffects, keychain: &str) {
-    unlock_and_unlimit(host, keychain, &keychain_passwords(host));
+    let _ = unlock_and_unlimit(host, keychain, &keychain_passwords(host));
 }
 
 /// spacesd's keychain when it already exists on disk and opens with a password
 /// this guest knows; `None` otherwise (nothing to read from, and nothing here
 /// may create one: that is [`ensure_cua_keychain`]'s job).
 #[cfg(target_os = "macos")]
-fn existing_cua_keychain(host: &dyn HostEffects) -> Option<String> {
-    let path = cua_keychain_path(host)?;
-    if !path.exists() {
-        return None;
-    }
+fn existing_cua_keychain(host: &dyn HostEffects) -> std::io::Result<Option<String>> {
+    let Some(path) = cua_keychain_path(host).filter(|path| path.exists()) else {
+        return Ok(None);
+    };
     let path = path.to_string_lossy().into_owned();
-    unlock_and_unlimit(host, &path, &keychain_passwords(host)).then_some(path)
+    let opened = unlock_and_unlimit(host, &path, &keychain_passwords(host))?;
+    Ok(opened.then_some(path))
 }
 
 /// Makes sure spacesd's own keychain exists, is unlocked and never auto-locks,
@@ -698,7 +677,7 @@ fn ensure_cua_keychain(host: &dyn HostEffects) -> std::io::Result<String> {
         .ok_or_else(|| std::io::Error::other("this Space has no home directory"))?;
     let path_str = path.to_string_lossy().into_owned();
     let passwords = keychain_passwords(host);
-    let usable = path.exists() && unlock_and_unlimit(host, &path_str, &passwords);
+    let usable = path.exists() && unlock_and_unlimit(host, &path_str, &passwords)?;
     if !usable {
         if path.exists() {
             eprintln!(
@@ -721,14 +700,14 @@ fn ensure_cua_keychain(host: &dyn HostEffects) -> std::io::Result<String> {
             None,
         )?
         .success;
-        if !created || !unlock_and_unlimit(host, &path_str, &passwords) {
+        if !created || !unlock_and_unlimit(host, &path_str, &passwords)? {
             return Err(std::io::Error::other(format!(
                 "could not create or open the keychain {path_str} that Cua uses to hand \
                  saved browser keys to apps"
             )));
         }
     }
-    put_first_on_search_list(host, &path_str);
+    put_first_on_search_list(host, &path_str)?;
     Ok(path_str)
 }
 
@@ -752,35 +731,37 @@ fn set_aside(path: &std::path::Path) {
 
 /// Makes spacesd's keychain the first entry of the user's keychain search list,
 /// keeping everything else after it, in order. A no-op when it already is.
+/// Setting the list replaces all of it, so a list that could not be read is left
+/// alone: written anyway, it would drop the user's login keychain.
 #[cfg(target_os = "macos")]
-fn put_first_on_search_list(host: &dyn HostEffects, path: &str) {
-    let mut list: Vec<String> = Vec::new();
-    if let Ok(o) = security(
-        host,
-        EffectKind::KeychainRead,
-        vec!["list-keychains".into(), "-d".into(), "user".into()],
-        None,
-    ) {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let p = line.trim().trim_matches('"').to_string();
-            if !p.is_empty() {
-                list.push(p);
-            }
-        }
+fn put_first_on_search_list(host: &dyn HostEffects, path: &str) -> std::io::Result<()> {
+    let mut args: Vec<String> = ["list-keychains", "-d", "user"]
+        .map(str::to_string)
+        .to_vec();
+    let listed = security(host, EffectKind::KeychainRead, args.clone(), None)?;
+    if !listed.success {
+        return Err(std::io::Error::other(
+            "could not read the keychain search list, so it was left as it is",
+        ));
     }
+    let mut list: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(|line| line.trim().trim_matches('"').to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
     if list.first().map(String::as_str) == Some(path) {
-        return;
+        return Ok(());
     }
     list.retain(|p| p != path);
     list.insert(0, path.to_string());
-    let mut args = vec![
-        "list-keychains".to_string(),
-        "-d".into(),
-        "user".into(),
-        "-s".into(),
-    ];
+    args.push("-s".into());
     args.extend(list);
-    let _ = security(host, EffectKind::KeychainWrite, args, None);
+    if !security(host, EffectKind::KeychainWrite, args, None)?.success {
+        return Err(std::io::Error::other(format!(
+            "could not put {path} first on the keychain search list"
+        )));
+    }
+    Ok(())
 }
 
 /// Keeps spacesd's keychain open and first on the search list, if it exists:
@@ -792,10 +773,11 @@ fn put_first_on_search_list(host: &dyn HostEffects, path: &str) {
 pub fn keep_cua_keychain_unlocked(host: &dyn HostEffects) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let Some(path) = existing_cua_keychain(host) else {
+        let Ok(Some(path)) = existing_cua_keychain(host) else {
             return false;
         };
-        put_first_on_search_list(host, &path);
+        // Tried again on the next round.
+        let _ = put_first_on_search_list(host, &path);
         true
     }
     #[cfg(not(target_os = "macos"))]
@@ -1266,6 +1248,101 @@ mod tests {
             .calls()
             .iter()
             .all(|c| c.args.first().map(String::as_str) != Some("set-keychain-settings")));
+    }
+
+    /// The search list is replaced as a whole, so one that could not be read
+    /// must not be written: that would drop the user's login keychain.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_search_list_that_cannot_be_read_is_never_overwritten() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("Library/Keychains");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cua.keychain-db"), b"").unwrap();
+        for hangs in [false, true] {
+            let host = FakeHost::new()
+                .with_home(home.path())
+                .with_responder(move |c| {
+                    if c.args.first().map(String::as_str) != Some("list-keychains") {
+                        Ok(HostOutput::ok(""))
+                    } else if hangs {
+                        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "hung"))
+                    } else {
+                        Ok(HostOutput::failed())
+                    }
+                });
+            assert!(keep_cua_keychain_unlocked(&host), "it is still open");
+            assert!(install_generic_noted(&host, &chrome_item(), &mut Vec::new()).is_err());
+            let calls = host.calls();
+            assert!(
+                calls.iter().all(|c| !c.args.contains(&"-s".to_string())
+                    || c.args.first().map(String::as_str) != Some("list-keychains")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    /// An unlock that did not finish says nothing about the password: the
+    /// keychain, and every key in it, stays where it is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_keychain_whose_unlock_hangs_is_not_set_aside() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("Library/Keychains");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cua.keychain-db"), b"keys").unwrap();
+        let host = FakeHost::new().with_home(home.path()).with_responder(|c| {
+            if c.args.first().map(String::as_str) == Some("unlock-keychain") {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "hung"))
+            } else {
+                Ok(HostOutput::ok(""))
+            }
+        });
+        let err = install_generic_noted(&host, &chrome_item(), &mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(std::fs::read(dir.join("cua.keychain-db")).unwrap(), b"keys");
+        assert!(!dir.join("cua.keychain-db.unusable").exists());
+        assert!(host
+            .calls()
+            .iter()
+            .all(|c| c.args.first().map(String::as_str) != Some("create-keychain")));
+    }
+
+    /// The browser's key is there but this read of it failed: a new one in its
+    /// place would make every cookie it already encrypted unreadable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("Library/Keychains");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cua.keychain-db"), b"").unwrap();
+        for hangs in [false, true] {
+            let host = FakeHost::new()
+                .with_home(home.path())
+                .with_responder(move |c| {
+                    if !c.args.contains(&"-w".to_string()) {
+                        Ok(HostOutput::ok(""))
+                    } else if hangs {
+                        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "hung"))
+                    } else {
+                        Ok(HostOutput::failed())
+                    }
+                });
+            let made = crate::cookies::ensure_safe_storage_secret(
+                &host,
+                cua_teleport_bundle::Platform::MacOS,
+                "Chrome Safe Storage",
+                &mut ImportRecord::default(),
+            );
+            assert!(made.is_err());
+            let writes = host.calls_of(EffectKind::KeychainWrite);
+            assert!(
+                writes.iter().all(|c| !is_add_command(c)
+                    && c.args.first().map(String::as_str) != Some("delete-generic-password")),
+                "{writes:?}"
+            );
+        }
     }
 
     /// If the app cannot be pre-authorized (it would prompt), the teleport

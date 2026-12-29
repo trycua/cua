@@ -63,6 +63,8 @@ struct Inner {
     started_wall: SystemTime,
     shutdown: CancellationToken,
     restart: AtomicBool,
+    /// Set with `shutdown` when the guest goes down with the driver.
+    guest_power: std::sync::OnceLock<GuestPower>,
     cursor_probe: AtomicBool,
     media_sessions: AtomicU32,
     managed_processes: AtomicU32,
@@ -92,6 +94,15 @@ pub struct RelayAttachment {
     /// The machine id it joined as.
     pub machine_id: String,
     stop: CancellationToken,
+}
+
+/// A requested guest power-off or reboot.
+#[derive(Debug, Clone, Copy)]
+pub struct GuestPower {
+    /// `GUEST_POWEROFF` or `GUEST_REBOOT`.
+    pub mode: cua_proto::env::v1::ShutdownMode,
+    /// How long in-flight calls and managed processes get to finish first.
+    pub grace: Duration,
 }
 
 /// Shared server state. Cheap to clone.
@@ -129,6 +140,7 @@ impl ServerContext {
                 started_wall: SystemTime::now(),
                 shutdown: CancellationToken::new(),
                 restart: AtomicBool::new(false),
+                guest_power: std::sync::OnceLock::new(),
                 cursor_probe: AtomicBool::new(cursor_probe),
                 media_sessions: AtomicU32::new(0),
                 managed_processes: AtomicU32::new(0),
@@ -456,6 +468,19 @@ impl ServerContext {
             self.inner.restart.store(true, Ordering::SeqCst);
         }
         self.inner.shutdown.cancel();
+    }
+
+    /// Starts a graceful shutdown that ends with the guest powered off or
+    /// rebooted: the server does that once it has drained, before it returns.
+    /// The first request wins.
+    pub fn request_guest_power(&self, power: GuestPower) {
+        let _ = self.inner.guest_power.set(power);
+        self.inner.shutdown.cancel();
+    }
+
+    /// What [`ServerContext::request_guest_power`] asked for, if anything.
+    pub fn guest_power(&self) -> Option<GuestPower> {
+        self.inner.guest_power.get().copied()
     }
 
     /// True if a `DRIVER_RESTART` shutdown was requested.

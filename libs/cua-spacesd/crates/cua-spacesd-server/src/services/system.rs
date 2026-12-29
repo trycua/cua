@@ -13,7 +13,7 @@ use cua_proto::env::v1::*;
 use futures_util::StreamExt as _;
 use tonic::{Code, Request, Response, Status};
 
-use crate::context::ServerContext;
+use crate::context::{GuestPower, ServerContext};
 use crate::error::status;
 use crate::provider::ServiceProvider;
 use crate::services::diagnose::DiagnoseState;
@@ -565,7 +565,7 @@ fn sized(total: u64, free: u64) -> (u64, u64) {
     }
 }
 
-async fn run_power_command(mode: ShutdownMode) {
+pub(crate) async fn run_power_command(mode: ShutdownMode) {
     let args: &[&str] = match (mode, cfg!(windows)) {
         (ShutdownMode::GuestPoweroff, false) => &["shutdown", "-h", "now"],
         (ShutdownMode::GuestReboot, false) => &["shutdown", "-r", "now"],
@@ -1008,9 +1008,10 @@ impl SystemService for SystemServiceImpl {
                 ShutdownMode::DriverExit => ctx.request_shutdown(false),
                 ShutdownMode::DriverRestart => ctx.request_shutdown(true),
                 ShutdownMode::GuestPoweroff | ShutdownMode::GuestReboot => {
-                    ctx.request_shutdown(false);
-                    tokio::time::sleep(grace.min(Duration::from_secs(60))).await;
-                    run_power_command(mode).await;
+                    ctx.request_guest_power(GuestPower {
+                        mode,
+                        grace: grace.min(Duration::from_secs(60)),
+                    });
                 }
                 ShutdownMode::Unspecified => {}
             }

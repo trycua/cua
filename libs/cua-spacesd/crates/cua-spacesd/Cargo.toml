@@ -35,6 +35,7 @@ serde = { workspace = true }
 serde_json.workspace = true
 rustls.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tokio-tungstenite = "0.24"
@@ -42,7 +43,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 cua-spacesd-client = { path = "../../../cua/crates/cua-spacesd-client" }
 cua-spacesd-provider-api = { path = "../cua-spacesd-provider-api" }
 tokio-tungstenite.workspace = true

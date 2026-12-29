@@ -78,7 +78,7 @@ pub fn ensure_safe_storage_secret(
         return Ok(chromium_crypto::LINUX_V10_PASSWORD.to_vec());
     }
     let account = account_for_service(service);
-    if let Some(existing) = read_secret(host, service, account) {
+    if let Some(existing) = read_secret(host, service, account)? {
         return Ok(existing);
     }
     let mut raw = [0u8; 32];

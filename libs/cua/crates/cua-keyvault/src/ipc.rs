@@ -1105,6 +1105,21 @@ async fn refuse<S: AsyncWriteExt + Unpin>(
     }
 }
 
+/// A reply as frame bytes. One over [`MAX_FRAME`] becomes an error the client
+/// can show, instead of a connection that closes without an answer.
+#[cfg(any(unix, windows))]
+fn encode_reply(resp: &Response) -> serde_json::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(resp)?;
+    if bytes.len() <= MAX_FRAME {
+        return Ok(bytes);
+    }
+    let n = bytes.len();
+    bytes.zeroize();
+    serde_json::to_vec(&Response::err(&Error::Invalid(format!(
+        "the answer is {n} bytes; the limit is {MAX_FRAME}. Ask for fewer entries"
+    ))))
+}
+
 /// Answers one identified peer's requests until it goes away.
 #[cfg(any(unix, windows))]
 async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
@@ -1140,7 +1155,7 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             Ok(req) => dispatch(&broker, &caller, req).await,
             Err(e) => Response::err(&Error::Invalid(format!("bad request: {e}"))),
         };
-        let Ok(mut bytes) = serde_json::to_vec(&resp) else {
+        let Ok(mut bytes) = encode_reply(&resp) else {
             return;
         };
         drop(resp);
@@ -2172,6 +2187,33 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_frame_limit_is_an_error_and_keeps_the_connection() {
+        let d = tempfile::tempdir().unwrap();
+        let broker = Arc::new(crate::broker::tests::broker(d.path()));
+        let (client_end, server_end) = tokio::net::UnixStream::pair().unwrap();
+        let caller = CallerIdentity::for_tests("com.trycua.cua", true);
+        let server = tokio::spawn(serve_connection(server_end, caller, broker));
+        let mut client = KeyvaultClient {
+            stream: client_end,
+            server: None,
+        };
+        // Fits as a request; the refusal quotes it, escaped twice over.
+        let login = LoginRequest {
+            url: "\\".repeat(MAX_FRAME / 2 - 1024),
+            target: "dev-1".into(),
+            ..Default::default()
+        };
+        let err = client.login(login).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains("the limit is")),
+            "{err}"
+        );
+        assert!(client.status().await.is_ok(), "still connected");
+        drop(client);
+        server.await.unwrap();
     }
 
     #[test]

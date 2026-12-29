@@ -1271,7 +1271,8 @@ impl Store {
     fn adopt_alternate_secret_in(&self, name: &str, home: &Path) -> Result<()> {
         if let Some(legacy) = self.file_secret_to_migrate(name, home) {
             if read_optional(&legacy)?.is_some() {
-                self.clear_secret(name)?;
+                // Replaces the store's own only once the file's is read and
+                // written: a failure must not leave the store without one.
                 self.move_into_vault(name, &legacy)?;
             }
             return Ok(());
@@ -1372,12 +1373,17 @@ impl Store {
     /// Returns whether a session was migrated.
     pub fn migrate_legacy(&self, cua_home: &Path) -> Result<bool> {
         let legacy = cua_home.join(LEGACY_SPACES_SESSION);
-        let Ok(raw) = std::fs::read_to_string(&legacy) else {
+        if !legacy.exists() {
             return Ok(false);
-        };
+        }
         // Taken in first, if there is one: an unsigned build's newer session.
         let _ = self.load();
         let held = self.lock()?;
+        // Read under the lock: another process may have migrated the file
+        // while this one waited, and the user signed out since.
+        let Ok(raw) = std::fs::read_to_string(&legacy) else {
+            return Ok(false);
+        };
         let stored = match self.load_stored(Some(&held)) {
             Ok(c) => c,
             // Unreadable is not empty: keep both for the next try.
@@ -4045,6 +4051,17 @@ mod tests {
             Some(&b"unsigned-key"[..])
         );
         assert!(!home.path().join("device-key").exists());
+        // A file that cannot be adopted leaves the vault's own key in place.
+        std::fs::write(home.path().join("device-key"), "not base64!").unwrap();
+        assert!(
+            vault
+                .adopt_alternate_secret_in("device-key", home.path())
+                .is_err()
+        );
+        assert_eq!(
+            vault.load_secret("device-key").unwrap().as_deref(),
+            Some(&b"unsigned-key"[..])
+        );
         // A broken file is left alone and not moved.
         std::fs::write(home.path().join("device-key"), "not base64!").unwrap();
         vault.clear_secret("device-key").unwrap();
@@ -4207,6 +4224,31 @@ mod tests {
         assert_eq!(store.load().unwrap().unwrap().access_token, "at");
         assert!(!d.path().join(LEGACY_SPACES_SESSION).exists());
         assert!(!store.migrate_legacy(d.path()).unwrap());
+    }
+
+    #[test]
+    fn a_legacy_session_removed_while_waiting_for_the_lock_is_not_restored() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::File(d.path().join("credentials.json"));
+        let legacy = d.path().join(LEGACY_SPACES_SESSION);
+        std::fs::write(
+            &legacy,
+            r#"{"access_token":"at","refresh_token":"rt","expires_at":4102444800}"#,
+        )
+        .unwrap();
+        // Another process holds the store: it migrated the file, and the user
+        // signed out, before this one got its turn.
+        let held = store.lock().unwrap();
+        let waiting = {
+            let (store, home) = (store.clone(), d.path().to_path_buf());
+            std::thread::spawn(move || store.migrate_legacy(&home))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it waits for the store");
+        std::fs::remove_file(&legacy).unwrap();
+        drop(held);
+        assert!(!waiting.join().unwrap().unwrap());
+        assert!(store.load().unwrap().is_none(), "signed out stays so");
     }
 
     #[cfg(target_os = "macos")]

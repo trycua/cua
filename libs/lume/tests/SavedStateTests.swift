@@ -88,7 +88,7 @@ func savedStateBlocksDiskGrowth(dryRun: Bool) throws {
   #expect(try Data(contentsOf: context.dir.diskPath.url).count == 1024)
   #expect(context.dir.hasSavedState())
 
-  context.dir.discardSavedState()
+  try context.dir.discardSavedState()
   try vm.resizeDiskSafely(to: 4096, options: DiskResizeOptions(dryRun: dryRun))
   #expect(try Data(contentsOf: context.dir.diskPath.url).count == (dryRun ? 1024 : 4096))
 }
@@ -112,6 +112,59 @@ func unrestorableStateBoots() async throws {
   #expect(!context.dir.hasSavedState())
   fresh.simulateGuestStop()
   try await run.value
+}
+
+@MainActor
+@Test("The saved state is gone before the guest runs, so a killed lume cannot resume it twice")
+func savedStateIsConsumedBeforeTheGuestRuns() async throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+  try Data("state".utf8).write(to: context.dir.statePath.url)
+
+  let service = MockVMVirtualizationService()
+  var stateAtResume: [Bool] = []
+  service.onResume = { stateAtResume.append(context.dir.hasSavedState()) }
+  let (vm, presenter) = makeVM(context, services: [service])
+  let run = Task { try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil) }
+  try await waitFor { presenter.showCount == 1 }
+
+  #expect(stateAtResume == [false])
+  service.simulateGuestStop()
+  try await run.value
+}
+
+@MainActor
+@Test(
+  "A VM whose saved state cannot be removed does not run", arguments: [false, true])
+func unremovableStateRefusesToRun(recoveryMode: Bool) async throws {
+  let (root, context) = try makeStateTestDirectory()
+  let state = context.dir.statePath
+  try Data("state".utf8).write(to: state.url)
+  try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: state.path)
+  defer {
+    try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: state.path)
+    try? FileManager.default.removeItem(at: root)
+  }
+
+  // Recovery mode boots cold; otherwise the state is restored.
+  let service = MockVMVirtualizationService()
+  let (vm, presenter) = makeVM(context, services: [service, MockVMVirtualizationService()])
+  let run = Task {
+    try await vm.run(
+      displayMode: .none, sharedDirectories: [], mount: nil, recoveryMode: recoveryMode)
+  }
+  let watchdog = Task {
+    // Without the refusal the guest runs until it is stopped.
+    try await waitFor { presenter.showCount == 1 || !vm.isRunActive }
+    service.simulateGuestStop()
+  }
+  await #expect(throws: VMDirectoryError.self) { try await run.value }
+  try await watchdog.value
+
+  #expect(service.startCallCount == 0)
+  #expect(service.resumeCallCount == 0)
+  #expect(service.state == .stopped)
+  #expect(context.dir.hasSavedState())
 }
 
 @MainActor

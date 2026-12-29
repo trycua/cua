@@ -473,7 +473,7 @@ class VM {
             // Start the VM (unless it resumed from its saved state above).
             if !resumedFromState {
                 // A state left from before a cold boot no longer matches the disk.
-                vmDirContext.dir.discardSavedState()
+                try vmDirContext.dir.discardSavedState()
                 Logger.info(
                     "Starting VM via virtualization service", metadata: ["name": vmDirContext.name])
                 try await service.start()
@@ -838,8 +838,10 @@ class VM {
     /// Resumes the VM from its saved state, or boots it when the state
     /// cannot be restored (say the configuration changed since it was saved;
     /// the disk is then as the VM left it at the save, like after a power
-    /// loss). The state is consumed either way: once the guest runs, its disk
-    /// diverges from the saved memory. Returns the service now running.
+    /// loss). The state is consumed either way, before the guest runs: its disk
+    /// then diverges from the saved memory, even if lume is killed right after.
+    /// Throws, with no guest running, when the state cannot be removed.
+    /// Returns the service now running.
     private func restoreOrBoot(
         service: VMVirtualizationService, config: VMVirtualizationServiceContext
     ) async throws -> VMVirtualizationService {
@@ -847,8 +849,8 @@ class VM {
         let started = Date()
         do {
             try await service.restoreMachineState(from: state.url)
+            try vmDirContext.dir.discardSavedState()
             try await service.resume()
-            vmDirContext.dir.discardSavedState()
             Logger.info(
                 "VM resumed from its saved state",
                 metadata: [
@@ -857,10 +859,10 @@ class VM {
                 ])
             return service
         } catch {
+            try vmDirContext.dir.discardSavedState()
             Logger.error(
                 "Could not restore the saved state; booting the VM instead",
                 metadata: ["name": vmDirContext.name, "error": "\(error)"])
-            vmDirContext.dir.discardSavedState()
             if service.state == .running || service.state == .paused {
                 try? await service.stop()
             }
@@ -1309,7 +1311,7 @@ class VM {
     /// own instead of colliding on the network.
     func dropSavedStateForNewIdentity() throws {
         try updateConfig {
-            vmDirContext.dir.discardSavedState()
+            try vmDirContext.dir.discardSavedState()
             $0.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
             if getOSType().caseInsensitiveCompare("macOS") == .orderedSame {
                 $0.setMachineIdentifier(DarwinVirtualizationService.generateMachineIdentifier())

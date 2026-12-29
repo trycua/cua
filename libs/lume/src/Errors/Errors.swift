@@ -180,6 +180,7 @@ enum VMDirectoryError: Error, LocalizedError {
     case invalidConfigData
     case diskOperationFailed(String)
     case fileCreationFailed(String)
+    case savedStateNotRemoved(String, String)
     case sessionNotFound
     case invalidSessionData
     
@@ -193,6 +194,10 @@ enum VMDirectoryError: Error, LocalizedError {
             return "Disk operation failed: \(reason)"
         case .fileCreationFailed(let path):
             return "Failed to create file at path: \(path)"
+        case .savedStateNotRemoved(let path, let reason):
+            return "Could not remove the VM's saved state, so the VM was not started: "
+                + "resuming that state again later would corrupt its disk. "
+                + "Delete \(path) and run the VM again. (\(reason))"
         case .sessionNotFound:
             return "VNC session file not found"
         case .invalidSessionData:

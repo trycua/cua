@@ -51,11 +51,8 @@ class AgUVisStage1Processor(BaseProcessor):
             # Create annotated image
             annotated_path = self._annotate_image(shot, snapshot_html)
 
-            # Load images as PIL objects for HuggingFace datasets
-            from PIL import Image
-
-            screenshot_img = Image.open(shot)
-            annotated_img = Image.open(annotated_path)
+            screenshot_img = self._image_reference(shot)
+            annotated_img = self._image_reference(annotated_path)
 
             row = {
                 "images": [screenshot_img],

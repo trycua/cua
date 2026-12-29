@@ -151,10 +151,20 @@ extension VMDirectory {
         guard !hasSavedState() else { throw DiskResizeError.savedState(vmName) }
     }
 
-    /// Drops the saved machine state: once the VM booted or resumed, its
-    /// disk no longer matches the memory the state holds.
-    func discardSavedState() {
-        try? FileManager.default.removeItem(atPath: statePath.path)
+    /// Drops the saved machine state. Call it before the guest runs: from
+    /// then on its disk no longer matches the memory the state holds, and a
+    /// later run that restored it would corrupt the guest's file system.
+    /// Throws when the state is still there afterwards.
+    func discardSavedState() throws {
+        do {
+            try FileManager.default.removeItem(atPath: statePath.path)
+        } catch CocoaError.fileNoSuchFile {
+            // Nothing was saved.
+        } catch {
+            throw VMDirectoryError.savedStateNotRemoved(
+                statePath.path, error.localizedDescription)
+        }
+        // Counts only next to a state (`savedStateHasVsock`).
         try? FileManager.default.removeItem(atPath: stateVsockPath.path)
     }
 

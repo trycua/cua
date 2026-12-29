@@ -57,9 +57,8 @@ class GuiR1Processor(BaseProcessor):
             # Create annotated image
             annotated_path = self._annotate_image(shot, snapshot_html, clickable_items)
 
-            # Load images as PIL objects for HuggingFace datasets
-            screenshot_img = Image.open(shot)
-            annotated_img = Image.open(annotated_path)
+            screenshot_img = self._image_reference(shot)
+            annotated_img = self._image_reference(annotated_path)
 
             # Generate one row per clickable element
             for aria_label, bbox in clickable_items:

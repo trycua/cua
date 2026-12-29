@@ -13,6 +13,7 @@ from cua_bench import retention, sandboxes
 from cua_bench.agents import FailureMode
 from cua_bench.agents.gemini import GeminiAgent
 from cua_bench.agents.harness_agent import HarnessAgent
+from cua_bench.environment import Environment
 from cua_bench.netlist_compare import (
     compare_kicad_netlists,
     compare_schematic_to_netlist,
@@ -23,6 +24,7 @@ from cua_bench.runner import AgentOptions, BatchRunner, Job
 from cua_bench.runner.episode import EpisodeError, run_episode
 from cua_bench.sessions import manager, process
 from cua_bench.targets import Target, resolve_env_spec
+from cua_bench.tracing import Tracing
 
 from .fakes import FakeSDK, png_bytes
 from .test_cli_golden import HELLO, cli_env, run_cb  # noqa: F401 - cli_env is a fixture
@@ -319,3 +321,58 @@ def test_dataset_build_writes_jsonl_by_default(tmp_path, mode):
     for path in rows[0]["images"] + rows[0]["annotated_images"]:
         with Image.open(path) as image:
             assert image.size == (200, 100)
+
+
+# ----------------------------------------------------------- run traces
+
+
+def _run_with_failing(monkeypatch, tmp_path, stage, error):
+    """One variant whose agent or evaluator raises after a recorded step."""
+
+    async def perform_task(self, task_description, session, logging_dir=None, tracer=None):
+        tracer.record("agent_step", {"step": 1, "output": []}, [png_bytes()])
+        if stage == "agent":
+            raise error
+        return types.SimpleNamespace(failure_mode=FailureMode.NONE)
+
+    async def evaluate(task_cfg, session):
+        raise error
+
+    async def no_wait(_seconds):
+        pass
+
+    agent = type("Agent", (), {"perform_task": perform_task, "name": lambda self: "stub"})
+    monkeypatch.setattr("cua_bench.runner.episode.load_agent_class", lambda opts: agent)
+    monkeypatch.setattr("cua_bench.runner.episode.asyncio.sleep", no_wait)
+    task = types.SimpleNamespace(description="d")
+    env = Environment(tasks_config_fn=lambda: [task], evaluate_task_fn=evaluate)
+    session = types.SimpleNamespace(_cb_no_screen=True)
+    with pytest.raises(type(error)):
+        asyncio.run(
+            run_episode(env, 0, AgentOptions(oracle=False, agent="stub"), tmp_path, session=session)
+        )
+
+
+@pytest.mark.parametrize("stage", ["agent", "evaluate"])
+@pytest.mark.parametrize("error", [RuntimeError("boom"), asyncio.CancelledError()])
+def test_a_failed_episode_keeps_the_steps_it_recorded(monkeypatch, tmp_path, stage, error):
+    from datasets import load_from_disk
+
+    _run_with_failing(monkeypatch, tmp_path, stage, error)
+    trace = load_from_disk(str(tmp_path / "task_0_trace"))
+    assert [row["event_name"] for row in trace] == ["reset", "agent_step"]
+    trajectory = json.loads((tmp_path / "trajectory.json").read_text())
+    assert [step["source"] for step in trajectory["steps"]] == ["user", "agent"]
+
+
+@pytest.mark.parametrize("save_pngs", [False, True])
+def test_half_an_emoji_in_the_model_output_does_not_lose_the_trace(tmp_path, save_pngs):
+    from datasets import load_from_disk
+
+    tracing = Tracing(env=None)
+    tracing.start()
+    text = json.loads('"cut off \\ud83d"')  # what a truncated JSON answer decodes to
+    tracing.record("agent_step", {"output": text, "note": "caf\u00e9 \U0001f600"}, [png_bytes()])
+    tracing.save_to_disk(str(tmp_path / "trace"), save_pngs=save_pngs)
+    (row,) = load_from_disk(str(tmp_path / "trace"))
+    assert json.loads(row["data_json"]) == {"output": text, "note": "caf\u00e9 \U0001f600"}

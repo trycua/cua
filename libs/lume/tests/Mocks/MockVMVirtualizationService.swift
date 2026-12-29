@@ -123,8 +123,12 @@ final class MockVMVirtualizationService: VMVirtualizationService {
         currentState = .paused
     }
 
+    /// Runs as the guest is about to continue.
+    var onResume: (() -> Void)?
+
     func resume() async throws {
         resumeCallCount += 1
+        onResume?()
         if shouldFailNextOperation { throw operationError }
         currentState = .running
     }

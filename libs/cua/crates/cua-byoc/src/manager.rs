@@ -5,6 +5,7 @@
 //! `cloud_*` tools): status, test, connect, disconnect and sweep over every
 //! [`CloudApi`] this build includes, with the state of one cua home.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ pub struct Clouds {
     /// Who calls, when the host knows better than this process's
     /// environment: `Some(None)` a person, `Some(Some(agent))` an agent.
     pub(crate) caller: Option<Option<String>>,
+    /// Held by provider while its link or token changes ([`Staged`]).
+    turns: Arc<BTreeMap<&'static str, tokio::sync::Mutex<()>>>,
     /// The account-wide spend of linked clouds ([`crate::spend`]).
     #[cfg(feature = "federation")]
     pub(crate) spend: Arc<crate::spend::IssuerSpend>,
@@ -46,13 +49,17 @@ pub struct Clouds {
     pub(crate) sealed: Arc<crate::sealed::SealedTokens>,
 }
 
-/// Drops any secret staged on a provider when the scope exits (including early
-/// returns, errors, or cancelled futures).
-pub(crate) struct StagedGuard<'a>(pub(crate) &'a dyn CloudApi);
+/// The token of one connect or test, held on its provider. Dropped when the
+/// scope exits (including early returns, errors, or cancelled futures). One
+/// at a time per provider: two at once would check, and save, each other's.
+pub(crate) struct Staged<'a> {
+    api: &'a dyn CloudApi,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
 
-impl Drop for StagedGuard<'_> {
+impl Drop for Staged<'_> {
     fn drop(&mut self) {
-        self.0.unstage_secret();
+        self.api.unstage_secret();
     }
 }
 
@@ -76,6 +83,11 @@ impl Clouds {
             a.attach_secrets(sealed.clone());
         }
         Clouds {
+            turns: Arc::new(
+                apis.iter()
+                    .map(|a| (a.name(), Default::default()))
+                    .collect(),
+            ),
             hosts: Arc::new(crate::hosts::Hosts::new(apis.clone(), store.clone(), None)),
             apis,
             store,
@@ -89,6 +101,26 @@ impl Clouds {
             sealed,
             caller: None,
         }
+    }
+
+    /// This provider's turn: one connect, test or disconnect at a time.
+    async fn turn(&self, p: &dyn CloudApi) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turns
+            .get(p.name())
+            .expect("a provider of this manager")
+            .lock()
+            .await
+    }
+
+    /// Holds `target`'s token on `p` for the checks of a connect or test.
+    pub(crate) async fn stage<'a>(
+        &'a self,
+        p: &'a dyn CloudApi,
+        target: &CloudTarget,
+    ) -> Staged<'a> {
+        let _turn = self.turn(p).await;
+        p.stage_secret(target);
+        Staged { api: p, _turn }
     }
 
     /// Says who calls instead of reading this process's environment
@@ -580,11 +612,10 @@ impl CloudManager for Clouds {
 
     async fn test(&self, target: &CloudTarget) -> Result<CloudTestReport> {
         let p = self.api(&target.provider)?;
-        p.stage_secret(target);
-        let _staged = StagedGuard(p.as_ref());
+        let staged = self.stage(p.as_ref(), target).await;
         let conn = p.resolve(target)?;
         let t = p.test(&conn).await;
-        drop(_staged);
+        drop(staged);
         Ok(CloudTestReport {
             provider: p.name().into(),
             ok: t.ok(),
@@ -600,8 +631,7 @@ impl CloudManager for Clouds {
         ttl_hours: Option<u32>,
     ) -> Result<CloudConnected> {
         let p = self.api(&target.provider)?;
-        p.stage_secret(target);
-        let _staged = StagedGuard(p.as_ref());
+        let staged = self.stage(p.as_ref(), target).await;
         let mut conn = p.resolve(target)?;
         let tested = p.test(&conn).await;
         if !tested.ok() {
@@ -630,7 +660,6 @@ impl CloudManager for Clouds {
         };
         conn.connected_at = model::rfc3339(model::now());
         p.persist_secret()?;
-        drop(_staged);
         // Linking again keeps the spending limits: they change only when
         // someone sets others.
         if let Some(prev) = self.store.connection(p.name()).map_err(Error::Io)? {
@@ -638,6 +667,8 @@ impl CloudManager for Clouds {
             conn.max_size = prev.max_size;
         }
         self.store.connect(conn.clone()).map_err(Error::Io)?;
+        // The saved token and the link it is for changed together.
+        drop(staged);
         let mut a = audit::entry("connect", p.name(), "user");
         a.detail = format!("{} ttl {}h", conn.label(p.title()), conn.ttl_hours);
         self.store.audit(a);
@@ -736,8 +767,10 @@ impl CloudManager for Clouds {
         if let Some(conn) = self.store.connection(p.name()).map_err(Error::Io)? {
             crate::connect::revoke_on_issuer(self, &conn).await?;
         }
+        let turn = self.turn(p.as_ref()).await;
         let disconnected = self.store.disconnect(p.name()).map_err(Error::Io)?;
         p.forget_secret();
+        drop(turn);
         if disconnected {
             let mut a = audit::entry("disconnect", p.name(), "user");
             a.detail = if delete {

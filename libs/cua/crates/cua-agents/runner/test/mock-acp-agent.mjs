@@ -11,7 +11,7 @@
 //                lost succeeds (it makes another session), and a prompt for
 //                an id it does not know is answered with stopReason "refusal"
 //
-// Steps: {untilCancel}, {say}, {tool: {id,title,kind,input,permission,effect,fail}},
+// Steps: {untilCancel}, {say, parent}, {tool: {id,title,kind,input,permission,effect,fail}},
 //        {crash, once}, {killRunner, once}, {hold}, {pause}, {startsOnly}
 import * as acp from "@agentclientprotocol/sdk";
 import fs from "node:fs";
@@ -50,7 +50,7 @@ let cancelled = null; // ends the step that waits for session/cancel
 async function runSteps(steps, sid, cx) {
   const note = (update) => cx.notify("session/update", { sessionId: sid, update });
   for (const st of steps) {
-    if (st.say) await note({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: st.say } });
+    if (st.say) await note({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: st.say }, ...(st.parent ? { _meta: { claudeCode: { parentToolUseId: st.parent } } } : {}) });
     if (st.pause) await new Promise((r) => setTimeout(r, st.pause));
     if (st.crash && (!st.once || once(st.once))) process.exit(st.code ?? 1);
     if (st.killRunner && (!st.once || once(st.once))) {

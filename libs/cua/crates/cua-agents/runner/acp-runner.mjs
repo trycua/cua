@@ -494,6 +494,8 @@ function canonical(v) {
   return JSON.stringify(v);
 }
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+// The end of a long text: where an interrupted message had got to.
+const clipStart = (s, n) => (s.length > n ? "…" + s.slice(s.length - n + 1) : s);
 
 function applyRecord(r) {
   let e = byId.get(r.toolCallId);
@@ -669,11 +671,13 @@ export function buildRecoveryNote({ epoch, prevEpoch, interrupted, entries: es, 
       lines.push("", "Earlier requests in this run:");
       for (const p of history.prompts.slice(-8)) lines.push(`- ${userSays(p)}`);
     }
-    if (history.lastAssistant) lines.push("", "Your last message before the interruption:", `> ${clip(history.lastAssistant.replace(/\s+/g, " ").trim(), 1500)}`);
+    if (history.lastAssistant) lines.push("", "Your last message before the interruption:", `> ${clipStart(history.lastAssistant.replace(/\s+/g, " ").trim(), 1500)}`);
   }
   lines.push("", interrupted ? "Continue the request from where it stopped." : "Carry on with the next request.");
   return lines.join("\n");
 }
+
+const PROSE_ENDS = new Set(["tool_call", "agent_thought_chunk", "user_message_chunk", "turn_started", "turn_ended", "error", "run_exited", "permission"]);
 
 // What the journal says about the turns: the open (interrupted) one, the
 // prompts that were queued but never started, and a short history.
@@ -685,9 +689,16 @@ function planFromJournal() {
   const started = new Set();
   const queued = new Map();
   const prompts = [];
+  // One message is journaled in many chunks (every 250 ms); what ends it is
+  // what ends a stretch of prose for the clients (subagents.rs `ends_prose`).
   let lastAssistant = "";
+  let speaking = false;
   let sawStart = false;
   for (const e of evs) {
+    const said = e.type === "update" && e.update?.sessionUpdate === "agent_message_chunk" && !parentTool(e.update) && e.update.content?.text;
+    if (said) lastAssistant = speaking ? lastAssistant + said : said;
+    if (said) speaking = true;
+    else if (PROSE_ENDS.has(e.type === "update" ? e.update?.sessionUpdate : e.type)) speaking = false;
     lastEpoch = Math.max(lastEpoch, e.epoch ?? 0);
     if ((e.epoch ?? 0) < (durable?.epoch ?? Infinity)) prevEpoch = Math.max(prevEpoch, e.epoch ?? 0);
     if (e.type === "turn_started") {
@@ -700,8 +711,6 @@ function planFromJournal() {
       open = null;
     } else if (e.type === "prompt_queued") {
       queued.set(e.msgId, e);
-    } else if (e.type === "update" && e.update?.sessionUpdate === "agent_message_chunk" && e.update.content?.text) {
-      lastAssistant = e.update.content.text;
     }
   }
   const unstarted = [...queued.values()].filter((q) => !started.has(q.msgId));
@@ -710,8 +719,12 @@ function planFromJournal() {
 
 // ---- update journaling ---------------------------------------------------------
 
-// Consecutive text chunks of one kind become one event, flushed on a kind
-// change, a non-chunk update, or after 250 ms.
+// The call that started the subagent an update is of (none: the agent's own).
+const parentTool = (update) => update?._meta?.claudeCode?.parentToolUseId ?? undefined;
+
+// Consecutive text chunks of one kind and speaker (the agent, or one of its
+// subagents) become one event, flushed on a change of either, a non-chunk
+// update, or after 250 ms.
 let pending = null;
 let pendingTimer = null;
 function flush() {
@@ -721,7 +734,7 @@ function flush() {
   const p = pending;
   pending = null;
   emit("update", {
-    update: { sessionUpdate: p.kind, content: { type: "text", text: p.text }, ...(p.messageId ? { messageId: p.messageId } : {}) },
+    update: { sessionUpdate: p.kind, content: { type: "text", text: p.text }, ...(p.messageId ? { messageId: p.messageId } : {}), ...(p.parent ? { _meta: { claudeCode: { parentToolUseId: p.parent } } } : {}) },
   });
 }
 // The timer's flush: an end that may be the start of a secret waits for the
@@ -741,8 +754,9 @@ function onUpdate(update) {
   const kind = update.sessionUpdate;
   const chunk = (kind === "agent_message_chunk" || kind === "agent_thought_chunk" || kind === "user_message_chunk") && update.content?.type === "text";
   if (chunk) {
-    if (pending && (pending.kind !== kind || pending.messageId !== update.messageId)) flush();
-    if (!pending) pending = { kind, text: "", messageId: update.messageId };
+    const parent = parentTool(update);
+    if (pending && (pending.kind !== kind || pending.messageId !== update.messageId || pending.parent !== parent)) flush();
+    if (!pending) pending = { kind, text: "", messageId: update.messageId, parent };
     pending.text += update.content.text;
     if (!pendingTimer) pendingTimer = setTimeout(flushSettled, 250);
     return;
@@ -1456,6 +1470,7 @@ async function drive(a) {
           const ns = await openNewSession();
           sessionId = ns.sessionId;
           modes = ns.modes ?? null;
+          configOptions = ns.configOptions ?? null;
         } catch (e) {
           if (stale()) return;
           emit("error", { message: withAuthHint(e?.message ?? String(e), e), code: e?.code ?? null, data: e?.data ?? null });
@@ -1464,6 +1479,8 @@ async function drive(a) {
         save({ sessionId, degraded: true });
         emit("session", { sessionId, resumed: false, modes });
         await applyMode();
+        await applyModel(msg.model); // the new session has the agent's default
+        if (stale()) return;
         const p = planFromJournal();
         const note = buildRecoveryNote({
           epoch: durable.epoch,

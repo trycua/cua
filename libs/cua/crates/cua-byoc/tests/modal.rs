@@ -480,3 +480,37 @@ async fn a_sealed_link_never_uses_the_devices_own_sign_in() {
     assert!(e.to_string().contains("sealed"), "{e}");
     assert!(fake.requests.lock().unwrap().is_empty());
 }
+
+/// A connect or test in flight holds a token that may be of another
+/// workspace: only its checks sign in with it, never a call for the
+/// existing link (a delete would "succeed" and leave the sandbox billing).
+#[tokio::test]
+async fn a_token_being_checked_is_not_used_by_other_calls() {
+    use cua_byoc::api::CloudApi as _;
+    let fake = Arc::new(FakeModal::default());
+    fake.sandboxes.lock().unwrap().insert(
+        "sb-1".into(),
+        json!({"id": "sb-1", "status": "running", "tags": cua_byoc::model::tags("owner1", "box", "cloud-1", 1_900_000_000)}),
+    );
+    let api = ModalApi::with(
+        fake.clone(),
+        Arc::new(FixedConfigSource(ImageConfig::default())),
+        None,
+    );
+    let conn = api.resolve(&target()).unwrap();
+    api.stage_secret(&Target {
+        token: Some("ak-other:as-other".into()),
+        ..target()
+    });
+    let ours = api.list_owned(&conn, "owner1").await.unwrap();
+    assert_eq!(ours.len(), 1);
+    assert!(api.describe(&conn, &ours[0]).await.unwrap().is_some());
+    api.delete(&conn, &ours[0], "owner1").await.unwrap();
+    let used = fake.with_token.lock().unwrap().clone();
+    assert!(used.is_empty(), "{used:?}");
+    // The checks themselves do use it.
+    assert!(api.test(&conn).await.ok());
+    let used = fake.with_token.lock().unwrap().clone();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].1, "ak-other");
+}

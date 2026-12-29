@@ -24,7 +24,10 @@ fn load(env: &HostEnv) -> Result<(toml_edit::DocumentMut, Option<String>)> {
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| Error::Malformed {
             path: p,
-            detail: format!("TOML parse error: {}", e.to_string().trim()),
+            detail: format!(
+                "TOML parse error: {}",
+                crate::edit::toml_error(seen.as_deref().unwrap_or_default(), &e)
+            ),
         })?;
     Ok((doc, seen))
 }

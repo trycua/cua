@@ -40,7 +40,7 @@ use futures_util::StreamExt;
 use http::{Request, Response};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -329,6 +329,9 @@ pub struct MockState {
     file_attrs: Mutex<HashMap<String, FileAttrs>>,
     uploads: Mutex<HashMap<String, Upload>>,
     procs: Mutex<HashMap<u32, Proc>>,
+    /// Statuses the next `SendInput` calls fail with
+    /// ([`MockState::fail_next_inputs`]).
+    input_failures: Mutex<VecDeque<tonic::Code>>,
     /// `StartProcess` requests received, in order.
     started: Mutex<Vec<pb::StartProcessRequest>>,
     /// Signals delivered through `SignalProcess` as `(pid, signal)`.
@@ -489,6 +492,12 @@ impl MockState {
     /// `ConnectProcess` for one answers `ProcessNotFound`.
     pub fn forget_processes(&self) {
         self.procs.lock().unwrap().clear();
+    }
+
+    /// Fails the next `SendInput` calls, one per code, without applying
+    /// their input.
+    pub fn fail_next_inputs(&self, codes: impl IntoIterator<Item = tonic::Code>) {
+        self.input_failures.lock().unwrap().extend(codes);
     }
 
     /// `StartProcess` requests received, in order.
@@ -1966,6 +1975,10 @@ impl ProcessService for Svc {
         req: tonic::Request<pb::SendInputRequest>,
     ) -> Result<tonic::Response<pb::SendInputResponse>, Status> {
         let req = req.into_inner();
+        let failure = self.0.input_failures.lock().unwrap().pop_front();
+        if let Some(code) = failure {
+            return Err(Status::new(code, "input refused by the test"));
+        }
         let pid = self.find(&req.process)?;
         let mut procs = self.0.procs.lock().unwrap();
         let p = procs.get_mut(&pid).unwrap();

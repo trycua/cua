@@ -106,6 +106,9 @@ both_transports!(
     a_silent_start_times_out,
     spawn_reattach_by_tag_with_scrollback,
     stdin_roundtrip,
+    concurrent_writes_survive_a_retry_in_order,
+    a_failed_write_does_not_block_later_ones,
+    an_abandoned_write_does_not_block_later_ones,
     small_upload_download_and_typed_errors,
     computer_wrappers,
     open_media_returns_ws_url,
@@ -247,6 +250,73 @@ async fn stdin_roundtrip(t: Transport) {
     h.close_stdin().await.unwrap();
     let out = h.wait().await.unwrap();
     assert_eq!(out.stdout_str(), "hello stdin");
+}
+
+/// The first of two concurrent writes is retried: the second must wait for
+/// it, or the Space takes the retried chunk for a duplicate and drops it.
+async fn concurrent_writes_survive_a_retry_in_order(t: Transport) {
+    let srv = server().await;
+    // The second write starts well inside the first one's backoff.
+    let opts = ConnectOptions::parse(&srv.url())
+        .unwrap()
+        .token(TOKEN)
+        .transport(pref(t))
+        .retry(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(1),
+        });
+    let env = SpacesdClient::connect(opts).await.unwrap();
+    let h = env.spawn(Command::new("cat").stdin(true)).await.unwrap();
+    srv.state.fail_next_inputs([tonic::Code::Unavailable]);
+    let (first, second) = tokio::join!(h.write_stdin(Bytes::from_static(b"first ")), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        h.write_stdin(Bytes::from_static(b"second")).await
+    },);
+    first.unwrap();
+    second.unwrap();
+    h.close_stdin().await.unwrap();
+    let out = h.wait().await.unwrap();
+    assert_eq!(out.stdout_str(), "first second");
+}
+
+/// A write that failed must not leave a gap in the numbering, which would
+/// fail every later write to the process.
+async fn a_failed_write_does_not_block_later_ones(t: Transport) {
+    let srv = server().await;
+    let env = connect_to(&srv.url(), t).await;
+    let h = env.spawn(Command::new("cat").stdin(true)).await.unwrap();
+    h.write_stdin(Bytes::from_static(b"one ")).await.unwrap();
+    srv.state.fail_next_inputs([tonic::Code::InvalidArgument]);
+    h.write_stdin(Bytes::from_static(b"refused "))
+        .await
+        .unwrap_err();
+    h.write_stdin(Bytes::from_static(b"two ")).await.unwrap();
+    h.write_stdin(Bytes::from_static(b"three")).await.unwrap();
+    h.close_stdin().await.unwrap();
+    let out = h.wait().await.unwrap();
+    assert_eq!(out.stdout_str(), "one two three");
+}
+
+/// The same for a write whose caller stopped waiting while it was retried.
+async fn an_abandoned_write_does_not_block_later_ones(t: Transport) {
+    let srv = server().await;
+    let env = connect_to(&srv.url(), t).await;
+    let h = env.spawn(Command::new("cat").stdin(true)).await.unwrap();
+    h.write_stdin(Bytes::from_static(b"one ")).await.unwrap();
+    // More failures than fit in the wait, given the backoff.
+    srv.state.fail_next_inputs([tonic::Code::Unavailable; 8]);
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        h.write_stdin(Bytes::from_static(b"abandoned ")),
+    )
+    .await
+    .unwrap_err();
+    // Uses up the remaining failures.
+    h.write_stdin(Bytes::from_static(b"two")).await.unwrap();
+    h.close_stdin().await.unwrap();
+    let out = h.wait().await.unwrap();
+    assert_eq!(out.stdout_str(), "one two");
 }
 
 /// `run_as` and extended-attribute metadata through every typed file call

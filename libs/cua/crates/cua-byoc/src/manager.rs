@@ -631,6 +631,12 @@ impl CloudManager for Clouds {
         conn.connected_at = model::rfc3339(model::now());
         p.persist_secret()?;
         drop(_staged);
+        // Linking again keeps the spending limits: they change only when
+        // someone sets others.
+        if let Some(prev) = self.store.connection(p.name()).map_err(Error::Io)? {
+            conn.budget_usd_month = prev.budget_usd_month;
+            conn.max_size = prev.max_size;
+        }
         self.store.connect(conn.clone()).map_err(Error::Io)?;
         let mut a = audit::entry("connect", p.name(), "user");
         a.detail = format!("{} ttl {}h", conn.label(p.title()), conn.ttl_hours);

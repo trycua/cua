@@ -162,7 +162,7 @@ impl Source {
 }
 
 /// What one host's first boot does.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HostBoot<'a> {
     /// Where cua comes from.
     pub source: &'a Source,
@@ -191,6 +191,26 @@ pub struct HostBoot<'a> {
     pub expires: u64,
     /// Images pulled right after it joined.
     pub prepull: &'a [String],
+}
+
+/// Without the pairing code.
+impl std::fmt::Debug for HostBoot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostBoot")
+            .field("source", &self.source)
+            .field("code", &"<redacted>")
+            .field("name", &self.name)
+            .field("relay", &self.relay)
+            .field("provider", &self.provider)
+            .field("nested_virtualization", &self.nested_virtualization)
+            .field("env", &self.env)
+            .field("usd_per_hour", &self.usd_per_hour)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("idle_poweroff_secs", &self.idle_poweroff_secs)
+            .field("expires", &self.expires)
+            .field("prepull", &self.prepull)
+            .finish()
+    }
 }
 
 /// Whether this EC2 instance type documents nested virtualization, so a
@@ -1425,6 +1445,13 @@ mod tests {
             expires: 1_800_000_000,
             prepull: &[],
         }
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_pairing_code() {
+        let b = boot(&Source::Release, &[]);
+        let shown = format!("{b:?}");
+        assert!(!shown.contains(b.code), "{shown}");
     }
 
     #[test]

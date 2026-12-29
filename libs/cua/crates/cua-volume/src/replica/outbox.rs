@@ -131,6 +131,7 @@ mod tests {
             name: "studio".into(),
             ts_ms: 1,
             body: None,
+            overwrite: false,
         })
         .unwrap();
         let before = std::fs::read(out.file("p1")).unwrap();

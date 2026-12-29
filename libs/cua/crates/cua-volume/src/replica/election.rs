@@ -285,9 +285,18 @@ impl Inner {
         }
     }
 
-    pub(super) async fn handle_era(self: &Arc<Self>, _from: &str, recs: Vec<EraRec>) {
+    pub(super) async fn handle_era(self: &Arc<Self>, from: &str, recs: Vec<EraRec>) {
         let advanced = {
             let mut st = self.st.lock().await;
+            // A machine still on a volume of its own announces its eras to
+            // every machine it can reach. They say nothing about this one.
+            if st
+                .peers
+                .get(from)
+                .is_some_and(|p| p.other_lineage(&st.eras.lineage))
+            {
+                return;
+            }
             let a = st.eras.adopt_from(&recs);
             if a {
                 let _ = save_eras(&self.dir, &st.eras);
@@ -916,5 +925,33 @@ mod tests {
             let keys: Vec<_> = st.outbox.items().iter().map(|p| &p.key).collect();
             assert_eq!(keys, ["mine"]);
         }
+    }
+
+    /// Two groups that never shared a volume can reach each other before one
+    /// joins. The eras of the other's volume give this one no new owner.
+    #[tokio::test]
+    async fn the_eras_of_another_volume_are_not_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mini = follower(dir.path(), "mini").await;
+        let recs = vec![EraRec {
+            epoch: 9,
+            owner: "laptop".into(),
+            base: at(5),
+            at_ms: 0,
+        }];
+        let ours = {
+            let mut st = mini.inner.st.lock().await;
+            let p = mini.inner.peer_state(&mut st, "laptop");
+            std::mem::replace(&mut p.lineage, "another-volume".into())
+        };
+        mini.inner.handle_era("laptop", recs.clone()).await;
+        assert_eq!(mini.inner.st.lock().await.eras.owner(), "studio");
+        // From a machine on this volume they count.
+        {
+            let mut st = mini.inner.st.lock().await;
+            mini.inner.peer_state(&mut st, "laptop").lineage = ours;
+        }
+        mini.inner.handle_era("laptop", recs).await;
+        assert_eq!(mini.inner.st.lock().await.eras.owner(), "laptop");
     }
 }

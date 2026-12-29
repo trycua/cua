@@ -385,8 +385,9 @@ impl Connection {
         region == self.region || (!region.is_empty() && region == self.zone)
     }
 
-    /// This connection, asking where `r` is recorded. Another region never
-    /// keeps this connection's zone, which is not in it.
+    /// This connection, asking where `r` is recorded: its region, zone and
+    /// project (GCP project, Azure resource group, Modal environment).
+    /// Another region never keeps this connection's zone, which is not in it.
     pub fn at(&self, r: &Resource) -> Connection {
         let mut c = self.clone();
         if !r.region.is_empty() && !self.covers(&r.region) {
@@ -396,7 +397,29 @@ impl Connection {
         if !r.zone.is_empty() {
             c.zone = r.zone.clone();
         }
+        if !r.project.is_empty() {
+            match self.provider.as_str() {
+                "modal" => c.environment = r.project.clone(),
+                _ => c.project = r.project.clone(),
+            }
+        }
         c
+    }
+
+    /// Whether `other` asks the same account in the same place: the parts of
+    /// a link that say where things are, not its limits, sign-in or date.
+    pub fn same_place(&self, other: &Connection) -> bool {
+        let place = |c: &Connection| {
+            (
+                c.provider.clone(),
+                c.account.clone(),
+                c.region.clone(),
+                c.zone.clone(),
+                c.project.clone(),
+                c.environment.clone(),
+            )
+        };
+        place(self) == place(other)
     }
 }
 
@@ -501,7 +524,7 @@ pub const STARTED_BY: &str = "started_by";
 pub const DEFAULT_VPC: &str = "default_vpc";
 
 /// What one Space asks a provider for.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ProvisionSpec {
     /// The resource name Cua chose (`cua-space-<hex>`), unique per create.
     pub name: String,
@@ -559,6 +582,36 @@ pub struct ProvisionSpec {
     /// Network rules the Space asked for, for a cloud that enforces them
     /// on its own side (Modal; [`crate::CloudApi::takes_network_rules`]).
     pub network: Option<crate::modal_net::NetworkRequest>,
+}
+
+/// Without the first-boot script and the environment's values: both hold the
+/// machine's tokens.
+impl std::fmt::Debug for ProvisionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvisionSpec")
+            .field("name", &self.name)
+            .field("family", &self.family)
+            .field("image", &self.image)
+            .field("kind", &self.kind)
+            .field("machine_type", &self.machine_type)
+            .field("disk_gb", &self.disk_gb)
+            .field("user_data", &"<redacted>")
+            .field("env", &self.env.keys())
+            .field("command", &self.command)
+            .field("arch", &self.arch)
+            .field("runtime", &self.runtime)
+            .field("cpus", &self.cpus)
+            .field("memory_mb", &self.memory_mb)
+            .field("tags", &self.tags)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("image_parameter", &self.image_parameter)
+            .field("peer_ports", &self.peer_ports)
+            .field("nested_virtualization", &self.nested_virtualization)
+            .field("role", &self.role)
+            .field("region", &self.region)
+            .field("network", &self.network)
+            .finish()
+    }
 }
 
 impl ProvisionSpec {
@@ -753,5 +806,52 @@ mod tests {
             );
         }
         assert!(!t.contains_key(tag::MACHINE));
+    }
+
+    #[test]
+    fn a_connection_asks_where_a_resource_was_made() {
+        let gcp = Connection {
+            provider: "gcp".into(),
+            region: "us-central1".into(),
+            zone: "us-central1-a".into(),
+            project: "new".into(),
+            ..Default::default()
+        };
+        let there = gcp.at(&Resource {
+            region: "europe-west1".into(),
+            zone: "europe-west1-b".into(),
+            project: "old".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            (there.zone.as_str(), there.project.as_str()),
+            ("europe-west1-b", "old")
+        );
+        // Modal records its environment as the project.
+        let modal = Connection {
+            provider: "modal".into(),
+            environment: "main".into(),
+            ..Default::default()
+        };
+        let there = modal.at(&Resource {
+            project: "dev".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            (there.environment.as_str(), there.project.as_str()),
+            ("dev", "")
+        );
+    }
+
+    #[test]
+    fn a_provision_spec_does_not_print_its_secrets() {
+        let spec = ProvisionSpec {
+            user_data: "#cloud-config secret-in-user-data".into(),
+            env: BTreeMap::from([("CUA_RELAY_TOKEN".into(), "secret-in-env".into())]),
+            ..Default::default()
+        };
+        let shown = format!("{spec:?}");
+        assert!(shown.contains("CUA_RELAY_TOKEN"), "{shown}");
+        assert!(!shown.contains("secret-in"), "{shown}");
     }
 }

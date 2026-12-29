@@ -523,12 +523,16 @@ pub const WRITE_BACK_BYTES: usize = 1 << 20;
 /// before listings and namespace changes, so no stale size is seen), on
 /// close ([`FsOps::sync_writes`]), fsync and unmount. A write that fails
 /// after it was acknowledged fails the file's next close or fsync, as with
-/// any write-back cache.
+/// any write-back cache. A file's writes reach the host in the order they
+/// were made: its slot stays locked while one is on its way.
 pub struct WriteBack {
     inner: Arc<dyn FsOps>,
-    held: Mutex<HashMap<u64, Held>>,
+    held: std::sync::Mutex<HashMap<u64, Slot>>,
     failed: std::sync::Mutex<HashMap<u64, (i32, String)>>,
 }
+
+/// What is held for one file, if anything.
+type Slot = Arc<Mutex<Option<Held>>>;
 
 struct Held {
     offset: u64,
@@ -539,7 +543,7 @@ impl WriteBack {
     pub fn new(inner: Arc<dyn FsOps>) -> Arc<WriteBack> {
         Arc::new(WriteBack {
             inner,
-            held: Mutex::new(HashMap::new()),
+            held: std::sync::Mutex::new(HashMap::new()),
             failed: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -558,18 +562,30 @@ impl WriteBack {
     }
 
     async fn drain(&self, ino: u64) -> Result<()> {
-        let h = self.held.lock().await.remove(&ino);
-        match h {
-            Some(h) => self.send(ino, h).await,
-            None => Ok(()),
+        let Some(slot) = self.held.lock().unwrap().get(&ino).cloned() else {
+            return Ok(());
+        };
+        let sent = {
+            // Waits for a write on its way: it is not at the host yet.
+            let mut held = slot.lock().await;
+            match held.take() {
+                Some(h) => self.send(ino, h).await,
+                None => Ok(()),
+            }
+        };
+        let mut all = self.held.lock().unwrap();
+        // The map's and this one: nobody else uses or waits for it.
+        if Arc::strong_count(&slot) == 2 && slot.try_lock().is_ok_and(|h| h.is_none()) {
+            all.remove(&ino);
         }
+        sent
     }
 
     async fn drain_all(&self) -> Result<()> {
-        let all: Vec<(u64, Held)> = self.held.lock().await.drain().collect();
+        let all: Vec<u64> = self.held.lock().unwrap().keys().copied().collect();
         let mut first = Ok(());
-        for (ino, h) in all {
-            if let Err(e) = self.send(ino, h).await
+        for ino in all {
+            if let Err(e) = self.drain(ino).await
                 && first.is_ok()
             {
                 first = Err(e);
@@ -616,33 +632,25 @@ impl FsOps for WriteBack {
             mtime_ms: crate::now_ms(),
             writable: true,
         };
-        let mut held = self.held.lock().await;
-        if let Some(h) = held.get_mut(&ino)
+        let slot = self.held.lock().unwrap().entry(ino).or_default().clone();
+        let mut held = slot.lock().await;
+        if let Some(h) = held.as_mut()
             && h.offset + h.data.len() as u64 == offset
             && h.data.len() + data.len() <= WRITE_BACK_BYTES
         {
             h.data.extend_from_slice(data);
             return Ok(acknowledged);
         }
-        let before = held.remove(&ino);
+        if let Some(before) = held.take() {
+            self.send(ino, before).await?;
+        }
         if data.len() >= WRITE_BACK_BYTES {
-            drop(held);
-            if let Some(b) = before {
-                self.send(ino, b).await?;
-            }
             return self.inner.write(ino, offset, data).await;
         }
-        held.insert(
-            ino,
-            Held {
-                offset,
-                data: data.to_vec(),
-            },
-        );
-        drop(held);
-        if let Some(b) = before {
-            self.send(ino, b).await?;
-        }
+        *held = Some(Held {
+            offset,
+            data: data.to_vec(),
+        });
         Ok(acknowledged)
     }
     async fn create(&self, parent: u64, name: &str) -> Result<Attr> {
@@ -1008,5 +1016,75 @@ mod tests {
         let t0 = tokio::time::Instant::now();
         assert!(fs.flush_all().await.is_err());
         assert!(t0.elapsed() >= FLUSH_DEADLINE);
+    }
+
+    /// Writes of one file reach the host in order, and a close waits for one
+    /// that another operation is sending.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_on_its_way_is_not_overtaken() {
+        /// The first write takes a second.
+        struct Slow(Stalled, std::sync::Mutex<Vec<Vec<u8>>>, AtomicBool);
+        #[async_trait::async_trait]
+        impl FsOps for Slow {
+            async fn getattr(&self, ino: u64) -> Result<Attr> {
+                self.0.getattr(ino).await
+            }
+            async fn lookup(&self, p: u64, n: &str) -> Result<Attr> {
+                self.0.lookup(p, n).await
+            }
+            async fn readdir(&self, i: u64) -> Result<Vec<(String, Attr)>> {
+                self.0.readdir(i).await
+            }
+            async fn read(&self, i: u64, o: u64, l: u64) -> Result<(Vec<u8>, bool)> {
+                self.0.read(i, o, l).await
+            }
+            async fn write(&self, ino: u64, _: u64, data: &[u8]) -> Result<Attr> {
+                if !self.2.swap(true, Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                self.1.lock().unwrap().push(data.to_vec());
+                self.0.getattr(ino).await
+            }
+            async fn create(&self, p: u64, n: &str) -> Result<Attr> {
+                self.0.create(p, n).await
+            }
+            async fn truncate(&self, i: u64, s: u64) -> Result<Attr> {
+                self.0.truncate(i, s).await
+            }
+            async fn mkdir(&self, p: u64, n: &str) -> Result<Attr> {
+                self.0.mkdir(p, n).await
+            }
+            async fn unlink(&self, p: u64, n: &str) -> Result<()> {
+                self.0.unlink(p, n).await
+            }
+            async fn rmdir(&self, p: u64, n: &str) -> Result<()> {
+                self.0.rmdir(p, n).await
+            }
+            async fn rename(&self, a: u64, b: &str, c: u64, d: &str, m: RenameMode) -> Result<()> {
+                self.0.rename(a, b, c, d, m).await
+            }
+            async fn flush_ino(&self, _: u64) -> Result<()> {
+                Ok(())
+            }
+            async fn flush_all(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let host = Arc::new(Slow(Stalled, Default::default(), false.into()));
+        let wb = WriteBack::new(host.clone());
+        wb.write(7, 0, b"first").await.unwrap();
+        let stat = tokio::spawn({
+            let wb = wb.clone();
+            async move { wb.getattr(7).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        wb.write(7, 0, b"later").await.unwrap();
+        wb.sync_writes(7).await.unwrap();
+        assert_eq!(
+            *host.1.lock().unwrap(),
+            [b"first".to_vec(), b"later".to_vec()]
+        );
+        stat.await.unwrap().unwrap();
+        assert!(wb.held.lock().unwrap().is_empty(), "nothing kept for later");
     }
 }

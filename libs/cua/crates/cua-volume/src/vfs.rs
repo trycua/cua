@@ -355,7 +355,7 @@ pub struct Vfs {
     drive: Drive,
     ctx: RwLock<Context>,
     cache: Option<Arc<BlockCache>>,
-    streamer: RwLock<(String, Arc<Streamer>)>,
+    streamer: RwLock<Arc<Streamer>>,
     feed: Option<Arc<Feed>>,
     spool_dir: PathBuf,
     local_dir: PathBuf,
@@ -466,7 +466,7 @@ impl Vfs {
             drive: drive.clone(),
             ctx: RwLock::new(ctx),
             cache,
-            streamer: RwLock::new((backend.identity(), streamer)),
+            streamer: RwLock::new(streamer),
             feed: feed.clone(),
             spool_dir,
             local_dir,
@@ -517,18 +517,18 @@ impl Vfs {
     }
 
     /// The streamer for the drive's current backend (rebuilt after a
-    /// storage switch).
+    /// storage switch, and after new keys for the same bucket: the old ones
+    /// may be revoked).
     pub fn streamer(&self) -> Arc<Streamer> {
         let backend = self.drive.backend();
-        let id = backend.identity();
         {
             let s = self.streamer.read().unwrap();
-            if s.0 == id {
-                return s.1.clone();
+            if Arc::ptr_eq(s.backend(), &backend) {
+                return s.clone();
             }
         }
         let st = Arc::new(Streamer::new(backend, self.cache.clone()));
-        *self.streamer.write().unwrap() = (id, st.clone());
+        *self.streamer.write().unwrap() = st.clone();
         self.dirs.lock().unwrap().clear();
         self.pins.lock().unwrap().clear();
         st
@@ -1190,6 +1190,9 @@ impl Vfs {
         check_name(to)?;
         let src = format!("{}{from}", fp.key);
         let dst = format!("{}{to}", tp.key);
+        if local_only(from) && !local_only(to) {
+            return self.rename_out_of_local(&src, &dst, mode).await;
+        }
         if local_only(from) || local_only(to) {
             let (a, b) = (self.local_path(&src), self.local_path(&dst));
             if let Some(d) = b.parent() {
@@ -1206,6 +1209,7 @@ impl Vfs {
                     fs::remove_file(a)?;
                 }
             }
+            self.move_inodes(&src, &dst);
             return Ok(());
         }
         if src == dst {
@@ -1244,13 +1248,55 @@ impl Vfs {
             self.invalidate_key(&format!("{dst}/"));
             moved?;
         }
-        // Keep inode numbers: the moved node (and its children) now name
-        // the new keys.
+        self.move_inodes(&src, &dst);
+        Ok(())
+    }
+
+    /// Stores a file kept on this machine only under a name the drive holds:
+    /// a tool that writes a temporary file and renames it (`rsync` writes
+    /// `__init__.py` as `.__init__.py.XXXXXX`) makes a real one that way.
+    /// The local file goes once the new one is stored.
+    async fn rename_out_of_local(&self, src: &str, dst: &str, mode: RenameMode) -> Result<()> {
+        let local = self.local_path(src);
+        if !fs::metadata(&local).is_ok_and(|m| m.is_file()) {
+            return Err(Error::NotFound(src.to_string()));
+        }
+        if is_internal(dst) {
+            return Err(Error::Invalid(format!("{src} -> {dst}: reserved name")));
+        }
+        let session = self.session();
+        session.require_write_all([dst], "move")?;
+        session.check_new_name(dst).await?;
+        self.settle(dst).await;
+        self.check_target(src, dst, true, mode).await?;
+        // Unsaved writes to the file it replaces go with that file.
+        let held = self.hold(dst)?;
+        let cond = match mode {
+            RenameMode::Replace => Condition::None,
+            RenameMode::NoReplace => Condition::IfNoneMatch,
+        };
+        let stored = session.write_file(dst, &local, cond).await;
+        if let Some(generation) = held {
+            self.release(dst, generation, stored.is_ok());
+        }
+        let meta = stored?;
+        fs::remove_file(&local)?;
+        if let Some(f) = &self.feed {
+            f.event("upload_done", dst, "", meta.size, &meta.version, "");
+        }
+        self.invalidate_key(dst);
+        self.move_inodes(src, dst);
+        Ok(())
+    }
+
+    /// Keeps inode numbers over a rename: the moved node (and its children)
+    /// now name the new keys.
+    fn move_inodes(&self, src: &str, dst: &str) {
         let mut ix = self.inodes.lock().unwrap();
         let moves: Vec<(String, u64)> = ix
             .by_key
             .iter()
-            .filter(|(k, _)| **k == src || k.starts_with(&format!("{src}/")))
+            .filter(|(k, _)| *k == src || k.starts_with(&format!("{src}/")))
             .map(|(k, i)| (k.clone(), *i))
             .collect();
         for (old, ino) in moves {
@@ -1261,7 +1307,6 @@ impl Vfs {
                 n.key = new;
             }
         }
-        Ok(())
     }
 
     /// Every object a rename of folder `src` moves, with its new key.
@@ -1894,6 +1939,7 @@ fn write_at(f: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Backend as _;
     use crate::feed::DeviceId;
     use crate::fs::FsBackend;
     use crate::shelf::Shelf;
@@ -3257,5 +3303,63 @@ mod tests {
         }
         assert_eq!(read_all(&v, a).await, b"old");
         assert_eq!(v.read(a, u64::MAX, u64::MAX).await.unwrap(), (vec![], true));
+    }
+
+    /// A temporary file under a name that stays on this machine, renamed to a
+    /// real one (how `rsync` writes `__init__.py`), is stored.
+    #[tokio::test]
+    async fn a_local_only_file_renamed_to_a_real_name_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _, v) = home(dir.path(), "a", &dir.path().join("data"));
+        let public = find(&v, "public").await.unwrap().ino;
+        for (mode, body) in [
+            (RenameMode::NoReplace, b"one"),
+            (RenameMode::Replace, b"two"),
+        ] {
+            let tmp = v.create(public, ".__init__.py.x7Qa2").await.unwrap();
+            v.write(tmp.ino, 0, body).await.unwrap();
+            v.rename_with(public, ".__init__.py.x7Qa2", public, "__init__.py", mode)
+                .await
+                .unwrap();
+            let there = find(&v, "public/__init__.py").await.unwrap();
+            assert_eq!(there.ino, tmp.ino, "an open file stays the same file");
+            assert_eq!(v.read(there.ino, 0, 10).await.unwrap().0, body);
+            assert!(find(&v, "public/.__init__.py.x7Qa2").await.is_err());
+            let stored = d.session(Context::user());
+            let (bytes, _) = stored.read("public/__init__.py", None).await.unwrap();
+            assert_eq!(bytes, body);
+        }
+        // Refused, it stays where it was.
+        v.create(public, "._x").await.unwrap();
+        let e = v
+            .rename_with(public, "._x", public, "__init__.py", RenameMode::NoReplace)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Precondition(_)), "{e:?}");
+        assert!(find(&v, "public/._x").await.is_ok());
+    }
+
+    /// New keys for the same bucket make a new backend with the same
+    /// identity: reads go through it, not through the revoked keys.
+    #[tokio::test]
+    async fn reads_use_the_backend_the_drive_has_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Arc::new(Shelf::default());
+        let new = Arc::new(Shelf::default());
+        for (s, body) in [(&old, b"old"), (&new, b"new")] {
+            s.put("public/a.txt", body.to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(old.identity(), new.identity());
+        let d = Drive::new(old, dir.path());
+        let v = Vfs::new(&d, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let read = async || {
+            let a = find(&v, "public/a.txt").await.unwrap();
+            v.read(a.ino, 0, 10).await.unwrap().0
+        };
+        assert_eq!(read().await, b"old");
+        d.set_backend(new);
+        assert_eq!(read().await, b"new");
     }
 }

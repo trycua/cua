@@ -171,7 +171,9 @@ fn map_err<E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static>(
     let status = http_status(&e);
     let code = e.as_service_error().and_then(|s| s.code()).unwrap_or("");
     match (status, code) {
-        (_, "NoSuchBucket") => Error::NotFound(format!(
+        // Not `NotFound`: that is a file that is not there, and a caller may
+        // take a whole folder of those for deleted.
+        (_, "NoSuchBucket") => Error::Backend(format!(
             "NoSuchBucket: the bucket does not exist ({what} {key})"
         )),
         (Some(404), _) | (_, "NoSuchKey") | (_, "NotFound") | (_, "NoSuchVersion") => {
@@ -1098,5 +1100,27 @@ mod tests {
                 Err(e) => assert!(taken && e.tag() == "precondition_failed", "{e}"),
             }
         }
+    }
+
+    /// A bucket that is gone says nothing about a file: it must not pass for
+    /// a file (or a folder of them) that was deleted.
+    #[test]
+    fn a_missing_bucket_is_not_a_missing_file() {
+        use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error;
+        let failed = |code: &str| {
+            let e = aws_smithy_types::error::ErrorMetadata::builder().code(code);
+            let raw = aws_sdk_s3::config::http::HttpResponse::new(
+                404.try_into().unwrap(),
+                aws_smithy_types::body::SdkBody::empty(),
+            );
+            let e = SdkError::service_error(ListObjectsV2Error::generic(e.build()), raw);
+            map_err("list", "agents/ada/", e)
+        };
+        let gone = failed("NoSuchBucket");
+        assert!(
+            matches!(&gone, Error::Backend(m) if m.contains("NoSuchBucket")),
+            "{gone:?}"
+        );
+        assert!(matches!(failed("NoSuchKey"), Error::NotFound(_)));
     }
 }

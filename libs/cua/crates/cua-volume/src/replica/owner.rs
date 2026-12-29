@@ -734,6 +734,31 @@ impl Inner {
         }
     }
 
+    /// Applies a pending write under its own condition, with no merging.
+    async fn put_as_written(
+        self: &Arc<Self>,
+        turn: &Turn<'_>,
+        op: &Pending,
+        meta: &ObjectMeta,
+        body: Body,
+        cond: Condition,
+        remap: &mut HashMap<String, String>,
+    ) -> Outcome {
+        match self.put_in_turn(turn, &op.key, body, cond).await {
+            Ok(Wrote::Moved(_)) => Outcome::Failed {
+                message: NOT_OWNER.into(),
+            },
+            Ok(Wrote::Logged(m, pos)) => {
+                remap.insert(meta.version.clone(), m.version.clone());
+                Outcome::Applied { meta: m, pos }
+            }
+            Err(Error::Precondition(m)) => Outcome::Precondition { message: m },
+            Err(e) => Outcome::Failed {
+                message: e.to_string(),
+            },
+        }
+    }
+
     async fn apply_pending(
         self: &Arc<Self>,
         link: Option<&Arc<Link>>,
@@ -773,6 +798,24 @@ impl Inner {
                 Some(_) => Outcome::Kept,
             };
         };
+        if op.overwrite {
+            // Judged as any forwarded write: nothing to merge with.
+            let body = match self.fetch_body(link, op, data).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return Outcome::Failed {
+                        message: e.to_string(),
+                    };
+                }
+            };
+            let turn = match self.begin_pending().await {
+                Ok(turn) => turn,
+                Err(o) => return o,
+            };
+            return self
+                .put_as_written(&turn, op, meta, body, Condition::None, remap)
+                .await;
+        }
         // The head may be this very change, made visible here while it
         // waited (a version of its own, never written to the log). The owner
         // must log it, not take it for content it already holds.
@@ -852,19 +895,9 @@ impl Inner {
         };
         if !matches!(cond, Condition::None) {
             // A conditional write is evaluated as written; no merging.
-            return match self.put_in_turn(&turn, &op.key, body, cond).await {
-                Ok(Wrote::Moved(_)) => Outcome::Failed {
-                    message: NOT_OWNER.into(),
-                },
-                Ok(Wrote::Logged(m, pos)) => {
-                    remap.insert(meta.version.clone(), m.version.clone());
-                    Outcome::Applied { meta: m, pos }
-                }
-                Err(Error::Precondition(m)) => Outcome::Precondition { message: m },
-                Err(e) => Outcome::Failed {
-                    message: e.to_string(),
-                },
-            };
+            return self
+                .put_as_written(&turn, op, meta, body, cond, remap)
+                .await;
         }
         // An order (fence, lease, run record) is judged by its order even
         // when the change chains onto a version the owner just kept.
@@ -1188,6 +1221,7 @@ impl Inner {
                 version: meta.version.clone(),
             },
             body: None,
+            overwrite: matches!(cond, Condition::None),
         };
         let r = link
             .call(Msg::Submit { ops: vec![p] }, &[], self.cfg.data_timeout * 4)
@@ -1421,6 +1455,7 @@ impl Inner {
                 version: meta.version.clone(),
             },
             body: None,
+            overwrite: false,
         })?;
         if !self.is_client.load(Ordering::SeqCst) {
             let path = self.spool.version_file(key, &meta.version)?;
@@ -1448,6 +1483,7 @@ impl Inner {
                 version: String::new(),
             },
             body: None,
+            overwrite: false,
         })?;
         if !self.is_client.load(Ordering::SeqCst) {
             self.store

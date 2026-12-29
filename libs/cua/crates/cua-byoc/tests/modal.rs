@@ -442,3 +442,18 @@ async fn a_sealed_modal_token_signs_in_the_helper_and_nothing_else_sees_it() {
     );
     assert!(cua_byoc::modal::profile_token(toml, Some("c")).is_none());
 }
+
+/// Modal shows a finished sandbox without its tags. Deleting one is done, not
+/// refused as somebody else's: every Modal sandbox ends within a day.
+#[tokio::test]
+async fn a_finished_modal_sandbox_can_be_deleted() {
+    let (_dir, fake, sandboxes) = world().await;
+    let clouds = sandboxes.clouds().unwrap();
+    clouds.connect(&target(), false, None).await.unwrap();
+    sandboxes.create(create("box")).await.unwrap();
+    for sb in fake.sandboxes.lock().unwrap().values_mut() {
+        *sb = json!({"id": sb["id"], "status": "stopped"});
+    }
+    sandboxes.delete("box").await.unwrap();
+    assert!(clouds.status(None).await.unwrap().resources.is_empty());
+}

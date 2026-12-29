@@ -391,16 +391,23 @@ impl NFSFileSystem for NfsFs {
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
         let n = name(filename)?;
         let size = match attr.size {
-            set_size3::size(s) => s,
-            set_size3::Void => 0,
+            set_size3::size(s) => Some(s),
+            set_size3::Void => None,
         };
         let a = self
             .op("create", move |v| async move {
+                // Without a size, a file that is there keeps its content: the
+                // client asked for the file, not for an empty one.
+                if size.is_none()
+                    && let Ok(a) = v.lookup(dirid, &n).await
+                    && !a.is_dir
+                {
+                    return Ok(a);
+                }
                 let a = v.create(dirid, &n).await?;
-                if size > 0 {
-                    v.truncate(a.ino, size).await
-                } else {
-                    Ok(a)
+                match size {
+                    Some(s) if s > 0 => v.truncate(a.ino, s).await,
+                    _ => Ok(a),
                 }
             })
             .await?;
@@ -1327,5 +1334,28 @@ mod tests {
             OP_DEADLINE < Duration::from_secs(5),
             "below the guest's timeo"
         );
+    }
+
+    /// A CREATE that names no size opens the file that is there: only one
+    /// that asks for size 0 empties it.
+    #[tokio::test]
+    async fn a_create_without_a_size_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = fs(dir.path(), Context::user(), "u");
+        let public = user.vfs.lookup(ROOT, "public").await.unwrap().ino;
+        let f = user.vfs.create(public, "a.txt").await.unwrap();
+        user.vfs.write(f.ino, 0, b"kept").await.unwrap();
+        let name = filename3::from(&b"a.txt"[..]);
+        let made = async |size| {
+            let attr = sattr3 {
+                size,
+                ..Default::default()
+            };
+            let r = user.create(public, &name, attr).await;
+            r.map_err(|e| e as u32).unwrap().1.size
+        };
+        assert_eq!(made(set_size3::Void).await, 4);
+        assert_eq!(user.vfs.read(f.ino, 0, 10).await.unwrap().0, b"kept");
+        assert_eq!(made(set_size3::size(0)).await, 0);
     }
 }

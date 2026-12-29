@@ -26,7 +26,7 @@ use clap::Subcommand;
 use cua_agents::connections as reg;
 use cua_sdk::{Cua, CuaError};
 
-use crate::util::{hint, line};
+use crate::util::{boxed, hint, line};
 
 /// How long `cua connections test` waits for the providers in all.
 const TEST_WAIT: Duration = Duration::from_secs(20);
@@ -514,7 +514,7 @@ pub async fn run(
     })?;
     match cmd {
         ConnectionsCmd::List { all } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             let rows = rows(&report, all);
             if json {
                 line(
@@ -530,7 +530,7 @@ pub async fn run(
             Ok(0)
         }
         ConnectionsCmd::Add { ref provider, .. } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             let row = rows(&report, true).into_iter().find(|r| &r.id == provider);
             if json {
                 line(out, serde_json::json!({ "connection": row }).to_string());
@@ -553,7 +553,7 @@ pub async fn run(
         }
         ConnectionsCmd::Test { provider } => {
             // The daemon asks each provider (six seconds at most each); the whole is bounded here.
-            let report = tokio::time::timeout(TEST_WAIT, call(cua, &method, args))
+            let report = boxed(|| tokio::time::timeout(TEST_WAIT, call(cua, &method, args)))
                 .await
                 .map_err(|_| {
                     CuaError::InvalidArgument(
@@ -579,7 +579,7 @@ pub async fn run(
             Ok(if bad { 1 } else { 0 })
         }
         ConnectionsCmd::Github { .. } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             if json {
                 line(out, report.to_string());
             } else {
@@ -590,7 +590,7 @@ pub async fn run(
             Ok(0)
         }
         ConnectionsCmd::Remove { provider } => {
-            let report = call(cua, &method, args).await?;
+            let report = boxed(|| call(cua, &method, args)).await?;
             let def = reg::provider(&provider).expect("checked by plan");
             let saved: BTreeSet<String> = report["keys"]
                 .as_array()
@@ -604,7 +604,7 @@ pub async fn run(
                 return Ok(0);
             }
             for env in mine {
-                call(cua, "agent_keys.remove", serde_json::json!({ "env": env })).await?;
+                boxed(|| call(cua, "agent_keys.remove", serde_json::json!({ "env": env }))).await?;
             }
             if json {
                 line(out, serde_json::json!({ "removed": def.id }).to_string());

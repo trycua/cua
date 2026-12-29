@@ -832,7 +832,7 @@ impl Pool {
             .map(|n| format!("checkpoint:{n}"))?;
         Some(ForkChoice {
             image,
-            key: rec.digest.clone(),
+            key: rec.key().to_string(),
             variant,
         })
     }
@@ -887,21 +887,27 @@ impl Pool {
 
     async fn golden_cycle(&self, p: &Arc<PerfRuntime>) {
         let spaces = self.deps.spaces.clone();
+        // What an interrupted build left: nothing refers to it.
+        let unfinished = p.golden_state().building;
+        if !unfinished.is_empty() {
+            for n in &unfinished {
+                let _ = spaces.delete_checkpoint(n).await;
+            }
+            let mut g = p.golden.lock().expect("golden");
+            g.building.clear();
+            let _ = g.save(&p.golden_path());
+        }
         // Retire the replaced image once no VM runs from it.
         let prev = p.golden_state().previous;
-        if let Some(prev) = prev {
-            let in_use = self
-                .slots()
-                .iter()
-                .any(|s| s.perf.image_key.as_deref() == Some(prev.digest.as_str()));
-            if !in_use {
-                for n in &prev.checkpoints {
-                    let _ = spaces.delete_checkpoint(n).await;
-                }
-                let mut g = p.golden.lock().expect("golden");
-                g.previous = None;
-                let _ = g.save(&p.golden_path());
+        if let Some(prev) = prev
+            && !self.runs_from(&prev)
+        {
+            for n in &prev.checkpoints {
+                let _ = spaces.delete_checkpoint(n).await;
             }
+            let mut g = p.golden.lock().expect("golden");
+            g.previous = None;
+            let _ = g.save(&p.golden_path());
         }
         let Some(mut spec) = p.golden_spec.lock().expect("golden spec").clone() else {
             return;
@@ -938,24 +944,25 @@ impl Pool {
                 .reason("building")
                 .detail(why.describe()),
         );
+        let build = golden::new_build_id();
         {
             let mut g = p.golden.lock().expect("golden");
             g.last_attempt_ms = now;
+            g.building = spec.checkpoint_names(&build);
             let _ = g.save(&p.golden_path());
         }
         let r = Refresh {
+            pool: self.cfg.name.clone(),
+            build,
             spaces: spaces.clone(),
             tarballs: self.deps.tarballs.clone(),
             clock: self.deps.clock.clone(),
             on: self.cfg.on.clone(),
             size,
         };
-        let me = self.live_image_keys();
         let cur = st.current.clone();
-        let out = golden::refresh(&r, &spec, cur.as_ref(), &move |n: &str| {
-            me.iter().any(|k| n.contains(k.as_str()))
-        })
-        .await;
+        let busy = cur.as_ref().is_some_and(|c| self.runs_from(c));
+        let out = golden::refresh(&r, &spec, cur.as_ref(), &move |_: &str| busy).await;
         match out {
             Ok(done) => {
                 let ms = done.record.build_ms;
@@ -965,6 +972,7 @@ impl Pool {
                     g.previous = g.current.take();
                     g.current = Some(done.record);
                     g.fork_failures = 0;
+                    g.building.clear();
                     let _ = g.save(&p.golden_path());
                 }
                 self.record(
@@ -983,18 +991,38 @@ impl Pool {
         }
     }
 
-    /// Digests of the golden images live slots run from (a checkpoint name
-    /// contains its digest's first 12 characters).
-    fn live_image_keys(&self) -> Vec<String> {
+    /// A slot's VM was forked from `rec`.
+    fn runs_from(&self, rec: &golden::GoldenRecord) -> bool {
         self.slots()
             .iter()
-            .filter_map(|s| {
-                s.perf
-                    .image_key
-                    .as_ref()
-                    .map(|k| k[..12.min(k.len())].to_string())
-            })
-            .collect()
+            .filter_map(|s| s.perf.image_key.as_deref())
+            .any(|k| rec.is_key(k))
+    }
+
+    /// Deletes the build and verification VMs a golden build of this pool
+    /// left when its process ended (they hold one of Apple's two macOS VM
+    /// slots). Never while a build runs here, unless `all` (`remove`).
+    pub(super) async fn sweep_golden_builds(&self, spaces: &[SpaceRow], all: bool) {
+        let building = self
+            .perf
+            .as_ref()
+            .is_some_and(|p| p.refreshing.load(std::sync::atomic::Ordering::SeqCst));
+        if building && !all {
+            return;
+        }
+        for row in spaces
+            .iter()
+            .filter(|r| r.label(golden::LABEL_GOLDEN_OWNER) == Some(self.cfg.name.as_str()))
+        {
+            let e = match self.deps.spaces.delete(&row.id).await {
+                Ok(()) | Err(SpacesError::NotFound(_)) => {
+                    Event::new(self.now(), EventKind::OrphanSpaceDeleted)
+                }
+                Err(e) => Event::new(self.now(), EventKind::Error)
+                    .detail(format!("deleting golden build VM {}: {e}", row.name)),
+            };
+            self.record(e.space(Some(&row.id)).runner(Some(&row.name), None));
+        }
     }
 
     // ---- the end of a job ---------------------------------------------------
@@ -1143,6 +1171,7 @@ impl Pool {
             let _ = std::fs::remove_dir_all(&tmp);
             return;
         }
+        let cap = u64::from(p.cfg.cache.size_cap_gb) << 30;
         let key = scope_key(&ctx.account, &ctx.repo);
         let versions = p
             .golden_state()
@@ -1173,18 +1202,16 @@ impl Pool {
             }
             let (root, key2, store2, tc2) =
                 (p.caches.clone(), key.clone(), store.clone(), tc.clone());
+            let limits = cachevol::PromoteLimits {
+                max_store_bytes: cap,
+                ..Default::default()
+            };
             let res = tokio::task::spawn_blocking(move || {
                 let refs: Vec<(&str, &std::path::Path)> = subs
                     .iter()
                     .map(|(a, b)| (a.as_str(), b.as_path()))
                     .collect();
-                root.promote(
-                    &key2,
-                    &store2,
-                    &tc2,
-                    &refs,
-                    cachevol::PromoteLimits::default(),
-                )
+                root.promote(&key2, &store2, &tc2, &refs, limits)
             })
             .await;
             match res {
@@ -1210,15 +1237,39 @@ impl Pool {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp);
-        let cap = u64::from(p.cfg.cache.size_cap_gb) << 30;
         let root = p.caches.clone();
         let _ =
             tokio::task::spawn_blocking(move || root.evict(cap, Duration::from_secs(600))).await;
     }
 
-    /// After the Space is deleted and the slot forgotten: the spend, the
-    /// slot's folder, `teardown_done`, and a sweep for leaked VMs.
-    pub(super) async fn after_teardown(&self, s: &Slot, reason: &str, ran_job: bool) {
+    /// Once the Space is deleted, before the slot is forgotten:
+    /// `teardown_done` and the job's end for [`PerfRuntime::take_end`].
+    pub(super) fn record_end(&self, s: &Slot, reason: &str, ran_job: bool) {
+        if !ran_job && s.perf.job.is_none() {
+            self.timers.forget(&s.id);
+            return;
+        }
+        let timeline = self.timers.teardown_done(self.now(), &s.id, reason);
+        if let (Some(p), Some(_)) = (&self.perf, &s.perf.job) {
+            p.ends.lock().expect("ends").insert(
+                s.id.clone(),
+                crate::perf::runtime::JobEnd {
+                    reason: reason.to_string(),
+                    ran: ran_job,
+                    runner_result: s.perf.runner_result.clone(),
+                    exit_code: s.perf.exit_code,
+                    timeline,
+                    claimed_ms: s.perf.claimed_ms,
+                    created_ms: s.created_ms,
+                    start_mode: s.perf.start_mode,
+                },
+            );
+        }
+    }
+
+    /// After the slot is forgotten: the spend, the slot's folder, and a
+    /// sweep for leaked VMs.
+    pub(super) async fn after_teardown(&self, s: &Slot, ran_job: bool) {
         let now = self.now();
         if let Some(p) = &self.perf {
             if let Some(b) = &p.cfg.budget {
@@ -1232,25 +1283,7 @@ impl Pool {
             p.remove_slot_dir(&s.id);
         }
         if ran_job || s.perf.job.is_some() {
-            let timeline = self.timers.teardown_done(now, &s.id, reason);
-            if let (Some(p), Some(_)) = (&self.perf, &s.perf.job) {
-                p.ends.lock().expect("ends").insert(
-                    s.id.clone(),
-                    crate::perf::runtime::JobEnd {
-                        reason: reason.to_string(),
-                        ran: ran_job,
-                        runner_result: s.perf.runner_result.clone(),
-                        exit_code: s.perf.exit_code,
-                        timeline,
-                        claimed_ms: s.perf.claimed_ms,
-                        created_ms: s.created_ms,
-                        start_mode: s.perf.start_mode,
-                    },
-                );
-            }
             self.leak_check(now).await;
-        } else {
-            self.timers.forget(&s.id);
         }
     }
 

@@ -503,6 +503,13 @@ fn entry(rel: &str, bytes: Option<&[u8]>) -> pb::TransferEntry {
     }
 }
 
+/// Whether `destination` (a guest path, with `/` or `\`) is the run's own directory
+/// `subdir`. Only that one is removed afterwards: a service that did not make
+/// it answers with the user's Downloads.
+fn is_own_destination(destination: &str, subdir: &str) -> bool {
+    destination.rsplit(['/', '\\']).next() == Some(subdir)
+}
+
 /// A file transfer into `Downloads/cua-doctor-<nonce>`. Works for at most
 /// `work`, then removes what landed.
 pub async fn receive_files(client: &SpacesdClient, nonce: &str, work: Duration) -> Check {
@@ -573,12 +580,13 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str, work: Duration) 
             .await
             .map_err(|s| format!("CommitReceiveFiles: {}", s.message()))?
             .into_inner();
-        destination = committed.destination.clone();
-        if !destination.ends_with(&subdir) {
+        if !is_own_destination(&committed.destination, &subdir) {
             return Err(format!(
-                "destination {destination:?} is not the {subdir} subdirectory"
+                "destination {:?} is not the {subdir} subdirectory",
+                committed.destination
             ));
         }
+        destination = committed.destination.clone();
         if committed.files.len() != 3 {
             return Err(format!("{} files committed, want 3", committed.files.len()));
         }
@@ -676,5 +684,31 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str, work: Duration) 
             format!("{message}; {destination} could not be removed"),
         ),
         Err(message) => Check::new(id, Status::Fail, message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_directory_of_this_run_is_cleaned_up() {
+        let own = "cua-doctor-n1";
+        for destination in [
+            "/home/cua/Downloads/cua-doctor-n1",
+            r"C:\Users\cua\Downloads\cua-doctor-n1",
+        ] {
+            assert!(is_own_destination(destination, own), "{destination}");
+        }
+        for destination in [
+            "",
+            "/home/cua/Downloads",
+            "/home/cua/Downloads/",
+            "/home/cua/Downloads/not-cua-doctor-n1",
+            "/home/cua/Downloads/cua-doctor-n1/..",
+            r"C:\Users\cua\Downloads",
+        ] {
+            assert!(!is_own_destination(destination, own), "{destination}");
+        }
     }
 }

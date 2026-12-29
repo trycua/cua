@@ -84,23 +84,40 @@ def test_a_result_without_a_script_is_refused(submit, field, value):
     assert submit.accepted == []
 
 
-@pytest.mark.parametrize("kind", ["library", "webapp", ""])
-def test_the_scripts_of_an_early_exit_are_not_saved(submit, monkeypatch, tmp_path, kind):
-    submit.run(install_exit_code=-1, app_type_detected=kind)
-    (result,) = submit.accepted
+def _create_with(monkeypatch, apps_dir, results):
+    """Creates app ``app`` with an agent that submitted ``results``."""
 
     async def query(**kwargs):
         for message in ():
             yield message
 
     monkeypatch.setattr(
-        creator_agent, "_make_submit_tool", lambda holder, *a, **k: holder.append(result)
+        creator_agent, "_make_submit_tool", lambda holder, *a, **k: holder.extend(results)
     )
     monkeypatch.setattr(creator_agent, "make_sandbox_tools", lambda **kwargs: [])
     monkeypatch.setattr(creator_agent, "create_sdk_mcp_server", lambda **kwargs: {})
     monkeypatch.setattr(creator_agent, "query", query)
     entry = {"id": "app", "name": "App"}
-    asyncio.run(creator_agent.create_app_installer(entry, "linux", tmp_path / "apps"))
+    return asyncio.run(creator_agent.create_app_installer(entry, "linux", apps_dir))
+
+
+def test_the_last_verified_result_is_the_one_saved(submit, monkeypatch, tmp_path):
+    submit.run(install_exit_code=-1)  # it gives up, tries again, and improves the script
+    submit.run()
+    better = RESULT["install_script"] + "echo better\n"
+    submit.run(install_script=better)
+    submit.run(install_exit_code=-1)
+    result = _create_with(monkeypatch, tmp_path / "apps", submit.accepted)
+    assert result["verification_passed"] is True
+    script = tmp_path / "apps/app/linux/install.sh"
+    assert script.read_text(encoding="utf-8") == better
+
+
+@pytest.mark.parametrize("kind", ["library", "webapp", ""])
+def test_the_scripts_of_an_early_exit_are_not_saved(submit, monkeypatch, tmp_path, kind):
+    submit.run(install_exit_code=-1, app_type_detected=kind)
+    assert len(submit.accepted) == 1
+    _create_with(monkeypatch, tmp_path / "apps", submit.accepted)
     assert sorted(path.name for path in (tmp_path / "apps/app/linux").iterdir()) == [
         "logs",
         "result.json",

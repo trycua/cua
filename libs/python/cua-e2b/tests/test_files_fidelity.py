@@ -4,9 +4,13 @@ errors of `sandbox.files` (over the in-memory backend)."""
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import posixpath
 import sys
+import tempfile
+import threading
 import types
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -819,3 +823,28 @@ async def test_watchers_open_as_the_user_on_a_native_agent(native, monkeypatch):
     assert native.calls[-1][3] == "nobody" and native.calls[-1][2]["recursive"] is True
     await m.watch("/tmp", False, None)
     assert native.calls[-1][3] is None
+
+
+async def test_a_cancelled_upload_leaves_no_local_copy(backend, monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    reading, go_on = threading.Event(), threading.Event()
+
+    class Slow(io.BytesIO):
+        def read(self, *args):
+            reading.set()
+            go_on.wait(10)
+            return super().read(*args)
+
+    sb = await _sb(backend)
+    upload = asyncio.create_task(sb.files.write("/d/a", Slow(b"private")))
+    await asyncio.to_thread(reading.wait, 10)
+    assert len(list(tmp_path.iterdir())) == 1
+    upload.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await upload
+    go_on.set()
+    for _ in range(200):  # the thread still finishes its copy
+        if not list(tmp_path.iterdir()):
+            break
+        await asyncio.sleep(0.01)
+    assert list(tmp_path.iterdir()) == []

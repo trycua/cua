@@ -635,15 +635,18 @@ async def test_a_step_android_cannot_run_is_an_error(adb):
         await _apply(Image.android().pip_install("requests"))
 
 
-async def test_the_emulator_is_stopped_when_a_step_fails(adb, monkeypatch, tmp_path):
-    stopped = []
+@pytest.fixture
+def emulator(monkeypatch, tmp_path):
+    """An emulator runtime whose processes are only recorded, in ``launched``
+    and ``stopped``."""
+    launched, stopped = [], []
     runtime = AndroidEmulatorRuntime(adb_port=5555)
     monkeypatch.setattr(android_emulator, "_ensure_sdk", lambda: tmp_path)
     monkeypatch.setattr(android_emulator, "_find_bin", lambda sdk, name: name)
     monkeypatch.setattr(android_emulator, "_java_env", dict)
     monkeypatch.setattr(android_emulator, "_AVD_HOME", tmp_path / "avd")
     monkeypatch.setattr(android_emulator, "_reusable_avd", lambda name, env: True)
-    monkeypatch.setattr(android_emulator.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(android_emulator.subprocess, "Popen", lambda cmd, **k: launched.append(cmd))
     monkeypatch.setattr(runtime, "_stop", stopped.append)
 
     async def endpoint(*args):
@@ -654,10 +657,21 @@ async def test_the_emulator_is_stopped_when_a_step_fails(adb, monkeypatch, tmp_p
 
     monkeypatch.setattr(runtime, "_wait_for_endpoint", endpoint)
     monkeypatch.setattr(runtime, "is_ready", ready)
+    return SimpleNamespace(start=runtime.start, launched=launched, stopped=stopped)
+
+
+async def test_the_emulator_is_stopped_when_a_step_fails(adb, emulator):
     adb.fail = "app.apk"
     with pytest.raises(RuntimeError, match="boom"):
-        await runtime.start(Image.android().apk_install("app.apk"), "phone")
-    assert stopped == ["phone"]
+        await emulator.start(Image.android().apk_install("app.apk"), "phone")
+    assert emulator.stopped == ["phone"]
+
+
+async def test_the_emulator_is_sized_as_the_create_asked(adb, emulator):
+    await emulator.start(Image.android(), "phone", cpu_count=6, memory_mb=8192)
+    [cmd] = emulator.launched
+    assert cmd[cmd.index("-cores") + 1] == "6"
+    assert cmd[cmd.index("-memory") + 1] == "8192"
 
 
 async def test_an_apk_that_is_refused_is_not_hidden_by_the_next_one(tmp_path):

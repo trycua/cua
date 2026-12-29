@@ -9,8 +9,7 @@ from e2b.exceptions import InvalidArgumentException
 from e2b.sandbox.commands.command_handle import CommandResult
 from e2b.sandbox.commands.main import ProcessInfo
 from e2b.sandbox_async.commands.command import Commands as AsyncCommands
-from e2b.sandbox_async.commands.command import _bounded, _timeout_ms, guest_user
-from e2b.sandbox_async.commands.command_handle import AsyncCommandHandle
+from e2b.sandbox_async.commands.command import _bounded
 from e2b.sandbox_sync._loop import Loop, proxy, send_chunks
 from e2b.sandbox_sync.commands.command_handle import CommandHandle
 
@@ -52,8 +51,8 @@ class Commands:
         envs: Optional[Dict[str, str]] = None,
         user: Optional[Username] = None,
         cwd: Optional[str] = None,
-        on_stdout: None = None,
-        on_stderr: None = None,
+        on_stdout: Optional[Callable[[str], None]] = None,
+        on_stderr: Optional[Callable[[str], None]] = None,
         stdin: Optional[bool] = None,
         timeout: Optional[float] = 60,
         request_timeout: Optional[float] = None,
@@ -73,10 +72,11 @@ class Commands:
         request_timeout: Optional[float] = None,
     ):
         """Runs `cmd` with `/bin/bash -l -c`. Foreground: waits and returns a
-        `CommandResult` (a non-zero exit raises `CommandExitException`; the
-        callbacks run on the cua-e2b loop thread). Background: returns a
-        `CommandHandle`."""
-        if not background:
+        `CommandResult` (a non-zero exit raises `CommandExitException`).
+        Background: returns a `CommandHandle`. The callbacks run on your
+        thread, in background inside the handle's `wait()` or iteration, so
+        they can use the sandbox."""
+        if not background and on_stdout is None and on_stderr is None:
             return Loop.run(
                 self._c.run(
                     cmd,
@@ -84,22 +84,25 @@ class Commands:
                     envs,
                     user,
                     cwd,
-                    on_stdout,
-                    on_stderr,
-                    stdin,
-                    timeout,
-                    request_timeout,
+                    stdin=stdin,
+                    timeout=timeout,
+                    request_timeout=request_timeout,
                 )
             )
-
-        async def start() -> AsyncCommandHandle:
-            proc = await self._c._start(cmd, envs, user, cwd, bool(stdin), timeout, request_timeout)
-            return proc
-
-        proc = Loop.run(start())
-        return CommandHandle._attach(
-            lambda **cb: _make(proc, cb), on_stdout=on_stdout, on_stderr=on_stderr
+        handle = CommandHandle._attach(
+            self._c._start(cmd, envs, user, cwd, bool(stdin), timeout, request_timeout),
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
         )
+        if background:
+            return handle
+        try:
+            return handle.wait()
+        except BaseException:
+            # A callback raised, or Ctrl-C: nobody is left to read the output.
+            if not handle._h._wait.done():
+                handle.disconnect()
+            raise
 
     def connect(
         self,
@@ -115,8 +118,7 @@ class Commands:
             except Exception as e:  # noqa: BLE001
                 raise map_error(e, process=pid)
 
-        proc = Loop.run(attach())
-        return CommandHandle._attach(lambda **cb: _make(proc, cb))
+        return CommandHandle._attach(attach())
 
     def stream_input(
         self,
@@ -134,16 +136,6 @@ class Commands:
             )
 
         send_chunks(lambda: self._c.stream_input(pid, timeout=timeout), data)
-
-
-def _make(proc, cb) -> AsyncCommandHandle:
-    return AsyncCommandHandle(
-        pid=proc.pid,
-        process=proc,
-        on_stdout=cb["on_stdout"],
-        on_stderr=cb["on_stderr"],
-        on_pty=cb["on_pty"],
-    )
 
 
 __all__ = ["Commands"]

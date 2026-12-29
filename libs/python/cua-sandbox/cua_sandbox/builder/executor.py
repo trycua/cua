@@ -19,12 +19,29 @@ from cua_sandbox._guest_commands import (
     PowerShellExpression,
     check_packages,
     powershell_run,
+    private_guest_path,
     sudo_prefix,
     write_env,
 )
 from cua_sandbox.builder._downloads import INSTALL_UV_SH
 
 logger = logging.getLogger(__name__)
+
+#: Run as root with: the uploaded file, its destination and the name of its
+#: source, which it keeps in a destination that is a directory (as with ``cp``).
+_INSTALL_FILE_SH = r"""set -eu
+dst="$2"
+case "$dst" in
+*/) mkdir -p -- "$dst" ;;
+*) mkdir -p -- "$(dirname -- "$dst")" ;;
+esac
+[ ! -d "$dst" ] || dst="${dst%/}/$3"
+if [ -d "$dst" ]; then
+    echo "$dst is a directory" >&2
+    exit 1
+fi
+mv -f -- "$1" "$dst"
+"""
 
 _OS_EXT = {"linux": "sh", "macos": "sh", "android": "sh", "windows": "ps1"}
 
@@ -258,7 +275,10 @@ class LayerExecutor:
             return {"success": False, "return_code": 1, "error": f"Source not found: {src}"}
         with open(src, "rb") as f:
             content_b64 = base64.b64encode(f.read()).decode()
+        name = os.path.basename(src)
         if self._is_windows():
+            if dst.endswith(("\\", "/")):
+                dst += name
             dst_dir = dst.rsplit("\\", 1)[0] if "\\" in dst else dst.rsplit("/", 1)[0]
             if dst_dir:
                 await self.run_command(f'mkdir "{dst_dir}"')
@@ -267,18 +287,15 @@ class LayerExecutor:
                 return {"success": False, "return_code": 1, "error": result.get("error", "")}
             return {"success": True, "return_code": 0}
         # Linux/macOS: write to temp then sudo mv to handle root-owned destinations
-        import posixpath
-
-        basename = posixpath.basename(dst)
-        tmp_path = f"/tmp/_cua_copy_{basename}"
+        tmp_path = private_guest_path()
         result = await self.write_file(tmp_path, content_b64)
         if not result.get("success", False):
             return {"success": False, "return_code": 1, "error": result.get("error", "")}
-        sudo = sudo_prefix(self.os_type)
-        dst_dir = posixpath.dirname(dst)
-        if dst_dir and dst_dir != "/":
-            await self.run_command(f"{sudo} mkdir -p {_sh_quote(dst_dir)}")
-        r = await self.run_command(f"{sudo} mv {_sh_quote(tmp_path)} {_sh_quote(dst)}")
+        r = await self.run_command(
+            f"{sudo_prefix(self.os_type)} sh -c {_sh_quote(_INSTALL_FILE_SH)} cua-copy "
+            f"{tmp_path} {_sh_quote(dst)} {_sh_quote(name)}; "
+            f"code=$?; rm -f {tmp_path}; exit $code"
+        )
         rc = r.get("return_code", r.get("returncode", -1))
         return {"success": rc == 0, "return_code": rc, "stderr": r.get("stderr", "")}
 

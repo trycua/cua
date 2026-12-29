@@ -379,6 +379,19 @@ async def test_a_tart_ip_that_hangs_is_ended(tart_host, monkeypatch):
         os.kill(int(pid_file.read_text()), 0)  # signal 0 only asks if it runs
 
 
+async def test_tart_sizes_the_vm_as_the_create_asked(tart_host):
+    runtime = TartRuntime(cpu_count=2, memory_mb=2048, disk_gb=50)
+    await runtime.start(IMAGE, "dev", cpu_count=6, memory_mb=8192, disk_size_gb=90)
+    await runtime.stop("dev")
+    await runtime.start(IMAGE, "own")
+    await runtime.stop("own")
+    sizes = [args[2:8] for args in tart_host.calls("set")]
+    assert sizes == [
+        ["--cpu", "6", "--memory", "8192", "--disk-size", "90"],
+        ["--cpu", "2", "--memory", "2048", "--disk-size", "50"],
+    ]
+
+
 async def test_a_failed_tart_boot_leaves_no_vm(tart_host, monkeypatch):
     monkeypatch.setenv("FAKE_TART_FAIL", "run")
     with pytest.raises(RuntimeError, match="VNC port"):

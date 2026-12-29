@@ -71,7 +71,7 @@ pub enum Acting {
 /// client until the stream is dropped.
 pub struct HelperClient {
     client: FilesystemServiceClient<Channel>,
-    helper: Arc<Helper>,
+    helper: Option<Arc<Helper>>,
 }
 
 impl HelperClient {
@@ -79,13 +79,16 @@ impl HelperClient {
         helper.touch();
         Self {
             client: helper.client.clone(),
-            helper: helper.clone(),
+            helper: Some(helper.clone()),
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn for_test(client: FilesystemServiceClient<Channel>) -> Self {
-        Self::new(&Arc::new(Helper::for_test(client)))
+        Self {
+            client,
+            helper: None,
+        }
     }
 }
 
@@ -106,7 +109,9 @@ impl std::ops::DerefMut for HelperClient {
 impl Drop for HelperClient {
     fn drop(&mut self) {
         // Idle from now on, not since the call began.
-        self.helper.touch();
+        if let Some(helper) = &self.helper {
+            helper.touch();
+        }
     }
 }
 

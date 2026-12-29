@@ -222,3 +222,88 @@ async fn a_named_pipe_is_refused_and_not_waited_for() {
     assert!(read.expect("reading waited").is_err());
     assert!(append.expect("appending waited").is_err());
 }
+
+/// A watch or a long transfer as another user is a call to that user's helper:
+/// stopping the helper would cut it off.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_helper_with_a_stream_open_is_not_idle() {
+    let agent = service(ServerConfig {
+        fs_helper_for_self: true,
+        ..Default::default()
+    });
+    let user = crate::process::spawn::lookup_user(&crate::process::spawn::current_user_name());
+    let user = user.unwrap();
+    let helper = served(ServerConfig::default()).await;
+    let runas = &agent.state.runas;
+    runas.install_for_test(&user, helper).await;
+    let dir = tempfile::tempdir().unwrap();
+    let request = WatchDirRequest {
+        path: dir.path().display().to_string(),
+        run_as: user.name.clone(),
+        ..Default::default()
+    };
+    let events = agent.watch_dir(Request::new(request)).await.unwrap();
+    assert!(
+        runas.survives_sweep_for_test(&user).await,
+        "the helper was stopped under a watch"
+    );
+    drop(events);
+    assert!(!runas.survives_sweep_for_test(&user).await);
+}
+
+fn upload_to(path: &Path) -> Request<BeginUploadRequest> {
+    Request::new(BeginUploadRequest {
+        upload_id: "same".into(),
+        header: Some(WriteFileHeader {
+            path: path.display().to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// A client that gave up on its first `BeginUpload` and repeated it.
+#[tokio::test]
+async fn an_upload_begun_twice_at_once_keeps_its_bytes() {
+    let fs = service(ServerConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("f");
+    let mut slow = fs.begin_upload(upload_to(&dest));
+    // Past the lookup, creating its file.
+    assert!(futures_util::poll!(&mut slow).is_pending());
+    fs.begin_upload(upload_to(&dest)).await.unwrap();
+    let chunk = |offset, data: &[u8]| {
+        Request::new(UploadChunkRequest {
+            upload_id: "same".into(),
+            offset,
+            data: data.to_vec(),
+            ..Default::default()
+        })
+    };
+    fs.upload_chunk(chunk(0, b"first ")).await.unwrap();
+    let begun = slow.await.unwrap().into_inner();
+    assert_eq!(begun.received_bytes, 6);
+    fs.upload_chunk(chunk(6, b"second")).await.unwrap();
+    let commit = CommitUploadRequest {
+        upload_id: "same".into(),
+        ..Default::default()
+    };
+    fs.commit_upload(Request::new(commit)).await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"first second");
+    assert_eq!(parts(dir.path()), 0);
+}
+
+/// A write to a file system that hangs holds its upload for as long.
+#[tokio::test]
+async fn an_upload_that_is_stuck_does_not_stop_the_sweep() {
+    let fs = service(ServerConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("f");
+    fs.begin_upload(upload_to(&dest)).await.unwrap();
+    let upload = fs.state.upload("same").unwrap();
+    let _writing = upload.lock().await;
+    tokio::time::timeout(Duration::from_secs(5), fs.state.sweep())
+        .await
+        .expect("the sweep waits for the upload");
+}

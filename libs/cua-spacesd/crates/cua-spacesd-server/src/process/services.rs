@@ -545,9 +545,16 @@ impl ServiceManager {
         complete(async move {
             let _lease = NameLease::acquire(manager.clone(), &name).await;
             let unit = manager.unit(&name)?;
+            // First: when the definition stays, the next start of the driver
+            // runs the service again, so it is not deleted.
+            match std::fs::remove_file(manager.dir.join(format!("{name}.json"))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(crate::error::internal(format!("delete service: {e}")));
+                }
+                _ => {}
+            }
             manager.halt(&unit).await;
             manager.units.lock().expect("units").remove(&name);
-            let _ = std::fs::remove_file(manager.dir.join(format!("{name}.json")));
             let _ = std::fs::remove_file(manager.log_path(&name));
             let _ = std::fs::remove_file(manager.dir.join(format!("{name}.log.1")));
             Ok(())
@@ -1203,6 +1210,22 @@ mod tests {
             m.processes
                 .running_with_tag(&format!("{TAG_PREFIX}{name}"))
                 .len()
+        }
+
+        #[tokio::test]
+        async fn a_service_whose_definition_stays_is_not_deleted() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.put(sleeper("web")).await.unwrap();
+            // Something that cannot be removed as a file.
+            let record = data.path().join("services").join("web.json");
+            std::fs::remove_file(&record).unwrap();
+            std::fs::create_dir(&record).unwrap();
+            assert!(m.delete("web").await.is_err());
+            assert_eq!(m.list().len(), 1);
+            std::fs::remove_dir(&record).unwrap();
+            m.delete("web").await.unwrap();
+            assert!(m.list().is_empty());
         }
 
         #[tokio::test]

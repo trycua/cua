@@ -108,7 +108,7 @@ class LocalComputerAdapter implements ComputerAdapter {
       const defaultComputer: ComputerInfo = {
         id: 'default',
         name: 'Local Computer',
-        vncUrl: `${this.config.agentUrl}/vnc`,
+        vncUrl: `${this.config.agentUrl.replace(/\/+$/, '')}/vnc`,
         agentUrl: this.config.agentUrl,
         status: 'running',
       };

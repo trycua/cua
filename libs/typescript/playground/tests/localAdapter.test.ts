@@ -94,6 +94,16 @@ describe('provider keys', () => {
   });
 });
 
+describe('default computer', () => {
+  it.each(['http://localhost:8080', 'http://localhost:8080/'])(
+    'has its screen under %s',
+    async (agentUrl) => {
+      const computer = await createLocalAdapter({ agentUrl }).computer.getDefaultComputer();
+      expect(computer?.vncUrl).toBe('http://localhost:8080/vnc');
+    }
+  );
+});
+
 describe('damaged storage', () => {
   it.each(['[{"id":"old"', '{"id":"old"}', 'null'])(
     'reports and never overwrites chats stored as %s',

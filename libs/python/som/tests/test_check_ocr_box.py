@@ -20,6 +20,7 @@ if "YOLO_CONFIG_DIR" not in os.environ:
     atexit.register(shutil.rmtree, _yolo_config_dir, True)
 
 import easyocr  # noqa: E402
+from som import detect  # noqa: E402
 from som.detect import check_ocr_box  # noqa: E402
 from som.ocr import OCRProcessor  # noqa: E402
 
@@ -110,3 +111,34 @@ def test_the_package_never_disables_tls_checks() -> None:
         source = module.read_text(encoding="utf-8")
         for word in ("_create_unverified_context", "_create_default_https_context", "CERT_NONE"):
             assert word not in source, (module.name, word)
+
+
+def test_a_box_of_four_numbers_is_x_y_width_height(reader: type[FakeReader]) -> None:
+    from som.util.utils import get_xywh, get_xyxy
+
+    for box in ([10, 20, 30, 40], [100, 200, 30, 40]):
+        x, y, width, height = box
+        assert tuple(get_xywh(box)) == (x, y, width, height)
+        assert get_xyxy(box) == (x, y, x + width, y + height)
+
+
+@pytest.mark.parametrize(
+    "arguments, use_ocr", [([], True), (["--ocr"], True), (["--no-ocr"], False)]
+)
+def test_the_command_can_run_without_ocr(
+    monkeypatch: pytest.MonkeyPatch, image_path: Path, arguments: list, use_ocr: bool
+) -> None:
+    used = []
+
+    class Parser:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def process_image(self, image: Image.Image, use_ocr: bool, **_kwargs: object) -> tuple:
+            used.append(use_ocr)
+            return image, []
+
+    monkeypatch.setattr(detect, "OmniParser", Parser)
+    monkeypatch.setattr("sys.argv", ["som", str(image_path), *arguments])
+    assert detect.main() == 0
+    assert used == [use_ocr]

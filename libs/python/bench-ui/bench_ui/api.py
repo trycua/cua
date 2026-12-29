@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import time
+from http.client import HTTPException
 from typing import Any, Dict, List, Optional
 from urllib import request
 from urllib.error import HTTPError, URLError
@@ -82,6 +83,10 @@ def _post_json(session: Session, path: str, payload: Dict[str, Any]) -> Dict[str
             return {"error": "http_error", "status": getattr(e, "code", None)}
     except URLError as e:
         return {"error": "url_error", "reason": str(e.reason)}
+    except (OSError, HTTPException) as e:
+        # The window took the request, then hung or closed. urllib only wraps
+        # the errors from before that.
+        return {"error": "no_answer", "reason": str(e) or type(e).__name__}
 
 
 def _session_for_pid(pid: int) -> Session:
@@ -174,25 +179,20 @@ def launch_window(
 def get_element_rect(pid: int, selector: str, *, space: str = "window"):
     """Ask the child process to compute element client rect via injected JS.
 
-    Returns a dict like {"x": float, "y": float, "width": float, "height": float} or None if not found.
+    Returns a dict like {"x": float, "y": float, "width": float, "height": float}, or None if no
+    element matches within about 3 s. ``RuntimeError`` when the window could not tell.
     """
     session = _session_for_pid(pid)
     last: Dict[str, Any] = {}
     for _ in range(30):  # ~3s total
-        resp = _post_json(session, "/rect", {"selector": selector, "space": space})
-        last = resp or {}
-        rect = last.get("rect") if isinstance(last, dict) else None
-        err = last.get("error") if isinstance(last, dict) else None
-        if rect is not None:
-            return rect
-        if err in ("window_not_ready", "invalid_json"):
-            time.sleep(0.1)
-            continue
-        # If other transient errors, brief retry
-        if err:
-            time.sleep(0.1)
-            continue
+        last = _post_json(session, "/rect", {"selector": selector, "space": space})
+        if last.get("rect") is not None:
+            return last["rect"]
+        if last.get("error") == "no_answer":
+            break
         time.sleep(0.1)
+    if "rect" in last:
+        return None
     raise RuntimeError(f"Failed to get element rect: {last}")
 
 

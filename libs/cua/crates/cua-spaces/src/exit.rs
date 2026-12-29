@@ -34,8 +34,8 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 
-use cua_vmm::egress::{Domains, Proto, Rules};
-use cua_vmm::network::{EgressVia, Mode, NetworkContext, NetworkSettings};
+use cua_vmm::egress::{Domains, Net, Proto, Reason, Rule, Rules};
+use cua_vmm::network::{EgressVia, Mode, NetworkContext, NetworkPreset, NetworkSettings};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite;
@@ -82,12 +82,24 @@ impl ExitPolicy {
 
     /// The policy of a Space with `settings`.
     pub fn of(settings: &NetworkSettings) -> Result<ExitPolicy> {
-        let (rules, domains) = cua_vmm::network::compile_named(
-            &settings.exit_settings(),
-            &exit_context(),
-            Mode::Secure,
-        )
-        .map_err(|e| Error::invalid(e.0))?;
+        ExitPolicy::compile(settings, &exit_context())
+    }
+
+    fn compile(settings: &NetworkSettings, ctx: &NetworkContext) -> Result<ExitPolicy> {
+        let (mut rules, domains) =
+            cua_vmm::network::compile_named(&settings.exit_settings(), ctx, Mode::Secure)
+                .map_err(|e| Error::invalid(e.0))?;
+        if settings.preset != NetworkPreset::Unprotected {
+            // With the other default denies: after the user's lists, before
+            // the catch-all.
+            let at = rules
+                .rules
+                .iter()
+                .position(|r| r.reason == Reason::DefaultNone)
+                .unwrap_or(rules.rules.len());
+            let more = nets(&RESERVED_V6).map(|n| Rule::net(n, false, Reason::DefaultReserved));
+            rules.rules.splice(at..at, more);
+        }
         Ok(ExitPolicy {
             // Nothing can pass: a name is not even looked up, which would
             // carry it out of a Space without network.
@@ -109,6 +121,10 @@ impl ExitPolicy {
     /// first, then every address it resolves to (all must pass, so a name
     /// that points one answer at a private address is refused). Returns the
     /// addresses to dial.
+    ///
+    /// An allowed name lifts the catch-all of a Space without internet and
+    /// nothing else: whoever runs the name picks its addresses, so a private
+    /// one needs a rule for that address (the network gateway does the same).
     pub async fn admit(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         let refused = |why: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why);
         // Before anything else: not even a lookup leaves this computer.
@@ -122,29 +138,73 @@ impl ExitPolicy {
                 return Err(refused(format!("{host}: a name its rules block")));
             }
             name_allowed = self.domains.allow.iter().any(|p| name_matches(p, host));
+            // The question itself would leave a Space that has no internet.
+            if !name_allowed && self.defaults_to_none() {
+                return Err(refused(format!("{host}: not a name its rules allow")));
+            }
         }
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
         if addrs.is_empty() {
             return Err(refused(format!("{host}: no address")));
         }
+        let own = own_addresses();
         for a in &addrs {
             let ip = a.ip();
-            match self.rules.decide(ip, Some(Proto::Tcp), Some(port)) {
-                Some(r) if !r.accept => {
-                    // An allowed name beats a default deny, never a
-                    // platform or user deny (as the gateway does).
-                    let default_only = r.reason.as_str().starts_with("default:");
-                    if !(name_allowed && default_only) {
-                        return Err(refused(format!(
-                            "{host} ({ip}:{port}): {}",
-                            r.reason.as_str()
-                        )));
-                    }
-                }
-                _ => {}
+            if let Some(r) = self.decide(ip, port, &own)
+                && !r.accept
+                && !(name_allowed && r.reason == Reason::DefaultNone)
+            {
+                let hint = if name_allowed
+                    && matches!(r.reason, Reason::DefaultLan | Reason::DefaultReserved)
+                {
+                    " (an allowed name opens public addresses only; allow the address too)"
+                } else {
+                    ""
+                };
+                return Err(refused(format!(
+                    "{host} ({ip}:{port}): {}{hint}",
+                    r.reason.as_str()
+                )));
             }
         }
         Ok(addrs)
+    }
+
+    /// Whether what no rule names is refused.
+    fn defaults_to_none(&self) -> bool {
+        self.rules
+            .rules
+            .iter()
+            .any(|r| r.reason == Reason::DefaultNone)
+    }
+
+    /// The rule that decides a TCP connection to `ip` on `port` from this
+    /// computer, whose interfaces have the addresses `own` now. [`Rules`]
+    /// leaves the rules for the enforcing host's own addresses to the host's
+    /// firewall; the exit has none, so it judges them here.
+    fn decide(&self, ip: IpAddr, port: u16, own: &[IpAddr]) -> Option<&Rule> {
+        let ip = ip.to_canonical();
+        self.rules.rules.iter().find(|r| {
+            if !r.host_local {
+                return r.matches(ip, Some(Proto::Tcp), Some(port));
+            }
+            r.proto.is_none_or(|p| p == Proto::Tcp)
+                && r.ports.as_ref().is_none_or(|l| l.contains(&port))
+                && (own.contains(&ip)
+                    || nets(&THIS_COMPUTER).any(|n| n.contains(ip))
+                        && (r.reason == Reason::PlatformDaemon || !self.opens_loopback(ip)))
+        })
+    }
+
+    /// Whether the user's allow list opens `ip`, an address of this
+    /// computer's loopback, by an entry for the loopback. `all` or another
+    /// wide range means the internet.
+    fn opens_loopback(&self, ip: IpAddr) -> bool {
+        self.rules.rules.iter().any(|r| {
+            r.reason == Reason::UserAllow
+                && r.net.contains(ip)
+                && nets(&LOOPBACK).any(|n| n.covers(&r.net))
+        })
     }
 }
 
@@ -184,11 +244,47 @@ impl LiveExitPolicy {
     }
 }
 
+/// This computer's loopback.
+const LOOPBACK: [&str; 2] = ["127.0.0.0/8", "::1/128"];
+
+/// Addresses that connect to this computer itself: its loopback, and the
+/// unspecified addresses, which the system takes for it.
+const THIS_COMPUTER: [&str; 4] = ["127.0.0.0/8", "0.0.0.0/8", "::1/128", "::/128"];
+
+/// IPv6 ranges that are not the public internet and that the default denies
+/// of [`cua_vmm::network`] leave out: forms that carry an IPv4 address
+/// (compatible, local NAT64, Teredo, 6to4) and site-local.
+const RESERVED_V6: [&str; 5] = [
+    "::/96",
+    "64:ff9b:1::/48",
+    "2001::/32",
+    "2002::/16",
+    "fec0::/10",
+];
+
+fn nets(list: &'static [&'static str]) -> impl Iterator<Item = Net> {
+    list.iter()
+        .map(|s| Net::parse(s).expect("a valid built-in network"))
+}
+
+/// The addresses of this computer's interfaces now, loopback left out.
+fn own_addresses() -> Vec<IpAddr> {
+    if cfg!(unix) {
+        return cua_vmm::network::host_addresses();
+    }
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .map(|i| i.ip())
+        .collect()
+}
+
 /// What the computer making the exit's connections knows: its own addresses
 /// and the daemon's ports, closed.
 pub fn exit_context() -> NetworkContext {
     NetworkContext {
-        host_addrs: cua_vmm::network::host_addresses(),
+        host_addrs: own_addresses(),
         daemon_ports: cua_vmm::network::daemon_ports(),
         ..Default::default()
     }
@@ -628,19 +724,13 @@ pub(crate) struct ExitTable {
     runs: tokio::sync::Mutex<BTreeMap<String, ExitRun>>,
     /// One reconcile at a time per Space. Taken before (never while
     /// holding) `runs` or the hotspot table.
-    turns: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    turns: crate::turns::Turns,
 }
 
 impl ExitTable {
     /// Waits for `key`'s turn, held until the guard drops.
     pub(crate) async fn turn(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let turn = {
-            let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-            // Nobody holds or waits for these.
-            turns.retain(|_, t| Arc::strong_count(t) > 1);
-            turns.entry(key.to_string()).or_default().clone()
-        };
-        turn.lock_owned().await
+        self.turns.wait(key).await
     }
 }
 
@@ -1113,6 +1203,144 @@ mod tests {
         );
     }
 
+    /// `settings` with `names` allowed. Unlike a saved rule, one here may be
+    /// a name the system resolves by itself (`localhost`, `10.1`).
+    fn allowing(settings: &NetworkSettings, names: &[&str]) -> ExitPolicy {
+        let mut p = ExitPolicy::of(settings).unwrap();
+        p.deny_all = false;
+        p.domains.allow = names.iter().map(|n| n.to_string()).collect();
+        p
+    }
+
+    fn custom(base: NetworkPreset, allow: &[&str], deny: &[&str]) -> NetworkSettings {
+        NetworkSettings {
+            preset: NetworkPreset::Custom,
+            custom_base: base,
+            custom: cua_vmm::egress::EgressPolicy {
+                allow: allow.iter().map(|s| s.to_string()).collect(),
+                deny: deny.iter().map(|s| s.to_string()).collect(),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Whoever runs an allowed name points it where they like.
+    #[tokio::test]
+    async fn an_allowed_name_never_opens_a_private_address() {
+        // Short forms of addresses: names to the exit, and resolved without
+        // a network.
+        let private = [
+            "localhost",
+            "127.1",
+            "0",
+            "10.1",
+            "172.16.1",
+            "192.168.1",
+            "169.254.1",
+            "169.254.43518", // the metadata address
+            "1681915905",    // carrier-grade NAT
+        ];
+        for base in [NetworkPreset::Internet, NetworkPreset::None] {
+            let p = allowing(&custom(base, &[], &[]), &private);
+            for host in private {
+                let e = p.admit(host, 80).await.unwrap_err();
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{base} {host}: {e}"
+                );
+            }
+        }
+        // It opens a public one, which is what it is for.
+        let p = allowing(&custom(NetworkPreset::None, &[], &[]), &["1.1"]);
+        assert!(p.admit("1.1", 443).await.is_ok());
+        // The user's rule for the address opens it, and a deny closes it.
+        let p = allowing(
+            &custom(NetworkPreset::None, &["10.0.0.0/8"], &[]),
+            &["10.1"],
+        );
+        assert!(p.admit("10.1", 80).await.is_ok());
+        let p = allowing(&custom(NetworkPreset::None, &[], &["1.0.0.1"]), &["1.1"]);
+        assert!(p.admit("1.1", 443).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_address_form_reaches_this_computer_or_a_private_network() {
+        let p = ExitPolicy::default_internet();
+        let v4 = |a, b, c, d| std::net::Ipv4Addr::new(a, b, c, d);
+        let mut blocked: Vec<IpAddr> = vec![v4(100, 64, 0, 1).into(), v4(0, 0, 0, 0).into()];
+        for ip in [v4(127, 0, 0, 1), v4(10, 0, 0, 1), v4(169, 254, 169, 254)] {
+            let o = ip.octets();
+            let [hi, lo] = [[o[0], o[1]], [o[2], o[3]]].map(u16::from_be_bytes);
+            blocked.extend(
+                [
+                    ip.to_ipv6_mapped(),
+                    std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, hi, lo),
+                    std::net::Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, hi, lo),
+                    std::net::Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, hi, lo),
+                    std::net::Ipv6Addr::new(0x2002, hi, lo, 0, 0, 0, 0, 1),
+                ]
+                .map(IpAddr::from),
+            );
+        }
+        for ip in ["::", "::1", "fe80::1", "fec0::1", "fd12:3456::1"] {
+            blocked.push(ip.parse().unwrap());
+        }
+        for ip in blocked {
+            assert!(p.admit(&ip.to_string(), 80).await.is_err(), "{ip}");
+        }
+        assert!(p.admit("2606:4700:4700::1111", 443).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_a_rule_for_the_loopback_opens_it() {
+        let wide = ExitPolicy::of(&custom(NetworkPreset::Internet, &["all"], &[])).unwrap();
+        for ip in ["127.0.0.1", "::1", "::", "0.0.0.0"] {
+            assert!(wide.admit(ip, 80).await.is_err(), "{ip}");
+        }
+        assert!(wide.admit("192.168.1.20", 80).await.is_ok());
+        let own = ExitPolicy::of(&with_loopback()).unwrap();
+        assert!(own.admit("127.0.0.1", 80).await.is_ok());
+    }
+
+    #[test]
+    fn the_daemon_and_this_computers_addresses_stay_closed() {
+        let ctx = NetworkContext {
+            daemon_ports: vec![3200],
+            ..Default::default()
+        };
+        let accepts = |s: &NetworkSettings, ip: &str, port: u16, own: &[IpAddr]| {
+            let p = ExitPolicy::compile(s, &ctx).unwrap();
+            p.decide(ip.parse().unwrap(), port, own)
+                .is_none_or(|r| r.accept)
+        };
+        // The user's own loopback rule, and no protection, leave it out.
+        let open = NetworkSettings::preset(NetworkPreset::Unprotected);
+        for s in [with_loopback(), open] {
+            assert!(!accepts(&s, "127.0.0.1", 3200, &[]), "{s:?}");
+            assert!(accepts(&s, "127.0.0.1", 3201, &[]), "{s:?}");
+        }
+        // An address this computer got after the rules were compiled.
+        let internet = NetworkSettings::internet();
+        let new: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        assert!(accepts(&internet, &new.to_string(), 80, &[]));
+        assert!(!accepts(&internet, &new.to_string(), 80, &[new]));
+    }
+
+    #[tokio::test]
+    async fn a_space_without_internet_asks_only_for_the_names_it_allows() {
+        let mut s = custom(NetworkPreset::None, &["pypi.org", "1.1.1.1"], &[]);
+        let p = ExitPolicy::of(&s).unwrap();
+        // `.invalid` never resolves: a lookup fails with another error.
+        let e = p.admit("carried-out.invalid", 443).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        assert!(p.admit("1.1.1.1", 443).await.is_ok(), "no question asked");
+        s.custom_base = NetworkPreset::Internet;
+        let p = ExitPolicy::of(&s).unwrap();
+        let e = p.admit("carried-out.invalid", 443).await.unwrap_err();
+        assert_ne!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    }
+
     #[tokio::test]
     async fn a_policy_that_denies_all_refuses_before_any_lookup() {
         for p in [ExitPolicy::default(), ExitPolicy::deny_all()] {
@@ -1525,6 +1753,118 @@ mod tests {
             .await
             .unwrap();
         refused(open(&mut ws, 2, port).await);
+    }
+
+    /// The agent's `network_set` on `space`; why it was refused, if it was.
+    #[cfg(feature = "mcp")]
+    async fn agent_sets(
+        spaces: &crate::Spaces,
+        space: &str,
+        mut args: serde_json::Value,
+    ) -> std::result::Result<(), String> {
+        args["space"] = space.into();
+        let out = crate::mcp::McpServer::new(spaces.clone())
+            .call("network_set", args)
+            .await;
+        if out.is_error {
+            return Err(format!("{:?}", out.content));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn an_agent_never_loosens_a_space_or_the_ones_below_it() {
+        use serde_json::json;
+        let guest = Guest::start().await;
+        let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        let registry = spaces.registry();
+        let saved = |id: &str| registry.meta(id).unwrap().network.unwrap();
+        let blocked = custom(NetworkPreset::Internet, &[], &["bad.example"]);
+        save_elsewhere(&guest, blocked.clone());
+        let e = agent_sets(&spaces, &key, json!({"network": "internet"}))
+            .await
+            .unwrap_err();
+        assert!(e.contains("Unblocking bad.example"), "{e}");
+        assert_eq!(saved(&key), blocked);
+
+        // A child the user closed stays closed when the change is for the tree.
+        let child = "local:child";
+        let below = |s: NetworkSettings| {
+            registry
+                .update_meta(child, |m| {
+                    m.parent = Some(key.clone());
+                    m.root = Some(key.clone());
+                    m.network = Some(s);
+                })
+                .unwrap()
+        };
+        below(NetworkSettings::none());
+        let same = json!({"network": "internet", "deny": ["bad.example"], "tree": true});
+        let e = agent_sets(&spaces, &key, same).await.unwrap_err();
+        assert!(e.contains(child), "{e}");
+        assert_eq!(saved(child), NetworkSettings::none());
+
+        // Nor is the exit the user gave it traded for its parent's.
+        registry
+            .update_meta("local:gateway", |m| m.root = Some(key.clone()))
+            .unwrap();
+        below(through_here());
+        let moved = json!({
+            "network": "internet", "deny": ["bad.example"], "via": "space:local:gateway",
+        });
+        let e = agent_sets(&spaces, &key, moved).await.unwrap_err();
+        assert!(e.contains(child), "{e}");
+        assert_eq!(saved(child), through_here());
+        assert_eq!(saved(&key), blocked);
+
+        // Closing a Space is always the agent's to do, its exit with it.
+        registry.remove(child).unwrap();
+        save_elsewhere(&guest, through_here());
+        agent_sets(&spaces, &key, json!({"network": "none"}))
+            .await
+            .unwrap();
+        assert_eq!(saved(&key), NetworkSettings::none());
+
+        // Rules that can't be read are not the default ones.
+        std::fs::write(registry.meta_path(), "{ damaged").unwrap();
+        assert!(
+            agent_sets(&spaces, &key, json!({"network": "internet"}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_egress_policy_keeps_the_rules_by_name_and_the_parents() {
+        let guest = Guest::start().await;
+        let (spaces, key) = (guest.spaces.clone(), guest.key.clone());
+        let registry = spaces.registry();
+        save_elsewhere(
+            &guest,
+            custom(NetworkPreset::Internet, &[], &["bad.example"]),
+        );
+        let deny = |list: &[&str]| cua_vmm::egress::EgressPolicy {
+            deny: list.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        spaces.set_egress(&key, &deny(&["8.8.8.8"])).await.unwrap();
+        let saved = || registry.meta(&key).unwrap().network.unwrap().custom;
+        assert_eq!(saved().deny, ["8.8.8.8", "bad.example"]);
+        assert_eq!(spaces.egress(&key), deny(&["8.8.8.8"]));
+        spaces.set_egress(&key, &deny(&[])).await.unwrap();
+        assert_eq!(saved().deny, ["bad.example"]);
+
+        registry
+            .update_meta("local:parent", |m| {
+                m.network = Some(custom(NetworkPreset::Internet, &[], &["9.9.9.9"]))
+            })
+            .unwrap();
+        registry
+            .update_meta(&key, |m| m.parent = Some("local:parent".into()))
+            .unwrap();
+        spaces.set_egress(&key, &deny(&["8.8.8.8"])).await.unwrap();
+        assert!(saved().deny.contains(&"9.9.9.9".to_string()));
     }
 
     #[tokio::test]

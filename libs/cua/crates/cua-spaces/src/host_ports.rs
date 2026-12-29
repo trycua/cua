@@ -1299,6 +1299,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_child_that_cannot_follow_does_not_hold_up_the_others() {
+        let host = Arc::new(Host::new());
+        let root = Guest::on(&host, "a").await;
+        let child = Guest::on(&host, "b").await;
+        let registry = root.spaces.registry();
+        // The first in the list runs elsewhere and can't be changed here.
+        for id in ["direct:192.0.2.1:3211", child.key.as_str()] {
+            registry
+                .update_meta(id, |m| {
+                    m.parent = Some(root.key.clone());
+                    m.root = Some(root.key.clone());
+                    m.network = Some(NetworkSettings::internet());
+                })
+                .unwrap();
+        }
+        let closed = NetworkSettings::none();
+        let r = root.spaces.set_network(&root.key, &closed, false, false);
+        assert_eq!(r.await.unwrap_err().tag(), "wrong_provider");
+        for key in [&root.key, &child.key] {
+            assert_eq!(registry.meta(key).unwrap().network, Some(closed.clone()));
+        }
+    }
+
+    #[tokio::test]
     async fn a_guest_reaches_the_requested_port_and_no_other() {
         let mut guest = Guest::start().await;
         let listed = TcpListener::bind("127.0.0.1:0").await.unwrap();

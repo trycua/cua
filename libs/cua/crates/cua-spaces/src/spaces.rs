@@ -515,6 +515,7 @@ impl SpacesBuilder {
                 mesh: crate::mesh::MeshClients::default(),
                 #[cfg(feature = "spaces-hotspot")]
                 hotspots: tokio::sync::Mutex::new(BTreeMap::new()),
+                network_turns: Default::default(),
                 #[cfg(feature = "spaces-hotspot")]
                 exits: Default::default(),
                 #[cfg(feature = "spaces-hotspot")]
@@ -790,6 +791,8 @@ pub(crate) struct Inner {
     pub(crate) mesh: crate::mesh::MeshClients,
     #[cfg(feature = "spaces-hotspot")]
     pub(crate) hotspots: tokio::sync::Mutex<BTreeMap<String, crate::hotspot::Hotspot>>,
+    /// One network change at a time per tree ([`Spaces::set_network`]).
+    pub(crate) network_turns: crate::turns::Turns,
     /// The exits of running Spaces ([`crate::exit`]).
     #[cfg(feature = "spaces-hotspot")]
     pub(crate) exits: crate::exit::ExitTable,

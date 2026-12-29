@@ -274,7 +274,8 @@ mod tests {
         let pixels = RgbaFrame {
             width: 8,
             height: 4,
-            rgba: vec![0x5a; 8 * 4 * 4],
+            format: Default::default(),
+            pixels: vec![0x5a; 8 * 4 * 4],
         };
         let (bytes, w, h) = pixels.encode(4, encoding).unwrap();
         DesktopImage {
@@ -342,7 +343,8 @@ mod tests {
                 image: RgbaFrame {
                     width: size.0,
                     height: size.1,
-                    rgba: pixels,
+                    format: Default::default(),
+                    pixels,
                 },
                 native: (302, 196),
             },
@@ -383,7 +385,7 @@ mod tests {
         assert_eq!((image.size, image.original), ((20, 15), (40, 30)));
         assert_eq!(image.scale, 2.0, "how much denser the capture was");
         let shown = RgbaFrame::from_png(&image.bytes).unwrap();
-        assert_eq!(shown.rgba[..4], [20, 60, 80, 255]);
+        assert_eq!(shown.pixels[..4], [20, 60, 80, 255]);
 
         let skewed = raw_desktop((320, 200), (160, 120), session());
         let error = DesktopImage::encode(skewed, 0, ScreenshotEncoding::Png, None, false).err();

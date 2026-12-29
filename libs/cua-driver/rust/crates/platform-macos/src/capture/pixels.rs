@@ -31,14 +31,14 @@ pub(super) fn of_window_server(image: &core_graphics::image::CGImage) -> anyhow:
     let size = (image.width(), image.height());
     // SAFETY: the image is alive for the call.
     let mut frame = unsafe { premultiplied(image.as_ptr().cast(), size)? };
-    if !unpremultiply(&mut frame.rgba) {
+    if !unpremultiply(&mut frame.pixels) {
         anyhow::bail!("the image is fully transparent (no window content)");
     }
     Ok(frame)
 }
 
 pub(super) fn is_transparent(frame: &RgbaFrame) -> bool {
-    frame.rgba.chunks_exact(4).all(|pixel| pixel[3] == 0)
+    frame.pixels.chunks_exact(4).all(|pixel| pixel[3] == 0)
 }
 
 #[repr(C)]
@@ -127,7 +127,8 @@ unsafe fn premultiplied(image: *const c_void, size: (usize, usize)) -> anyhow::R
     Ok(RgbaFrame {
         width,
         height,
-        rgba,
+        format: Default::default(),
+        pixels: rgba,
     })
 }
 
@@ -172,7 +173,7 @@ mod tests {
     fn an_image_is_read_with_straight_alpha_and_a_blank_one_is_refused() {
         let frame = of_window_server(&image([64, 32, 0, 128])).unwrap();
         assert_eq!((frame.width, frame.height), (3, 2));
-        assert_eq!(frame.rgba, [128u8, 64, 0, 128].repeat(6));
+        assert_eq!(frame.pixels, [128u8, 64, 0, 128].repeat(6));
         assert!(!is_transparent(&frame));
 
         let blank = of_window_server(&image([0; 4])).unwrap_err();

@@ -27,7 +27,8 @@ impl EvidenceSource for WhiteWindow {
         Ok(RgbaFrame {
             width: 2,
             height: 2,
-            rgba: vec![255; 16],
+            format: Default::default(),
+            pixels: vec![255; 16],
         })
     }
 

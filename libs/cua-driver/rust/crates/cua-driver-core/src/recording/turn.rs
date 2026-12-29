@@ -156,12 +156,10 @@ pub(super) fn capture_turn(
         source.screenshot(window_id, pid)
     });
     let (screenshot, screenshot_classification, frame) = match image {
-        Ok(frame) => {
-            match image_utils::encode_rgba_to_png(&frame.rgba, frame.width, frame.height) {
-                Ok(png) => (Some(png), None, keep_frame.then_some(frame)),
-                Err(_) => (None, Some(CAPTURE_FAILED), None),
-            }
-        }
+        Ok(mut frame) => match frame.encode_png() {
+            Ok(png) => (Some(png), None, keep_frame.then_some(frame)),
+            Err(_) => (None, Some(CAPTURE_FAILED), None),
+        },
         Err(classification) => (None, Some(classification), None),
     };
     // The platform found no window for the pid, so there is no tree to walk
@@ -476,7 +474,7 @@ pub(super) fn write_turn(
         .unwrap_or_default();
     // Dispatch frames replace the original aim. A failed dispatch capture
     // must never put the marker back on the pre-action image.
-    let (marker, click_point, supplemental) = match supplemental {
+    let (mut marker, click_point, supplemental) = match supplemental {
         DispatchClickCapture::Pending => (before.frame.take(), click_point, None),
         DispatchClickCapture::Captured { frame, x, y } => (Some(frame), Some((x, y)), Some(Ok(()))),
         DispatchClickCapture::Failed(reason) => (None, None, Some(Err(reason))),
@@ -541,8 +539,8 @@ pub(super) fn write_turn(
         && !semantic_without_point;
     write_json_atomic(&turn_dir.join("action.json"), &payload)?;
     write_phase_artifacts(&turn_dir, "after", &after)?;
-    if let (Some(Ok(())), Some(frame)) = (supplemental, &marker) {
-        let png = image_utils::encode_rgba_to_png(&frame.rgba, frame.width, frame.height)?;
+    if let (Some(Ok(())), Some(frame)) = (supplemental, &mut marker) {
+        let png = frame.encode_png()?;
         std::fs::write(turn_dir.join("click_source.png"), png)?;
     }
 

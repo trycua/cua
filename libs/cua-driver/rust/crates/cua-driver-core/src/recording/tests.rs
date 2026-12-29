@@ -180,7 +180,8 @@ fn solid_frame(byte: u8, width: u32, height: u32) -> RgbaFrame {
     RgbaFrame {
         width,
         height,
-        rgba: vec![byte; (width * height * 4) as usize],
+        format: Default::default(),
+        pixels: vec![byte; (width * height * 4) as usize],
     }
 }
 
@@ -378,7 +379,8 @@ async fn dispatch_click_outcomes_write_exact_evidence() {
             "invalid_frame",
             Some(Some((
                 RgbaFrame {
-                    rgba: vec![0],
+                    format: Default::default(),
+                    pixels: vec![0],
                     ..source.clone()
                 },
                 0.0,

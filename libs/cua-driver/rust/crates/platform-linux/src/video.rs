@@ -107,9 +107,12 @@ fn draw_pointer(frame: &mut RgbaFrame, pointer: &GetCursorImageReply) {
         if !(0..width).contains(&x) || !(0..height).contains(&y) {
             continue;
         }
-        let [alpha, ink @ ..] = argb.to_be_bytes();
+        let [alpha, mut ink @ ..] = argb.to_be_bytes();
+        if frame.format != cua_driver_core::image_utils::PixelFormat::Rgba8 {
+            ink.swap(0, 2);
+        }
         let start = (y * width + x) as usize * 4;
-        for (under, ink) in frame.rgba[start..start + 3].iter_mut().zip(ink) {
+        for (under, ink) in frame.pixels[start..start + 3].iter_mut().zip(ink) {
             let through = u16::from(*under) * u16::from(255 - alpha) / 255;
             *under = ink.saturating_add(through as u8);
         }
@@ -247,7 +250,8 @@ mod portal {
                 RawFormat::Rgbx | RawFormat::Rgba => RgbaFrame {
                     width,
                     height,
-                    rgba: pixels,
+                    format: Default::default(),
+                    pixels,
                 },
             })
         }
@@ -367,7 +371,8 @@ mod tests {
         let mut frame = RgbaFrame {
             width: 2,
             height: 2,
-            rgba: vec![100; 16],
+            format: Default::default(),
+            pixels: vec![100; 16],
         };
         let pointer = GetCursorImageReply {
             // The hotspot is on the desktop's top-left pixel, so the pointer's
@@ -388,7 +393,7 @@ mod tests {
         };
         draw_pointer(&mut frame, &pointer);
         assert_eq!(
-            frame.rgba,
+            frame.pixels,
             [
                 [10, 20, 30, 100],
                 [16 + 49, 32 + 49, 48 + 49, 100],
@@ -418,7 +423,7 @@ mod tests {
                 .unwrap();
             let frame = shared.latest().unwrap();
             assert_eq!((frame.width, frame.height), (1, 1));
-            assert_eq!(frame.rgba, [1, 2, 3, 0], "{format:?}");
+            assert_eq!(frame.into_rgba_bytes(), [1, 2, 3, 0], "{format:?}");
         }
         shared.end("the user stopped sharing".to_owned());
         let error = shared.latest().unwrap_err();
@@ -460,7 +465,7 @@ mod tests {
         // How many of the window's pixels something was drawn over.
         let covered = |frame: &RgbaFrame| {
             let stride = frame.width as usize * 4;
-            let rows = frame.rgba.chunks_exact(stride).skip(100).take(200);
+            let rows = frame.pixels.chunks_exact(stride).skip(100).take(200);
             rows.flat_map(|row| row[400..1200].chunks_exact(4))
                 .filter(|pixel| pixel[0] < 128)
                 .count()
@@ -494,7 +499,8 @@ mod tests {
         let last = RgbaFrame {
             width: width.into(),
             height: height.into(),
-            rgba: frames[frames.len() - 1].to_vec(),
+            format: Default::default(),
+            pixels: frames[frames.len() - 1].to_vec(),
         };
         let drawn = covered(&last);
         assert!((10..2000).contains(&drawn), "{drawn} pointer pixels");

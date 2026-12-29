@@ -1138,42 +1138,10 @@ fn crop_window_from_png(
     }
     backing_scale((local.width, local.height), (pw, ph)).map_err(|_| SkipReason::ScaleMismatch)?;
 
-    let src = &decoded.rgba;
-    let src_stride = usize::try_from(img_w)
-        .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(SkipReason::InvalidFrame)?;
-    let dst_stride = usize::try_from(pw)
-        .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(SkipReason::InvalidFrame)?;
-    let x_off = usize::try_from(px)
-        .ok()
-        .and_then(|x| x.checked_mul(4))
-        .ok_or(SkipReason::InvalidFrame)?;
-    let ph_usize = usize::try_from(ph).map_err(|_| SkipReason::InvalidFrame)?;
-    let py_usize = usize::try_from(py).map_err(|_| SkipReason::InvalidFrame)?;
-    let total = dst_stride
-        .checked_mul(ph_usize)
-        .ok_or(SkipReason::InvalidFrame)?;
-    let mut rgba = Vec::with_capacity(total);
-    for row in 0..ph_usize {
-        let start = py_usize
-            .checked_add(row)
-            .and_then(|y| y.checked_mul(src_stride))
-            .and_then(|y| y.checked_add(x_off))
-            .ok_or(SkipReason::InvalidFrame)?;
-        let end = start
-            .checked_add(dst_stride)
-            .ok_or(SkipReason::InvalidFrame)?;
-        rgba.extend_from_slice(src.get(start..end).ok_or(SkipReason::InvalidFrame)?);
-    }
     Ok(RawCapture {
-        image: RgbaFrame {
-            width: pw,
-            height: ph,
-            rgba,
-        },
+        image: decoded
+            .crop(px, py, pw, ph)
+            .map_err(|_| SkipReason::InvalidFrame)?,
         native: (pw, ph),
     })
 }
@@ -1959,15 +1927,15 @@ mod tests {
         assert_eq!(cropped.native, (30, 25));
         let frame = cropped.image;
         assert_eq!((frame.width, frame.height), (30, 25));
-        assert_eq!(&frame.rgba[0..4], &[10, 20, 42, 255]);
+        assert_eq!(&frame.pixels[0..4], &[10, 20, 42, 255]);
         let last = ((24 * 30) + 29) * 4;
-        assert_eq!(&frame.rgba[last..last + 4], &[39, 44, 42, 255]);
+        assert_eq!(&frame.pixels[last..last + 4], &[39, 44, 42, 255]);
 
         let png_2x = encode_rgba_png(200, 160, |x, y| [x as u8, y as u8, 99, 255]);
         let cropped_2x = crop_window_from_png(&png_2x, &display, Some(2.0), &local).unwrap();
         assert_eq!(cropped_2x.native, (60, 50));
         let frame_2x = cropped_2x.image;
-        assert_eq!(&frame_2x.rgba[0..4], &[20, 40, 99, 255]);
+        assert_eq!(&frame_2x.pixels[0..4], &[20, 40, 99, 255]);
 
         assert_eq!(
             crop_window_from_png(&png_1x, &display, Some(2.0), &local).err(),

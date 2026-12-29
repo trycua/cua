@@ -428,7 +428,8 @@ fn image() -> WindowShot {
             image: RgbaFrame {
                 width: 8,
                 height: 4,
-                rgba: vec![0x5a; 8 * 4 * 4],
+                format: Default::default(),
+                pixels: vec![0x5a; 8 * 4 * 4],
             },
             native: (8, 4),
         },

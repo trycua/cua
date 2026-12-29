@@ -635,7 +635,8 @@ mod tests {
         let source = RgbaFrame {
             width: 8,
             height: 6,
-            rgba: [20, 40, 60, 255].repeat(48),
+            format: Default::default(),
+            pixels: [20, 40, 60, 255].repeat(48),
         };
         let cropped = crop_attested_window(
             42,
@@ -651,6 +652,6 @@ mod tests {
         )
         .expect("visible compositor-attested Wayland surface should capture");
         assert_eq!((cropped.width, cropped.height), (3, 4));
-        assert_eq!(cropped.rgba, [20, 40, 60, 255].repeat(12));
+        assert_eq!(cropped.pixels, [20, 40, 60, 255].repeat(12));
     }
 }

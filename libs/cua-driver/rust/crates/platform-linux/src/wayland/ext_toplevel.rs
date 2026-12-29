@@ -722,7 +722,8 @@ mod tests {
         let frame = RgbaFrame {
             width: 1,
             height: 1,
-            rgba: vec![7; 4],
+            format: Default::default(),
+            pixels: vec![7; 4],
         };
         let Outcome::Done(copy) = exact_toplevel(0xF000_0000, Ok(frame.clone())) else {
             panic!("an ext-listed window should capture through its toplevel source");

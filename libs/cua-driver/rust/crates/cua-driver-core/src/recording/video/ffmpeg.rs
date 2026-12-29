@@ -218,7 +218,7 @@ fn pace(
 ) -> anyhow::Result<Duration> {
     let (width, height) = (first.width, first.height);
     let period = Duration::from_secs(1) / fps;
-    let mut pixels = first.rgba;
+    let mut pixels = first.into_rgba_bytes();
     let mut started = None;
     let mut length = period;
     let mut failure = None;
@@ -260,13 +260,13 @@ fn pace(
 /// and bottom: a display can change size while it is recorded.
 fn on_canvas(frame: RgbaFrame, width: u32, height: u32) -> Vec<u8> {
     if (frame.width, frame.height) == (width, height) {
-        return frame.rgba;
+        return frame.into_rgba_bytes();
     }
     let (to, from) = (width as usize * 4, frame.width as usize * 4);
     let mut canvas = vec![0; to * height as usize];
     for (to, from) in canvas
         .chunks_exact_mut(to)
-        .zip(frame.rgba.chunks_exact(from))
+        .zip(frame.into_rgba_bytes().chunks_exact(from))
     {
         let shared = to.len().min(from.len());
         to[..shared].copy_from_slice(&from[..shared]);
@@ -390,7 +390,8 @@ mod tests {
         let desktop = RgbaFrame {
             width: 2,
             height: 2,
-            rgba: [1, 2, 3, 4].into_iter().flat_map(|p| [p; 4]).collect(),
+            format: Default::default(),
+            pixels: [1, 2, 3, 4].into_iter().flat_map(|p| [p; 4]).collect(),
         };
         assert_eq!(pixels(desktop.clone(), 2, 2), [1, 2, 3, 4]);
         assert_eq!(pixels(desktop.clone(), 3, 1), [1, 2, 0]);
@@ -408,7 +409,8 @@ mod tests {
             RgbaFrame {
                 width,
                 height,
-                rgba: vec![shade; width as usize * height as usize * 4],
+                format: Default::default(),
+                pixels: vec![shade; width as usize * height as usize * 4],
             }
         }
 

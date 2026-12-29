@@ -176,7 +176,7 @@ fn capture_with_portal_answer(answer: Answer) -> Option<anyhow::Result<Vec<u8>>>
     ] {
         std::env::remove_var(name);
     }
-    Some(platform_linux::capture::screenshot_display_bytes())
+    Some(platform_linux::capture::screenshot_display_image().and_then(|frame| frame.into_png()))
 }
 
 #[test]

@@ -412,21 +412,14 @@ fn uniformly_scaled(pixels: (u32, u32), frame: (u32, u32)) -> bool {
 /// capture names another spot. `None` when the image is not the frame at one
 /// scale, which means the window changed under the capture.
 fn to_logical_frame(png: Vec<u8>, frame: (u32, u32)) -> Option<RgbaFrame> {
-    let pixels = crate::capture::png_dimensions_pub(&png).ok()?;
+    let pixels = cua_driver_core::image_utils::png_dimensions(&png).ok()?;
     if !uniformly_scaled(pixels, frame) {
         return None;
     }
     let image = RgbaFrame::from_png(&png).ok()?;
-    if pixels == frame {
-        return Some(image);
-    }
-    let pixels = crate::capture::pixels(image).ok()?;
-    Some(crate::capture::rgba_frame(image::imageops::resize(
-        &pixels,
-        frame.0,
-        frame.1,
-        image::imageops::FilterType::Lanczos3,
-    )))
+    image
+        .map_to_geometry(frame, image::imageops::FilterType::Lanczos3)
+        .ok()
 }
 
 /// Preview-sized pixels of one window, downscaled in the compositor, plus the
@@ -451,7 +444,7 @@ pub fn screenshot_window_preview(id: u64, pid: u32, max_dimension: u32) -> Optio
         return None;
     }
     // A capture under the cap is not downscaled, so it is still the backing size.
-    let pixels = crate::capture::png_dimensions_pub(&png).ok()?;
+    let pixels = cua_driver_core::image_utils::png_dimensions(&png).ok()?;
     let image = if pixels.0 > frame.0 || pixels.1 > frame.1 {
         to_logical_frame(png, frame)?
     } else {

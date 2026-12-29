@@ -22,8 +22,7 @@
 //! `shm_detach(seg)` on replacement/drop.
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use cua_driver_core::image_utils::RgbaFrame;
+use cua_driver_core::image_utils::{PixelFormat, RgbaFrame};
 use cursor_overlay::capture_exclusion::ResidualCheck;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
@@ -41,11 +40,6 @@ const MAX_CAPTURE_BYTES: usize = 1 << 30;
 /// after this backoff. Request/capture failures never use this path.
 const XSHM_INIT_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Capture a window by X11 XID. Returns raw PNG bytes.
-pub fn screenshot_window_bytes(xid: u64) -> Result<Vec<u8>> {
-    screenshot_window_image(xid)?.into_png()
-}
-
 /// Keep native captures in memory as pixels until the caller chooses a size.
 ///
 /// Prefers the window's redirected Composite backing pixmap when available so
@@ -53,7 +47,7 @@ pub fn screenshot_window_bytes(xid: u64) -> Result<Vec<u8>> {
 /// can contaminate a window-only capture. Falls back to hiding our own X11
 /// overlay via [`crate::overlay_capture::OverlayExcluder`] around on-screen
 /// window capture when the window is not redirected.
-pub(crate) fn screenshot_window_image(xid: u64) -> Result<RgbaFrame> {
+pub fn screenshot_window_image(xid: u64) -> Result<RgbaFrame> {
     screenshot_window_image_with_overlay_report(xid).map(|(image, _)| image)
 }
 
@@ -100,13 +94,6 @@ pub(crate) fn screenshot_window_image_with_overlay_report(
             Ok((image, ResidualCheck::Clean))
         },
     )
-}
-
-/// Capture a window by X11 XID. Returns (base64_png, width, height).
-pub fn screenshot_window(xid: u64) -> Result<(String, u32, u32)> {
-    let bytes = screenshot_window_bytes(xid)?;
-    let (w, h) = cua_driver_core::image_utils::png_dimensions(&bytes)?;
-    Ok((BASE64.encode(&bytes), w, h))
 }
 
 /// Both windows and the root use the persistent sessions first. Only the
@@ -849,8 +836,12 @@ struct RawFrame {
 
 impl RawFrame {
     fn into_image(self) -> Result<RgbaFrame> {
+        self.into_frame(false)
+    }
+
+    fn into_frame(self, alpha: bool) -> Result<RgbaFrame> {
         let Self {
-            mut data,
+            data,
             w,
             h,
             decoder,
@@ -858,7 +849,7 @@ impl RawFrame {
         let layout = decoder.layout;
         // On the common TrueColor BGRX layout the owned transfer buffer
         // already has the right stride. X's padding byte is not alpha.
-        let rgba = if decoder.direct_colors.is_none()
+        if decoder.direct_colors.is_none()
             && (decoder.red_mask, decoder.green_mask, decoder.blue_mask) == (0xff0000, 0xff00, 0xff)
             && layout.byte_order == ImageOrder::LSB_FIRST
             && layout.bytes_per_pixel == 4
@@ -866,18 +857,22 @@ impl RawFrame {
             && layout.len == data.len()
             && data.len() == layout.stride * h as usize
         {
-            for pixel in data.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-                pixel[3] = 255;
-            }
-            data
-        } else {
-            packed_zpixmap_to_rgba(&data, w, h, &decoder, false)?
-        };
+            return Ok(RgbaFrame {
+                width: w,
+                height: h,
+                pixels: data,
+                format: if alpha {
+                    PixelFormat::Bgra8
+                } else {
+                    PixelFormat::Bgrx8
+                },
+            });
+        }
         Ok(RgbaFrame {
             width: w,
             height: h,
-            rgba,
+            format: PixelFormat::Rgba8,
+            pixels: packed_zpixmap_to_rgba(&data, w, h, &decoder, alpha)?,
         })
     }
 }
@@ -1019,13 +1014,11 @@ impl XGetImageSession {
     }
 }
 
-pub use cua_driver_core::image_utils::png_dimensions as png_dimensions_pub;
-
-/// Capture the primary display as raw PNG bytes, through this desktop's
-/// [capture adapters](crate::routes::Backend): X11 and XWayland capture
-/// the root window; native Wayland tries the compositor routes first.
-pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
-    crate::desktop::desktop().capture_display()?.0.into_png()
+/// Capture the desktop through its native backend.
+pub fn screenshot_display_image() -> Result<RgbaFrame> {
+    crate::desktop::desktop()
+        .capture_display()
+        .map(|(image, _)| image)
 }
 
 /// How much of the screen a desktop capture shows.
@@ -1045,7 +1038,7 @@ pub enum DisplayCoverage {
 
 pub(crate) fn pixels(frame: RgbaFrame) -> Result<image::RgbaImage> {
     frame.dimensions()?;
-    image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+    image::RgbaImage::from_raw(frame.width, frame.height, frame.into_rgba_bytes())
         .ok_or_else(|| anyhow::anyhow!("incomplete RGBA capture"))
 }
 
@@ -1053,7 +1046,8 @@ pub(crate) fn rgba_frame(image: image::RgbaImage) -> RgbaFrame {
     RgbaFrame {
         width: image.width(),
         height: image.height(),
-        rgba: image.into_raw(),
+        format: Default::default(),
+        pixels: image.into_raw(),
     }
 }
 
@@ -1107,7 +1101,8 @@ fn compose_root(root: u32) -> Result<RgbaFrame> {
     checked_capture_dimensions(width, height)?;
     let rgba = compose_top_level_windows(&session.conn, &session.pixels, root, (width, height))?;
     Ok(RgbaFrame {
-        rgba,
+        format: Default::default(),
+        pixels: rgba,
         width,
         height,
     })
@@ -1180,16 +1175,16 @@ impl Rect {
     }
 }
 
-/// `GetImage` of `rect` (in `drawable`'s own coordinates) decoded to RGBA
+/// `GetImage` of `rect` (in `drawable`'s own coordinates) decoded
 /// through the server's pixmap formats and the reply's visual. With `alpha`,
 /// a depth-32 reply keeps its alpha channel.
-fn read_drawable_rgba(
+fn read_drawable(
     conn: &x11rb::rust_connection::RustConnection,
     pixels: &PixelCatalog,
     drawable: u32,
     rect: Rect,
     alpha: bool,
-) -> Result<Vec<u8>> {
+) -> Result<RgbaFrame> {
     use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
     checked_capture_dimensions(rect.w, rect.h)?;
     let img = conn
@@ -1206,13 +1201,13 @@ fn read_drawable_rgba(
     let decoder = pixels.decoder(rect.w, rect.h, img.depth, img.visual, |visual| {
         query_direct_colors(conn, drawable, visual)
     })?;
-    packed_zpixmap_to_rgba(
-        &img.data,
-        rect.w,
-        rect.h,
-        &decoder,
-        alpha && img.depth == 32,
-    )
+    RawFrame {
+        data: img.data,
+        w: rect.w,
+        h: rect.h,
+        decoder,
+    }
+    .into_frame(alpha && img.depth == 32)
 }
 
 /// Whether `error` is the reply to a request about a window that was
@@ -1266,7 +1261,7 @@ fn read_top_level_window(
     pixels: &PixelCatalog,
     window: u32,
     screen: Rect,
-) -> Result<Option<(Rect, Vec<u8>)>> {
+) -> Result<Option<(Rect, RgbaFrame)>> {
     use x11rb::protocol::xproto::{ConnectionExt as _, MapState, WindowClass};
     let attributes = conn.get_window_attributes(window)?.reply()?;
     if attributes.map_state != MapState::VIEWABLE || attributes.class == WindowClass::INPUT_ONLY {
@@ -1291,21 +1286,22 @@ fn read_top_level_window(
         y: visible.y - outer.y - border as i32,
         ..visible
     };
-    let rgba = read_drawable_rgba(conn, pixels, window, local, true)?;
-    Ok(Some((visible, rgba)))
+    let frame = read_drawable(conn, pixels, window, local, true)?;
+    Ok(Some((visible, frame)))
 }
 
-/// Paint RGBA `layers`, each already clipped to the screen, bottom to top on
+/// Paint native `layers`, each already clipped to the screen, bottom to top on
 /// an opaque black `screen_w`x`screen_h` canvas. A layer's alpha is
 /// premultiplied, as X11 ARGB visuals carry it.
-fn paint_layers(screen_w: u32, screen_h: u32, layers: &[(Rect, Vec<u8>)]) -> Vec<u8> {
+fn paint_layers(screen_w: u32, screen_h: u32, layers: &[(Rect, RgbaFrame)]) -> Vec<u8> {
     let mut canvas = [0, 0, 0, 255].repeat(screen_w as usize * screen_h as usize);
-    for (rect, rgba) in layers {
+    for (rect, frame) in layers {
         let row_len = rect.w as usize * 4;
-        for (row, line) in rgba.chunks_exact(row_len).enumerate() {
+        for (row, line) in frame.pixels.chunks_exact(row_len).enumerate() {
             let start = ((rect.y as usize + row) * screen_w as usize + rect.x as usize) * 4;
             let target = &mut canvas[start..start + row_len];
-            for (dst, src) in target.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
+            for (dst, src) in target.chunks_exact_mut(4).zip(line.as_chunks::<4>().0) {
+                let src = frame.format.rgba(*src);
                 let keep = 255 - u16::from(src[3]);
                 for channel in 0..3 {
                     let under = (u16::from(dst[channel]) * keep + 127) / 255;
@@ -1317,19 +1313,7 @@ fn paint_layers(screen_w: u32, screen_h: u32, layers: &[(Rect, Vec<u8>)]) -> Vec
     canvas
 }
 
-/// Capture a rectangle of the root window (what is on the screen there,
-/// override-redirect popups and transient dialogs included) as PNG, keeping
-/// Cua's own agent cursor overlay out of the captured pixels. Used for a
-/// window whose own drawable would hide the menu or dialog open over it.
-/// The rectangle is clipped to the screen.
-pub fn screenshot_root_region_png(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>> {
-    screenshot_root_region_image_with_overlay_report(x, y, width, height)
-        .and_then(|(image, _)| image.into_png())
-}
-
-/// Like [`screenshot_root_region_png`], keeping the raw pixels so the caller
-/// resizes and encodes once, and returning how this capture treated the
-/// Driver's own X11 agent-cursor overlay.
+/// Read the clipped screen rectangle, excluding the driver's cursor overlay.
 pub(crate) fn screenshot_root_region_image_with_overlay_report(
     x: i32,
     y: i32,
@@ -1361,44 +1345,17 @@ pub(crate) fn screenshot_root_region_image_with_overlay_report(
                     "window rectangle {x},{y} {width}x{height} lies outside the {sw}x{sh} screen"
                 );
             }
-            let img = conn
-                .get_image(
-                    ImageFormat::Z_PIXMAP,
-                    root,
-                    x0 as i16,
-                    y0 as i16,
-                    w as u16,
-                    h as u16,
-                    !0u32,
-                )?
-                .reply()?;
-            let bpp = match img.depth {
-                32 | 24 => 4usize,
-                _ => anyhow::bail!("Unsupported depth"),
-            };
-            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-            for chunk in img.data.chunks_exact(bpp) {
-                let (b, g, r) = (chunk[0], chunk[1], chunk[2]);
-                rgba.extend_from_slice(&[r, g, b, 255]);
-            }
-            let frame = RgbaFrame {
-                width: w,
-                height: h,
-                rgba,
-            };
+            let frame = read_drawable(
+                &conn,
+                &PixelCatalog::from_setup(conn.setup()),
+                root,
+                Rect { x: x0, y: y0, w, h },
+                false,
+            )?;
             Ok::<_, anyhow::Error>((frame, ResidualCheck::Clean))
         },
     )
 }
-
-/// Capture the primary display, returning (base64_png, width, height).
-pub fn screenshot_display() -> Result<(String, u32, u32)> {
-    let png_bytes = screenshot_display_bytes()?;
-    let (w, h) = cua_driver_core::image_utils::png_dimensions(&png_bytes)?;
-    Ok((BASE64.encode(&png_bytes), w, h))
-}
-
-pub use cua_driver_core::image_utils::png_bytes_to_jpeg;
 
 #[cfg(test)]
 mod tests {
@@ -1453,8 +1410,10 @@ mod tests {
             decoder,
         };
         let frame = window.into_image().unwrap();
-        assert_eq!(frame.rgba.as_ptr(), origin);
-        assert_eq!(frame.rgba, [11, 22, 33, 255, 77, 66, 55, 255]);
+        assert_eq!(frame.pixels.as_ptr(), origin);
+        assert_eq!(frame.format, PixelFormat::Bgrx8);
+        assert_eq!(frame.pixels, [33, 22, 11, 0, 55, 66, 77, 99]);
+        assert_eq!(frame.into_rgba_bytes(), [11, 22, 33, 255, 77, 66, 55, 255]);
     }
 
     #[test]
@@ -1674,7 +1633,8 @@ mod tests {
         RgbaFrame {
             width: 1,
             height: 1,
-            rgba: vec![255, 0, 0, 255],
+            format: Default::default(),
+            pixels: vec![255, 0, 0, 255],
         }
     }
 
@@ -1726,7 +1686,8 @@ mod tests {
             Ok(RgbaFrame {
                 width: 0,
                 height: 0,
-                rgba: Vec::new(),
+                format: Default::default(),
+                pixels: Vec::new(),
             })
         };
         let result = capture_with_backends(42, empty, empty, |_| Ok(one_pixel()), None)
@@ -2068,8 +2029,12 @@ mod tests {
         let warm = segment();
         assert_eq!(coverage, DisplayCoverage::Screen);
         let reference = RgbaFrame::from_png(&import()?)?;
-        assert_eq!(frame.dimensions()?, reference.dimensions()?);
-        assert!(frame.rgba == reference.rgba, "desktop pixels differ");
+        let dimensions = frame.dimensions()?;
+        assert_eq!(dimensions, reference.dimensions()?);
+        assert!(
+            frame.into_rgba_bytes() == reference.pixels,
+            "desktop pixels differ"
+        );
         let mut old = Vec::new();
         let mut native = Vec::new();
         for _ in 0..21 {
@@ -2081,11 +2046,11 @@ mod tests {
             let (sample, _) = screenshot_display_x11()?;
             native.push(start.elapsed().as_micros());
             assert_eq!(segment(), warm);
-            assert_eq!(sample.dimensions()?, frame.dimensions()?);
+            assert_eq!(sample.dimensions()?, dimensions);
         }
         println!(
             "display {:?}, {} samples, p50/p95 us: import {}/{}, XShm {}/{}",
-            frame.dimensions()?,
+            dimensions,
             old.len(),
             percentile_micros(&mut old, 50),
             percentile_micros(&mut old, 95),
@@ -2159,7 +2124,7 @@ mod tests {
             .expect("initial ImageMagick capture oracle");
         let shm_rgba = decode_png_rgba(&shm_png);
         assert_eq!(shm_rgba, decode_png_rgba(&xget_png));
-        assert_eq!(shm_rgba, imported.rgba);
+        assert_eq!(shm_rgba, imported.pixels);
         assert_eq!(&shm_rgba[0..4], &[0x17, 0x5b, 0xa8, 0xff]);
         let middle = ((usize::from(H1 / 2) * usize::from(W1) + usize::from(W1 / 2)) * 4)
             ..((usize::from(H1 / 2) * usize::from(W1) + usize::from(W1 / 2)) * 4 + 4);
@@ -2218,7 +2183,7 @@ mod tests {
             decode_png_rgba(&resized_shm),
             decode_png_rgba(&resized_xget)
         );
-        assert_eq!(decode_png_rgba(&resized_shm), resized_import.rgba);
+        assert_eq!(decode_png_rgba(&resized_shm), resized_import.pixels);
         assert_eq!(
             cua_driver_core::image_utils::png_dimensions(&resized_shm).unwrap(),
             (u32::from(W2), u32::from(H2))
@@ -2363,12 +2328,24 @@ mod tests {
         assert_eq!(rect(-20, 0, 20, 10).intersect(screen), None);
     }
 
+    fn layer(rect: Rect, pixels: Vec<u8>) -> (Rect, RgbaFrame) {
+        (
+            rect,
+            RgbaFrame {
+                width: rect.w,
+                height: rect.h,
+                pixels,
+                format: PixelFormat::Rgba8,
+            },
+        )
+    }
+
     #[test]
     fn composed_desktop_paints_later_windows_over_earlier_ones_on_black() {
         let red = [255, 0, 0, 255];
         let blue = [0, 0, 255, 255];
-        let bottom = (rect(0, 0, 2, 2), red.repeat(4));
-        let top = (rect(1, 1, 2, 1), blue.repeat(2));
+        let bottom = layer(rect(0, 0, 2, 2), red.repeat(4));
+        let top = layer(rect(1, 1, 2, 1), blue.repeat(2));
         let canvas = paint_layers(4, 3, &[bottom, top]);
         let black = [0, 0, 0, 255];
         let expected: Vec<u8> = [
@@ -2383,9 +2360,9 @@ mod tests {
     #[test]
     fn composed_desktop_shows_lower_windows_through_transparent_argb_pixels() {
         let red = [255, 0, 0, 255];
-        let bottom = (rect(0, 0, 3, 1), red.repeat(3));
+        let bottom = layer(rect(0, 0, 3, 1), red.repeat(3));
         // Premultiplied: clear, half-covering blue, opaque blue.
-        let argb = (
+        let argb = layer(
             rect(0, 0, 3, 1),
             [[0, 0, 0, 0], [0, 0, 128, 128], [0, 0, 255, 255]].concat(),
         );

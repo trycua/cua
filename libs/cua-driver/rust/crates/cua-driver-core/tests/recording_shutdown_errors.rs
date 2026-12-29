@@ -188,7 +188,8 @@ async fn record_with_encoder(output_dir: &Path) -> (Value, Value) {
             Ok(RgbaFrame {
                 width: 4,
                 height: 2,
-                rgba: vec![0; 4 * 2 * 4],
+                format: Default::default(),
+                pixels: vec![0; 4 * 2 * 4],
             })
         })
     });

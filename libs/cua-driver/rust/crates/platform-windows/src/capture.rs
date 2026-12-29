@@ -5,8 +5,7 @@
 //! Desktop Duplication fast path for fullscreen Direct3D windows.
 //!
 //! `PW_RENDERFULLCONTENT` (0x2) renders the window contents even if it is
-//! occluded or off-screen for GDI-backed surfaces. The result is encoded as
-//! base64 PNG in memory.
+//! occluded or off-screen for GDI-backed surfaces. The result retains native BGRA bytes.
 //!
 //! ## Fullscreen Direct3D fast path
 //!
@@ -44,7 +43,6 @@
 //! frame; screen-region captures retain their geometry and occlusion warning.
 
 use anyhow::{bail, Result};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cua_driver_core::image_utils::RgbaFrame;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -469,11 +467,6 @@ unsafe fn screenshot_via_screen_region(hwnd: HWND) -> Result<(Vec<u8>, i32, i32,
     Ok((pixels, w, h, geometry))
 }
 
-/// Capture a window by HWND, returning raw PNG bytes.
-pub fn screenshot_window_bytes(hwnd: u64) -> Result<Vec<u8>> {
-    screenshot_window_image_with_source(hwnd).and_then(|(image, ..)| image.into_png())
-}
-
 /// Capture a window by HWND. Returns `(image, occluded_flag)` — the
 /// boolean is `true` when the capture had to fall through to the
 /// screen-region BitBlt path AND another window was visibly covering the
@@ -486,10 +479,7 @@ pub(crate) fn screenshot_window_image_with_occlusion(hwnd: u64) -> Result<(RgbaF
     Ok((image, source.occluded()))
 }
 
-/// Capture a window by HWND as raw RGBA pixels so callers with a size cap
-/// (such as `get_window_state`) can downscale and encode once via
-/// [`RgbaFrame::encode`]. Same backends and fallbacks as
-/// [`screenshot_window_bytes`].
+/// Capture native window pixels and their source geometry.
 pub(crate) fn screenshot_window_image_with_source(
     hwnd: u64,
 ) -> Result<(RgbaFrame, CaptureSource, Option<FrameGeometry>)> {
@@ -590,20 +580,6 @@ fn screenshot_window_mapped(
     }
 }
 
-/// Capture a window by HWND, returning (base64_png, width, height).
-pub fn screenshot_window(hwnd: u64) -> Result<(String, u32, u32)> {
-    let png_bytes = screenshot_window_bytes(hwnd)?;
-    let (w, h) = {
-        if png_bytes.len() < 24 {
-            bail!("PNG too small");
-        }
-        let w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
-        let h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
-        (w, h)
-    };
-    Ok((BASE64.encode(&png_bytes), w, h))
-}
-
 /// Capture a window that fully covers one monitor straight from the display
 /// output via DXGI Desktop Duplication.
 ///
@@ -689,33 +665,18 @@ fn crop_bgra(
     source: FrameGeometry,
     frame: FrameGeometry,
 ) -> Option<Vec<u8>> {
-    if source.width as u32 != width
-        || source.height as u32 != height
-        || pixels.len()
-            != (width as usize)
-                .checked_mul(height as usize)?
-                .checked_mul(4)?
-    {
+    if source.width as u32 != width || source.height as u32 != height {
         return None;
     }
-    // Fullscreen duplication already owns exactly the pixels we need.
-    if frame == source {
-        return Some(pixels);
-    }
-    let x = usize::try_from(frame.left.checked_sub(source.left)?).ok()?;
-    let y = usize::try_from(frame.top.checked_sub(source.top)?).ok()?;
-    let frame_width = frame.width as usize;
-    let frame_height = frame.height as usize;
-    if x + frame_width > width as usize || y + frame_height > height as usize {
-        return None;
-    }
-    let stride = width as usize * 4;
-    let mut cropped = Vec::with_capacity(frame_width * frame_height * 4);
-    for row in y..y + frame_height {
-        let start = row * stride + x * 4;
-        cropped.extend_from_slice(&pixels[start..start + frame_width * 4]);
-    }
-    Some(cropped)
+    let x = u32::try_from(frame.left.checked_sub(source.left)?).ok()?;
+    let y = u32::try_from(frame.top.checked_sub(source.top)?).ok()?;
+    Some(
+        RgbaFrame::from_bgra(pixels, width, height)
+            .ok()?
+            .crop(x, y, frame.width as u32, frame.height as u32)
+            .ok()?
+            .pixels,
+    )
 }
 
 /// True when a display image of `frame` shows `target`: the target is an
@@ -931,43 +892,17 @@ fn rescale_and_crop_print_window_bgra(
     geometry: FrameGeometry,
     cropped: FrameGeometry,
 ) -> Result<(Vec<u8>, i32, i32)> {
-    let (pixels, w, h) = if cap_w != geometry.width || cap_h != geometry.height {
-        checked_bgra_byte_len(geometry.width, geometry.height).ok_or_else(|| {
-            anyhow::anyhow!(
-                "window dimensions {}x{} exceed BGRA buffer limit",
-                geometry.width,
-                geometry.height
-            )
-        })?;
-        // Bilinear (`Triangle`) matches DWM scaling without border ringing and
-        // interpolates all four BGRA bytes independently (even with GDI A=0).
-        let src = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
-            u32::try_from(cap_w)?,
-            u32::try_from(cap_h)?,
-            pixels,
-        )
-        .ok_or_else(|| anyhow::anyhow!("invalid BGRA buffer ({cap_w}x{cap_h})"))?;
-        let resized = image::imageops::resize(
-            &src,
-            u32::try_from(geometry.width)?,
-            u32::try_from(geometry.height)?,
+    let (w, h) = (geometry.width, geometry.height);
+    checked_bgra_byte_len(w, h)
+        .ok_or_else(|| anyhow::anyhow!("window dimensions {w}x{h} exceed BGRA buffer limit"))?;
+    // Bilinear interpolation matches DPI virtualization without ringing.
+    let frame = RgbaFrame::from_bgra(pixels, cap_w.try_into()?, cap_h.try_into()?)?
+        .map_to_geometry(
+            (w.try_into()?, h.try_into()?),
             image::imageops::FilterType::Triangle,
-        );
-        (resized.into_raw(), geometry.width, geometry.height)
-    } else {
-        (pixels, geometry.width, geometry.height)
-    };
-    if cropped == geometry {
-        return Ok((pixels, w, h));
-    }
-    let out = crop_bgra(
-        pixels,
-        u32::try_from(w)?,
-        u32::try_from(h)?,
-        geometry,
-        cropped,
-    )
-    .ok_or_else(|| anyhow::anyhow!("DWM crop outside captured window frame"))?;
+        )?;
+    let out = crop_bgra(frame.pixels, frame.width, frame.height, geometry, cropped)
+        .ok_or_else(|| anyhow::anyhow!("DWM crop outside captured window frame"))?;
     Ok((out, cropped.width, cropped.height))
 }
 
@@ -1302,11 +1237,7 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
         return frame.into_captured();
     }
 
-    // Swap BGRA → RGBA in place and keep raw pixels so `get_window_state`
-    // downscales and encodes once; callers that need PNG bytes call
-    // `RgbaFrame::into_png`. PrintWindow reads from the target's own DC,
-    // so the bitmap we return here is the target's pixels even when occluded —
-    // no occluded warning needed on this path.
+    // PrintWindow reads the target DC even when the window is occluded.
     Ok((
         RgbaFrame::from_bgra(pixels, w as u32, h as u32)?,
         CaptureSource::Window,
@@ -1314,28 +1245,8 @@ unsafe fn screenshot_window_image_with_occlusion_unsafe(
     ))
 }
 
-// NOTE: previously this module carried a hand-rolled
-// `write_uncompressed_png` + `write_png_chunk` + `zlib_store` +
-// `adler32` + `crc32_ieee` (~110 lines) plus a local
-// `encode_bgra_to_png` that used them. All of that is replaced by
-// `cua_driver_core::image_utils::encode_bgra_to_png` which goes through
-// the `image` crate's PNG encoder — already a workspace dep,
-// produces ~5x smaller files than the uncompressed-store path.
-//
-// Same extraction applies to the four pub helpers below
-// (`png_bytes_to_jpeg`, `resize_png_if_needed`, `crosshair_png_bytes`,
-// `png_dimensions_pub`). They're now thin re-exports of the shared
-// `cua_driver_core::image_utils::*` so all three platform crates call the
-// same code. See `CUA_DRIVER_RS_DEDUP_AUDIT.md` for the full audit.
-
-/// Capture the primary display (full screen), returning raw PNG bytes.
-pub fn screenshot_display_bytes() -> Result<Vec<u8>> {
-    screenshot_display_image()?.into_png()
-}
-
-/// Capture the primary display (full screen) as raw RGBA pixels so callers
-/// with a size cap (such as `get_desktop_state`) can downscale and encode once.
-pub(crate) fn screenshot_display_image() -> Result<RgbaFrame> {
+/// Native primary display pixels.
+pub fn screenshot_display_image() -> Result<RgbaFrame> {
     unsafe {
         // Under Per-Monitor V2 DPI awareness, GetSystemMetrics returns
         // PHYSICAL pixels — the same unit BitBlt captures in. Scaling by
@@ -1478,38 +1389,6 @@ pub(crate) fn screenshot_display_image_excluding_overlay() -> Result<(
     capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
         Ok((screenshot_display_image()?, ResidualCheck::Clean))
     })
-}
-
-/// Capture primary display, returning (base64_png, width, height).
-pub fn screenshot_display() -> Result<(String, u32, u32)> {
-    let png_bytes = screenshot_display_bytes()?;
-    let (w, h) = cua_driver_core::image_utils::png_dimensions(&png_bytes)?;
-    Ok((BASE64.encode(&png_bytes), w, h))
-}
-
-// PNG/JPEG/resize/crosshair helpers — re-exports of the shared
-// `cua_driver_core::image_utils` module. The previous file-local copies were
-// near-identical to the macOS and Linux versions; the dedup-audit
-// (2026-05) moved them all to one place.
-
-/// Convert PNG bytes to JPEG at the given quality (1–95).
-pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
-    cua_driver_core::image_utils::png_bytes_to_jpeg(png_bytes, quality)
-}
-
-/// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
-/// If `max_dim == 0` or the image already fits, returns a copy of the
-/// original bytes unchanged.
-pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
-    cua_driver_core::image_utils::resize_png_if_needed(png_bytes, max_dim)
-}
-
-/// Parse width and height from a PNG IHDR chunk.
-///
-/// Suffixed `_pub` because an older private `png_dimensions` predated
-/// the `_pub` export; the public alias is what callers use today.
-pub fn png_dimensions_pub(data: &[u8]) -> Result<(u32, u32)> {
-    cua_driver_core::image_utils::png_dimensions(data)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 
 //! Standalone smoke for the platform-linux screenshot cascade.
 //!
-//! Calls `capture::screenshot_display_bytes()` and prints the PNG size +
+//! Calls `capture::screenshot_display_image()` and prints the PNG size +
 //! magic bytes + which tier produced the result (inferred from
 //! tracing-subscriber logs).
 //!
@@ -31,7 +31,7 @@ fn main() {
     );
 
     let started = std::time::Instant::now();
-    match platform_linux::capture::screenshot_display_bytes() {
+    match platform_linux::capture::screenshot_display_image().and_then(|frame| frame.into_png()) {
         Ok(bytes) => {
             let dt = started.elapsed();
             eprintln!(

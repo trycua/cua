@@ -167,7 +167,8 @@ mod tests {
         let frame = RgbaFrame {
             width: 1,
             height: 1,
-            rgba: vec![1; 4],
+            format: Default::default(),
+            pixels: vec![1; 4],
         };
         assert_eq!(
             window_capture(0x2962, WindowCapture::Frame(frame.clone())).map(Result::unwrap),

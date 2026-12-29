@@ -368,7 +368,8 @@ fn test_frame(bytes: &[u8]) -> RgbaFrame {
     RgbaFrame {
         width: bytes.len() as u32,
         height: 1,
-        rgba: bytes.iter().flat_map(|&byte| [byte, 0, 0, 255]).collect(),
+        format: Default::default(),
+        pixels: bytes.iter().flat_map(|&byte| [byte, 0, 0, 255]).collect(),
     }
 }
 
@@ -576,7 +577,6 @@ fn window_capture_coordinator_isolates_different_keys_and_preflight_identities()
             |_| panic!("smaller max_dim must join native flight"),
         )
         .expect("smaller max_dim joins native flight");
-    assert_eq!(handle_smaller.downscale_target(), Some(1024));
     assert_eq!(coordinator.total_waiter_count(), 3);
 
     // Once all waiters expire (stalled), mismatched callers get Stalled immediately.
@@ -932,12 +932,11 @@ fn sck_busy_wakes_immediately_when_active_flight_stalls() {
 }
 
 #[test]
-fn sck_superset_max_dim_coalesces_and_downscales() {
+fn sck_superset_returns_the_shared_resolution_to_core() {
     use coalesce::{
-        normalize_max_dim, run_with_busy_wait, unpack_captured_window, CapturedWindow,
-        PreflightWindowIdentity, SckWaiter, WindowCaptureCoordinator, WindowCaptureFlightKey,
+        normalize_max_dim, run_with_busy_wait, CapturedWindow, PreflightWindowIdentity, SckWaiter,
+        WindowCaptureCoordinator, WindowCaptureFlightKey,
     };
-    use cua_driver_core::image_utils::capped_dimensions;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -1004,7 +1003,7 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
     }
 
     // 2. Both (1366 -> 1024) and (0 -> 1024) coalesce into a single SCK
-    //    flight, downscale the follower's frame to 1024, and preserve native_size.
+    //    flight and return its actual resolution and native_size.
     for (leader_max_dim, src_w, src_h, src_native) in [
         (1366, 1366, 1024, (2048, 1536)),
         (0, 1600, 1200, (1600, 1200)),
@@ -1042,7 +1041,8 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
                         image: RgbaFrame {
                             width: src_w,
                             height: src_h,
-                            rgba: vec![128; (src_w as usize) * (src_h as usize) * 4],
+                            format: Default::default(),
+                            pixels: vec![128; (src_w as usize) * (src_h as usize) * 4],
                         },
                         native_size: src_native,
                         verified_window: desc_leader,
@@ -1099,19 +1099,14 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
         assert_eq!(follower_attempts[0].backend, Screencapturekit.name());
         let follower_window = follower_window.expect("follower succeeds");
         assert_eq!(follower_window.native_size, src_native);
-        assert_eq!(
-            follower_window.image.dimensions().unwrap(),
-            capped_dimensions(src_w, src_h, 1024)
-        );
+        assert_eq!(follower_window.image.dimensions().unwrap(), (src_w, src_h));
 
         let leader_shared = leader_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .expect("leader succeeds");
-        let leader_downscale = leader_handle.downscale_target();
         leader_handle.complete();
-        assert_eq!(leader_downscale, None);
-        let leader_window = unpack_captured_window(leader_shared, leader_downscale).unwrap();
+        let leader_window = leader_shared;
         assert_eq!(leader_window.image.dimensions().unwrap(), (src_w, src_h));
         assert_eq!(leader_window.native_size, src_native);
         wait_until_coordinator_idle(&gate, &coordinator);

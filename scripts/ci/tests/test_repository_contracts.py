@@ -58,6 +58,18 @@ def capture_source(path):
     return re.sub(r"//[^\n]*|/\*.*?\*/", " ", path.read_text(), flags=re.S)
 
 
+def capture_modules():
+    for platform in ("linux", "macos", "windows"):
+        src = DRIVER / f"crates/platform-{platform}/src"
+        yield src / "capture.rs"
+        yield from (src / "capture").rglob("*.rs")
+
+
+def production_source(path):
+    # Exclude only rustfmt-delimited test modules, keeping any following production code.
+    return re.sub(r"^#\[cfg\(test\)\]\s*mod \w+\s*\{.*?^\}", "", capture_source(path), flags=re.M | re.S)
+
+
 class RepositoryContracts(unittest.TestCase):
     def test_claude_imports_root_guidance(self):
         self.assertEqual((ROOT / "CLAUDE.md").read_bytes(), b"@AGENTS.md\n")
@@ -119,6 +131,26 @@ class RepositoryContracts(unittest.TestCase):
             r"fn screenshot\s*\([^)]*\)\s*->\s*Result<RgbaFrame,",
         )
 
+    def test_capture_keeps_encoding_and_transforms_out_of_platforms(self):
+        encoding = (
+            r"\b(?:PngEncoder|JpegEncoder|ImageEncoder|encode_(?:bgra|rgba)_to_png|"
+            r"into_png|encode_png|png_bytes_to_jpeg|resize_png_if_needed|base64|BASE64|"
+            r"ScreenshotEncoding|write_to)\b|\.\s*encode\s*\("
+        )
+        for path in capture_modules():
+            if path.name == "tests.rs":
+                continue
+            with self.subTest(path=path):
+                code = production_source(path)
+                self.assertNotRegex(code, encoding)
+                self.assertNotRegex(code, r"\b(?:resize|resize_exact|downscaled_to|fit)\s*\(")
+        core = DRIVER / "crates/cua-driver-core/src"
+        for path in (core / "image_utils.rs", core / "region.rs"):
+            with self.subTest(path=path):
+                code = production_source(path)
+                self.assertNotRegex(code, encoding)
+                self.assertNotRegex(code, r"\b(?:serde_json|Content|ToolResult)\b")
+
     def test_driver_one_shot_capture_state(self):
         # Pin names AND types per file, including function-local statics.
         # Only live capture, screencast and duplication modules own streams.
@@ -159,9 +191,9 @@ class RepositoryContracts(unittest.TestCase):
             ],
         }
         crates = DRIVER / "crates"
-        files = [crates / f"platform-{platform}/src/capture.rs" for platform in ("linux", "macos", "windows")]
-        files.extend(p for p in (crates / "platform-macos/src/capture").glob("*.rs") if p.name != "live.rs")
-        for path in files:
+        for path in capture_modules():
+            if path.name == "live.rs":
+                continue
             name = path.relative_to(crates).as_posix()
             with self.subTest(path=name):
                 code = capture_source(path)

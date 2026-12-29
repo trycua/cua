@@ -533,10 +533,8 @@ impl Native {
                 .session_config
                 .effective_max_image_dimension(call.session(), &self.state.config.read().unwrap());
             run_input(move || {
-                use cua_driver_core::image_utils::{resize_png_if_needed, write_crosshair_png};
-                let png = crate::capture::screenshot_window_image(wid)?.into_png()?;
-                let png = resize_png_if_needed(&png, max_dim)?;
-                write_crosshair_png(&png, x, y, &path)
+                let frame = crate::capture::screenshot_window_image(wid)?;
+                cua_driver_core::image_utils::write_crosshair_png(frame, max_dim, x, y, &path)
             })
             .await?;
         }

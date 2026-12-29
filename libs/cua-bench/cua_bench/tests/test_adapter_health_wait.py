@@ -51,9 +51,30 @@ def test_times_out_with_the_last_status(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", _no_sleep)
     adapter = Web()
     adapter.health_timeout = 0.0
-    session, _ = session_with([503] * 5)
-    with pytest.raises(TimeoutError, match="not healthy"):
+    session, svc = session_with([503, 200])
+    with pytest.raises(TimeoutError, match="503"):
         asyncio.run(adapter._wait_healthy(adapter.endpoints(session)))
+    assert svc.calls == [("GET", "/healthz")]
+
+
+def test_final_sleep_does_not_trigger_a_poll_at_the_deadline(monkeypatch):
+    adapter = Web()
+    adapter.health_timeout = 2.5
+    session, svc = session_with([503, 502, 200])
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+
+    async def run():
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: sum(sleeps))
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        await adapter._wait_healthy(adapter.endpoints(session))
+
+    with pytest.raises(TimeoutError, match="502"):
+        asyncio.run(run())
+    assert sleeps == [2, 0.5]
+    assert svc.calls == [("GET", "/healthz")] * 2
 
 
 def test_no_server_or_no_sandbox_is_a_no_op():

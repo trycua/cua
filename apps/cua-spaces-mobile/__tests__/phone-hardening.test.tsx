@@ -123,6 +123,34 @@ describe("a message made to be slow", () => {
   });
 });
 
+describe("a message full of links that never close", () => {
+  it("is drawn in time that grows with its length, and draws as the text it is", () => {
+    const s = "[a](https://".repeat(20_000);
+    const t = performance.now();
+    const drawn = parseInline(s);
+    expect(performance.now() - t).toBeLessThan(500);
+    expect(drawn).toEqual([{ t: "text", v: s }]);
+  });
+
+  it("keeps drawing the links that do close", () => {
+    expect(parseInline("[a](https://x [b](https://y.test/1) [c](https://) [d](https://z.test/@sam)")).toEqual([
+      { t: "text", v: "[a](https://x " },
+      { t: "link", v: "b", href: "https://y.test/1" },
+      { t: "text", v: " [c](https://) " },
+      { t: "link", v: "d", href: "https://z.test/@sam" },
+    ]);
+  });
+});
+
+describe("a link whose scheme is in capitals", () => {
+  it("is drawn as a link, and the thread stays up", () => {
+    expect(parseInline("see [log](HTTPS://x.test/a)")).toEqual([
+      { t: "text", v: "see " },
+      { t: "link", v: "log", href: "HTTPS://x.test/a" },
+    ]);
+  });
+});
+
 describe("a task that did not start", () => {
   it("can be tried again or deleted from Home", async () => {
     const row = (state: OutboxRow["state"]): OutboxRow => ({

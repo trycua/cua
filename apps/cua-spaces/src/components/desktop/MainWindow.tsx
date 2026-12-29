@@ -187,7 +187,7 @@ export function MainWindow({
   const sync = useSpacesSync(bridge, dispatch, now);
   // Devices: read quietly while signed in; a device asking for approval
   // posts a notification and opens the approval sheet.
-  const devices = useDevices(devicesBridge, Boolean(sync.identity), now);
+  const devices = useDevices(devicesBridge, sync.identity || null, now);
   const [banner, setBanner] = useState<Banner>(null);
   // Stable, so Settings and first run keep one subscription to the auth events
   // (a new object each render would resubscribe and could miss one).

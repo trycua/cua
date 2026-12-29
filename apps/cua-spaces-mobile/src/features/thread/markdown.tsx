@@ -49,25 +49,46 @@ export function parseBlocks(src: string): Block[] {
   return out;
 }
 
-// A label holds no "[": from each one the search would otherwise run on to the end of the message, and one long message
-// of them would freeze the thread for everyone in the Space.
-const INLINE = /(\*\*[^*\n]+\*\*)|(`[^`\n]+`)|(\[[^[\]\n]+\]\(https:\/\/[^)\s]+\))|(@[a-z0-9._-]+)/gi;
+// A label holds no "[" and a link is matched here only up to its address: from each "[" the search would otherwise run on
+// to the end of the message, and one long message of them would freeze the thread for everyone in the Space.
+const INLINE = /(\*\*[^*\n]+\*\*)|(`[^`\n]+`)|\[([^[\]\n]+)\]\((https:\/\/)|(@[a-z0-9._-]+)/gi;
 
 export function parseInline(s: string): Inline[] {
   const out: Inline[] = [];
   let last = 0;
-  for (const m of s.matchAll(INLINE)) {
-    if (m.index! > last) out.push({ t: "text", v: s.slice(last, m.index) });
-    const tok = m[0];
-    if (m[1]) out.push({ t: "bold", v: tok.slice(2, -2) });
-    else if (m[2]) out.push({ t: "code", v: tok.slice(1, -1) });
-    else if (m[3]) {
-      const mm = /^\[([^\]]+)\]\((https:\/\/[^)\s]+)\)$/.exec(tok)!;
-      out.push({ t: "link", v: mm[1]!, href: mm[2]! });
-    } else out.push({ t: "mention", v: tok });
-    last = m.index! + tok.length;
+  const text = (to: number) => {
+    if (to > last) out.push({ t: "text", v: s.slice(last, to) });
+  };
+  const tokens = new RegExp(INLINE);
+  const stops = /[)\s]/g;
+  // Where the address being read ends. It holds for every link that starts before it, so no part is searched twice.
+  let stop = -1;
+  for (let m = tokens.exec(s); m; m = tokens.exec(s)) {
+    let end = tokens.lastIndex;
+    if (m[3] !== undefined) {
+      if (stop < end) {
+        stops.lastIndex = end;
+        stop = stops.exec(s)?.index ?? s.length;
+      }
+      if (stop === end || s[stop] !== ")") {
+        // Not a link: what its label holds is still read.
+        tokens.lastIndex = m.index + 1;
+        continue;
+      }
+      text(m.index);
+      out.push({ t: "link", v: m[3], href: s.slice(end - m[4]!.length, stop) });
+      end = stop + 1;
+      tokens.lastIndex = end;
+    } else {
+      text(m.index);
+      const tok = m[0];
+      if (m[1]) out.push({ t: "bold", v: tok.slice(2, -2) });
+      else if (m[2]) out.push({ t: "code", v: tok.slice(1, -1) });
+      else out.push({ t: "mention", v: tok });
+    }
+    last = end;
   }
-  if (last < s.length) out.push({ t: "text", v: s.slice(last) });
+  text(s.length);
   return out;
 }
 

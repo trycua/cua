@@ -17,6 +17,7 @@ import { useAgentDm } from "../agents-dm";
 import type { PairingCode } from "../contracts/devices";
 import { unavailableCore, type CoreClient } from "../core";
 import { BridgeProvider } from "../index";
+import { useLinks, useShareSettings, type ShareLink, type ShareSettings } from "../links";
 import type { ThreadEntry, ThreadPage } from "../ops/thread";
 import { usePairingCode } from "../pairing";
 import { createSettingsFeature } from "../settings-feature";
@@ -404,5 +405,102 @@ describe("an app's device sign-in", () => {
       await flush();
     });
     expect(result.current.device?.code).toBe("CODE-other");
+  });
+});
+
+describe("public shares", () => {
+  const open = { landing: "auto", defaultAllow: [], approveAgentShares: false, dailyCapMib: 0, usedToday: 0 } as unknown as ShareSettings;
+
+  it("two quick changes to the settings both stay", async () => {
+    let host_: ShareSettings = open;
+    const sets: { args: { settings: ShareSettings }; done: () => void }[] = [];
+    const adapter = host({
+      "shares.settings.get": async () => host_,
+      "shares.settings.set": (args: { settings: ShareSettings }) =>
+        new Promise((resolve) => {
+          const done = () => {
+            host_ = args.settings;
+            resolve(host_);
+          };
+          sets.push({ args, done });
+        }),
+    } as unknown as Override);
+    const { result } = renderHook(() => useShareSettings(), { wrapper: wrap(adapter) });
+    await act(flush);
+    expect(result.current.settings).toEqual(open);
+    // Who may connect is set, and where shares go is changed before the host answered.
+    await act(async () => {
+      void result.current.save({ defaultAllow: ["203.0.113.0/24"] });
+      void result.current.save({ landing: "only_my_cloud" });
+      await flush();
+    });
+    for (let i = 0; i < 2; i++)
+      await act(async () => {
+        sets[i]?.done();
+        await flush();
+      });
+    expect(host_).toMatchObject({ defaultAllow: ["203.0.113.0/24"], landing: "only_my_cloud" });
+    expect(result.current.settings).toEqual(host_);
+  });
+
+  it("a change that failed does not stop the next one", async () => {
+    let calls = 0;
+    const adapter = host({
+      "shares.settings.get": async () => open,
+      "shares.settings.set": async (args: { settings: ShareSettings }) => {
+        if (++calls === 1) throw new Error("not now");
+        return args.settings;
+      },
+    } as unknown as Override);
+    const { result } = renderHook(() => useShareSettings(), { wrapper: wrap(adapter) });
+    await act(flush);
+    await act(async () => {
+      await expect(result.current.save({ dailyCapMib: 1024 })).rejects.toThrow("not now");
+      await result.current.save({ approveAgentShares: true });
+    });
+    expect(result.current.settings).toEqual({ ...open, approveAgentShares: true });
+  });
+
+  it("settings read before a change do not show over it", async () => {
+    vi.useFakeTimers();
+    const late = deferred<ShareSettings>();
+    let gets = 0;
+    const adapter = host({
+      "shares.settings.get": () => (++gets === 1 ? Promise.resolve(open) : late.promise),
+      "shares.settings.set": async (args: { settings: ShareSettings }) => args.settings,
+    } as unknown as Override);
+    const { result } = renderHook(() => useShareSettings(), { wrapper: wrap(adapter) });
+    await act(flush);
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(gets).toBe(2);
+    await act(() => result.current.save({ approveAgentShares: true }));
+    await act(async () => {
+      late.resolve(open);
+      await flush();
+    });
+    expect(result.current.settings?.approveAgentShares).toBe(true);
+  });
+
+  it("a stopped link does not come back from a read asked for before it stopped", async () => {
+    vi.useFakeTimers();
+    const link = { id: "l1" } as unknown as ShareLink;
+    const late = deferred<{ links: ShareLink[] }>();
+    let lists = 0;
+    let live = [link];
+    const adapter = host({
+      "links.list": () => (++lists === 2 ? late.promise : Promise.resolve({ links: live })),
+      "links.stop": async () => void (live = []),
+    } as unknown as Override);
+    const { result } = renderHook(() => useLinks(), { wrapper: wrap(adapter) });
+    await act(flush);
+    expect(result.current.links).toEqual([link]);
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    await act(async () => {
+      void result.current.stopLink("l1");
+      await flush();
+      late.resolve({ links: [link] });
+      await flush();
+    });
+    expect(result.current.links).toEqual([]);
   });
 });

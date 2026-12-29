@@ -470,7 +470,8 @@ export function createLiveBackend(d: LiveDeps): Backend {
       const s = await spaceOf(spaceId);
       try {
         const members = agentMembersFromTool(await tool(s, "agent_members", threadMembersArgs({ spaceId }))).members;
-        for (const m of members) if (m.status === "working") await tool(s, "agent_interrupt", { name: m.name });
+        // Each on its own: one that just finished, or did not answer, must not leave the others at the desktop.
+        await Promise.allSettled(members.filter((m) => m.status === "working").map((m) => tool(s, "agent_interrupt", { name: m.name })));
       } catch {
         /* nothing to pause here */
       }
@@ -481,7 +482,9 @@ export function createLiveBackend(d: LiveDeps): Backend {
     async sleep() {
       throw new Error(capabilities.why.sleep);
     },
-    async share(spaceId, email, role) {
+    async share(spaceId, address, role) {
+      // The relay keeps addresses in lower case: another spelling would be a second entry, and the old role would stay.
+      const email = address.trim().toLowerCase();
       const s = await spaceOf(spaceId);
       const token = await d.token();
       const sess = await d.deviceSession();

@@ -212,6 +212,20 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
     expect(fake.seen.at(-1)!.tool).toMatchObject({ name: "agent_interrupt", args: { name: "claude" } });
   });
 
+  it("taking control interrupts every working agent, also when one of them cannot be interrupted", async () => {
+    const working = (name: string) => ({ name, harness: "claude-code", status: { state: "working", activity: "" }, sessions: 1 });
+    const { backend, fake } = setup({
+      tools: (name, args) => {
+        if (name === "agent_members") return { members: [working("claude"), working("codex"), working("cursor")] };
+        if (name === "agent_interrupt" && args.name === "claude") throw new Error("claude has no turn to interrupt");
+        return {};
+      },
+    });
+    await backend.takeControl("relay:space-aaaa1111", true);
+    const asked = fake.seen.filter((x) => x.tool?.name === "agent_interrupt").map((x) => x.tool!.args.name);
+    expect(asked).toEqual(["claude", "codex", "cursor"]);
+  });
+
   it("taking control still works in a Space that has no thread to pause", async () => {
     const { backend } = setup({ isError: (n) => n === "agent_members" });
     await backend.listSpaces();
@@ -402,5 +416,24 @@ describe("what the phone needs beyond the thread, against a fake relay and a fak
     fake.machines.splice(0, fake.machines.length, machines[0]!);
     await expect(backend.share(SPACE, "other@example.test", "editor")).rejects.toThrow("Could not read who this Space is shared with");
     expect(patches).toHaveLength(1);
+  });
+
+  it("changes what someone may do however their address is capitalized", async () => {
+    const space = { ...machines[1]!, allow: ["ada@example.test"], viewers: ["sam@example.test"] };
+    const patches: unknown[] = [];
+    const rest = (method: string, path: string, body: unknown) => {
+      if (method !== "PATCH" || !path.startsWith("/v1/machines/")) return undefined;
+      patches.push(body);
+      return { status: 200, body: {} };
+    };
+    const { backend, fake } = setup({ machines: [...machines], rest });
+    await backend.listSpaces();
+    fake.machines.splice(0, fake.machines.length, machines[0]!, space);
+    await backend.share(SPACE, "Sam@Example.test", "editor");
+    await backend.share(SPACE, "ADA@example.test", "viewer");
+    expect(patches).toEqual([
+      { allow: ["ada@example.test", "sam@example.test"], viewers: [] },
+      { allow: [], viewers: ["sam@example.test", "ada@example.test"] },
+    ]);
   });
 });

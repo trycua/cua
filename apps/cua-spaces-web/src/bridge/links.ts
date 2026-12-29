@@ -7,10 +7,11 @@
  * `unsupported`, and the page shows nothing.
  */
 
-import { useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { isUnsupported } from "./adapter";
 import { BridgeContext } from "./BridgeProvider";
 import type { LinkCreate, ShareLink, ShareSettings } from "./ops/links";
+import { Reads } from "./reads";
 
 export type { LinkAccess, LinkCreate, ShareLanding, ShareLink, ShareSettings } from "./ops/links";
 
@@ -40,25 +41,30 @@ export function useLinks(options: { load?: boolean } = {}): LinksHook {
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (!data) return;
-    try {
-      const r = await data.call("links.list", {});
-      setLinks(r.links);
-      setError(null);
-    } catch (e) {
-      if (isUnsupported(e)) setUnsupported(true);
-      else setError(message(e));
-    }
+  // Reads overlap (the timer, and one after each change): an answer from before a change never shows over a later one.
+  const reads = useMemo(() => {
+    const read = async () => {
+      if (!data) return;
+      try {
+        const r = await data.call("links.list", {});
+        setLinks(r.links);
+        setError(null);
+      } catch (e) {
+        if (isUnsupported(e)) setUnsupported(true);
+        else setError(message(e));
+      }
+    };
+    return new Reads<"links">(read);
   }, [data]);
+  const refresh = useCallback(() => reads.fresh("links"), [reads]);
 
   useEffect(() => {
     if (!load) return;
     void refresh();
     // Links end on their own (a TTL): look again now and then.
-    const t = setInterval(() => void refresh(), 30_000);
+    const t = setInterval(() => void reads.join("links"), 30_000);
     return () => clearInterval(t);
-  }, [load, refresh]);
+  }, [load, reads, refresh]);
 
   return {
     links,
@@ -112,16 +118,30 @@ export function useShareSettings(options: { load?: boolean } = {}): ShareSetting
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // The newest settings known, and the changes on their way: each save starts from what the one before it left, so two
+  // quick changes both stay (the second would else put back what the first changed, and open a share to anyone again).
+  const latest = useRef<ShareSettings | null>(null);
+  const saving = useRef<Promise<unknown>>(Promise.resolve());
+  /** Counts changes: a read asked for before one is from before it. */
+  const changes = useRef(0);
+  const show = useCallback((next: ShareSettings) => {
+    latest.current = next;
+    setSettings(next);
+  }, []);
+
   const refresh = useCallback(async () => {
     if (!data) return;
+    const asked = changes.current;
     try {
-      setSettings(await data.call("shares.settings.get", {}));
+      const next = await data.call("shares.settings.get", {});
+      if (asked !== changes.current) return;
+      show(next);
       setError(null);
     } catch (e) {
       if (isUnsupported(e)) setUnsupported(true);
       else setError(message(e));
     }
-  }, [data]);
+  }, [data, show]);
 
   useEffect(() => {
     if (!load) return;
@@ -135,13 +155,25 @@ export function useShareSettings(options: { load?: boolean } = {}): ShareSetting
     settings,
     unsupported,
     error,
-    async save(patch) {
-      if (!data || !settings) return;
-      setSettings(await data.call("shares.settings.set", { settings: { ...settings, ...patch } }));
+    save(patch) {
+      const run = async () => {
+        if (!data || !latest.current) return;
+        changes.current++;
+        try {
+          show(await data.call("shares.settings.set", { settings: { ...latest.current, ...patch } }));
+        } finally {
+          // Also a read asked for while this was on its way may be from before it.
+          changes.current++;
+        }
+      };
+      const mine = saving.current.then(run, run);
+      saving.current = mine.catch(() => undefined);
+      return mine;
     },
     async removeEdge() {
       if (!data) return [];
       const r = await data.call("shares.edge.remove", {});
+      changes.current++;
       await refresh();
       return r.ended;
     },

@@ -199,6 +199,8 @@ export function useThread(spaceId: string | null): ThreadState {
   /** Everything up to this seq is known (nothing missing in between). */
   const cursor = useRef(0);
   const synced = useRef(false);
+  /** Counts Try again on a thread that did not open: the reading loop starts over at once instead of waiting its turn. */
+  const [attempt, setAttempt] = useState(0);
   /** The Space the entries below are of: they change one draw after `spaceId` does. */
   const [shown, setShown] = useState(spaceId);
   /** The Space on screen now, for answers that come back after it changed. */
@@ -333,7 +335,7 @@ export function useThread(spaceId: string | null): ThreadState {
     return () => {
       alive = false;
     };
-  }, [backend, spaceId, foreground, merge, outbox]);
+  }, [backend, spaceId, foreground, merge, outbox, attempt]);
 
   const readMembers = useCallback(
     (id: string) => {
@@ -399,6 +401,12 @@ export function useThread(spaceId: string | null): ThreadState {
   const discard = useCallback((id: string) => outbox?.discard(id), [outbox]);
   const refresh = useCallback(async () => {
     if (!spaceId) return;
+    if (!synced.current) {
+      // Not opened yet: only the loop's first read opens it, and that may be half a minute from its next try.
+      setStatus((s) => (s === "error" ? "loading" : s));
+      setAttempt((n) => n + 1);
+      return;
+    }
     try {
       const p = await backend.readThread(spaceId, { after: cursor.current });
       if (here.current !== spaceId) return;

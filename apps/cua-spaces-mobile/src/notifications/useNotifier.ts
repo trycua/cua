@@ -26,7 +26,9 @@ export function useNotifier(): void {
   const { deviceId } = useApp();
   const needsYouOn = usePrefs((p) => p.notifyNeedsYou);
   const doneOn = usePrefs((p) => p.notifyDone);
-  const seen = useRef<Set<string> | null>(null);
+  const seen = useRef(new Set<string>());
+  /** The Spaces that waited on the reader when the first list came, until each was read once: what they hold is not news. */
+  const old = useRef<Set<string> | null>(null);
   const foreground = useForeground();
   /** The backend on screen now, null once this is gone: an alert is never posted for an account that left. */
   const current = useRef<Backend | null>(backend);
@@ -55,23 +57,28 @@ export function useNotifier(): void {
 
   useEffect(() => {
     if (!list || !needsYouOn) return;
+    const waiting = list.spaces.filter((x) => x.tone === "you").map((x) => x.id);
     // Only entries that appear after the app has the first list notify: opening the app is not news.
-    const first = seen.current === null;
-    seen.current ??= new Set();
+    old.current = new Set(old.current ? waiting.filter((id) => old.current!.has(id)) : waiting);
+    const quiet = new Set(old.current);
     (async () => {
       const needs = new Map<string, { seq: number; kind: "approval" | "question"; text: string }[]>();
-      for (const s of list.spaces.filter((x) => x.tone === "you")) {
-        const ms = await backend.members(s.id).catch(() => []);
+      for (const id of waiting) {
+        // Agents that could not be read are not agents that need nothing: the next list asks again.
+        const ms = await backend.members(id).catch(() => null);
+        if (!ms) continue;
         needs.set(
-          s.id,
+          id,
           ms.flatMap((m) => (m.needsYou ?? []).map((n) => ({ seq: n.seq, kind: n.kind, text: n.text }))),
         );
       }
       for (const n of needsYouIn(list, needs)) {
-        if (seen.current!.has(n.key)) continue;
-        seen.current!.add(n.key);
-        if (!first && (await permissionState()) === "granted" && current.current === backend) await postNeedsYou(n).catch(() => {});
+        if (seen.current.has(n.key)) continue;
+        seen.current.add(n.key);
+        if (quiet.has(n.payload.spaceId)) continue;
+        if ((await permissionState()) === "granted" && current.current === backend) await postNeedsYou(n).catch(() => {});
       }
+      for (const id of needs.keys()) old.current?.delete(id);
     })();
   }, [list, needsYouOn, backend]);
 

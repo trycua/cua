@@ -771,3 +771,77 @@ fn a_server_cannot_open_audio_decoders_without_end() {
     }
     assert_eq!(player.tracks.len(), 256);
 }
+
+/// Media ahead of the session is the server's to size: what is kept of it is
+/// bounded in bytes, not only in packets.
+#[tokio::test]
+async fn early_media_is_kept_within_a_byte_budget() {
+    const PACKET: usize = 4 * 1024 * 1024;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let hostile = axum::Router::new().fallback(|upgrade: WebSocketUpgrade| async {
+        upgrade
+            .protocols(["rcdp.v2"])
+            .on_upgrade(|mut socket| async move {
+                for _ in 0..40 {
+                    let packet = AxumMessage::Binary(vec![0; PACKET].into());
+                    let _ = socket.send(packet).await;
+                }
+                for message in greeting() {
+                    let text = AxumMessage::Text(encode_server_text(&message).into());
+                    let _ = socket.send(text).await;
+                }
+                std::future::pending::<()>().await;
+            })
+    });
+    tokio::spawn(async move { axum::serve(listener, hostile).await });
+    let (url, _) = start().await;
+    let mut link = V2Link::connect(&url, Some(TOKEN), None).await.unwrap();
+    // The media socket is the hostile server; the calls go to the usual one.
+    link.options.server = format!("http://{address}");
+    link.send(open_session("w1", 3)).await.unwrap();
+    let kept: usize = std::iter::from_fn(|| match link.early.pop()? {
+        Raw::Binary(packet) => Some(packet.len()),
+        _ => Some(0),
+    })
+    .sum();
+    assert!(kept >= PACKET, "early media is still kept");
+    assert!(kept <= 80 * 1024 * 1024, "{kept} bytes kept");
+}
+
+#[test]
+fn audio_ahead_of_its_config_is_kept_within_a_byte_budget() {
+    let output = Collect::default();
+    let mut player = AudioPlayer::new(Some(Box::new(output)));
+    let packet = encode_audio_packet(
+        &AudioPacketHeader {
+            discontinuity: false,
+            dtx: false,
+            track_id: 9,
+            sequence: 1,
+            pts_us: 1,
+            frame_samples: 960,
+            config_epoch: 1,
+        },
+        &vec![0; 1024 * 1024 / 2],
+    );
+    for _ in 0..100 {
+        player.packet(&packet);
+    }
+    // One fits in full, the rest do not.
+    assert_eq!(player.stats.dropped, 99);
+}
+
+/// The path names a resource on the server already connected to. One that
+/// reads as more of the host would send the ticket elsewhere.
+#[tokio::test]
+async fn a_media_path_cannot_name_another_host() {
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = format!("@{}/media", elsewhere.local_addr().unwrap());
+    let options = V2Options::parse("http://127.0.0.1:9").unwrap();
+    let connect = connect_ws(&options, &path, TICKET);
+    tokio::select! {
+        result = connect => assert!(result.is_err()),
+        _ = elsewhere.accept() => panic!("the ticket went to another host"),
+    }
+}

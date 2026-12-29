@@ -176,7 +176,11 @@ pub fn client_config_with_alpn(pin: [u8; 32], alpn: &[u8]) -> Result<quinn::Clie
     let mut transport = quinn::TransportConfig::default();
     transport
         .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
-        .keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+        .keep_alive_interval(Some(std::time::Duration::from_secs(5)))
+        // The client opens the one stream there is. What a server sent on
+        // streams of its own would be buffered, and never read.
+        .max_concurrent_bidi_streams(0_u8.into())
+        .max_concurrent_uni_streams(0_u8.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -531,6 +535,20 @@ mod tests {
         .unwrap();
         let (connection, send) = server.await.unwrap();
         (connection, send, client)
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_open_streams_to_the_client() {
+        let (connection, _send, _client) = attached().await;
+        let opened = async {
+            tokio::select! {
+                stream = connection.open_uni() => drop(stream.unwrap()),
+                stream = connection.open_bi() => drop(stream.unwrap()),
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(500), opened)
+            .await
+            .expect_err("the client would buffer what nobody reads");
     }
 
     #[tokio::test]

@@ -195,12 +195,21 @@ impl TeleportManifest {
     /// provider (Slack, Claude Code, ...) has no separate sign-in opt-in:
     /// its default-checked, sensitive item already *is* the session move,
     /// so that case falls through to the previous rule unchanged.
+    ///
+    /// Edge's items are Chrome's (its bundle is in Chrome's layout), so its
+    /// sign-in is looked up as Chrome's.
     pub fn login_only_selection(&self) -> Vec<TeleportItem> {
+        use cua_teleport::layout::chrome;
+        let provider = if chrome::is_edge(&self.app) {
+            chrome::ID
+        } else {
+            self.app.as_str()
+        };
         let sign_ins: Vec<TeleportItem> = self
             .items
             .iter()
             .filter(|i| {
-                cua_teleport::ux::SensitiveGroup::of_item(&self.app, &i.relative_path)
+                cua_teleport::ux::SensitiveGroup::of_item(provider, &i.relative_path)
                     == Some(cua_teleport::ux::SensitiveGroup::SignIns)
             })
             .cloned()
@@ -1377,6 +1386,39 @@ mod tests {
             .map(|i| i.relative_path)
             .collect();
         assert_eq!(login, vec!["firefox/cookies.sqlite"]);
+    }
+
+    /// Edge offers Chrome's items under its own id: its login-only selection
+    /// is its cookies too, not the bookmarks its manifest checks by default.
+    #[test]
+    fn login_only_selection_finds_edges_cookies() {
+        let item = |path: &str, sensitive: bool| TeleportItem {
+            relative_path: path.into(),
+            label: path.into(),
+            estimated_bytes: 1,
+            is_sensitive: sensitive,
+            is_checked_by_default: !sensitive,
+            count: None,
+            count_noun: None,
+        };
+        let m = TeleportManifest {
+            app: "edge".into(),
+            display_name: "Microsoft Edge".into(),
+            scope: TeleportScope::Full,
+            total_estimated_bytes: 3,
+            notes: vec![],
+            items: vec![
+                item("Default/Bookmarks", false),
+                item("Default/Cookies", true),
+                item("Default/Login Data", true),
+            ],
+        };
+        let login: Vec<String> = m
+            .login_only_selection()
+            .into_iter()
+            .map(|i| i.relative_path)
+            .collect();
+        assert_eq!(login, vec!["Default/Cookies"]);
     }
 
     #[test]

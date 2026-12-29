@@ -819,6 +819,54 @@ async fn a_message_to_a_busy_agent_queues_or_steers_and_a_retry_changes_nothing(
 
 // --------------------------------------------------------------- tasks
 
+/// The second task of an agent goes to the home its first one made. What the
+/// owner set for the agent there (who may use it, its sessions) stays; only
+/// the model asked for changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_in_an_agents_home_keeps_the_rights_its_owner_set() {
+    let fx = setup().await;
+    fx.spaces
+        .registry()
+        .update_meta(&fx.space, |m| {
+            m.labels.insert("cua.home".into(), "1".into());
+            m.labels
+                .insert("cua.home.agent".into(), "claude-code".into());
+        })
+        .unwrap();
+    let mine = json!({"task": "owner", "control": "owner", "approve": "owner"});
+    let add = json!({"space": fx.space, "name": "claude", "harness": "claude-code"});
+    let mut first = add.clone();
+    first["rights"] = mine.clone();
+    first["sessions"] = json!(3);
+    first["durable"] = json!(true);
+    call_as(&fx, &owner(), "agent_add", first).await.unwrap();
+    let started = call_as(
+        &fx,
+        &phone(),
+        "task_start",
+        json!({"client_id": "task-home-0001", "agent": "claude-code", "prompt": "fix the build",
+               "model": "claude-opus-5-6"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["state"], "ready", "{started}");
+    assert_eq!(started["created"], false, "{started}");
+    let claude = async || {
+        let all = call_as(&fx, &owner(), "agent_members", json!({"space": fx.space}))
+            .await
+            .unwrap();
+        all["members"][0].clone()
+    };
+    let now = claude().await;
+    assert_eq!(now["rights"], mine, "{now}");
+    let rec = fx.spaces.persistent().get("claude").unwrap();
+    assert_eq!((rec.sessions, rec.policy.durable), (3, true));
+    assert_eq!(rec.model.as_deref(), Some("claude-opus-5-6"));
+    // Adding it again without naming rights does not open it up either.
+    call_as(&fx, &owner(), "agent_add", add).await.unwrap();
+    assert_eq!(claude().await["rights"], mine);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_started_in_an_existing_space_adds_the_agent_and_posts_the_job_once() {
     let fx = setup().await;

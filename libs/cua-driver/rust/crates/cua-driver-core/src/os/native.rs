@@ -69,6 +69,15 @@ pub struct ImageLimits {
     pub desktop: u32,
 }
 
+/// A background window action without an element token, a focus click, or a
+/// persistent pointer hold, candidate for leaving the shared desktop lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowInput {
+    Click { window_id: u64 },
+    Key { window_id: u64, has_modifiers: bool },
+    Text { window_id: u64 },
+}
+
 /// What a launch goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchBy {

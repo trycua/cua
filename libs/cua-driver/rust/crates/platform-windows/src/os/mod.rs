@@ -146,6 +146,26 @@ impl Os for Native {
             tokio::time::sleep(cua_driver_core::os::FOCUS_CLICK_SETTLE).await;
         }
     }
+    fn independent_window_input(&self, input: cua_driver_core::os::WindowInput) -> bool {
+        use crate::input::delivery::{is_winui3_target_window, posted_input_reaches, Event};
+        use cua_driver_core::os::WindowInput::*;
+        let (window, event) = match input {
+            Click { window_id } => (window_id, Event::Click),
+            Key {
+                window_id,
+                has_modifiers: false,
+            } => (window_id, Event::Key),
+            Key {
+                has_modifiers: true,
+                ..
+            } => return false,
+            Text { window_id } => (window_id, Event::Text),
+        };
+        !crate::input::has_chromium_descendant(window)
+            && !crate::input::is_chromium_target_window(window)
+            && !is_winui3_target_window(window)
+            && posted_input_reaches(window, event)
+    }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
     const FRAME_ROUTE: ActionTransport = ActionTransport::WindowsSetWindowPos;
     type Window = observe::Window;

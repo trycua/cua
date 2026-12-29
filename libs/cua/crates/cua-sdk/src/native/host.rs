@@ -1141,7 +1141,7 @@ pub struct DevicesSnapshot {
 }
 
 /// `Devices.enroll`'s result.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceEnrollment {
     /// This device.
     pub device: RelayDevice,
@@ -1149,6 +1149,18 @@ pub struct DeviceEnrollment {
     pub enrolled: bool,
     /// The one-time code to approve from an enrolled device otherwise.
     pub code: Option<String>,
+}
+
+/// Hand-written so that the code never reaches a log or an error text:
+/// whoever has it can ask for this device to be approved.
+impl std::fmt::Debug for DeviceEnrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceEnrollment")
+            .field("device", &self.device)
+            .field("enrolled", &self.enrolled)
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// The session as `cua-host` account tokens.
@@ -1512,6 +1524,27 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_code_is_not_printed() {
+        let e = DeviceEnrollment {
+            device: RelayDevice {
+                id: "dev_1".into(),
+                name: "Laptop".into(),
+                state: "pending".into(),
+                platform: "macos".into(),
+                created_at: 0,
+                enrolled_until: None,
+                last_seen: None,
+                current: true,
+            },
+            enrolled: false,
+            code: Some("SECRET".into()),
+        };
+        let shown = format!("{e:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(shown.contains("dev_1"), "{shown}");
+    }
 
     /// A direct host the caller gives no address listens on the channel's
     /// spacesd port: Cua Spaces Local's is not Stable's 3211.

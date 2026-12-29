@@ -216,6 +216,35 @@ fn the_server_turning_linking_off_unlinks() {
 }
 
 #[test]
+fn an_unlinked_install_never_reports_as_the_old_person_again() {
+    let h = tempfile::tempdir().unwrap();
+    let (t, sink) = client(h.path(), NoticeMode::External);
+    t.acknowledge_notice();
+    t.offer_account(Some(ACCT));
+    send(&t);
+    let linked = install_id(h.path());
+    t.mark_account_checked();
+    // The server stopped offering linking: the merged id must go too.
+    assert_eq!(t.offer_account(None), LinkState::NotOffered);
+    assert!(
+        !t.account_check_due(Duration::from_secs(86_400)),
+        "the server just answered: not asked again at once"
+    );
+    send(&t);
+    let fresh = install_id(h.path());
+    assert_ne!(linked, fresh, "a new install id once unlinked");
+    assert_eq!(sink.events().last().unwrap()["distinct_id"], fresh.as_str());
+    // The next account is not merged with the first one through it.
+    assert_eq!(t.offer_account(Some(OTHER)), LinkState::Linked);
+    send(&t);
+    let ev = sink.events();
+    let ids = named(&ev, "$identify");
+    let last = ids.last().unwrap();
+    assert_eq!(last["distinct_id"], OTHER);
+    assert_eq!(last["properties"]["$anon_distinct_id"], fresh.as_str());
+}
+
+#[test]
 fn signing_out_starts_over_and_accounts_never_merge() {
     let h = tempfile::tempdir().unwrap();
     let (t, sink) = client(h.path(), NoticeMode::External);

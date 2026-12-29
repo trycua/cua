@@ -6,7 +6,7 @@
 
 use super::{blocking, posted, target::Target, Native};
 use crate::{
-    explorer_handoff::EXPLORER_WINDOW_CLASS,
+    explorer_handoff::{EXPLORER_ADDRESS_BAR, EXPLORER_WINDOW_CLASS},
     focus::{Front, Fronted, Purpose},
     input::{delivery, keyboard, NoActivateGuard},
     uia::{
@@ -36,9 +36,9 @@ pub(crate) struct Aim {
     target: Target,
     /// Where a click gives the field the focus, if UI Automation can't.
     at: Option<(i32, i32)>,
-    /// A foreground write set text through ValuePattern in a File Explorer
-    /// field without the focus: Explorer may load its own text once the focus
-    /// gets there. No other app is known to, so nothing waits on them.
+    /// A foreground write set text through ValuePattern in File Explorer's
+    /// address bar while it was without the focus: Explorer loads the current
+    /// path over it once the focus gets there. Nothing else waits.
     watched: bool,
 }
 
@@ -274,7 +274,8 @@ fn write(
     let reloads = foreground
         && combo::class_name(root_hwnd(HWND(target.hwnd as *mut _)).0 as isize)
             == EXPLORER_WINDOW_CLASS
-        && element.element_has_keyboard_focus() != Some(true);
+        && element.element_has_keyboard_focus() != Some(true)
+        && element.parent_automation_id().as_deref() == Some(EXPLORER_ADDRESS_BAR);
     let written = match text::set(element, target.hwnd, value, shield) {
         // Chromium echoes the write whether or not the page took it, so a
         // read-back proves nothing there.

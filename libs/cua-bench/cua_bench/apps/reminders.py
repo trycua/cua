@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional
 
+from . import _applescript
 from .registry import App, launch
 
 if TYPE_CHECKING:
@@ -54,17 +55,15 @@ tell application "Reminders"
             on error
                 set dueDate to ""
             end try
-            set end of reminderList to {name:reminderName, completed:isCompleted, list:listName, due_date:dueDate}
+            set end of reminderList to {reminderName, isCompleted, listName, dueDate}
         end repeat
     end repeat
     return reminderList
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
+        return await _applescript.fetch_records(
+            self.session, script, ("name", "completed", "list", "due_date")
         )
-        return _parse_reminder_output(result.get("stdout", ""))
 
     async def get_lists(self: "BoundApp") -> List[str]:
         """Get list of reminder list names.
@@ -81,11 +80,7 @@ tell application "Reminders"
     return listNames
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return _parse_list_output(result.get("stdout", ""))
+        return await _applescript.fetch(self.session, script) or []
 
     async def get_reminders_in_list(self: "BoundApp", *, list_name: str) -> List[dict]:
         """Get all reminders in a specific list.
@@ -96,11 +91,10 @@ end tell
         Returns:
             List of dicts with 'name', 'completed', 'due_date' keys.
         """
-        escaped_name = list_name.replace('"', '\\"')
         script = f"""
 tell application "Reminders"
     set reminderList to {{}}
-    set targetList to list "{escaped_name}"
+    set targetList to list {_applescript.text(list_name)}
     repeat with r in reminders of targetList
         set reminderName to name of r
         set isCompleted to completed of r
@@ -109,16 +103,14 @@ tell application "Reminders"
         on error
             set dueDate to ""
         end try
-        set end of reminderList to {{name:reminderName, completed:isCompleted, due_date:dueDate}}
+        set end of reminderList to {{reminderName, isCompleted, dueDate}}
     end repeat
     return reminderList
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
+        return await _applescript.fetch_records(
+            self.session, script, ("name", "completed", "due_date")
         )
-        return _parse_reminder_output(result.get("stdout", ""))
 
     async def get_completed_reminders(self: "BoundApp") -> List[dict]:
         """Get all completed reminders.
@@ -132,17 +124,13 @@ tell application "Reminders"
     repeat with l in lists
         set listName to name of l
         repeat with r in (reminders of l whose completed is true)
-            set end of reminderList to {name:name of r, list:listName}
+            set end of reminderList to {name of r, listName}
         end repeat
     end repeat
     return reminderList
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return _parse_reminder_output(result.get("stdout", ""))
+        return await _applescript.fetch_records(self.session, script, ("name", "list"))
 
     async def get_incomplete_reminders(self: "BoundApp") -> List[dict]:
         """Get all incomplete reminders.
@@ -162,17 +150,13 @@ tell application "Reminders"
             on error
                 set dueDate to ""
             end try
-            set end of reminderList to {name:reminderName, list:listName, due_date:dueDate}
+            set end of reminderList to {reminderName, listName, dueDate}
         end repeat
     end repeat
     return reminderList
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return _parse_reminder_output(result.get("stdout", ""))
+        return await _applescript.fetch_records(self.session, script, ("name", "list", "due_date"))
 
     async def create_reminder(
         self: "BoundApp",
@@ -191,31 +175,24 @@ end tell
         Returns:
             True if created successfully.
         """
-        escaped_name = name.replace('"', '\\"')
-        escaped_list = list_name.replace('"', '\\"')
 
         if due_date:
-            escaped_due = due_date.replace('"', '\\"')
             script = f"""
 tell application "Reminders"
-    tell list "{escaped_list}"
-        make new reminder with properties {{name:"{escaped_name}", due date:date "{escaped_due}"}}
+    tell list {_applescript.text(list_name)}
+        make new reminder with properties {{name:{_applescript.text(name)}, due date:date {_applescript.text(due_date)}}}
     end tell
 end tell
 """
         else:
             script = f"""
 tell application "Reminders"
-    tell list "{escaped_list}"
-        make new reminder with properties {{name:"{escaped_name}"}}
+    tell list {_applescript.text(list_name)}
+        make new reminder with properties {{name:{_applescript.text(name)}}}
     end tell
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return result.get("return_code", 1) == 0
+        return await _applescript.succeeds(self.session, script)
 
     async def complete_reminder(
         self: "BoundApp", *, name: str, list_name: str = "Reminders"
@@ -229,91 +206,11 @@ end tell
         Returns:
             True if completed successfully.
         """
-        escaped_name = name.replace('"', '\\"')
-        escaped_list = list_name.replace('"', '\\"')
         script = f"""
 tell application "Reminders"
-    tell list "{escaped_list}"
-        set completed of (first reminder whose name is "{escaped_name}") to true
+    tell list {_applescript.text(list_name)}
+        set completed of (first reminder whose name is {_applescript.text(name)}) to true
     end tell
 end tell
 """
-        result = await self.session.run_command(
-            f"osascript -e '{script}'",
-            check=False,
-        )
-        return result.get("return_code", 1) == 0
-
-
-def _parse_list_output(output: str) -> List[str]:
-    """Parse AppleScript list output."""
-    if not output.strip():
-        return []
-    items = [item.strip() for item in output.strip().split(",")]
-    return [item for item in items if item]
-
-
-def _parse_reminder_output(output: str) -> List[dict]:
-    """Parse AppleScript reminder records output."""
-    if not output.strip():
-        return []
-
-    records = []
-    output = output.strip()
-
-    # Handle list of records: {{...}, {...}}
-    if output.startswith("{{"):
-        output = output[1:-1]
-        parts = output.split("}, {")
-        for i, part in enumerate(parts):
-            if i == 0:
-                part = part[1:]
-            if i == len(parts) - 1:
-                part = part[:-1]
-            record = _parse_single_record(part)
-            if record:
-                records.append(record)
-    elif output.startswith("{"):
-        record = _parse_single_record(output[1:-1])
-        if record:
-            records.append(record)
-
-    return records
-
-
-def _parse_single_record(record_str: str) -> Optional[dict]:
-    """Parse a single AppleScript record string."""
-    if not record_str:
-        return None
-
-    result = {}
-    parts = []
-    current = ""
-    in_quotes = False
-
-    for char in record_str:
-        if char == '"' and (not current or current[-1] != "\\"):
-            in_quotes = not in_quotes
-        elif char == "," and not in_quotes:
-            parts.append(current.strip())
-            current = ""
-            continue
-        current += char
-
-    if current.strip():
-        parts.append(current.strip())
-
-    for part in parts:
-        if ":" in part:
-            key, value = part.split(":", 1)
-            key = key.strip()
-            value = value.strip()
-            # Handle boolean values
-            if value == "true":
-                result[key] = True
-            elif value == "false":
-                result[key] = False
-            else:
-                result[key] = value.strip('"')
-
-    return result if result else None
+        return await _applescript.succeeds(self.session, script)

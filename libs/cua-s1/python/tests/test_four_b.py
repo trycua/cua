@@ -216,8 +216,10 @@ def test_resolve_adapter_path_picks_modality_subdir_when_present(tmp_path):
     root = tmp_path / "cua-s1-4b-0.1"
     (root / "text").mkdir(parents=True)
     (root / "text" / "adapter_config.json").write_text("{}")
+    (root / "text" / "adapter_model.safetensors").write_bytes(b"")
     (root / "multimodal").mkdir(parents=True)
     (root / "multimodal" / "adapter_config.json").write_text("{}")
+    (root / "multimodal" / "adapter_model.safetensors").write_bytes(b"")
 
     text_model = FourBModel(lora_adapter_path=root, modality="text")
     mm_model = FourBModel(lora_adapter_path=root, modality="multimodal")
@@ -230,10 +232,23 @@ def test_resolve_adapter_path_falls_back_to_root_without_subdirs(tmp_path):
     root = tmp_path / "semif_lora_multimodal"
     root.mkdir()
     (root / "adapter_config.json").write_text("{}")
+    (root / "adapter_model.safetensors").write_bytes(b"")
 
     model = FourBModel(lora_adapter_path=root, modality="multimodal")
 
     assert model._resolve_adapter_path() == root
+
+
+@pytest.mark.parametrize("files", [None, ["adapter_config.json", "adapter_model.bin"]])
+def test_resolve_adapter_path_requires_local_safetensors(tmp_path, files):
+    # PEFT would fetch a missing path from the Hub, and unpickle a `.bin`.
+    root = tmp_path / "adapter"
+    for name in files or []:
+        root.mkdir(exist_ok=True)
+        (root / name).write_text("{}")
+
+    with pytest.raises(FileNotFoundError, match="LoRA adapter"):
+        FourBModel(lora_adapter_path=root, modality="text")._resolve_adapter_path()
 
 
 def test_letter_token_ids_rejects_multi_token_letters():

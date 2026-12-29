@@ -1,8 +1,8 @@
 """Grader errors, lost requests and history bounds, on the server and the client."""
 
 import asyncio
-import importlib
-import logging
+import subprocess
+import sys
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -63,8 +63,12 @@ class TestServerGrader:
             (0.0, 0.0),
             (1, 1.0),
             (True, 1.0),
-            ([0.5, 1], 0.5),
+            # The same rule as `cb run`, so training and benchmark scores agree.
+            ([0.5, 1], 0.75),
+            ([1.0, 0.0], 0.5),
             ({"reward": 0}, 0.0),
+            ({"reward": 0, "score": 1}, 0.0),
+            ({"score": 1}, 1.0),
             (np.float32(0.5), 0.5),
         ],
     )
@@ -76,7 +80,18 @@ class TestServerGrader:
 
     @pytest.mark.parametrize(
         "result",
-        [RuntimeError("boom"), None, [], {}, {"score": 1}, "1.0", [None], float("nan"), 10**400],
+        [
+            RuntimeError("boom"),
+            None,
+            [],
+            {},
+            {"score": "1"},
+            "1.0",
+            [None],
+            float("nan"),
+            [1.0, float("nan")],
+            10**400,
+        ],
     )
     def test_grader_error_is_not_a_zero_reward(self, grade, result):
         answer = grade(result)
@@ -358,10 +373,17 @@ class TestHistory:
             worker(max_hist=0)
 
 
-def test_import_prints_and_configures_nothing(capsys):
-    root_level = logging.getLogger().level
-    importlib.reload(worker_client)
-    assert worker_client.logger.level == logging.NOTSET
-    assert logging.getLogger().level == root_level
-    assert not hasattr(worker_client, "DEBUG")
-    assert capsys.readouterr() == ("", "")
+def test_import_prints_and_configures_nothing():
+    """In a fresh interpreter: reloading the module here would break later tests."""
+    code = """
+import logging
+level = logging.getLogger().level
+from cua_bench_rl.workers import worker_client
+assert worker_client.logger.level == logging.NOTSET
+assert logging.getLogger().level == level
+assert not hasattr(worker_client, "DEBUG")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")

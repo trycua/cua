@@ -195,6 +195,27 @@ def test_resolve_screenshot_uses_the_dataset_root_without_rewriting_the_task(tmp
     assert dataset_hash([t]) == before
 
 
+def test_resolve_screenshot_prefers_the_dataset_over_the_working_directory(tmp_path, monkeypatch):
+    """Task ids repeat across datasets, so a same-named image in the working
+    directory can belong to another task."""
+    from cua_bench_s1.task import resolve_screenshot
+
+    dataset, cwd = tmp_path / "dataset", tmp_path / "cwd"
+    for folder in (dataset, cwd):
+        folder.mkdir()
+        (folder / "a.png").write_bytes(b"png")
+    monkeypatch.chdir(cwd)
+    t = _make_task("t1")
+    t.screenshot = "a.png"
+    assert resolve_screenshot(t, dataset) == dataset / "a.png"
+
+    # Some converters store `out_dir / name`, relative to where they ran.
+    (cwd / "out").mkdir()
+    (cwd / "out" / "b.png").write_bytes(b"png")
+    t.screenshot = "out/b.png"
+    assert resolve_screenshot(t, cwd / "out").samefile(cwd / "out" / "b.png")
+
+
 def test_stable_digest_is_identical_in_a_fresh_interpreter():
     """`stable_digest` must not depend on PYTHONHASHSEED, which is what the
     built-in `hash()` does for strings. Anything seeding a generator or

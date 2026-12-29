@@ -1,6 +1,7 @@
 """What the replay buffer keeps: no failed episodes, one copy per screenshot, bounded bytes."""
 
 import multiprocessing as mp
+import queue
 import sys
 import threading
 from types import ModuleType
@@ -247,3 +248,23 @@ def test_image_prompts_keep_all_three_position_axes(monkeypatch):
     loader._max_prompt_length = 4
     (row,) = loader._preprocess_batch([(0, {"obs": "look"}, {})], False, use_prev_obs=False)
     assert torch.equal(row["position_ids"], axes)
+
+
+def test_closing_after_an_episode_does_not_start_another():
+    """A new episode here is a sandbox that nothing would ever step or release."""
+    actions, results, envs = queue.Queue(), queue.Queue(), []
+
+    def make_env(config):
+        envs.append(ScriptedEnv(config))
+        return envs[-1]
+
+    actions.put((0, "win", None))
+    actions.put((None, None, None))  # what close() sends
+    worker = threading.Thread(
+        target=env_worker_process, args=({}, actions, results, 0, make_env), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert envs[0].episodes == 1

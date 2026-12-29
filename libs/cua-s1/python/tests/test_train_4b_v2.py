@@ -177,6 +177,20 @@ def test_plan_example_multimodal_needs_the_screenshot_on_disk(tmp_path):
     assert "input_ids" not in plan  # built lazily, per step
 
 
+def test_plan_example_finds_a_screenshot_stored_with_its_output_directory(tmp_path, monkeypatch):
+    """Some converters store `out_dir / name`, relative to where they ran."""
+    monkeypatch.chdir(tmp_path)
+    root = Path("data")
+    root.mkdir()
+    (root / "shot.png").write_bytes(b"")
+    task = _task(modality_available=["multimodal"], screenshot="data/shot.png", ax_tree=None)
+
+    plan = plan_example(task, _FakeTokenizer(), modality="multimodal", data_root=root)
+
+    assert plan is not None
+    assert plan["image_path"].samefile(root / "shot.png")
+
+
 def test_per_element_readout_matches_eval_scoring_on_the_same_logits():
     """The loss and the readout are scoped per element because that is what
     `eval.scoring` thresholds. Feeding one fixed logit row through both must

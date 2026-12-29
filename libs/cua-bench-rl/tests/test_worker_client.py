@@ -380,6 +380,27 @@ class TestCBEnvWorkerClientActions:
 
         assert isinstance(action_obj, ClickAction)
 
+    def test_check_and_fix_action_scroll_keeps_the_point(self):
+        """The model's scroll point is scaled to pixels like a click's."""
+        from cua_bench.types import ScrollAction
+
+        client = CBEnvWorkerClient(
+            {
+                "server_url": "http://localhost:8001",
+                "task_configs": [{"env_path": "./task"}],
+                "max_step": 50,
+                "max_hist": 10,
+                "timeout": 300,
+                "img_w": 1920,
+                "img_h": 1080,
+            }
+        )
+
+        action_str, action = client.check_and_fix_action("scroll(250,500,down)")
+
+        assert action_str == "scroll(250,500,down)"
+        assert action == ScrollAction(direction="down", amount=100, x=480, y=540)
+
     def test_check_and_fix_action_finish(self):
         """Test finish action processing."""
         task_configs = [{"env_path": "./task", "task_index": 0, "split": "train"}]

@@ -132,6 +132,14 @@ class TestDeserializeAction:
         action = deserialize_action(action_dict)
         assert action.direction == "up"  # Default
         assert action.amount == 100  # Default
+        assert (action.x, action.y) == (None, None)  # The center of the screen
+
+    def test_scroll_action_keeps_its_point(self):
+        """A scroll must reach the environment at the point the client chose."""
+        action = ScrollAction(direction="down", amount=50, x=0, y=300)
+        assert deserialize_action(serialize_action(action)) == action
+        centered = ScrollAction(direction="down", amount=50)
+        assert deserialize_action(serialize_action(centered)) == centered
 
     def test_type_action(self):
         """Test deserializing TypeAction."""

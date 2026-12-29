@@ -9,7 +9,7 @@ use crate::capture::DisplayCoverage;
 use crate::desktop::{Compositor, Desktop};
 #[cfg(target_os = "linux")]
 use cua_driver_core::{
-    image_utils::CapturedImage,
+    image_utils::RgbaFrame,
     os::{Pointer, RawCapture},
 };
 
@@ -302,7 +302,7 @@ fn cursor_readout_route(desktop: Desktop) -> CursorReadoutRoute {
 
 #[cfg(target_os = "linux")]
 impl Desktop {
-    pub(crate) fn capture_display(self) -> anyhow::Result<(CapturedImage, DisplayCoverage)> {
+    pub(crate) fn capture_display(self) -> anyhow::Result<(RgbaFrame, DisplayCoverage)> {
         first_route(
             "display capture",
             display_routes(self),
@@ -310,11 +310,7 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn capture_window(
-        self,
-        xid: u64,
-        pid: Option<u32>,
-    ) -> anyhow::Result<CapturedImage> {
+    pub(crate) fn capture_window(self, xid: u64, pid: Option<u32>) -> anyhow::Result<RgbaFrame> {
         self.capture_window_image_with_overlay_report(xid, pid)
             .map(|(capture, _)| capture.image)
     }

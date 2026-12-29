@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{VideoBackend, VideoMetadata};
-use crate::image_utils::{CapturedImage, RgbaFrame};
+use crate::image_utils::RgbaFrame;
 use crate::process::ManagedChild;
 
 /// A recorder that rejects its arguments or lacks a codec exits within this.
@@ -126,7 +126,7 @@ impl Recorder {
 pub fn record(
     output_path: &Path,
     fps: u32,
-    source: impl FnMut() -> anyhow::Result<CapturedImage> + Send + 'static,
+    source: impl FnMut() -> anyhow::Result<RgbaFrame> + Send + 'static,
 ) -> anyhow::Result<Box<dyn VideoBackend>> {
     Ok(Box::new(Recording::start(output_path, fps, source)?))
 }
@@ -144,7 +144,7 @@ impl Recording {
     fn start(
         output_path: &Path,
         fps: u32,
-        mut source: impl FnMut() -> anyhow::Result<CapturedImage> + Send + 'static,
+        mut source: impl FnMut() -> anyhow::Result<RgbaFrame> + Send + 'static,
     ) -> anyhow::Result<Self> {
         let ffmpeg = find_ffmpeg().ok_or_else(|| {
             anyhow::anyhow!(
@@ -153,7 +153,8 @@ impl Recording {
                  apt install ffmpeg (Linux)."
             )
         })?;
-        let first = source()?.into_rgba()?;
+        let first = source()?;
+        first.dimensions()?;
         let mut command = Command::new(ffmpeg);
         command
             .args(["-y", "-hide_banner", "-loglevel", "error"])
@@ -212,7 +213,7 @@ fn pace(
     mut stdin: ChildStdin,
     first: RgbaFrame,
     fps: u32,
-    mut source: impl FnMut() -> anyhow::Result<CapturedImage>,
+    mut source: impl FnMut() -> anyhow::Result<RgbaFrame>,
     stopped: Receiver<()>,
 ) -> anyhow::Result<Duration> {
     let (width, height) = (first.width, first.height);
@@ -231,7 +232,10 @@ fn pace(
         if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
             break;
         }
-        match source().and_then(CapturedImage::into_rgba) {
+        match source().and_then(|frame| {
+            frame.dimensions()?;
+            Ok(frame)
+        }) {
             Ok(frame) => {
                 pixels = on_canvas(frame, width, height);
                 failure = None;
@@ -449,7 +453,7 @@ mod tests {
             let counter = captured.clone();
             let video = record(&path, 10, move || {
                 let shade = counter.fetch_add(1, Ordering::SeqCst) as u8;
-                Ok(CapturedImage::Rgba(frame(1920, 1200, shade)))
+                Ok(frame(1920, 1200, shade))
             })
             .unwrap();
             std::thread::sleep(Duration::from_millis(1500));
@@ -478,7 +482,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(200));
                 let shade = counter.fetch_add(1, Ordering::SeqCst) as u8;
                 // Odd, so the encoder has to pad it.
-                Ok(CapturedImage::Rgba(frame(151, 95, shade)))
+                Ok(frame(151, 95, shade))
             })
             .unwrap();
             std::thread::sleep(Duration::from_millis(500));
@@ -510,7 +514,7 @@ mod tests {
                 let video = record(&path, 10, move || {
                     turn += 1;
                     anyhow::ensure!(!failing.contains(&turn), "screen is gone");
-                    Ok(CapturedImage::Rgba(frame(64, 48, turn as u8)))
+                    Ok(frame(64, 48, turn as u8))
                 })
                 .unwrap();
                 let error = video.stop().err().map(|error| error.to_string());
@@ -528,9 +532,7 @@ mod tests {
             let Some((_directory, path)) = output() else {
                 return;
             };
-            let recording =
-                Recording::start(&path, 30, || Ok(CapturedImage::Rgba(frame(640, 480, 0))))
-                    .unwrap();
+            let recording = Recording::start(&path, 30, || Ok(frame(640, 480, 0))).unwrap();
             let encoder = recording.recorder.id();
             // SAFETY: plain libc calls on this test's own child.
             assert_eq!(unsafe { libc::kill(encoder as i32, libc::SIGSTOP) }, 0);

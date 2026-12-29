@@ -3,7 +3,7 @@
 
 //! Coordinates of a delivered image in its full action frame.
 use crate::{
-    image_utils::{CapturedImage, RgbaFrame},
+    image_utils::RgbaFrame,
     os::{Refusal, RefusalCode},
 };
 use serde::{Deserialize, Serialize};
@@ -100,11 +100,10 @@ pub(crate) struct Crop {
 impl Crop {
     pub fn apply(
         self,
-        image: CapturedImage,
+        frame: RgbaFrame,
         native: (u32, u32),
-    ) -> Result<(CapturedImage, Region), Refusal> {
-        let frame = image.into_rgba()?;
-        let extent = Region::full((frame.width, frame.height));
+    ) -> Result<(RgbaFrame, Region), Refusal> {
+        let extent = Region::full(frame.dimensions()?);
         let raw = match self.native {
             None => self.region.check((extent.width, extent.height))?,
             Some(expected) if expected == native => {
@@ -140,11 +139,11 @@ impl Crop {
             (extent.width, extent.height),
         )?;
         Ok((
-            CapturedImage::Rgba(RgbaFrame {
+            RgbaFrame {
                 width,
                 height,
                 rgba,
-            }),
+            },
             area,
         ))
     }
@@ -172,11 +171,11 @@ fn nested_zoom_keeps_the_last_pixel_on_fractional_scales() {
 
 #[test]
 fn native_pixels_are_selected_before_resize_and_mapped_to_logical_points() {
-    let data = CapturedImage::Rgba(RgbaFrame {
+    let data = RgbaFrame {
         width: 8,
         height: 4,
         rgba: (0..128).collect(),
-    });
+    };
     let crop = Crop {
         region: Region {
             x: 2.,
@@ -186,8 +185,7 @@ fn native_pixels_are_selected_before_resize_and_mapped_to_logical_points() {
         },
         native: None,
     };
-    let (image, area) = crop.apply(data, (4, 2)).unwrap();
-    let pixels = image.into_rgba().unwrap();
+    let (pixels, area) = crop.apply(data, (4, 2)).unwrap();
     assert_eq!(pixels.rgba, (40..52).chain(72..84).collect::<Vec<_>>());
     assert_eq!(
         area,

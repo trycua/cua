@@ -20,7 +20,6 @@ mod sck;
 mod shared_display;
 mod tool;
 
-pub use cua_driver_core::image_utils::CapturedImage;
 pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;
 #[cfg(test)]
@@ -322,11 +321,8 @@ fn no_image(detail: String) -> Refusal {
     Refusal::new(RefusalCode::CaptureUnavailable, detail)
 }
 
-fn has_verified_pixels(image: &CapturedImage) -> bool {
-    match image {
-        CapturedImage::Rgba(frame) => !frame.rgba.is_empty() && !pixels::is_transparent(frame),
-        CapturedImage::Png(bytes) => !bytes.is_empty(),
-    }
+fn has_verified_pixels(image: &RgbaFrame) -> bool {
+    !image.is_empty() && !pixels::is_transparent(image)
 }
 
 /// Capture `seen` and return the post-capture [`WindowDescription`] confirmed
@@ -422,7 +418,7 @@ fn capture_window(
         }
     }
     let id = seen.window_id;
-    let unplaced = |image: CapturedImage| {
+    let unplaced = |image: RgbaFrame| {
         let native = image.dimensions().map_err(Miss::error)?;
         Ok((RawCapture { image, native }, None))
     };
@@ -578,7 +574,7 @@ fn finalize_capture(
 impl From<sck::Shot> for RawCapture {
     fn from(shot: sck::Shot) -> Self {
         Self {
-            image: CapturedImage::Rgba(shot.frame),
+            image: shot.frame,
             native: shot.native,
         }
     }
@@ -587,7 +583,7 @@ impl From<sck::Shot> for RawCapture {
 /// What WindowServer keeps of a window. The backing store of one that hangs
 /// over a display edge can be cut off there: with a size to `expect`, other
 /// backends are still to come, and a wrong image is refused.
-fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<CapturedImage> {
+fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<RgbaFrame> {
     let image = crate::input::skylight::hw_capture_window(window)
         .ok_or_else(|| anyhow::anyhow!("SLSHWCaptureWindowList returned no image"))?;
     if let Some(size) = expect {
@@ -596,17 +592,17 @@ fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<Capt
             anyhow::anyhow!("SLSHWCaptureWindowList returned a cut-off image: {wrong}")
         })?;
     }
-    pixels::of_window_server(&image).map(CapturedImage::Rgba)
+    pixels::of_window_server(&image)
 }
 
 /// Capture a window as it is now, at its own size.
-pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> {
+pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<RgbaFrame> {
     let seen = windows::describe_window(window_id)
         .ok_or_else(|| anyhow::anyhow!("WindowServer lists no window {window_id}"))?;
     native_image(&seen).map_err(Into::into)
 }
 
-pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, Refusal> {
+pub(crate) fn native_image(seen: &WindowDescription) -> Result<RgbaFrame, Refusal> {
     match native_image_within(seen, None) {
         Bounded::Ready(result) => result,
         Bounded::TimedOut => unreachable!("unbounded capture cannot time out"),
@@ -616,7 +612,7 @@ pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, Re
 pub(crate) fn native_image_within(
     seen: &WindowDescription,
     deadline: Option<Instant>,
-) -> Bounded<Result<CapturedImage, Refusal>> {
+) -> Bounded<Result<RgbaFrame, Refusal>> {
     let now = Instant::now();
     if deadline.is_some_and(|d| now >= d) {
         return Bounded::TimedOut;
@@ -732,20 +728,23 @@ fn display_native(leave_out: Option<u32>, cap: u32) -> anyhow::Result<RawCapture
     .map_err(|miss| anyhow::anyhow!(miss.detail))
 }
 
-/// The main display with every window on it. `screencapture` cannot scale.
-fn display_whole(cap: u32) -> anyhow::Result<RawCapture> {
-    if tool::disabled() {
-        return display_native(None, cap);
-    }
+/// The tool cannot scale or exclude windows. Use it only after a native miss.
+fn display_tool() -> anyhow::Result<RawCapture> {
     let image = tool::capture(None, Instant::now() + DISPLAY_TIMEOUT)
         .map_err(|miss| anyhow::anyhow!(miss.detail))?;
-    let native = image.dimensions()?;
-    Ok(RawCapture { image, native })
+    RawCapture::whole(image)
 }
 
-pub(crate) fn screenshot_display_image() -> anyhow::Result<CapturedImage> {
+pub(crate) fn screenshot_display_image() -> anyhow::Result<RgbaFrame> {
     refuse_without_direct_capture_consent()?;
-    Ok(display_whole(0)?.image)
+    match display_native(None, 0) {
+        Err(error) if !tool::disabled() => {
+            tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
+            display_tool()
+        }
+        result => result,
+    }
+    .map(|capture| capture.image)
 }
 
 /// Name reported in `agent_overlay_capture.method` for the macOS mechanism.
@@ -791,7 +790,11 @@ pub(crate) fn display_without_overlay(
             Err(error) => error,
         };
         tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-        let image = display_whole(cap)?;
+        let image = if tool::disabled() {
+            display_native(None, cap)?
+        } else {
+            display_tool()?
+        };
         let residual = match overlay {
             None => ResidualCheck::Clean,
             Some(_) => ResidualCheck::Residual {

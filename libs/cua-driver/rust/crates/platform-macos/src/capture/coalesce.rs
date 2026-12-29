@@ -8,7 +8,7 @@
 //! (`0` = native) with matching preflight identity attach to the active
 //! ScreenCaptureKit worker instead of queuing a duplicate capture. Followers
 //! that join a higher-resolution flight downscale the shared frame on their own
-//! thread via [`CapturedImage::downscaled_to`] while preserving `native_size`.
+//! thread via [`RgbaFrame::downscaled_to`] while preserving `native_size`.
 //!
 //! Lock order is strictly `state -> gate` everywhere:
 //! - `WindowCaptureCoordinator::start_or_join_with_ticket` locks `state` before
@@ -19,7 +19,7 @@
 //!   `state`.
 //! - `WINDOW_NATIVE_SIZES` is never nested with `state` or `gate`.
 
-use super::{sck, CapturedImage, Miss, SCREENCAPTUREKIT};
+use super::{sck, Miss, RgbaFrame, SCREENCAPTUREKIT};
 use crate::windows::WindowDescription;
 use cua_driver_core::{
     os::AttemptOutcome,
@@ -215,7 +215,7 @@ fn record_window_native_size(
 
 #[derive(Clone, Debug)]
 pub(super) struct CapturedWindow {
-    pub(super) image: CapturedImage,
+    pub(super) image: RgbaFrame,
     pub(super) native_size: (u32, u32),
     pub(super) verified_window: WindowDescription,
 }
@@ -702,7 +702,7 @@ impl WindowCaptureCoordinator<CapturedWindow> {
                         Instant::now(),
                     );
                     Ok(CapturedWindow {
-                        image: CapturedImage::Rgba(shot.frame),
+                        image: shot.frame,
                         native_size,
                         verified_window,
                     })

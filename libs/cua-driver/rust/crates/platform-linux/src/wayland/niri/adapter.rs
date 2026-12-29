@@ -13,7 +13,7 @@ use crate::wayland::gate::{AimedPoint, InputGate, PointerTarget};
 use crate::wayland::keyboard_route::{Keyboard, KeyboardVia};
 use crate::wayland::text_keys::{chord_keysym, key_to_keysym, partition_modifiers};
 use crate::wayland::windows::{apply_pid_filter, window_info};
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 
 pub(in crate::wayland) struct Adapter;
 
@@ -107,16 +107,12 @@ impl WaylandCompositor for Adapter {
         Some(keyboard_focus().ok()? == Some(id))
     }
 
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
-        here(|| window_capture(id, pid).map(CapturedImage::Rgba))
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
+        here(|| window_capture(id, pid))
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
-        here(|| {
-            Ok(CapturedImage::Rgba(rgba_frame(
-                display_capture(None)?.pixels,
-            )))
-        })
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
+        here(|| Ok(rgba_frame(display_capture(None)?.pixels)))
     }
 
     fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {

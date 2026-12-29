@@ -3,13 +3,13 @@
 
 //! Window screenshot on Linux.
 //!
-//! Strategy (in order of preference) for per-window X11 capture:
+//! Strategy for X11 window and desktop capture:
 //! 1. Persistent MIT-SHM (`shm_get_image`) via x11rb — warm path, no subprocess
 //! 2. Persistent plain `XGetImage` via x11rb — still in-process
 //! 3. `import -window <xid> png:-` (ImageMagick compatibility fallback)
 //!
-//! Main-display capture keeps its own dispatch (Wayland cascade → ImageMagick →
-//! root `XGetImage`). Wayland-native per-window paths are not routed into XShm.
+//! Rootless Xwayland refuses root reads with BadMatch. Compose the mapped
+//! X11 windows in that case and report the missing Wayland coverage.
 //!
 //! x11rb MIT-SHM API (pinned 0.13.2):
 //! - https://docs.rs/x11rb/0.13.2/x11rb/protocol/shm/trait.ConnectionExt.html
@@ -21,9 +21,9 @@
 //! map FD; `shm_get_image(..., seg, 0).reply()` writes into mapped memory;
 //! `shm_detach(seg)` on replacement/drop.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 use cursor_overlay::capture_exclusion::ResidualCheck;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
@@ -53,7 +53,7 @@ pub fn screenshot_window_bytes(xid: u64) -> Result<Vec<u8>> {
 /// can contaminate a window-only capture. Falls back to hiding our own X11
 /// overlay via [`crate::overlay_capture::OverlayExcluder`] around on-screen
 /// window capture when the window is not redirected.
-pub(crate) fn screenshot_window_image(xid: u64) -> Result<CapturedImage> {
+pub(crate) fn screenshot_window_image(xid: u64) -> Result<RgbaFrame> {
     screenshot_window_image_with_overlay_report(xid).map(|(image, _)| image)
 }
 
@@ -79,7 +79,7 @@ fn require_x11_capture_unlocked() -> Result<()> {
 pub(crate) fn screenshot_window_image_with_overlay_report(
     xid: u64,
 ) -> Result<(
-    CapturedImage,
+    RgbaFrame,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
     require_x11_capture_unlocked()?;
@@ -90,11 +90,12 @@ pub(crate) fn screenshot_window_image_with_overlay_report(
     cursor_overlay::capture_exclusion::capture_excluding_overlays(
         &crate::overlay_capture::OverlayExcluder,
         |_| {
-            let image = capture_window_with_backends(
+            let (image, _) = capture_with_backends(
                 xid,
                 capture_via_xshm,
                 capture_via_persistent_xgetimage,
                 capture_via_import,
+                None,
             )?;
             Ok((image, ResidualCheck::Clean))
         },
@@ -108,39 +109,42 @@ pub fn screenshot_window(xid: u64) -> Result<(String, u32, u32)> {
     Ok((BASE64.encode(&bytes), w, h))
 }
 
-/// Ordered window-capture backend cascade.
-///
-/// Non-empty XShm success returns immediately; otherwise try non-empty
-/// XGetImage; otherwise ImageMagick. If all fail or return empty, the final
-/// error preserves all three contexts. Closures are `FnOnce` only (no
-/// `Send`/`Sync` bounds) so unit tests can drive them with `Rc`/`Cell`.
-fn capture_window_with_backends(
+/// Both windows and the root use the persistent sessions first. Only the
+/// root has a compositor fallback, and only a typed GetImage BadMatch
+/// selects it. A failed composition must not claim full screen coverage.
+fn capture_with_backends(
     xid: u64,
-    xshm: impl FnOnce(u64) -> Result<CapturedImage>,
-    xgetimage: impl FnOnce(u64) -> Result<CapturedImage>,
-    imagemagick: impl FnOnce(u64) -> Result<Vec<u8>>,
-) -> Result<CapturedImage> {
+    xshm: impl FnOnce(u64) -> Result<RgbaFrame>,
+    xgetimage: impl FnOnce(u64) -> Result<RgbaFrame>,
+    imagemagick: impl FnOnce(u64) -> Result<RgbaFrame>,
+    compose: Option<fn(u32) -> Result<RgbaFrame>>,
+) -> Result<(RgbaFrame, DisplayCoverage)> {
     let xshm_err = match xshm(xid) {
-        Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
-        Ok(_) => "XShm returned empty image".to_string(),
-        Err(e) => format!("{e:#}"),
+        Ok(frame) if !frame.is_empty() => return Ok((frame, DisplayCoverage::Screen)),
+        Ok(_) => anyhow!("XShm returned empty image"),
+        Err(e) => e,
     };
-
     let xgetimage_err = match xgetimage(xid) {
-        Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
-        Ok(_) => "XGetImage returned empty image".to_string(),
-        Err(e) => format!("{e:#}"),
+        Ok(frame) if !frame.is_empty() => return Ok((frame, DisplayCoverage::Screen)),
+        Ok(_) => anyhow!("XGetImage returned empty image"),
+        Err(e) => e,
     };
-
+    if let Some(compose) = compose {
+        if is_root_unreadable(&xgetimage_err) {
+            return Ok((
+                compose(xid_to_window(xid)?)?,
+                DisplayCoverage::X11WindowsOnly,
+            ));
+        }
+    }
     let imagemagick_err = match imagemagick(xid) {
-        Ok(bytes) if !bytes.is_empty() => return Ok(CapturedImage::Png(bytes)),
-        Ok(_) => "ImageMagick returned empty image".to_string(),
-        Err(e) => format!("{e:#}"),
+        Ok(frame) if !frame.is_empty() => return Ok((frame, DisplayCoverage::Screen)),
+        Ok(_) => anyhow!("ImageMagick returned empty image"),
+        Err(e) => e,
     };
-
-    Err(anyhow!(
-        "all Linux window capture backends failed\n- XShm: {xshm_err}\n- XGetImage: {xgetimage_err}\n- ImageMagick: {imagemagick_err}"
-    ))
+    bail!(
+        "all Linux window capture backends failed\n- XShm: {xshm_err:#}\n- XGetImage: {xgetimage_err:#}\n- ImageMagick: {imagemagick_err:#}"
+    )
 }
 
 /// Longest an `import` run may take before it is killed.
@@ -151,7 +155,7 @@ fn capture_window_with_backends(
 /// hangs with it until the process dies. Killing it releases the grab.
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn capture_via_import(xid: u64) -> Result<Vec<u8>> {
+fn capture_via_import(xid: u64) -> Result<RgbaFrame> {
     if !crate::x11::window_exists(xid) {
         bail!("window {xid} no longer exists");
     }
@@ -183,7 +187,7 @@ fn capture_via_import(xid: u64) -> Result<Vec<u8>> {
     if out.stdout.is_empty() {
         bail!("ImageMagick import returned empty stdout");
     }
-    Ok(out.stdout)
+    RgbaFrame::from_png(&out.stdout)
 }
 
 // ── shared pixel conversion ───────────────────────────────────────────────
@@ -844,7 +848,7 @@ struct RawFrame {
 }
 
 impl RawFrame {
-    fn into_image(self) -> Result<CapturedImage> {
+    fn into_image(self) -> Result<RgbaFrame> {
         let Self {
             mut data,
             w,
@@ -870,17 +874,17 @@ impl RawFrame {
         } else {
             packed_zpixmap_to_rgba(&data, w, h, &decoder, false)?
         };
-        Ok(CapturedImage::Rgba(RgbaFrame {
+        Ok(RgbaFrame {
             width: w,
             height: h,
             rgba,
-        }))
+        })
     }
 }
 
 static XSHM: Mutex<XShmState> = Mutex::new(XShmState::Uninit);
 
-fn capture_via_xshm_offscreen(xid: u64) -> Option<CapturedImage> {
+fn capture_via_xshm_offscreen(xid: u64) -> Option<RgbaFrame> {
     let display = current_display();
     let frame = lock_mutex(&XSHM)
         .session(&display)
@@ -889,7 +893,7 @@ fn capture_via_xshm_offscreen(xid: u64) -> Option<CapturedImage> {
     frame.into_image().ok()
 }
 
-fn capture_via_xshm(xid: u64) -> Result<CapturedImage> {
+fn capture_via_xshm(xid: u64) -> Result<RgbaFrame> {
     let display = current_display();
     let frame = lock_mutex(&XSHM).capture(&display, xid)?;
     frame.into_image()
@@ -903,12 +907,17 @@ struct XGetImageSession {
     pixels: PixelCatalog,
 }
 
-fn capture_via_persistent_xgetimage(xid: u64) -> Result<CapturedImage> {
+fn xgetimage_session() -> MutexGuard<'static, Option<XGetImageSession>> {
     static SESSION: Mutex<Option<XGetImageSession>> = Mutex::new(None);
+    lock_mutex(&SESSION)
+}
+
+fn capture_via_persistent_xgetimage(xid: u64) -> Result<RgbaFrame> {
     let display = current_display();
-    let mut guard = lock_mutex(&SESSION);
+    let mut guard = xgetimage_session();
     let frame = match ensure_xgetimage_ready(&mut guard, &display)?.capture_raw(xid) {
         Ok(frame) => frame,
+        Err(error) if is_root_unreadable(&error) => return Err(error),
         Err(first) => {
             *guard = None;
             ensure_xgetimage_ready(&mut guard, &display)
@@ -962,6 +971,12 @@ impl XGetImageSession {
             .map_err(|e| anyhow!("get_geometry reply: {e}"))?;
         let w = u32::from(geom.width);
         let h = u32::from(geom.height);
+        if window == geom.root && (w == 0 || h == 0) {
+            bail!(
+                "X11 root window reports a 0x0 geometry — no usable display to capture.{}",
+                crate::no_display_hint()
+            );
+        }
         let layout = self.pixels.packed_layout(w, h, geom.depth)?;
         let need = layout.len;
 
@@ -978,7 +993,7 @@ impl XGetImageSession {
             )
             .map_err(|e| anyhow!("get_image request: {e}"))?
             .reply()
-            .map_err(|e| anyhow!("get_image reply: {e}"))?;
+            .context("get_image reply")?;
 
         match img.depth {
             16 | 24 | 32 => {}
@@ -1028,8 +1043,8 @@ pub enum DisplayCoverage {
     X11WindowsOnly,
 }
 
-pub(crate) fn pixels(image: CapturedImage) -> Result<image::RgbaImage> {
-    let frame = image.into_rgba()?;
+pub(crate) fn pixels(frame: RgbaFrame) -> Result<image::RgbaImage> {
+    frame.dimensions()?;
     image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
         .ok_or_else(|| anyhow::anyhow!("incomplete RGBA capture"))
 }
@@ -1042,70 +1057,60 @@ pub(crate) fn rgba_frame(image: image::RgbaImage) -> RgbaFrame {
     }
 }
 
-/// The root window as it looks now, at video rate: through the persistent
-/// sessions that read windows, where [`screenshot_display_x11`] starts a
-/// process per call. A recording shows a locked screen as the user sees it, so
-/// this has no lock check.
-pub(crate) fn screenshot_root(root: u32) -> Result<CapturedImage> {
-    capture_window_with_backends(
+/// Video reads the screen as the user sees it, even while locked. One-shot
+/// desktop captures check the lock before entering this shared path.
+pub(crate) fn screenshot_root(root: u32) -> Result<(RgbaFrame, DisplayCoverage)> {
+    capture_with_backends(
         u64::from(root),
         capture_via_xshm,
         capture_via_persistent_xgetimage,
         capture_via_import,
+        Some(compose_root),
     )
 }
 
-pub(crate) fn screenshot_display_x11() -> Result<(CapturedImage, DisplayCoverage)> {
-    require_x11_capture_unlocked()?;
-    // Try `import -window root png:-` (ImageMagick).
-    let out = Command::new("import")
-        .args(["-window", "root", "png:-"])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() && !o.stdout.is_empty() {
-            return Ok((CapturedImage::Png(o.stdout), DisplayCoverage::Screen));
-        }
-    }
-    // Fallback: x11rb XGetImage on the root window.
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::*;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, screen_num) = RustConnection::connect(None)
-        .map_err(|e| anyhow::anyhow!("{e}{}", crate::no_display_hint()))?;
-    let root = conn.setup().roots[screen_num].root;
-    let pixels = PixelCatalog::from_setup(conn.setup());
-    // Get root geometry.
-    let geom = conn.get_geometry(root)?.reply()?;
-    let w = geom.width as u32;
-    let h = geom.height as u32;
-    // WSLg / headless XWayland quirk: the X server connects but the root
-    // window reports a 0-px geometry until a real output is attached.
-    // `get_image` with w/h == 0 yields an empty buffer that later decodes
-    // to null/zero dimensions downstream. Fail with an actionable, typed
-    // error instead of emitting a 0-px image. See issue #2005.
-    if w == 0 || h == 0 {
-        anyhow::bail!(
-            "X11 root window reports a 0x0 geometry — no usable display to capture.{}",
-            crate::no_display_hint()
-        );
-    }
-    let full = Rect { x: 0, y: 0, w, h };
-    let (rgba, coverage) = match read_drawable_rgba(&conn, &pixels, root, full, false) {
-        Ok(rgba) => (rgba, DisplayCoverage::Screen),
-        Err(e) if is_root_unreadable(&e) => {
-            let rgba = compose_top_level_windows(&conn, &pixels, root, (w, h))?;
-            (rgba, DisplayCoverage::X11WindowsOnly)
-        }
-        Err(e) => return Err(e),
+/// Look up the selected screen on a warm connection, without opening a
+/// separate X11 connection just to get its root XID.
+fn display_root() -> Result<u32> {
+    let display = current_display();
+    let screen =
+        x11rb::reexports::x11rb_protocol::parse_display::parse_display(Some(&display))?.screen;
+    let root = |setup: &Setup| {
+        setup
+            .roots
+            .get(usize::from(screen))
+            .map(|screen| screen.root)
+            .ok_or_else(|| anyhow!("no X11 screen {screen} on {display}"))
     };
-    Ok((
-        CapturedImage::Rgba(RgbaFrame {
-            rgba,
-            width: w,
-            height: h,
-        }),
-        coverage,
-    ))
+    if let Ok(session) = lock_mutex(&XSHM).session(&display) {
+        return root(session.conn.setup());
+    }
+    root(
+        ensure_xgetimage_ready(&mut xgetimage_session(), &display)?
+            .conn
+            .setup(),
+    )
+}
+
+pub(crate) fn screenshot_display_x11() -> Result<(RgbaFrame, DisplayCoverage)> {
+    require_x11_capture_unlocked()?;
+    let root = display_root().map_err(|e| anyhow!("{e}{}", crate::no_display_hint()))?;
+    screenshot_root(root)
+}
+
+fn compose_root(root: u32) -> Result<RgbaFrame> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let mut guard = xgetimage_session();
+    let session = ensure_xgetimage_ready(&mut guard, &current_display())?;
+    let geom = session.conn.get_geometry(root)?.reply()?;
+    let (width, height) = (u32::from(geom.width), u32::from(geom.height));
+    checked_capture_dimensions(width, height)?;
+    let rgba = compose_top_level_windows(&session.conn, &session.pixels, root, (width, height))?;
+    Ok(RgbaFrame {
+        rgba,
+        width,
+        height,
+    })
 }
 
 /// Whether the X server refuses pixel reads of the root window. A rootless
@@ -1331,7 +1336,7 @@ pub(crate) fn screenshot_root_region_image_with_overlay_report(
     width: u32,
     height: u32,
 ) -> Result<(
-    CapturedImage,
+    RgbaFrame,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
     use x11rb::connection::Connection;
@@ -1381,7 +1386,7 @@ pub(crate) fn screenshot_root_region_image_with_overlay_report(
                 height: h,
                 rgba,
             };
-            Ok::<_, anyhow::Error>((CapturedImage::Rgba(frame), ResidualCheck::Clean))
+            Ok::<_, anyhow::Error>((frame, ResidualCheck::Clean))
         },
     )
 }
@@ -1447,9 +1452,7 @@ mod tests {
             h: 1,
             decoder,
         };
-        let CapturedImage::Rgba(frame) = window.into_image().unwrap() else {
-            panic!("encoded the original window before choosing its size")
-        };
+        let frame = window.into_image().unwrap();
         assert_eq!(frame.rgba.as_ptr(), origin);
         assert_eq!(frame.rgba, [11, 22, 33, 255, 77, 66, 55, 255]);
     }
@@ -1667,53 +1670,48 @@ mod tests {
         );
     }
 
+    fn one_pixel() -> RgbaFrame {
+        RgbaFrame {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 0, 0, 255],
+        }
+    }
+
     #[test]
-    fn xshm_success_short_circuits_other_linux_capture_backends() {
-        use std::rc::Rc;
-
-        let png = cua_driver_core::image_utils::encode_rgba_to_png(&[255, 0, 0, 255], 1, 1)
-            .expect("1x1 PNG");
-        assert!(!png.is_empty());
-
-        let xshm_calls = Rc::new(Cell::new(0u32));
-        let xgetimage_calls = Rc::new(Cell::new(0u32));
-        let imagemagick_calls = Rc::new(Cell::new(0u32));
-
-        let xshm_calls_c = Rc::clone(&xshm_calls);
-        let xgetimage_calls_c = Rc::clone(&xgetimage_calls);
-        let imagemagick_calls_c = Rc::clone(&imagemagick_calls);
-        let png_ret = png.clone();
-
-        let result = capture_window_with_backends(
-            42,
-            move |xid| {
-                xshm_calls_c.set(xshm_calls_c.get() + 1);
-                assert_eq!(xid, 42);
-                Ok(CapturedImage::Png(png_ret))
-            },
-            move |_xid| {
-                xgetimage_calls_c.set(xgetimage_calls_c.get() + 1);
-                Err(anyhow::anyhow!("XGetImage must not be invoked"))
-            },
-            move |_xid| {
-                imagemagick_calls_c.set(imagemagick_calls_c.get() + 1);
-                Err(anyhow::anyhow!("ImageMagick must not be invoked"))
-            },
-        );
-
-        assert_eq!(result.expect("xshm success"), CapturedImage::Png(png));
-        assert_eq!(xshm_calls.get(), 1);
-        assert_eq!(xgetimage_calls.get(), 0);
-        assert_eq!(imagemagick_calls.get(), 0);
+    fn display_prefers_persistent_xshm_then_xgetimage_over_import() {
+        for shm_available in [true, false] {
+            let result = capture_with_backends(
+                42,
+                |xid| {
+                    assert_eq!(xid, 42);
+                    if shm_available {
+                        Ok(one_pixel())
+                    } else {
+                        bail!("no MIT-SHM")
+                    }
+                },
+                |xid| {
+                    assert!(!shm_available);
+                    assert_eq!(xid, 42);
+                    Ok(one_pixel())
+                },
+                |_| panic!("import must not run after a native capture"),
+                Some(|_| panic!("readable root")),
+            )
+            .unwrap();
+            assert_eq!(result, (one_pixel(), DisplayCoverage::Screen));
+        }
     }
 
     #[test]
     fn capture_cascade_preserves_every_backend_error() {
-        let err = capture_window_with_backends(
+        let err = capture_with_backends(
             42,
             |_| Err(anyhow!("shm transport disconnected")),
             |_| Err(anyhow!("get-image bad drawable")),
             |_| Err(anyhow!("import executable unavailable")),
+            None,
         )
         .expect_err("all failures must be returned");
         let message = format!("{err:#}");
@@ -1724,15 +1722,16 @@ mod tests {
 
     #[test]
     fn empty_fast_paths_fall_through_to_imagemagick() {
-        let png = vec![1, 2, 3];
-        let result = capture_window_with_backends(
-            42,
-            |_| Ok(CapturedImage::Png(Vec::new())),
-            |_| Ok(CapturedImage::Png(Vec::new())),
-            |_| Ok(png.clone()),
-        )
-        .expect("fallback succeeds");
-        assert_eq!(result, CapturedImage::Png(png));
+        let empty = |_| {
+            Ok(RgbaFrame {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            })
+        };
+        let result = capture_with_backends(42, empty, empty, |_| Ok(one_pixel()), None)
+            .expect("fallback succeeds");
+        assert_eq!(result, (one_pixel(), DisplayCoverage::Screen));
     }
 
     struct LiveFixture {
@@ -2039,6 +2038,63 @@ mod tests {
         samples[(samples.len() - 1) * percentile / 100]
     }
 
+    /// Compare the old import-first display route with a warm native read.
+    /// Run on a private, stationary Xvfb display, with the same lock probe on both paths.
+    #[test]
+    #[ignore = "requires isolated Xvfb with MIT-SHM 1.2 and ImageMagick import"]
+    fn live_display_reuses_shm_and_matches_import() -> Result<()> {
+        let _fixture = create_live_fixture(&current_display(), 800, 600);
+        std::thread::sleep(Duration::from_millis(500));
+        let import = || -> Result<Vec<u8>> {
+            require_x11_capture_unlocked()?;
+            let out = Command::new("import")
+                .args(["-window", "root", "png:-"])
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(out.stdout)
+        };
+        let segment = || {
+            let state = lock_mutex(&XSHM);
+            let XShmState::Ready(session) = &*state else {
+                panic!("expected MIT-SHM")
+            };
+            session.buffer.as_ref().expect("allocated SHM segment").seg
+        };
+        let (frame, coverage) = screenshot_display_x11()?;
+        let warm = segment();
+        assert_eq!(coverage, DisplayCoverage::Screen);
+        let reference = RgbaFrame::from_png(&import()?)?;
+        assert_eq!(frame.dimensions()?, reference.dimensions()?);
+        assert!(frame.rgba == reference.rgba, "desktop pixels differ");
+        let mut old = Vec::new();
+        let mut native = Vec::new();
+        for _ in 0..21 {
+            let start = Instant::now();
+            let png = import()?;
+            old.push(start.elapsed().as_micros());
+            assert!(!png.is_empty());
+            let start = Instant::now();
+            let (sample, _) = screenshot_display_x11()?;
+            native.push(start.elapsed().as_micros());
+            assert_eq!(segment(), warm);
+            assert_eq!(sample.dimensions()?, frame.dimensions()?);
+        }
+        println!(
+            "display {:?}, {} samples, p50/p95 us: import {}/{}, XShm {}/{}",
+            frame.dimensions()?,
+            old.len(),
+            percentile_micros(&mut old, 50),
+            percentile_micros(&mut old, 95),
+            percentile_micros(&mut native, 50),
+            percentile_micros(&mut native, 95)
+        );
+        Ok(())
+    }
+
     /// Live correctness and bounded-performance evidence against three Xvfb
     /// servers. The fixture uses nontrivial colors and a non-power-of-two row
     /// width, then proves MIT-SHM and XGetImage decode to identical pixels,
@@ -2099,11 +2155,11 @@ mod tests {
             xget.capture_raw(u64::from(fixture.window))
                 .expect("initial XGetImage capture"),
         );
-        let import_png = capture_via_import(u64::from(fixture.window))
+        let imported = capture_via_import(u64::from(fixture.window))
             .expect("initial ImageMagick capture oracle");
         let shm_rgba = decode_png_rgba(&shm_png);
         assert_eq!(shm_rgba, decode_png_rgba(&xget_png));
-        assert_eq!(shm_rgba, decode_png_rgba(&import_png));
+        assert_eq!(shm_rgba, imported.rgba);
         assert_eq!(&shm_rgba[0..4], &[0x17, 0x5b, 0xa8, 0xff]);
         let middle = ((usize::from(H1 / 2) * usize::from(W1) + usize::from(W1 / 2)) * 4)
             ..((usize::from(H1 / 2) * usize::from(W1) + usize::from(W1 / 2)) * 4 + 4);
@@ -2118,7 +2174,7 @@ mod tests {
             let frame = xshm
                 .capture_raw(u64::from(fixture.window))
                 .expect("repeated XShm capture");
-            let _ = raw_frame_png(frame);
+            let _ = frame.into_image().unwrap();
             shm_micros.push(started.elapsed().as_micros());
             assert_eq!(xshm.buffer.as_ref().expect("reused buffer").seg, warm_seg);
 
@@ -2126,7 +2182,7 @@ mod tests {
             let frame = xget
                 .capture_raw(u64::from(fixture.window))
                 .expect("repeated XGetImage capture");
-            let _ = raw_frame_png(frame);
+            let _ = frame.into_image().unwrap();
             xget_micros.push(started.elapsed().as_micros());
         }
         for _ in 0..IMPORT_REPEATS {
@@ -2162,10 +2218,7 @@ mod tests {
             decode_png_rgba(&resized_shm),
             decode_png_rgba(&resized_xget)
         );
-        assert_eq!(
-            decode_png_rgba(&resized_shm),
-            decode_png_rgba(&resized_import)
-        );
+        assert_eq!(decode_png_rgba(&resized_shm), resized_import.rgba);
         assert_eq!(
             cua_driver_core::image_utils::png_dimensions(&resized_shm).unwrap(),
             (u32::from(W2), u32::from(H2))
@@ -2420,6 +2473,19 @@ mod tests {
             9
         )));
         assert!(!is_root_unreadable(&anyhow!("connection reset")));
+
+        let result = capture_with_backends(
+            42,
+            |_| Err(anyhow!("no MIT-SHM")),
+            |_| Err(x11_error(x11rb::protocol::ErrorKind::Match, 8).context("get_image reply")),
+            |_| panic!("import cannot read a rootless display"),
+            Some(|root| {
+                assert_eq!(root, 42);
+                Ok(one_pixel())
+            }),
+        )
+        .unwrap();
+        assert_eq!(result, (one_pixel(), DisplayCoverage::X11WindowsOnly));
     }
 
     /// The desktop capture shows top-level windows where they are on the

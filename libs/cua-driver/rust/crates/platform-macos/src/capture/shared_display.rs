@@ -25,10 +25,11 @@ use crate::{
     },
 };
 use cua_driver_core::{
-    image_utils::{CapturedImage, RgbaFrame},
+    image_utils::RgbaFrame,
     os::{backing_scale, AttemptOutcome, RawCapture, ShotAttempt},
     single_flight::{Refusal as Turned, SingleFlight, Unanswered},
 };
+#[cfg(test)]
 use image::ImageFormat;
 use std::{
     collections::HashSet,
@@ -1114,10 +1115,8 @@ fn crop_window_from_png(
     display_scale: Option<f64>,
     local: &WindowBounds,
 ) -> Result<RawCapture, SkipReason> {
-    let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .map_err(|_| SkipReason::InvalidFrame)?
-        .to_rgba8();
-    let (img_w, img_h) = decoded.dimensions();
+    let decoded = RgbaFrame::from_png(png_bytes).map_err(|_| SkipReason::InvalidFrame)?;
+    let (img_w, img_h) = (decoded.width, decoded.height);
     let scale = backing_scale((display_frame.width, display_frame.height), (img_w, img_h))
         .map_err(|_| SkipReason::ScaleMismatch)?;
     if let Some(expected) = display_scale {
@@ -1139,7 +1138,7 @@ fn crop_window_from_png(
     }
     backing_scale((local.width, local.height), (pw, ph)).map_err(|_| SkipReason::ScaleMismatch)?;
 
-    let src = decoded.as_raw();
+    let src = &decoded.rgba;
     let src_stride = usize::try_from(img_w)
         .ok()
         .and_then(|w| w.checked_mul(4))
@@ -1170,11 +1169,11 @@ fn crop_window_from_png(
         rgba.extend_from_slice(src.get(start..end).ok_or(SkipReason::InvalidFrame)?);
     }
     Ok(RawCapture {
-        image: CapturedImage::Rgba(RgbaFrame {
+        image: RgbaFrame {
             width: pw,
             height: ph,
             rgba,
-        }),
+        },
         native: (pw, ph),
     })
 }
@@ -1958,9 +1957,7 @@ mod tests {
         };
         let cropped = crop_window_from_png(&png_1x, &display, Some(1.0), &local).unwrap();
         assert_eq!(cropped.native, (30, 25));
-        let CapturedImage::Rgba(frame) = cropped.image else {
-            panic!("expected RGBA frame");
-        };
+        let frame = cropped.image;
         assert_eq!((frame.width, frame.height), (30, 25));
         assert_eq!(&frame.rgba[0..4], &[10, 20, 42, 255]);
         let last = ((24 * 30) + 29) * 4;
@@ -1969,9 +1966,7 @@ mod tests {
         let png_2x = encode_rgba_png(200, 160, |x, y| [x as u8, y as u8, 99, 255]);
         let cropped_2x = crop_window_from_png(&png_2x, &display, Some(2.0), &local).unwrap();
         assert_eq!(cropped_2x.native, (60, 50));
-        let CapturedImage::Rgba(frame_2x) = cropped_2x.image else {
-            panic!("expected RGBA frame");
-        };
+        let frame_2x = cropped_2x.image;
         assert_eq!(&frame_2x.rgba[0..4], &[20, 40, 99, 255]);
 
         assert_eq!(

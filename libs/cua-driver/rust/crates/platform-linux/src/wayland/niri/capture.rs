@@ -8,7 +8,7 @@ use super::super::ext_screencopy;
 use super::super::geometry::{crop_to_rect, fit_window, logical_output_size, rotate};
 use super::*;
 use crate::capture::pixels;
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 
 // ── Window capture ───────────────────────────────────────────────────────────
 
@@ -197,7 +197,7 @@ pub(super) fn display_capture(wanted: Option<&str>) -> Result<DisplayCapture> {
     if before.get(&output) != Some(&transform) {
         bail!("the transform of niri output {output:?} changed during capture");
     }
-    let pixels = orient(pixels(CapturedImage::Rgba(frame))?, transform)?;
+    let pixels = orient(pixels(frame)?, transform)?;
     Ok(DisplayCapture {
         pixels,
         output,

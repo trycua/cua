@@ -364,9 +364,17 @@ fn test_window_description(window_id: u32) -> WindowDescription {
     windows::fixture(window_id, 42, 0, [10.0, 20.0, 800.0, 600.0])
 }
 
-fn captured_png(window_id: u32, bytes: &[u8]) -> coalesce::CapturedWindow {
+fn test_frame(bytes: &[u8]) -> RgbaFrame {
+    RgbaFrame {
+        width: bytes.len() as u32,
+        height: 1,
+        rgba: bytes.iter().flat_map(|&byte| [byte, 0, 0, 255]).collect(),
+    }
+}
+
+fn captured_window(window_id: u32, bytes: &[u8]) -> coalesce::CapturedWindow {
     coalesce::CapturedWindow {
-        image: CapturedImage::Png(bytes.to_vec()),
+        image: test_frame(bytes),
         native_size: (800, 600),
         verified_window: test_window_description(window_id),
     }
@@ -417,13 +425,13 @@ fn sck_busy_waits_and_skips_screencapture_while_stalled_and_timeout_skip_all() {
             Skylight => {
                 sky_calls.set(sky_calls.get() + 1);
                 clock.set(t0 + Duration::from_millis(4_100));
-                Ok(captured_png(54, b"sky-54"))
+                Ok(captured_window(54, b"sky-54"))
             }
         },
     );
     assert_eq!(
         image.expect("skylight fallback succeeds").image,
-        CapturedImage::Png(b"sky-54".to_vec())
+        test_frame(b"sky-54")
     );
     assert_eq!(wait_calls.get(), 1);
     assert_eq!(shell_calls.get(), 0);
@@ -644,7 +652,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
                 |_, until| {
                     assert_eq!(until, deadline);
                     clock.set(t0 + Duration::from_millis(1_800));
-                    Some(Ok(Arc::new(captured_png(42, b"sck-retried"))))
+                    Some(Ok(Arc::new(captured_window(42, b"sck-retried"))))
                 },
                 |ticket, limit| {
                     assert_eq!(ticket, Some(7));
@@ -668,7 +676,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
     assert_eq!(attempts[0].outcome, Done);
     assert_eq!(
         image.expect("retry succeeds").image,
-        CapturedImage::Png(b"sck-retried".to_vec())
+        test_frame(b"sck-retried")
     );
     assert_eq!(start_calls.get(), 2);
     assert_eq!(wait_calls.get(), 1);
@@ -706,14 +714,14 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
             Skylight => {
                 sky_calls.set(sky_calls.get() + 1);
                 short_clock.set(t0 + Duration::from_millis(90));
-                Ok(captured_png(43, b"sky-short"))
+                Ok(captured_window(43, b"sky-short"))
             }
         },
     );
     assert_eq!(short_attempts[2].backend, Skylight.name());
     assert_eq!(
         short_image.expect("skylight succeeds").image,
-        CapturedImage::Png(b"sky-short".to_vec())
+        test_frame(b"sky-short")
     );
     assert_eq!(wait_calls.get(), 0);
     assert_eq!(shell_calls.get(), 0);
@@ -751,7 +759,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
                 spawns_first.fetch_add(1, Ordering::AcqRel);
                 entered_tx.send(()).unwrap();
                 let _ = release_rx.recv();
-                Ok(captured_png(77, b"cap-1024"))
+                Ok(captured_window(77, b"cap-1024"))
             },
         )
         .expect("1024 starts");
@@ -790,7 +798,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
                                 },
                                 move |_| {
                                     spawns.fetch_add(1, Ordering::AcqRel);
-                                    Ok(captured_png(77, b"cap-1366"))
+                                    Ok(captured_window(77, b"cap-1366"))
                                 },
                             )
                             .map(SckWaiter::Coalesced)
@@ -824,7 +832,7 @@ fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
     assert_eq!(second_attempts[0].backend, Screencapturekit.name());
     assert_eq!(
         second_image.expect("second succeeds").image,
-        CapturedImage::Png(b"cap-1366".to_vec())
+        test_frame(b"cap-1366")
     );
     assert_eq!(spawns.load(Ordering::Acquire), 2);
     wait_until_gate_open(&gate);
@@ -858,7 +866,7 @@ fn sck_busy_wakes_immediately_when_active_flight_stalls() {
             move |_| {
                 entered_tx.send(()).unwrap();
                 let _ = release_rx.recv();
-                Ok(captured_png(88, b"late"))
+                Ok(captured_window(88, b"late"))
             },
         )
         .expect("leader starts");
@@ -1031,11 +1039,11 @@ fn sck_superset_max_dim_coalesces_and_downscales() {
                     entered_tx.send(()).unwrap();
                     let _ = release_rx.recv();
                     Ok(CapturedWindow {
-                        image: CapturedImage::Rgba(RgbaFrame {
+                        image: RgbaFrame {
                             width: src_w,
                             height: src_h,
                             rgba: vec![128; (src_w as usize) * (src_h as usize) * 4],
-                        }),
+                        },
                         native_size: src_native,
                         verified_window: desc_leader,
                     })
@@ -1236,7 +1244,7 @@ fn sck_retries_once_after_synthetic_cancel_abort_for_joined_waiter() {
                     },
                     move |_| {
                         assert_eq!(n, 1, "first attempt joins; second spawns fresh");
-                        Ok(captured_png(95, b"fresh-after-abort"))
+                        Ok(captured_window(95, b"fresh-after-abort"))
                     },
                 )
                 .map(SckWaiter::Coalesced)
@@ -1253,10 +1261,7 @@ fn sck_retries_once_after_synthetic_cancel_abort_for_joined_waiter() {
         |ticket, until| coordinator.wait_while_busy_until(ticket, until),
     )
     .expect("retried capture succeeds");
-    assert_eq!(
-        captured.image,
-        CapturedImage::Png(b"fresh-after-abort".to_vec())
-    );
+    assert_eq!(captured.image, test_frame(b"fresh-after-abort"));
     assert_eq!(starts.load(Ordering::Acquire), 2);
     wait_until_coordinator_idle(&gate, &coordinator);
 }
@@ -1477,7 +1482,7 @@ fn finalize_capture_preserves_attempts_when_post_failure_describe_times_out() {
 #[test]
 fn finalize_capture_handles_unplaced_shot_confirmation_and_preverified_shot() {
     let raw = || RawCapture {
-        image: CapturedImage::Png(b"png".to_vec()),
+        image: test_frame(b"png"),
         native: (800, 600),
     };
     let ok_attempts = vec![ShotAttempt {

@@ -11,7 +11,7 @@
 //! starting it at all; a driver that a host owns keeps it off unless the host
 //! sets the variable to `0`.
 
-use super::{CapturedImage, Miss};
+use super::{Miss, RgbaFrame};
 use cua_driver_core::{os::AttemptOutcome, process::wait_or_kill};
 use std::{
     ffi::OsStr,
@@ -93,7 +93,7 @@ fn run(command: &mut Command, stderr: &Path, deadline: Instant) -> Result<(), Mi
 }
 
 /// Capture a window, or the main display without one.
-pub(super) fn capture(window: Option<u32>, deadline: Instant) -> Result<CapturedImage, Miss> {
+pub(super) fn capture(window: Option<u32>, deadline: Instant) -> Result<RgbaFrame, Miss> {
     if disabled() {
         return Err(off());
     }
@@ -111,7 +111,7 @@ pub(super) fn capture(window: Option<u32>, deadline: Instant) -> Result<Captured
         let detail = "screencapture produced empty output";
         return Err(Miss::new(AttemptOutcome::Empty, detail));
     }
-    Ok(CapturedImage::Png(png))
+    RgbaFrame::from_png(&png).map_err(Miss::error)
 }
 
 pub(super) fn off() -> Miss {

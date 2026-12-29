@@ -20,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::routes::{first_route, Backend, Outcome};
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::video::ffmpeg::{record, Recorder};
 use cua_driver_core::video::{VideoBackend, VideoMetadata};
 use x11rb::connection::Connection as _;
@@ -47,8 +47,9 @@ pub(crate) fn start(output_path: &Path) -> Video {
             };
             let mut first = Some(first);
             record(output_path, GNOME_FPS, move || {
-                let png = first.take().or_else(trusted_screenshot_display);
-                png.map(CapturedImage::Png)
+                first
+                    .take()
+                    .or_else(trusted_screenshot_display)
                     .ok_or_else(|| anyhow::anyhow!("trusted GNOME compositor capture stopped"))
             })
             .into()
@@ -74,7 +75,7 @@ fn video_routes(probe: impl FnOnce() -> Option<bool>) -> impl Iterator<Item = &'
 /// The X11 root window with the pointer on it. `CUA_DRIVER_RS_DRAW_SYSTEM_CURSOR=0`
 /// leaves the pointer out: when the agent cursor is the actor, the real one is
 /// only noise.
-fn x11_desktop() -> anyhow::Result<impl FnMut() -> anyhow::Result<CapturedImage> + Send> {
+fn x11_desktop() -> anyhow::Result<impl FnMut() -> anyhow::Result<RgbaFrame> + Send> {
     let (conn, screen) = x11rb::connect(None)
         .map_err(|error| anyhow::anyhow!("{error}{}", crate::no_display_hint()))?;
     let root = conn.setup().roots[screen].root;
@@ -85,13 +86,13 @@ fn x11_desktop() -> anyhow::Result<impl FnMut() -> anyhow::Result<CapturedImage>
             .xfixes_query_version(5, 0)
             .is_ok_and(|version| version.reply().is_ok());
     Ok(move || {
-        let mut frame = crate::capture::screenshot_root(root)?.into_rgba()?;
+        let mut frame = crate::capture::screenshot_root(root)?.0;
         if draw {
             if let Ok(pointer) = conn.xfixes_get_cursor_image()?.reply() {
                 draw_pointer(&mut frame, &pointer);
             }
         }
-        Ok(CapturedImage::Rgba(frame))
+        Ok(frame)
     })
 }
 
@@ -186,7 +187,7 @@ fn record_portal(output_path: &Path) -> Video {
 /// its own pace.
 #[cfg(feature = "portal-capture")]
 mod portal {
-    use super::{CapturedImage, RgbaFrame};
+    use super::RgbaFrame;
     use crate::wayland::portal_screencast::{
         capture_monitor, Frame, FrameFlow, FrameSink, RawFormat, StreamOptions,
     };
@@ -230,7 +231,7 @@ mod portal {
 
         /// The newest frame, waiting for the first. A cast that is over has
         /// none: its last frame would pass for a live desktop.
-        pub(super) fn latest(&self) -> anyhow::Result<CapturedImage> {
+        pub(super) fn latest(&self) -> anyhow::Result<RgbaFrame> {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let state = self
                 .changed
@@ -241,14 +242,14 @@ mod portal {
                 (ended, _) => anyhow::bail!("{}", ended.as_deref().unwrap_or("no frame")),
             };
             drop(state);
-            Ok(CapturedImage::Rgba(match format {
+            Ok(match format {
                 RawFormat::Bgrx | RawFormat::Bgra => RgbaFrame::from_bgra(pixels, width, height)?,
                 RawFormat::Rgbx | RawFormat::Rgba => RgbaFrame {
                     width,
                     height,
                     rgba: pixels,
                 },
-            }))
+            })
         }
     }
 
@@ -279,7 +280,7 @@ mod portal {
             })
         }
 
-        pub(super) fn latest(&self) -> anyhow::Result<CapturedImage> {
+        pub(super) fn latest(&self) -> anyhow::Result<RgbaFrame> {
             self.shared.latest()
         }
     }
@@ -415,7 +416,7 @@ mod tests {
         ] {
             sink.frame(Frame::new(1, 1, 8, format, &pixels).unwrap())
                 .unwrap();
-            let frame = shared.latest().unwrap().into_rgba().unwrap();
+            let frame = shared.latest().unwrap();
             assert_eq!((frame.width, frame.height), (1, 1));
             assert_eq!(frame.rgba, [1, 2, 3, 0], "{format:?}");
         }
@@ -466,7 +467,7 @@ mod tests {
         };
         let capture = || {
             let mut desktop = x11_desktop().unwrap();
-            desktop().unwrap().into_rgba().unwrap()
+            desktop().unwrap()
         };
         let pointer = covered(&capture());
         assert!((10..2000).contains(&pointer), "{pointer} pointer pixels");

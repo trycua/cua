@@ -5,7 +5,7 @@
 //! a JSON value or the wording of an answer: [`crate::wire`] writes those.
 
 use super::{Pid, WindowId};
-use crate::{accessibility::Frame, image_utils::CapturedImage};
+use crate::{accessibility::Frame, image_utils::RgbaFrame};
 use cua_driver_contract::{AgentOverlayCapture, AppInfo, WindowKind};
 use std::time::Duration;
 
@@ -336,7 +336,7 @@ pub struct Distorted {
 
 /// The pixels of a window or a display before core resizes and encodes them.
 pub struct RawCapture {
-    pub image: CapturedImage,
+    pub image: RgbaFrame,
     /// Its size in capture pixels. The image is smaller when the OS already
     /// scaled it, and larger when it holds the output pixels of a scaled
     /// window, which core then delivers no larger than this.
@@ -345,7 +345,7 @@ pub struct RawCapture {
 
 impl RawCapture {
     /// An image whose pixels are the capture pixels.
-    pub fn whole(image: CapturedImage) -> anyhow::Result<Self> {
+    pub fn whole(image: RgbaFrame) -> anyhow::Result<Self> {
         let native = image.dimensions()?;
         Ok(Self { image, native })
     }

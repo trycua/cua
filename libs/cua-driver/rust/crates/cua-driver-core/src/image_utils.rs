@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Cross-platform PNG / JPEG / crosshair / resize helpers.
+//! Cross-platform screenshot pixels, resizing, encoding and crosshairs.
 //!
-//! These functions are pure consumers of the [`image`] crate with no
-//! platform-specific dependencies, so they were perfect candidates for
-//! deduplication. Until 2026-05 they lived as near-identical copies in
-//! `platform-{macos,windows,linux}/src/capture.rs` — see
-//! [`CUA_DRIVER_RS_DEDUP_AUDIT.md`] for the full audit trail.
-//!
-//! Each platform's `capture.rs` still owns its own
-//! `screenshot_window_bytes` / `screenshot_display_bytes` (CGImage on
-//! macOS, BitBlt+PrintWindow on Windows, XGetImage / ImageMagick
-//! `import` on Linux). Everything downstream of "I have RGBA pixels" —
-//! PNG encoding, JPEG encoding, downscaling to a max long edge, drawing
-//! a crosshair, reading width/height from an IHDR — is here.
-//!
-//! No public API removed: the platform `capture.rs` modules re-export
-//! the same function names so existing callers keep compiling.
+//! Capture adapters return straight-alpha [`RgbaFrame`]s. An adapter that
+//! receives a PNG decodes it with [`RgbaFrame::from_png`] before handing
+//! pixels to core. The caller chooses the final size and encoding.
 
 use anyhow::{anyhow, bail, Result};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -31,26 +19,9 @@ use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, Im
 /// clamped to the encoder's accepted range by the underlying `image`
 /// crate.
 pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
-    let cursor = std::io::Cursor::new(png_bytes);
-    let decoder = image::codecs::png::PngDecoder::new(cursor)?;
-    let (w, h) = decoder.dimensions();
-    let color = decoder.color_type();
-    let mut buf = vec![0u8; decoder.total_bytes() as usize];
-    decoder.read_image(&mut buf)?;
-
-    // RGBA → RGB if needed (drop the alpha channel — JPEG can't store it).
-    let rgb_buf: Vec<u8> = if color == ColorType::Rgba8 {
-        buf.chunks_exact(4)
-            .flat_map(|px| [px[0], px[1], px[2]])
-            .collect()
-    } else {
-        buf
-    };
-
-    let mut jpeg_bytes = Vec::new();
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
-    enc.encode(&rgb_buf, w, h, ColorType::Rgb8.into())?;
-    Ok(jpeg_bytes)
+    let (jpeg, ..) =
+        RgbaFrame::from_png(png_bytes)?.encode(0, ScreenshotEncoding::Jpeg { quality })?;
+    Ok(jpeg)
 }
 
 // ── Screenshot encoding ───────────────────────────────────────────────────
@@ -145,103 +116,52 @@ impl RgbaFrame {
             rgba: bgra,
         })
     }
-}
 
-/// A capture as a backend produced it: raw pixels from an in-process
-/// capture, or PNG bytes from one that only writes files.
-///
-/// Keeping the pixels lets [`CapturedImage::encode`] resize and encode once,
-/// instead of encoding a PNG, decoding it again and re-encoding it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CapturedImage {
-    Png(Vec<u8>),
-    Rgba(RgbaFrame),
-}
+    /// Decode a PNG at the adapter that received it.
+    pub fn from_png(bytes: &[u8]) -> Result<Self> {
+        let image = image::load_from_memory_with_format(bytes, ImageFormat::Png)?.into_rgba8();
+        Ok(Self {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        })
+    }
 
-impl CapturedImage {
-    /// True when the backend produced no image data.
     pub fn is_empty(&self) -> bool {
-        match self {
-            Self::Png(bytes) => bytes.is_empty(),
-            Self::Rgba(frame) => frame.rgba.is_empty(),
-        }
+        self.rgba.is_empty()
     }
 
-    /// Pixel dimensions of the capture.
+    /// Check that the buffer contains exactly one nonempty frame.
     pub fn dimensions(&self) -> Result<(u32, u32)> {
-        match self {
-            Self::Png(bytes) => png_dimensions(bytes),
-            Self::Rgba(frame) => Ok((frame.width, frame.height)),
-        }
-    }
-
-    /// The capture as PNG bytes, identical to what the backend used to return.
-    pub fn into_png(self) -> Result<Vec<u8>> {
-        match self {
-            Self::Png(bytes) => Ok(bytes),
-            Self::Rgba(frame) => encode_rgba_to_png(&frame.rgba, frame.width, frame.height),
-        }
-    }
-
-    /// The capture as pixels, decoding a PNG.
-    pub fn into_rgba(self) -> Result<RgbaFrame> {
-        let frame = match self {
-            Self::Rgba(frame) => frame,
-            Self::Png(bytes) => {
-                let image = image::load_from_memory_with_format(&bytes, ImageFormat::Png)?;
-                let image = image.into_rgba8();
-                RgbaFrame {
-                    width: image.width(),
-                    height: image.height(),
-                    rgba: image.into_raw(),
-                }
-            }
-        };
-        let (w, h) = (frame.width, frame.height);
-        ensure_rgba_len(frame.rgba.len(), w, h, "CapturedImage::into_rgba")?;
+        let (w, h) = (self.width, self.height);
+        ensure_rgba_len(self.rgba.len(), w, h, "RgbaFrame")?;
         if w == 0 || h == 0 {
-            bail!("CapturedImage::into_rgba: invalid dimensions w={w} h={h}");
+            bail!("RgbaFrame: invalid dimensions w={w} h={h}");
         }
-        Ok(frame)
+        Ok((w, h))
     }
 
-    /// Downscale so neither edge exceeds `max_dim` (`0`: no cap), returning
-    /// `Ok(None)` when the image already fits. When resized, returns the
-    /// downscaled image alongside its prior `(width, height)`.
+    pub fn into_png(self) -> Result<Vec<u8>> {
+        encode_rgba_to_png(&self.rgba, self.width, self.height)
+    }
+
+    /// Downscale to the longest edge, keeping the original dimensions.
+    /// Returns `None` when the frame already fits or there is no cap.
     pub fn downscaled_to(&self, max_dim: u32) -> Result<Option<(Self, (u32, u32))>> {
-        if max_dim == 0 {
+        let (w, h) = self.dimensions()?;
+        if !needs_resize(w, h, max_dim) {
             return Ok(None);
         }
-        match self {
-            Self::Png(bytes) => {
-                let (w, h) = png_dimensions(bytes)?;
-                if !needs_resize(w, h, max_dim) {
-                    return Ok(None);
-                }
-                let png = resize_png_if_needed(bytes, max_dim)?;
-                Ok(Some((Self::Png(png), (w, h))))
-            }
-            Self::Rgba(frame) => {
-                let (w, h) = (frame.width, frame.height);
-                if !needs_resize(w, h, max_dim) {
-                    return Ok(None);
-                }
-                ensure_rgba_len(frame.rgba.len(), w, h, "CapturedImage::downscaled_to")?;
-                if w == 0 || h == 0 {
-                    bail!("CapturedImage::downscaled_to: invalid dimensions w={w} h={h}");
-                }
-                let (out_w, out_h) = resized_dimensions(w, h, max_dim);
-                let rgba = resize_rgba8(&frame.rgba, w, h, out_w, out_h);
-                Ok(Some((
-                    Self::Rgba(RgbaFrame {
-                        width: out_w,
-                        height: out_h,
-                        rgba,
-                    }),
-                    (w, h),
-                )))
-            }
-        }
+        let (width, height) = resized_dimensions(w, h, max_dim);
+        let rgba = resize_rgba8(&self.rgba, w, h, width, height);
+        Ok(Some((
+            Self {
+                width,
+                height,
+                rgba,
+            },
+            (w, h),
+        )))
     }
 
     /// Refuse a capture that the desktop action frame would distort, even
@@ -268,18 +188,18 @@ impl CapturedImage {
     /// Resize to the desktop action frame and report the original density.
     pub fn fit(self, frame: (u32, u32)) -> Result<(Self, f64)> {
         let scale = self.density(frame)?;
-        let (w, h) = self.dimensions()?;
+        let (w, h) = (self.width, self.height);
         let (to_w, to_h) = frame;
         if (w, h) == frame {
             return Ok((self, scale));
         }
-        let rgba = resize_rgba8(&self.into_rgba()?.rgba, w, h, to_w, to_h);
+        let rgba = resize_rgba8(&self.rgba, w, h, to_w, to_h);
         let resized = RgbaFrame {
             width: to_w,
             height: to_h,
             rgba,
         };
-        Ok((Self::Rgba(resized), scale))
+        Ok((resized, scale))
     }
 
     /// Downscale so neither edge exceeds `max_dim` (`0`: no cap) and encode.
@@ -290,30 +210,8 @@ impl CapturedImage {
     /// resizing the raw pixels gives the same image as resizing the decoded
     /// PNG, and both encode through the same encoder.
     pub fn encode(self, max_dim: u32, encoding: ScreenshotEncoding) -> Result<(Vec<u8>, u32, u32)> {
-        let RgbaFrame {
-            width: w,
-            height: h,
-            rgba,
-        } = match self {
-            Self::Png(bytes) => {
-                let (w, h) = png_dimensions(&bytes)?;
-                if encoding == ScreenshotEncoding::Png && !needs_resize(w, h, max_dim) {
-                    return Ok((bytes, w, h));
-                }
-                let png = resize_png_if_needed(&bytes, max_dim)?;
-                let (w, h) = png_dimensions(&png)?;
-                let out = match encoding {
-                    ScreenshotEncoding::Png => png,
-                    ScreenshotEncoding::Jpeg { quality } => png_bytes_to_jpeg(&png, quality)?,
-                };
-                return Ok((out, w, h));
-            }
-            Self::Rgba(frame) => frame,
-        };
-        ensure_rgba_len(rgba.len(), w, h, "CapturedImage::encode")?;
-        if w == 0 || h == 0 {
-            bail!("CapturedImage::encode: invalid dimensions w={w} h={h}");
-        }
+        let (w, h) = self.dimensions()?;
+        let rgba = self.rgba;
         let (out_w, out_h) = capped_dimensions(w, h, max_dim);
         let pixels = if (out_w, out_h) == (w, h) {
             rgba
@@ -354,7 +252,7 @@ fn needs_resize(w: u32, h: u32, max_dim: u32) -> bool {
     max_dim != 0 && (w > max_dim || h > max_dim)
 }
 
-/// The size [`CapturedImage::encode`] gives a `w`×`h` image capped at `max_dim`
+/// The size [`RgbaFrame::encode`] gives a `w`×`h` image capped at `max_dim`
 /// (`0`: no cap).
 pub fn capped_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     if needs_resize(w, h, max_dim) {
@@ -642,22 +540,14 @@ pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> Re
 
 /// Draw a red crosshair at pixel (cx, cy) of a PNG and return the new PNG.
 pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>> {
-    mark_and_encode(decode_png_to_rgba8(png_bytes)?, cx, cy)
+    crosshair_png(RgbaFrame::from_png(png_bytes)?, cx, cy)
 }
 
 /// [`crosshair_png_bytes`] on pixels that are still in memory: the same bytes
 /// without decoding the PNG they were encoded to.
 pub fn crosshair_png(frame: RgbaFrame, cx: f64, cy: f64) -> Result<Vec<u8>> {
-    let img = ImageBuffer::from_raw(frame.width, frame.height, frame.rgba)
+    let mut img = ImageBuffer::from_raw(frame.width, frame.height, frame.rgba)
         .ok_or_else(|| anyhow!("invalid RGBA buffer"))?;
-    mark_and_encode(img, cx, cy)
-}
-
-fn mark_and_encode(
-    mut img: ImageBuffer<image::Rgba<u8>, Vec<u8>>,
-    cx: f64,
-    cy: f64,
-) -> Result<Vec<u8>> {
     validate_crosshair_point(&img, cx, cy)?;
     draw_crosshair(&mut img, cx, cy);
     encode_rgba_to_png(&img, img.width(), img.height())
@@ -678,27 +568,6 @@ fn validate_crosshair_point(
         bail!("click point is outside the retained image");
     }
     Ok(())
-}
-
-/// Internal: decode PNG to a mutable RGBA8 image buffer.
-fn decode_png_to_rgba8(png_bytes: &[u8]) -> Result<ImageBuffer<image::Rgba<u8>, Vec<u8>>> {
-    let cursor = std::io::Cursor::new(png_bytes);
-    let decoder = image::codecs::png::PngDecoder::new(cursor)?;
-    let (w, h) = decoder.dimensions();
-    let color = decoder.color_type();
-    let mut buf = vec![0u8; decoder.total_bytes() as usize];
-    decoder.read_image(&mut buf)?;
-
-    let img: DynamicImage = match color {
-        ColorType::Rgba8 => DynamicImage::ImageRgba8(
-            ImageBuffer::from_raw(w, h, buf).ok_or_else(|| anyhow!("invalid RGBA buffer"))?,
-        ),
-        ColorType::Rgb8 => DynamicImage::ImageRgb8(
-            ImageBuffer::from_raw(w, h, buf).ok_or_else(|| anyhow!("invalid RGB buffer"))?,
-        ),
-        _ => bail!("unsupported color type for crosshair: {color:?}"),
-    };
-    Ok(img.to_rgba8())
 }
 
 /// Internal: draw the red ring + horizontal + vertical arms in place.
@@ -845,7 +714,7 @@ mod tests {
 
     #[test]
     fn png_from_raw_pixels_is_byte_identical_to_the_png_round_trip() {
-        let frame = CapturedImage::Rgba(gradient_frame(300, 200));
+        let frame = gradient_frame(300, 200);
         let png = frame.clone().into_png().unwrap();
         for max_dim in [0, 300, 1366, 120, 77] {
             let (bytes, w, h) = frame
@@ -859,15 +728,24 @@ mod tests {
     }
 
     #[test]
+    fn png_adapter_expands_grayscale_and_rejects_incomplete_frames() {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(&[0, 127], 2, 1, ColorType::L8.into())
+            .unwrap();
+        let frame = RgbaFrame::from_png(&bytes).unwrap();
+        assert_eq!(frame.dimensions().unwrap(), (2, 1));
+        assert_eq!(frame.rgba, [0, 0, 0, 255, 127, 127, 127, 255]);
+        assert!(RgbaFrame::from_png(&bytes[..24]).is_err());
+        assert!(RgbaFrame::from_png(b"not a PNG").is_err());
+    }
+
+    #[test]
     fn jpeg_keeps_the_resized_dimensions() {
-        for image in [
-            CapturedImage::Rgba(gradient_frame(300, 200)),
-            CapturedImage::Png(
-                CapturedImage::Rgba(gradient_frame(300, 200))
-                    .into_png()
-                    .unwrap(),
-            ),
-        ] {
+        let frame = gradient_frame(300, 200);
+        let decoded = RgbaFrame::from_png(&frame.clone().into_png().unwrap()).unwrap();
+        assert_eq!(frame, decoded);
+        for image in [frame, decoded] {
             let (bytes, w, h) = image
                 .encode(150, ScreenshotEncoding::Jpeg { quality: 80 })
                 .unwrap();
@@ -1080,14 +958,14 @@ mod tests {
                     rgba,
                 }
             };
-            let captured = CapturedImage::Rgba(frame);
+
             assert_eq!(
-                captured.dimensions().unwrap(),
+                frame.dimensions().unwrap(),
                 (w, h),
                 "original dims for {w}x{h}"
             );
-            let full_png = captured.clone().into_png().unwrap();
-            let (raw_png, out_w, out_h) = captured
+            let full_png = frame.clone().into_png().unwrap();
+            let (raw_png, out_w, out_h) = frame
                 .encode(max_dim, ScreenshotEncoding::Png)
                 .expect("raw encode");
             let round_trip = resize_png_if_needed(&full_png, max_dim).expect("png resize");
@@ -1104,11 +982,11 @@ mod tests {
         }
 
         for (w, h) in [(0, 0), (10, 0), (0, 10)] {
-            let empty = CapturedImage::Rgba(RgbaFrame {
+            let empty = RgbaFrame {
                 width: w,
                 height: h,
                 rgba: Vec::new(),
-            });
+            };
             assert!(empty.encode(5, ScreenshotEncoding::Png).is_err());
         }
     }
@@ -1178,11 +1056,9 @@ mod tests {
         }
         let frame = RgbaFrame::from_bgra(bgra, w, h).unwrap();
         let fixed = resize_rgba8_lanczos3_fixed(&frame.rgba, w, h, 80, 60);
-        let (png, out_w, out_h) = CapturedImage::Rgba(frame)
-            .encode(80, ScreenshotEncoding::Png)
-            .unwrap();
+        let (png, out_w, out_h) = frame.encode(80, ScreenshotEncoding::Png).unwrap();
         assert_eq!((out_w, out_h), (80, 60));
-        let decoded = decode_png_to_rgba8(&png).unwrap().into_raw();
+        let decoded = RgbaFrame::from_png(&png).unwrap().rgba;
         for buf in [&fixed, &decoded] {
             let at = |x: u32, y: u32| -> [u8; 4] {
                 let i = ((y * out_w + x) * 4) as usize;
@@ -1210,11 +1086,11 @@ mod tests {
 
     #[test]
     fn downscaled_to_resizes_only_when_exceeding_max_dim() {
-        let rgba = CapturedImage::Rgba(RgbaFrame {
+        let rgba = RgbaFrame {
             width: 160,
             height: 120,
             rgba: vec![42; 160 * 120 * 4],
-        });
+        };
         assert!(rgba.downscaled_to(0).unwrap().is_none());
         assert!(rgba.downscaled_to(160).unwrap().is_none());
         assert!(rgba.downscaled_to(200).unwrap().is_none());
@@ -1223,7 +1099,7 @@ mod tests {
         assert_eq!(resized.dimensions().unwrap(), (80, 60));
 
         let png_bytes = encode_rgba_to_png(&vec![7; 160 * 120 * 4], 160, 120).unwrap();
-        let png = CapturedImage::Png(png_bytes);
+        let png = RgbaFrame::from_png(&png_bytes).unwrap();
         assert!(png.downscaled_to(160).unwrap().is_none());
         let (resized_png, orig_png) = png.downscaled_to(80).unwrap().expect("resized png");
         assert_eq!(orig_png, (160, 120));

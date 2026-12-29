@@ -3441,19 +3441,21 @@ mod tests {
             "expected exhaustion WARN log, got: {logged:?}"
         );
 
-        // Because the thread exited instead of parking forever with
-        // `connected = false`, a subsequent feed for the same PID can retry.
-        let respawned = Arc::new(AtomicUsize::new(0));
-        let respawned_w = Arc::clone(&respawned);
-        assert!(!machine.feed(
-            "fresh-after-exhaust",
-            55_102,
-            Duration::from_secs(2),
-            move |_ready| {
-                respawned_w.fetch_add(1, Ordering::AcqRel);
-            },
-        ));
-        assert_eq!(respawned.load(Ordering::Acquire), 1);
+        // The callback signals before DesktopState drops its source. Until
+        // then a same-PID feed reuses the disconnected source. Only a fresh
+        // subscription can report success, and a parked one never will.
+        let wait = Duration::from_secs(2);
+        let reconnected = machine.poll(Instant::now() + wait, Duration::from_millis(1), || {
+            machine
+                .feed("fresh-after-exhaust", 55_102, wait, |ready| {
+                    ready.up(true, || {});
+                })
+                .then_some(())
+        });
+        assert!(
+            reconnected.is_some(),
+            "same-PID subscription never restarted"
+        );
     }
 
     #[test]

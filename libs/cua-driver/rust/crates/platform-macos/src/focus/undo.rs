@@ -106,6 +106,16 @@ impl Drop for SuppressionLease {
 }
 
 impl FocusState {
+    #[cfg(test)]
+    pub(super) fn suppression_until(&self, pid: i32) -> Option<Instant> {
+        self.lock()
+            .rights
+            .suppressions
+            .iter()
+            .find(|s| s.covers(pid))
+            .map(|s| s.until)
+    }
+
     /// Install a bounded suppression. An intentional activation supersedes
     /// every earlier one even when a native notification arrives late.
     pub(super) fn suppress(

@@ -2247,10 +2247,11 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
         "ApprovalHost route must survive grant revoke: {host_cdp}"
     );
 
-    // 4. Short-lived grant expires lazily on window() and connected() without calling revoke.
+    // 4. Expire the grant only after binding, without calling revoke.
     let exp_run = session("exp");
-    let expiry = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    grants.insert_with_expiry("existing_profile", GrantScope::All, Some(expiry));
+    grants
+        .grant_live("existing-profile", GrantScope::All, None)
+        .unwrap();
     assert_eq!(
         data(
             &Probe::new(Kind::Prepare, grant_engine.clone())
@@ -2270,10 +2271,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
             .await,
     );
     assert_eq!(exp_state["status"], "ok", "{exp_state}");
-    tokio::time::sleep_until(tokio::time::Instant::from_std(
-        expiry + std::time::Duration::from_millis(30),
-    ))
-    .await;
+    grants.expire_only_grant();
     let expired_cdp = data(
         &Probe::new(Kind::Cdp, grant_engine.clone())
             .invoke(json!({

@@ -28,7 +28,7 @@
         "broken_pins": {},
         "installable": true,
         "pins": {},
-        "version": "0.47.8-42"
+        "version": "0.47.8-43"
       },
       "packages": {
         "aquamarine": "0.16.0-2.4",
@@ -31247,9 +31247,9 @@
       }
     }
   ],
-  "generated_at": "2026-12-28T22:51:18Z",
+  "generated_at": "2026-12-29T02:55:45Z",
   "note": "CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.",
-  "run_url": "https://github.com/trycua/cua/actions/runs/52402081429",
+  "run_url": "https://github.com/trycua/cua/actions/runs/52436749728",
   "schema": 1,
   "tracked_packages": [
     "hyprland",

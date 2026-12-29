@@ -124,8 +124,11 @@ async def test_kicad_netlist_paths_are_literal(argv_of):
 async def test_windows_arguments_cannot_leave_their_quotes():
     command = await launched("godot", "windows", project_path="C:\\my game & calc")
     assert command.endswith('--path "C:\\my game & calc"')
-    with pytest.raises(ValueError):
-        await launched("godot", "windows", project_path='x" & calc & "')
+    for bad in ('x" & calc & "', "%COMSPEC%", "C:\\dir\\", "\\", "a\x00b", "a\nb", "a\rb"):
+        with pytest.raises(ValueError):
+            _shell.windows_arg(bad)
+        with pytest.raises(ValueError):
+            await launched("godot", "windows", project_path=bad)
 
 
 async def test_photoshop_default_prefix_is_in_the_home_directory(argv_of):
@@ -216,14 +219,37 @@ async def test_failed_scripts_are_not_reported_as_success():
     assert await BoundApp(get_app("notes"), Session("macos")).create_note(title="t", body="b")
 
 
+async def test_applescript_text_escapes_controls_and_rejects_nul():
+    sample = 'line1\nline2\rline3\t"quoted"\\slash\r\nend'
+    literal = _applescript.text(sample)
+    assert literal == '"line1\\nline2\\rline3\\t\\"quoted\\"\\\\slash\\r\\nend"'
+    assert "\n" not in literal and "\r" not in literal and "\t" not in literal
+    for value in ("", "\\n\\r\\t", "a\\\nb", HOSTILE, sample):
+        assert _applescript.parse(_applescript.text(value)) == value
+    with pytest.raises(ValueError):
+        _applescript.text("before\x00after")
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="needs osascript")
 async def test_real_osascript_round_trips_values():
     class Local(Session):
         async def run_command(self, command, *, check=True, timeout=None):
-            done = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
-            return {"stdout": done.stdout, "stderr": done.stderr, "exit_code": done.returncode}
+            done = subprocess.run(["sh", "-c", command], capture_output=True)
+            return {
+                "stdout": done.stdout.decode("utf-8"),
+                "stderr": done.stderr.decode("utf-8"),
+                "exit_code": done.returncode,
+            }
 
-    values = [HOSTILE, "tab\tand\nnewline", "caf\u00e9", ""]
+    values = [
+        HOSTILE,
+        "tab\tand\nnewline",
+        'line1\nline2\rline3\t"quoted"\\slash\r\nend',
+        "\\n\\r\\t",
+        "a\\\nb",
+        "caf\u00e9",
+        "",
+    ]
     literals = ", ".join(_applescript.text(value) for value in values)
     script = f"return {{{{{literals}}}, true, missing value, {{}}}}"
     assert await _applescript.fetch(Local(), script) == [values, True, None, []]

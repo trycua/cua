@@ -13,7 +13,15 @@ _ESCAPES = {"n": "\n", "r": "\r", "t": "\t"}
 
 def text(value: str) -> str:
     """``value`` as an AppleScript string literal."""
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    if "\x00" in value:
+        raise ValueError(f"not usable as an AppleScript string: {value!r}")
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
     return f'"{escaped}"'
 
 

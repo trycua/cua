@@ -16,6 +16,6 @@ def posix_path(path: str) -> str:
 
 def windows_arg(value: str) -> str:
     """``value`` as one double-quoted cmd.exe argument."""
-    if re.search(r'["\r\n]', value):
+    if re.search(r'["%\r\n\x00]', value) or value.endswith("\\"):
         raise ValueError(f"not usable as a Windows argument: {value!r}")
     return f'"{value}"'

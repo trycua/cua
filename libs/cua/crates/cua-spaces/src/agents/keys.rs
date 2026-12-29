@@ -110,34 +110,14 @@ pub fn shell_value(shell: &std::path::Path, name: &str) -> Option<String> {
 /// Runs `script` in a login, interactive `shell` with stdin closed, stopped
 /// after [`SHELL_WAIT`]; what it printed.
 fn run_shell(shell: &std::path::Path, script: &str) -> Option<String> {
-    let mut child = std::process::Command::new(shell)
+    let child = std::process::Command::new(shell)
         .args(["-l", "-i", "-c", script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut out, &mut s);
-        String::from_utf8_lossy(&s).into_owned()
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < SHELL_WAIT => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    reader.join().ok()
+    super::output::output_within(child, SHELL_WAIT).map(|(_, out, _)| out)
 }
 
 /// Which of [`shell_allowed`] your login shell has set (names only), in one
@@ -2482,6 +2462,27 @@ mod tests {
         );
         assert_eq!(shell_value(&shell, "PATH"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_the_profile_leaves_running_does_not_hold_up_the_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // The profile starts an agent that keeps the shell's output open.
+        let shell = dir.path().join("fake-shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nsleep 20 &\nOPENAI_API_KEY=sk-test-0000-1234; export OPENAI_API_KEY\nshift 3\nexec /bin/sh -c \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            shell_value(&shell, "OPENAI_API_KEY").as_deref(),
+            Some("sk-test-0000-1234")
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

@@ -915,7 +915,7 @@ pub(super) fn click_without_press(
 
     // Date and time segments take keyboard focus even though they aren't text roles.
     // If AX focus fails, keep the guarded pointer route below.
-    if selection.is_none() && text::is_date_or_time_part(element) {
+    if selection.is_none() && role == "AXIncrementor" && text::is_date_or_time_segment(element) {
         if let Ok(focused) = focus_text_entry(click, role, || None) {
             return Ok(Some(focused));
         }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.18](https://github.com/trycua/cua/compare/lume-v0.11.17...lume-v0.11.18) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume:** copy files with cp, stop starting VMs and suspend the named VM ([#11103](https://github.com/trycua/cua/issues/11103)) ([f06a0ef](https://github.com/trycua/cua/commit/f06a0ef9296ff5d4c6eeae9d0479fb5a0fd62281))
+
 ## [0.11.17](https://github.com/trycua/cua/compare/lume-v0.11.16...lume-v0.11.17) (2026-12-28)
 
 

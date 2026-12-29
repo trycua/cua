@@ -87,7 +87,7 @@ def load_episode(trace_dir: str | Path) -> Optional[Episode]:
     Returns ``None`` if the trace is missing the ``evaluate`` event (i.e. the
     task did not finish cleanly) or its result holds no finite reward.
     """
-    from cua_bench.runner.episode import reward_of
+    from cua_bench.runner.episode import EpisodeError, reward_of
     from datasets import load_from_disk
 
     ds = load_from_disk(str(trace_dir))
@@ -103,7 +103,10 @@ def load_episode(trace_dir: str | Path) -> Optional[Episode]:
     # A grader without a finite result says nothing about the model, so the episode has
     # no reward: counting it as 0 (or NaN) would skew the whole group's advantages.
     raw_result = json.loads(by_event["evaluate"][0]["data_json"]).get("result")
-    terminal_reward = reward_of(raw_result)
+    try:
+        terminal_reward = reward_of(raw_result)
+    except EpisodeError:
+        terminal_reward = None
     if terminal_reward is None or not math.isfinite(terminal_reward):
         print(f"[traces] Warning: no reward in {trace_dir}: {raw_result!r}")
         return None

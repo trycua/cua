@@ -193,7 +193,7 @@ async fn the_cache_stays_within_its_cap_under_churn_and_drops_the_least_recently
                 .used_ms
                 .saturating_sub(EVICTION_GRACE.as_millis() as u64 * 2)
                 .min(store::now_ms() - 1_000_000);
-            store::publish(&root, &e, false).unwrap();
+            store::publish(&root, &e, None).unwrap();
         }
         let on_disk = store::dir_size(&store::m_dir(&root));
         let held: u64 = c.entries().iter().map(|e| e.bytes).sum();
@@ -231,7 +231,7 @@ async fn a_mirror_nobody_uses_makes_room_for_another() {
     let age = |key: &str| {
         let mut e = store::entry(&root, key).unwrap();
         e.used_ms -= EVICTION_GRACE.as_millis() as u64 * 2;
-        store::publish(&root, &e, false).unwrap();
+        store::publish(&root, &e, None).unwrap();
     };
     assert!(matches!(c.ensure(&a).await, Outcome::Filled { .. }));
     age(&a.key);
@@ -994,7 +994,7 @@ async fn a_clone_during_a_refresh_has_every_object_its_refs_need() {
     assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
     add_commit(&src.join("a"), 70, 16);
     fetch_without_recording(&store::mirror_dir(&root, &repo.key), &repo);
-    store::stamp_fresh(&root, &repo.key).unwrap();
+    store::stamp_fresh(&root, &repo.key, store::now_ms()).unwrap();
     let dest = t.path().join("clone");
     let out = clone_like_a_space(&root, &repo.url, &dest, &[]);
     assert!(out.status.success(), "{out:?}");
@@ -1055,7 +1055,7 @@ async fn a_refresh_is_no_use_of_a_mirror() {
     assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
     let mut e = c.entries().remove(0);
     e.used_ms -= 3_600_000;
-    store::publish(&root, &e, false).unwrap();
+    store::publish(&root, &e, None).unwrap();
     for changed in [false, true] {
         if changed {
             add_commit(&src.join("a"), 72, 16);
@@ -1138,4 +1138,42 @@ async fn a_download_leaves_the_disk_its_free_space() {
     c.policy.free_bytes = |_| Some(crate::fill::KEEP_FREE_BYTES - 1);
     assert_eq!(c.ensure(&repo).await, full);
     assert_eq!(c.entries().len(), 1, "the mirror stays");
+}
+
+/// The remote can change while a download runs, so the time a Space trusts a
+/// mirror for counts from when the remote's refs were read.
+#[tokio::test]
+async fn a_long_download_does_not_make_a_mirror_look_fresher_than_it_is() {
+    /// When room for the download was looked at: after the refs were read.
+    fn slow(root: &Path) -> Option<u64> {
+        let seen = root.join("seen");
+        if !seen.exists() {
+            std::fs::write(seen, (store::now_ms() / 1000).to_string()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        None
+    }
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy.free_bytes = slow;
+    let secs = |p: PathBuf| -> u64 { std::fs::read_to_string(p).unwrap().trim().parse().unwrap() };
+    for refresh in [false, true] {
+        if refresh {
+            add_commit(&src.join("a"), 74, 16);
+            std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+            std::fs::remove_file(root.join("seen")).unwrap();
+        }
+        let out = c.ensure(&repo).await;
+        assert!(!matches!(out, Outcome::Skipped(_)), "{out:?}");
+        let (fresh, seen) = (
+            secs(store::side(&root, &repo.key, "fresh")),
+            secs(root.join("seen")),
+        );
+        assert!(
+            fresh > 1 && fresh <= seen,
+            "refresh {refresh}: {fresh} > {seen}"
+        );
+        assert!(c.entries()[0].refreshed_ms / 1000 <= seen);
+    }
 }

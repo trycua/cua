@@ -140,6 +140,74 @@ impl HookReport {
     }
 }
 
+/// Where `line` ends a private key: just past its `END` marker.
+fn key_end(line: &str) -> Option<usize> {
+    let at = line.find("-----END ")? + 9;
+    let close = at + line[at..].find("-----")?;
+    line[at..close].contains("PRIVATE KEY").then_some(close + 5)
+}
+
+/// Whether `line` can be inside a private key: base64 alone, or after what a
+/// tool puts in front of a line.
+fn key_body(line: &str) -> bool {
+    let Some(last) = line.split_whitespace().next_back() else {
+        return true;
+    };
+    last.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        && (last.len() >= 40 || last == line.trim())
+}
+
+/// `lines` with secrets blanked, and whether each had one. A private key
+/// spans lines, so its body is blanked too: up to its `END` line, or, when
+/// the output has none, as far as lines look like one (a message that only
+/// names the header keeps what follows it).
+fn redact(lines: &[&str]) -> Vec<(String, bool)> {
+    let blank = |l: &str| "*".repeat(l.len());
+    let last_end = lines.iter().rposition(|l| key_end(l).is_some());
+    let mut out: Vec<(String, bool)> = Vec::with_capacity(lines.len());
+    // Inside a key that started on an earlier line.
+    let mut in_key = false;
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim_end_matches('\r');
+        let end = key_end(line);
+        let mut from = 0;
+        if in_key {
+            if let Some(e) = end {
+                from = e;
+                in_key = false;
+            } else if last_end.is_some_and(|l| l > i) || key_body(line) {
+                out.push((blank(line), true));
+                continue;
+            } else {
+                in_key = false;
+            }
+        } else if let Some(e) = end.filter(|e| !line[..*e].contains("-----BEGIN ")) {
+            // The output starts inside a key.
+            from = e;
+            for (text, hit) in out.iter_mut().rev() {
+                if text.is_empty() || *hit || !key_body(text) {
+                    break;
+                }
+                (*text, *hit) = (blank(text), true);
+            }
+        }
+        let mut rest = line.as_bytes()[from..].to_vec();
+        let kinds = cua_volume::scan::redact_line(&mut rest);
+        if kinds.contains(&"private key")
+            && let Some(at) = line.rfind("-----BEGIN ")
+        {
+            // Unless it ends on this line, or with the string it is in.
+            in_key = key_end(&line[at..]).is_none() && !line[at..].contains('"');
+        }
+        out.push((
+            blank(&line[..from]) + &String::from_utf8_lossy(&rest),
+            from > 0 || !kinds.is_empty(),
+        ));
+    }
+    out
+}
+
 /// The last `n` lines of `out`, with secrets blanked (and how many lines
 /// had one).
 pub fn tail_redacted(out: &[u8], n: usize) -> (Vec<String>, usize) {
@@ -150,18 +218,11 @@ pub fn tail_redacted(out: &[u8], n: usize) -> (Vec<String>, usize) {
     } else {
         text.split('\n').collect()
     };
-    let mut redacted = 0;
-    let tail = lines[lines.len().saturating_sub(n)..]
-        .iter()
-        .map(|l| {
-            let mut b = l.trim_end_matches('\r').as_bytes().to_vec();
-            if !cua_volume::scan::redact_line(&mut b).is_empty() {
-                redacted += 1;
-            }
-            String::from_utf8_lossy(&b).into_owned()
-        })
-        .collect();
-    (tail, redacted)
+    // All of it, then the tail: a key may start before the tail does.
+    let mut lines = redact(&lines);
+    lines.drain(..lines.len().saturating_sub(n));
+    let redacted = lines.iter().filter(|(_, hit)| *hit).count();
+    (lines.into_iter().map(|(l, _)| l).collect(), redacted)
 }
 
 /// How a hook ran.
@@ -566,6 +627,40 @@ mod tests {
         assert!(!tail.join("\n").contains("sk-ant"));
         assert_eq!(tail_redacted(b"", 40), (vec![], 0));
         assert_eq!(tail_redacted(b"one", 40).0, ["one"]);
+    }
+
+    #[test]
+    fn a_private_key_is_blanked_on_every_line_it_spans() {
+        // Built at runtime so this file does not trip secret scanners.
+        let begin = format!("-----BEGIN {} KEY-----", "RSA PRIVATE");
+        let end = format!("-----END {} KEY-----", "RSA PRIVATE");
+        let body: Vec<String> = (0..50)
+            .map(|i| format!("MIIE{i:02}{}", "Ab9+".repeat(14)))
+            .collect();
+        let body = body.join("\n");
+        let clean = |out: &str, n: usize| {
+            let (tail, redacted) = tail_redacted(out.as_bytes(), n);
+            assert!(!tail.join("\n").contains("MIIE"), "{tail:?}");
+            (tail, redacted)
+        };
+        let whole = format!("start\nKEY=\"{begin}\n{body}\n{end}\" set\nfailed");
+        let (tail, redacted) = clean(&whole, 100);
+        assert_eq!(redacted, 52);
+        assert_eq!((tail[0].as_str(), tail[53].as_str()), ("start", "failed"));
+        assert!(tail[52].ends_with("*\" set"), "{}", tail[52]);
+        // It starts before the tail, or before what was kept.
+        let (tail, redacted) = clean(&whole, 10);
+        assert_eq!((tail.len(), redacted), (10, 9));
+        let (tail, _) = clean(&format!("{body}\n{end}\nfailed"), 60);
+        assert_eq!(tail[51], "failed");
+        // It was cut off, plainly and behind a tool's prefix.
+        let (tail, _) = clean(&format!("{begin}\n{body}\nexit: failed"), 60);
+        assert_eq!(tail[51], "exit: failed");
+        let prefixed = body.replace('\n', "\n#7 0.1 ");
+        clean(&format!("#7 0.1 {begin}\n#7 0.1 {prefixed}"), 60);
+        // A message about a key hides nothing else.
+        let (tail, redacted) = clean(&format!("no start line: {begin}\nsetup: exit 1"), 60);
+        assert_eq!((tail[1].as_str(), redacted), ("setup: exit 1", 1));
     }
 
     /// Against the in-process spacesd: the lookup reads the guest's files,

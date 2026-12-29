@@ -29,7 +29,8 @@ enum State {
 /// this. It is past every screen edge and safe to add to a position.
 const MAX_PARAMETER: i64 = 65535;
 
-/// Longest OSC string kept. A longer one is read to its end and dropped.
+/// Longest OSC string, and most parameter or intermediate bytes of a CSI
+/// sequence, kept. A longer one is read to its end and dropped.
 const MAX_STRING: usize = 1 << 16;
 
 #[derive(Clone, Copy)]
@@ -255,10 +256,28 @@ impl TerminalEmulator {
 
     fn csi(&mut self, byte: u8) {
         match byte {
-            0x30..=0x3f => self.parameter_bytes.push(byte),
-            0x20..=0x2f => self.intermediate_bytes.push(byte),
+            0x20..=0x3f => {
+                let kept = if byte >= 0x30 {
+                    &mut self.parameter_bytes
+                } else {
+                    &mut self.intermediate_bytes
+                };
+                // One byte over the limit marks the sequence as too long.
+                if kept.len() <= MAX_STRING {
+                    kept.push(byte);
+                }
+            }
             0x40..=0x7e => {
-                self.dispatch_csi(byte);
+                if self
+                    .parameter_bytes
+                    .len()
+                    .max(self.intermediate_bytes.len())
+                    > MAX_STRING
+                {
+                    self.unsupported_sequences += 1;
+                } else {
+                    self.dispatch_csi(byte);
+                }
                 self.state = State::Ground;
             }
             _ => {
@@ -920,5 +939,25 @@ pub fn terminal_width(character: &str) -> usize {
         | 0x1FA70..=0x1FAFF
         | 0x20000..=0x3FFFD => 2,
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_endless_control_sequence_is_not_kept() {
+        for byte in ["1", " "] {
+            let mut emulator = TerminalEmulator::new(10, 2);
+            emulator.feed_str("\x1b[");
+            emulator.feed_str(&byte.repeat(4 * MAX_STRING));
+            assert!(emulator.parameter_bytes.len() <= MAX_STRING + 1);
+            assert!(emulator.intermediate_bytes.len() <= MAX_STRING + 1);
+            // Read to its end, dropped, and the text after it renders.
+            emulator.feed_str("Cok");
+            assert_eq!(emulator.unsupported_sequences, 1);
+            assert_eq!(emulator.screen.line(0), "ok");
+        }
     }
 }

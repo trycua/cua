@@ -144,6 +144,12 @@ extension VMDirectory {
         statePath.exists()
     }
 
+    /// Refuses a disk resize while a saved state exists: the resumed guest would
+    /// write its old file system and partition map over the resized disk.
+    func requireNoSavedState(vmName: String) throws {
+        guard !hasSavedState() else { throw DiskResizeError.savedState(vmName) }
+    }
+
     /// Drops the saved machine state: once the VM booted or resumed, its
     /// disk no longer matches the memory the state holds.
     func discardSavedState() {

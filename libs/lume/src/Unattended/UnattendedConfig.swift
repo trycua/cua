@@ -38,6 +38,21 @@ struct HealthCheck: Codable, Sendable {
         self.retries = retries
         self.retryDelay = retryDelay
     }
+
+    /// The longest accepted `timeout` and `retry_delay`: one day.
+    static let maximumSeconds = 24 * 60 * 60
+
+    /// Refuses a wait that is negative or too long to run, before any VM is made.
+    func validate() throws {
+        for (field, seconds) in [("timeout", timeout), ("retry_delay", retryDelay)] {
+            guard let seconds else { continue }
+            guard (0...Self.maximumSeconds).contains(seconds) else {
+                throw UnattendedConfigError.invalidValue(
+                    field: "health_check.\(field)",
+                    reason: "\(seconds) is not between 0 and \(Self.maximumSeconds) seconds")
+            }
+        }
+    }
 }
 
 /// Configuration for unattended macOS installation
@@ -125,7 +140,9 @@ struct UnattendedConfig: Codable, Sendable {
     /// Parse configuration from a YAML string
     static func parse(yaml: String) throws -> UnattendedConfig {
         let decoder = YAMLDecoder()
-        return try decoder.decode(UnattendedConfig.self, from: yaml)
+        let config = try decoder.decode(UnattendedConfig.self, from: yaml)
+        try config.healthCheck?.validate()
+        return config
     }
 }
 
@@ -135,6 +152,7 @@ enum UnattendedConfigError: Error, LocalizedError {
     case invalidYaml(String)
     case missingRequiredField(String)
     case presetNotFound(String)
+    case invalidValue(field: String, reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -144,6 +162,8 @@ enum UnattendedConfigError: Error, LocalizedError {
             return "Invalid YAML in unattended config: \(message)"
         case .missingRequiredField(let field):
             return "Missing required field in unattended config: \(field)"
+        case .invalidValue(let field, let reason):
+            return "Invalid \(field) in unattended config: \(reason)"
         case .presetNotFound(let name):
             let available = UnattendedConfig.availablePresets()
             if available.isEmpty {

@@ -607,7 +607,7 @@ extension Server {
                 let capacityError = Self.macOSGuestCapacityError(
                     targetOS: target.os,
                     runningMacOSGuests: Self.runningMacOSGuestCount(
-                        try controller.runningVMs(), excluding: target.name)
+                        try controller.runningVMs(), excluding: target)
                 )
             {
                 return HTTPResponse(
@@ -1070,9 +1070,15 @@ extension Server {
         os.lowercased() == "macos"
     }
 
-    /// The running macOS guests in `vms`, leaving out the VM named `excluding`.
-    static func runningMacOSGuestCount(_ vms: [VMDetails], excluding name: String? = nil) -> Int {
-        vms.filter { $0.status == "running" && isMacOSGuest($0.os) && $0.name != name }.count
+    /// The running macOS guests in `vms`, leaving out `target`. VMs in
+    /// different storage locations can share a name.
+    static func runningMacOSGuestCount(
+        _ vms: [VMDetails], excluding target: VMDetails? = nil
+    ) -> Int {
+        vms.filter {
+            $0.status == "running" && isMacOSGuest($0.os)
+                && !($0.name == target?.name && $0.locationName == target?.locationName)
+        }.count
     }
 
     /// Why a VM with `targetOS` may not start while `runningMacOSGuests` macOS

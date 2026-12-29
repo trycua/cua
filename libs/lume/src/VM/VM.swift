@@ -1269,6 +1269,7 @@ class VM {
                 vmDirContext.config.setDiskSize(newSize)  // keep in-memory config fresh
             }
         } else {
+            try vmDirContext.dir.requireNoSavedState(vmName: vmDirContext.name)
             if options.dryRun {
                 try vmDirContext.dir.requireDiskGrowth(to: newSize)
                 return

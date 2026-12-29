@@ -7,7 +7,11 @@
 //! server (`cua mcp`) in each agent's own config with a structured,
 //! backed-up, reversible edit. The app keeps no config writers of its own.
 
+use std::path::PathBuf;
+
 use cua_agent_setup::{AgentSetup, AgentStatus, Change, McpServer, Outcome, Parts};
+
+use crate::installer::{mcp_command, CliInstaller};
 
 /// One settings row: the app core's (`agents::agent_settings_row`), the
 /// same rows the SwiftUI app shows.
@@ -94,10 +98,25 @@ fn rows_for(setup: &AgentSetup, ids: &[String], failures: &[Outcome]) -> Vec<Age
         .collect()
 }
 
-/// `cua mcp`, launched through the app's own `cua` (sidecar, `CUA_BIN` or
-/// PATH) so GUI agents do not depend on a shell PATH.
+/// `cua mcp`, launched through `CUA_BIN`, the CLI the installer's agent step
+/// uses ([`mcp_command`]), or any other `cua` of the app, by absolute path so
+/// GUI agents do not depend on a shell PATH.
 fn server(setup: &AgentSetup) -> McpServer {
-    match crate::core::find_cua_bin() {
+    let cli = std::env::current_exe()
+        .ok()
+        .map(|exe| CliInstaller::from_env(&exe));
+    server_for(setup, crate::core::cua_bin_override(), cli.as_ref())
+}
+
+fn server_for(
+    setup: &AgentSetup,
+    cua_bin: Option<PathBuf>,
+    cli: Option<&CliInstaller>,
+) -> McpServer {
+    match cua_bin
+        .or_else(|| cli.and_then(mcp_command))
+        .or_else(crate::core::find_cua_bin)
+    {
         Some(p) => McpServer::new(p.display().to_string()),
         None => McpServer::default_for(setup.env()),
     }
@@ -142,6 +161,25 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = AgentSetup::new(HostEnv::isolated(d.path()));
         (d, s)
+    }
+
+    #[test]
+    fn mcp_entry_prefers_cua_bin_then_the_installed_cli_over_the_bundled_one() {
+        let (d, s) = home();
+        let bundled = "/tmp/.mount_CuaSpaces/usr/bin/cua";
+        let cli = crate::installer::tests::cli_in(d.path(), bundled);
+        assert_eq!(server_for(&s, None, Some(&cli)).command, bundled);
+        let target = cli.target();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "cli").unwrap();
+        assert_eq!(
+            server_for(&s, None, Some(&cli)).command,
+            target.display().to_string()
+        );
+        assert_eq!(
+            server_for(&s, Some("/dev/cua".into()), Some(&cli)).command,
+            "/dev/cua"
+        );
     }
 
     #[test]

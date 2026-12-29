@@ -407,7 +407,7 @@ public final class SystemSSHClient: Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
         process.arguments = sshArguments(
-            extraArgs: ["\(user)@\(host)", command],
+            command: command,
             connectTimeout: Self.connectTimeoutSeconds(for: timeout)
         )
 
@@ -740,7 +740,7 @@ public final class SystemSSHClient: Sendable {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
-        process.arguments = sshArguments(extraArgs: ["-t", "\(user)@\(host)"])
+        process.arguments = sshArguments(options: ["-t"])
 
         process.environment = askpassEnvironment(askpassPath)
 
@@ -761,8 +761,12 @@ public final class SystemSSHClient: Sendable {
 
     // MARK: - Private
 
-    private func sshArguments(
-        extraArgs: [String],
+    /// The arguments that run `command` on the guest, or a login shell without one.
+    /// The user name can come from a setup file or a request: `--` keeps ssh from
+    /// reading one such as `-oProxyCommand=...` as an option that runs on the host.
+    func sshArguments(
+        options: [String] = [],
+        command: String? = nil,
         connectTimeout: Int = defaultConnectTimeoutSeconds
     ) -> [String] {
         var args = [
@@ -776,7 +780,8 @@ public final class SystemSSHClient: Sendable {
             args += ["-p", "\(port)"]
         }
 
-        args += extraArgs
+        args += options + ["--", "\(user)@\(host)"]
+        if let command { args.append(command) }
         return args
     }
 
@@ -850,7 +855,7 @@ public final class SystemSSHClient: Sendable {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: Self.sshExecutablePath)
-        process.arguments = sshArguments(extraArgs: ["\(user)@\(host)", command])
+        process.arguments = sshArguments(command: command)
 
         process.environment = askpassEnvironment(askpassPath)
 

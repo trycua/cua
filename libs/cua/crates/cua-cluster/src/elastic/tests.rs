@@ -928,3 +928,58 @@ fn a_lone_interactive_space_is_sized_with_a_small_machine() {
     let more = scale::expected_more(&arrivals, 1_000_300, 60, 3600, 0, 1);
     assert!(more > 0);
 }
+
+/// A pinned machine count is filled within every limit: a provider's machine
+/// limit and its core quota hold, and another provider's machines fill in.
+#[test]
+fn a_pinned_count_stays_within_provider_limits_and_quota() {
+    let g = [group("few", 1, 1000, 1024, 600, Latency::Batch)];
+    let offers = [
+        Offer {
+            max_new: 1,
+            ..aws("small", 4, 16, 0.10, false)
+        },
+        hetzner("small", 4, 16, 0.20, "amd64"),
+    ];
+    let c = Constraints {
+        pins: Pins {
+            new_hosts: Some(3),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let count = |p: &Plan, who: &str| p.new_hosts.iter().filter(|n| n.provider == who).count();
+    let p = greedy(&g, &[], &offers, &c);
+    assert_eq!((count(&p, "aws"), count(&p, "hetzner")), (1, 2), "{p:#?}");
+    plan_valid(&p, &g, &[], &offers, &c).unwrap();
+
+    let offers = [Offer {
+        quota: "aws/standard".into(),
+        vcpus: 4,
+        ..aws("small", 4, 16, 0.10, false)
+    }];
+    let c = Constraints {
+        quota_left: [("aws/standard".to_string(), 8)].into(),
+        ..c
+    };
+    let p = greedy(&g, &[], &offers, &c);
+    assert_eq!(count(&p, "aws"), 2, "8 vCPUs left hold two: {p:#?}");
+}
+
+/// Spending limits already passed do not refuse a plan that adds nothing.
+#[test]
+fn a_plan_that_adds_nothing_is_valid_over_the_caps() {
+    let g = [group("few", 1, 1000, 1024, 600, Latency::Batch)];
+    let h = [mac("mac", 8, 16)];
+    let c = Constraints {
+        max_usd_per_hour: Some(1.0),
+        running_usd_per_hour: 2.0,
+        budget_left_usd: Some(-1.0),
+        relay_limit: 2,
+        relay_used: 3,
+        ..Default::default()
+    };
+    let p = solve(&g, &h, &[], &c);
+    assert!(p.unplaced.is_empty(), "{p:#?}");
+    plan_valid(&p, &g, &h, &[], &c).unwrap();
+}

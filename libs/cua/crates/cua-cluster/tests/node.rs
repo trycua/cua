@@ -1048,3 +1048,35 @@ async fn the_feed_never_answers_more_than_a_client_takes() {
     }
     panic!("only {got:?}");
 }
+
+/// The newest record passing its retention does not make a scheduler's
+/// cursor look ahead of the ledger: nothing is served to it again.
+#[tokio::test(start_paused = true)]
+async fn a_cursor_stands_when_the_newest_record_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), 4);
+    cfg.retention = Duration::from_millis(1);
+    let jobs = NodeJobs::open(cfg, Arc::new(FakeExec::new())).unwrap();
+    jobs.run_batch(vec![spec("long", 1, &["hang"])], "s").await;
+    jobs.run_batch(vec![spec("short", 1, &["echo", "x"])], "s")
+        .await;
+    let mut cursor = 0;
+    for _ in 0..5000 {
+        let feed = jobs.list(0, 0, Duration::ZERO, false).await;
+        if feed.jobs.iter().any(|j| j.state == "succeeded") {
+            cursor = feed.next_seq;
+            break;
+        }
+        // The ledger is written by a real thread, on real time.
+        std::thread::sleep(Duration::from_millis(1));
+        tokio::task::yield_now().await;
+    }
+    assert!(cursor > 0, "the short job's end is in the feed");
+    std::thread::sleep(Duration::from_millis(5));
+    // Past the runner's next sweep.
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert!(jobs.get("short").is_none(), "the ended job is forgotten");
+    assert!(jobs.get("long").is_some());
+    let next = jobs.list(cursor, 0, Duration::ZERO, false).await;
+    assert_eq!((next.jobs.len(), next.next_seq), (0, cursor));
+}

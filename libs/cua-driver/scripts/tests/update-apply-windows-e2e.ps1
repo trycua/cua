@@ -76,8 +76,8 @@ try {
     Write-Host "could not read the installer's baked version, using the newest release: $_"
 }
 Write-Host "Updater target (installer's stable version): $latest"
-# 0.88.0 removed the updater; older installs keep using theirs.
-$versions = @($versions | Where-Object { $_ -lt $latest -and $_ -lt [version]'0.88.0' })
+# 0.88.0 shipped without the updater.
+$versions = @($versions | Where-Object { $_ -lt $latest -and $_ -ne [version]'0.88.0' })
 Assert-True ($versions.Count -ge 1) 'need a published release below the updater target to test an update'
 $from = $versions[0].ToString()
 Write-Host "Updating from cua-driver $from"

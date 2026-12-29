@@ -150,9 +150,13 @@ any permission or display error `doctor` reports before you go on.
 
 ## 3. Connect your agent
 
-Connect every agent on this computer with the [Cua CLI](/cua-cli). It adds the
-`cua-driver` MCP server and installs the skill, which teaches the agent to use
-Cua Driver well:
+The installer already ran `cua-driver connect`, which connects Claude Code,
+Codex, Cursor and Factory Droid if they are installed. Run it again after you
+install one of them.
+
+To connect every other agent on this computer too, use the [Cua CLI](/cua-cli).
+It adds the `cua-driver` MCP server and installs the skill, which teaches the
+agent to use Cua Driver well:
 
 ```bash test="cli-shape" id="cua-connect-setup-driver"
 cua connect setup --cua-driver

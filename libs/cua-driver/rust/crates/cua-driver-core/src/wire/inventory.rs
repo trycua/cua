@@ -17,6 +17,7 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
         | "list_sessions"
         | "get_agent_cursor_state"
         | "get_recording_state"
+        | "check_for_update"
         | "health_report"
         | "probe" => "r0",
         "click"

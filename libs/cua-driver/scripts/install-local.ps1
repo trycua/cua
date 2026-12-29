@@ -312,6 +312,10 @@ if (-not $NoPathUpdate) {
     Write-Step "skipping User PATH update (-NoPathUpdate)"
 }
 
+# Agent skill pack symlinks: NOT auto-created. Run
+# `cua-driver skills install --local` to symlink agent dirs to the
+# staged copy at $StagedSkills above.
+
 # ---------- Done -----------------------------------------------------------
 
 Write-Host ""
@@ -369,7 +373,7 @@ if ($AutoStart) {
 # Unified post-install hints come from a single shared text file so the
 # 4 Rust installers (this script + install-local.sh + install.ps1 +
 # _install-rust.sh) never drift. The .txt holds the OS-agnostic bulk
-# (agent setup / permissions / docs link) with {{BINARY}}
+# (Try-it / skill pack / MCP setup / docs link) with {{BINARY}}
 # placeholders; OS-specific bits stay inline below.
 $installedBinary = Join-Path $VisibleBinDir $BinaryName
 $HintsTxt = Join-Path $ScriptDir "post-install-hints.txt"
@@ -385,7 +389,7 @@ if (Test-Path -LiteralPath $HintsTxt) {
 } else {
     # Repo layout changed or .txt missing — fall back to one-line
     # essentials so users still know what to do next.
-    Write-Host "Next steps: cua connect setup --cua-driver  |  $installedBinary doctor"
+    Write-Host "Next steps: $installedBinary --version  |  $installedBinary mcp-config  |  $installedBinary skills install"
     Write-Host "Docs: https://github.com/trycua/cua/tree/main/libs/cua-driver/rust"
 }
 
@@ -399,8 +403,8 @@ if (-not (Test-Path -LiteralPath $releaseBinary -PathType Leaf)) {
     Write-Host ""
     Write-Host "Migration note: the published cua-driver CLI is not installed at $releaseBinary." -ForegroundColor Yellow
     Write-Host "  Existing MCP clients configured for 'cua-driver' will not use this local build." -ForegroundColor Yellow
-    Write-Host "  To connect your agents to the local build, run:"
-    Write-Host "    cua connect setup --cua-driver --mcp-command `"$installedBinary`""
+    Write-Host "  To configure Codex for the local build, run:"
+    Write-Host "    $installedBinary mcp-config --client codex"
     Write-Host "  To restore the published product instead, run:"
     Write-Host "    irm https://cua.ai/driver/install.ps1 | iex"
 }

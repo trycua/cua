@@ -139,6 +139,33 @@ class RepositoryContracts(unittest.TestCase):
     def test_bundled_skills_match_upstream(self):
         subprocess.run(["bash", "libs/cua/scripts/sync-skills.sh", "--check"], cwd=ROOT, check=True)
 
+    def test_driver_cli_keeps_every_public_command(self):
+        """The compiled check is compatibility_contract_test.rs; this one needs no build."""
+        fixture = json.loads((ROOT / "libs/cua-driver/compat-fixtures/cli.json").read_text())
+        source = (DRIVER / "crates/cua-driver/src/cli/args.rs").read_text()
+        body = re.search(r"^pub enum Cmd \{\n(.*?)^\}", source, re.M | re.S).group(1)
+        # One entry per variant: its name, then everything up to the next one.
+        parts = re.split(r"^    ([A-Z]\w*)", body, flags=re.M)
+        variants = {
+            re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower(): fields
+            for name, fields in zip(parts[1::2], parts[2::2])
+        }
+        required = fixture["commands"]
+        self.assertGreaterEqual(len(required), 28, "removing a public command is a breaking change")
+        self.assertEqual(set(required) - set(variants), set(), "args.rs lost a public command")
+        for command, option in (("doctor", "fix"), ("update", "apply")):
+            self.assertIn([f"--{option}", "flag"], required[command])
+        self.assertRegex(variants["update"], r"(?m)^        apply: bool,$")
+        for command in ("doctor", "test", "diagnose"):
+            self.assertIn("(DoctorArgs)", variants[command])
+        self.assertRegex(source, r"(?s)pub struct DoctorArgs \{.*?\n    pub fix: bool,\n")
+        for command, names in fixture["subcommands"].items():
+            enum = re.search(rf"^pub enum {command.title()}Command \{{\n(.*?)^\}}", source, re.M | re.S).group(1)
+            found = {
+                re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower() for name in re.findall(r"^    ([A-Z]\w*)", enum, re.M)
+            }
+            self.assertEqual(set(names) - found, set(), f"args.rs lost a `{command}` subcommand")
+
     def test_isolated_desktop_registration(self):
         checker = ROOT / ".cursor/skills/verify-cua-spaces/scripts/check-registration.py"
         row = dict(

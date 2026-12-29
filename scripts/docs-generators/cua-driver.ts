@@ -137,12 +137,12 @@ export const CLI_GROUPS: CliGroup[] = [
     slug: 'serve-and-configure',
     title: 'Serve and configure',
     summary:
-      'Serve MCP and call tools from the shell; run the daemon; grant permissions and diagnose; configure the driver and telemetry',
+      'Serve MCP and call tools from the shell; connect agents; run the daemon; grant permissions and diagnose; update and configure the driver',
     commands: [
-      'mcp', 'list-tools', 'describe', 'call', 'dump-docs',
+      'mcp', 'list-tools', 'describe', 'call', 'connect', 'mcp-config', 'skills', 'manifest', 'dump-docs',
       'serve', 'stop', 'status', 'sessions', 'grant', 'revoke', 'autostart',
-      'permissions', 'kwin-capture', 'doctor',
-      'config', 'telemetry', 'version',
+      'permissions', 'kwin-capture', 'doctor', 'diagnose', 'test',
+      'config', 'telemetry', 'update', 'check-update', 'channel', 'version',
     ],
   },
   {
@@ -245,8 +245,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'maintenance',
     title: 'Configuration and maintenance tools',
-    summary: 'Configuration, permissions and health',
-    tools: ['get_config', 'set_config', 'check_permissions', 'health_report'],
+    summary: 'Configuration, permissions, health and updates',
+    tools: ['get_config', 'set_config', 'check_permissions', 'health_report', 'check_for_update'],
   },
 ];
 

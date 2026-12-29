@@ -235,7 +235,9 @@ pub fn run_mcp_proxy(
     let socket = socket.unwrap_or_else(default_socket_path);
     let path = socket.clone();
     let ensure = move || ensure_mcp_daemon(&path, &grants);
-    ensure()?;
+    let ready = ensure();
+    crate::telemetry::capture_mcp_startup(ready.is_ok());
+    ready?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

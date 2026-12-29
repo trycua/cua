@@ -156,6 +156,7 @@ theme animations.
 | `health_report`            | `system.health.inspect`                               |
 | `get_config`               | `config.inspect`                                      |
 | `set_config`               | `config.update`                                       |
+| `check_for_update`         | `update.inspect`                                      |
 
 ## Platform tools
 

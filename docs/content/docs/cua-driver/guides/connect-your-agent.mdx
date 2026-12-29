@@ -28,6 +28,13 @@ other MCP servers are kept. Restart the agent afterwards. The
 [supported agents](/cua-cli/guides/mcp-server#supported-agents) and their config
 files are listed with the CLI.
 
+Without the Cua CLI, `cua-driver connect` does the same for Claude Code, Codex,
+Cursor and Factory Droid:
+
+```bash test="cli-shape" id="cua-driver-connect"
+cua-driver connect
+```
+
 To install the CLI and Cua Driver and connect every agent in one step:
 
 ```bash skip="host-install"
@@ -36,7 +43,9 @@ curl -fsSL https://cua.ai/install.sh | sh -s -- --select cua-driver
 
 ## Register the MCP server by hand
 
-Any other MCP client launches `cua-driver mcp`:
+`cua-driver mcp-config <client>` prints the exact command or JSON for one client
+with your binary's path, and installs the skill for it (`--no-skills` skips
+that). Any other MCP client launches `cua-driver mcp`:
 
 | Harness | Setup | Notes |
 | --- | --- | --- |
@@ -93,7 +102,8 @@ server. To install only the skill:
 cua connect setup --cua-driver --skills-only
 ```
 
-For an agent the CLI does not list, copy
+`cua-driver skills install` does the same without the Cua CLI, and
+`cua-driver skills status` shows where it is linked. For any other agent, copy
 [`Skills/cua-driver`](https://github.com/trycua/cua/tree/main/libs/cua-driver/rust/Skills/cua-driver)
 into its skills folder.
 OpenClaw can use ClawHub instead: `clawhub install @cua/driver`. Cua Driver

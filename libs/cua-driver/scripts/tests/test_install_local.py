@@ -224,12 +224,12 @@ esac
     # after the shared hints instead of aliasing the local build to it.
     release_bin = install_bin / "cua-driver"
     assert not release_bin.exists() and not release_bin.is_symlink()
-    hints = output.index(f"{install_bin}/cua-driver-local doctor")
+    hints = output.index(f"{install_bin}/cua-driver-local list-tools")
     note = output.index(f"the published cua-driver CLI is not installed at {release_bin}")
     assert hints < note
     migration = output[note:]
     assert MIGRATION_WARNING in migration
-    assert f"cua connect setup --cua-driver --mcp-command '{install_bin}/cua-driver-local'" in migration
+    assert f"{install_bin}/cua-driver-local mcp-config --client codex" in migration
     assert "https://cua.ai/driver/install.sh" in migration
 
 

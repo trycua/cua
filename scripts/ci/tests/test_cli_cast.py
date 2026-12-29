@@ -74,6 +74,16 @@ class Cast(unittest.TestCase):
         self.assertNotIn(str(self.root), text)
         self.assertEqual([json.loads(line)[2] for line in text.splitlines()[1:]], ["sk-ant-REDACTED", "y", "!"])
 
+    def test_scrub_reads_every_character_the_recorder_writes(self) -> None:
+        cast = self.root / "old.cast"
+        drawn = "a\u2028b\u2029c\x85d"  # line ends to str.splitlines(), not to JSON
+        rows = [{"version": 2}, [0.1, "o", drawn], [0.2, "o", KEYS[0]]]
+        cast.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+        subprocess.run([sys.executable, str(CAST / "scrub.py"), str(cast)], check=True, capture_output=True, timeout=60)
+        text = cast.read_text(encoding="utf-8")
+        self.assertNotIn(KEYS[0], text)
+        self.assertEqual(json.loads(text.split("\n")[1])[2], drawn)
+
 
 @unittest.skipIf(os.name == "nt", "a bash developer tool")
 class RecordAll(unittest.TestCase):

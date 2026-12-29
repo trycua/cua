@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from cua_s1 import checkpoint
 from cua_s1.checkpoint import (
     load_checkpoint_files,
     resolve_checkpoint_paths,
@@ -60,6 +61,28 @@ def test_safetensors_checkpoint_round_trip_uses_data_only_files(tmp_path):
         assert set(loaded_state) == set(state)
         for name, tensor in state.items():
             assert torch.equal(loaded_state[name], tensor)
+
+
+def test_failed_config_write_keeps_the_previous_checkpoint(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    run = tmp_path / "run"
+    save_checkpoint_files(run, {"weight": torch.zeros(2)}, {"step": 1})
+    temporary_path = checkpoint._temporary_path
+
+    def config_cannot_be_written(path):
+        if path.suffix == ".json":
+            return tmp_path / "missing" / path.name
+        return temporary_path(path)
+
+    monkeypatch.setattr(checkpoint, "_temporary_path", config_cannot_be_written)
+    with pytest.raises(OSError):
+        save_checkpoint_files(run, {"weight": torch.ones(2)}, {"step": 2})
+
+    state, config, _ = load_checkpoint_files(run)
+    assert config == {"step": 1}
+    assert state["weight"].tolist() == [0.0, 0.0]
+    assert sorted(path.name for path in run.iterdir()) == ["config.json", "model.safetensors"]
 
 
 def test_checkpoint_rejects_malformed_or_wrong_format_json(tmp_path):

@@ -134,6 +134,41 @@ class TestServerGrader:
         worker_server._release_env("all")
         await asyncio.sleep(0)
 
+    @pytest.mark.parametrize("everything", [True, False])
+    async def test_an_env_shut_down_during_its_reset_is_closed(
+        self, monkeypatch, tmp_path, everything
+    ):
+        """A shutdown that lands before the env is stored must not leak its sandbox."""
+        monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+        (tmp_path / "main.py").touch()
+        monkeypatch.setattr(worker_server, "_reset_lock", asyncio.Lock())
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        class SlowEnv(FakeEnv):
+            async def reset(self, task_id=0):
+                started.set()
+                await resume.wait()
+                return b"png", {}
+
+        env = SlowEnv(1.0)
+        monkeypatch.setattr(worker_server, "make", lambda path, split: env)
+        reset = asyncio.create_task(
+            worker_server.reset(worker_server.ResetRequest(env_path=str(tmp_path)))
+        )
+        await started.wait()
+        (env_id,) = worker_server.active_envs
+        await worker_server.shutdown(
+            worker_server.ShutdownRequest(env_id=None if everything else env_id)
+        )
+        resume.set()
+        (answer,) = await asyncio.gather(reset, return_exceptions=True)
+        await asyncio.sleep(0)
+        kept = worker_server.env_map.pop(env_id, None)
+        assert kept is None
+        assert env.closed
+        assert isinstance(answer, worker_server.HTTPException)
+        assert answer.status_code == 503  # the client retries it, unlike a 4xx
+
     def test_a_released_env_id_never_reaches_a_later_env(self, monkeypatch, tmp_path, server_token):
         """A client that lost its env must not act on, grade or close another one."""
         monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
@@ -334,6 +369,7 @@ class TestModelOutput:
             ("type(line 1\nline 2)", {"text": "line 1\nline 2"}),
             ("key(1)", {"key": "1"}),
             ("click(500,500) (the button)", {"x": 50, "y": 50}),
+            ("click(0,1000)", {"x": 0, "y": 100}),
             ("hotkey()", {"seconds": 1.0}),
             ("type()", {"seconds": 1.0}),
         ],
@@ -345,6 +381,22 @@ class TestModelOutput:
         client.step(f"<|action_start|>{output}<|action_end|>")
         action = client.post.call_args.kwargs["json"]["action"]
         assert {key: action.get(key) for key in sent} == sent
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "click({},5)",
+            "left_double(5,{})",
+            "right_single({},5)",
+            "drag(1,2,3,{})",
+            "scroll({},5,up)",
+        ],
+    )
+    def test_a_point_off_the_screen_waits(self, worker, call):
+        """400 digits do not fit a float: scaling them must not end the env process."""
+        for coordinate in ("9" * 400, "1001", "-1"):
+            text, action = worker().check_and_fix_action(call.format(coordinate))
+            assert (text, type(action).__name__) == ("wait()", "WaitAction")
 
     def test_multi_line_thought_is_kept(self, worker):
         client = worker()

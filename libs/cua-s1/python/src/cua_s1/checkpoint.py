@@ -123,8 +123,10 @@ def save_checkpoint_files(
                 "state_signature": state_signature,
             },
         )
-        os.replace(weights_temporary, weights_path)
+        # Both files are complete before either replaces its predecessor: a failed
+        # write must not leave new weights beside the previous config.
         config_temporary.write_text(encoded, encoding="utf-8")
+        os.replace(weights_temporary, weights_path)
         os.replace(config_temporary, config_path)
     finally:
         weights_temporary.unlink(missing_ok=True)

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.20](https://github.com/trycua/cua/compare/lume-v0.11.19...lume-v0.11.20) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume, lumier, qemu-docker:** protect guest secrets and pin image downloads ([#11196](https://github.com/trycua/cua/issues/11196)) ([54e7bc7](https://github.com/trycua/cua/commit/54e7bc73be4f0dd9a33985eb420ce878dd9ae5c7))
+
 ## [0.11.19](https://github.com/trycua/cua/compare/lume-v0.11.18...lume-v0.11.19) (2026-12-29)
 
 

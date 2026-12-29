@@ -36,13 +36,20 @@ class NumpyScalar:
     [
         (None, None),
         ([], None),
+        ({}, None),
         ([None], None),
+        ({"a": None}, None),
         (True, 1.0),
         ([1.0, 0.0], 0.5),
         ([1.0, "why"], 1.0),
+        ([1.0, {"note": "ok"}, ["a", "b"]], 1.0),
         ({"reward": 0.25, "parts": 4}, 0.25),
+        ({"reward": 1.0, "details": {"reason": "ok"}, "logs": ["step 1"]}, 1.0),
         ({"reward": None}, None),
+        ({"reward": None, "details": {"reason": "skipped"}}, None),
         ({"files": 1.0, "text": 0.0, "why": "missing"}, 0.5),
+        ({"files": 1.0, "text": 0.0, "details": {"note": "ok"}, "logs": ["a"]}, 0.5),
+        ([{"reward": 1.0, "details": {"note": "ok"}}, {"reward": 0.0, "logs": ["a"]}], 0.5),
         (NumpyScalar(True), 1.0),
         ([NumpyScalar(0.5)], 0.5),
     ],
@@ -53,7 +60,24 @@ def test_reward_of(evaluation, reward):
 
 @pytest.mark.parametrize(
     "evaluation",
-    [math.nan, [1.0, math.inf], {"reward": 1.0, "x": math.nan}, "passed", {"why": "x"}, object()],
+    [
+        math.nan,
+        [1.0, math.inf],
+        {"reward": 1.0, "x": math.nan},
+        {"reward": 1.0, "nested": {"bad": math.nan}},
+        {"reward": 1.0, "nested": [NumpyScalar(math.inf)]},
+        {"reward": 1.0, "nested": (-math.inf,)},
+        {"reward": None, "nested": {"bad": math.nan}},
+        {"reward": {"note": "ok"}},
+        "passed",
+        {"why": "x"},
+        ["not", "scores"],
+        {"details": {"note": "ok"}},
+        {"details": ["a", "b"]},
+        [[]],
+        [{"reward": 1.0}, {"reward": "bad"}],
+        object(),
+    ],
 )
 def test_an_unusable_evaluation_is_an_error(evaluation):
     with pytest.raises(EpisodeError):

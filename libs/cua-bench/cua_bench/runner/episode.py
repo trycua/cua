@@ -64,37 +64,68 @@ class EpisodeError(RuntimeError):
     pass
 
 
+def _unwrap_scalar(value: Any) -> Any:
+    if getattr(value, "ndim", None) == 0:
+        return value.item()  # a numpy scalar
+    return value
+
+
+def _check_finite(value: Any) -> None:
+    value = _unwrap_scalar(value)
+    if isinstance(value, Real):
+        if not math.isfinite(value):
+            raise EpisodeError(f"evaluation returned a reward that is not finite: {value}")
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_finite(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_finite(item)
+
+
+def _extract_reward(value: Any) -> Optional[float]:
+    value = _unwrap_scalar(value)
+    if isinstance(value, Real):
+        return float(value)
+    if isinstance(value, dict) and "reward" in value:
+        return _reward_of_finite(value["reward"])
+    if isinstance(value, (list, tuple, dict)):
+        values = value.values() if isinstance(value, dict) else value
+        numbers = [score for item in values if (score := _extract_reward(item)) is not None]
+        return sum(numbers) / len(numbers) if numbers else None
+    return None
+
+
+def _reward_of_finite(evaluation: Any) -> Optional[float]:
+    evaluation = _unwrap_scalar(evaluation)
+    if evaluation is None:
+        return None
+    if isinstance(evaluation, Real):
+        return float(evaluation)
+    if isinstance(evaluation, dict) and "reward" in evaluation:
+        return _reward_of_finite(evaluation["reward"])
+    if isinstance(evaluation, (list, tuple, dict)):
+        values = evaluation.values() if isinstance(evaluation, dict) else evaluation
+        score = _extract_reward(evaluation)
+        if score is not None:
+            return score
+        if all(v is None for v in values):
+            return None
+    raise EpisodeError(f"evaluation returned no usable reward: {evaluation!r:.200}")
+
+
 def reward_of(evaluation: Any) -> Optional[float]:
     """Scalar reward from an evaluate() result.
 
     A number (or bool), a list (the mean of its numbers), or a dict: its
-    ``reward`` when it has one, else the mean of its numbers. ``None`` and an
-    empty list mean "no verdict". Anything else, or a number that is not
-    finite, is a grader error: it must not pass for a finished task.
+    ``reward`` when it has one, else the mean of its numbers. Nested metadata
+    without numbers (such as strings, log lists, or detail dicts) is ignored,
+    while ``None`` and an empty container mean "no verdict". Anything else, or
+    any nested number that is not finite, is a grader error: it must not pass
+    for a finished task.
     """
-    if getattr(evaluation, "ndim", None) == 0:
-        evaluation = evaluation.item()  # a numpy scalar
-    if evaluation is None:
-        return None
-    if isinstance(evaluation, Real):
-        if not math.isfinite(evaluation):
-            raise EpisodeError(f"evaluation returned a reward that is not finite: {evaluation}")
-        return float(evaluation)
-    if isinstance(evaluation, (list, tuple, dict)):
-        values = list(evaluation.values()) if isinstance(evaluation, dict) else evaluation
-        numbers = [
-            reward_of(v)
-            for v in values
-            if isinstance(v, (Real, list, tuple, dict)) or getattr(v, "ndim", None) == 0
-        ]
-        if isinstance(evaluation, dict) and "reward" in evaluation:
-            return reward_of(evaluation["reward"])
-        numbers = [n for n in numbers if n is not None]
-        if numbers:
-            return sum(numbers) / len(numbers)
-        if all(v is None for v in values):
-            return None
-    raise EpisodeError(f"evaluation returned no usable reward: {evaluation!r:.200}")
+    _check_finite(evaluation)
+    return _reward_of_finite(evaluation)
 
 
 def load_agent_class(opts: AgentOptions) -> Any:

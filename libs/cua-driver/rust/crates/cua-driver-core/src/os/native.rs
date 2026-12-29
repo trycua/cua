@@ -69,6 +69,14 @@ pub struct ImageLimits {
     pub desktop: u32,
 }
 
+/// Background keyboard input to a window, without an element token, a focus
+/// click or modifiers: the candidates for leaving the shared desktop lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowInput {
+    Key { window_id: u64 },
+    Text { window_id: u64 },
+}
+
 /// What a launch goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchBy {

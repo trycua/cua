@@ -9,7 +9,7 @@ pub mod foreground;
 mod loan;
 mod machine;
 mod undo;
-use crate::lanes::DesktopLease;
+use crate::lanes::{DesktopLease, WindowLease};
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
@@ -76,6 +76,8 @@ pub struct Dispatch {
     cursor_requested: bool,
     owner: Option<Arc<Owner>>,
     call: Option<DesktopLease>,
+    // Held for its drop only.
+    _window: Option<WindowLease>,
     target: Window,
     pub(crate) step: Option<crate::pacing::StepPacing>,
     pub(crate) observer: bool,
@@ -138,6 +140,11 @@ impl Dispatch {
             self.cursor_requested = matches!(name, "set_agent_cursor" | "get_agent_cursor_state")
                 || crate::agent_cursor::explicit_for(key);
         }
+        self
+    }
+    /// Workers of this action keep its window until they stop.
+    pub(crate) fn holding(mut self, window: Option<WindowLease>) -> Self {
+        self._window = window;
         self
     }
     pub(crate) fn for_target(mut self, target: Window) -> Self {

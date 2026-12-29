@@ -95,29 +95,10 @@ impl RetainedElement {
         if !self.is_uia() || self.ptr == 0 {
             return None;
         }
-        let handle_of = |element: &IUIAutomationElement| {
-            unsafe { element.CurrentNativeWindowHandle() }
-                .ok()
-                .map(|handle| handle.0 as usize as u64)
-                .filter(|handle| *handle != 0)
-        };
-        let element = unsafe { IUIAutomationElement::from_raw(self.ptr as *mut _) };
-        let hwnd = handle_of(&element).or_else(|| {
-            let read = super::nav::with_client(|client| unsafe {
-                let walker = client.automation.RawViewWalker().ok()?;
-                let mut current = walker.GetParentElement(&element).ok()?;
-                for _ in 0..64 {
-                    if let Some(hwnd) = handle_of(&current) {
-                        return Some(hwnd);
-                    }
-                    current = walker.GetParentElement(&current).ok()?;
-                }
-                None
-            });
-            read.ok().flatten()
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
         });
-        std::mem::forget(element);
-        hwnd
+        nearest_native_window(&element)
     }
 
     /// The element's live `IsEnabled`. `None` for an MSAA element or when UIA
@@ -159,6 +140,30 @@ impl RetainedElement {
         std::mem::forget(element);
         focused
     }
+}
+
+/// The element's own HWND or that of its nearest raw-view ancestor with one.
+pub(super) fn nearest_native_window(element: &IUIAutomationElement) -> Option<u64> {
+    let handle_of = |element: &IUIAutomationElement| {
+        unsafe { element.CurrentNativeWindowHandle() }
+            .ok()
+            .map(|handle| handle.0 as usize as u64)
+            .filter(|handle| *handle != 0)
+    };
+    handle_of(element).or_else(|| {
+        let read = super::nav::with_client(|client| unsafe {
+            let walker = client.automation.RawViewWalker().ok()?;
+            let mut current = walker.GetParentElement(element).ok()?;
+            for _ in 0..64 {
+                if let Some(hwnd) = handle_of(&current) {
+                    return Some(hwnd);
+                }
+                current = walker.GetParentElement(&current).ok()?;
+            }
+            None
+        });
+        read.ok().flatten()
+    })
 }
 
 impl Clone for RetainedElement {

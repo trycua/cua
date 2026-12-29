@@ -237,15 +237,22 @@ export async function startThread(spaces: SpacesLike, options: StartThreadOption
     if (placement.type === "shared") {
       return start(typeof placement.space === "string" ? await spaces.space(placement.space) : placement.space)
     }
-    const created = await spaces.create({
-      image: placement.image,
-      on: placement.on,
-      kind: placement.kind,
-      runtime: placement.runtime,
-      name: undefined,
+    // Written out, not `SpaceCreateOptions.create()`, which would load the native library. No cast:
+    // the binding fails on a missing required field, so the type has to catch one.
+    const request: SpaceCreateOptions = {
       wait: true,
       reuse: false,
-    } as unknown as SpaceCreateOptions)
+      env: new Map(),
+      services: new Map(),
+      durable: false,
+      volumes: [],
+      labels: new Map(),
+    }
+    if (placement.image !== undefined) request.image = placement.image
+    if (placement.on !== undefined) request.on = placement.on
+    if (placement.kind !== undefined) request.kind = placement.kind
+    if (placement.runtime !== undefined) request.runtime = placement.runtime
+    const created = await spaces.create(request)
     const spaceId = created.space?.id ?? created.pendingId
     if (!spaceId) throw SpacesError.protocol("the Space did not become ready")
     // Until the Thread is returned, nobody else can delete this Space.

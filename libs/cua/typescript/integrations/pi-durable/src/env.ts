@@ -299,10 +299,12 @@ mv -f ${quote(staged)} ${quote(path)}`,
 
   /**
    * Drop the connection to the Space (for example after it was replaced by a
-   * restore); the next operation connects again.
+   * restore); the next operation connects again, and deploys the file daemon
+   * again if this Space does not have it.
    */
   async reconnect(): Promise<void> {
     this.#spacesd = undefined
+    this.#daemon = undefined
     await this.#pipe.close()
   }
 

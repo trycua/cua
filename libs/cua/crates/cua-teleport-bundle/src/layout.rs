@@ -119,7 +119,9 @@ pub mod chrome {
         ("History", true),
         ("Preferences", false),
         ("Bookmarks", false),
-        ("Web Data", false),
+        // The browser's sign-in refresh tokens (which outlive its cookies),
+        // autofill and saved cards.
+        ("Web Data", true),
     ];
 
     /// Curated directories copied recursively for a full-profile transfer.

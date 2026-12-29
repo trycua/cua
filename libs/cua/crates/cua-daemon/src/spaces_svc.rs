@@ -66,6 +66,46 @@ pub(crate) mod imp {
         }
     }
 
+    /// Why a Space another machine runs cannot have children here.
+    fn children_elsewhere() -> tonic::Status {
+        tonic::Status::failed_precondition(
+            "child Spaces are available for Spaces this computer runs; turn them on \
+             on the machine that runs this Space",
+        )
+    }
+
+    /// Refuses a create that asks for children where they can never be
+    /// turned on, before anything is made (and paid for).
+    fn check_children_location(on: Option<&On>) -> Result<(), tonic::Status> {
+        match on {
+            Some(On::Cloud | On::Provider(_) | On::Direct(_) | On::Relay(_)) => {
+                Err(children_elsewhere())
+            }
+            // One of your machines may be this one: known once it is made.
+            None | Some(On::Local | On::Host(_) | On::Auto) => Ok(()),
+        }
+    }
+
+    /// [`turn_on_children`] for a Space this call just made: a failure says
+    /// that the Space exists, or nobody would know to use or delete it.
+    fn turn_on_children_of_new(
+        spaces: &cua_spaces::Spaces,
+        space: &mut pb::Space,
+    ) -> Result<(), tonic::Status> {
+        turn_on_children(spaces, space).map_err(|e| made_without_children(&space.id, &e))
+    }
+
+    fn made_without_children(id: &str, e: &tonic::Status) -> tonic::Status {
+        tonic::Status::new(
+            e.code(),
+            format!(
+                "{id} was created and is still there, but its child Spaces could not be turned \
+                 on: {}",
+                e.message()
+            ),
+        )
+    }
+
     /// Turns children on for `space`: only a Space this computer runs can
     /// hold a channel to it.
     fn turn_on_children(
@@ -73,10 +113,7 @@ pub(crate) mod imp {
         space: &mut pb::Space,
     ) -> Result<(), tonic::Status> {
         if !space.id.starts_with("local:") {
-            return Err(tonic::Status::failed_precondition(
-                "child Spaces are available for Spaces this computer runs; turn them on \
-                 on the machine that runs this Space",
-            ));
+            return Err(children_elsewhere());
         }
         spaces
             .set_children(&space.id, true)
@@ -408,6 +445,13 @@ pub(crate) mod imp {
                     .ok_or_else(|| Error::InvalidArgument(format!("service {k}: bad port {v}")))
             })
             .collect()
+    }
+
+    #[test]
+    fn a_new_space_without_its_children_is_named() {
+        let e = made_without_children("host:mini/dev", &children_elsewhere());
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().starts_with("host:mini/dev was created"), "{e}");
     }
 
     impl Svc {
@@ -775,6 +819,9 @@ pub(crate) mod imp {
             let r = req.into_inner();
             let children = r.children.unwrap_or(false);
             let create = create_args(r)?;
+            if children {
+                check_children_location(create.on.as_ref())?;
+            }
             let network = create.network;
             let created = self
                 .spaces()
@@ -783,7 +830,7 @@ pub(crate) mod imp {
                 .map_err(|e| st(e.into()))?;
             let mut resp = create_response(self.spaces(), created, network).await?;
             if children && let Some(s) = resp.space.as_mut() {
-                turn_on_children(self.spaces(), s)?;
+                turn_on_children_of_new(self.spaces(), s)?;
             }
             ok(resp)
         }
@@ -806,6 +853,9 @@ pub(crate) mod imp {
             r.wait = Some(true);
             let children = r.children.unwrap_or(false);
             let mut create = create_args(r)?;
+            if children {
+                check_children_location(create.on.as_ref())?;
+            }
             // Bounded: a slow reader drops progress, never the result (which
             // goes out on the same channel after every report).
             let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -822,7 +872,7 @@ pub(crate) mod imp {
                     Ok(created) => match create_response(&spaces, created, network).await {
                         Ok(mut r) => {
                             let on = match r.space.as_mut() {
-                                Some(s) if children => turn_on_children(&spaces, s),
+                                Some(s) if children => turn_on_children_of_new(&spaces, s),
                                 _ => Ok(()),
                             };
                             on.map(|()| pb::CreateSpaceStreamResponse {

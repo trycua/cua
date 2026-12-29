@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.31](https://github.com/trycua/cua/compare/cua-spaces-v0.46.30...cua-spaces-v0.46.31) (2026-12-29)
+
+
+### Bug Fixes
+
+* **spaces:** release the notch keyboard, drop pictures of deleted Spaces, keep risky-action answers whole ([#11160](https://github.com/trycua/cua/issues/11160)) ([c1565cb](https://github.com/trycua/cua/commit/c1565cb3e139e635ccf41896e77e233bd0578c79))
+
 ## [0.46.30](https://github.com/trycua/cua/compare/cua-spaces-v0.46.29...cua-spaces-v0.46.30) (2026-12-29)
 
 

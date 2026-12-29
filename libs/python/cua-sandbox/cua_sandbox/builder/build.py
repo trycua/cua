@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 from cua_sandbox._atomic import publish, staging_dir
+from cua_sandbox._build_lock import build_lock
 from cua_sandbox._guest_commands import write_env
 from cua_sandbox.builder import build_guest, cache
 from cua_sandbox.builder._downloads import FETCH_VERIFIED_SH
@@ -229,6 +230,25 @@ echo "cua-spacesd setup complete"
 )
 
 
+_MIN_BASE_SIZE = {
+    "windows": 1 * 1024 * 1024 * 1024,  # 1 GB — incomplete install guard
+    "linux": 100 * 1024 * 1024,  # 100 MB
+}
+
+
+def _base_is_built(os_type: str, base_path: Path) -> bool:
+    if not base_path.exists():
+        return False
+    size, min_size = base_path.stat().st_size, _MIN_BASE_SIZE.get(os_type, 0)
+    if size >= min_size:
+        logger.info(f"Using cached base image: {base_path}")
+        return True
+    logger.warning(
+        f"Cached base image {base_path} is too small ({size} bytes < {min_size}), rebuilding."
+    )
+    return False
+
+
 async def ensure_base_image(
     os_type: str,
     version: str,
@@ -243,28 +263,21 @@ async def ensure_base_image(
     """
     base_path = base_image_path(os_type, version)
 
-    _MIN_BASE_SIZE = {
-        "windows": 1 * 1024 * 1024 * 1024,  # 1 GB — incomplete install guard
-        "linux": 100 * 1024 * 1024,  # 100 MB
-    }
-    if base_path.exists() and not force:
-        min_size = _MIN_BASE_SIZE.get(os_type, 0)
-        if base_path.stat().st_size >= min_size:
-            logger.info(f"Using cached base image: {base_path}")
+    if not force and _base_is_built(os_type, base_path):
+        return base_path
+
+    async with build_lock(base_path):
+        if not force and _base_is_built(os_type, base_path):
             return base_path
-        logger.warning(
-            f"Cached base image {base_path} is too small "
-            f"({base_path.stat().st_size} bytes < {min_size}), rebuilding."
-        )
 
-    logger.info(f"Building base image for {os_type} {version}...")
+        logger.info(f"Building base image for {os_type} {version}...")
 
-    if os_type == "windows":
-        return await _build_windows_base(version, base_path, windows_iso, product_key)
-    elif os_type == "linux":
-        return await _build_linux_base(version, base_path)
-    else:
-        raise ValueError(f"Cannot build base image for os_type={os_type}")
+        if os_type == "windows":
+            return await _build_windows_base(version, base_path, windows_iso, product_key)
+        elif os_type == "linux":
+            return await _build_linux_base(version, base_path)
+        else:
+            raise ValueError(f"Cannot build base image for os_type={os_type}")
 
 
 async def _build_windows_base(
@@ -372,7 +385,9 @@ async def build_user_image(
     Creates a qcow2 overlay backed by base_path, boots it, runs all layers
     through cua-spacesd, then shuts down. The overlay is the user image. It is
     built in a directory of its own and only then moved into the cache, so a
-    failed or interrupted build leaves the cache as it was.
+    failed or interrupted build leaves the cache as it was. Concurrent calls for
+    one image share one build: replacing the disk under an overlay that another
+    call already made on it would corrupt that overlay.
 
     Returns the path to the user image qcow2.
     """
@@ -388,18 +403,25 @@ async def build_user_image(
         logger.info(f"Using cached user image: {user_path}")
         return user_path
 
-    logger.info(f"Building user image {key} ({len(image._layers)} layers)...")
+    async with build_lock(user_path):
+        if not force and await asyncio.to_thread(_is_built, user_path, inputs):
+            logger.info(f"Using the user image another build made: {user_path}")
+            return user_path
 
-    # A sibling of the image's directory: overlays are only allowed at that depth.
-    with staging_dir(user_path.parent.parent, f"{user_path.parent.name}-") as staging:
-        disk = staging / user_path.name
-        await _apply_user_layers(image, base_path, disk, f"cua-build-{key}")
-        await asyncio.to_thread(check_overlay, disk)
-        cache.require_unchanged(inputs, await asyncio.to_thread(_cache_inputs, image, base_path))
-        user_path.parent.mkdir(parents=True, exist_ok=True)
-        publish(disk, user_path)
+        logger.info(f"Building user image {key} ({len(image._layers)} layers)...")
 
-    await asyncio.to_thread(cache.write_metadata, user_path, inputs)
+        # A sibling of the image's directory: overlays are only allowed at that depth.
+        with staging_dir(user_path.parent.parent, f"{user_path.parent.name}-") as staging:
+            disk = staging / user_path.name
+            await _apply_user_layers(image, base_path, disk, f"cua-build-{key}")
+            await asyncio.to_thread(check_overlay, disk)
+            cache.require_unchanged(
+                inputs, await asyncio.to_thread(_cache_inputs, image, base_path)
+            )
+            user_path.parent.mkdir(parents=True, exist_ok=True)
+            publish(disk, user_path)
+
+        await asyncio.to_thread(cache.write_metadata, user_path, inputs)
     logger.info(f"User image built: {user_path}")
     return user_path
 

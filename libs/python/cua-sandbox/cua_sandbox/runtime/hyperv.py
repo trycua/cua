@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 
 from cua_sandbox._atomic import publish, staging_dir
+from cua_sandbox._build_lock import build_lock
 from cua_sandbox._names import validate_image_version, validate_sandbox_name
 from cua_sandbox._paths import cua_home, guard_write, patched_or
 from cua_sandbox.builder import build_guest, cache
@@ -372,7 +373,11 @@ class HyperVRuntime(Runtime):
         if await asyncio.to_thread(cache.is_cached, user_layer, inputs):
             logger.info(f"Using cached user layer: {user_layer}")
             return user_layer
-        return await self._build_user_layer(image, base, user_layer, inputs)
+        async with build_lock(user_layer):
+            if await asyncio.to_thread(cache.is_cached, user_layer, inputs):
+                logger.info(f"Using the user layer another build made: {user_layer}")
+                return user_layer
+            return await self._build_user_layer(image, base, user_layer, inputs)
 
     async def _ensure_base_image(self, version: str = "11") -> Path:
         """Build or return cached base Windows image with CUA server installed."""
@@ -381,7 +386,13 @@ class HyperVRuntime(Runtime):
         if base_vhdx.exists():
             logger.info(f"Using cached base image: {base_vhdx}")
             return base_vhdx
+        async with build_lock(base_vhdx):
+            if base_vhdx.exists():
+                logger.info(f"Using the base image another build made: {base_vhdx}")
+                return base_vhdx
+            return await self._build_base_image(version, base_vhdx)
 
+    async def _build_base_image(self, version: str, base_vhdx: Path) -> Path:
         logger.info(
             "Building base Windows image (first-time setup, ~15-30 min with Hyper-V acceleration)..."
         )

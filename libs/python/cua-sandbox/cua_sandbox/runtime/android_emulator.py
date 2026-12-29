@@ -1281,8 +1281,9 @@ class AndroidEmulatorRuntime(Runtime):
                         == 0
                     )
                     if not alive:
-                        status = "stopped"
-                        sandbox_state.update(name, status="stopped")
+                        status = sandbox_state.mark_stopped(s)
+                        if status is None:
+                            continue  # deleted meanwhile
                 except FileNotFoundError:
                     pass
             result.append(

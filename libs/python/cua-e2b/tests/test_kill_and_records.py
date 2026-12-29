@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import types
+from datetime import datetime, timezone
 
 import pytest
 from e2b import (
@@ -145,12 +146,23 @@ async def test_concurrent_kills_delete_once(backend):
     assert len(calls) == 1
 
 
+def _no_daemon(machine):
+    """An embedded runtime: the handles keep the time themselves."""
+
+    async def set_lifetime(seconds, on_expire):
+        machine.lifetime = (seconds, on_expire)
+        return False
+
+    machine.set_lifetime = set_lifetime
+
+
 async def test_a_failed_kill_keeps_the_local_lifetime_and_expiry_is_retried(backend, monkeypatch):
     monkeypatch.setattr("e2b.sandbox_async.main.EXPIRE_RETRY_S", 0.02)
     sb = await AsyncSandbox.create("w")
     m = backend.machines[sb.sandbox_id]
+    _no_daemon(m)
     _fail_deletes(m, Transport("one"), Transport("two"))
-    sb._arm_timer(0.05)  # as without a cua daemon
+    await sb._set_lifetime(0.05)
     with pytest.raises(SandboxException):
         await sb.kill()
     for _ in range(100):
@@ -158,6 +170,60 @@ async def test_a_failed_kill_keeps_the_local_lifetime_and_expiry_is_retried(back
             break
         await asyncio.sleep(0.01)
     assert m.deleted
+
+
+async def test_a_lifetime_extended_through_another_handle_is_not_cut_short(backend):
+    sb = await AsyncSandbox.create("w")
+    m = backend.machines[sb.sandbox_id]
+    _no_daemon(m)
+    await sb._set_lifetime(0.05)
+    await AsyncSandbox.set_timeout(sb.sandbox_id, 60)
+    await asyncio.sleep(0.15)
+    assert not m.deleted and not sb._expired()
+    # The first handle still ends it at the new time.
+    backend.annotate(sb.sandbox_id, end_at=datetime.now(timezone.utc).isoformat())
+    await sb._expire(0)
+    assert m.deleted
+
+
+@pytest.mark.parametrize("daemon", [True, False])
+async def test_a_paused_sandbox_is_kept_until_it_is_resumed(backend, daemon):
+    sb = await AsyncSandbox.create("w")
+    m = backend.machines[sb.sandbox_id]
+    if not daemon:
+        _no_daemon(m)
+    await sb._set_lifetime(0.05)
+    assert await AsyncSandbox.pause(sb.sandbox_id)  # another handle than the one with the timer
+    await asyncio.sleep(0.15)
+    assert m.suspended and not m.deleted
+    await AsyncSandbox.connect(sb.sandbox_id)
+    assert not m.suspended and m.lifetime == (300, "delete")
+
+
+async def test_concurrent_forwards_of_a_port_share_one():
+    opened = []
+
+    class Forward:
+        def __init__(self):
+            opened.append(self)
+            self.address, self.stopped = f"127.0.0.1:{40000 + len(opened)}", False
+
+        def local_addr(self):
+            return self.address
+
+        async def stop(self):
+            self.stopped = True
+
+    class Env:
+        async def forward_tcp(self, port, bind):
+            fwd = Forward()
+            await asyncio.sleep(0.01)
+            return fwd
+
+    m = _backend.CuaMachine(None, "e2b-x", Env())
+    first, second = await asyncio.gather(m.forward(80), m.forward(80))
+    assert first == second == await m.forward(80)
+    assert [f.address for f in opened if not f.stopped] == [first]
 
 
 class _Spaces:

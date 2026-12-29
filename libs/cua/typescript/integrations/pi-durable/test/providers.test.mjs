@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import assert from "node:assert/strict"
+import fsPromises from "node:fs/promises"
+import { syncBuiltinESMExports } from "node:module"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -242,4 +244,50 @@ test("checkpoints are private in the Space and in the store, and existing ones a
     for (const name of [`${id}.tar`, "older.tar"]) assert.equal(modeOf(join(path, name)), 0o600, join(path, name))
   }
   assert.equal(modeOf(join(cwd, "run.sh")), 0o755, "restored modes are the workspace's own")
+})
+
+test("a checkpoint that fails leaves no partial archive behind", { skip: root }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-partial-"))
+  const [cwd, guest] = [join(dir, "ws"), join(dir, "guest")]
+  mkdirSync(cwd)
+  writeFileSync(join(cwd, "a.txt"), "x".repeat(50_000))
+  writeFileSync(join(cwd, "b.txt"), "unreadable", { mode: 0 })
+  const snapshots = new WorkspaceSnapshots({ spaces: localSpaces(new LocalSpacesd(join(dir, "space"))), root: cwd, guestDir: guest })
+  await assert.rejects(snapshots.checkpoint("s", "c1", writer), /checkpoint .* failed/)
+  assert.deepEqual(readdirSync(guest), [])
+  chmodSync(join(cwd, "b.txt"), 0o600)
+  const id = await snapshots.checkpoint("s", "c1", writer)
+  assert.deepEqual(readdirSync(guest), [`${id}.tar`])
+})
+
+test("a stored checkpoint's name is on disk before put resolves", { skip: process.platform === "win32" && "no directory sync" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-sync-"))
+  const synced = []
+  const open = fsPromises.open
+  fsPromises.open = async (path, ...rest) => {
+    const file = await open(path, ...rest)
+    const sync = file.sync.bind(file)
+    file.sync = async () => {
+      // What a sync of this path makes durable: for a directory, the names in it now.
+      synced.push([String(path), statSync(path).isDirectory() ? readdirSync(path) : []])
+      return sync()
+    }
+    return file
+  }
+  syncBuiltinESMExports()
+  try {
+    const stored = join(dir, "new", "store")
+    const store = new DirectoryCheckpointStore(stored)
+    await store.put("c1", new Uint8Array([1]))
+    const holds = (path, name) => synced.some(([at, names]) => at === path && names.includes(name))
+    assert.ok(holds(stored, "c1.tar"), JSON.stringify(synced))
+    assert.ok(holds(join(dir, "new"), "store") && holds(dir, "new"), "the directories made for the store")
+    // A repeated put (the first one's caller died before the sync) makes it durable too.
+    synced.length = 0
+    await store.put("c1", new Uint8Array([1]))
+    assert.ok(holds(stored, "c1.tar"), JSON.stringify(synced))
+  } finally {
+    fsPromises.open = open
+    syncBuiltinESMExports()
+  }
 })

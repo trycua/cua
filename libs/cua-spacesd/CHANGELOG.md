@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.27.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.10...cua-spacesd-v0.27.11) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** stop desktop streams from leaking, freezing or spinning ([#11186](https://github.com/trycua/cua/issues/11186)) ([e0ba582](https://github.com/trycua/cua/commit/e0ba582942e1cce5fced628b0995ee0286125fa9))
+* **volume, cli, spacesd:** keep files, output and the access log whole when something fails ([#11183](https://github.com/trycua/cua/issues/11183)) ([24bdae3](https://github.com/trycua/cua/commit/24bdae381197a146e6e3c655aecd24c2c8e5d82a))
+
 ## [0.27.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.9...cua-spacesd-v0.27.10) (2026-12-29)
 
 

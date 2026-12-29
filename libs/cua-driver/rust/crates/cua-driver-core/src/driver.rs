@@ -647,7 +647,7 @@ impl<O: Os> Session<O> {
                 check(&command.target).map_err(ToolResult::from)?
             }
         }
-        let lanes = self.lanes(&command.name, &command.target).await?;
+        let lanes = self.lanes(&command).await?;
         if let Some(expected) = command.expected_ui_tree_revision.take() {
             crate::ui_tree_revision::check(
                 self.observations(),
@@ -680,14 +680,12 @@ impl<O: Os> Session<O> {
         }
         R::output(result?, self)
     }
-    async fn lanes(
-        &self,
-        name: &str,
-        target: &Target,
-    ) -> Result<crate::lanes::InputAdmission, Refusal> {
+    async fn lanes(&self, command: &Command<O>) -> Result<crate::lanes::InputAdmission, Refusal> {
         use crate::lanes::*;
+        let name = command.name.as_str();
+        let target = &command.target;
         let mut lanes = InputAdmission::default();
-        if let Some(lane) = Lane::for_text_input(name, target.pid) {
+        if let Some(lane) = Lane::for_text_input(name, target.pid, target.window_id) {
             lanes.admit(lane).await?
         }
         if is_physical_desktop_action(name) {
@@ -704,14 +702,19 @@ impl<O: Os> Session<O> {
                 .await
                 .map_err(|e| protected_refusal("input_interrupted", &e.to_string()))?;
             lanes.desktop = lease.map(|l| DesktopCall(Some(l)));
-            if lanes.desktop.is_none()
-                && requires_desktop_coordination(
-                    name,
-                    target,
-                    self.os.capabilities().independent_input(name),
-                )
-            {
+            let independent = self.os.capabilities().independent_input(name)
+                || command
+                    .window_input()
+                    .is_some_and(|input| self.os.independent_window_input(input));
+            if lanes.desktop.is_none() && requires_desktop_coordination(name, target, independent) {
                 lanes.admit(Lane::Desktop).await?
+            }
+            if O::PLATFORM == cua_driver_contract::Platform::Windows
+                && crate::batch_tools::BATCHABLE_TOOLS.contains(&name)
+            {
+                if let Some(window) = target.window_id.filter(|&w| w > 0) {
+                    lanes.admit_window(window).await;
+                }
             }
         }
         Ok(lanes)
@@ -851,6 +854,57 @@ impl<A> Source<A> {
     }
 }
 impl<O: Os> Command<O> {
+    pub(crate) fn window_input(&self) -> Option<crate::os::WindowInput> {
+        use crate::{element_token::ResolvedElement, os::WindowInput};
+        let Body::Native(action) = &self.body else {
+            return None;
+        };
+        let plain_window = |desktop: bool,
+                            delivery: crate::command::DeliveryMode,
+                            window_id: Option<u64>,
+                            has_element: bool| {
+            (!desktop && delivery.is_background() && !has_element)
+                .then_some(window_id)
+                .flatten()
+                .filter(|&w| w > 0)
+        };
+        match action {
+            NativeCommand::Click(input)
+                if input.action.modifiers.is_empty() && input.action.hold.is_none() =>
+            {
+                let window_id = plain_window(
+                    input.desktop,
+                    input.call.delivery,
+                    input.window_id,
+                    !matches!(input.element, ResolvedElement::None),
+                )?;
+                Some(WindowInput::Click { window_id })
+            }
+            NativeCommand::Key(input) if input.point.is_none() => {
+                let window_id = plain_window(
+                    input.desktop,
+                    input.call.delivery,
+                    input.window_id,
+                    !matches!(input.element, ResolvedElement::None),
+                )?;
+                Some(WindowInput::Key {
+                    window_id,
+                    has_modifiers: !input.action.modifiers.is_empty(),
+                })
+            }
+            NativeCommand::Text(input) if input.point.is_none() => {
+                let window_id = plain_window(
+                    input.desktop,
+                    input.call.delivery,
+                    input.window_id,
+                    !matches!(input.element, ResolvedElement::None),
+                )?;
+                Some(WindowInput::Text { window_id })
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn arguments(&self) -> Arguments<'_> {
         match (&self.source, &self.body) {
             (Source::Wire(args), _) => Arguments::Wire(args, self.target.delivery),
@@ -1204,5 +1258,136 @@ resources:
         assert!(first.life.finished());
         assert!(first.snapshots.rows.window_for_snapshot(1, token).is_none());
         assert_eq!(second.snapshots.rows.window_for_snapshot(1, other), Some(2));
+    }
+
+    #[test]
+    fn window_input_selects_only_plain_background_window_actions() {
+        use crate::os::WindowInput;
+        let os = Fake::default();
+        let token = os
+            .snapshots()
+            .publish(7, 9, crate::snapshot_test_support::Payload(vec![1]));
+        let element_token = crate::element_token::token_for(token, 0);
+        let decode = |op: Operation, name: &str, mut args: Value| {
+            wire::normalize_argument_aliases(name, &mut args).unwrap();
+            let action = wire::decode(
+                &os,
+                op,
+                args.clone(),
+                Call::parse(&args),
+                &Default::default(),
+            )
+            .unwrap();
+            Command {
+                name: name.into(),
+                target: Target::from_args(&args),
+                cursor: crate::cursor_events::Activity::decode(name, &args),
+                source: Source::Wire(args),
+                prompts_os_permission: false,
+                expected_ui_tree_revision: None,
+                body: Body::Native(action),
+                read_only: false,
+                internal_view: false,
+            }
+            .window_input()
+        };
+
+        assert_eq!(
+            decode(
+                Operation::Click,
+                "click",
+                json!({"pid": 7, "window_id": 9, "x": 10, "y": 20})
+            ),
+            Some(WindowInput::Click { window_id: 9 })
+        );
+        assert_eq!(
+            decode(
+                Operation::Click,
+                "click",
+                json!({"pid": 7, "window_id": 9, "x": 10, "y": 20, "modifier": ["ctrl"]})
+            ),
+            None
+        );
+        assert_eq!(
+            decode(
+                Operation::Click,
+                "click",
+                json!({"pid": 7, "window_id": 9, "x": 10, "y": 20, "hold": "down"})
+            ),
+            None
+        );
+        assert_eq!(
+            decode(
+                Operation::Click,
+                "click",
+                json!({"pid": 7, "window_id": 9, "element_token": element_token})
+            ),
+            None
+        );
+        assert_eq!(
+            decode(
+                Operation::Click,
+                "click",
+                json!({"pid": 7, "window_id": 9, "x": 10, "y": 20, "delivery_mode": "foreground"})
+            ),
+            None
+        );
+        assert_eq!(
+            decode(
+                Operation::PressKey,
+                "press_key",
+                json!({"pid": 7, "window_id": 9, "key": "return"})
+            ),
+            Some(WindowInput::Key {
+                window_id: 9,
+                has_modifiers: false
+            })
+        );
+        assert_eq!(
+            decode(
+                Operation::PressKey,
+                "press_key",
+                json!({"pid": 7, "window_id": 9, "key": "ctrl+s"})
+            ),
+            Some(WindowInput::Key {
+                window_id: 9,
+                has_modifiers: true
+            })
+        );
+        assert_eq!(
+            decode(
+                Operation::PressKey,
+                "press_key",
+                json!({"pid": 7, "window_id": 9, "key": "s", "modifiers": ["ctrl"]})
+            ),
+            Some(WindowInput::Key {
+                window_id: 9,
+                has_modifiers: true
+            })
+        );
+        assert_eq!(
+            decode(
+                Operation::PressKey,
+                "press_key",
+                json!({"pid": 7, "window_id": 9, "key": "return", "x": 10, "y": 20})
+            ),
+            None
+        );
+        assert_eq!(
+            decode(
+                Operation::TypeText,
+                "type_text",
+                json!({"pid": 7, "window_id": 9, "text": "hello"})
+            ),
+            Some(WindowInput::Text { window_id: 9 })
+        );
+        assert_eq!(
+            decode(
+                Operation::TypeText,
+                "type_text",
+                json!({"pid": 7, "window_id": 9, "text": "hello", "x": 10, "y": 20})
+            ),
+            None
+        );
     }
 }

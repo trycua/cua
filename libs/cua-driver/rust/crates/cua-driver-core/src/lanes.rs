@@ -5,8 +5,8 @@ use crate::protocol::ToolResult;
 use crate::{action_record::RequestedDelivery, command::Target};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex, OnceLock},
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 tokio::task_local! { static DESKTOP_LEASE: DesktopLease; }
@@ -15,21 +15,28 @@ tokio::task_local! { static DESKTOP_LEASE: DesktopLease; }
 const STALE_LANE_WAIT: Duration = Duration::from_secs(12);
 
 /// What a call's input is serialized on: the process-wide desktop, or text
-/// input to one process. Each refuses with `input_busy` and its own `lane`.
+/// input to one window of a process (window 0 is every window of it). Each
+/// refuses with `input_busy` and its own `lane`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Desktop,
-    Pid(i64),
+    Pid(i64, u64),
 }
 
 impl Lane {
-    /// The pid lane a call needs: `type_text` to one process. Desktop-scoped
-    /// text input has no stable process identity and takes only the desktop.
-    pub(crate) fn for_text_input(tool_name: &str, pid: Option<i64>) -> Option<Self> {
+    /// The pid lane a call needs: `type_text` to one window of a process (or
+    /// the whole process when no window is named). Desktop-scoped text input
+    /// has no stable process identity and takes only the desktop.
+    pub(crate) fn for_text_input(
+        tool_name: &str,
+        pid: Option<i64>,
+        window_id: Option<u64>,
+    ) -> Option<Self> {
         if tool_name != "type_text" {
             return None;
         }
-        pid.filter(|pid| *pid > 0).map(Lane::Pid)
+        pid.filter(|pid| *pid > 0)
+            .map(|pid| Lane::Pid(pid, window_id.unwrap_or_default()))
     }
 
     fn busy_refusal(self) -> ToolResult {
@@ -38,9 +45,13 @@ impl Lane {
                 "a previous call's input is still finishing: its call ended, but its worker still holds the desktop; retry once it has stopped".to_owned(),
                 serde_json::json!({"kind": "desktop"}),
             ),
-            Lane::Pid(pid) => (
+            Lane::Pid(pid, 0) => (
                 format!("text input is already active for pid {pid}"),
                 serde_json::json!({"kind": "pid", "pid": pid}),
+            ),
+            Lane::Pid(pid, window) => (
+                format!("text input is already active for pid {pid} window {window}"),
+                serde_json::json!({"kind": "pid", "pid": pid, "window_id": window}),
             ),
         };
         ToolResult::error(message.clone()).with_structured(serde_json::json!({
@@ -61,12 +72,12 @@ impl Lane {
 /// The order is fixed so no two calls can wait on each other:
 ///
 /// 1. [`Lane::Pid`] first. Claiming it never waits for its holder: a busy
-///    pid is refused at once.
-/// 2. [`Lane::Desktop`] last. It is the only lane that waits, and a call may
-///    wait for it while holding a pid lane. That cannot deadlock, because
-///    no call ever waits for a pid lane.
+///    window (or whole-process claim) is refused at once.
+/// 2. [`Lane::Desktop`] next, when the action needs the shared desktop lane.
+/// 3. Per-window turn last, so physical actions in one window never interleave
+///    even when one of them bypassed the shared desktop lane.
 ///
-/// Browser tools take neither lane: they are not physical desktop actions,
+/// Browser tools take no desktop lane: they are not physical desktop actions,
 /// so [`requires_desktop_coordination`] is false for them. The browser
 /// operations that mutate a tab serialize on the browser engine's
 /// `MutationGates` instead. Nothing takes the desktop lane and then a
@@ -75,39 +86,47 @@ impl Lane {
 pub(crate) struct InputAdmission {
     pid: Option<PidLane>,
     pub(crate) desktop: Option<DesktopCall>,
+    window: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 impl InputAdmission {
     /// Admit the call to `lane`. A pid lane refuses at once while other text
-    /// input to that process runs. The desktop lane waits its turn, and
+    /// input to that window runs. The desktop lane waits its turn, and
     /// refuses only behind a worker that outlived its call.
     pub(crate) async fn admit(&mut self, lane: Lane) -> Result<(), ToolResult> {
         match lane {
-            Lane::Pid(pid) => self.pid = Some(PidLane::claim(pid)?),
+            Lane::Pid(pid, window) => self.pid = Some(PidLane::claim(pid, window)?),
             Lane::Desktop => self.desktop = Some(DesktopCall::acquire().await?),
         }
         Ok(())
     }
+
+    /// Serialize physical actions targeting the same `window` handle.
+    pub(crate) async fn admit_window(&mut self, window: u64) {
+        self.window = Some(window_turn(window).await);
+    }
 }
 
-fn active_text_input_pids() -> &'static Mutex<HashSet<i64>> {
-    static ACTIVE: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+fn active_text_input_pids() -> &'static Mutex<HashSet<(i64, u64)>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<(i64, u64)>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Text input to one process, released on drop.
+/// Text input to one window of a process, released on drop.
 #[derive(Debug)]
-struct PidLane(i64);
+struct PidLane(i64, u64);
 
 impl PidLane {
-    fn claim(pid: i64) -> Result<Self, ToolResult> {
+    fn claim(pid: i64, window: u64) -> Result<Self, ToolResult> {
         let mut active = active_text_input_pids()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !active.insert(pid) {
-            return Err(Lane::Pid(pid).busy_refusal());
+        let overlaps = |&(p, w): &(i64, u64)| p == pid && (w == window || w == 0 || window == 0);
+        if active.iter().any(overlaps) {
+            return Err(Lane::Pid(pid, window).busy_refusal());
         }
-        Ok(Self(pid))
+        active.insert((pid, window));
+        Ok(Self(pid, window))
     }
 }
 
@@ -116,7 +135,31 @@ impl Drop for PidLane {
         active_text_input_pids()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.0);
+            .remove(&(self.0, self.1));
+    }
+}
+
+async fn window_turn(window: u64) -> tokio::sync::OwnedMutexGuard<()> {
+    type Turns = HashMap<u64, Weak<tokio::sync::Mutex<()>>>;
+    static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
+    let turn = {
+        let mut turns = TURNS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        match turns.get(&window).and_then(Weak::upgrade) {
+            Some(turn) => turn,
+            None => {
+                let turn = Arc::default();
+                turns.insert(window, Arc::downgrade(&turn));
+                turn
+            }
+        }
+    };
+    match turn.clone().try_lock_owned() {
+        Ok(guard) => guard,
+        Err(_) => turn.lock_owned().await,
     }
 }
 
@@ -330,4 +373,69 @@ pub(crate) fn requires_desktop_coordination(
         && target.scope != crate::screen_lock::LockScope::DesktopInput
         && target.delivery != Some(RequestedDelivery::Foreground);
     !(independent_lane && exact_background_window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{window_turn, InputAdmission, Lane};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn text_input_to_different_windows_of_one_pid_runs_side_by_side() {
+        let pid = 8_675_420;
+        let whole = Lane::for_text_input("type_text", Some(pid), None)
+            .expect("pid-scoped text input takes a pid lane");
+        assert_eq!(whole, Lane::Pid(pid, 0));
+        assert_eq!(Lane::for_text_input("type_text", Some(0), None), None);
+        let window = |w: u64| {
+            Lane::for_text_input("type_text", Some(pid), Some(w))
+                .expect("window-scoped text input takes a lane")
+        };
+        assert_eq!(window(11), Lane::Pid(pid, 11));
+
+        let mut first = InputAdmission::default();
+        first.admit(window(11)).await.unwrap();
+        let mut second = InputAdmission::default();
+        second
+            .admit(window(12))
+            .await
+            .expect("another window of the same pid has its own lane");
+
+        let refusal = InputAdmission::default()
+            .admit(window(11))
+            .await
+            .expect_err("two typists in one window still take turns");
+        assert_eq!(
+            refusal.structured_content.as_ref().unwrap()["refusal"]["lane"],
+            serde_json::json!({"kind": "pid", "pid": pid, "window_id": 11})
+        );
+        let whole_refusal = InputAdmission::default()
+            .admit(whole)
+            .await
+            .expect_err("a whole-process claim overlaps every window");
+        assert_eq!(
+            whole_refusal.structured_content.as_ref().unwrap()["refusal"]["lane"],
+            serde_json::json!({"kind": "pid", "pid": pid})
+        );
+
+        drop((first, second));
+        let mut all = InputAdmission::default();
+        all.admit(whole).await.expect("every window is free again");
+        InputAdmission::default()
+            .admit(window(11))
+            .await
+            .expect_err("a window overlaps a whole-process claim");
+    }
+
+    #[tokio::test]
+    async fn actions_in_one_window_take_turns_and_other_windows_do_not_wait() {
+        let (window, other) = (8_675_421, 8_675_422);
+        let held = window_turn(window).await;
+        let soon = Duration::from_millis(50);
+        assert!(timeout(soon, window_turn(window)).await.is_err());
+        assert!(timeout(soon, window_turn(other)).await.is_ok());
+        drop(held);
+        assert!(timeout(soon, window_turn(window)).await.is_ok());
+    }
 }

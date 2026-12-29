@@ -34,6 +34,7 @@ pub mod keychain;
 pub mod ledger;
 pub mod logins;
 mod receiver;
+pub mod rows;
 
 pub use cua_teleport_bundle::{
     bundle, layout, AppRef, LaunchSpec, Platform, Result, TeleportError, TransferScope,

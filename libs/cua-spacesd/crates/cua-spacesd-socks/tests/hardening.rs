@@ -20,8 +20,6 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const SOON: Duration = Duration::from_secs(20);
-/// Longer than every timeout of the crate.
-const EVER: Duration = Duration::from_secs(3600);
 
 async fn socks(hub: &Hub, policy: Policy) -> (SocketAddr, JoinHandle<std::io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -125,6 +123,21 @@ async fn settle_and_pause() {
     tokio::time::pause();
 }
 
+/// Runs `it` for [`SOON`] at most, whatever the paused clock says: a timer of
+/// the test would fire when that clock jumps while a socket's event is still on
+/// its way.
+async fn in_real_time<T>(it: impl std::future::Future<Output = T>) -> Option<T> {
+    let (late, on_late) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(SOON);
+        let _ = late.send(());
+    });
+    tokio::select! {
+        done = it => Some(done),
+        _ = on_late => None,
+    }
+}
+
 /// Runs `test` of this file in its own process with `files` as its limit of
 /// open files. True in that process.
 #[cfg(unix)]
@@ -217,8 +230,8 @@ async fn an_unfinished_handshake_is_closed() {
     }
     settle_and_pause().await;
     for (sent, client) in &mut clients {
-        let ended = timeout(EVER, async { while !closed(client).await {} }).await;
-        assert!(ended.is_ok(), "still open after {sent} bytes");
+        let ended = in_real_time(async { while !closed(client).await {} }).await;
+        assert!(ended.is_some(), "still open after {sent} bytes");
     }
 }
 
@@ -243,7 +256,7 @@ async fn a_half_closed_direct_connection_ends_when_nothing_moves() {
     client.read_exact(&mut late).await.unwrap();
     assert_eq!(&late, b"late");
     settle_and_pause().await;
-    assert!(timeout(EVER, closed(&mut client)).await.expect("closed"));
+    assert!(in_real_time(closed(&mut client)).await.expect("closed"));
 }
 
 #[tokio::test]
@@ -254,7 +267,7 @@ async fn an_open_the_peer_does_not_answer_times_out() {
     let mut client = send(at, &name(b"example.com")).await;
     let stream = peer.opened().await;
     settle_and_pause().await;
-    let code = timeout(EVER, reply(&mut client)).await.expect("a reply");
+    let code = in_real_time(reply(&mut client)).await.expect("a reply");
     assert_eq!(code, 4);
     assert_eq!(peer.next().await, Frame::Close { stream });
 }
@@ -310,13 +323,67 @@ async fn a_client_that_does_not_read_does_not_hold_the_others() {
         std::future::pending::<()>().await;
     });
     let mut hi = [0u8; 2];
-    timeout(EVER, clients[1].read_exact(&mut hi))
+    in_real_time(clients[1].read_exact(&mut hi))
         .await
         .expect("the other client is served")
         .unwrap();
     assert_eq!(&hi, b"hi");
     assert_eq!(peer.next().await, Frame::Close { stream: stalled });
     assert!(hub.is_connected());
+}
+
+/// They are waited for at the same time, not one after the other: the channel
+/// would stand still for as many timeouts as there are such clients.
+#[tokio::test]
+async fn clients_that_do_not_read_hold_the_others_only_once() {
+    const STALLED: usize = 6;
+    let hub = Hub::new();
+    let (at, _server) = socks(&hub, peer_only()).await;
+    let mut peer = Peer::attach(&hub).await;
+    let mut clients = Vec::new();
+    let mut streams = Vec::new();
+    for _ in 0..=STALLED {
+        let mut client = send(at, &name(b"example.com")).await;
+        let stream = peer.opened().await;
+        peer.send(Frame::OpenOk { stream }).await;
+        assert_eq!(reply(&mut client).await, 0);
+        clients.push(client);
+        streams.push(stream);
+    }
+    settle_and_pause().await;
+    let to_hub = peer.to_hub.clone();
+    let other = streams.pop().unwrap();
+    let flood = tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
+        for _ in 0..128 {
+            for stream in &streams {
+                let bytes = vec![0; 256 * 1024];
+                let flood = Frame::Data {
+                    stream: *stream,
+                    bytes,
+                };
+                to_hub.send(flood.encode()).await.unwrap();
+            }
+        }
+        let hi = Frame::Data {
+            stream: other,
+            bytes: b"hi".to_vec(),
+        };
+        to_hub.send(hi.encode()).await.unwrap();
+        // Goes out once the hub has taken the one before.
+        let last = Frame::Close { stream: 0 };
+        to_hub.send(last.encode()).await.unwrap();
+        (started.elapsed(), to_hub)
+    });
+    // Its CLOSE frames are taken, or they would hold up the hub too.
+    tokio::spawn(async move { while peer.from_hub.recv().await.is_some() {} });
+    let mut hi = [0u8; 2];
+    in_real_time(clients[STALLED].read_exact(&mut hi))
+        .await
+        .expect("the other client is served")
+        .unwrap();
+    let (waited, _to_hub) = flood.await.unwrap();
+    assert!(waited < Duration::from_secs(20), "waited {waited:?}");
 }
 
 #[tokio::test]
@@ -434,6 +501,76 @@ async fn the_policy_sees_one_spelling_of_a_host() {
         *seen.lock().unwrap(),
         ["169.254.169.254", "127.0.0.1", "git.corp.example", "::1"]
     );
+}
+
+/// A resolver reads all of these as an address. The policy has to see it, and
+/// it is what is connected to.
+#[tokio::test]
+async fn an_address_written_as_a_name_is_seen_as_an_address() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let policy: Policy = Arc::new(move |host, _| {
+        log.lock().unwrap().push(host.to_owned());
+        Route::Peer
+    });
+    let hub = Hub::new();
+    let (at, _server) = socks(&hub, policy).await;
+    let mut peer = Peer::attach(&hub).await;
+    for (spelling, address) in [
+        (&b"127.1"[..], "127.0.0.1"),
+        (b"2130706433", "127.0.0.1"),
+        (b"0x7f000001", "127.0.0.1"),
+        (b"0177.0.0.01", "127.0.0.1"),
+        (b"0xA9.254.0xa9fe", "169.254.169.254"),
+        (b"169.254.169.254.", "169.254.169.254"),
+        (b"[::1]", "::1"),
+        (b"[::ffff:169.254.169.254]", "169.254.169.254"),
+    ] {
+        let mut client = send(at, &name(spelling)).await;
+        let Frame::Open { stream, host, .. } = peer.next().await else {
+            panic!("not an open");
+        };
+        assert_eq!(host, address, "{spelling:?}");
+        assert_eq!(seen.lock().unwrap().pop().unwrap(), address);
+        peer.send(Frame::OpenErr {
+            stream,
+            reason: String::new(),
+        })
+        .await;
+        assert_eq!(reply(&mut client).await, 5);
+        assert_eq!(peer.next().await, Frame::Close { stream });
+    }
+    // Names that only look like it stay names, in one spelling for the policy.
+    for (spelling, rule) in [
+        (&b"1.2.3.4.5"[..], "1.2.3.4.5"),
+        (b"256.1.1.1", "256.1.1.1"),
+        (b"08.example", "08.example"),
+        (b"Git.Corp.Example.", "git.corp.example"),
+    ] {
+        let _client = send(at, &name(spelling)).await;
+        let Frame::Open { host, .. } = peer.next().await else {
+            panic!("not an open");
+        };
+        assert_eq!(host.as_bytes(), spelling);
+        assert_eq!(seen.lock().unwrap().pop().unwrap(), rule);
+    }
+}
+
+#[tokio::test]
+async fn an_address_with_a_zone_or_a_name_with_an_empty_end_is_refused() {
+    let (at, _server) = socks(&Hub::new(), Arc::new(|_, _| Route::Reject)).await;
+    for bad in [
+        &b"::1%lo0"[..],
+        b"fe80::1%1",
+        b"::ffff:127.0.0.1%lo",
+        b"[::1%1]",
+        b"[127.0.0.1",
+        b"corp.example..",
+        b"127.0.0.1:80",
+    ] {
+        let code = reply(&mut send(at, &name(bad)).await).await;
+        assert_eq!(code, 1, "{bad:?}");
+    }
 }
 
 #[tokio::test]

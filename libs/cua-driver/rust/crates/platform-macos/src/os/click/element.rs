@@ -913,6 +913,14 @@ pub(super) fn click_without_press(
         return focus_text_entry(click, role, aim).map(Some);
     }
 
+    // Date and time segments take keyboard focus even though they aren't text roles.
+    // If AX focus fails, keep the guarded pointer route below.
+    if selection.is_none() && text::is_date_or_time_part(element) {
+        if let Ok(focused) = focus_text_entry(click, role, || None) {
+            return Ok(Some(focused));
+        }
+    }
+
     // Chromium performs AXPress only in screen-reader mode, and AX reports success all the same.
     if !text::target_in_web_area(pid, Some(element_ptr), Some(click.wid)) {
         return Ok(None);

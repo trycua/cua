@@ -48,7 +48,9 @@ guest "rm -rf /tmp/cua-doctor && mkdir -p /tmp/cua-doctor && /usr/local/bin/cua-
     --junit /tmp/cua-doctor/report.xml --artifacts /tmp/cua-doctor/artifacts 2>/tmp/cua-doctor/stderr.txt \
     >/tmp/cua-doctor/report.txt; echo \$? >/tmp/cua-doctor/exit" 600 >/dev/null
 set -e
-rc="$(guest 'cat /tmp/cua-doctor/exit' | tr -dc '0-9')"
+# No exit file when the doctor timed out or ssh dropped: exit 2 below, after
+# the report is saved.
+rc="$(guest 'cat /tmp/cua-doctor/exit' | tr -dc '0-9' || true)"
 # Copy the report out as base64 text (lume ssh carries text).
 for f in report.json report.xml report.txt stderr.txt artifacts/screenshot.display.png; do
     guest "test -f /tmp/cua-doctor/$f && base64 -i /tmp/cua-doctor/$f" 2>/dev/null |
@@ -71,7 +73,8 @@ if [ -n "$TOKEN_FILE" ]; then
             "http://$ip:3211/mcp" "$TOKEN_FILE" "$OUT/ax-probe.json"; then
             probe=pass; break
         fi
-        [ "$attempt" = 2 ] || { mv "$OUT/ax-probe.json" "$OUT/ax-probe.first.json" 2>/dev/null; sleep 60; }
+        # A probe that died early wrote no record to keep.
+        [ "$attempt" = 2 ] || { mv "$OUT/ax-probe.json" "$OUT/ax-probe.first.json" 2>/dev/null || true; sleep 60; }
     done
     [ "$probe" = pass ] || [ "$rc" != 0 ] || rc=1
 fi

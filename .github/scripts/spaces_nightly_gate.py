@@ -14,7 +14,8 @@ for red, the failed workflows on stderr. Exit code 0 in every case: the
 caller decides. Needs GH_TOKEN and a git checkout with the history.
 
 `cancelled` runs do not count: main's CI cancels a run a newer push
-supersedes, and that says nothing about the code.
+supersedes, and that says nothing about the code. A workflow that was cancelled
+at a commit has the state of the newest ancestor where it ran to the end.
 """
 import json
 import os
@@ -36,13 +37,24 @@ def spaces_runs(runs):
     for run in runs:
         if run.get("event") != "push" or not SPACES_CI.match(run.get("path") or ""):
             continue
+        if run.get("conclusion") == "cancelled":
+            continue
         if run["path"] not in newest or run["id"] > newest[run["path"]]["id"]:
             newest[run["path"]] = run
     return list(newest.values())
 
 
+def cancelled_only(runs):
+    """The Spaces CI workflows whose every push run at this commit was cancelled."""
+    counted = {r["path"] for r in spaces_runs(runs)}
+    return {
+        r["path"] for r in runs
+        if r.get("event") == "push" and SPACES_CI.match(r.get("path") or "") and r["path"] not in counted
+    }
+
+
 def verdict(runs):
-    """`green`, `red`, `pending` or `none` (no Spaces CI ran) for one commit's runs."""
+    """`green`, `red`, `pending` or `none` (no Spaces CI ran to a result) for one commit's runs."""
     mine = spaces_runs(runs)
     if not mine:
         return "none", []
@@ -64,16 +76,33 @@ def _runs_for(repo, sha):
 
 
 def commit_state(repo, sha, fetch=_runs_for, parents=None):
-    """The Spaces CI verdict of `sha`, from the newest first-parent ancestor that ran it."""
+    """The Spaces CI verdict of `sha`, from the newest first-parent ancestor that ran it.
+
+    Green only once every workflow cancelled there passed at an older ancestor.
+    """
     if parents is None:
         parents = subprocess.run(
             ["git", "rev-list", "--first-parent", f"--max-count={MAX_WALK}", sha],
             check=True, capture_output=True, text=True,
         ).stdout.split()
+    newest = None  # the newest commit with Spaces CI runs
+    unresolved = set()  # the workflows cancelled there, still without a result
     for commit in parents:
-        state, failed = verdict(fetch(repo, commit))
-        if state != "none":
+        runs = fetch(repo, commit)
+        if newest is not None:
+            runs = [r for r in runs if r.get("path") in unresolved]
+        state, failed = verdict(runs)
+        if state in ("red", "pending"):
             return state, failed, commit
+        cancelled = cancelled_only(runs)
+        if newest is None:
+            if state == "none" and not cancelled:
+                continue
+            newest, unresolved = commit, cancelled
+        else:
+            unresolved -= {r["path"] for r in spaces_runs(runs)}
+        if not unresolved:
+            return "green", [], newest
     return "pending", [], None
 
 

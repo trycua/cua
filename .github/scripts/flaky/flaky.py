@@ -135,6 +135,33 @@ LOG_PATTERNS = [
 ]
 
 
+# A test process that died leaves the test it was in, and every test it had not
+# reached, without a result. Rerunning only the failed ones would hide that.
+LOG_STARTED = re.compile(r"(?:\S+ Test (?!run |case passing )(.+?) started\.|Test Case '(-\[.+?\])' started\.)")
+LOG_ENDED = re.compile(
+    r"(?:\S+ Test (?!run |case passing )(.+?)(?: with \d+ test cases?)? (?:passed|failed|was cancelled) after"
+    r"|Test Case '(-\[.+?\])' (?:passed|failed|skipped) \()"
+)
+LOG_CRASHED = re.compile(r"^error: Exited with unexpected signal code \d+")
+
+
+def unfinished_tests(lines: Iterable[str]) -> List[str]:
+    """The tests a log shows starting more often than ending (names repeat across suites)."""
+    running: Dict[str, int] = {}
+    for line in lines:
+        for pattern, step in ((LOG_STARTED, 1), (LOG_ENDED, -1)):
+            m = pattern.search(line)
+            if m:
+                name = m.group(1) or m.group(2)
+                running[name] = running.get(name, 0) + step
+    return sorted(name for name, count in running.items() if count > 0)
+
+
+def died(code: int, lines: List[str]) -> bool:
+    """Did the test process of a failed run stop before every test had a result?"""
+    return code != 0 and (bool(unfinished_tests(lines)) or any(LOG_CRASHED.match(line) for line in lines))
+
+
 def parse_log(lines: Iterable[str]) -> Results:
     """A test that failed and later passed in the same log is flaky."""
     seen: Dict[str, List[str]] = {}
@@ -274,12 +301,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     for stale in (p for pattern in args.results for p in glob.glob(pattern, recursive=True)):
         os.remove(stale)  # a leftover file from an earlier run must not be read as this run's
     code, lines = stream(command)
+    incomplete = False
     paths = sorted(p for pattern in args.results for p in glob.glob(pattern, recursive=True))
     try:
         if args.format == "log":
             results = parse_log(lines)
             failed_first = sorted(t for t, r in results.items() if r["status"] == "failed")
-            if code != 0 and failed_first and args.rerun_failed:
+            incomplete = died(code, lines)
+            if code != 0 and failed_first and args.rerun_failed and not incomplete:
                 # swift test has no retry flag: run the failures once more.
                 rerun_cmd = list(command)
                 for test_id in failed_first:
@@ -323,6 +352,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     if code == 0:
         return 0
     # The runner failed. Pass only if it failed on quarantined tests and nothing else.
+    if incomplete:
+        print(f"::error title=Test process died ({args.suite})::not every test has a result")
+        return code
     if quarantined and not real:
         print(f"::warning title=Quarantine::{len(quarantined)} quarantined test(s) failed; not blocking")
         return 0
@@ -631,7 +663,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     run.add_argument("--suite", required=True)
     run.add_argument("--format", choices=["junit", "vitest", "playwright", "log"], required=True)
     run.add_argument("--results", action="append", default=[], help="result file glob (repeatable)")
-    run.add_argument("--rerun-failed", action="store_true", help="log format: run the failed tests once more with --filter")
+    run.add_argument("--rerun-failed", action="store_true", help="log format: run the failed tests once more with --filter, unless the test process died")
     run.add_argument("command", nargs=argparse.REMAINDER)
     validate = sub.add_parser("validate")
     validate.add_argument("--today")

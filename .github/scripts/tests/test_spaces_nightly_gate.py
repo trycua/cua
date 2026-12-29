@@ -37,8 +37,10 @@ class Verdict(unittest.TestCase):
         ]
         self.assertEqual(gate.verdict(runs), ("none", []))
 
-    def test_cancelled_is_not_red(self):
-        self.assertEqual(gate.verdict([run("ci-cua-spaces.yml", conclusion="cancelled")]), ("green", []))
+    def test_cancelled_does_not_count(self):
+        cancelled = run("ci-cua-spaces.yml", conclusion="cancelled", id=2)
+        self.assertEqual(gate.verdict([cancelled]), ("none", []))
+        self.assertEqual(gate.verdict([cancelled, run("ci-cua-spaces.yml", conclusion="failure")])[0], "red")
 
     def test_newest_run_of_a_workflow_wins(self):
         runs = [run("ci-cua-spaces.yml", conclusion="failure", id=1), run("ci-cua-spaces.yml", id=2)]
@@ -57,6 +59,23 @@ class CommitState(unittest.TestCase):
 
     def test_nothing_found_is_pending(self):
         self.assertEqual(gate.commit_state("o/r", "c1", fetch=lambda _r, _c: [], parents=["c1"])[0], "pending")
+
+    def state(self, *commits):
+        """The verdict of the first of `commits` (its runs, newest commit first)."""
+        history = {f"c{i}": runs for i, runs in enumerate(commits)}
+        return gate.commit_state("o/r", "c0", fetch=lambda _r, c: history[c], parents=list(history))
+
+    def test_a_cancelled_workflow_has_the_state_of_an_older_commit(self):
+        web, mac = "ci-cua-spaces-web.yml", "ci-cua-spaces-macos.yml"
+        head = [run(web), run(mac, conclusion="cancelled")]
+        self.assertEqual(self.state(head, [run(web)], [run(mac, conclusion="failure")]), ("red", [mac], "c2"))
+        self.assertEqual(self.state(head, [run(mac, status="queued", conclusion=None)])[0], "pending")
+        # web failed before the head fixed it: only macos is looked up
+        self.assertEqual(self.state(head, [run(web, conclusion="failure"), run(mac)]), ("green", [], "c0"))
+
+    def test_cancelled_everywhere_is_never_green(self):
+        cancelled = [run("ci-cua-spaces.yml", conclusion="cancelled")]
+        self.assertEqual(self.state(cancelled, cancelled)[0], "pending")
 
 
 if __name__ == "__main__":

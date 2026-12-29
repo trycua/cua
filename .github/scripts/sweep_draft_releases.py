@@ -13,8 +13,8 @@ A draft is deleted only when ALL hold:
   - it is superseded: another release of the same component, published or a
     newer draft, has a version >= its own (a newer draft only counts when this
     one is not itself the newest of the component);
-  - no CD run for its tag is queued or in progress, or started in the last
-    ACTIVE_HOURS (3).
+  - no CD run for its tag is unfinished (queued, running, or waiting for an
+    environment approval), or started in the last ACTIVE_HOURS (3).
 Drafts it cannot classify (no component, prerelease versions, hand-made
 review inputs) are never touched. Tags are never deleted. DRY_RUN=1 only prints.
 """
@@ -30,6 +30,7 @@ import sys
 
 MIN_AGE_HOURS = 24
 ACTIVE_HOURS = 3
+ACTIVE_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
 TAG = re.compile(r"^(?P<c>[a-z0-9][a-z0-9-]*)-v(?P<v>\d+\.\d+\.\d+)$")
 NAME = re.compile(r"^(?P<c>[a-z0-9][a-z0-9-]*): v(?P<v>\d+\.\d+\.\d+)$")
 SPACES_NAME = re.compile(r"^Cua Spaces v(?P<v>\d+\.\d+\.\d+)$")
@@ -56,7 +57,7 @@ def active_branches(runs: list[dict], now: dt.datetime) -> set[str]:
     out = set()
     for r in runs:
         recent = (now - parse_time(r["created_at"])).total_seconds() < ACTIVE_HOURS * 3600
-        if r.get("status") in ("queued", "in_progress", "waiting", "pending", "requested") or recent:
+        if r.get("status") in ACTIVE_STATUSES or recent:
             out.add(r.get("head_branch") or "")
     return out
 
@@ -92,15 +93,24 @@ def gh_json(*args: str):
     return json.loads(out)
 
 
+def fetch_runs(repo: str, now: dt.datetime, api=gh_json) -> list[dict]:
+    """Every unfinished run, and the finished ones created in the last ACTIVE_HOURS."""
+    since = (now - dt.timedelta(hours=ACTIVE_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    queries = [f"status={s}" for s in ACTIVE_STATUSES] + [f"status=completed&created=%3E%3D{since}"]
+    return [
+        run
+        for query in queries
+        for page in api("api", "--paginate", "--slurp", f"repos/{repo}/actions/runs?per_page=100&{query}")
+        for run in page.get("workflow_runs", [])
+    ]
+
+
 def main() -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "trycua/cua")
     dry = os.environ.get("DRY_RUN") == "1"
     now = dt.datetime.now(dt.timezone.utc)
     flat = [r for p in gh_json("api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100") for r in p]
-    runs = []
-    for status in ("queued", "in_progress", "completed"):
-        data = gh_json("api", f"repos/{repo}/actions/runs?per_page=100&status={status}&event=push")
-        runs += data.get("workflow_runs", [])
+    runs = fetch_runs(repo, now)
     drafts = sum(1 for r in flat if r.get("draft"))
     doomed = pick_deletions(flat, runs, now)
     print(f"{drafts} drafts, {len(doomed)} superseded and inactive")

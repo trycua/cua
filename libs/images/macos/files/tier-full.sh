@@ -40,7 +40,10 @@ clt="$(pkgutil --pkg-info=com.apple.pkg.CLTools_Executables 2>/dev/null | sed -n
 if [[ "$clt" != "$CLT_VERSION".* ]]; then
     flag=/tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
     touch "$flag"
-    softwareupdate --list 2>&1 | grep -qF "Label: $CLT_LABEL" ||
+    # Read whole before the match: grep -q ends a pipe early, and pipefail
+    # then reports the writer's SIGPIPE as "not offered".
+    offered="$(softwareupdate --list 2>&1 || true)"
+    grep -qF "Label: $CLT_LABEL" <<<"$offered" ||
         { rm -f "$flag"; echo "softwareupdate does not offer '$CLT_LABEL'" >&2; exit 1; }
     sudo_run softwareupdate --install "$CLT_LABEL" --agree-to-license
     rm -f "$flag"

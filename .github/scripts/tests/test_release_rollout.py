@@ -91,6 +91,41 @@ class Sparkle(unittest.TestCase):
         self.assertIn("<title>0.13.1</title>", back[rr.APPCAST])
         self.assertIn(rr.PAUSED, back["deletions.txt"])
 
+    def step(self, feeds, stage, channel):
+        """Apply one rollout to `feeds` as the workflow does: upload, then delete."""
+        code, out = run(feeds, stage, "macos", channel)
+        self.assertEqual(code, 0)
+        deleted = out.pop("deletions.txt").split()
+        return {k: v for k, v in {**feeds, **out}.items() if k not in deleted}
+
+    def test_pausing_both_channels_loses_neither_item(self):
+        feeds = {rr.APPCAST: APPCAST}
+        for channel in ("stable", "beta"):
+            feeds = self.step(feeds, "pause", channel)
+        self.assertIn("<title>0.13.1</title>", feeds[rr.PAUSED])
+        self.assertIn("0.14.0-beta.1", feeds[rr.PAUSED])
+        feeds = self.step(feeds, "100", "stable")
+        self.assertIn("<title>0.13.1</title>", feeds[rr.APPCAST])
+        self.assertNotIn("0.14.0-beta.1", feeds[rr.APPCAST])
+        self.assertNotIn("<title>0.13.1</title>", feeds[rr.PAUSED])
+        feeds = self.step(feeds, "100", "beta")
+        self.assertIn("0.14.0-beta.1", feeds[rr.APPCAST])
+        self.assertNotIn(rr.PAUSED, feeds)
+
+    def test_staging_one_channel_keeps_the_other_paused(self):
+        feeds = self.step({rr.APPCAST: APPCAST}, "pause", "beta")
+        feeds = self.step(feeds, "10", "stable")
+        self.assertIn("0.14.0-beta.1", feeds[rr.PAUSED])
+
+    def test_pausing_twice_keeps_both_items(self):
+        feeds = {rr.APPCAST: APPCAST}
+        for _ in range(2):
+            feeds = self.step(feeds, "pause", "stable")
+        feeds = self.step(feeds, "100", "stable")
+        for title in ("0.13.1", "0.13.0"):
+            self.assertEqual(feeds[rr.APPCAST].count(f"<title>{title}</title>"), 1)
+        self.assertNotIn(rr.PAUSED, feeds)
+
     def test_beta_rehearsal_picks_the_beta_item(self):
         _, out = run({rr.APPCAST: APPCAST}, "10", "macos", "beta")
         xml = out[rr.APPCAST]

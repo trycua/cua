@@ -18,7 +18,8 @@ now >= pubDate + k * interval. So the stages are:
   10   pubDate = now, interval = 10 years: group 0 only (1/7 = 14.3%), held
   50   pubDate = now - 3 weeks, interval = 1 week: groups 0-3 (4/7 = 57.1%); group 4 follows in a week
   100  the interval is removed: everyone
-  pause  the item is removed (kept in cua-spaces-appcast-paused.xml); the next stage restores it
+  pause  the item is removed (kept in cua-spaces-appcast-paused.xml); the next stage of
+         that channel restores it. The file holds the paused items of both channels.
 """
 
 from __future__ import annotations
@@ -103,6 +104,16 @@ def _write(tree: ET.ElementTree) -> str:
     return buf.getvalue().decode()
 
 
+def _version(item: ET.Element) -> str | None:
+    return item.findtext(f"{{{SP}}}version")
+
+
+def _paused_file(items: list[ET.Element]) -> str:
+    root = ET.fromstring(f"<rss xmlns:sparkle='{SP}' version='2.0'><channel/></rss>")
+    root.find("channel").extend(items)
+    return _write(ET.ElementTree(root))
+
+
 def _fmt(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000")
 
@@ -120,14 +131,23 @@ def sparkle(feed_dir: Path, channel: str, stage: str, now: datetime) -> tuple[di
     notes: list[str] = []
 
     items = _channel_items(root, channel)
+    paused_root = ET.parse(paused_path).getroot() if paused_path.exists() else ET.Element("rss")
+    paused = list(paused_root.iter("item"))
     if stage != "pause" and paused_path.exists():
-        # Resume: put the paused item back before staging it.
-        paused = _channel_items(ET.parse(paused_path).getroot(), channel)
-        if paused and not any(i.findtext(f"{{{SP}}}version") == paused[0].findtext(f"{{{SP}}}version") for i in items):
-            channel_el.insert(len([c for c in channel_el if c.tag != "item"]), paused[0])
-            items = _channel_items(root, channel)
-            notes.append(f"restored the paused item {paused[0].findtext('title')}")
-        deletions.append(PAUSED)
+        # Resume: put this channel's paused items back before staging the newest.
+        # The other channel's stay paused.
+        mine = _channel_items(paused_root, channel)
+        live = {_version(i) for i in items}
+        for old in mine:
+            if _version(old) not in live:
+                channel_el.insert(len([c for c in channel_el if c.tag != "item"]), old)
+                notes.append(f"restored the paused item {old.findtext('title')}")
+        items = _channel_items(root, channel)
+        rest = [i for i in paused if i not in mine]
+        if not rest:
+            deletions.append(PAUSED)
+        elif mine:
+            changed[PAUSED] = _paused_file(rest)
     if not items:
         return {}, notes + [f"`{APPCAST}`: no {channel} item, skipped"], deletions
     item = max(items, key=_version_key)
@@ -140,9 +160,8 @@ def sparkle(feed_dir: Path, channel: str, stage: str, now: datetime) -> tuple[di
 
     if stage == "pause":
         channel_el.remove(item)
-        keep = ET.ElementTree(ET.fromstring(f"<rss xmlns:sparkle='{SP}' version='2.0'><channel/></rss>"))
-        keep.getroot().find("channel").append(item)
-        changed[PAUSED] = _write(keep)
+        same = [i for i in _channel_items(paused_root, channel) if _version(i) == _version(item)]
+        changed[PAUSED] = _paused_file([i for i in paused if i not in same] + [item])
         notes.append(f"`{APPCAST}`: {title} removed, kept in `{PAUSED}`")
     elif stage == "100":
         notes.append(f"`{APPCAST}`: {title} phased rollout removed, every install is offered it")

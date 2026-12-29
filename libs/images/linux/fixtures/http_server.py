@@ -37,6 +37,10 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):  # stdout stays quiet; JSONL is the log
         pass
 
+    def send_response(self, code, message=None):
+        self.sent_status = int(code)
+        super().send_response(code, message)
+
     def _log(self, status: int, **extra) -> None:
         LOG.emit(
             "request",
@@ -76,8 +80,8 @@ class Handler(SimpleHTTPRequestHandler):
             self._send(200, body, "application/octet-stream", X_Sha256=hashlib.sha256(body).hexdigest())
             self._log(200, bytes=n)
             return
-        super().do_GET()
-        self._log(200)
+        super().do_GET()  # 200, or 301, 304 or 404
+        self._log(self.sent_status)
 
     def do_POST(self):
         # read() takes a negative length as "until the client hangs up".

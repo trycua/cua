@@ -70,6 +70,14 @@ pub fn display_safe(s: &str) -> String {
 /// conservative floor that already collapses `gіthub`, `göogle` and `1Passwοrd`
 /// onto their real skeletons.
 fn skeleton_char(c: char) -> char {
+    // Full-width ASCII forms (`！`..=`～`, U+FF01..=U+FF5E) fold to their
+    // ASCII code point, which covers full-width letters and digits.
+    let c = match c {
+        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    };
+    // The table lists small letters; a capital looks like its own small one.
+    let c = c.to_lowercase().next().unwrap_or(c);
     match c {
         // Latin/Cyrillic/Greek look-alikes of ASCII letters.
         'а' | 'ɑ' | 'α' => 'a',
@@ -84,10 +92,7 @@ fn skeleton_char(c: char) -> char {
         'ԁ' => 'd',
         'ן' => 'l',
         'ɡ' => 'g',
-        // Full-width ASCII forms (`！`..=`～`, U+FF01..=U+FF5E) fold to their
-        // ASCII code point, which covers full-width letters and digits.
-        '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-        _ => c.to_ascii_lowercase(),
+        _ => c,
     }
 }
 
@@ -315,6 +320,19 @@ mod tests {
         assert_eq!(impersonated_brand("github.com"), None);
         // An unrelated string collides with nothing.
         assert_eq!(impersonated_brand("example.dev"), None);
+    }
+
+    #[test]
+    fn capital_look_alikes_map_to_the_brand_too() {
+        // Full-width G, Cyrillic capital O and A, Greek capital Omicron.
+        for (spoof, brand) in [
+            ("\u{FF27}ithub.com", "github.com"),
+            ("G\u{041E}\u{041E}GLE.com", "google.com"),
+            ("\u{0410}pple.com", "apple.com"),
+            ("g\u{039F}ogle.com", "google.com"),
+        ] {
+            assert_eq!(impersonated_brand(spoof), Some(brand), "{spoof}");
+        }
     }
 
     #[test]

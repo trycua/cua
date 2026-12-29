@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.64](https://github.com/trycua/cua/compare/bench-v0.4.63...bench-v0.4.64) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** score every submission, keep finished results and report failed commands ([#11242](https://github.com/trycua/cua/issues/11242)) ([950eead](https://github.com/trycua/cua/commit/950eead1c3e1f5bd5291c0bce81b703132c7f971))
+
 ## [0.4.63](https://github.com/trycua/cua/compare/bench-v0.4.62...bench-v0.4.63) (2026-12-29)
 
 

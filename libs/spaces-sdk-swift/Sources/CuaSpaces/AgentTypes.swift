@@ -254,6 +254,9 @@ public actor Outbox {
         cancelled.remove(message.id)
     }
 
+    /// Whether `message` is the oldest one waiting for its run.
+    func isNext(_ message: QueuedMessage) -> Bool { pending[message.run]?.first?.id == message.id }
+
     func isCancelled(_ id: UUID) -> Bool { cancelled.contains(id) }
 
     /// Withdraw a queued message before it is delivered.

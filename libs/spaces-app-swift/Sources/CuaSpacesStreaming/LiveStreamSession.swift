@@ -237,7 +237,8 @@ public final class LiveStreamSession: ObservableObject {
     }
 
     /// Opens the current source. A start while one is in flight joins it;
-    /// a start while streaming does nothing.
+    /// a start while streaming does nothing; one after a failure closes the
+    /// transport that failed and opens another.
     public func start() async {
         // A stream that dropped is already opening again.
         if reconnecting != nil { return }
@@ -246,7 +247,19 @@ public final class LiveStreamSession: ObservableObject {
             return
         }
         // A transport already open (streaming or suspended) stays.
-        guard media == nil else { return }
+        if media != nil {
+            guard case .failed = status else { return }
+            let old = detachTransport()
+            status = .connecting
+            let generation = generation
+            await old.close()
+            // Stopped, started or switched while the old one closed: that
+            // call decides what is open now.
+            guard self.generation == generation else {
+                await opening?.value
+                return
+            }
+        }
         await begin()
     }
 
@@ -781,11 +794,17 @@ public final class LiveStreamSession: ObservableObject {
         guard !batch.isEmpty, let media, let sessionID else { return }
         guard let text = try? interactiveInputText(
             session: sessionID, firstSequence: nextInputSequence, events: batch) else { return }
+        do {
+            try media.sendText(json: text)
+        } catch {
+            // It never left: not counted as sent, and said like a refusal.
+            inputFailure = "input was not sent: \(error)"
+            return
+        }
         sentBatches.append((first: nextInputSequence, events: batch))
         if sentBatches.count > Self.resendableBatches { sentBatches.removeFirst() }
         nextInputSequence += UInt64(batch.count)
         inputEventsSent += batch.count
-        try? media.sendText(json: text)
     }
 
     /// Send a paste chord after putting this Mac's clipboard `text` on the

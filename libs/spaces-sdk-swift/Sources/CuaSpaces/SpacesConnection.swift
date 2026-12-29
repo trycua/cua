@@ -42,6 +42,10 @@ public actor SpacesConnection {
     /// process recovered. The caches are kept per daemon instead.
     private let daemonIdentity: (@Sendable () async -> String?)?
     private var cachedFor: String?
+    /// Bumped whenever cached handles or endpoints are dropped. What a call
+    /// brings back is kept only when nothing was dropped while it ran: it may
+    /// belong to the daemon, or the running Space, that is gone.
+    private var cacheEpoch: UInt64 = 0
 
     /// The Spaces contract's tool names (`libs/cua/spaces-contract`), from the
     /// SDK linked into this process. 79 tools.
@@ -86,9 +90,23 @@ public actor SpacesConnection {
         guard let daemonIdentity else { return }
         let now = await daemonIdentity()
         guard now == nil || now != cachedFor else { return }
+        cacheEpoch &+= 1
         handles.removeAll()
         endpointCache.removeAll()
         cachedFor = now
+    }
+
+    /// Drops what is cached for one Space.
+    private func dropCaches(of id: SpaceID) {
+        cacheEpoch &+= 1
+        handles[id] = nil
+        endpointCache[id] = nil
+    }
+
+    /// The epoch a call starts in, for `cacheEndpoint(_:for:since:)`.
+    func currentCacheEpoch() async -> UInt64 {
+        await dropCachesFromAnotherDaemon()
+        return cacheEpoch
     }
 
     /// The Spaces runtime in this process (registry `~/.cua` unless
@@ -128,8 +146,7 @@ public actor SpacesConnection {
     /// touched.
     public func remove(_ id: SpaceID) async throws {
         _ = try await transport.callTool("remove_space", ["space": .string(id.rawValue)])
-        handles[id] = nil
-        endpointCache[id] = nil
+        dropCaches(of: id)
     }
 
     /// The generated `CuaSDK.Space` handle for `id`, cached per connection.
@@ -138,16 +155,16 @@ public actor SpacesConnection {
         guard let native else { return nil }
         await dropCachesFromAnotherDaemon()
         if let cached = handles[id] { return cached }
-        let daemon = cachedFor
+        let epoch = cacheEpoch
         let handle: CuaSDK.Space
         do {
             handle = try await native.space(space: id.rawValue)
         } catch let error as CuaError {
             throw SpacesError(cua: error, tool: "space")
         }
-        // Another call may have found a new daemon meanwhile: this handle is
-        // the old one's, and must not be kept as the new one's.
-        if cachedFor == daemon { handles[id] = handle }
+        // Another call may have found a new daemon, or stopped or removed the
+        // Space, meanwhile: this handle is the old one's.
+        if cacheEpoch == epoch { handles[id] = handle }
         return handle
     }
 
@@ -220,9 +237,9 @@ public actor SpacesConnection {
     private func resolveFresh(_ id: SpaceID) async throws -> CuaSDK.Space? {
         guard let native else { return nil }
         await dropCachesFromAnotherDaemon()
-        let daemon = cachedFor
+        let epoch = cacheEpoch
         let handle = try await native.space(space: id.rawValue)
-        if cachedFor == daemon { handles[id] = handle }
+        if cacheEpoch == epoch { handles[id] = handle }
         return handle
     }
 
@@ -282,8 +299,7 @@ public actor SpacesConnection {
     @discardableResult
     public func deleteSpace(_ id: SpaceID) async throws -> String {
         let result = try await transport.callTool("delete_space", ["space": .string(id.rawValue)])
-        handles[id] = nil
-        endpointCache[id] = nil
+        dropCaches(of: id)
         return result.stringValue ?? ""
     }
 
@@ -296,8 +312,7 @@ public actor SpacesConnection {
     @discardableResult
     public func stopSpace(_ id: SpaceID) async throws -> JSONValue {
         let result = try await transport.callTool("stop_space", ["space": .string(id.rawValue)])
-        handles[id] = nil
-        endpointCache[id] = nil
+        dropCaches(of: id)
         return result
     }
 
@@ -305,8 +320,7 @@ public actor SpacesConnection {
     @discardableResult
     public func startSpace(_ id: SpaceID) async throws -> JSONValue {
         let result = try await transport.callTool("start_space", ["space": .string(id.rawValue)])
-        handles[id] = nil
-        endpointCache[id] = nil
+        dropCaches(of: id)
         return result
     }
 
@@ -338,10 +352,18 @@ public actor SpacesConnection {
 
     func cachedEndpoint(_ id: SpaceID) async -> StreamEndpoint? {
         await dropCachesFromAnotherDaemon()
-        return endpointCache[id]
+        guard let endpoint = endpointCache[id] else { return nil }
+        guard endpoint.isUsable() else {
+            endpointCache[id] = nil
+            return nil
+        }
+        return endpoint
     }
 
-    func cacheEndpoint(_ endpoint: StreamEndpoint, for id: SpaceID) {
+    /// Keeps `endpoint`, minted by a call that started in `epoch`.
+    func cacheEndpoint(_ endpoint: StreamEndpoint, for id: SpaceID, since epoch: UInt64) async {
+        await dropCachesFromAnotherDaemon()
+        guard cacheEpoch == epoch else { return }
         endpointCache[id] = endpoint
     }
 
@@ -363,8 +385,12 @@ public actor SpacesConnection {
 
     func transcript(of id: RunID) -> TranscriptWindow { transcripts[id] ?? TranscriptWindow() }
 
-    func recordTranscript(_ window: TranscriptWindow, for id: RunID) {
-        transcripts[id] = window
+    /// Folds one output tail into the run's one transcript. Everything that
+    /// reads a run's output comes through here, so all of them number its
+    /// lines alike.
+    func ingest(_ tail: String?, for id: RunID) -> TranscriptWindow {
+        transcripts[id, default: TranscriptWindow()].ingest(tail)
+        return transcript(of: id)
     }
 
     /// The SDK's own record of where a turn began, taken at the moment the
@@ -373,7 +399,7 @@ public actor SpacesConnection {
     @discardableResult
     func openTurn(on id: RunID, message: String?, delivery: Delivery?) -> Turn.ID {
         let window = transcripts[id] ?? TranscriptWindow()
-        let began = OutputCursor(line: window.lines.count)
+        let began = OutputCursor(line: window.endIndex)
         var turns = turnRecords[id] ?? []
         if let last = turns.indices.last, turns[last].ended == nil {
             let closing = turns[last]

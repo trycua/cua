@@ -146,21 +146,53 @@ public struct AgentRun: Sendable, Identifiable {
             return try await deliver(text, force: true, queuedFor: nil)
         case let .queue(timeout, lifetime):
             let started = ContinuousClock.now
-            let first = try await deliver(text, force: false, queuedFor: nil)
-            if first.accepted { return first }
+            let outbox = await space.connection.outbox
+            // Behind a message already waiting, never past it.
+            if await outbox.messages(for: id).isEmpty {
+                let first = try await deliver(text, force: false, queuedFor: nil)
+                if first.accepted { return first }
+            }
             // Visible and cancellable while it waits — and dying with this
             // process, which is what `lifetime` says on its face.
             let held = QueuedMessage(run: id, text: text, queuedUntil: lifetime)
-            let outbox = await space.connection.outbox
             await outbox.enqueue(held)
-            defer { Task { await outbox.dequeue(held) } }
-            _ = try await wait(upTo: timeout, tail: 0) { $0.acceptsMessage || $0.state.hasEnded }
+            do {
+                let delivery = try await deliver(held, from: outbox, since: started, upTo: timeout)
+                await outbox.dequeue(held)
+                return delivery
+            } catch {
+                await outbox.dequeue(held)
+                throw error
+            }
+        }
+    }
+
+    /// Delivers a held message once it is the oldest one waiting and the run
+    /// takes it. A refusal while the run lives means somebody else's message
+    /// got the turn first: this one goes on waiting for the time it has left.
+    private func deliver(_ held: QueuedMessage, from outbox: Outbox,
+                         since started: ContinuousClock.Instant,
+                         upTo timeout: Duration) async throws -> Delivery {
+        let deadline = started + timeout
+        while true {
+            try Task.checkCancellation()
+            var snapshot: RunSnapshot?
+            if await outbox.isNext(held) { snapshot = try? await status(tail: 0) }
             if await outbox.isCancelled(held.id) {
                 return Delivery(runID: id, accepted: false,
                                 reason: "withdrawn from the outbox before delivery")
             }
-            let elapsed = ContinuousClock.now - started
-            return try await deliver(text, force: false, queuedFor: elapsed)
+            if let snapshot, snapshot.acceptsMessage || snapshot.state.hasEnded {
+                let delivery = try await deliver(held.text, force: false,
+                                                 queuedFor: ContinuousClock.now - started)
+                if delivery.accepted || snapshot.state.hasEnded { return delivery }
+            }
+            let remaining = deadline - ContinuousClock.now
+            guard remaining > .zero else {
+                throw SpacesError.timedOut(
+                    waitingFor: .runState(id, description: "ready for a queued message"), after: timeout)
+            }
+            try await Task.sleep(for: min(.seconds(1), remaining))
         }
     }
 
@@ -231,6 +263,11 @@ public struct AgentRun: Sendable, Identifiable {
     /// `FRICTION.md` §8 — one call, and it says what it could not remove
     /// instead of reporting success it did not verify.
     ///
+    /// A run whose process is not **known** to be gone keeps its directory and
+    /// plist, and they are reported as residue: they hold the only record of
+    /// the process, and without them nothing could find it to stop it again.
+    /// Call this again once it can be stopped.
+    ///
     /// - Throws: `SpacesError.runNotFound` for an id no harness mints, before
     ///   anything is stopped or removed.
     @discardableResult
@@ -252,6 +289,18 @@ public struct AgentRun: Sendable, Identifiable {
         let directory = space.guestPath(id.directory)
         let plist = space.guestPath(
             "~/Library/LaunchAgents/com.trycua.agentrun.\(id.rawValue).plist")
+        guard stopped else {
+            var gone: [String: Bool] = [:]
+            for path in [directory, plist] {
+                gone[path] = (try? await space.fileExists(path)) == false
+                if gone[path] != true { residue.append(path) }
+            }
+            return RunCleanup(runID: id, processStopped: false,
+                              directoryRemoved: gone[directory] ?? false,
+                              launchAgentRemoved: gone[plist] ?? false,
+                              terminalWindowClosed: false, residue: residue)
+        }
+
         var directoryRemoved = false
         var plistRemoved = false
         var terminalClosed = false

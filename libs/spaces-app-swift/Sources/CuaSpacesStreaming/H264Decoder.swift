@@ -154,7 +154,16 @@ public final class H264Decoder: @unchecked Sendable {
             needs?()
             return
         }
-        guard !samples.isEmpty, let session, let formatDescription else { return }
+        guard !samples.isEmpty else { return }
+        guard let session, let formatDescription else {
+            // A keyframe whose parameter sets are missing or unusable starts
+            // nothing. Everything after it depends on it, so without another
+            // the picture stays black with no failure to show for it.
+            haveKeyframeThisEpoch = false
+            let why = withState { $0.lastError }
+            shared.failed(why == noErr ? kVTInvalidSessionErr : why)?()
+            return
+        }
 
         guard let blockBuffer = Self.makeAVCCBlockBuffer(from: samples),
               let sampleBuffer = Self.makeSampleBuffer(blockBuffer: blockBuffer,

@@ -20,6 +20,7 @@ jobs:
 
   validate:
     needs: installer-compatibility
+    timeout-minutes: 15
     if: always() && github.event_name != 'merge_group'
     runs-on: ubuntu-latest
     steps:

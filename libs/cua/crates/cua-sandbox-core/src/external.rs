@@ -1196,7 +1196,7 @@ impl LocalRuntime for ExternalRuntime {
         // Not a built-in container engine option.
         spec.container_runtime = None;
         let req = start_request(&spec)?;
-        let timeout = spec.ready_timeout + START_MARGIN;
+        let timeout = spec.ready_timeout.saturating_add(START_MARGIN);
         let wire: WireInstance = self.call("start", &req, timeout, Some(&spec.name)).await?;
         let image = wire.image.clone().map(|i| {
             let reference = i.reference.unwrap_or_else(|| spec.image.clone());
@@ -1357,7 +1357,9 @@ impl LocalRuntime for ExternalRuntime {
             "argv": ["/bin/sh", "-c", script],
             "env": BTreeMap::<String, String>::new(),
         });
-        let budget = timeout.map_or(self.call_timeout, |t| t + Duration::from_secs(10));
+        let budget = timeout.map_or(self.call_timeout, |t| {
+            t.saturating_add(Duration::from_secs(10))
+        });
         let out: WireExec = self.call("exec", &req, budget, Some(name)).await?;
         let stdout = b64(&out.stdout_b64)?;
         let stderr = b64(&out.stderr_b64)?;
@@ -1397,8 +1399,9 @@ impl LocalRuntime for ExternalRuntime {
 pub struct WithExternal {
     inner: Arc<dyn LocalRuntime>,
     registry: Arc<Registry>,
-    /// Instance → provider, learned from starts and listings.
-    owners: Mutex<HashMap<String, String>>,
+    /// Instance → provider (`None`: a built-in engine), learned from starts
+    /// and listings.
+    owners: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl WithExternal {
@@ -1420,7 +1423,30 @@ impl WithExternal {
         self.owners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), provider.to_string());
+            .insert(name.to_string(), Some(provider.to_string()));
+    }
+
+    /// `name` starts on a built-in engine, whatever had that name before.
+    fn remember_builtin(&self, name: &str) {
+        self.owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), None);
+    }
+
+    /// `provider` lists `name`: its own, unless that name was started on a
+    /// built-in engine.
+    fn listed(&self, name: &str, provider: &str) {
+        self.owners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(name.to_string())
+            .and_modify(|o| {
+                if let Some(p) = o {
+                    *p = provider.to_string();
+                }
+            })
+            .or_insert_with(|| Some(provider.to_string()));
     }
 
     fn forget(&self, name: &str) {
@@ -1449,8 +1475,14 @@ impl WithExternal {
             .unwrap_or_else(|e| e.into_inner())
             .get(name)
             .cloned();
-        if let Some(p) = known.and_then(|k| providers.iter().find(|p| p.name() == k).cloned()) {
-            return Some(ExternalRuntime::new(p));
+        match known {
+            Some(None) => return None,
+            Some(Some(k)) => {
+                if let Some(p) = providers.iter().find(|p| p.name() == k).cloned() {
+                    return Some(ExternalRuntime::new(p));
+                }
+            }
+            None => {}
         }
         let asks = providers.into_iter().map(|p| async move {
             let rt = ExternalRuntime::new(p);
@@ -1463,7 +1495,7 @@ impl WithExternal {
         let mut found = None;
         for (rt, rows) in futures_util::future::join_all(asks).await {
             for r in &rows {
-                self.remember(&r.name, rt.name());
+                self.listed(&r.name, rt.name());
             }
             if found.is_none() && rows.iter().any(|r| r.name == name) {
                 found = Some(rt);
@@ -1509,7 +1541,10 @@ impl LocalRuntime for WithExternal {
                 self.remember(&spec.name, rt.name());
                 rt.start_resolved(spec).await
             }
-            None => self.inner.start_resolved(spec).await,
+            None => {
+                self.remember_builtin(&spec.name);
+                self.inner.start_resolved(spec).await
+            }
         }
     }
 
@@ -1617,7 +1652,10 @@ impl LocalRuntime for WithExternal {
                 self.remember(new_name, rt.name());
                 Ok(())
             }
-            None => self.inner.fork(source, new_name).await,
+            None => {
+                self.remember_builtin(new_name);
+                self.inner.fork(source, new_name).await
+            }
         }
     }
 
@@ -1658,7 +1696,10 @@ impl LocalRuntime for WithExternal {
                 self.remember(new_name, rt.name());
                 Ok(())
             }
-            None => self.inner.fork_on(runtime_type, source, new_name).await,
+            None => {
+                self.remember_builtin(new_name);
+                self.inner.fork_on(runtime_type, source, new_name).await
+            }
         }
     }
 
@@ -1676,7 +1717,10 @@ impl LocalRuntime for WithExternal {
         match runtime_type {
             Some(t) if external => self.fork_on(t, source, new_name).await,
             None if external => self.fork(source, new_name).await,
-            _ => self.inner.fork_apart(runtime_type, source, new_name).await,
+            _ => {
+                self.remember_builtin(new_name);
+                self.inner.fork_apart(runtime_type, source, new_name).await
+            }
         }
     }
 
@@ -1742,7 +1786,7 @@ impl LocalRuntime for WithExternal {
             match rt.list().await {
                 Ok(rows) => {
                     for r in &rows {
-                        self.remember(&r.name, rt.name());
+                        self.listed(&r.name, rt.name());
                     }
                     out.extend(rows);
                 }
@@ -1798,7 +1842,13 @@ impl LocalRuntime for WithExternal {
                 }
                 r
             }
-            None => self.inner.delete(name).await,
+            None => {
+                let r = self.inner.delete(name).await;
+                if matches!(r, Ok(()) | Err(RuntimeError::NotFound(_))) {
+                    self.forget(name);
+                }
+                r
+            }
         }
     }
 
@@ -1818,7 +1868,16 @@ impl LocalRuntime for WithExternal {
                 }
                 r
             }
-            None => self.inner.delete_if_owned(name, create_id).await,
+            None => {
+                let r = self.inner.delete_if_owned(name, create_id).await;
+                if matches!(
+                    r,
+                    Ok(crate::DeleteOwned::Deleted | crate::DeleteOwned::NotFound)
+                ) {
+                    self.forget(name);
+                }
+                r
+            }
         }
     }
 

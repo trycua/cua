@@ -2460,7 +2460,8 @@ impl Sandboxes {
         if ep.ports.is_empty() && ep.vnc.is_none() && ep.qmp.is_none() {
             return Ok(());
         }
-        if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
+        self.inner.state.modify(name, |s| {
+            let SandboxState::Local(l) = s;
             if !ep.host.is_empty() {
                 l.host = ep.host.clone();
             }
@@ -2496,9 +2497,8 @@ impl Sandboxes {
                 l.extra
                     .insert("container_id".into(), Value::String(c.clone()));
             }
-            self.inner.state.save(&SandboxState::Local(l))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Persists a confirmed live power state when it disagrees with the state
@@ -2669,15 +2669,16 @@ impl Sandboxes {
                 let rt = self.local()?;
                 let inst = rt.resize(name, shape).await?;
                 self.record_or_fetch_endpoints(rt, name, &inst).await?;
-                if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
+                self.inner.state.modify(name, |s| {
+                    let SandboxState::Local(l) = s;
                     if let Some(c) = shape.cpus {
                         l.cpu_count = Some(c);
                     }
                     if let Some(m) = shape.memory_mb {
                         l.memory_mb = Some(m);
                     }
-                    self.inner.state.save(&SandboxState::Local(l))?;
-                }
+                    Ok(())
+                })?;
                 self.inner.state.set_status(name, "running")?;
                 self.wait_recorded_probes(name).await
             }
@@ -2878,7 +2879,8 @@ impl Sandboxes {
     /// Sets a local sandbox's lifetime to `duration` from now, replacing
     /// any earlier one (shorter or longer). `on_expire`: what the daemon
     /// does then, `delete` (default) or `suspend`; `None` keeps the
-    /// sandbox's current choice.
+    /// sandbox's current choice. A lifetime that ends after the year 9999 is
+    /// refused: no reader could show it.
     pub fn set_local_expiry(
         &self,
         name: &str,
@@ -2890,7 +2892,12 @@ impl Sandboxes {
             .state
             .load_raw(name)
             .ok_or_else(|| Error::NotFound(name.into()))?;
-        let until = unix_now().saturating_add(duration.as_secs_f64().ceil() as u64);
+        let until = unix_now()
+            .checked_add(duration.as_secs_f64().ceil() as u64)
+            .filter(|at| *at <= MAX_EXPIRES_AT)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("a lifetime of {duration:?} is too long"))
+            })?;
         let mut fields = Map::new();
         fields.insert(EXPIRES_AT_FIELD.into(), Value::from(until));
         let action = on_expire
@@ -2905,10 +2912,13 @@ impl Sandboxes {
     }
 
     /// When a local sandbox expires ([`Self::set_local_expiry`]), if it has
-    /// a lifetime.
+    /// a lifetime. One recorded past the year 9999 never ends: none.
     pub fn local_expiry(&self, name: &str) -> Option<(std::time::SystemTime, LocalExpiry)> {
         let raw = self.inner.state.load_raw(name)?;
-        let at = raw.get(EXPIRES_AT_FIELD)?.as_u64()?;
+        let at = raw
+            .get(EXPIRES_AT_FIELD)?
+            .as_u64()
+            .filter(|at| *at <= MAX_EXPIRES_AT)?;
         let action = raw
             .get(ON_EXPIRE_FIELD)
             .and_then(Value::as_str)
@@ -2937,18 +2947,28 @@ impl Sandboxes {
     /// Clears a local sandbox's lifetime (after a `suspend` expiry was
     /// resumed, for example).
     pub fn clear_local_expiry(&self, name: &str) -> Result<()> {
-        let Some(mut raw) = self.inner.state.load_raw(name) else {
-            return Ok(());
-        };
-        raw.remove(EXPIRES_AT_FIELD);
-        raw.remove(ON_EXPIRE_FIELD);
-        let state: SandboxState = serde_json::from_value(Value::Object(raw))?;
-        self.inner.state.save(&state)
+        self.inner.state.modify(name, |s| {
+            let SandboxState::Local(l) = s;
+            l.extra.remove(EXPIRES_AT_FIELD);
+            l.extra.remove(ON_EXPIRE_FIELD);
+            Ok(())
+        })
     }
+}
+
+/// `timeout` from now. One too long for the clock (a caller's "no limit") is
+/// a very long wait.
+fn deadline_after(timeout: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now + FAR)
 }
 
 /// State-file field: when a local sandbox's lifetime ends (Unix seconds).
 const EXPIRES_AT_FIELD: &str = "expires_at_unix";
+/// The latest [`EXPIRES_AT_FIELD`]: 9999-12-31T23:59:59Z, the last second RFC
+/// 3339 can write and one every system clock can hold.
+const MAX_EXPIRES_AT: u64 = 253_402_300_799;
 /// State-file field: what happens then (`delete` or `suspend`).
 const ON_EXPIRE_FIELD: &str = "on_expire";
 
@@ -3733,7 +3753,7 @@ impl Sandbox {
     /// (any status: the desktop may still be starting), for at most
     /// `timeout`. Fails fast when the instance exits.
     pub async fn wait_spacesd(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let mut last: String;
         // A token written into the guest just now (a microVM restored from
         // a snapshot, a claim's token file) takes the driver a moment to
@@ -3873,7 +3893,7 @@ impl Sandbox {
 
     /// Waits until every probe passes or `timeout` elapses.
     pub async fn wait_ready(&self, probes: &[Probe], timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         for probe in probes {
             let mut unreachable = cua_vmm::probe::UnreachableGate::default();
             loop {

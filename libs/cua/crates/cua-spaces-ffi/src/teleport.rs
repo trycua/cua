@@ -268,51 +268,39 @@ impl Teleport {
             Some(items) => cua_teleport::Selection::Items(items),
             None => cua_teleport::Selection::Default,
         };
-        let manifest = {
-            let app_ref = app_ref.clone();
-            tokio::task::spawn_blocking(move || teleporter.manifest(&app_ref, scope))
-                .await
-                .map_err(|e| CuaError::Internal(e.to_string()))?
-                .map_err(teleport_err)?
-        };
-        let (_, selected, withheld) =
-            cua_teleport::resolve_selection(&manifest, &selection).map_err(teleport_err)?;
-        let sensitive = selected.iter().any(|i| i.sensitive);
-        if let Some(a) = &approval {
-            let request = TeleportApprovalRequest {
-                manifest: manifest_from(manifest.clone()),
-                selected: selected.iter().cloned().map(item_from).collect(),
-                sensitive,
-                destination: target.clone(),
-            };
-            let a = a.clone();
-            let approved = tokio::task::spawn_blocking(move || a.approve(request))
-                .await
-                .map_err(|e| CuaError::Internal(e.to_string()))?;
-            if !approved {
-                return Err(teleport_err(cua_teleport::Error::NotApproved));
-            }
-        }
-        let paths: Vec<String> = selected.iter().map(|i| i.rel_path.clone()).collect();
-        // A Chromium variant (Microsoft Edge) is captured from its own profile.
-        let capture_app = if cua_teleport::layout::chrome::is_edge(&app_ref.app_id) {
-            app_ref.app_id.clone()
-        } else {
-            manifest.provider_id.clone()
-        };
-        let spec = cua_keyvault::broker::ImportSpec {
-            app: capture_app,
-            profile: None,
-            sites: vec![],
-            whole_app: true,
-            cookies: cua_keyvault::broker::CookieFilter::default(),
-            confirm_passwords: true,
-            paths: Some(paths.clone()),
-            domains: None,
-            passwords: false,
-            password_domains: None,
-        };
+        // All of it on the SDK runtime: a foreign caller polls this from an
+        // executor of its own, where spawning a blocking task panics.
         run(async move {
+            let manifest = {
+                let app_ref = app_ref.clone();
+                tokio::task::spawn_blocking(move || teleporter.manifest(&app_ref, scope))
+                    .await
+                    .map_err(|e| CuaError::Internal(e.to_string()))?
+                    .map_err(teleport_err)?
+            };
+            let (_, selected, withheld) =
+                cua_teleport::resolve_selection(&manifest, &selection).map_err(teleport_err)?;
+            if let Some(a) = approval {
+                let request = TeleportApprovalRequest {
+                    manifest: manifest_from(manifest.clone()),
+                    selected: selected.iter().cloned().map(item_from).collect(),
+                    sensitive: selected.iter().any(|i| i.sensitive),
+                    destination: target.clone(),
+                };
+                let approved = tokio::task::spawn_blocking(move || a.approve(request))
+                    .await
+                    .map_err(|e| CuaError::Internal(e.to_string()))?;
+                if !approved {
+                    return Err(teleport_err(cua_teleport::Error::NotApproved));
+                }
+            }
+            let paths: Vec<String> = selected.iter().map(|i| i.rel_path.clone()).collect();
+            let (spec, launch) = keyvault_import(
+                &app_ref.app_id,
+                &manifest.provider_id,
+                paths.clone(),
+                &options,
+            );
             let mut client = cua_keyvault::client::KeyvaultClient::connect_default()
                 .await
                 .map_err(|e| {
@@ -322,7 +310,7 @@ impl Teleport {
                     ))
                 })?;
             let outcome = client
-                .import_and_teleport(spec, target, false)
+                .import_and_teleport_launching(spec, target, false, launch, |_| {})
                 .await
                 .map_err(|e| {
                     CuaError::PermissionDenied(format!("{}: {e}", manifest.provider_id))
@@ -417,6 +405,35 @@ impl Teleport {
         })
         .await
     }
+}
+
+/// What the Keyvault is asked to capture and deliver, and whether the Space
+/// then opens the app: the items and the profile the user was shown.
+fn keyvault_import(
+    app_id: &str,
+    provider_id: &str,
+    paths: Vec<String>,
+    options: &TeleportOptions,
+) -> (cua_keyvault::broker::ImportSpec, bool) {
+    // A Chromium variant (Microsoft Edge) is captured from its own profile.
+    let app = if cua_teleport::layout::chrome::is_edge(app_id) {
+        app_id
+    } else {
+        provider_id
+    };
+    let spec = cua_keyvault::broker::ImportSpec {
+        app: app.to_string(),
+        // The manifest of any other app is not of this profile.
+        profile: options
+            .chrome_profile
+            .clone()
+            .filter(|_| provider_id == "chrome"),
+        whole_app: true,
+        confirm_passwords: true,
+        paths: Some(paths),
+        ..Default::default()
+    };
+    (spec, options.launch_after.unwrap_or(true))
 }
 
 fn app_ref(app: String, options: &TeleportOptions) -> cua_teleport::AppRef {
@@ -554,5 +571,95 @@ impl Teleport {
             options.unwrap_or_default(),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    /// Polls `fut` on this thread with no Tokio runtime around it, as the
+    /// executor of a Swift or Kotlin caller does.
+    fn foreign_block_on<F: Future>(fut: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut Context::from_waker(&waker)) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    struct Decline(std::sync::Mutex<Vec<TeleportApprovalRequest>>);
+
+    impl TeleportApproval for Decline {
+        fn approve(&self, request: TeleportApprovalRequest) -> bool {
+            self.0.lock().unwrap().push(request);
+            false
+        }
+    }
+
+    /// The user is asked, and a "no" ends it before any Keyvault is reached.
+    #[test]
+    fn a_keyvault_send_runs_on_a_foreign_executor() {
+        let home = tempfile::tempdir().unwrap();
+        let slack = home
+            .path()
+            .join(cua_teleport::layout::electron::app_support_root(
+                cua_teleport::Platform::current(),
+            ))
+            .join("Slack");
+        std::fs::create_dir_all(slack.join("Local Storage/leveldb")).unwrap();
+        std::fs::write(slack.join("Local Storage/leveldb/000003.log"), b"x").unwrap();
+        let teleport = Teleport::with_host(Arc::new(
+            cua_teleport::FakeHost::new().with_home(home.path()),
+        ));
+        let asked = Arc::new(Decline(Default::default()));
+        let sent = foreign_block_on(teleport.send_through_keyvault_inner(
+            "local:box".into(),
+            "Slack".into(),
+            TeleportScope::Full,
+            None,
+            Some(asked.clone()),
+            None,
+        ));
+        assert!(
+            matches!(sent, Err(CuaError::PermissionDenied(_))),
+            "{sent:?}"
+        );
+        let asked = asked.0.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].destination, "local:box");
+    }
+
+    #[test]
+    fn the_keyvault_captures_the_profile_shown_and_honors_launch_after() {
+        let options = TeleportOptions {
+            chrome_profile: Some("Profile 1".into()),
+            launch_after: Some(false),
+            ..Default::default()
+        };
+        let paths = vec!["Cookies".to_string()];
+        let (spec, launch) =
+            keyvault_import("com.google.Chrome", "chrome", paths.clone(), &options);
+        assert_eq!(spec.app, "chrome");
+        assert_eq!(spec.profile.as_deref(), Some("Profile 1"));
+        assert_eq!(spec.paths, Some(paths.clone()));
+        assert!(spec.whole_app && spec.confirm_passwords && !spec.passwords);
+        assert!(!launch);
+        // Another app has no Chrome profile; the app opens unless told not to.
+        let (spec, _) = keyvault_import("Slack", "slack", paths.clone(), &options);
+        assert_eq!(spec.profile, None);
+        let (_, launch) = keyvault_import("Slack", "slack", paths, &Default::default());
+        assert!(launch);
     }
 }

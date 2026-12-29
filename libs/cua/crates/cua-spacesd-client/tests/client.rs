@@ -896,6 +896,9 @@ async fn desktop_readiness_follows_the_health_component() {
         .await
         .unwrap();
     assert!(r.ready && r.reported, "{r:?}");
+    // "No limit" is no overflow.
+    let r = env.wait_desktop_ready(Duration::MAX).await.unwrap();
+    assert!(r.ready, "{r:?}");
 }
 
 /// An agent that predates `run_as` and file metadata would ignore both

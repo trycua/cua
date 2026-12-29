@@ -85,7 +85,12 @@ impl Endpoint {
         if url.host_str().is_none_or(str::is_empty) {
             return Err(Error::InvalidEndpoint(format!("{input}: missing host")));
         }
-        if !input.contains("://") && url.port().is_none() {
+        // `h:80` parses as `http://h`, without a port: https, whose own port
+        // is another, tells it from a bare `h`.
+        if !input.contains("://")
+            && url.port().is_none()
+            && Url::parse(&format!("https://{input}")).is_ok_and(|u| u.port().is_none())
+        {
             let _ = url.set_port(Some(SPACESD_DEFAULT_PORT));
         }
         url.set_query(None);
@@ -227,6 +232,21 @@ mod tests {
         let e = Endpoint::parse("sandbox.local").unwrap();
         assert_eq!(e.port(), 3211);
         assert_eq!(e.origin(), "http://sandbox.local:3211");
+    }
+
+    #[test]
+    fn a_bare_host_keeps_port_80() {
+        for (input, origin) in [
+            ("10.0.0.5:80", "http://10.0.0.5"),
+            ("[::1]:80", "http://[::1]"),
+            ("sandbox.local:80/m/abc", "http://sandbox.local"),
+        ] {
+            let e = Endpoint::parse(input).unwrap();
+            assert_eq!(e.port(), 80, "{input}");
+            assert_eq!(e.origin(), origin, "{input}");
+        }
+        assert_eq!(Endpoint::parse("10.0.0.5:443").unwrap().port(), 443);
+        assert_eq!(Endpoint::parse("[::1]").unwrap().port(), 3211);
     }
 
     #[test]

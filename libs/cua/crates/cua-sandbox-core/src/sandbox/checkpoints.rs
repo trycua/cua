@@ -226,6 +226,18 @@ impl Sandboxes {
         checkpoint: &str,
         pin: bool,
     ) -> Result<CheckpointRecord> {
+        self.take_checkpoint(name, checkpoint, pin, false).await
+    }
+
+    /// [`Sandboxes::checkpoint_with`], released with its forks when
+    /// `release_with_forks` ([`Sandboxes::checkpoint_for_forks`]).
+    async fn take_checkpoint(
+        &self,
+        name: &str,
+        checkpoint: &str,
+        pin: bool,
+        release_with_forks: bool,
+    ) -> Result<CheckpointRecord> {
         let path = self.checkpoint_path(checkpoint)?;
         let mut template = self
             .forkable(name)?
@@ -268,10 +280,10 @@ impl Sandboxes {
             template,
             pinned: pin,
             shared_memory,
-            release_with_forks: false,
+            release_with_forks,
             holders: Default::default(),
         };
-        self.write_checkpoint(&path, &rec)?;
+        self.record_new_checkpoint(&path, &rec).await?;
         Ok(rec)
     }
 
@@ -283,10 +295,7 @@ impl Sandboxes {
     pub async fn checkpoint_for_forks(&self, source: &str) -> Result<CheckpointRecord> {
         let stem: String = source.chars().take(48).collect();
         let name = format!("{stem}-forks-{:06x}", rand::random::<u32>() & 0xff_ffff);
-        let mut rec = self.checkpoint_with(source, &name, false).await?;
-        rec.release_with_forks = true;
-        self.write_checkpoint(&self.checkpoint_path(&name)?, &rec)?;
-        Ok(rec)
+        self.take_checkpoint(source, &name, false, true).await
     }
 
     /// Records fork `fork` as holding checkpoint `checkpoint` when that one
@@ -358,6 +367,27 @@ impl Sandboxes {
         Ok(())
     }
 
+    /// Writes the record of a checkpoint the engine just made. When it cannot
+    /// be written the engine's checkpoint is deleted: nothing would list it.
+    async fn record_new_checkpoint(
+        &self,
+        path: &std::path::Path,
+        rec: &CheckpointRecord,
+    ) -> Result<()> {
+        let Err(e) = self.write_checkpoint(path, rec) else {
+            return Ok(());
+        };
+        if let Ok(rt) = self.local() {
+            if rec.pinned {
+                let _ = rt.pin_checkpoint(&rec.runtime_type, &rec.name, false).await;
+            }
+            if let Err(e) = rt.delete_checkpoint(&rec.runtime_type, &rec.name).await {
+                tracing::warn!(checkpoint = %rec.name, error = %e, "could not delete a checkpoint that was not recorded");
+            }
+        }
+        Err(e)
+    }
+
     /// Pins (`pinned`) or unpins checkpoint `checkpoint`. A pinned
     /// checkpoint is a fork source to keep: [`Sandboxes::delete_checkpoint`]
     /// refuses it and [`Sandboxes::prune_checkpoints`] leaves it. Returns
@@ -365,6 +395,8 @@ impl Sandboxes {
     /// still be unpinned (and then deleted), so a stale record never sticks.
     pub async fn pin_checkpoint(&self, checkpoint: &str, pinned: bool) -> Result<CheckpointRecord> {
         let path = self.checkpoint_path(checkpoint)?;
+        // Read and written back as one step: a fork may take hold meanwhile.
+        let _g = HOLDS.lock().await;
         let mut rec = self
             .checkpoint_record(checkpoint)
             .ok_or_else(|| Error::NotFound(format!("checkpoint {checkpoint}")))?;
@@ -461,8 +493,7 @@ impl Sandboxes {
             template: fork_template(record.template),
             ..record
         };
-        std::fs::create_dir_all(path.parent().unwrap_or(self.inner.state.dir()))?;
-        crate::state::write_private(&path, &serde_json::to_vec_pretty(&rec)?)?;
+        self.record_new_checkpoint(&path, &rec).await?;
         Ok(rec)
     }
 
@@ -743,9 +774,10 @@ impl Sandboxes {
             // Configuration only: see `fork_template`.
             ..template
         };
-        self.inner.state.save(&SandboxState::Local(l))?;
         let t_start = started.elapsed();
         let ready = async {
+            // Unrecorded, it could be neither listed nor deleted.
+            self.inner.state.save(&SandboxState::Local(l))?;
             let sb = self.connect(new_name).await?;
             if !probes.is_empty() {
                 sb.wait_ready(&probes, RESUME_READY_TIMEOUT).await?;
@@ -796,7 +828,7 @@ impl Sandbox {
         let Some(token) = self.token() else {
             return self.wait_spacesd(timeout).await;
         };
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let mut client = None;
         let mut refused_since: Option<Instant> = None;
         loop {

@@ -426,7 +426,7 @@ fn row(i: &KvItem, selected: bool, now: i64) -> VaultRow {
         symbol: kind.symbol().into(),
         title,
         subtitle,
-        updated: ago(now - i.updated_ms as i64),
+        updated: ago(now.saturating_sub(super::view::millis(i.updated_ms))),
         locked: !i.policy.unattended,
         lock_symbol: if i.policy.unattended {
             "lock.open"
@@ -644,7 +644,7 @@ pub fn view_on(
                         .map(|(kk, n)| kk.plural(*n))
                         .collect::<Vec<_>>()
                         .join(", "),
-                    updated: ago(now - newest(&its) as i64),
+                    updated: ago(now.saturating_sub(super::view::millis(newest(&its)))),
                     open: is_open,
                     rows: if is_open {
                         its.iter().map(|i| row(i, sel(i), now)).collect()
@@ -707,7 +707,7 @@ pub fn view_on(
                     if n == 1 { "" } else { "s" }
                 )
             },
-            updated: ago(now - newest(&group) as i64),
+            updated: ago(now.saturating_sub(super::view::millis(newest(&group)))),
             selected: tri(group.iter().filter(|i| sel(i)).count(), n),
             lock: lock_of(&group),
             open: open(&key),
@@ -847,7 +847,11 @@ pub fn vault_source(o: &KeyvaultOverview, provider_id: &str) -> KvVaultSource {
             .as_ref()
             .is_some_and(|s| s.features.iter().any(|f| f == "password_domains")),
         count: items.len() as u32,
-        newest_ms: items.iter().map(|i| i.updated_ms as i64).max().unwrap_or(0),
+        newest_ms: items
+            .iter()
+            .map(|i| super::view::millis(i.updated_ms))
+            .max()
+            .unwrap_or(0),
         ids: items.iter().map(|i| i.id.clone()).collect(),
     }
 }

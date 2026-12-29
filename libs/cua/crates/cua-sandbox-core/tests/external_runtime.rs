@@ -710,3 +710,49 @@ async fn an_answer_without_end_is_refused() {
     let e = rt.stop("s1").await.unwrap_err().to_string();
     assert!(e.contains("too large"), "{e}");
 }
+
+/// A name used with a provider before belongs to the built-in engine it is
+/// started on now, also while the provider still lists the old instance.
+#[tokio::test]
+async fn a_name_started_on_a_builtin_engine_leaves_its_old_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::install(dir.path(), "acme", manifest("acme"));
+    f.answer("start", running("box", 3211, 50001));
+    f.answer(
+        "list",
+        json!([{"name": "box", "backend": "acme", "status": "running"}]),
+    );
+    let inner = Arc::new(Builtin::default());
+    let rt = WithExternal::new(inner.clone(), Registry::with_dirs(vec![dir.path().into()]));
+    rt.start(&spec("box", Some("acme"))).await.unwrap();
+    rt.start(&spec("box", None)).await.unwrap();
+    rt.stop("box").await.unwrap();
+    rt.list().await.unwrap();
+    rt.delete("box").await.unwrap();
+    assert_eq!(
+        inner.calls(),
+        ["start box", "stop box", "list", "delete box"]
+    );
+    assert!(!f.verbs().iter().any(|v| v == "stop" || v == "delete"));
+}
+
+#[tokio::test]
+async fn the_longest_timeouts_do_not_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::install(dir.path(), "acme", manifest("acme"));
+    f.answer("start", running("s1", 3211, 50001));
+    f.answer(
+        "exec",
+        json!({"exit_code": 0, "stdout_b64": "", "stderr_b64": ""}),
+    );
+    let rt = WithExternal::new(
+        Arc::new(Builtin::default()),
+        Registry::with_dirs(vec![dir.path().into()]),
+    );
+    let mut s = spec("s1", Some("acme"));
+    s.ready_timeout = Duration::MAX;
+    rt.start(&s).await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let code = rt.guest_exec("s1", "true", Some(Duration::MAX), tx).await;
+    assert_eq!(code.unwrap(), 0);
+}

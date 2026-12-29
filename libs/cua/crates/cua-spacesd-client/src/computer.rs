@@ -428,7 +428,11 @@ impl SpacesdClient {
     /// what is missing) when it is not, and with the underlying error when
     /// the guest has no desktop at all (`FeatureUnsupported`).
     pub async fn wait_desktop_ready(&self, timeout: Duration) -> Result<DesktopReadiness> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        // A wait too long for the clock is a very long one.
+        let deadline = started
+            .checked_add(timeout)
+            .unwrap_or(started + Duration::from_secs(30 * 365 * 24 * 3600));
         let mut last = String::new();
         loop {
             // One check gets a second even when no time is left.

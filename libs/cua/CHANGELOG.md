@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.36.13](https://github.com/trycua/cua/compare/cua-sdk-v0.36.12...cua-sdk-v0.36.13) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** never lose or misreport machines in your own cloud ([#11206](https://github.com/trycua/cua/issues/11206)) ([c21c89b](https://github.com/trycua/cua/commit/c21c89b4543ba396c89c11c689eb16061d88eaa2))
+
 ## [0.36.12](https://github.com/trycua/cua/compare/cua-sdk-v0.36.11...cua-sdk-v0.36.12) (2026-12-29)
 
 

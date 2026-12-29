@@ -123,6 +123,32 @@ async fn a_redirect_never_carries_the_refresh_token_elsewhere() {
     assert_eq!(store(d.path()).load().unwrap(), Some(old));
 }
 
+/// The shared clients other crates send credentials with: a redirect is the
+/// answer, and nothing is sent to where it points.
+#[tokio::test]
+async fn a_shared_client_returns_a_redirect_and_does_not_follow_it() {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let seen = got.clone();
+    let elsewhere = serve(move |_, path, _| {
+        seen.lock().unwrap().push(path.to_string());
+        ok(json!({}))
+    });
+    for status in [302, 307] {
+        let to = elsewhere.clone();
+        let url = serve(move |_, _, _| (status, format!("location: {to}/x\r\n"), String::new()));
+        let http = cua_auth::http::shared_async(cua_auth::http::Shape {
+            connect_timeout: Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
+            user_agent: None,
+        })
+        .await
+        .unwrap();
+        let r = http.post(url).header("x-secret", "s").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), status);
+        assert_eq!(*got.lock().unwrap(), Vec::<String>::new(), "{status}");
+    }
+}
+
 #[tokio::test]
 async fn tokens_and_the_browser_only_go_to_secure_addresses() {
     let e = Oidc::new("http://idp.invalid/realm", "cua-cli")

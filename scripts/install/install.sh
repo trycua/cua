@@ -1001,6 +1001,47 @@ check_url() {
     esac
 }
 
+# wget_https URL DEST: wget alone follows a redirect from HTTPS to plain HTTP
+# (its --https-only covers recursive downloads only), so each redirect is
+# followed here, and from an https:// URL only to another one. Needs GNU wget:
+# one without --max-redirect fails instead of following on its own.
+wget_https() {
+    at="$1"
+    hops=0
+    while [ "$hops" -le 10 ]; do
+        answer="$(LC_ALL=C wget -S --max-redirect=0 --tries=3 --timeout=60 -O "$2" "$at" 2>&1)" && return 0
+        # Where the last response redirects to, if it is a redirect.
+        next="$(printf '%s\n' "$answer" | tr -d '\r' | awk '
+            $1 ~ /^HTTP\// { code = $2; to = "" }
+            tolower($1) == "location:" { to = $2 }
+            END { if (code ~ /^30[12378]$/) print to }')"
+        case "$next" in
+        //*) next="${at%%:*}:$next" ;;
+        /*)
+            host="${at#*://}"
+            next="${at%%:*}://${host%%/*}$next"
+            ;;
+        esac
+        case "$next" in
+        "") return 1 ;;
+        https://*) ;;
+        *)
+            case "$1|$next" in
+            http://*"|http://"*) ;;
+            *)
+                warn "refusing a redirect to a non-HTTPS URL: $next"
+                return 1
+                ;;
+            esac
+            ;;
+        esac
+        at="$next"
+        hops=$((hops + 1))
+    done
+    warn "too many redirects: $1"
+    return 1
+}
+
 # fetch URL DEST
 fetch() {
     check_url "$1"
@@ -1018,10 +1059,7 @@ fetch() {
         esac
         curl --proto "$proto" --proto-redir "$proto" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1" || die "download failed: $1"
     elif has wget; then
-        case "$1" in
-        https://*) wget -q --https-only -O "$2" "$1" || die "download failed: $1" ;;
-        *) wget -q -O "$2" "$1" || die "download failed: $1" ;;
-        esac
+        wget_https "$1" "$2" || die "download failed: $1"
     else
         die "need curl or wget to download"
     fi

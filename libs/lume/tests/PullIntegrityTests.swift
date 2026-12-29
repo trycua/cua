@@ -128,6 +128,22 @@ private final class Workspace: Sendable {
         return digest(manifest).replacingOccurrences(of: ":", with: "_")
     }
 
+    /// Changes one byte in the first cached layer of this type, as a disk error
+    /// would, and returns its file and digest.
+    func damageCachedLayer(_ mediaType: String) throws -> (file: URL, digest: String) {
+        let body = try #require(ImageServer.body("/v2/org/\(image)/manifests/latest"))
+        let manifest = try JSONDecoder().decode(Manifest.self, from: body)
+        let layers = manifest.layers + [manifest.config].compactMap { $0 }
+        let layer = try #require(layers.first { $0.mediaType == mediaType })
+        let file = registry().getCachedLayerPath(
+            manifestId: digest(body).replacingOccurrences(of: ":", with: "_"), digest: layer.digest)
+        var bytes = try Data(contentsOf: file)
+        #expect("sha256:" + bytes.sha256String() == layer.digest)
+        bytes[bytes.count - 1] ^= 1
+        try bytes.write(to: file)
+        return (file, layer.digest)
+    }
+
     func entry(_ manifestId: String) -> URL { cache.appendingPathComponent("org/\(manifestId)") }
 
     func gzip(_ data: Data) throws -> Data {
@@ -266,6 +282,21 @@ struct OCIPullIntegrityTests {
         try workspace.requireNewVM("second", disk: Self.disk)
     }
 
+    @Test(
+        "a cached layer that was damaged is downloaded again",
+        arguments: [OCIMediaType.config, OCIMediaType.nvram, OCIMediaType.disk])
+    func damagedCachedLayer(mediaType: String) async throws {
+        let workspace = try Workspace()
+        try publish(.none, in: workspace)
+        try await workspace.pull()
+        let damaged = try workspace.damageCachedLayer(mediaType)
+        try await workspace.pull()
+        try workspace.requireNewVM(disk: Self.disk)
+        #expect(try Data(contentsOf: workspace.vm.nvramPath.url) == nvram)
+        // The cache is repaired too.
+        #expect("sha256:" + (try sha256OfFile(at: damaged.file)) == damaged.digest)
+    }
+
     @Test("a single disk layer is unpacked and its size is checked", arguments: [true, false])
     func singleLayer(complete: Bool) async throws {
         let workspace = try Workspace()
@@ -394,6 +425,26 @@ struct LegacyPullIntegrityTests {
         } catch PullError.missingPart(let number) {
             #expect(number == 1)
         }
+    }
+
+    @Test(
+        "a layer of an unfinished pull that was damaged is downloaded again",
+        arguments: ["application/octet-stream", "application/octet-stream+lz4"])
+    func damagedCachedLayer(mediaType: String) async throws {
+        let workspace = try Workspace()
+        // One part never arrives, so the others wait in the cache.
+        let manifestId = try publish(.none, in: workspace)
+        let last = "/v2/org/\(workspace.image)/blobs/"
+            + digest(try (Self.parts[1] as NSData).compressed(using: .lz4) as Data)
+        let body = try #require(ImageServer.body(last))
+        ImageServer.remove(last)
+        await #expect(throws: (any Error).self) { try await workspace.pull() }
+        ImageServer.serve(last, body)
+        #expect(FileManager.default.fileExists(atPath: workspace.entry(manifestId).path))
+        _ = try workspace.damageCachedLayer(mediaType)
+        try await workspace.pull()
+        try workspace.requireNewVM(disk: Self.disk)
+        #expect(try Data(contentsOf: workspace.vm.nvramPath.url) == nvram)
     }
 
     @Test("an assembled disk that an earlier version cached is not trusted")

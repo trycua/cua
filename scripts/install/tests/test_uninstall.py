@@ -708,6 +708,42 @@ class UninstallMacTest(unittest.TestCase):
         self.assertTrue(box.exists("elsewhere/notes.txt"))
         self.assertIn("no Cua files", result.stderr)
 
+    MINE = ("bin/tool", "config/app.conf", "cache/x", "skills/mine/SKILL.md", "telemetry/x")
+
+    def test_a_folder_cua_does_not_own_keeps_its_files_without_delete_spaces(self):
+        box = self.box()
+        box.cli()
+        for name in self.MINE + ("credentials.json.bak",):
+            box.put(f"work/{name}", "mine\n")
+        result = box.run("--yes", env={"CUA_HOME": str(box.home / "work")})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no Cua files", result.stderr)
+        for name in self.MINE:
+            self.assertTrue(box.exists(f"work/{name}"), name)
+
+    def test_the_users_home_as_cua_home_keeps_its_files(self):
+        # Even with Cua files among them: bin and config may be the user's.
+        box = self.box()
+        box.cli()
+        for name in self.MINE + ("spaces.json", "credentials.json"):
+            box.put(name, "mine\n")
+        result = box.run("--yes", env={"CUA_HOME": str(box.home)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("not touching", result.stderr)
+        for name in self.MINE + ("credentials.json",):
+            self.assertTrue(box.exists(name), name)
+
+    def test_a_custom_cua_home_with_cua_files_is_cleaned(self):
+        box = self.box()
+        box.cli()
+        for name in ("config.toml", "credentials.json", "bin/x", "sandboxes/a/disk"):
+            box.put(f"elsewhere/{name}")
+        result = box.run("--yes", env={"CUA_HOME": str(box.home / "elsewhere")})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("config.toml", "credentials.json", "bin"):
+            self.assertFalse(box.exists(f"elsewhere/{name}"), name)
+        self.assertTrue(box.exists("elsewhere/sandboxes/a/disk"))
+
 
 class OtherToolsTest(unittest.TestCase):
     """--all runs the Cua Driver and Lume uninstallers (served here, not cua.ai)."""

@@ -59,6 +59,48 @@ echo " ⠀⠀⠀⠀⠀⠉⠛⠁⠈⠿⣿⣿⣿⣷⣄⣠⡼⠟⠁${NORMAL}${BOLD}
 echo "${BLUE}           macOS VM CLI and server${NORMAL}"
 echo ""
 
+# The VMs in the storage folder $1 that some process still uses. Lume keeps a
+# VM's lock file open while it runs, and macOS keeps its disk open, so this also
+# finds VMs that `lume ls` would miss.
+vms_in_use() {
+  local dir file
+  for dir in "$1"/*/; do
+    for file in .run.lock config.json disk.img; do
+      if [ -f "$dir$file" ] && [ -n "$(/usr/sbin/lsof -t -- "$dir$file" 2>/dev/null)" ]; then
+        basename "$dir"
+        break
+      fi
+    done
+  done
+}
+
+# stop_vms LUME STORAGE: stops the VMs in STORAGE with the command LUME, if there
+# is one. Fails when one still runs: deleting its files would destroy the disk
+# under it.
+stop_vms() {
+  local vm left tries=0
+  if [ ! -x /usr/sbin/lsof ]; then
+    echo "${RED}Error: /usr/sbin/lsof is missing, so running VMs cannot be found.${NORMAL}" >&2
+    return 1
+  fi
+  left="$(vms_in_use "$2")"
+  if [ -n "$left" ] && [ -n "$1" ] && [ -x "$1" ]; then
+    while IFS= read -r vm; do
+      echo "  Stopping VM $vm..."
+      "$1" stop "$vm" --storage "$2" </dev/null || true
+    done <<< "$left"
+  fi
+  # A VM that was just stopped takes a moment to close its files.
+  while left="$(vms_in_use "$2")"; [ -n "$left" ] && [ "$tries" -lt 10 ]; do
+    tries=$((tries + 1))
+    sleep 1
+  done
+  [ -z "$left" ] && return 0
+  echo "${RED}Error: still running in $2: $(echo "$left" | tr '\n' ' ')${NORMAL}" >&2
+  echo "Its VMs and the command were kept. Stop the VMs, then run this again." >&2
+  return 1
+}
+
 # Confirmation prompt
 if [ "$FORCE" = false ]; then
   echo "This will uninstall Lume from your system."
@@ -111,10 +153,7 @@ else
   echo "  Auto-updater cron job not found (skipped)"
 fi
 
-echo ""
-echo "${BOLD}Removing Lume binaries...${NORMAL}"
-
-# Find and remove lume binary
+# Find the lume binary
 LUME_BIN=$(command -v lume 2>/dev/null || echo "")
 if [ -z "$LUME_BIN" ]; then
   # Check common locations
@@ -125,6 +164,14 @@ if [ -z "$LUME_BIN" ]; then
     fi
   done
 fi
+
+# Stop the VMs while the command that stops them is still there.
+if [ "$PURGE_DATA" = true ] && [ -d "$HOME/.lume" ]; then
+  stop_vms "$LUME_BIN" "$HOME/.lume" || exit 1
+fi
+
+echo ""
+echo "${BOLD}Removing Lume binaries...${NORMAL}"
 
 if [ -n "$LUME_BIN" ] && [ -f "$LUME_BIN" ]; then
   INSTALL_DIR=$(dirname "$LUME_BIN")
@@ -178,14 +225,6 @@ if [ "$PURGE_DATA" = true ]; then
 
   # Remove VMs and cache
   if [ -d "$HOME/.lume" ]; then
-    # Stop any running VMs first
-    if [ -n "$LUME_BIN" ] && [ -x "$LUME_BIN" ]; then
-      echo "  Attempting to stop running VMs..."
-      "$LUME_BIN" ls 2>/dev/null | grep -E "running|starting" | awk '{print $1}' | while read vm; do
-        "$LUME_BIN" stop "$vm" 2>/dev/null || true
-      done
-    fi
-
     rm -rf "$HOME/.lume"
     echo "  ${GREEN}Removed ~/.lume/ (VMs, cache, and telemetry identity)${NORMAL}"
   else

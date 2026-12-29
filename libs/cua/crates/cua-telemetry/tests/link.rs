@@ -177,6 +177,48 @@ fn the_opt_out_wins_and_unlinks() {
     );
 }
 
+/// The linked install id is part of the account's person: opting out and back
+/// in neither continues that person nor merges the next account into it.
+#[test]
+fn opting_out_ends_the_linked_install_id() {
+    let h = tempfile::tempdir().unwrap();
+    let (t, sink) = client(h.path(), NoticeMode::External);
+    t.acknowledge_notice();
+    t.offer_account(Some(ACCT));
+    send(&t);
+    let linked = install_id(h.path());
+    assert_eq!(named(&sink.events(), "$identify").len(), 1);
+
+    t.set_enabled(false).unwrap();
+    t.set_enabled(true).unwrap();
+    let before = sink.events().len();
+    send(&t);
+    let fresh = install_id(h.path());
+    assert_ne!(fresh, linked);
+    assert_eq!(sink.events()[before]["distinct_id"], fresh.as_str());
+
+    assert_eq!(t.offer_account(Some(OTHER)), LinkState::Linked);
+    send(&t);
+    let ev = sink.events();
+    let last = *named(&ev, "$identify").last().unwrap();
+    assert_eq!(last["distinct_id"], OTHER);
+    assert_eq!(last["properties"]["$anon_distinct_id"], fresh.as_str());
+}
+
+/// An install that was never linked keeps its id across an opt-out.
+#[test]
+fn opting_out_keeps_an_install_id_no_account_had() {
+    let h = tempfile::tempdir().unwrap();
+    let (t, _) = client(h.path(), NoticeMode::External);
+    t.acknowledge_notice();
+    send(&t);
+    let id = install_id(h.path());
+    t.set_enabled(false).unwrap();
+    t.set_enabled(true).unwrap();
+    send(&t);
+    assert_eq!(install_id(h.path()), id);
+}
+
 #[test]
 fn only_server_minted_ids_are_linked() {
     let h = tempfile::tempdir().unwrap();

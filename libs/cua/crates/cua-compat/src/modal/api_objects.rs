@@ -404,6 +404,9 @@ impl Api {
             q.len.min(size - start)
         };
         let mut urls = Vec::new();
+        // The blocks of one answer are read from one copy of the file, made
+        // after `size` was: never one an earlier download left.
+        let read = crate::modal::ids::new_id("rd");
         if len > 0 {
             let first = start / BLOCK_SIZE;
             let last = (start + len - 1) / BLOCK_SIZE;
@@ -414,7 +417,7 @@ impl Api {
                     "vol",
                     &v.id,
                     600,
-                    serde_json::json!({"path": rel, "lo": lo, "hi": hi, "key": c.key_id()}),
+                    serde_json::json!({"path": rel, "lo": lo, "hi": hi, "key": c.key_id(), "read": read}),
                 );
                 urls.push(format!("{}/_cua/vol/{tok}", m.cfg.api_url));
             }

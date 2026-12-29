@@ -142,22 +142,24 @@ fn scrub_home_dirs(s: &str) -> String {
             out.push_str(rest);
             return out;
         };
-        let after = &rest[i + mlen..];
+        // Separators may be doubled: a Windows path in JSON or `{:?}` output.
+        let after = rest[i + mlen..].trim_start_matches(['/', '\\']);
         let seg_len = user_name_len(after);
         if seg_len == 0 {
-            out.push_str(&rest[..i + mlen]);
+            out.push_str(&rest[..rest.len() - after.len()]);
             rest = after;
             continue;
         }
         let mut head = &rest[..i];
         // A Windows drive prefix (`C:`) belongs to the home folder.
-        let b = head.as_bytes();
+        let drive = head.trim_end_matches(['/', '\\']);
+        let b = drive.as_bytes();
         if mlen == 7
             && b.len() >= 2
             && b[b.len() - 1] == b':'
             && b[b.len() - 2].is_ascii_alphabetic()
         {
-            head = &head[..head.len() - 2];
+            head = &drive[..drive.len() - 2];
         }
         out.push_str(head);
         out.push('~');
@@ -376,6 +378,23 @@ mod tests {
         ] {
             assert_eq!(scrub_text(input), want, "{input}");
         }
+    }
+
+    /// A path printed with `{:?}` or as JSON has its separators doubled.
+    #[test]
+    fn an_escaped_windows_path_loses_the_user_name() {
+        let path = r"C:\Users\Jane Doe\AppData\x.rs";
+        for text in [
+            format!("{path:?}"),
+            serde_json::to_string(path).unwrap(),
+            format!("{:?}", format!("{path:?}")),
+        ] {
+            let got = scrub_text(&text);
+            assert!(!got.contains("Jane") && !got.contains("Doe"), "{got}");
+            assert!(got.contains('~') && got.contains("AppData"), "{got}");
+        }
+        assert_eq!(scrub_text(r"C:\\Users\\Jane\\x"), r"~\\x");
+        assert_eq!(scrub_text("/home//jane/x"), "~/x");
     }
 
     /// A home folder whose name starts another user's never cuts that name in

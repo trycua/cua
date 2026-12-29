@@ -149,7 +149,8 @@ pub type Turn = Arc<Mutex<()>>;
 /// A raw tunnel: the loopback address and the task accepting on it.
 pub type RawTunnel = (String, tokio::task::JoinHandle<()>);
 
-/// A volume file kept for block downloads: key, bytes, when it was read.
+/// A volume file kept for the block downloads of one `VolumeGetFile2`: key,
+/// bytes, when it was read.
 pub type VolCache = (String, Arc<Vec<u8>>, tokio::time::Instant);
 
 /// Runtime state that is not persisted.

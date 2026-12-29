@@ -300,14 +300,20 @@ pub(crate) fn parse_mounts(v: Option<&Value>) -> Result<Vec<Mount>, String> {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or("each volume needs a mountPath")?;
-        if !path.starts_with('/') || path.contains("..") || path == "/" {
+        // The checks below compare paths: `//etc` and `/./etc` are `/etc`.
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if !path.starts_with('/') || parts.is_empty() || parts.contains(&"..") {
             return Err(format!(
                 "mountPath {path:?} must be an absolute path other than /"
             ));
         }
-        let path = path.trim_end_matches('/').to_string();
+        let path = format!("/{}", parts.join("/"));
         for sys in [
-            "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr", "/lib", "/etc", "/boot",
+            "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr", "/lib", "/lib32", "/lib64",
+            "/libx32", "/etc", "/boot",
         ] {
             if path == sys || path.starts_with(&format!("{sys}/")) {
                 return Err(format!("mountPath {path:?} is a system directory"));
@@ -467,6 +473,14 @@ mod tests {
             json!([{"volumeId":"v","mountPath":"/a","subpath":"../x"}]),
             json!([{"volumeId":"v","mountPath":"/a"},{"volumeId":"w","mountPath":"/a"}]),
             json!([{"mountPath":"/a"}]),
+            // Other spellings of the paths above.
+            json!([{"volumeId":"v","mountPath":"//"}]),
+            json!([{"volumeId":"v","mountPath":"/."}]),
+            json!([{"volumeId":"v","mountPath":"//etc"}]),
+            json!([{"volumeId":"v","mountPath":"/./etc/ssh"}]),
+            json!([{"volumeId":"v","mountPath":"/usr//lib"}]),
+            json!([{"volumeId":"v","mountPath":"/lib64"}]),
+            json!([{"volumeId":"v","mountPath":"/a"},{"volumeId":"w","mountPath":"//a/."}]),
         ] {
             assert!(parse_mounts(Some(&bad)).is_err(), "{bad}");
         }

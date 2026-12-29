@@ -230,6 +230,58 @@ fn previews_are_reused_briefly_and_errors_are_not_kept() {
     assert!(t.get("a").is_none() && t.get("c").is_some());
 }
 
+/// The guest picks a preview's bytes: many large ones do not add up.
+#[test]
+fn previews_stay_within_a_memory_budget() {
+    const MB: usize = 1024 * 1024;
+    let t = Thumbnails::new(Duration::from_secs(60), 128);
+    let held = |t: &Thumbnails| -> usize {
+        let entries = t.entries.lock().unwrap();
+        entries.values().flat_map(|(_, v)| v).map(|b| b.len()).sum()
+    };
+    for i in 0..10 {
+        let got = t.put(&format!("w:{i}"), Some(vec![0; 8 * MB])).unwrap();
+        assert_eq!(got.len(), 8 * MB);
+        assert!(held(&t) <= 32 * MB, "{} bytes held", held(&t));
+    }
+    assert!(t.get("w:9").is_some() && t.get("w:0").is_none());
+    // One past the whole budget is shown, not kept, and evicts nothing.
+    let before = held(&t);
+    assert_eq!(t.put("big", Some(vec![0; 33 * MB])).unwrap().len(), 33 * MB);
+    assert!(t.get("big").is_none());
+    assert_eq!(held(&t), before);
+}
+
+/// What a window showed does not stay in memory once it is stale.
+#[test]
+fn an_expired_preview_is_dropped_by_the_next_lookup() {
+    let t = Thumbnails::new(Duration::from_millis(20), 8);
+    t.put("w:1", Some(vec![1]));
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(t.get("w:2").is_none());
+    assert!(t.entries.lock().unwrap().is_empty());
+}
+
+/// An app that changes its icon's form has one icon, in a new process too.
+#[test]
+fn a_new_icon_replaces_the_old_one_of_another_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = IconCache::new(Some(dir.path().join("icons")), Config::default());
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let form = |c: &IconCache| match c.lookup(&key("a")) {
+        Lookup::Hit(icon) => icon.content_type,
+        other => panic!("{other:?}"),
+    };
+    c.put(&key("a"), Some(&png(8, 8)));
+    c.put(&key("a"), Some(svg));
+    c.clear_memory();
+    assert_eq!(form(&c), "image/svg+xml");
+    c.put(&key("a"), Some(&png(8, 8)));
+    c.clear_memory();
+    assert_eq!(form(&c), "image/png");
+    assert_eq!(std::fs::read_dir(c.dir().unwrap()).unwrap().count(), 2);
+}
+
 /// A request dropped while it was fetching (a closed picker, a timeout) must
 /// not leave its icon "in flight" for good.
 #[tokio::test]

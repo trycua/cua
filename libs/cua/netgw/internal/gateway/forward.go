@@ -18,13 +18,15 @@
 // leads to the host's loopback only when the rules allow it (no NAT
 // table); connections and flows are tracked from before they are dialled
 // (flows.go), so a change of rules can cancel or close them and one VM's
-// number of them is limited; the outbound connection is closed when the
+// number of them is limited; a connection one side has left does not wait
+// for the other forever (tree.Splice); the outbound connection is closed when the
 // guest's endpoint cannot be made.
 
 package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -32,16 +34,17 @@ import (
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
-	"github.com/inetaf/tcpproxy"
 	log "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
+	"github.com/trycua/cua/libs/cua/netgw/internal/serve"
 	"github.com/trycua/cua/libs/cua/netgw/internal/tree"
 )
 
@@ -68,15 +71,13 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 		addr := g.target(v, dst, port)
 		dial := func(ctx context.Context) (net.Conn, error) { return g.dial(ctx, "tcp", addr) }
 		if tree.Range.Contains(dst) {
-			// The rules allow it; the tree carries it to a running member
-			// of this VM's tree only, never to the host's network.
-			sock, ok := g.treeSocket(dst)
-			if !ok {
-				g.refused(fl, tree.ReasonOtherTree)
-				r.Complete(true)
-				return
+			dial = func(ctx context.Context) (net.Conn, error) {
+				sock, ok := g.treeSocket(dst)
+				if !ok {
+					return nil, errors.New("not a running member of the tree")
+				}
+				return tree.Dial(ctx, sock, g.tree.Self(), port)
 			}
-			dial = func(ctx context.Context) (net.Conn, error) { return tree.Dial(ctx, sock, g.tree.Self(), port) }
 		}
 		if !g.admit(fl) {
 			r.Complete(true)
@@ -112,13 +113,36 @@ func (g *Gateway) tcpForwarder() *tcp.Forwarder {
 		if !fl.attach(guest) {
 			return
 		}
-		remote := tcpproxy.DialProxy{
-			DialContext: func(context.Context, string, string) (net.Conn, error) {
-				return outbound, nil
-			},
-		}
-		remote.HandleConn(guest)
+		tree.Splice(guest, outbound)
 	})
+}
+
+// publishDialTimeout bounds the connection to a published guest port.
+const publishDialTimeout = 10 * time.Second
+
+// publish carries connections to host, on the host's loopback, to the
+// guest's port until Close.
+func (g *Gateway) publish(host string, guest netip.AddrPort) error {
+	ln, err := net.Listen("tcp", host)
+	if err != nil {
+		return err
+	}
+	g.forwards = append(g.forwards, ln)
+	to := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(guest.Addr().As4()), Port: guest.Port()}
+	go serve.Accept(ln, func(c net.Conn) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), publishDialTimeout)
+			in, err := gonet.DialContextTCP(ctx, g.stack, to, ipv4.ProtocolNumber)
+			cancel()
+			if err != nil {
+				log.Debugf("published port %s: %v", host, err)
+				c.Close()
+				return
+			}
+			tree.Splice(c, in)
+		}()
+	})
+	return nil
 }
 
 func (g *Gateway) udpForwarder() *udp.Forwarder {
@@ -131,11 +155,6 @@ func (g *Gateway) udpForwarder() *udp.Forwarder {
 		fl := g.newFlow(policy.UDP, dst, port)
 		v := g.decide(fl)
 		if !v.Accept {
-			return true
-		}
-		if tree.Range.Contains(dst) {
-			// The tree carries TCP only.
-			g.refused(fl, tree.ReasonTCPOnly)
 			return true
 		}
 		if !g.admit(fl) {

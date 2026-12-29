@@ -125,14 +125,10 @@ pub(crate) fn tree_usage(shared: &Shared, root: &str) -> cua_spaces::Result<budg
     let ledger = shared.children.as_deref().map(|c| &c.budget);
     for id in tree::subtree(&links, root) {
         u.spaces = u.spaces.saturating_add(1);
-        let (power, _) = spaces.power_of(&id);
-        if power == "stopped" {
+        if is_stopped(spaces, &id) {
             continue;
         }
-        let (cpus, mem) = match ledger.and_then(|l| l.cost(&id)) {
-            Some(c) => (c.vcpus, c.memory_mb),
-            None => local_size(shared, &id),
-        };
+        let (cpus, mem) = size_of(shared, &id);
         u.vcpus = u.vcpus.saturating_add(cpus);
         u.memory_mb = u.memory_mb.saturating_add(mem);
     }
@@ -140,6 +136,46 @@ pub(crate) fn tree_usage(shared: &Shared, root: &str) -> cua_spaces::Result<budg
         (u.usd_per_hour, u.usd_spent) = l.spend(root, unix_now());
     }
     Ok(u)
+}
+
+/// Whether the Space `id` is stopped, holding no vCPUs and no memory. A
+/// suspended one keeps its memory, so it is not.
+fn is_stopped(spaces: &cua_spaces::Spaces, id: &str) -> bool {
+    spaces.power_of(id).1 == cua_sandbox_core::PowerState::Stopped.as_str()
+}
+
+/// The vCPUs and memory (MiB) the child `id` holds while it is on: what it
+/// was made with, else its recorded size.
+fn size_of(shared: &Shared, id: &str) -> (u32, u64) {
+    match shared.children.as_deref().and_then(|c| c.budget.cost(id)) {
+        Some(c) => (c.vcpus, c.memory_mb),
+        None => local_size(shared, id),
+    }
+}
+
+/// Reserves what turning on `space` takes from `root`'s tree: the size of
+/// each stopped Space among it and its children, which start with it.
+/// `None` when none of them is stopped.
+pub(crate) fn admit_start(
+    shared: &Arc<Shared>,
+    root: &str,
+    space: &str,
+) -> Result<Option<Held>, tonic::Status> {
+    let spaces = shared.runtime.spaces();
+    let links = api::links_of(spaces).map_err(api::records_unread)?;
+    let mut ask = budget::Ask::default();
+    let mut any = false;
+    for id in tree::subtree(&links, space)
+        .into_iter()
+        .chain([space.to_owned()])
+        .filter(|id| is_stopped(spaces, id))
+    {
+        any = true;
+        let (cpus, mem) = size_of(shared, &id);
+        ask.vcpus = ask.vcpus.saturating_add(cpus);
+        ask.memory_mb = ask.memory_mb.saturating_add(mem);
+    }
+    any.then(|| admit(shared, root, ask)).transpose()
 }
 
 fn unix_now() -> u64 {

@@ -184,12 +184,12 @@ async fn refresh_owner(owner: Arc<std::sync::RwLock<crate::thread::Author>>, spa
                     && *o != next
                 {
                     tracing::info!(account = %next.id, "threads: this machine's user posts as {}", next.name);
-                    before = Some(std::mem::replace(&mut *o, next));
+                    before = Some((std::mem::replace(&mut *o, next.clone()), next));
                 }
-                // Signed out (or another account signed in): the agents the
-                // last account connected from here stop at once.
-                if let Some(prev) = before.filter(|p| p.id != crate::thread::Author::owner().id) {
-                    match spaces.persistent().drop_members_of(&prev).await {
+                // Signed out (or another account signed in): what the last
+                // account let in from here stops at once.
+                if let Some((prev, next)) = before {
+                    match spaces.persistent().owner_changed(&prev, &next).await {
                         Ok(gone) if !gone.is_empty() => {
                             tracing::info!(removed = ?gone, "threads: removed the agents {} connected", prev.name)
                         }

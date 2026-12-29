@@ -25,6 +25,14 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 /// buffer without end.
 const MAX_LINE: usize = 1 << 20;
 
+/// How long a command's connection to the init may take.
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long after a command's timeout the host still waits for the guest,
+/// which stops the command itself and then sends what is left of its output
+/// (up to about 6 s, `cua_microvm_init::exec`).
+const TIMEOUT_GRACE: Duration = Duration::from_secs(10);
+
 /// Reads one line into `line` (emptied first; without its newline), and
 /// whether there was one: `false` at the end of the stream.
 async fn read_line(r: &mut (impl AsyncBufRead + Unpin), line: &mut Vec<u8>) -> Result<bool> {
@@ -186,8 +194,29 @@ impl Agent {
             .unwrap_or(false))
     }
 
-    /// Runs `req`, forwarding output to `sink`; returns the exit code.
+    /// Runs `req`, forwarding output to `sink`; returns the exit code. The
+    /// guest stops the command at its timeout; one that does not (it hangs,
+    /// is paused, or is not the init's any more) is given up on soon after.
     pub async fn exec(
+        &self,
+        req: ExecRequest,
+        sink: tokio::sync::mpsc::Sender<ExecChunk>,
+    ) -> Result<i64> {
+        let timeout = req.timeout;
+        let run = self.exec_unbounded(req, sink);
+        let Some(limit) = timeout.and_then(|t| t.checked_add(TIMEOUT_GRACE)) else {
+            return run.await;
+        };
+        tokio::time::timeout(limit, run)
+            .await
+            .map_err(|_| VmmError::Timeout {
+                name: "guest exec".into(),
+                secs: limit.as_secs(),
+                detail: "the guest did not end the command at its timeout".into(),
+            })?
+    }
+
+    async fn exec_unbounded(
         &self,
         req: ExecRequest,
         sink: tokio::sync::mpsc::Sender<ExecChunk>,
@@ -199,7 +228,13 @@ impl Agent {
             user: req.user,
             timeout_ms: req.timeout.map(|t| t.as_millis() as u64),
         };
-        let mut r = self.connect().await?;
+        let mut r = tokio::time::timeout(CONNECT_LIMIT, self.connect())
+            .await
+            .map_err(|_| VmmError::Timeout {
+                name: "guest exec".into(),
+                secs: CONNECT_LIMIT.as_secs(),
+                detail: "the guest init did not take the connection".into(),
+            })??;
         Self::send(&mut r, &Request::Exec(wire)).await?;
         let mut line = Vec::new();
         loop {
@@ -330,6 +365,32 @@ mod tests {
             }
         });
         Agent::tcp(addr, "k")
+    }
+
+    /// A guest that takes a command and never ends it, silent or not, does
+    /// not hold the host past the command's timeout.
+    #[tokio::test]
+    async fn a_guest_that_ignores_the_timeout_is_given_up_on() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = Agent::tcp(l.local_addr().unwrap().to_string(), "k");
+        let _open = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        let endless = hostile(frame(16), None).await;
+        let run = |agent: Agent| async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let req = ExecRequest::sh("true").timeout(Duration::from_millis(100));
+            tokio::time::timeout(Duration::from_secs(20), agent.exec(req, tx))
+                .await
+                .expect("the host gives up by itself")
+        };
+        let (a, b) = tokio::join!(run(silent), run(endless));
+        assert!(matches!(a, Err(VmmError::Timeout { .. })), "{a:?}");
+        assert!(matches!(b, Err(VmmError::Timeout { .. })), "{b:?}");
     }
 
     fn frame(bytes: usize) -> Vec<u8> {

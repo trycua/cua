@@ -27,7 +27,8 @@ pub struct Ledger {
 }
 
 /// argv: `["sleep", "<ms>"]`, `["exit", "<code>"]`, `["nospace"]` (the
-/// Space does not start), `["echo", "<text>"]`.
+/// Space does not start), `["echo", "<text>"]`, `["panic"]`. Removing the
+/// Space whose name has `stuck` in it never ends.
 #[derive(Clone, Default)]
 pub struct FakeExec {
     pub seen: Arc<Mutex<Ledger>>,
@@ -75,6 +76,7 @@ impl JobExecutor for FakeExec {
             }
             "exit" => ExecEnd::Exited(arg.parse().unwrap_or(1)),
             "nospace" => ExecEnd::Error("the Space did not start".into()),
+            "panic" => panic!("a bug in the executor"),
             "hang" => {
                 cancel.cancelled().await;
                 ExecEnd::Canceled
@@ -95,6 +97,9 @@ impl JobExecutor for FakeExec {
     }
 
     async fn remove_space(&self, space: &str) {
+        if space.contains("stuck") {
+            std::future::pending::<()>().await;
+        }
         let mut s = self.seen.lock().unwrap();
         s.removed.push(space.to_string());
         s.live.remove(space);

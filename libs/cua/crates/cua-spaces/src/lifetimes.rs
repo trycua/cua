@@ -28,6 +28,10 @@ use std::{
 /// The file, in the Spaces home.
 pub const LIFETIMES_FILE: &str = "space-lifetimes.json";
 
+/// The latest recorded end: 9999-12-31T23:59:59Z, the last second RFC 3339 can
+/// write and one every system clock can hold.
+const MAX_EXPIRES_AT: u64 = 253_402_300_799;
+
 /// One Space's lifetime.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lifetime {
@@ -38,9 +42,9 @@ pub struct Lifetime {
 }
 
 impl Lifetime {
-    /// When it ends.
+    /// When it ends (the end of the year 9999 at the latest).
     pub fn expires_at(&self) -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(self.expires_at_unix)
+        UNIX_EPOCH + Duration::from_secs(self.expires_at_unix.min(MAX_EXPIRES_AT))
     }
 
     /// What ends it.
@@ -55,11 +59,19 @@ fn path(home: &Path) -> PathBuf {
     home.join(LIFETIMES_FILE)
 }
 
+/// Each record is read on its own, so an unreadable one never costs the other
+/// Spaces theirs. A record that is unreadable or ends after the year 9999
+/// never ends: it is left out.
 fn load(home: &Path) -> BTreeMap<String, Lifetime> {
-    std::fs::read(path(home))
+    let records: BTreeMap<String, serde_json::Value> = std::fs::read(path(home))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    records
+        .into_iter()
+        .filter_map(|(id, v)| Some((id, serde_json::from_value::<Lifetime>(v).ok()?)))
+        .filter(|(_, l)| l.expires_at_unix <= MAX_EXPIRES_AT)
+        .collect()
 }
 
 /// Every Space's lifetime, by canonical id.
@@ -118,7 +130,8 @@ impl Spaces {
     /// of this machine deletes the Space (`on_expire` [`LocalExpiry::Delete`],
     /// the default) or turns it off ([`LocalExpiry::Suspend`]; `start`
     /// brings it back). `None` keeps the Space's current choice. Returns
-    /// when it ends.
+    /// when it ends. A lifetime that ends after the year 9999 is refused, and
+    /// the Space keeps the one it has.
     pub fn set_lifetime(
         &self,
         space: &str,
@@ -129,6 +142,12 @@ impl Spaces {
         if self.registry().get(&id)?.is_none() {
             return Err(Error::NotFound(format!("Space {id}")));
         }
+        let until = unix(SystemTime::now())
+            .checked_add(duration.as_secs_f64().ceil() as u64)
+            .filter(|at| *at <= MAX_EXPIRES_AT)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("a lifetime of {duration:?} is too long"))
+            })?;
         // A local Space's lifetime is its sandbox's: one record.
         if let Some(name) = local_name(&id) {
             match self
@@ -147,7 +166,6 @@ impl Spaces {
                 Err(e) => return Err(e.into()),
             }
         }
-        let until = unix(SystemTime::now()).saturating_add(duration.as_secs_f64().ceil() as u64);
         let record = update(self.home_dir(), |all| {
             let action = on_expire
                 .or_else(|| all.get(&id).map(Lifetime::action))

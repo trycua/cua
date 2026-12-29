@@ -236,16 +236,24 @@ impl Computer {
                         })
                         .map(|window| window.bounds),
                 };
-                let (x, y, width, height) = record.logical_bounds;
-                if current.is_none_or(|current| {
-                    (current.2 - width).abs() > 0.5 || (current.3 - height).abs() > 0.5
+                let then = record.source_bounds;
+                if current.is_none_or(|now| {
+                    [
+                        now.0 - then.0,
+                        now.1 - then.1,
+                        now.2 - then.2,
+                        now.3 - then.3,
+                    ]
+                    .iter()
+                    .any(|change| change.abs() > 0.5)
                 }) {
                     return Err(status::status(
                         Code::FailedPrecondition,
                         ErrorReason::StaleGeometry,
-                        "the screenshot's source changed size since it was taken",
+                        "the screenshot's source moved or changed size since it was taken",
                     ));
                 }
+                let (x, y, width, height) = record.logical_bounds;
                 let scale_x = width / f64::from(record.image_size.0.max(1));
                 let scale_y = height / f64::from(record.image_size.1.max(1));
                 Ok((x + point.x * scale_x, y + point.y * scale_y))
@@ -514,7 +522,7 @@ impl ComputerService for Computer {
         let request = request.into_inner();
         let format = ImageFormat::try_from(request.format).unwrap_or(ImageFormat::Png);
         let this = self.clone();
-        let (source, captured, native, encoded, encoded_format) = blocking(move || {
+        let ((source, bounds), captured, native, encoded, encoded_format) = blocking(move || {
             let backend = &this.0.backend;
             let (source, captured) = match &request.source {
                 Some(screenshot_request::Source::Window(reference)) => {
@@ -533,6 +541,7 @@ impl ComputerService for Computer {
                 }
             };
             let mut captured = captured.map_err(provider)?;
+            let bounds = captured.logical_bounds;
             if let Some(region) = &request.region {
                 captured = crop(&captured, region)?;
             }
@@ -559,7 +568,7 @@ impl ComputerService for Computer {
                 captured.height = height;
             }
             let (encoded, encoded_format) = encode_image(&captured, format, request.quality)?;
-            Ok((source, captured, native, encoded, encoded_format))
+            Ok(((source, bounds), captured, native, encoded, encoded_format))
         })
         .await?;
         let id = random_id("shot");
@@ -568,6 +577,7 @@ impl ComputerService for Computer {
             screenshots.push_back(ScreenshotRecord {
                 id: id.clone(),
                 logical_bounds: captured.logical_bounds,
+                source_bounds: bounds,
                 image_size: (captured.width, captured.height),
                 source,
             });

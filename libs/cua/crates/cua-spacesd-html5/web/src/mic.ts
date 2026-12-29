@@ -69,6 +69,7 @@ export class MicUplink {
   private captureRate = 48000;
   private captured = 0;
   private lastError: string | null = null;
+  private stopped = false;
 
   constructor(
     private grant: UplinkGrant,
@@ -104,7 +105,18 @@ export class MicUplink {
     }
   }
 
+  /** Opens the microphone and starts sending. It is closed again when any
+   * step fails, or when `stop` was called meanwhile. */
   async start(): Promise<void> {
+    try {
+      await this.open();
+    } catch (error) {
+      this.release();
+      throw error;
+    }
+  }
+
+  private async open(): Promise<void> {
     const grant = this.grant;
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -114,11 +126,13 @@ export class MicUplink {
         autoGainControl: true,
       },
     });
+    if (this.stopped) return this.release();
     // The device rate: some engines refuse to connect a MediaStream to a
     // context running at another rate. Frames are resampled to the grant.
     this.context = new AudioContext({ latencyHint: "interactive" });
     this.captureRate = this.context.sampleRate;
     await this.context.audioWorklet.addModule(CAPTURE_URL.href);
+    if (this.stopped) return this.release();
     const source = this.context.createMediaStreamSource(this.stream);
     const frameSamples = Math.round((this.captureRate * grant.frameMs) / 1000);
     this.node = new AudioWorkletNode(this.context, "cua-capture", {
@@ -135,7 +149,12 @@ export class MicUplink {
   }
 
   stop(): void {
+    this.stopped = true;
     this.control("audio_uplink_state", { track_id: this.grant.trackId, muted: true });
+    this.release();
+  }
+
+  private release(): void {
     this.node?.disconnect();
     this.node = null;
     for (const track of this.stream?.getTracks() ?? []) track.stop();

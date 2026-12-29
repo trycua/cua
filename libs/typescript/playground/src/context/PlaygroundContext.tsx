@@ -81,12 +81,14 @@ export interface ChatState {
 export type PlaygroundAction =
   // Chat actions
   | { type: 'SET_CHATS'; payload: Chat[] }
+  /** Chats listed after the start. Those already open here keep their newer state. */
+  | { type: 'MERGE_CHATS'; payload: Chat[] }
   | { type: 'ADD_CHAT'; payload: Chat }
   | { type: 'UPDATE_CHAT'; payload: { id: string; updates: Partial<Chat> } }
   | { type: 'DELETE_CHAT'; payload: string }
   | { type: 'SET_ACTIVE_CHAT_ID'; payload: string | null }
   | { type: 'SET_CHAT_MESSAGES'; payload: { id: string; messages: AgentMessage[] } }
-  /** Stored messages, ignored if the chat's messages have changed since the load began */
+  /** Stored messages, ignored if the chat got other messages since the load began */
   | {
       type: 'LOAD_CHAT_MESSAGES';
       payload: { id: string; replaces: AgentMessage[] | undefined; messages: AgentMessage[] };

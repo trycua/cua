@@ -3,7 +3,7 @@
 //! machines; `add` / `rm`: register or forget a Space).
 
 use crate::auth;
-use crate::util::{ProgramState, hint_line, line, program_status};
+use crate::util::{ProgramState, boxed, hint_line, line, program_status};
 use clap::Subcommand;
 use cua_host::{
     AccountTokens, DeviceAuth, Host, HostStatus, MachinePatch, RelayClient, RunnerKind,
@@ -1268,7 +1268,7 @@ pub async fn run_spaces_sdk(
 ) -> Result<i32, CuaError> {
     let spaces = cua.spaces();
     match cmd {
-        SpacesCmd::Service(cmd) => run_service(&spaces, cmd, json, out).await?,
+        SpacesCmd::Service(cmd) => boxed(|| run_service(&spaces, cmd, json, out)).await?,
         SpacesCmd::Add {
             url,
             token,
@@ -1276,9 +1276,10 @@ pub async fn run_spaces_sdk(
             service,
             host: _,
         } => {
-            let info = spaces
-                .add_with_service(url, token.filter(|t| !t.is_empty()), name, service)
-                .await?;
+            let info = boxed(|| {
+                spaces.add_with_service(url, token.filter(|t| !t.is_empty()), name, service)
+            })
+            .await?;
             if json {
                 line(out, space_json(&info).to_string());
             } else {
@@ -1299,18 +1300,21 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Rm { space, .. } => {
-            let info = spaces.resolve(space.clone()).await?;
+            let info = boxed(|| spaces.resolve(space.clone())).await?;
             // A Space cua created owns a sandbox (billed, for a cloud one):
             // forgetting it would leave that sandbox running with nothing
             // pointing at it.
             let local_exists = match info.id.strip_prefix("local:") {
-                Some(name) => cua.sandboxes().get(name.to_string()).await.is_ok(),
+                Some(name) => {
+                    let sandboxes = cua.sandboxes();
+                    boxed(|| sandboxes.get(name.to_string())).await.is_ok()
+                }
                 None => false,
             };
             if let Some(e) = rm_refusal(&info.id, &info.cloud_delete, local_exists) {
                 return Err(e);
             }
-            spaces.remove(space).await?;
+            boxed(|| spaces.remove(space)).await?;
             if json {
                 line(
                     out,
@@ -1332,9 +1336,7 @@ pub async fn run_spaces_sdk(
             }
             let mut done = serde_json::json!({"space": space});
             if let Some(clipboard) = clipboard {
-                spaces
-                    .set_clipboard(space.clone(), clipboard.clone())
-                    .await?;
+                boxed(|| spaces.set_clipboard(space.clone(), clipboard.clone())).await?;
                 let clipboard = clipboard.trim().to_ascii_lowercase();
                 if !json {
                     line(out, format!("Set the clipboard of {space} to {clipboard}."));
@@ -1342,7 +1344,7 @@ pub async fn run_spaces_sdk(
                 done["clipboard"] = clipboard.into();
             }
             if let Some(volume) = volume {
-                spaces.set_volume(space.clone(), volume.clone()).await?;
+                boxed(|| spaces.set_volume(space.clone(), volume.clone())).await?;
                 let volume = volume.trim().to_ascii_lowercase();
                 if !json {
                     line(
@@ -1361,7 +1363,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Rename { space, name } => {
-            let info = spaces.rename(space.clone(), name.clone()).await?;
+            let info = boxed(|| spaces.rename(space.clone(), name.clone())).await?;
             if json {
                 line(
                     out,
@@ -1374,29 +1376,29 @@ pub async fn run_spaces_sdk(
         SpacesCmd::Share {
             space, who, role, ..
         } => {
-            let who = team_who(&who).await?;
+            let who = boxed(|| team_who(&who)).await?;
             if who.starts_with("team:") && !json {
                 eprintln!(
                     "Adding {space} to the team… (right after a Teams checkout this can take up to a minute while the plan is set up)"
                 );
             }
-            let s = spaces.space(space).await?;
-            print_shares(&s.share(who, Some(role)).await?, json, out);
+            let s = boxed(|| spaces.space(space)).await?;
+            print_shares(&boxed(|| s.share(who, Some(role))).await?, json, out);
         }
         SpacesCmd::Unshare { space, who, all } => {
-            let s = spaces.space(space).await?;
+            let s = boxed(|| spaces.space(space)).await?;
             let who = match who {
-                Some(w) if !all => Some(team_who(&w).await?),
+                Some(w) if !all => Some(boxed(|| team_who(&w)).await?),
                 _ => None,
             };
-            print_shares(&s.unshare(who).await?, json, out);
+            print_shares(&boxed(|| s.unshare(who)).await?, json, out);
         }
         SpacesCmd::Shares { space } => {
-            let s = spaces.space(space).await?;
-            print_shares(&s.shares().await?, json, out);
+            let s = boxed(|| spaces.space(space)).await?;
+            print_shares(&boxed(|| s.shares()).await?, json, out);
         }
         SpacesCmd::RelayRegister { space } => {
-            let r = spaces.relay_register(space).await?;
+            let r = boxed(|| spaces.relay_register(space)).await?;
             if json {
                 line(
                     out,
@@ -1417,7 +1419,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::RelayUnregister { space } => {
-            let gone = spaces.relay_unregister(space.clone()).await?;
+            let gone = boxed(|| spaces.relay_unregister(space.clone())).await?;
             if json {
                 line(
                     out,
@@ -1429,15 +1431,17 @@ pub async fn run_spaces_sdk(
                 line(out, format!("{space} was not on the relay."));
             }
         }
-        SpacesCmd::Stop { space } => power_line(spaces.stop(space).await?, json, out),
-        SpacesCmd::Suspend { space } => power_line(spaces.suspend(space).await?, json, out),
+        SpacesCmd::Stop { space } => power_line(boxed(|| spaces.stop(space)).await?, json, out),
+        SpacesCmd::Suspend { space } => {
+            power_line(boxed(|| spaces.suspend(space)).await?, json, out)
+        }
         SpacesCmd::Resize {
             space,
             cpus,
             memory_mb,
             disk_gb,
         } => {
-            let r = spaces.resize(space, cpus, memory_mb, disk_gb).await?;
+            let r = boxed(|| spaces.resize(space, cpus, memory_mb, disk_gb)).await?;
             if json {
                 line(
                     out,
@@ -1449,7 +1453,7 @@ pub async fn run_spaces_sdk(
                 line(out, r.message);
             }
         }
-        SpacesCmd::Start { space } => power_line(spaces.start(space).await?, json, out),
+        SpacesCmd::Start { space } => power_line(boxed(|| spaces.start(space)).await?, json, out),
         SpacesCmd::Prewarm {
             image,
             count,
@@ -1495,7 +1499,7 @@ pub async fn run_spaces_sdk(
                         "host": pl.host, "machine": pl.machine, "count": pl.count, "ready": pl.ready})).collect::<Vec<_>>()})
             };
             if list {
-                let all = spaces.prewarms().await?;
+                let all = boxed(|| spaces.prewarms()).await?;
                 if json {
                     line(
                         out,
@@ -1509,7 +1513,7 @@ pub async fn run_spaces_sdk(
                     }
                 }
             } else if let Some(id) = remove {
-                let removed = spaces.remove_prewarm(id.clone()).await?;
+                let removed = boxed(|| spaces.remove_prewarm(id.clone())).await?;
                 if json {
                     line(out, serde_json::json!({"removed": removed}).to_string());
                 } else if removed {
@@ -1525,8 +1529,8 @@ pub async fn run_spaces_sdk(
                             .map_err(|e| CuaError::InvalidArgument(format!("--ttl {t}: {e}")))
                     })
                     .transpose()?;
-                let p = spaces
-                    .prewarm(
+                let p = boxed(|| {
+                    spaces.prewarm(
                         image.unwrap_or_default(),
                         cua_sdk::PrewarmOptions {
                             count: Some(count),
@@ -1539,7 +1543,8 @@ pub async fn run_spaces_sdk(
                             region,
                         },
                     )
-                    .await?;
+                })
+                .await?;
                 if json {
                     line(out, row(&p).to_string());
                 } else {
@@ -1566,7 +1571,7 @@ pub async fn run_spaces_sdk(
                 let current = if clear {
                     cua_sdk::TreeBudgetLimits::default()
                 } else {
-                    let now = spaces.tree_budget(space.clone()).await?.set;
+                    let now = boxed(|| spaces.tree_budget(space.clone())).await?.set;
                     cua_sdk::TreeBudgetLimits {
                         max_spaces: max_spaces.or(now.max_spaces),
                         max_vcpus: cpus.or(now.max_vcpus),
@@ -1575,9 +1580,9 @@ pub async fn run_spaces_sdk(
                         usd_total: usd_total.or(now.usd_total),
                     }
                 };
-                spaces.set_tree_budget(space, current).await?
+                boxed(|| spaces.set_tree_budget(space, current)).await?
             } else {
-                spaces.tree_budget(space).await?
+                boxed(|| spaces.tree_budget(space)).await?
             };
             if json {
                 line(
@@ -1617,7 +1622,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Orphans => {
-            let list = spaces.orphans().await?;
+            let list = boxed(|| spaces.orphans()).await?;
             if json {
                 let rows: Vec<serde_json::Value> = list
                     .iter()
@@ -1642,7 +1647,7 @@ pub async fn run_spaces_sdk(
         }
         SpacesCmd::Children { space, state } => {
             let on = state == "on";
-            spaces.set_children(space.clone(), on).await?;
+            boxed(|| spaces.set_children(space.clone(), on)).await?;
             if json {
                 line(
                     out,
@@ -1674,7 +1679,7 @@ pub async fn run_spaces_sdk(
                 ));
             }
             let policy = cua_sdk::EgressPolicy { allow, deny };
-            spaces.set_egress(space.clone(), policy.clone()).await?;
+            boxed(|| spaces.set_egress(space.clone(), policy.clone())).await?;
             if json {
                 line(
                     out,
@@ -1698,7 +1703,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Cancel { space } => {
-            let o = spaces.cancel_create(space).await?;
+            let o = boxed(|| spaces.cancel_create(space)).await?;
             if json {
                 line(
                     out,
@@ -1710,7 +1715,7 @@ pub async fn run_spaces_sdk(
             }
         }
         SpacesCmd::Gpus { on } => {
-            let all = spaces.gpu_support(on).await?;
+            let all = boxed(|| spaces.gpu_support(on)).await?;
             if json {
                 let rows: Vec<serde_json::Value> = all
                     .iter()
@@ -1841,7 +1846,7 @@ pub async fn run_spaces_sdk(
             // Durable Spaces are kept by the coordinator of your machines,
             // which the cua daemon of Cua Spaces runs: go through it.
             let spaces = if durable && cua.mode() == cua_sdk::CuaMode::Embedded {
-                cua_daemon::client::ensure_daemon()
+                boxed(cua_daemon::client::ensure_daemon)
                     .await
                     .map_err(|e| CuaError::Internal(format!("the cua daemon: {e}")))?;
                 cua_sdk::Cua::connect(None, None)?.spaces()
@@ -1881,8 +1886,8 @@ pub async fn run_spaces_sdk(
                 let many = (show && count > 1).then(|| many.clone());
                 async move {
                     let r = match listener {
-                        Some(l) => Box::pin(spaces.create_with_progress(options, l)).await,
-                        None => Box::pin(spaces.create(options)).await,
+                        Some(l) => boxed(|| spaces.create_with_progress(options, l)).await,
+                        None => boxed(|| spaces.create(options)).await,
                     };
                     if let Some(many) = many {
                         if let Ok(Some(info)) = r.as_ref().map(|c| c.space.as_ref()) {
@@ -1909,7 +1914,7 @@ pub async fn run_spaces_sdk(
                     eprintln!("\nCancelling...");
                     let mut messages = Vec::new();
                     for n in 1..=count {
-                        let o = spaces.cancel_create(format!("cli:{run}:{n}")).await?;
+                        let o = boxed(|| spaces.cancel_create(format!("cli:{run}:{n}"))).await?;
                         if o.state != "not_creating" {
                             messages.push(o.message);
                         }
@@ -2012,15 +2017,17 @@ pub async fn run_spaces_sdk(
                 .flatten();
             let message = match name {
                 Some(name) => {
-                    crate::runs::request(
-                        "pool",
-                        "durable_delete",
-                        serde_json::json!({"name": name}),
-                    )
+                    boxed(|| {
+                        crate::runs::request(
+                            "pool",
+                            "durable_delete",
+                            serde_json::json!({"name": name}),
+                        )
+                    })
                     .await?;
                     format!("Deleted the durable Space {name} (it is not created again).")
                 }
-                None => spaces.delete_tree(space.clone(), keep_children).await?,
+                None => boxed(|| spaces.delete_tree(space.clone(), keep_children)).await?,
             };
             if json {
                 line(

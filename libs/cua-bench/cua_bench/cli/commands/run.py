@@ -414,6 +414,8 @@ def _cmd_execute(args, kind: str) -> int:
 
     agent_display = opts.label
     output_dir.mkdir(parents=True, exist_ok=True)
+    # From an earlier run in the same --output-dir.
+    (output_dir / "summary.json").unlink(missing_ok=True)
     # Before the run is listed anywhere, so `cb prune` never sees it unowned.
     process.record(output_dir)
     for job in jobs:
@@ -719,8 +721,9 @@ def _rows(sessions: list[dict]) -> list[dict]:
     from cua_bench.sessions import session_status
 
     rows = []
+    processes: dict = {}
     for session in sessions:
-        info = session_status(session)
+        info = session_status(session, processes)
         rows.append(
             {
                 "session_id": session.get("session_id", "?"),

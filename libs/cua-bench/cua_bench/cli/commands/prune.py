@@ -132,7 +132,11 @@ def _prune_runs_retained(keep, older_than, dry_run: bool) -> int:
     from cua_bench import retention
     from cua_bench.sessions import list_sessions
 
-    policy = retention.Retention(keep_runs=keep, max_age_days=older_than)
+    try:
+        policy = retention.Retention(keep_runs=keep, max_age_days=older_than)
+    except ValueError as error:
+        print(f"{RED}Error: {error}{RESET}")
+        return 1
     runs_dir = get_runs_dir()
     active = retention.active_runs(list_sessions())
     doomed = retention.plan(runs_dir, policy, protect=active)

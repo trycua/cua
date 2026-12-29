@@ -3,10 +3,15 @@
 
 //! Reading and writing text through UI Automation, off the input queue.
 
-use super::{fg_bypass::run_with_uwp_bypass, snapshot::RetainedElement};
+use super::{
+    fg_bypass::run_with_uwp_bypass,
+    snapshot::{nearest_native_window, RetainedElement},
+};
+use crate::input::mouse::root_of;
 use cua_driver_core::os::{Refusal, RefusalCode};
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, BOOL, BSTR};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationRangeValuePattern, IUIAutomationTextPattern,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
@@ -355,17 +360,22 @@ pub(crate) fn read_element_value(element: &RetainedElement) -> Option<String> {
 }
 
 /// Read the currently-focused UIA element's `ValuePattern` value **iff it
-/// belongs to `expect_pid`**, for type_text read-back verification.
+/// is in `window`** of `expect_pid`, for type_text read-back verification.
 /// Returns `None` if UIA is unreachable, nothing is
-/// focused, the focused element is owned by a different process (e.g. the
+/// focused, the focused element is in another process or window (e.g. the
 /// target is backgrounded and system focus is on the user's foreground app —
-/// we must NOT read that element's value), or the focused element exposes no
+/// we must NOT read that element's value) or its window cannot be told, or the
+/// focused element exposes no
 /// `ValuePattern` (most rich-text/document surfaces). Callers treat `None` as
 /// "could not confirm" rather than failure.
-pub(crate) fn read_focused_value(expect_pid: u32) -> Option<String> {
+pub(crate) fn read_focused_value(expect_pid: u32, window: u64) -> Option<String> {
     let read = crate::uia::nav::with_client(|client| unsafe {
         let focused = client.automation.GetFocusedElement().ok()?;
         if focused.CurrentProcessId().ok()? as u32 != expect_pid {
+            return None;
+        }
+        let root = |hwnd: u64| root_of(HWND(hwnd as *mut _));
+        if root(nearest_native_window(&focused)?) != root(window) {
             return None;
         }
         let pattern = focused.GetCurrentPattern(UIA_ValuePatternId).ok()?;

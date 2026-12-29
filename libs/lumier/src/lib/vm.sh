@@ -87,6 +87,27 @@ lume_send() {
     lume_debug "$response"
 }
 
+# Split [registry/][organization/]image[:tag] into REGISTRY, ORGANIZATION and
+# IMAGE_NAME. An organization can have several parts. As in Docker, the first
+# part is a registry only if it looks like a host.
+parse_image_reference() {
+    local repository=""
+    IMAGE_NAME="${1##*/}"
+    REGISTRY="ghcr.io"
+    ORGANIZATION="trycua"
+    if [[ "$1" == */* ]]; then
+        repository="${1%/*}"
+    fi
+    case "${repository%%/*}" in
+        *.*|*:*|localhost)
+            REGISTRY="${repository%%/*}"
+            repository="${repository#"$REGISTRY"}"
+            repository="${repository#/}"
+            ;;
+    esac
+    ORGANIZATION="${repository:-$ORGANIZATION}"
+}
+
 start_vm() {
     # Determine storage path for VM
     STORAGE_PATH="$HOST_STORAGE_PATH"
@@ -100,11 +121,7 @@ start_vm() {
 
     # Check if VM not found error
     if [[ $VM_INFO == *"Virtual machine not found"* ]]; then
-        IMAGE_NAME="${VERSION##*/}"
-        # Parse registry and organization from VERSION
-        REGISTRY=$(echo "$VERSION" | cut -d'/' -f1)
-        ORGANIZATION=$(echo "$VERSION" | cut -d'/' -f2)
-        
+        parse_image_reference "$VERSION"
         echo "Pulling VM image $IMAGE_NAME..."
         lume_pull "$IMAGE_NAME" "$VM_NAME" "$STORAGE_PATH" "$REGISTRY" "$ORGANIZATION" || return 1
     elif [ -z "$vm_status" ]; then

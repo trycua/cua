@@ -110,6 +110,20 @@ interface TurnFolder {
   };
 }
 
+/** Drags are recorded with a `path` of points, `[x, y]` or `{ x, y }`, or with both ends. */
+function withDragEnds(action: Action & { path?: unknown[] }): Action {
+  if (action.type !== 'drag' || !action.path || action.start_x !== undefined) return action;
+  const points = action.path.map((point) =>
+    Array.isArray(point) ? point : [(point as Action | null)?.x, (point as Action | null)?.y]
+  );
+  if (points.length < 2 || !points.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) {
+    return action;
+  }
+  const [start_x, start_y] = points[0];
+  const [end_x, end_y] = points[points.length - 1];
+  return { ...action, start_x, start_y, end_x, end_y };
+}
+
 /** Turn names come from the trajectory, so `__proto__` must be a key like any other. */
 const createTurnFolders = (): Record<string, TurnFolder> => Object.create(null);
 
@@ -364,7 +378,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
             }
           } else if (outputType === 'computer_call') {
             if (Object.keys(output.action || {}).length > 0) {
-              const action = { keys: [], ...toAction(output.action) } as unknown as Action;
+              const action = withDragEnds({
+                keys: [],
+                ...toAction(output.action),
+              } as unknown as Action);
               result.actions.push(action);
               // Extract cursor position if available
               if (
@@ -704,8 +721,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     const hasClickAction = nextFolderData.agentResponse?.actions?.some(
       (action) => action.type === 'click' || action.type === 'double_click'
     );
-    const hasDragAction = nextFolderData.agentResponse?.actions?.some(
-      (action) => action.type === 'drag'
+    const dragAction = nextFolderData.agentResponse?.actions?.find(
+      (action) => action.type === 'drag' && action.start_x !== undefined
     );
 
     if ((nextFolderData.agentResponse?.cursorPositions?.length ?? 0) > 0) {
@@ -715,40 +732,34 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       setIsAnimating(true);
 
       // Check if this is a drag action
-      if (hasDragAction) {
-        // Find the drag action
-        const dragAction = nextFolderData.agentResponse?.actions?.find(
-          (action) => action.type === 'drag'
-        );
-        if (dragAction) {
-          // Set up drag animation
-          const dragStartPos: [number, number] = [dragAction.start_x, dragAction.start_y];
-          const dragEndPos: [number, number] = [dragAction.end_x, dragAction.end_y];
-          // After cursor reaches start position, begin drag animation
-          setTimeout(() => {
-            // Start drag animation
-            setDragStart(dragStartPos);
-            setDragEnd(dragEndPos);
-            setIsDragging(true);
-            setDragProgress(0);
+      if (dragAction) {
+        // Set up drag animation
+        const dragStartPos: [number, number] = [dragAction.start_x, dragAction.start_y];
+        const dragEndPos: [number, number] = [dragAction.end_x, dragAction.end_y];
+        // After cursor reaches start position, begin drag animation
+        setTimeout(() => {
+          // Start drag animation
+          setDragStart(dragStartPos);
+          setDragEnd(dragEndPos);
+          setIsDragging(true);
+          setDragProgress(0);
 
-            // Force cursor position to start position
-            setCursorPosition(dragStartPos);
+          // Force cursor position to start position
+          setCursorPosition(dragStartPos);
+          setIsAnimating(false);
+
+          animateDrag(dragStartPos, dragEndPos, () => {
+            // After drag animation completes
+            setIsDragging(false);
             setIsAnimating(false);
+            setSelectedFolder(nextFolder);
 
-            animateDrag(dragStartPos, dragEndPos, () => {
-              // After drag animation completes
-              setIsDragging(false);
-              setIsAnimating(false);
-              setSelectedFolder(nextFolder);
-
-              // Scroll the next folder into view within the sidebar only
-              if (scroll) {
-                scrollFolderIntoView(nextFolder);
-              }
-            });
-          }, 500); // Give time for cursor to move to start position
-        }
+            // Scroll the next folder into view within the sidebar only
+            if (scroll) {
+              scrollFolderIntoView(nextFolder);
+            }
+          });
+        }, 500); // Give time for cursor to move to start position
       }
       // If this is a click action, start with cursor movement, then do click animation
       else if (hasClickAction) {

@@ -12,6 +12,7 @@ import { ToolCallsGroup } from '../src/components/primitives/ToolCallsGroup';
 import type { AgentMessage, Chat } from '../src/types';
 import { createAgentResponse } from '../src/utils/agentClient';
 import { processMessagesForRendering } from '../src/utils/messageProcessing';
+import { inferRuns } from '../src/utils/trajectory';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -71,6 +72,18 @@ describe('agent markdown', () => {
 });
 
 describe('malformed messages', () => {
+  it('do not keep the other runs of a chat from being replayed', () => {
+    const runs = inferRuns([
+      null,
+      { type: 'message', role: 'user' },
+      { type: 'message', role: 'user', content: [null, { type: 'input_text', text: 'go' }] },
+      'text',
+      { type: 'computer_call', call_id: '1', action: { type: 'wait' } },
+    ] as unknown as AgentMessage[]);
+    expect(runs.map((run) => run.userPrompt)).toEqual(['[Image input]', 'go']);
+    expect(runs[1].messages).toHaveLength(2);
+  });
+
   it.each<[string, unknown[]]>([
     ['nothing', [null, 'text']],
     ['no content', [assistant(null)]],
@@ -134,17 +147,50 @@ describe('tool calls', () => {
     },
   });
   const reasoning = { message: { type: 'reasoning', summary: [] } };
+  const fnCall = {
+    message: { type: 'function_call', call_id: 'fn', name: 'run', arguments: '{}' },
+  };
 
   it.each<[string, unknown[], string]>([
     ['the only call', [action('wait')], 'wait'],
     ['the first of several calls', [action('wait'), action('move')], 'wait'],
     ['the first call after reasoning', [reasoning, reasoning, action('move')], 'move'],
+    ['the first call with a screenshot after a function call', [fnCall, action('move')], 'move'],
+    [
+      'the first selectable call even if reasoning carries a screenshot',
+      [{ ...reasoning, screenshot: action('bad').screenshot }, action('move')],
+      'move',
+    ],
   ])('shows the screenshot of %s when opened', async (_name, toolCalls, shown) => {
     await act(async () => root.render(<ToolCallsGroup toolCalls={toolCalls as never} />));
     await act(async () => container.querySelector('button')!.click());
     expect(container.querySelector('img')?.getAttribute('src')).toBe(
       `data:image/png;base64,${shown}`
     );
+  });
+
+  it('show the screenshot of the only call before it is selected', async () => {
+    const call = { type: 'computer_call', call_id: '1', action: { type: 'wait' } };
+    const output = {
+      type: 'computer_call_output',
+      call_id: '1',
+      output: { type: 'input_image', image_url: 'data:image/png;base64,AA==' },
+    };
+    const [{ toolCalls }] = processMessagesForRendering([
+      call,
+      output,
+    ] as unknown as AgentMessage[]);
+    await act(async () => root.render(<ToolCallsGroup toolCalls={toolCalls!} />));
+    await act(async () => container.querySelector('button')!.click());
+    expect(container.querySelector('img')?.getAttribute('src')).toBe(output.output.image_url);
+  });
+
+  it('selects the first non-reasoning call when no call has a screenshot', async () => {
+    await act(async () => root.render(<ToolCallsGroup toolCalls={[reasoning, fnCall] as never} />));
+    await act(async () => container.querySelector('button')!.click());
+    const [, reasoningButton, fnButton] = container.querySelectorAll('button');
+    expect(reasoningButton.className).not.toContain('bg-blue-100');
+    expect(fnButton.className).toContain('bg-blue-100');
   });
 });
 

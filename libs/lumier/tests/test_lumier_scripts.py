@@ -196,6 +196,22 @@ class LumierScripts(unittest.TestCase):
             },
         )
 
+    def test_an_image_reference_is_split_like_the_registry_does(self):
+        missing = '{"message": "Virtual machine not found"}'
+        for reference, expected in {
+            "ghcr.io/example/macos:1": ("ghcr.io", "example", "macos:1"),
+            "ghcr.io/org/team/image:1": ("ghcr.io", "org/team", "image:1"),
+            "localhost:5000/org/image:1": ("localhost:5000", "org", "image:1"),
+            "org/image:1": ("ghcr.io", "org", "image:1"),
+            "org/team/image:1": ("ghcr.io", "org/team", "image:1"),
+            "image:1": ("ghcr.io", "trycua", "image:1"),
+        }.items():
+            with self.subTest(reference):
+                (self.tmp / "curl.log").write_text("")
+                self.bash("start_vm", VERSION=reference, CURL_REPLY=missing, API_FAILS="/pull")
+                _, _, body = self.request("/pull")
+                self.assertEqual((body["registry"], body["organization"], body["image"]), expected)
+
     def test_a_cpu_count_cannot_add_fields(self):
         result = self.bash("""lume_set vm s '4, "storage": "other"' 8192 1024x768""")
         self.assertNotEqual(result.returncode, 0)

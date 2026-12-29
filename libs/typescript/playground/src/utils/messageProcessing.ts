@@ -2,14 +2,14 @@ import type { AgentMessage, ComputerCallOutputMessage } from '../types';
 
 type Fields = Record<string, unknown>;
 
-const isObject = (value: unknown): value is Fields =>
+export const isObject = (value: unknown): value is Fields =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 // Rendering an object as text would throw, so show it as JSON
 export const toText = (value: unknown): string =>
   typeof value === 'string' ? value : value == null ? '' : (JSON.stringify(value) ?? '');
 
-const toTextParts = (value: unknown): Fields[] =>
+export const toTextParts = (value: unknown): Fields[] =>
   (Array.isArray(value) ? value : [])
     .filter(isObject)
     .map((part) => (part.text === undefined ? part : { ...part, text: toText(part.text) }));

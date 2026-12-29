@@ -13,6 +13,7 @@ import { usePlayground } from '../../hooks/usePlayground';
 import type { ComputerInfo } from '../../adapters/types';
 import { cn } from '../../utils/cn';
 import { buildAgentUrl, parseHttpUrl, requireSecureAgentUrl } from '../../utils/endpointUrl';
+import { getErrorMessage } from '../../utils/errors';
 import { Modal } from '../ui/Modal';
 import type { SandboxPreset } from '../../constants/sandboxPresets';
 
@@ -79,7 +80,10 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
     [resetTest]
   );
 
+  // Counts the times the modal was reset, so that a slow add cannot close or change it afterwards
+  const resetCountRef = useRef(0);
   const resetState = useCallback(() => {
+    resetCountRef.current += 1;
     setStep('source');
     setSource(null);
     setSelectedPreset(null);
@@ -195,6 +199,8 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
       }
 
       setIsLoading(true);
+      const resetCount = resetCountRef.current;
+      const isCurrent = () => resetCountRef.current === resetCount;
 
       try {
         if (adapters.computer.addCustomComputer) {
@@ -206,18 +212,24 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
             isCustom: true,
           });
 
-          const computers = await adapters.computer.listComputers();
-          dispatch({ type: 'SET_COMPUTERS', payload: computers });
+          // The computer is saved, so a failure from here on must not invite adding it again
+          try {
+            const computers = await adapters.computer.listComputers();
+            dispatch({ type: 'SET_COMPUTERS', payload: computers });
+          } catch (err) {
+            console.error('Failed to refresh computers:', err);
+            dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(err) });
+          }
 
           onAdd?.(newComputer);
-          handleClose();
+          if (isCurrent()) handleClose();
         } else {
           setError('Adding custom computers is not supported');
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to add computer');
+        if (isCurrent()) setError(err instanceof Error ? err.message : 'Failed to add computer');
       } finally {
-        setIsLoading(false);
+        if (isCurrent()) setIsLoading(false);
       }
     },
     [adapters, dispatch, onAdd, handleClose]

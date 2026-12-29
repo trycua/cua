@@ -779,7 +779,8 @@ impl ShareHub {
         Ok(gone)
     }
 
-    /// Ends the shares that point into the Space `key` (it was deleted).
+    /// Ends the shares that point into the Space `key` (it was deleted) and
+    /// the ones its agents made, wherever those lead.
     pub fn stop_space(&self, rt: &Runtime, key: &str) {
         for p in self.pending() {
             let into = matches!(&p.share.target, Target::SpacePort { space, .. } if space == key)
@@ -794,6 +795,7 @@ impl ShareHub {
         });
         for s in &gone {
             self.audit_record("system", "stop", s);
+            self.release_forward(rt, s);
         }
         self.spawn_release_tcp(rt, &gone);
         self.close_forwards(rt, key);
@@ -1338,6 +1340,21 @@ mod forward_tests {
         assert_eq!(r.hub.list().len(), 1, "the share stays");
     }
 
+    /// A share an agent of one Space made into another: deleting the agent's
+    /// Space closes the port it held open into the other one.
+    #[tokio::test]
+    async fn a_deleted_space_leaves_no_port_open_into_another() {
+        let r = Rig::new().await;
+        let mut agents = r.hub.store.remove_where(|_| true).remove(0);
+        agents.origin = Some("local:agent".into());
+        r.hub.store.add(agents).unwrap();
+        assert_eq!(r.visit().await.unwrap(), "first");
+        assert_eq!(r.held(), 1);
+        r.hub.stop_space(&r.rt, "local:agent");
+        assert!(r.hub.list().is_empty());
+        assert_eq!(r.held(), 0);
+    }
+
     #[tokio::test]
     async fn a_suspended_space_is_not_reached_until_it_runs_again() {
         let r = Rig::new().await;
@@ -1369,6 +1386,88 @@ mod forward_tests {
         assert_eq!(r.visit().await.unwrap(), "third");
         assert_eq!(r.held(), 1);
         assert_eq!(r.hub.list().len(), 1, "the share stays");
+    }
+
+    /// A loopback web server that answers every request with 200; its port.
+    async fn serves_http() -> u16 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        port
+    }
+
+    /// The status a GET of `url` answers.
+    async fn status_of(url: &str) -> u16 {
+        let url = url::Url::parse(url).unwrap();
+        let at = (url.host_str().unwrap(), url.port().unwrap());
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        let ask = format!(
+            "GET {} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+            url.path()
+        );
+        c.write_all(ask.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        out.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// A local public URL of the Space's port, where a web server answers for
+    /// the whole test: whatever has the port once the Space let go of it.
+    async fn public_url(r: &Rig) -> String {
+        let port = serves_http().await;
+        *r.ports.at.lock().unwrap() = port;
+        r.rt.restart(KEY).await.unwrap();
+        r.rt.host_share(
+            &format!("http://127.0.0.1:{port}"),
+            std::time::Duration::from_secs(60),
+            KEY,
+            "web",
+        )
+        .await
+        .unwrap()
+        .url
+    }
+
+    #[tokio::test]
+    async fn a_public_url_never_reaches_what_took_a_stopped_spaces_port() {
+        let r = Rig::new().await;
+        let url = public_url(&r).await;
+        assert_eq!(status_of(&url).await, 200);
+        r.rt.suspend(KEY).await.unwrap();
+        assert_eq!(status_of(&url).await, 503);
+        r.rt.resume(KEY).await.unwrap();
+        assert_eq!(status_of(&url).await, 200, "back on the same port");
+        // Stopped by another process, and a record that wrongly says off.
+        r.elsewhere().power_off("box").await.unwrap();
+        assert_eq!(status_of(&url).await, 503);
+        r.elsewhere().power_on("box").await.unwrap();
+        let state = r.rt.sandboxes().state().clone();
+        state.set_status("box", "stopped").unwrap();
+        assert_eq!(status_of(&url).await, 200);
+    }
+
+    #[tokio::test]
+    async fn a_public_url_ends_with_the_port_or_the_space_it_was_made_for() {
+        let r = Rig::new().await;
+        let moved = public_url(&r).await;
+        *r.ports.at.lock().unwrap() = says("elsewhere").await;
+        r.elsewhere().restart("box").await.unwrap();
+        assert_eq!(status_of(&moved).await, 410, "it listens elsewhere now");
+        assert_eq!(status_of(&moved).await, 404, "dropped");
+        let gone = public_url(&r).await;
+        assert_eq!(status_of(&gone).await, 200);
+        r.elsewhere().delete("box").await.unwrap();
+        assert_eq!(status_of(&gone).await, 410);
     }
 
     #[tokio::test]

@@ -1504,23 +1504,37 @@ impl VmmLocal {
     }
 
     /// Asks every backend for `name` at once (a slow engine does not hold up
-    /// the others), in [`Self::backends`] order.
-    async fn probe_backends(&self, name: &str) -> Vec<BackendAnswer> {
+    /// the others), in [`Self::backends`] order. An engine that is installed
+    /// but can't be connected to (Docker is stopped, say) may own `name`, so
+    /// unless another engine has it, that is an error and not "not found".
+    async fn probe_backends(&self, name: &str) -> RuntimeResult<Vec<BackendAnswer>> {
         let asks = Self::backends().into_iter().map(|kind| async move {
-            let rt = self.runtime(kind).await.ok()?;
+            let rt = match self.runtime(kind).await {
+                Ok(rt) => rt,
+                // Not installed: it holds nothing.
+                Err(VmmError::Missing { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
             let status = rt.status(name).await.map(|_| ());
-            Some((kind, status, rt))
+            Ok(Some((kind, status, rt)))
         });
-        futures_util::future::join_all(asks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+        let mut answers: Vec<BackendAnswer> = Vec::new();
+        let mut unreachable = None;
+        for asked in futures_util::future::join_all(asks).await {
+            match asked {
+                Ok(answer) => answers.extend(answer),
+                Err(e) => unreachable = unreachable.or(Some(e)),
+            }
+        }
+        match unreachable {
+            Some(e) if !answers.iter().any(|(_, status, _)| status.is_ok()) => Err(rt_err(e)),
+            _ => Ok(answers),
+        }
     }
 
     /// The backend that owns `name`.
     async fn owner(&self, name: &str) -> RuntimeResult<(BackendKind, Arc<dyn VmmRuntime>)> {
-        pick_owner(name, self.probe_backends(name).await)
+        pick_owner(name, self.probe_backends(name).await?)
     }
 }
 
@@ -3372,7 +3386,7 @@ impl LocalRuntime for VmmLocal {
     }
 
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
-        delete_from(name, self.probe_backends(name).await).await
+        delete_from(name, self.probe_backends(name).await?).await
     }
 
     async fn delete_if_owned(
@@ -5115,6 +5129,32 @@ mod tests {
         ] {
             let e = lume_kept_network(&root, bad).unwrap_err();
             assert!(e.to_string().contains("sandbox name"), "{bad:?}: {e}");
+        }
+    }
+
+    /// A container engine that is stopped may hold the Space: a delete says so
+    /// instead of "not found", which would drop the record of a container that
+    /// is still there.
+    #[tokio::test]
+    async fn a_stopped_container_engine_is_not_an_answer() {
+        use cua_sandbox_core::LocalRuntime;
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = if cfg!(windows) {
+            "npipe:////./pipe/cua-test-no-engine".to_string()
+        } else {
+            format!("unix://{}", dir.path().join("none.sock").display())
+        };
+        let local = VmmLocal::new(ContainerConfig {
+            endpoint: Some(endpoint),
+            ..Default::default()
+        });
+        let name = "space-test-stopped-engine";
+        for e in [
+            local.delete(name).await.unwrap_err(),
+            local.endpoints(name).await.unwrap_err(),
+        ] {
+            assert!(!matches!(e, RuntimeError::NotFound(_)), "{e}");
+            assert!(e.to_string().contains("container engine"), "{e}");
         }
     }
 

@@ -272,13 +272,14 @@ impl Sealed {
 }
 
 /// Decrypts one `encryptedUsername`/`encryptedPassword` (base64) with the
-/// master key.
+/// master key, which must be exactly the length the field's cipher takes: part
+/// of an AES key is not a 3DES key.
 pub fn decrypt_sdr(master: &[u8], b64: &str) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
     let f = Sealed::parse(b64)?;
-    let key = master
-        .get(..f.key_len)
-        .ok_or_else(|| err("a short master key"))?;
-    (f.decrypt)(key, &f.iv, &f.ct)
+    if master.len() != f.key_len {
+        return Err(err("the master key does not fit the login's cipher"));
+    }
+    (f.decrypt)(master, &f.iv, &f.ct)
 }
 
 /// A `key4.db` key: its id (`nssPrivate.a102`) and value ([`master_key`]).
@@ -303,7 +304,9 @@ pub fn decrypt_sdr_with(keys: &[LoginKey], b64: &str) -> Result<Zeroizing<Vec<u8
 }
 
 /// Encrypts `plain` as an SDR blob (base64) the way Firefox does for new logins
-/// under a 3DES master key; `iv` is 8 random bytes supplied by the caller.
+/// under a 3DES master key; `iv` is 8 random bytes supplied by the caller. Any
+/// other key (a profile that has only an AES one) is refused: Firefox could
+/// never open what its first 24 bytes seal.
 pub fn encrypt_sdr(
     master: &[u8],
     key_id: &[u8],
@@ -311,10 +314,10 @@ pub fn encrypt_sdr(
     plain: &[u8],
 ) -> Result<String, TeleportError> {
     type E = cbc::Encryptor<des::TdesEde3>;
-    let key = master
-        .get(..24)
-        .ok_or_else(|| err("only 3DES login keys can be written"))?;
-    let ct = E::new_from_slices(key, iv)
+    if master.len() != 24 {
+        return Err(err("only 3DES login keys can be written"));
+    }
+    let ct = E::new_from_slices(master, iv)
         .map_err(|_| err("a bad 3DES key"))?
         .encrypt_padded_vec_mut::<Pkcs7>(plain);
     let alg = [tlv(0x06, OID_DES_EDE3_CBC), tlv(0x04, iv)].concat();
@@ -453,6 +456,22 @@ mod tests {
         assert_eq!(&*decrypt_sdr(&MASTER, &sealed).unwrap(), b"s3cret-pw");
         assert!(decrypt_sdr(&[9u8; 24], &sealed).is_err());
         assert!(decrypt_sdr(&MASTER, "bm90IGRlcg==").is_err());
+    }
+
+    /// A profile with only an AES key: its first 24 bytes are not a 3DES key,
+    /// and a login sealed with them is one Firefox can never open.
+    #[test]
+    fn part_of_an_aes_key_is_never_used_as_a_3des_key() {
+        let aes = [7u8; 32];
+        let e = encrypt_sdr(&aes, &[1], &[0x44; 8], b"pw").unwrap_err();
+        assert!(e.to_string().contains("only 3DES"), "{e}");
+        let prefix: [u8; 24] = aes[..24].try_into().unwrap();
+        let sealed = testing::sealed_field(&prefix, &[1], b"pw");
+        let e = decrypt_sdr(&aes, &sealed).unwrap_err();
+        assert!(e.to_string().contains("does not fit"), "{e}");
+        let sealed = testing::sealed_field_aes(&aes, &[1], b"pw");
+        assert_eq!(&*decrypt_sdr(&aes, &sealed).unwrap(), b"pw");
+        assert!(decrypt_sdr(&prefix, &sealed).is_err());
     }
 
     /// The legacy derivation follows NSS: with `iter` 1 it is the well-known

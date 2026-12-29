@@ -998,6 +998,22 @@ impl ThreadStore {
     /// counted, and a torn last line dropped. Call with the lock held.
     fn recovered_head(&self) -> Result<Head> {
         let mut head = self.head()?;
+        loop {
+            head = self.recovered_segment(head)?;
+            // The crash may have come after an entry that began a segment of
+            // its own: its number is taken.
+            let next = head.next_seq;
+            if next == head.segment || !self.log_dir().join(segment_name(next)).exists() {
+                return Ok(head);
+            }
+            head.segment = next;
+            head.segment_entries = 0;
+            head.segment_bytes = 0;
+        }
+    }
+
+    /// [`Self::recovered_head`] within the head's own segment.
+    fn recovered_segment(&self, mut head: Head) -> Result<Head> {
         let path = self.log_dir().join(segment_name(head.segment));
         let Ok(mut f) = cua_home::open_no_follow(&path, OpenOptions::new().read(true).write(true))
         else {
@@ -1799,6 +1815,29 @@ mod tests {
         assert_eq!(c.seq, 3);
         let texts: Vec<String> = s.read(0, 10).unwrap().into_iter().map(|e| e.text).collect();
         assert_eq!(texts, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_entry_that_began_a_segment_before_a_crash_keeps_its_number() {
+        let (_d, s) = store();
+        s.append(msg("a")).unwrap();
+        s.update_head(|h| h.segment_entries = SEGMENT_ENTRIES)
+            .unwrap();
+        let head = std::fs::read(s.dir().join("head.json")).unwrap();
+        s.append(msg("b")).unwrap();
+        // The crash lost the head write that followed "b".
+        cua_home::write_private(&s.dir().join("head.json"), &head).unwrap();
+        assert_eq!(s.append(msg("c")).unwrap().seq, 3);
+        assert_eq!(s.append(msg("d")).unwrap().seq, 4);
+        let all: Vec<(u64, String)> = s
+            .read(0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.seq, e.text))
+            .collect();
+        let want = [(1, "a"), (2, "b"), (3, "c"), (4, "d")];
+        assert_eq!(all, want.map(|(n, t)| (n, t.to_string())));
+        assert_eq!(s.segments(), vec![1, 2]);
     }
 
     #[test]

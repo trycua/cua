@@ -651,17 +651,26 @@ impl DaemonClient {
         if !none || r.network == "none" {
             return Ok(rec);
         }
-        let _ = self.delete(&rec.name).await;
+        let deleted = self.delete(&rec.name).await;
         let version = self
             .info()
             .await
             .map(|i| format!(" ({})", i.version))
             .unwrap_or_default();
+        let made = match deleted {
+            Ok(()) | Err(Error::NotFound(_)) => format!(
+                "so the sandbox it made ({}) was deleted; update cua and restart its daemon",
+                rec.name
+            ),
+            Err(e) => format!(
+                "and the sandbox it made ({}) could NOT be deleted ({e}): it may still be running \
+                 with outbound network. Delete it yourself, then update cua and restart its daemon",
+                rec.name
+            ),
+        };
         Err(Error::CapabilityMissing(format!(
             "network none: the cua daemon{version} is too old to enforce it (the sandbox would \
-             have outbound network), so the sandbox it made ({}) was deleted; update cua and \
-             restart its daemon",
-            rec.name
+             have outbound network), {made}"
         )))
     }
 

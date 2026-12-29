@@ -270,6 +270,33 @@ describe('Telemetry', () => {
     });
   });
 
+  describe('a client that cannot be created', () => {
+    it('does not keep events and send them after an opt-out', async () => {
+      const { telemetry, client, factory } = make({ CI: 'true' });
+      factory.mockImplementation(() => {
+        throw new Error('no client');
+      });
+      telemetry.enable();
+      telemetry.recordEvent('before');
+      await telemetry.disable();
+      factory.mockImplementation(() => client);
+      telemetry.enable();
+      telemetry.recordEvent('after');
+      expect(client.capture.mock.calls.map(([m]) => m.event)).toEqual(['after']);
+    });
+  });
+
+  describe('CUA_TELEMETRY_SAMPLE_RATE', () => {
+    it('sends nothing at 0, counters included', async () => {
+      const { telemetry, client } = make({ CUA_TELEMETRY_SAMPLE_RATE: '0' });
+      const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+      telemetry.recordEvent('evt');
+      random.mockRestore();
+      await telemetry.flush();
+      expect(client.capture).not.toHaveBeenCalled();
+    });
+  });
+
   describe('shutdown()', () => {
     it('does not fail the host program when PostHog cannot be reached', async () => {
       const { telemetry, client } = make();

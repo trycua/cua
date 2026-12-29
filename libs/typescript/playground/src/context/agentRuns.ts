@@ -69,6 +69,11 @@ export class AgentRuns {
     return this.active.get(run.chatId) === run && this.active.delete(run.chatId);
   }
 
+  /** Whether a run has started in this chat, now or earlier. */
+  hasRun(chatId: string): boolean {
+    return this.latestRunIds.has(chatId);
+  }
+
   /** Whether another run has started in the same chat since this one. */
   isSuperseded(run: AgentRun): boolean {
     return this.active.has(run.chatId) || this.latestRunIds.get(run.chatId) !== run.id;

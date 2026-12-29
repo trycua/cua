@@ -205,6 +205,25 @@ variable unset on a Mac someone is using.
 
 ## Update
 
+If you installed Cua Driver with [Homebrew](https://formulae.brew.sh/cask/cuadriver),
+use Homebrew to upgrade it instead of `cua-driver update --apply` or the
+standalone installer:
+
+```bash skip="host-install"
+brew upgrade --cask cuadriver
+```
+
+Restart the daemon with your usual start command after upgrading, and check
+`cua-driver --version`. To remove a Homebrew installation, stop the daemon
+(and unload any LaunchAgent you configured above), then run:
+
+```bash skip="host-install"
+brew uninstall --cask cuadriver
+```
+
+If you used the standalone installer instead, check for and apply updates from
+the CLI:
+
 ```bash test="cli-shape" id="cua-driver-check-update"
 cua-driver check-update
 cua-driver update --apply

@@ -66,10 +66,7 @@ jobs:
       - name: Fetch the feeds
         run: |
           set -euo pipefail
-          mkdir -p feed
-          for pattern in 'latest*.yml' cua-spaces-appcast.xml; do
-            gh release download "$TAG" --pattern "$pattern" --dir feed --clobber --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
-          done
+          .github/scripts/download_published_assets.sh "$TAG" feed 'latest*.yml' cua-spaces-appcast.xml
           ls -l feed
       - name: Look for a hold
         id: hold
@@ -82,9 +79,12 @@ jobs:
           echo "hold=$hold" >> "$GITHUB_OUTPUT"
       - name: Decide
         id: decide
+        env:
+          # Free text: a quote in the reason must not break the decision.
+          HOLD: ${{ steps.hold.outputs.hold }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release_rollout_auto.py --feed-dir feed --hold "${{ steps.hold.outputs.hold }}" | tee decision.json
+          python3 .github/scripts/release_rollout_auto.py --feed-dir feed --hold "$HOLD" | tee decision.json
           {
             echo "action=$(jq -r .action decision.json)"
             echo "next=$(jq -r '.next // ""' decision.json)"

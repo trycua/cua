@@ -186,14 +186,17 @@ public struct ScreenBuffer: Sendable, Hashable {
     }
 
     /// Adds a zero-width mark to a cell in place. Copying the cell instead
-    /// makes a run of marks quadratic.
+    /// makes a run of marks quadratic. The second half of a wide character
+    /// holds no text, so a mark on it belongs to the first half.
     mutating func append(_ mark: Character, row: Int, column: Int) {
         guard row >= 0, row < rows, column >= 0, column < columns else { return }
-        cells[row * columns + column].append(mark)
+        var index = row * columns + column
+        if column > 0, cells[index].isWideContinuation { index -= 1 }
+        cells[index].append(mark)
     }
 
     mutating func scrollUp(top: Int, bottom: Int, count: Int, blank: ScreenCell) {
-        guard count > 0, top < bottom else { return }
+        guard count > 0, top <= bottom else { return }
         let n = min(count, bottom - top + 1)
         cells.removeSubrange(top * columns..<(top + n) * columns)
         cells.insert(contentsOf: repeatElement(blank, count: n * columns),
@@ -201,7 +204,7 @@ public struct ScreenBuffer: Sendable, Hashable {
     }
 
     mutating func scrollDown(top: Int, bottom: Int, count: Int, blank: ScreenCell) {
-        guard count > 0, top < bottom else { return }
+        guard count > 0, top <= bottom else { return }
         let n = min(count, bottom - top + 1)
         cells.removeSubrange((bottom + 1 - n) * columns..<(bottom + 1) * columns)
         cells.insert(contentsOf: repeatElement(blank, count: n * columns), at: top * columns)

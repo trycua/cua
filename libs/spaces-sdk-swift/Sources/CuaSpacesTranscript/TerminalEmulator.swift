@@ -61,6 +61,12 @@ public struct TerminalEmulator: Sendable {
         case dcsEscape
         case charset
     }
+    /// Largest value a control sequence parameter takes; anything bigger
+    /// means this. It is past every screen edge and safe to add to a position.
+    private static let maxParameter = 65535
+    /// Longest OSC string kept. A longer one is read to its end and dropped.
+    private static let maxString = 1 << 16
+
     private var state: State = .ground
     private var parameterBytes: [UInt8] = []
     private var intermediateBytes: [UInt8] = []
@@ -94,6 +100,27 @@ public struct TerminalEmulator: Sendable {
     }
 
     private mutating func consume(_ byte: UInt8) {
+        if state != .ground {
+            switch byte {
+            case 0x18, 0x1a: // CAN and SUB abandon any sequence
+                unsupportedSequences += 1
+                state = .ground
+                return
+            case 0x1b:
+                // ESC abandons a sequence and starts another, except that in
+                // a string it may be the first half of the terminator.
+                switch state {
+                case .osc: state = .oscEscape
+                case .dcs: state = .dcsEscape
+                default:
+                    unsupportedSequences += 1
+                    beginEscape()
+                }
+                return
+            default:
+                break
+            }
+        }
         switch state {
         case .ground:
             ground(byte)
@@ -103,16 +130,21 @@ public struct TerminalEmulator: Sendable {
             csi(byte)
         case .osc:
             if byte == 0x07 { finishOSC(); state = .ground }
-            else if byte == 0x1b { state = .oscEscape }
-            else { stringBuffer.append(byte) }
-        case .oscEscape:
-            if byte == 0x5c { finishOSC(); state = .ground }
-            else { stringBuffer.append(0x1b); stringBuffer.append(byte); state = .osc }
+            // One byte over the limit marks the string as too long.
+            else if stringBuffer.count <= Self.maxString { stringBuffer.append(byte) }
+        case .oscEscape where byte == 0x5c:
+            finishOSC()
+            state = .ground
         case .dcs:
-            if byte == 0x1b { state = .dcsEscape } else { stringBuffer.append(byte) }
-        case .dcsEscape:
-            if byte == 0x5c { unsupportedSequences += 1; state = .ground }
-            else { state = .dcs }
+            break
+        case .dcsEscape where byte == 0x5c:
+            unsupportedSequences += 1
+            state = .ground
+        case .oscEscape, .dcsEscape:
+            // The string never ended: its ESC began this sequence.
+            unsupportedSequences += 1
+            beginEscape()
+            escape(byte)
         case .charset:
             // ESC ( B and friends. Recorded as handled: the only designation a
             // coding CLI uses in practice is "back to ASCII".
@@ -120,13 +152,17 @@ public struct TerminalEmulator: Sendable {
         }
     }
 
+    private mutating func beginEscape() {
+        utf8Decoder.reset()
+        state = .escape
+        parameterBytes.removeAll(keepingCapacity: true)
+        intermediateBytes.removeAll(keepingCapacity: true)
+    }
+
     private mutating func ground(_ byte: UInt8) {
         switch byte {
         case 0x1b:
-            utf8Decoder.reset()
-            state = .escape
-            parameterBytes.removeAll(keepingCapacity: true)
-            intermediateBytes.removeAll(keepingCapacity: true)
+            beginEscape()
         case 0x07:
             break // bell
         case 0x08:
@@ -141,6 +177,8 @@ public struct TerminalEmulator: Sendable {
             screen.cursorColumn = 0
         case 0x0e, 0x0f:
             break // shift out/in; the CLI uses SI to return to ASCII
+        case 0x18, 0x1a:
+            break // CAN and SUB, with no sequence to abandon
         default:
             if let scalar = utf8Decoder.push(byte) {
                 put(Character(scalar))
@@ -156,7 +194,6 @@ public struct TerminalEmulator: Sendable {
             stringBuffer.removeAll(keepingCapacity: true)
             state = .osc
         case 0x50: // P — DCS
-            stringBuffer.removeAll(keepingCapacity: true)
             state = .dcs
         case 0x28, 0x29, 0x2a, 0x2b: // ( ) * +
             state = .charset
@@ -204,22 +241,31 @@ public struct TerminalEmulator: Sendable {
     // MARK: - CSI dispatch
 
     private var parameters: [Int] {
-        let text = String(decoding: parameterBytes.filter { $0 != 0x3f && $0 != 0x3c && $0 != 0x3e },
-                          as: UTF8.self)
-        if text.isEmpty { return [] }
-        return text.split(separator: ";", omittingEmptySubsequences: false).map {
-            Int($0.split(separator: ":").first.map(String.init) ?? "") ?? 0
+        let bytes = parameterBytes.filter { $0 != 0x3f && $0 != 0x3c && $0 != 0x3e }
+        return bytes.isEmpty ? [] : Self.parameterGroups(bytes).map { $0[0] }
+    }
+
+    /// Parameter bytes as `;` separated groups of `:` separated numbers. There
+    /// is always a group, and a group always has a number.
+    private static func parameterGroups(_ bytes: [UInt8]) -> [[Int]] {
+        bytes.split(separator: UInt8(ascii: ";"), omittingEmptySubsequences: false).map {
+            $0.split(separator: UInt8(ascii: ":"), omittingEmptySubsequences: false).map(number)
         }
+    }
+
+    /// A missing or malformed number is 0; one past `maxParameter` is that.
+    private static func number(_ digits: ArraySlice<UInt8>) -> Int {
+        guard digits.allSatisfy({ (0x30...0x39).contains($0) }) else { return 0 }
+        return digits.reduce(0) { min($0 * 10 + Int($1 - 0x30), maxParameter) }
     }
 
     private var isPrivate: Bool { parameterBytes.first == 0x3f }
 
-    /// A count or a one-based position. No screen is larger than `maxSide`, so
-    /// anything past it means "to the edge" and is safe to add to a position.
+    /// A count or a one-based position.
     private func parameter(_ index: Int, default value: Int) -> Int {
         let list = parameters
         guard index < list.count, list[index] != 0 else { return value }
-        return min(list[index], ScreenBuffer.maxSide)
+        return list[index]
     }
 
     private mutating func dispatchCSI(final: UInt8) {
@@ -251,11 +297,15 @@ public struct TerminalEmulator: Sendable {
         case 0x4b: // K — EL
             eraseInLine(parameters.first ?? 0)
         case 0x4c: // L — IL
+            guard cursorIsInScrollRegion else { break }
             screen.scrollDown(top: screen.cursorRow, bottom: scrollBottom,
                               count: parameter(0, default: 1), blank: blankCell)
+            screen.cursorColumn = 0
         case 0x4d: // M — DL
+            guard cursorIsInScrollRegion else { break }
             screen.scrollUp(top: screen.cursorRow, bottom: scrollBottom,
                             count: parameter(0, default: 1), blank: blankCell)
+            screen.cursorColumn = 0
         case 0x50: // P — DCH
             deleteCharacters(parameter(0, default: 1))
         case 0x53: // S — SU
@@ -360,32 +410,20 @@ public struct TerminalEmulator: Sendable {
     // MARK: - SGR
 
     private mutating func applySGR() {
-        // Re-parse with colons preserved so `38:2::r:g:b` is handled as well
-        // as `38;2;r;g;b`. Both forms appear in the wild.
-        let text = String(decoding: parameterBytes, as: UTF8.self)
-        var codes: [Int] = []
-        if text.isEmpty {
-            codes = [0]
-        } else {
-            for group in text.split(separator: ";", omittingEmptySubsequences: false) {
-                for part in group.split(separator: ":", omittingEmptySubsequences: false) {
-                    codes.append(Int(part) ?? 0)
-                }
-                if group.contains(":") { codes.append(-1) } // group terminator marker
-            }
-            codes.removeAll { $0 == -1 }
-            if codes.isEmpty { codes = [0] }
-        }
-
+        // `38:2::r:g:b` is one group and `38;2;r;g;b` is five. Both forms
+        // appear in the wild, and only the first may name a colour space.
+        let groups = Self.parameterGroups(parameterBytes)
         var index = 0
-        while index < codes.count {
-            let code = codes[index]
+        while index < groups.count {
+            let group = groups[index]
+            let code = group[0]
             switch code {
             case 0: attributes = CellAttributes()
             case 1: attributes.bold = true
             case 2: attributes.dim = true
             case 3: attributes.italic = true
-            case 4: attributes.underline = true
+            // `4:3` is a curly underline and `4:0` is none.
+            case 4: attributes.underline = group.count < 2 || group[1] != 0
             case 7: attributes.inverse = true
             case 9: attributes.strikethrough = true
             case 21, 22: attributes.bold = false; attributes.dim = false
@@ -399,23 +437,22 @@ public struct TerminalEmulator: Sendable {
             case 49: attributes.background = nil
             case 90...97: attributes.foreground = .indexed(UInt8(code - 90 + 8))
             case 100...107: attributes.background = .indexed(UInt8(code - 100 + 8))
-            case 38, 48:
-                let isForeground = code == 38
-                guard index + 1 < codes.count else { index = codes.count; break }
-                let kind = codes[index + 1]
-                if kind == 5, index + 2 < codes.count {
-                    let colour = TerminalColor.indexed(UInt8(clamping: codes[index + 2]))
-                    if isForeground { attributes.foreground = colour } else { attributes.background = colour }
-                    index += 2
-                } else if kind == 2, index + 4 < codes.count {
-                    let colour = TerminalColor.rgb(UInt8(clamping: codes[index + 2]),
-                                                   UInt8(clamping: codes[index + 3]),
-                                                   UInt8(clamping: codes[index + 4]))
-                    if isForeground { attributes.foreground = colour } else { attributes.background = colour }
-                    index += 4
+            case 38, 48, 58:
+                let colour: TerminalColor?
+                if group.count > 1 {
+                    colour = Self.extendedColour(Array(group.dropFirst()), colons: true)
                 } else {
-                    index = codes.count
+                    let rest = groups[(index + 1)...].prefix(4).map { $0[0] }
+                    switch rest.first {
+                    case 5: index += 2
+                    case 2: index += 4
+                    default: index = groups.count // the rest cannot be read
+                    }
+                    colour = Self.extendedColour(rest, colons: false)
                 }
+                // 58 colours the underline, which a frame leaves out.
+                if let colour, code == 38 { attributes.foreground = colour }
+                if let colour, code == 48 { attributes.background = colour }
             default:
                 break
             }
@@ -423,14 +460,29 @@ public struct TerminalEmulator: Sendable {
         }
     }
 
+    /// The colour named by what follows a 38, 48 or 58. ITU T.416 puts a
+    /// colour space, usually empty, before the red of the colon form; many
+    /// programs leave it out, which only the number of values reveals.
+    private static func extendedColour(_ values: [Int], colons: Bool) -> TerminalColor? {
+        if values.first == 5, values.count > 1 { return .indexed(UInt8(clamping: values[1])) }
+        guard values.first == 2, values.count > 3 else { return nil }
+        let rgb = values.dropFirst(colons && values.count > 4 ? 2 : 1).map { UInt8(clamping: $0) }
+        return .rgb(rgb[0], rgb[1], rgb[2])
+    }
+
     // MARK: - OSC
 
     private mutating func finishOSC() {
-        let payload = String(decoding: stringBuffer, as: UTF8.self)
+        guard stringBuffer.count <= Self.maxString else {
+            unsupportedSequences += 1
+            return
+        }
+        // Split the bytes: in a `String`, a title that starts with a combining
+        // mark joins the separator and hides it.
+        guard let separator = stringBuffer.firstIndex(of: UInt8(ascii: ";")) else { return }
+        let code = String(decoding: stringBuffer[..<separator], as: UTF8.self)
+        let value = String(decoding: stringBuffer[(separator + 1)...], as: UTF8.self)
         stringBuffer.removeAll(keepingCapacity: true)
-        guard let separator = payload.firstIndex(of: ";") else { return }
-        let code = String(payload[payload.startIndex..<separator])
-        let value = String(payload[payload.index(after: separator)...])
         if code == "0" || code == "1" || code == "2" {
             windowTitle = value
         }
@@ -438,20 +490,27 @@ public struct TerminalEmulator: Sendable {
 
     // MARK: - Primitives
 
+    /// Inserting and deleting lines does nothing outside the scroll region.
+    private var cursorIsInScrollRegion: Bool {
+        screen.cursorRow >= scrollTop && screen.cursorRow <= scrollBottom
+    }
+
     private func clampRow(_ row: Int) -> Int { min(max(0, row), screen.rows - 1) }
     private func clampColumn(_ column: Int) -> Int { min(max(0, column), screen.columns - 1) }
 
     private mutating func put(_ character: Character) {
+        let width = character.terminalWidth
+        if width == 0 {
+            // A combining mark belongs to the cell that was just written. That
+            // is the one under the cursor while a wrap is pending.
+            screen.append(character, row: screen.cursorRow,
+                          column: max(0, screen.cursorColumn - (pendingWrap ? 0 : 1)))
+            return
+        }
         if pendingWrap && autowrap {
             screen.cursorColumn = 0
             lineFeed()
             pendingWrap = false
-        }
-        let width = character.terminalWidth
-        if width == 0 {
-            // A combining mark belongs to the cell that was just written.
-            screen.append(character, row: screen.cursorRow, column: max(0, screen.cursorColumn - 1))
-            return
         }
         if screen.cursorColumn + width > screen.columns {
             if autowrap {

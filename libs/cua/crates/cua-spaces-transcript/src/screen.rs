@@ -116,12 +116,15 @@ impl ScreenBuffer {
     }
 
     /// Adds a combining mark to a cell in place. Copying the cell instead
-    /// makes a run of marks quadratic.
+    /// makes a run of marks quadratic. The second half of a wide character
+    /// holds no text, so a mark on it belongs to the first half.
     pub(crate) fn append(&mut self, row: usize, column: usize, mark: &str) {
         if row < self.rows && column < self.columns {
-            self.cells[row * self.columns + column]
-                .character
-                .push_str(mark);
+            let mut index = row * self.columns + column;
+            if column > 0 && self.cells[index].is_wide_continuation {
+                index -= 1;
+            }
+            self.cells[index].character.push_str(mark);
         }
     }
 
@@ -186,7 +189,7 @@ impl ScreenBuffer {
         count: usize,
         blank: &ScreenCell,
     ) {
-        if count == 0 || top >= bottom {
+        if count == 0 || top > bottom {
             return;
         }
         let n = count.min(bottom - top + 1);
@@ -203,7 +206,7 @@ impl ScreenBuffer {
         count: usize,
         blank: &ScreenCell,
     ) {
-        if count == 0 || top >= bottom {
+        if count == 0 || top > bottom {
             return;
         }
         let n = count.min(bottom - top + 1);

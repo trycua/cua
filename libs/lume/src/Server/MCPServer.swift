@@ -846,6 +846,14 @@ final class LumeMCPServer {
         try controller.updateSettings(
             name: name, diskSize: diskSize, storage: storage, noBackup: noBackup,
             keepBackup: keepBackup, dryRun: dryRun)
+        if dryRun {
+            return CallTool.Result(
+                content: [
+                    .text(
+                        "Dry run: VM '\(name)' disk can be resized to \(diskSizeString). "
+                            + "Nothing was changed.")
+                ])
+        }
         return CallTool.Result(
             content: [.text("VM '\(name)' disk resized to \(diskSizeString) successfully.")])
     }

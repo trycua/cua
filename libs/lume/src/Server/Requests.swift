@@ -238,6 +238,10 @@ struct StopVMRequest: Codable {
     var timeout: Double? = nil
 }
 
+struct SuspendVMRequest: Codable {
+    var storage: String? = nil
+}
+
 struct RenameVMRequest: Codable {
     let newName: String
     let storage: String?

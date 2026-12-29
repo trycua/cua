@@ -374,7 +374,11 @@ extension Server {
             return HTTPResponse(
                 statusCode: .ok,
                 headers: ["Content-Type": "application/json"],
-                body: try JSONEncoder().encode(["message": "VM settings updated successfully"])
+                body: try JSONEncoder().encode([
+                    "message": request.dryRun == true
+                        ? "Dry run: the disk can be resized; nothing was changed"
+                        : "VM settings updated successfully"
+                ])
             )
         } catch {
             return HTTPResponse(
@@ -407,9 +411,9 @@ extension Server {
     }
 
     /// Saves a running VM's state and stops it; its next run resumes it.
-    func handleSuspendVM(name: String) async throws -> HTTPResponse {
+    func handleSuspendVM(name: String, storage: String? = nil) async throws -> HTTPResponse {
         do {
-            try await LumeController().suspendVM(name: name)
+            try await LumeController().suspendVM(name: name, storage: storage)
             return HTTPResponse(
                 statusCode: .ok,
                 headers: ["Content-Type": "application/json"],

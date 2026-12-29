@@ -53,9 +53,9 @@ class VM {
     private var scopedSharedDirectoryURLs: [URL] = []
     private var clipboardTransferInProgress = false
     private var sessionCleanedUp = true
-    /// The framework VM is being started or restored: a stop (or suspend)
-    /// that arrives meanwhile waits for it, since stopping a VM mid-restore
-    /// fails and would leave it running untracked once the restore ends.
+    /// The run is being set up and its framework VM started or restored: a stop
+    /// (or suspend) that arrives meanwhile waits for it. Stopping a VM that did
+    /// not start yet would end the session of a guest that then boots untracked.
     private var starting = false
     /// Policy of the session currently owned by this object. Cleanup needs it
     /// because a VNC-disabled session's marker is not owned by `vncService`.
@@ -304,6 +304,8 @@ class VM {
         ownsRun = true
         activeRunGuard = resizeGuard
         sessionCleanedUp = false
+        starting = true
+        defer { starting = false }
         runDidAcquireLock?()
         activeVNCPolicy = vncPolicy
         activeNoVNCSession = nil
@@ -404,8 +406,6 @@ class VM {
             // framework VM unusable and the VM boots on a fresh one.
             let resumedFromState = !recoveryMode && vmDirContext.dir.hasSavedState()
             if resumedFromState {
-                starting = true
-                defer { starting = false }
                 service = try await restoreOrBoot(service: service, config: config)
             }
 
@@ -471,10 +471,9 @@ class VM {
                 vmDirContext.dir.discardSavedState()
                 Logger.info(
                     "Starting VM via virtualization service", metadata: ["name": vmDirContext.name])
-                starting = true
-                defer { starting = false }
                 try await service.start()
             }
+            starting = false
             Logger.info("VM started successfully", metadata: ["name": vmDirContext.name])
             if activeSocketDevice && !forwards.isEmpty {
                 startVsockForwards(forwards, service: service)
@@ -1270,7 +1269,10 @@ class VM {
                 vmDirContext.config.setDiskSize(newSize)  // keep in-memory config fresh
             }
         } else {
-            if options.dryRun { return }
+            if options.dryRun {
+                try vmDirContext.dir.requireDiskGrowth(to: newSize)
+                return
+            }
             try setDiskSize(newSize)
         }
     }

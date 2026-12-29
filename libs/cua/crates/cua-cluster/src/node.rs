@@ -831,15 +831,13 @@ impl NodeJobs {
     fn shortfall(&self, specs: &[JobSpec]) -> (u32, u64) {
         let ext = self.external();
         let g = self.inner.lock().expect("jobs");
-        let want_cpu: u64 = specs
-            .iter()
-            .filter(|s| s.invalid().is_none())
-            .map(|s| u64::from(s.millicpus))
-            .sum();
-        let want_mem: u64 = specs
-            .iter()
-            .filter(|s| s.invalid().is_none())
-            .fold(0, |sum, s| sum.saturating_add(s.memory_mb));
+        let (mut want_cpu, mut want_mem, mut asked_mem) = (0u64, 0u64, 0u64);
+        for s in specs.iter().filter(|s| s.invalid().is_none()) {
+            let held = Held::of(s, self.exec.kind_of(s));
+            want_cpu = want_cpu.saturating_add(held.millicpus);
+            want_mem = want_mem.saturating_add(held.memory_mb);
+            asked_mem = asked_mem.saturating_add(s.memory_mb);
+        }
         let cpu = (g.used_millicpus + u64::from(ext.millicpus) + want_cpu)
             .saturating_sub(u64::from(self.cfg.millicpus_total));
         let mut mem =
@@ -850,7 +848,7 @@ impl NodeJobs {
             let need = self
                 .cfg
                 .min_available_mb
-                .saturating_add(self.expected_mb(want_mem));
+                .saturating_add(self.expected_mb(asked_mem));
             mem = mem.max(need.saturating_sub(avail));
         }
         (cpu.min(u64::from(u32::MAX)) as u32, mem)
@@ -1052,7 +1050,6 @@ impl NodeJobs {
         self.output(&Self::owned_id(owner, job_id), from)
     }
 
-    /// Why `spec` does not fit now, if it does not.
     /// The memory a job of `memory_mb` reserved is expected to use: its
     /// share of the machine's physical memory when reservations are
     /// overcommitted, else all of it.
@@ -1088,7 +1085,9 @@ impl NodeJobs {
         spare.saturating_mul(1024) / per
     }
 
-    fn no_room(&self, g: &Inner, ext: &External, spec: &JobSpec) -> Option<String> {
+    /// Why a job of `spec`, which would hold `held`, does not fit now, if it
+    /// does not.
+    fn no_room(&self, g: &Inner, ext: &External, spec: &JobSpec, held: &Held) -> Option<String> {
         if g.draining {
             return Some("this host is draining".into());
         }
@@ -1120,17 +1119,17 @@ impl NodeJobs {
                 offers.runtimes.join(", ")
             ));
         }
-        let kind = self.exec.kind_of(spec);
+        let kind = &held.kind;
         // What the host picked for another account must be what it offers:
         // the owner's own Space is not a fallback.
-        if !spec.shared_with.is_empty() && !offers.kinds.contains(&kind) {
+        if !spec.shared_with.is_empty() && !offers.kinds.contains(kind) {
             return Some(format!(
                 "this host does not create {kind} Spaces (it offers {})",
                 offers.kinds.join(", ")
             ));
         }
-        if let Some((max, why)) = self.exec.kind_limit(&kind) {
-            let running = g.running_by_kind.get(&kind).copied().unwrap_or(0);
+        if let Some((max, why)) = self.exec.kind_limit(kind) {
+            let running = g.running_by_kind.get(kind).copied().unwrap_or(0);
             if running >= max {
                 return Some(why);
             }
@@ -1141,8 +1140,7 @@ impl NodeJobs {
                 self.cfg.jobs_max
             ));
         }
-        let (want_cpu, want_mem) = reservation(spec);
-        let cpu = g.used_millicpus + u64::from(ext.millicpus) + want_cpu;
+        let cpu = g.used_millicpus + u64::from(ext.millicpus) + held.millicpus;
         if cpu > u64::from(self.cfg.millicpus_total) {
             return Some(format!(
                 "not enough CPU free ({} of {} millicpus reserved)",
@@ -1150,7 +1148,7 @@ impl NodeJobs {
                 self.cfg.millicpus_total
             ));
         }
-        if spec.kind == "vm"
+        if held.kind == "vm"
             && let Some(v) = crate::sysinfo::vm_capacity()
         {
             // Measured: what the host's VMs use, snapshot memory shared by
@@ -1176,7 +1174,7 @@ impl NodeJobs {
                 ));
             }
         }
-        let mem = memory_with(g.used_memory_mb, ext, want_mem);
+        let mem = memory_with(g.used_memory_mb, ext, held.memory_mb);
         if mem > self.cfg.memory_total_mb {
             return Some(format!(
                 "not enough memory free ({} of {} MiB reserved)",
@@ -1244,10 +1242,9 @@ impl NodeJobs {
         }
         let ext = self.external();
         let mut acks: Vec<Option<Ack>> = vec![None; specs.len()];
-        // Accepted now: (index, previous live record, cancellation token).
+        // Accepted now: (index, previous live record, cancellation token,
+        // what it holds).
         let mut accepted = Vec::new();
-        // The kind each accepted job runs as here.
-        let mut kinds: Vec<String> = vec![String::new(); specs.len()];
         let mut to_write = Vec::new();
         {
             let mut g = self.inner.lock().expect("jobs");
@@ -1294,7 +1291,8 @@ impl NodeJobs {
                     }
                 }
                 let shared = !spec.shared_with.is_empty();
-                let why = self.no_room(&g, &ext, spec).or_else(|| {
+                let held = Held::of(spec, self.exec.kind_of(spec));
+                let why = self.no_room(&g, &ext, spec, &held).or_else(|| {
                     if !shared {
                         return None;
                     }
@@ -1307,7 +1305,6 @@ impl NodeJobs {
                     acks[i] = Some(Ack::Rejected(why));
                     continue;
                 }
-                kinds[i] = self.exec.kind_of(spec);
                 let rec = JobRecord {
                     job_id: spec.job_id.clone(),
                     attempt: spec.attempt,
@@ -1316,17 +1313,12 @@ impl NodeJobs {
                     accepted_at_ms: now_ms(),
                     millicpus: spec.millicpus,
                     memory_mb: spec.memory_mb,
-                    kind: kinds[i].clone(),
+                    kind: held.kind.clone(),
                     scheduler: scheduler.to_string(),
                     ..Default::default()
                 };
-                let (cpu, mem) = reservation(spec);
-                g.used_millicpus += cpu;
-                g.used_memory_mb += mem;
-                g.used_vram_mb = g
-                    .used_vram_mb
-                    .saturating_add(crate::model::vram_request_mb(&spec.accelerator));
-                if spec.kind == "vm"
+                held.take(&mut g);
+                if held.kind == "vm"
                     && let Some(v) = crate::sysinfo::vm_capacity()
                 {
                     let now = std::time::Instant::now();
@@ -1342,17 +1334,9 @@ impl NodeJobs {
                     let mb = self.expected_mb(spec.memory_mb);
                     g.warming.push_back((now, mb));
                 }
-                if shared {
-                    let one = SharedUse::of(spec);
-                    g.shared.jobs += one.jobs;
-                    g.shared.memory_mb = g.shared.memory_mb.saturating_add(one.memory_mb);
-                    g.shared.macos_vms += one.macos_vms;
-                    if let Some(r) = on_record.as_mut().filter(|_| prev.is_none()) {
-                        r.jobs += 1;
-                    }
+                if shared && let Some(r) = on_record.as_mut().filter(|_| prev.is_none()) {
+                    r.jobs += 1;
                 }
-                g.running += 1;
-                *g.running_by_kind.entry(kinds[i].clone()).or_default() += 1;
                 // Make the attempt cancelable as soon as it is visible as
                 // running. A cancel or a newer attempt can arrive while the
                 // ledger write below is still in flight.
@@ -1374,7 +1358,7 @@ impl NodeJobs {
                 g.jobs.insert(spec.job_id.clone(), rec.clone());
                 acks[i] = Some(Ack::Accepted(rec.clone()));
                 to_write.push(rec);
-                accepted.push((i, prev, token));
+                accepted.push((i, prev, token, held));
             }
         }
         if to_write.is_empty() {
@@ -1383,7 +1367,7 @@ impl NodeJobs {
         // From here the jobs are on record as running and hold their
         // capacity, so this part must reach its end even when the caller
         // stops waiting (an RPC whose client hung up drops its handler).
-        let commit = self.clone().commit(specs, kinds, accepted, acks, to_write);
+        let commit = self.clone().commit(specs, accepted, acks, to_write);
         match tokio::spawn(commit).await {
             Ok(acks) => acks,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
@@ -1397,29 +1381,28 @@ impl NodeJobs {
     async fn commit(
         self: Arc<Self>,
         specs: Vec<JobSpec>,
-        kinds: Vec<String>,
-        accepted: Vec<(usize, Option<JobRecord>, CancellationToken)>,
+        accepted: Vec<(usize, Option<JobRecord>, CancellationToken, Held)>,
         mut acks: Vec<Option<Ack>>,
         to_write: Vec<JobRecord>,
     ) -> Vec<pb::HostJobAck> {
         match self.writer.append(to_write, true).await {
             Ok(seqs) => {
-                for ((i, _, token), seq) in accepted.into_iter().zip(seqs) {
+                for ((i, _, token, held), seq) in accepted.into_iter().zip(seqs) {
                     let mut spec = specs[i].clone();
                     // The executor sees the kind it runs as here.
-                    spec.kind = kinds[i].clone();
+                    spec.kind = held.kind.clone();
                     if let Some(Ack::Accepted(rec)) = &mut acks[i] {
                         rec.seq = seq;
                     }
                     let me = self.clone();
-                    tokio::spawn(async move { me.execute(spec, token).await });
+                    tokio::spawn(async move { me.execute(spec, token, held).await });
                 }
             }
             Err(e) => {
                 let mut g = self.inner.lock().expect("jobs");
-                for (i, prev, _) in accepted.into_iter().rev() {
+                for (i, prev, _, held) in accepted.into_iter().rev() {
                     let spec = &specs[i];
-                    release(&mut g, spec, &kinds[i]);
+                    held.give_back(&mut g);
                     acks[i] = Some(Ack::Rejected(format!(
                         "this host could not record the job: {e}"
                     )));
@@ -1450,7 +1433,7 @@ impl NodeJobs {
         answer(&specs, acks)
     }
 
-    async fn execute(self: Arc<Self>, spec: JobSpec, token: CancellationToken) {
+    async fn execute(self: Arc<Self>, spec: JobSpec, token: CancellationToken, held: Held) {
         let space = space_name(&spec.job_id, spec.attempt);
         let started = Instant::now();
         let outcome = if token.is_cancelled() {
@@ -1478,7 +1461,7 @@ impl NodeJobs {
         let (result, t3) = tail(outcome.result, max);
         let record = {
             let mut g = self.inner.lock().expect("jobs");
-            release(&mut g, &spec, &spec.kind);
+            held.give_back(&mut g);
             if g.runs
                 .get(&spec.job_id)
                 .is_some_and(|r| r.attempt == spec.attempt)
@@ -1916,15 +1899,70 @@ impl OnRecord {
     }
 }
 
-/// What a job of `spec` reserves here, (millicpus, MiB): a `vm` Space's
-/// vCPUs share host CPUs by the VM runtime's overcommit, and its memory is
-/// measured ([`crate::sysinfo::vm_capacity`]) rather than reserved when a
-/// VM runtime reports. The same when accepted and when released.
-fn reservation(spec: &JobSpec) -> (u64, u64) {
-    if spec.kind == "vm" && crate::sysinfo::vm_overcommit().is_some() {
-        (u64::from(crate::sysinfo::vm_millicpus(spec.millicpus)), 0)
-    } else {
-        (u64::from(spec.millicpus), spec.memory_mb)
+/// What an accepted job holds of this host. Settled once, when the job is
+/// admitted, and given back as it was taken: what a job reserves depends on
+/// the kind the host picks for it and on whether a VM runtime reports, so
+/// working it out again at the end could free another amount.
+#[derive(Clone, Debug)]
+struct Held {
+    /// The kind the job runs as here.
+    kind: String,
+    millicpus: u64,
+    memory_mb: u64,
+    vram_mb: u64,
+    /// Its part of what other accounts use (none for the owner's own).
+    shared: SharedUse,
+}
+
+impl Held {
+    /// What a job of `spec` that runs as `kind` holds: a `vm` Space's vCPUs
+    /// share host CPUs by the VM runtime's overcommit, and its memory is
+    /// measured ([`crate::sysinfo::vm_capacity`]) rather than reserved when a
+    /// VM runtime reports.
+    fn of(spec: &JobSpec, kind: String) -> Self {
+        let (millicpus, memory_mb) = if kind == "vm" && crate::sysinfo::vm_overcommit().is_some() {
+            (crate::sysinfo::vm_millicpus(spec.millicpus), 0)
+        } else {
+            (spec.millicpus, spec.memory_mb)
+        };
+        Self {
+            kind,
+            millicpus: u64::from(millicpus),
+            memory_mb,
+            vram_mb: crate::model::vram_request_mb(&spec.accelerator),
+            shared: if spec.shared_with.is_empty() {
+                SharedUse::default()
+            } else {
+                SharedUse::of(spec)
+            },
+        }
+    }
+
+    fn take(&self, g: &mut Inner) {
+        g.used_millicpus = g.used_millicpus.saturating_add(self.millicpus);
+        g.used_memory_mb = g.used_memory_mb.saturating_add(self.memory_mb);
+        g.used_vram_mb = g.used_vram_mb.saturating_add(self.vram_mb);
+        g.shared.jobs += self.shared.jobs;
+        g.shared.memory_mb = g.shared.memory_mb.saturating_add(self.shared.memory_mb);
+        g.shared.macos_vms += self.shared.macos_vms;
+        g.running += 1;
+        *g.running_by_kind.entry(self.kind.clone()).or_default() += 1;
+    }
+
+    fn give_back(self, g: &mut Inner) {
+        g.used_millicpus = g.used_millicpus.saturating_sub(self.millicpus);
+        g.used_memory_mb = g.used_memory_mb.saturating_sub(self.memory_mb);
+        g.used_vram_mb = g.used_vram_mb.saturating_sub(self.vram_mb);
+        g.shared.jobs = g.shared.jobs.saturating_sub(self.shared.jobs);
+        g.shared.memory_mb = g.shared.memory_mb.saturating_sub(self.shared.memory_mb);
+        g.shared.macos_vms = g.shared.macos_vms.saturating_sub(self.shared.macos_vms);
+        g.running = g.running.saturating_sub(1);
+        if let Some(n) = g.running_by_kind.get_mut(&self.kind) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.running_by_kind.remove(&self.kind);
+            }
+        }
     }
 }
 
@@ -1952,28 +1990,6 @@ fn vm_warming_mb(g: &Inner) -> u64 {
         .filter(|(at, _)| at.elapsed() < WARMUP)
         .map(|(_, mb)| *mb)
         .sum()
-}
-
-fn release(g: &mut Inner, spec: &JobSpec, kind: &str) {
-    let (cpu, mem) = reservation(spec);
-    g.used_millicpus = g.used_millicpus.saturating_sub(cpu);
-    g.used_memory_mb = g.used_memory_mb.saturating_sub(mem);
-    g.used_vram_mb = g
-        .used_vram_mb
-        .saturating_sub(crate::model::vram_request_mb(&spec.accelerator));
-    if !spec.shared_with.is_empty() {
-        let one = SharedUse::of(spec);
-        g.shared.jobs = g.shared.jobs.saturating_sub(one.jobs);
-        g.shared.memory_mb = g.shared.memory_mb.saturating_sub(one.memory_mb);
-        g.shared.macos_vms = g.shared.macos_vms.saturating_sub(one.macos_vms);
-    }
-    g.running = g.running.saturating_sub(1);
-    if let Some(n) = g.running_by_kind.get_mut(kind) {
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            g.running_by_kind.remove(kind);
-        }
-    }
 }
 
 /// Why a command that exited with `code` failed: the code and the last

@@ -1880,8 +1880,9 @@ class QEMUBaremetalRuntime(Runtime):
                     logger.warning(f"Could not check QEMU VM {name}: {exc}")
                 else:
                     if not alive:
-                        status = "stopped"
-                        sandbox_state.update(name, status="stopped")
+                        status = sandbox_state.mark_stopped(s)
+                        if status is None:
+                            continue  # deleted meanwhile
             result.append(
                 {
                     "name": name,

@@ -215,7 +215,7 @@ async def test_list_checks_the_pidfile(monkeypatch, tmp_path):
     host = Host(tmp_path)
     host.launch("up", 100)
     monkeypatch.setattr(sandbox_state, "list_all", lambda: states)
-    monkeypatch.setattr(sandbox_state, "update", lambda *a, **k: None)
+    monkeypatch.setattr(sandbox_state, "mark_stopped", lambda seen: "stopped")
     monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_processes", lambda self: host)
     listed = {s["name"]: s["status"] for s in await QEMUBaremetalRuntime().list()}
     assert listed == {"up": "running", "down": "stopped", "a b": "running"}

@@ -1148,7 +1148,9 @@ class CuaMachine:
             # machine, one of your machines or the cloud. The forward closes
             # when its handle is dropped, so it is kept.
             fwd = await self._env.forward_tcp(port, bind)
-            self._forwards[port] = fwd
+            # Another caller may have opened one meanwhile. Its address is in use.
+            if self._forwards.setdefault(port, fwd) is not fwd:
+                await fwd.stop()
         return self._forwards[port].local_addr()
 
     # lifecycle

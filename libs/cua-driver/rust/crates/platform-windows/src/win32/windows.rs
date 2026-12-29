@@ -29,9 +29,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, GetClassNameW, GetGUIThreadInfo, GetWindow,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE, GW_OWNER,
+    EnumChildWindows, EnumWindows, FindWindowExW, GetAncestor, GetClassNameW, GetGUIThreadInfo,
+    GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+    GW_OWNER,
 };
 
 #[derive(Debug, Clone)]
@@ -979,6 +980,21 @@ fn is_explorer_cabinet_window(hwnd: HWND, expected_pid: Option<u32>, windows_dir
         super::apps::process_executable_path,
         |pid| window_owner_pid(raw_hwnd) == Some(pid) && window_class_name(hwnd) == class,
     )
+}
+
+/// Whether `hwnd` (or its root top-level window) is a File Explorer
+/// `CabinetWClass` window owned by `<WindowsDir>\explorer.exe`.
+pub(crate) fn is_explorer_window(hwnd: u64) -> bool {
+    let raw = HWND(hwnd as *mut _);
+    let root = unsafe { GetAncestor(raw, GA_ROOT) };
+    let root = if root.0.is_null() { raw } else { root };
+    if window_class_name(root) != crate::explorer_handoff::EXPLORER_WINDOW_CLASS {
+        return false;
+    }
+    let Some(windows_dir) = trusted_windows_directory() else {
+        return false;
+    };
+    is_explorer_cabinet_window(root, None, &windows_dir)
 }
 
 /// Snapshot visible, uncloaked top-level `CabinetWClass` handles owned by

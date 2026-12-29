@@ -70,10 +70,16 @@ struct TextField {
     done: bool,
     /// Preset `committed` verdict on a direct write.
     committed: Option<cua_driver_contract::ActionCommit>,
+    /// Texts the app puts back immediately during each write once focused.
+    reloads_on_write: Vec<&'static str>,
     /// Texts the app puts back, each over one value, once the field has the focus.
     reloads: Vec<&'static str>,
     /// Reads that still show the value before the app puts its text back.
     reload_after: usize,
+    /// The field belongs to a reload-prone window that opts into post-focus watching.
+    watch_reload: bool,
+    /// The control loses focus to a sibling when the app replaces its text.
+    blur_on_reload: bool,
     /// A write gives the field the focus by itself.
     grabs_focus: bool,
     focused: bool,
@@ -84,12 +90,18 @@ impl TextField {
     fn write(&mut self, text: &str) {
         self.text = text.to_owned();
         self.focused |= self.grabs_focus;
+        if self.focused && !self.reloads_on_write.is_empty() {
+            self.text = self.reloads_on_write.remove(0).to_owned();
+        }
     }
     fn read(&mut self) -> String {
         self.reads += 1;
         if self.focused && !self.reloads.is_empty() {
             if self.reload_after == 0 {
                 self.text = self.reloads.remove(0).to_owned();
+                if self.blur_on_reload {
+                    self.focused = false;
+                }
             } else {
                 self.reload_after -= 1;
             }
@@ -221,7 +233,7 @@ impl<const OS: char> Fake<OS> {
         let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
         let watched = {
             let field = self.0.acts.field.lock().unwrap();
-            !field.done && !field.focused
+            field.watch_reload && !field.done && !field.focused
         };
         let written = self.control_set_value(&mut act).await?;
         let (act, sent) = act
@@ -245,11 +257,23 @@ impl<const OS: char> Fake<OS> {
         let (read, watch) = (Self::control_read_value, Self::watch_value);
         let mut sent =
             act::focus_after_write(self, front, sent, replaced, move |os, guard, sent| {
-                os.control_focus(&Held::Front(guard), &aimed)?;
+                if sent.record.effect == ActionEffect::SuspectedNoop {
+                    if !os.0.acts.field.lock().unwrap().focused {
+                        return Ok(());
+                    }
+                } else {
+                    os.control_focus(&Held::Front(guard), &aimed)?;
+                }
                 if watched {
                     aimed.keep(os, sent, read, watch, || {
                         if let Some(detail) = os.0.acts.rewrite_refused {
                             return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
+                        }
+                        if !os.0.acts.field.lock().unwrap().focused {
+                            return Err(Refusal::new(
+                                RefusalCode::ForegroundUnavailable,
+                                "the control lost the keyboard focus",
+                            ));
                         }
                         os.write_value(&aimed.input.action)
                     });
@@ -886,9 +910,10 @@ async fn a_direct_foreground_write_focuses_the_control_when_requested() {
     }
 }
 
-/// Set "C:\\new" in front, in a field with these traits. Returns the outcome,
-/// the steps after the first write and what the field holds in the end.
-async fn set_in_front(field: TextField) -> (DeliveryOutcome, Vec<String>, String) {
+/// Set "C:\\new" in front, in a reload-prone field with these traits. Returns
+/// the outcome, the steps after the first write and what the field holds in the end.
+async fn set_in_front(mut field: TextField) -> (DeliveryOutcome, Vec<String>, String) {
+    field.watch_reload = true;
     let desk = os(Acts {
         a11y: true,
         focus_written: true,
@@ -907,11 +932,31 @@ const REWRITTEN: &str = "The app replaced the value on focus, so it was written 
 
 #[tokio::test]
 async fn a_value_the_focus_replaced_is_written_once_more() {
-    for (label, reload_after, grabs_focus) in [
-        ("at once", 1, false),
-        ("some frames later", 2, false),
-        ("before the write is confirmed", 0, true),
-        ("after a write that took the focus", 1, true),
+    for (label, reload_after, grabs_focus, expected_steps) in [
+        (
+            "at once",
+            1,
+            false,
+            &["take window", "focus", "a11y", "give back", "look"][..],
+        ),
+        (
+            "some frames later",
+            2,
+            false,
+            &["take window", "focus", "a11y", "give back", "look"][..],
+        ),
+        (
+            "before the write is confirmed",
+            0,
+            true,
+            &["take window", "a11y", "give back", "look"][..],
+        ),
+        (
+            "after a write that took the focus",
+            2,
+            true,
+            &["take window", "focus", "a11y", "give back", "look"][..],
+        ),
     ] {
         let (sent, steps, held) = set_in_front(TextField {
             reloads: vec!["C:\\old"],
@@ -921,11 +966,7 @@ async fn a_value_the_focus_replaced_is_written_once_more() {
         })
         .await;
         assert_eq!(held, "C:\\new", "{label}");
-        assert_eq!(
-            steps,
-            ["take window", "focus", "a11y", "give back", "look"],
-            "{label}"
-        );
+        assert_eq!(steps, expected_steps, "{label}");
         assert_eq!(sent.record.effect, ActionEffect::Confirmed, "{label}");
         assert_eq!(sent.notes, [REWRITTEN, "A window opened."], "{label}");
     }
@@ -957,6 +998,7 @@ async fn a_failed_second_write_leaves_nothing_confirmed() {
         focus_written: true,
         rewrite_refused: Some("the target lost the front"),
         field: Mutex::new(TextField {
+            watch_reload: true,
             reloads: vec!["C:\\old"],
             reload_after: 1,
             ..TextField::default()
@@ -975,13 +1017,81 @@ async fn a_failed_second_write_leaves_nothing_confirmed() {
 }
 
 #[tokio::test]
+async fn a_control_that_lost_focus_to_a_sibling_is_not_overwritten() {
+    let (sent, steps, held) = set_in_front(TextField {
+        reloads: vec!["C:\\user"],
+        reload_after: 1,
+        blur_on_reload: true,
+        ..TextField::default()
+    })
+    .await;
+    assert_eq!(held, "C:\\user");
+    assert_eq!(steps, ["take window", "focus", "give back", "look"]);
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert!(sent.record.evidence.is_empty());
+    assert_eq!(sent.notes[0], notes::reads_back("C:\\user"));
+}
+
+#[tokio::test]
+async fn a_numeric_text_replacement_within_float_tolerance_is_never_confirmed() {
+    for (label, field) in [
+        (
+            "delayed after focus",
+            TextField {
+                watch_reload: true,
+                reloads: vec!["12345679", "12345679"],
+                reload_after: 1,
+                ..TextField::default()
+            },
+        ),
+        (
+            "synchronous during rewrite",
+            TextField {
+                watch_reload: true,
+                reloads_on_write: vec!["87654321", "12345679"],
+                grabs_focus: true,
+                ..TextField::default()
+            },
+        ),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            field: Mutex::new(field),
+            ..Acts::default()
+        });
+        let sent = desk
+            .set_value(input("12345678".to_owned(), FRONT))
+            .await
+            .unwrap();
+        assert_eq!(
+            desk.0.acts.field.lock().unwrap().text,
+            "12345679",
+            "{label}"
+        );
+        assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop, "{label}");
+        assert!(sent.record.evidence.is_empty(), "{label}");
+        assert!(
+            sent.notes.contains(&notes::reads_back("12345679").into()),
+            "{label}: {:?}",
+            sent.notes
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_excluded_control_is_neither_watched_nor_written_again() {
-    // Native code judged the write, or the field had the focus before it.
-    for (label, done, focused, reads) in [("native", true, false, 0), ("focused", false, true, 2)] {
+    // Ordinary non-reload-prone control, native-judged write, or already focused.
+    for (label, watch_reload, done, focused, reads) in [
+        ("ordinary", false, false, false, 2),
+        ("native", true, true, false, 0),
+        ("focused", true, false, true, 2),
+    ] {
         let desk = os(Acts {
             a11y: true,
             focus_written: true,
             field: Mutex::new(TextField {
+                watch_reload,
                 done,
                 focused,
                 reloads: vec!["C:\\old"],
@@ -1013,6 +1123,7 @@ async fn a_refused_foreground_still_takes_back_a_value_that_is_gone() {
             focus_written: true,
             front_refused: Some("Windows kept another window in front"),
             field: Mutex::new(TextField {
+                watch_reload: true,
                 grabs_focus: true,
                 reloads,
                 reload_after: 2,

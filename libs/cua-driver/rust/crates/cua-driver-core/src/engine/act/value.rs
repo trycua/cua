@@ -8,7 +8,9 @@ use super::{held, Aimed, Committed, Sent, Written};
 use crate::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
     os::{notes, wait_for_effect, DeliveryOutcome, Effect, Os, Refusal, RefusalCode, Signal},
-    typed_text::{probe_and_burst, values_agree, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT},
+    typed_text::{
+        normalize_newlines, probe_and_burst, values_agree, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT,
+    },
 };
 use cua_driver_contract::ActionCommit;
 use std::{cell::RefCell, time::Duration};
@@ -67,8 +69,14 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
             return;
         };
         let value = &self.input.action;
-        shows(&|| read(os, self), watch(os, self), value, WRITE_SETTLE);
-        *sent = judged(again, value, read(os, self))
+        shows_with(
+            &|| read(os, self),
+            watch(os, self),
+            value,
+            WRITE_SETTLE,
+            exact_text,
+        );
+        *sent = judged_with(again, value, read(os, self), exact_text)
             .note("The app replaced the value on focus, so it was written again.");
         if sent.record.effect == ActionEffect::Confirmed {
             self.lost(os, sent, read, watch, WRITE_SETTLE);
@@ -88,7 +96,7 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         let other = wait_for_effect(
             watch(os, self),
             |_| Ok::<_, Refusal>(()),
-            |_| read(os, self).filter(|now| !values_agree(&self.input.action, now)),
+            |_| read(os, self).filter(|now| !exact_text(&self.input.action, now)),
             cap,
         );
         let Ok(Some(shown)) = other else {
@@ -153,10 +161,24 @@ fn focus_unconfirmed(mut sent: DeliveryOutcome, refusal: Refusal) -> DeliveryOut
     sent.note(note)
 }
 
+/// Exact text equality after newline normalization, without numeric tolerance.
+fn exact_text(wanted: &str, observed: &str) -> bool {
+    normalize_newlines(wanted) == normalize_newlines(observed)
+}
+
 /// What the control shows after the write settles it.
 fn judged(sent: DeliveryOutcome, wanted: &str, shown: Option<String>) -> DeliveryOutcome {
+    judged_with(sent, wanted, shown, values_agree)
+}
+
+fn judged_with(
+    sent: DeliveryOutcome,
+    wanted: &str,
+    shown: Option<String>,
+    matches: impl FnOnce(&str, &str) -> bool,
+) -> DeliveryOutcome {
     match shown {
-        Some(shown) if values_agree(wanted, &shown) => {
+        Some(shown) if matches(wanted, &shown) => {
             sent.verified(EvidenceKind::AccessibilityReadback, "it shows the value")
         }
         Some(shown) => sent
@@ -202,10 +224,20 @@ fn shows(
     text: &str,
     cap: Duration,
 ) -> bool {
+    shows_with(read, wait, text, cap, values_agree)
+}
+
+fn shows_with(
+    read: &dyn Fn() -> Option<String>,
+    wait: impl FnMut(Duration),
+    text: &str,
+    cap: Duration,
+    matches: impl Fn(&str, &str) -> bool,
+) -> bool {
     let seen = wait_for_effect(
         wait,
         |_| Ok::<_, Refusal>(()),
-        |_| read().filter(|v| values_agree(text, v)),
+        |_| read().filter(|v| matches(text, v)),
         cap,
     );
     matches!(seen, Ok(Some(_)))

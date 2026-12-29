@@ -38,6 +38,19 @@ pub(crate) fn decide_post_write_focus<E>(
     focus()
 }
 
+/// Whether a foreground UIA `ValuePattern` write should watch for an app
+/// reload after focus. Restricted to reload-prone windows (File Explorer's
+/// `CabinetWClass`) that are not Chromium and do not already hold focus, so
+/// ordinary controls pay neither the focus query nor the settle wait.
+pub(crate) fn should_watch_value_reload(
+    foreground: bool,
+    is_chromium: bool,
+    is_reload_prone_window: impl FnOnce() -> bool,
+    has_focus: impl FnOnce() -> Option<bool>,
+) -> bool {
+    foreground && !is_chromium && is_reload_prone_window() && has_focus() != Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +108,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reload_watch_is_restricted_to_unfocused_foreground_reload_prone_controls() {
+        assert!(!should_watch_value_reload(
+            false,
+            false,
+            || panic!("background write must not probe window class"),
+            || panic!("background write must not probe focus"),
+        ));
+        assert!(!should_watch_value_reload(
+            true,
+            true,
+            || panic!("Chromium write must not probe window class"),
+            || panic!("Chromium write must not probe focus"),
+        ));
+        assert!(!should_watch_value_reload(
+            true,
+            false,
+            || false,
+            || panic!("ordinary window must not probe focus"),
+        ));
+        assert!(!should_watch_value_reload(
+            true,
+            false,
+            || true,
+            || Some(true),
+        ));
+        assert!(should_watch_value_reload(
+            true,
+            false,
+            || true,
+            || Some(false),
+        ));
+        assert!(should_watch_value_reload(true, false, || true, || None));
     }
 }

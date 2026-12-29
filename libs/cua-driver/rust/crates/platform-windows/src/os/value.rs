@@ -6,7 +6,7 @@
 
 use super::{blocking, posted, target::Target, Native};
 use crate::{
-    focus::{Front, Fronted, Purpose},
+    focus::{foreground_refused, Front, Fronted, Purpose},
     input::{delivery, keyboard, NoActivateGuard},
     uia::{
         snapshot::RetainedElement,
@@ -61,13 +61,28 @@ impl Native {
         let aimed = act.clone();
         let sent = act::focus_after_write(self, front, sent, replaced, move |os, guard, sent| {
             let target = &aimed.aim.target;
-            target.focus_without_click(guard)?;
+            if sent.record.effect == ActionEffect::SuspectedNoop {
+                // The write already took focus and the app replaced the value before
+                // confirm finished. Do not reclaim focus if it moved elsewhere since.
+                if !Self::has_focus(target) {
+                    return Ok(());
+                }
+            } else {
+                target.focus_without_click(guard)?;
+            }
             if aimed.aim.watched {
                 let (read, watch) = (Self::control_read_value, Self::watch_value);
                 aimed.keep(os, sent, read, watch, || {
-                    // The user may have left meanwhile, and a XAML text
-                    // box takes the front with a write.
+                    // The user or app may have moved focus to another window or a
+                    // sibling control meanwhile, and a XAML text box takes focus
+                    // back with a write.
                     guard.confirm(guard.hwnd, true)?;
+                    if !Self::has_focus(target) {
+                        return Err(foreground_refused(
+                            guard.hwnd,
+                            "the control lost the keyboard focus",
+                        ));
+                    }
                     Ok(write(target, &aimed.input.action, true, None, &mut false)?.0)
                 });
             }
@@ -89,17 +104,19 @@ impl Native {
         Ok(reread.await.unwrap_or(sent))
     }
 
+    fn has_focus(target: &Target) -> bool {
+        let focused = |e: &RetainedElement| e.element_has_keyboard_focus() == Some(true);
+        target.element().is_some_and(focused)
+    }
+
     /// Whether the write itself gave the control the focus, in a window that is
     /// in front: a XAML text box does. Only then can a value that did not stick
     /// be written again without taking the front for it.
     async fn took_focus(act: &Act) -> bool {
         let target = act.aim.target.clone();
-        blocking(move || {
-            let focused = |e: &RetainedElement| e.element_has_keyboard_focus() == Some(true);
-            target_is_foreground(target.hwnd) && target.element().is_some_and(focused)
-        })
-        .await
-        .unwrap_or(false)
+        blocking(move || target_is_foreground(target.hwnd) && Self::has_focus(&target))
+            .await
+            .unwrap_or(false)
     }
 
     fn retype(&self, front: &Fronted, act: &Act) -> Sent {
@@ -268,14 +285,20 @@ fn write(
     let sent = |mode| DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode);
     let in_front = foreground && target_is_foreground(target.hwnd);
     let shield = crate::value_focus::should_shield_value_write(foreground, in_front);
-    // Read ahead of the write, which can move the focus itself.
-    let unfocused = foreground && element.element_has_keyboard_focus() != Some(true);
+    let is_chromium =
+        element.in_web_content || crate::input::is_chromium_target_window(target.hwnd);
+    // Read ahead of the write, which can move the focus itself. Only
+    // reload-prone windows (File Explorer) pay the post-focus settle watch.
+    let unfocused = crate::value_focus::should_watch_value_reload(
+        foreground,
+        is_chromium,
+        || crate::win32::is_explorer_window(target.hwnd),
+        || element.element_has_keyboard_focus(),
+    );
     let written = match text::set(element, target.hwnd, value, shield) {
         // Chromium echoes the write whether or not the page took it, so a
         // read-back proves nothing there.
-        Ok(ValueSet::ValuePattern)
-            if element.in_web_content || crate::input::is_chromium_target_window(target.hwnd) =>
-        {
+        Ok(ValueSet::ValuePattern) if is_chromium => {
             Written::Done(sent(mode).by("UIA ValuePattern"))
         }
         Ok(ValueSet::ValuePattern) => {

@@ -270,8 +270,8 @@ def compare_kicad_netlists(
     )
 
     if not ref["components"] and not ref["nets"]:
-        # Reference is empty/invalid: treat as no reference
-        return 0.0 if (cand["components"] or cand["nets"]) else 1.0
+        # Reference is empty/invalid: nothing can match it
+        return 0.0
 
     scores: list[float] = []
     checks: dict[str, bool] = {}

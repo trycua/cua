@@ -212,6 +212,21 @@ def test_forward_softmaxes_only_the_option_letter_logits():
     assert results[1].action == "click"
 
 
+def test_forward_refuses_a_screenshot_on_a_text_model():
+    model = FourBModel(modality="text")
+    model._tokenizer = _FakeTokenizer({"A": 10})
+    model._model = _FakeModel(favored_index=10, num_positions=5, vocab_size=32)
+
+    with pytest.raises(ValueError, match="loaded for text"):
+        model.forward(
+            [_option("submit")],
+            app="TestApp",
+            task_family="forms",
+            screenshot="shot.png",
+            modality="multimodal",
+        )
+
+
 def test_resolve_adapter_path_picks_modality_subdir_when_present(tmp_path):
     root = tmp_path / "cua-s1-4b-0.1"
     (root / "text").mkdir(parents=True)

@@ -36,8 +36,13 @@ $zip = Join-Path $env:TEMP 'cua-spacesd.zip'
 $installed = $false
 for ($i = 1; $i -le 5; $i++) {
   try {
-    Invoke-WebRequest -Uri $Url -OutFile $zip -UseBasicParsing
-    Expand-Archive -Path $zip -DestinationPath $InstallDir -Force
+    # The published <asset>.sha256 must match before anything is unpacked.
+    Invoke-WebRequest -Uri "$Url.sha256" -OutFile "$zip.sha256" -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+    $sha256 = ((Get-Content -Raw -LiteralPath "$zip.sha256" -ErrorAction Stop).Trim() -split '\s+')[0]
+    if (-not (Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $Url -sha256 $sha256 -outfile $zip)) {
+      throw "no verified copy of $Url"
+    }
+    Expand-Archive -Path $zip -DestinationPath $InstallDir -Force -ErrorAction Stop
     $installed = $true
     break
   } catch {

@@ -21,6 +21,15 @@ adb start-server
 # This handles emulator startup, VNC, noVNC, etc.
 info "Starting \"${EMULATOR_DEVICE}\" emulator..."
 /home/androidusr/docker-android/mixins/scripts/run.sh &
+EMULATOR_PID=$!
+
+cleanup () {
+    info "Received signal, shutting down gracefully..."
+    kill -TERM "$EMULATOR_PID" 2>/dev/null || true
+    wait "$EMULATOR_PID" || true
+    exit 0
+}
+trap cleanup SIGTERM SIGINT SIGHUP SIGQUIT
 
 # Wait for ADB device to appear and boot to complete
 info "Waiting for emulator to be ready..."
@@ -84,4 +93,4 @@ fi
 # clients drive the emulator over ADB. Keep the container alive with the
 # emulator's own supervisor.
 info "Emulator ready; control it over ADB."
-wait
+wait "$EMULATOR_PID"

@@ -10,7 +10,7 @@
 # Setup writes /etc/cua/env-token (from /opt/oem/env-token when provided,
 # otherwise a random one) so the driver never listens unauthenticated.
 
-set -e
+set -euo pipefail
 
 USER_NAME="docker"
 USER_HOME="/home/$USER_NAME"
@@ -36,9 +36,30 @@ case "$(uname -m)" in
 esac
 URL="https://github.com/trycua/cua/releases/download/cua-spacesd-v${VERSION}/cua-spacesd-${ARCH}-unknown-linux-gnu.tar.gz"
 
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+fetch() { # url file
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+        --connect-timeout 10 --max-time 600 "$1" -o "$2"
+}
+
+# The published <asset>.sha256 must match before anything is unpacked as root.
+download_spacesd() {
+    local expected actual
+    fetch "$URL" "$WORK/spacesd.tar.gz" || return 1
+    fetch "$URL.sha256" "$WORK/spacesd.sha256" || return 1
+    expected="$(awk '{print $1; exit}' "$WORK/spacesd.sha256")"
+    actual="$(sha256sum "$WORK/spacesd.tar.gz" | awk '{print $1}')"
+    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+        log "Checksum mismatch for $URL (expected ${expected:-none}, got $actual)"
+        return 1
+    fi
+}
+
 INSTALLED=false
 for i in 1 2 3 4 5; do
-    if curl -fsSL --connect-timeout 10 "$URL" | sudo tar -xz -C /usr/local/bin cua-spacesd; then
+    if download_spacesd; then
         INSTALLED=true
         break
     fi
@@ -49,6 +70,7 @@ if [ "$INSTALLED" = false ]; then
     log "Failed to download $URL"
     exit 1
 fi
+sudo tar -xzf "$WORK/spacesd.tar.gz" -C /usr/local/bin cua-spacesd
 sudo chmod 0755 /usr/local/bin/cua-spacesd
 sudo ln -sfn cua-spacesd /usr/local/bin/cua-guestd  # older names, one release
 sudo ln -sfn cua-spacesd /usr/local/bin/cua-env-driver
@@ -59,9 +81,9 @@ sudo install -d -m 0755 /etc/cua
 if [ -s "$SCRIPT_DIR/env-token" ]; then
     sudo install -m 0640 -o root -g "$USER_NAME" "$SCRIPT_DIR/env-token" /etc/cua/env-token
 elif [ ! -s /etc/cua/env-token ]; then
-    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo tee /etc/cua/env-token >/dev/null
-    sudo chown root:"$USER_NAME" /etc/cua/env-token
-    sudo chmod 0640 /etc/cua/env-token
+    # $WORK is private to this user, so the token is never readable by others.
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$WORK/env-token"
+    sudo install -m 0640 -o root -g "$USER_NAME" "$WORK/env-token" /etc/cua/env-token
 fi
 log "Token stored at /etc/cua/env-token"
 

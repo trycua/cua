@@ -247,6 +247,26 @@ def test_setup_oracle_and_evaluate(fixture_root, guest):
     assert any("sudo -S mkdir" in c and "password" in c for c in guest.commands)  # {CLIENT_PASSWORD}
 
 
+def test_runs_of_one_task_do_not_share_cached_files(fixture_root, guest):
+    mod = _load_main()
+    adapter = mod.ADAPTER
+    task = adapter.tasks("train")[0]
+    first, second = (Endpoints(_session(guest), adapter.server) for _ in range(2))
+
+    async def run():
+        dirs = [Path((await adapter._env(task, ep)).cache_dir) for ep in (first, second, first)]
+        assert dirs[0] != dirs[1]
+        assert dirs[2] == dirs[0]  # evaluate finds what setup cached
+        private = [Path(ep.scratch_dir()) for ep in (first, second)]
+        assert all(d.is_relative_to(p) for d, p in zip(dirs, private))
+        assert all(p.stat().st_mode & 0o077 == 0 for p in private)
+        await first.aclose()
+        assert [p.exists() for p in private] == [False, True]
+        await second.aclose()
+
+    asyncio.run(run())
+
+
 def test_infeasible_and_no_oracle(fixture_root, guest):
     mod = _load_main()
     adapter = mod.ADAPTER

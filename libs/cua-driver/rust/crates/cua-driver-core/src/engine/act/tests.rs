@@ -45,6 +45,8 @@ pub(crate) struct Acts {
     focus_written: bool,
     /// `control_focus` returns this refusal detail.
     focus_refused: Option<&'static str>,
+    /// The second write of a value that the app replaced is refused.
+    rewrite_refused: Option<&'static str>,
     /// `Foreground::after` verifies it runs on the blocking `in_turn` thread
     /// where `block_on` is legal, never on the caller's tokio worker thread.
     after_blocks_on_runtime: bool,
@@ -68,6 +70,32 @@ struct TextField {
     done: bool,
     /// Preset `committed` verdict on a direct write.
     committed: Option<cua_driver_contract::ActionCommit>,
+    /// Texts the app puts back, each over one value, once the field has the focus.
+    reloads: Vec<&'static str>,
+    /// Reads that still show the value before the app puts its text back.
+    reload_after: usize,
+    /// A write gives the field the focus by itself.
+    grabs_focus: bool,
+    focused: bool,
+    reads: usize,
+}
+
+impl TextField {
+    fn write(&mut self, text: &str) {
+        self.text = text.to_owned();
+        self.focused |= self.grabs_focus;
+    }
+    fn read(&mut self) -> String {
+        self.reads += 1;
+        if self.focused && !self.reloads.is_empty() {
+            if self.reload_after == 0 {
+                self.text = self.reloads.remove(0).to_owned();
+            } else {
+                self.reload_after -= 1;
+            }
+        }
+        self.text.clone()
+    }
 }
 
 pub(crate) struct Guard {
@@ -191,6 +219,10 @@ impl<const OS: char> Fake<OS> {
     }
     pub(crate) async fn send_value(&self, input: Input<Self, String>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        let watched = {
+            let field = self.0.acts.field.lock().unwrap();
+            !field.done && !field.focused
+        };
         let written = self.control_set_value(&mut act).await?;
         let (act, sent) = act
             .confirm(self, written, Self::control_read_value, Self::watch_value)
@@ -206,10 +238,30 @@ impl<const OS: char> Fake<OS> {
             .focus_written(&act)
             .then(|| act.front(self, Self::front))
             .flatten();
-        Ok(act::focus_after_write(self, front, sent, move |os, guard| {
-            os.control_focus(&Held::Front(guard), &act)
-        })
-        .await)
+        let noop = sent.record.effect == ActionEffect::SuspectedNoop;
+        let replaced = noop && watched && self.0.acts.field.lock().unwrap().focused;
+        let act = Arc::new(act);
+        let aimed = act.clone();
+        let (read, watch) = (Self::control_read_value, Self::watch_value);
+        let mut sent =
+            act::focus_after_write(self, front, sent, replaced, move |os, guard, sent| {
+                os.control_focus(&Held::Front(guard), &aimed)?;
+                if watched {
+                    aimed.keep(os, sent, read, watch, || {
+                        if let Some(detail) = os.0.acts.rewrite_refused {
+                            return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
+                        }
+                        os.write_value(&aimed.input.action)
+                    });
+                }
+                Ok(())
+            })
+            .await;
+        let unwatched = sent.record.committed == Some(ActionCommit::Unproven);
+        if watched && unwatched && sent.record.effect == ActionEffect::Confirmed {
+            act.lost(self, &mut sent, read, watch, std::time::Duration::ZERO);
+        }
+        Ok(sent)
     }
     fn retype(&self, held: &Held<'_, Guard, Guard>, act: &Aimed<Self, String>) -> Sent {
         self.control_focus(held, act)?;
@@ -325,13 +377,16 @@ impl Now {
 }
 impl<const OS: char> Fake<OS> {
     async fn control_set_value(&self, act: &mut Aimed<Self, String>) -> Result<Written, Refusal> {
+        self.write_value(&act.input.action)
+    }
+    fn write_value(&self, value: &str) -> Result<Written, Refusal> {
         let acts = &self.0.acts;
         if !acts.a11y {
             return Ok(Written::NeedsTyping);
         }
         let mut field = acts.field.lock().unwrap();
         if !field.stubborn {
-            field.text = act.input.action.clone();
+            field.write(value);
         }
         let done = field.done;
         let committed = field.committed;
@@ -371,11 +426,12 @@ impl<const OS: char> Fake<OS> {
         if let Some(detail) = self.0.acts.focus_refused {
             return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
         }
+        self.0.acts.field.lock().unwrap().focused = true;
         Ok(())
     }
     fn control_read_value(&self, _: &Aimed<Self, String>) -> Option<String> {
-        let field = self.0.acts.field.lock().unwrap();
-        (!field.silent).then(|| field.text.clone())
+        let mut field = self.0.acts.field.lock().unwrap();
+        (!field.silent).then(|| field.read())
     }
     fn watch_value(&self, _: &Aimed<Self, String>) -> Signal {
         let mut signal = Now(0);
@@ -827,6 +883,152 @@ async fn a_direct_foreground_write_focuses_the_control_when_requested() {
         assert_eq!(sent.record.effect, expected_effect, "done={done}");
         assert_eq!(sent.record.committed, None, "done={done}");
         assert_eq!(sent.notes, ["A window opened."], "done={done}");
+    }
+}
+
+/// Set "C:\\new" in front, in a field with these traits. Returns the outcome,
+/// the steps after the first write and what the field holds in the end.
+async fn set_in_front(field: TextField) -> (DeliveryOutcome, Vec<String>, String) {
+    let desk = os(Acts {
+        a11y: true,
+        focus_written: true,
+        field: Mutex::new(field),
+        ..Acts::default()
+    });
+    let sent = desk
+        .set_value(input("C:\\new".to_owned(), FRONT))
+        .await
+        .unwrap();
+    let held = desk.0.acts.field.lock().unwrap().text.clone();
+    (sent, steps(&desk)[3..].to_vec(), held)
+}
+
+const REWRITTEN: &str = "The app replaced the value on focus, so it was written again.";
+
+#[tokio::test]
+async fn a_value_the_focus_replaced_is_written_once_more() {
+    for (label, reload_after, grabs_focus) in [
+        ("at once", 1, false),
+        ("some frames later", 2, false),
+        ("before the write is confirmed", 0, true),
+        ("after a write that took the focus", 1, true),
+    ] {
+        let (sent, steps, held) = set_in_front(TextField {
+            reloads: vec!["C:\\old"],
+            reload_after,
+            grabs_focus,
+            ..TextField::default()
+        })
+        .await;
+        assert_eq!(held, "C:\\new", "{label}");
+        assert_eq!(
+            steps,
+            ["take window", "focus", "a11y", "give back", "look"],
+            "{label}"
+        );
+        assert_eq!(sent.record.effect, ActionEffect::Confirmed, "{label}");
+        assert_eq!(sent.notes, [REWRITTEN, "A window opened."], "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_value_lost_twice_is_never_reported_as_verified() {
+    let (sent, steps, held) = set_in_front(TextField {
+        reloads: vec!["C:\\old"; 2],
+        reload_after: 1,
+        ..TextField::default()
+    })
+    .await;
+    assert_eq!(held, "C:\\old");
+    assert_eq!(steps, ["take window", "focus", "a11y", "give back", "look"]);
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert!(sent.record.evidence.is_empty());
+    assert!(
+        sent.notes.contains(&notes::reads_back("C:\\old").into()),
+        "{:?}",
+        sent.notes
+    );
+}
+
+#[tokio::test]
+async fn a_failed_second_write_leaves_nothing_confirmed() {
+    let desk = os(Acts {
+        a11y: true,
+        focus_written: true,
+        rewrite_refused: Some("the target lost the front"),
+        field: Mutex::new(TextField {
+            reloads: vec!["C:\\old"],
+            reload_after: 1,
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let sent = desk.set_value(input("C:\\new".to_owned(), FRONT)).await;
+    let sent = sent.unwrap();
+    assert_eq!(
+        steps(&desk)[3..],
+        ["take window", "focus", "give back", "look"]
+    );
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert!(sent.record.evidence.is_empty());
+    assert_eq!(sent.notes[0], notes::reads_back("C:\\old"));
+}
+
+#[tokio::test]
+async fn an_excluded_control_is_neither_watched_nor_written_again() {
+    // Native code judged the write, or the field had the focus before it.
+    for (label, done, focused, reads) in [("native", true, false, 0), ("focused", false, true, 2)] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            field: Mutex::new(TextField {
+                done,
+                focused,
+                reloads: vec!["C:\\old"],
+                reload_after: 2,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = desk.set_value(input("C:\\new".to_owned(), FRONT)).await;
+        assert_eq!(sent.unwrap().notes, ["A window opened."], "{label}");
+        assert_eq!(
+            steps(&desk)[2..],
+            ["a11y", "take window", "focus", "give back", "look"],
+            "{label}"
+        );
+        // Only the reads that confirm the first write.
+        assert_eq!(desk.0.acts.field.lock().unwrap().reads, reads, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_foreground_still_takes_back_a_value_that_is_gone() {
+    for (reloads, effect) in [
+        (vec!["C:\\old"], ActionEffect::SuspectedNoop),
+        (vec![], ActionEffect::Confirmed),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            front_refused: Some("Windows kept another window in front"),
+            field: Mutex::new(TextField {
+                grabs_focus: true,
+                reloads,
+                reload_after: 2,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = desk.set_value(input("C:\\new".to_owned(), FRONT)).await;
+        let sent = sent.unwrap();
+        assert_eq!(steps(&desk)[2..], ["a11y", "take window"]);
+        assert_eq!(sent.record.effect, effect);
+        assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
+        assert_eq!(
+            sent.record.evidence.is_empty(),
+            effect == ActionEffect::SuspectedNoop
+        );
     }
 }
 

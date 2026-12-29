@@ -40,6 +40,43 @@ class TrajectoryLoad {
   }
 }
 
+/** Wait for a video event. Fails if the video breaks or its trajectory is no longer shown. */
+function videoEvent(
+  video: HTMLVideoElement,
+  event: 'loadedmetadata' | 'seeked',
+  signal: AbortSignal
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const settled = new AbortController();
+    const listen = (target: EventTarget, type: string, settle: () => void) =>
+      target.addEventListener(
+        type,
+        () => {
+          settled.abort();
+          settle();
+        },
+        { signal: settled.signal }
+      );
+    const fail = () => reject(new Error('The video could not be read.'));
+    if (signal.aborted) return reject(signal.reason);
+    if (video.error) return fail();
+    listen(video, event, resolve);
+    listen(video, 'error', fail);
+    listen(signal, 'abort', () => reject(signal.reason));
+  });
+}
+
+/** Copy the frame a video is at. Null if the browser has no 2D canvas. */
+async function captureFrame(video: HTMLVideoElement): Promise<Blob | null> {
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0);
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+}
+
 interface FileEntry {
   name: string;
   path: string;
@@ -134,7 +171,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     !!(mp4Url && jsonUrl) || !!zipUrl || !!(files && files.length > 0)
   );
 
-  // Why the zip archive could not be loaded
+  // Why the trajectory could not be loaded
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const animationRef = useRef<number | null>(null);
@@ -413,6 +450,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       if (!files || files.length === 0) return;
 
       setIsLoading(true);
+      setLoadError(null);
       const turnFolders = createTurnFolders();
 
       // First identify the trajectory folder structure
@@ -431,7 +469,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       }
 
       if (!trajectoryFolderName) {
-        console.error('Could not find a valid trajectory folder with turn_XXX subfolders');
+        const message = 'Could not find a valid trajectory folder with turn_XXX subfolders';
+        console.error(message);
+        setLoadError(message);
         setIsLoading(false);
         return;
       }
@@ -961,30 +1001,14 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       // Seek to the frame time
       video.currentTime = frameIndex;
 
-      await new Promise<void>((resolve) => {
-        video.onseeked = () => resolve();
-      });
+      await videoEvent(video, 'seeked', load.signal);
 
-      // Draw frame to canvas
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-
-      if (ctx) {
-        ctx.drawImage(video, 0, 0);
-
-        // Convert to blob and create URL
-        const frameBlob = await new Promise<Blob>((resolve) => {
-          canvas.toBlob((blob) => {
-            resolve(blob!);
-          }, 'image/png');
-        });
-
-        return load.signal.aborted ? null : load.createUrl(frameBlob);
-      }
+      const frame = await captureFrame(video);
+      if (frame && !load.signal.aborted) return load.createUrl(frame);
     } catch (error) {
-      console.error('[Trajectory Viewer] Error extracting frame:', error);
+      if (!load.signal.aborted) {
+        console.error('[Trajectory Viewer] Error extracting frame:', error);
+      }
     } finally {
       extractingFrameRef.current = false;
     }
@@ -1040,6 +1064,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       const { signal } = load;
       try {
         setIsLoading(true);
+        setLoadError(null);
 
         // Fetch both files in parallel
         const [mp4, json] = await Promise.all([
@@ -1117,12 +1142,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         video.muted = true;
         video.preload = 'metadata';
 
-        await new Promise((resolve, reject) => {
-          video.onloadedmetadata = resolve;
-          video.onerror = reject;
-        });
+        await videoEvent(video, 'loadedmetadata', signal);
 
-        if (signal.aborted) return;
         // Store video ref for lazy loading
         videoRef.current = video;
         videoLoadRef.current = load;
@@ -1139,23 +1160,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           const firstTurnName = firstScreenshot.turn_name;
 
           video.currentTime = firstScreenshot.frame_index || 0;
-          await new Promise((resolve) => {
-            video.onseeked = () => resolve(undefined);
-          });
+          await videoEvent(video, 'seeked', signal);
 
-          const canvas = document.createElement('canvas');
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          const ctx = canvas.getContext('2d');
-
-          if (ctx) {
-            ctx.drawImage(video, 0, 0);
-            const frameBlob = await new Promise<Blob>((resolve) => {
-              canvas.toBlob((blob) => resolve(blob!), 'image/png');
-            });
-
-            turnFolders[firstTurnName].screenshot = load.createUrl(frameBlob);
-          }
+          const frame = await captureFrame(video);
+          if (frame) turnFolders[firstTurnName].screenshot = load.createUrl(frame);
         }
 
         if (signal.aborted) return;
@@ -1184,6 +1192,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       } catch (error) {
         if (signal.aborted) return;
         console.error('[Trajectory Viewer] Error processing MP4 and JSON files:', error);
+        setLoadError(getErrorMessage(error));
         setIsLoading(false);
       }
     },

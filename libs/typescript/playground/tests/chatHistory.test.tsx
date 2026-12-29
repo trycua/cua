@@ -279,6 +279,38 @@ describe('chats that arrive late', () => {
     ]);
   });
 
+  it('are kept when they arrive before the computers', async () => {
+    let finish!: (computers: ComputerInfo[]) => void;
+    const listComputers = () => new Promise<ComputerInfo[]>((resolve) => (finish = resolve));
+    await render(
+      <PlaygroundProvider
+        adapters={makeAdapters([], { computer: { listComputers } })}
+        initialChats={[]}
+      >
+        <ActiveChat />
+        <DeferredChatsLoader chatsPromise={Promise.resolve([chat('old')])} />
+      </PlaygroundProvider>
+    );
+    await act(async () => finish([]));
+    expect(playground.state.initialized).toBe(true);
+    expect(playground.state.chats.map((c) => c.id)).toEqual(['old']);
+  });
+
+  it('replace the chats of the previous user, and an error, when the adapters change', async () => {
+    const app = (adapters: PlaygroundAdapters) => (
+      <PlaygroundProvider adapters={adapters}>
+        <ActiveChat />
+      </PlaygroundProvider>
+    );
+    await render(app(makeAdapters([chat('first')])));
+    const loadChats = async () => Promise.reject(new Error('Session expired'));
+    await render(app(makeAdapters([], { persistence: { loadChats } })));
+    expect(playground.state.error).toBe('Session expired');
+    await render(app(makeAdapters([chat('second')])));
+    expect(playground.state.chats.map((c) => c.id)).toEqual(['second']);
+    expect(playground.state.error).toBeNull();
+  });
+
   it('do not reset the playground when the host renders again with an equal list', async () => {
     const adapters = makeAdapters([]);
     const app = (initialChats: Chat[]) => (

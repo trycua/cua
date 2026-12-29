@@ -14,7 +14,7 @@ import {
   motionFrame,
   type EffectFrame,
 } from './effects';
-import { anchorForPointer, type Pt, type Rect } from './geom';
+import { anchorForPointer, requireFinite, type Pt, type Rect } from './geom';
 import type { MotionParams } from './params';
 import { planMove, planSpec, REST_HEADING, type Trajectory } from './plan';
 import type { MotionSpec } from './spec';
@@ -218,6 +218,7 @@ export class MotionPlayer {
   private idleT = 0;
   private last = 0;
   private raf = 0;
+  private destroyed = false;
   private moves = 0;
   private readonly g: CanvasRenderingContext2D;
 
@@ -233,6 +234,7 @@ export class MotionPlayer {
 
   /** Put the cursor at rest on `p` without motion. */
   place(p: Pt): void {
+    requireFinite('position', p.x, p.y);
     const pending = this.arrival;
     this.arrival = null;
     pending?.();
@@ -241,9 +243,12 @@ export class MotionPlayer {
     this.trajectory = null;
   }
 
-  /** Move to `to`; resolves when the tip arrives (any settle keeps playing). */
+  /**
+   * Move to `to`; resolves when the tip arrives (any settle keeps playing), or when another move,
+   * `place` or `destroy` ends the move early.
+   */
   moveTo(to: Pt, opts: MoveOptions = {}): Promise<void> {
-    this.arrival?.();
+    if (this.destroyed) return Promise.resolve();
     const req = {
       from: this.pos,
       fromHeading: this.heading,
@@ -253,6 +258,7 @@ export class MotionPlayer {
       reducedMotion: opts.reducedMotion ?? false,
     };
     this.trajectory = opts.spec ? planSpec(opts.spec, req) : planMove(opts.params ?? {}, req);
+    this.arrival?.();
     this.motionT = 0;
     this.idleT = 0;
     this.pendingClick = !!opts.click;
@@ -273,15 +279,19 @@ export class MotionPlayer {
   }
 
   destroy(): void {
+    this.destroyed = true;
     cancelAnimationFrame(this.raf);
+    this.arrival?.();
+    this.arrival = null;
   }
 
   private frame = (now: number) => {
+    // First, so that `drawScene` can call destroy(), and an error it throws costs one frame only
+    this.raf = requestAnimationFrame(this.frame);
     const dt = this.last ? Math.min((now - this.last) / 1000, 0.1) : 0;
     this.last = now;
     this.tick(dt * this.timeScale);
     this.paint();
-    this.raf = requestAnimationFrame(this.frame);
   };
 
   private tick(dt: number) {

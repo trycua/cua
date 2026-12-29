@@ -6,7 +6,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pino } from 'pino';
-import { PostHog } from 'posthog-node';
+import { PostHog, type PostHogOptions } from 'posthog-node';
 import { v4 as uuidv4 } from 'uuid';
 
 // Controls how frequently telemetry will be sent (percentage)
@@ -168,7 +168,13 @@ export interface PostHogLike {
 
 export type PostHogFactory = (
   apiKey: string,
-  options: { host: string; flushAt: number; flushInterval: number; disableGeoip: boolean }
+  options: {
+    host: string;
+    flushAt: number;
+    flushInterval: number;
+    disableGeoip: boolean;
+    fetch: (url: string, init: RequestInit) => Promise<Response>;
+  }
 ) => PostHogLike;
 
 export interface TelemetryClientOptions {
@@ -181,7 +187,7 @@ export interface TelemetryClientOptions {
 }
 
 const defaultFactory: PostHogFactory = (apiKey, options) =>
-  new PostHog(apiKey, options) as unknown as PostHogLike;
+  new PostHog(apiKey, options as PostHogOptions) as unknown as PostHogLike;
 
 export class PostHogTelemetryClient {
   private config: {
@@ -272,6 +278,9 @@ export class PostHogTelemetryClient {
         flushAt: 20,
         flushInterval: 30000,
         disableGeoip: true,
+        // PostHog holds events for up to 30 seconds and still sends them after an opt-out, so check
+        // again when they are sent. Answering for the server makes it drop them.
+        fetch: async (url, init) => (this._isActive() ? fetch(url, init) : new Response('{}')),
       });
       this.initialized = true;
       this.logger.debug('PostHog client initialized');
@@ -413,9 +422,16 @@ export class PostHogTelemetryClient {
     }
   }
 
+  /** Stop collecting, and drop what was collected but not sent yet. */
   async disable(): Promise<void> {
     this.config.enabled = false;
-    await this.posthogClient?.disable?.();
+    this.counters = {};
+    try {
+      await this.posthogClient?.disable?.();
+      await this.posthogClient?.flush();
+    } catch (error) {
+      this.logger.debug(`Failed to disable telemetry: ${(error as Error)?.name ?? 'Error'}`);
+    }
   }
 
   get enabled(): boolean {

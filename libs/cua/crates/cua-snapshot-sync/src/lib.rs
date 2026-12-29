@@ -174,10 +174,11 @@ impl Manifest {
             .collect()
     }
 
-    /// Checks that ids, names and hashes are well formed (a manifest from
+    /// Checks that its name, ids, file names and hashes are well formed (a manifest from
     /// another machine is data: nothing in it may name a path outside the
     /// directory it is materialized in).
     pub fn validate(&self) -> Result<()> {
+        store::valid_name(&self.name)?;
         let mut ids = std::collections::BTreeSet::new();
         for d in &self.dirs {
             if !ids.insert(d.clone()) || !valid_id(d) {
@@ -327,6 +328,10 @@ mod tests {
     #[test]
     fn hostile_manifests_are_refused() {
         for bad in [
+            |m: &mut Manifest| m.name = "../../etc/passwd".into(),
+            |m: &mut Manifest| m.name = "/etc/passwd".into(),
+            |m: &mut Manifest| m.name = "..".into(),
+            |m: &mut Manifest| m.name = String::new(),
             |m: &mut Manifest| m.files[0].name = "../../etc/passwd".into(),
             |m: &mut Manifest| m.files[0].name = "..".into(),
             |m: &mut Manifest| m.files[0].dir = Some("d9".into()),

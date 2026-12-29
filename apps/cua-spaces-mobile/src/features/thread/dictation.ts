@@ -41,6 +41,8 @@ export interface Dictation {
   pressOut(): void;
   /** One press for people who cannot hold (VoiceOver): starts, or stops while listening. */
   toggle(): void;
+  /** The box was sent: listening ends, and what is still heard is not written into the emptied box. */
+  finish(): void;
   /** The notice's action: open Settings, or try again. */
   act(action: "open-settings" | "retry"): void;
   dismissError(): void;
@@ -149,6 +151,13 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     }
   }, [native]);
 
+  const begin = () => {
+    const p = start().finally(() => {
+      if (starting.current === p) starting.current = null;
+    });
+    starting.current = p;
+  };
+
   const view = native
     ? voiceView({ microphone: perm.microphone, speech: perm.speech, recognizerAvailable: perm.recognizer, onDevice: perm.onDevice, listening, error })
     : null;
@@ -159,10 +168,7 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     listening,
     pressIn() {
       held.current = true;
-      const p = start().finally(() => {
-        if (starting.current === p) starting.current = null;
-      });
-      starting.current = p;
+      begin();
     },
     pressOut() {
       held.current = false;
@@ -173,13 +179,20 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     },
     toggle() {
       if (listening) void stop();
-      else void start();
+      else begin();
+    },
+    finish() {
+      base.current = null;
+      held.current = false;
+      const p = starting.current;
+      if (p) void p.then(stop);
+      else if (listeningNow.current) void stop();
     },
     act(action) {
       if (action === "open-settings") void Linking.openSettings();
       else {
         setError(null);
-        void start();
+        begin();
       }
     },
     dismissError: () => setError(null),

@@ -358,6 +358,9 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
   }, []);
   // The members change as tasks move; read them again soon after.
   const membersDue = useRef<() => void>(() => {});
+  /** Counts the reads of the members, and the newest one shown: an older answer that comes late is not put over it, or over a change made here. */
+  const membersAsked = useRef(0);
+  const membersShown = useRef(0);
 
   useEffect(() => {
     setStatus("loading");
@@ -467,11 +470,17 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
   useEffect(() => {
     if (!spaceId || !data || status !== "ready") return;
     let alive = true;
-    const read = () =>
+    const read = () => {
+      const mine = ++membersAsked.current;
       void data.call("thread.members", { spaceId }).then(
-        (r) => alive && setMembers(r.members),
+        (r) => {
+          if (!alive || mine <= membersShown.current) return;
+          membersShown.current = mine;
+          setMembers(r.members);
+        },
         () => {},
       );
+    };
     membersDue.current = read;
     read();
     // Who it is shared with changes while the page is open (a teammate is added or removed): read it with the members.
@@ -538,7 +547,11 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
       if (!spaceId || !data) return;
       const at = shown.current;
       const m = await data.call("thread.setRights", { spaceId, name, ...rights });
-      if (m && at === shown.current) setMembers((was) => was.map((x) => (x.name === m.name ? m : x)));
+      if (!m || at !== shown.current) return;
+      // A read asked for before this may be from before it.
+      membersShown.current = membersAsked.current;
+      setMembers((was) => was.map((x) => (x.name === m.name ? m : x)));
+      membersDue.current();
     },
     [data, spaceId],
   );
@@ -549,6 +562,7 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
       const at = shown.current;
       await data.call("thread.agentRemove", { spaceId, name });
       if (at !== shown.current) return;
+      membersShown.current = membersAsked.current;
       // It leaves the members now; its posts stay, and the daemon's note arrives with the next read.
       setMembers((was) => was.filter((x) => x.name !== name));
       membersDue.current();

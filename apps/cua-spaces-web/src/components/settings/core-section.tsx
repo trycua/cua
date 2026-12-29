@@ -4,12 +4,13 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useState } from "react";
 
-import { useSession, type SettingsRow, type SettingsSection } from "@/bridge";
+import type { SettingsRow, SettingsSection } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { GroupedRow, GroupedSection, SectionHeading } from "@/components/ui/grouped";
 import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
 import { Select } from "@/components/ui/select";
+import { useOpenLink } from "@/hooks/use-open-link";
 import { useT } from "@/i18n";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
@@ -88,7 +89,7 @@ export function CoreSettingsRow({
   onEdit,
 }: CoreRowHandlers & { row: SettingsRow; description?: string; /** Draw a choice as a drop-down, however few options it has. */ asSelect?: boolean }) {
   const t = useT();
-  const { openExternal } = useSession();
+  const openLink = useOpenLink();
   const attrs = { "data-setting-row": row.id, "data-kind": row.kind, "data-enabled": String(row.enabled) };
   const id = `setting-${row.id.replace(/[^a-z0-9-]/gi, "-")}`;
 
@@ -160,7 +161,7 @@ export function CoreSettingsRow({
         <div {...attrs} className="flex items-baseline gap-1.5 px-4 py-2.5 text-xs text-muted-foreground">
           <span data-row-label>{row.label}</span>
           {row.linkLabel && row.linkUrl ? (
-            <button type="button" className="shrink-0 text-brand-strong hover:underline" onClick={() => void openExternal(row.linkUrl!)}>
+            <button type="button" className="shrink-0 text-brand-strong hover:underline" onClick={() => openLink(row.linkUrl!)}>
               {row.linkLabel}
             </button>
           ) : null}

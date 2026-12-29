@@ -8,7 +8,7 @@
  * (`host.joinWithCode`) and answers once the machine has joined.
  */
 
-import { useCallback, useContext, useState } from "react";
+import { useCallback, useContext, useRef, useState } from "react";
 
 import { isUnsupported } from "./adapter";
 import { BridgeContext } from "./BridgeProvider";
@@ -37,10 +37,13 @@ export function useJoinWithCode({ onJoined }: { onJoined?: () => void } = {}): J
   const { data: adapter } = useBridge();
   const [phase, setPhase] = useState<JoinPhase>("idle");
   const [error, setError] = useState<string | null>(null);
+  /** The attempt shown: one that was reset, or followed by another, no longer says how it ended. */
+  const attempt = useRef(0);
   const thisMachine = useContext(BridgeContext)?.store?.thisMachine;
 
   const join = useCallback(
     async (input: string, relay?: string | null) => {
+      const mine = ++attempt.current;
       const code = normalizePairingCode(input);
       if (!code) {
         setPhase("failed");
@@ -52,19 +55,26 @@ export function useJoinWithCode({ onJoined }: { onJoined?: () => void } = {}): J
       setError(null);
       try {
         await adapter.call("host.joinWithCode", { code, relay: relay ?? pairingLinkRelay(input) });
-        setPhase("joined");
+        if (mine === attempt.current) setPhase("joined");
         // A setup refused for want of proof ("Use a code from another computer") is answered.
         thisMachine?.joinedWithCode();
         onJoined?.();
         return true;
       } catch (e) {
-        setPhase("failed");
-        setError(joinFailureText(e));
+        if (mine === attempt.current) {
+          setPhase("failed");
+          setError(joinFailureText(e));
+        }
         return false;
       }
     },
     [adapter, onJoined, thisMachine],
   );
 
-  return { phase, error, join, reset: useCallback(() => (setPhase("idle"), setError(null)), []) };
+  const reset = useCallback(() => {
+    attempt.current++;
+    setPhase("idle");
+    setError(null);
+  }, []);
+  return { phase, error, join, reset };
 }

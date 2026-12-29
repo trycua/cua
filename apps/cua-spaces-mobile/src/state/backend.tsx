@@ -262,6 +262,32 @@ export function useThread(spaceId: string | null): ThreadState {
       stores.cache.saveThread(spaceId, { entries, members, me, role, readSeq });
   }, [spaceId, shown, stores, entries, members, me, role, readSeq, cached]);
 
+  // Agents are read from several places at once: an answer asked for before the newest one shown is never put over it
+  // (an approval that was answered would wait on the reader again).
+  const asked = useRef(0);
+  const answered = useRef(0);
+  const readMembers = useCallback(
+    (id: string) => {
+      const mine = ++asked.current;
+      backend.members(id).then(
+        (m) => {
+          if (mine <= answered.current) return;
+          answered.current = mine;
+          setMembers(m);
+        },
+        () => {},
+      );
+    },
+    [backend],
+  );
+  // What is still being read was for this Space (or this backend), not the next.
+  useEffect(
+    () => () => {
+      answered.current = asked.current;
+    },
+    [backend, spaceId],
+  );
+
   useEffect(() => {
     if (!spaceId || !foreground) return;
     let alive = true;
@@ -295,10 +321,7 @@ export function useThread(spaceId: string | null): ThreadState {
             outbox?.setOnline(true);
             first = false;
             void backend.readThread(spaceId, { after: Math.max(0, p.cursor - 1), limit: 1, markRead: true }).catch(() => {});
-            backend.members(spaceId).then(
-              (m) => alive && setMembers(m),
-              () => {},
-            );
+            readMembers(spaceId);
           } else {
             const p = await backend.readThread(spaceId, { after: cursor.current, followMs: FOLLOW_MS, liveAfter: liveKey, markRead: true });
             if (!alive) return;
@@ -312,11 +335,7 @@ export function useThread(spaceId: string | null): ThreadState {
             liveKey = p.live.key;
             setLive(p.live.agents);
             merge(p.entries);
-            if (p.entries.some((e) => e.kind !== "message") || moved)
-              backend.members(spaceId).then(
-                (m) => alive && setMembers(m),
-                () => {},
-              );
+            if (p.entries.some((e) => e.kind !== "message") || moved) readMembers(spaceId);
             if (!p.entries.length && !moved) await sleep(1_500);
           }
         } catch (e) {
@@ -335,17 +354,7 @@ export function useThread(spaceId: string | null): ThreadState {
     return () => {
       alive = false;
     };
-  }, [backend, spaceId, foreground, merge, outbox, attempt]);
-
-  const readMembers = useCallback(
-    (id: string) => {
-      backend.members(id).then(
-        (m) => here.current === id && setMembers(m),
-        () => {},
-      );
-    },
-    [backend],
-  );
+  }, [backend, spaceId, foreground, merge, outbox, attempt, readMembers]);
 
   // The machine took a message: its entry shows at once, before the next poll brings it.
   useEffect(() => {
@@ -389,13 +398,23 @@ export function useThread(spaceId: string | null): ThreadState {
     },
     [backend, spaceId, merge, outbox, readMembers],
   );
+  /** The Space whose earlier page is being read. */
+  const earlier = useRef<string | null>(null);
   const loadEarlier = useCallback(async () => {
     const oldest = entries[0]?.seq;
-    if (!spaceId || !hasMoreBefore || oldest === undefined) return;
-    const p = await backend.readThread(spaceId, { before: oldest, limit: FIRST_PAGE });
-    if (here.current !== spaceId) return;
-    merge(p.entries);
-    setHasMoreBefore(p.hasMoreBefore && p.entries.length > 0);
+    // The list asks each time the reader is near its start: one page at a time.
+    if (!spaceId || !hasMoreBefore || oldest === undefined || earlier.current === spaceId) return;
+    earlier.current = spaceId;
+    try {
+      const p = await backend.readThread(spaceId, { before: oldest, limit: FIRST_PAGE });
+      if (here.current !== spaceId) return;
+      merge(p.entries);
+      setHasMoreBefore(p.hasMoreBefore && p.entries.length > 0);
+    } catch {
+      /* the list has nobody to tell; scrolling up asks again */
+    } finally {
+      if (earlier.current === spaceId) earlier.current = null;
+    }
   }, [backend, spaceId, entries, hasMoreBefore, merge]);
   const retry = useCallback((id: string) => outbox?.retry(id), [outbox]);
   const discard = useCallback((id: string) => outbox?.discard(id), [outbox]);

@@ -63,7 +63,7 @@ import {
   storageReduce,
   storageSection,
 } from "./settings-derive";
-import { accountStore } from "../lib/account-storage";
+import { accountStore, accountWatch, onAccountLeft } from "../lib/account-storage";
 
 export type FeatureName = "about" | "update" | "experiments" | "loginItem" | "devices" | "storage" | "notifications";
 
@@ -193,6 +193,7 @@ export class SettingsFeature {
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private unsubscribe: () => void;
   private offLocal: () => void;
+  private offAccount: () => void;
   private disposed = false;
 
   private about: AboutInput | undefined;
@@ -224,6 +225,7 @@ export class SettingsFeature {
     this.offLocal = localNotes.subscribe(() => {
       if (!this.disposed && this.resources.notifications.data !== undefined) this.publish("notifications");
     });
+    this.offAccount = onAccountLeft(() => this.accountLeft());
     this.unsubscribe = adapter.subscribe((e) => this.onEvent(e));
   }
 
@@ -266,6 +268,7 @@ export class SettingsFeature {
 
   private async load(name: FeatureName): Promise<void> {
     if (this.disposed || this.pinned.has(name)) return;
+    const left = accountWatch();
     this.set(name, { isLoading: this.resources[name].data === undefined, error: null });
     try {
       // Read first, then apply unless the parity harness pinned it meanwhile.
@@ -300,7 +303,8 @@ export class SettingsFeature {
         }
         case "devices": {
           const devices = await this.adapter.call("devices.get", {});
-          if (pinned()) return;
+          // Asked for the account that left: `accountLeft` reads again.
+          if (pinned() || left()) return;
           this.devices = devices;
           break;
         }
@@ -321,13 +325,24 @@ export class SettingsFeature {
       }
       this.publish(name);
     } catch (e) {
-      if (this.disposed) return;
+      if (this.disposed || (name === "devices" && left())) return;
       if (name === "update" && isUnsupported(e)) {
         this.stop("update");
         this.stop("update-slow");
       }
       this.set(name, { isLoading: false, error: isUnsupported(e) ? null : toError(e), unsupported: isUnsupported(e) });
     }
+  }
+
+  /** The account that was signed in is not any more: its devices, and an approval open for one, are not the next one's. */
+  private accountLeft(): void {
+    if (this.disposed || this.pinned.has("devices")) return;
+    this.devices = undefined;
+    this.approve = null;
+    this.dismissed.clear();
+    this.devicesError = null;
+    this.set("devices", { data: undefined, isLoading: this.ensured.has("devices"), error: null });
+    if (this.ensured.has("devices")) void this.refresh("devices");
   }
 
   /** Launch at login from the host, or from the General value on hosts without `loginItem.get`. */
@@ -916,6 +931,7 @@ export class SettingsFeature {
     this.disposed = true;
     this.unsubscribe();
     this.offLocal();
+    this.offAccount();
     for (const t of this.timers.values()) clearInterval(t);
     this.timers.clear();
     this.listeners.clear();

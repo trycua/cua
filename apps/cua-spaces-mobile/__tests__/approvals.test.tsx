@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { Alert } from "react-native";
 
+import { createDemoBackend } from "../src/data/demo/backend";
 import { ThreadScreen } from "../src/features/thread/ThreadScreen";
+import { BackendProvider, clearThreadMemory } from "../src/state/backend";
+import { ThemeProvider } from "../src/theme/theme";
 import { setClockForTests } from "../src/ui/clock";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
 import { renderWithApp } from "./helpers/render";
@@ -68,5 +72,26 @@ describe("approvals: scopes and n of m", () => {
     await waitFor(() => expect(screen.queryByText("Waiting for a connection")).toBeNull(), { timeout: 10_000 });
     const page = await backend.readThread("relay:sample-checkout-api", { after: 0 });
     expect(page.entries.filter((e) => e.kind === "answer" && e.answer?.approval === 8)).toHaveLength(1);
+  });
+});
+
+describe("an answer on a phone that keeps no outbox", () => {
+  it("says so when it did not get there, and can be given again", async () => {
+    const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+    clearThreadMemory();
+    const demo = createDemoBackend({ now: () => 1_800_000_000_000, wordMs: 0 });
+    const answer = jest.fn().mockRejectedValueOnce(new Error("The computer is asleep")).mockImplementation(demo.answer);
+    await render(
+      <ThemeProvider force="light">
+        <BackendProvider backend={{ ...demo, answer }}>
+          <ThreadScreen spaceId="relay:sample-checkout-api" onBack={() => {}} onFullStream={() => {}} />
+        </BackendProvider>
+      </ThemeProvider>,
+    );
+    await fireEvent.press(await screen.findByLabelText("Decline"));
+    await waitFor(() => expect(alert).toHaveBeenCalledWith("Could not send your answer", "The computer is asleep"));
+    await fireEvent.press(screen.getByLabelText("Decline"));
+    expect(await screen.findByText(/^Declined: Allow reaching registry/)).toBeTruthy();
+    alert.mockRestore();
   });
 });

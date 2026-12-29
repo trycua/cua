@@ -88,6 +88,7 @@ pub async fn probe_unix(
 /// `c` as the JSON of [`CALLER_HEADER`]. The gateway takes only printable
 /// ASCII there, so every other character, which JSON has only inside strings,
 /// is written as `\uXXXX`.
+#[cfg(unix)]
 fn caller_header(c: &Caller) -> std::result::Result<String, String> {
     use std::fmt::Write as _;
     let json = serde_json::to_string(c).map_err(|e| e.to_string())?;

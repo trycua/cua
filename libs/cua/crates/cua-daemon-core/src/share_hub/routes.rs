@@ -171,6 +171,14 @@ fn no_route(e: NoRoute) -> Error {
     Error::Unsupported(e.0)
 }
 
+/// What the user confirmed in [`ShareHub::approve`].
+pub(super) struct Approved {
+    /// The waiting share's id, which the live one keeps.
+    handle: String,
+    /// The Spaces the prompt was about.
+    parties: Parties,
+}
+
 impl ShareHub {
     fn pending_path(&self) -> PathBuf {
         self.home.join("share").join("pending.json")
@@ -293,7 +301,7 @@ impl ShareHub {
         if let Some(reason) = confirm::settings_reason(&before, &s) {
             confirm::ask(rt, reason).await?;
         }
-        self.edit_settings(|now| {
+        self.edit_settings("user", |now| {
             // The prompt named what changes from `before`; anything saved
             // since, such as a tighter setting, must not be undone.
             if *now != before {
@@ -307,8 +315,9 @@ impl ShareHub {
     }
 
     /// Changes the share settings as they are now, one change at a time.
-    fn edit_settings(
+    pub(super) fn edit_settings(
         &self,
+        principal: &str,
         edit: impl FnOnce(&mut ShareSettings) -> Result<()>,
     ) -> Result<ShareSettings> {
         let _g = self.side.lock().unwrap();
@@ -318,7 +327,7 @@ impl ShareHub {
         s.save(&self.home)?;
         use cua_share::AuditSink as _;
         self.audit.record(
-            "user",
+            principal,
             "settings",
             "share-settings",
             &format!(
@@ -333,6 +342,22 @@ impl ShareHub {
         Ok(s)
     }
 
+    /// Agents in the Space `key`, which is gone, no longer share without
+    /// asking: that was granted to it, not to the next Space of its name.
+    pub(super) fn ask_again(&self, key: &str) {
+        let granted = |s: &ShareSettings| s.always_allow_spaces.iter().any(|a| a == key);
+        if !ShareSettings::read(&self.home).is_ok_and(|s| granted(&s)) {
+            return;
+        }
+        let saved = self.edit_settings("system", |s| {
+            s.always_allow_spaces.retain(|a| a != key);
+            Ok(())
+        });
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, space = key, "could not withdraw a deleted Space's leave to share");
+        }
+    }
+
     #[cfg(feature = "byoc")]
     fn location(&self, space: &str) -> (SpaceLocation, Vec<LinkedCloud>) {
         (self.cloud.location(space), self.cloud.linked())
@@ -344,16 +369,15 @@ impl ShareHub {
     }
 
     /// Shares a Space port as raw TCP at a public address, on the route the
-    /// request and settings allow. `approved`: the user confirmed a share
-    /// that waited, in [`ShareHub::approve`] (its consent included);
-    /// `handle`: the waiting share's id.
+    /// request and settings allow. `approval`: the user confirmed a share
+    /// that waited, in [`ShareHub::approve`] (its consent included).
     pub(super) async fn create_tcp(
         &self,
         rt: &Runtime,
         req: CreateShare,
-        approved: bool,
-        handle: Option<String>,
+        approval: Option<Approved>,
     ) -> Result<Share> {
+        let approved = approval.is_some();
         check_tcp_request(&req)?;
         let tcp = req.tcp.clone().unwrap_or_default();
         // An agent cannot agree to a share edge's cost for the owner.
@@ -364,6 +388,13 @@ impl ShareHub {
         if let Some(origin) = &req.origin {
             self.check_origin(rt, origin, &target).await?;
         }
+        let (handle, parties) = match approval {
+            Some(a) => (a.handle, a.parties),
+            None => (
+                format!("share-{}", random_hex(6)),
+                Parties::of(rt, &target, req.origin.as_deref()),
+            ),
+        };
         self.check_tree_cap(rt, &target)?;
         let Target::SpacePort { space, port } = target.clone() else {
             unreachable!("check_tcp_request");
@@ -388,7 +419,7 @@ impl ShareHub {
                 waiting_for(req.origin.as_deref(), port, &plan, &settings, consent)
         {
             let share = Share {
-                handle: format!("share-{}", random_hex(6)),
+                handle,
                 key: String::new(),
                 name: req.name.clone().filter(|n| !n.trim().is_empty()),
                 target: target.clone(),
@@ -445,7 +476,9 @@ impl ShareHub {
                         .into(),
                 ));
             }
+            parties.check(rt).await?;
         }
+        let _opening = self.open_share(rt, &handle, &target, true)?;
         let now = cua_share::now_ms();
         // Consent given here (the card was shown, or the owner approved a
         // share that said so): remember it for this cloud.
@@ -457,7 +490,7 @@ impl ShareHub {
                     "not shared: the share edge needs the owner's consent".into(),
                 ));
             }
-            settings = self.edit_settings(|s| {
+            settings = self.edit_settings("user", |s| {
                 s.edge_consent.push(cloud.clone());
                 Ok(())
             })?;
@@ -484,7 +517,7 @@ impl ShareHub {
             },
         };
         let mut share = Share {
-            handle: handle.unwrap_or_else(|| format!("share-{}", random_hex(6))),
+            handle,
             key: random_hex(cua_share::TOKEN_LEN / 2),
             name: req.name.clone().filter(|n| !n.trim().is_empty()),
             target: target.clone(),
@@ -565,21 +598,15 @@ impl ShareHub {
                 .unwrap_or_else(|| endpoint.address.clone())
         );
         share.tcp = Some(endpoint);
-        if let Err(e) = self.store.add(share.clone()) {
-            self.release_tcp(rt, &share).await;
-            return Err(Error::Internal(e.to_string()));
-        }
         let principal = match (&share.origin, &ctx) {
             (Some(origin), Ok(c)) => format!("{} (agent in {origin})", c.principal()),
             (Some(origin), Err(_)) => format!("owner (agent in {origin})"),
             (None, Ok(c)) => c.principal(),
             (None, Err(_)) => "owner".into(),
         };
-        self.audit_record(
-            &principal,
-            if approved { "approve" } else { "create" },
-            &share,
-        );
+        let action = if approved { "approve" } else { "create" };
+        self.go_live(rt, &share, &parties, &principal, action)
+            .await?;
         Ok(share)
     }
 
@@ -1015,8 +1042,15 @@ impl ShareHub {
             .map(|i| waiting[i].clone())
             .ok_or_else(|| Error::NotFound(format!("no share {id} is waiting")))?;
         check_tcp_request(&asked.req)?;
+        let origin = asked.req.origin.as_deref();
+        let parties = Parties::of(rt, &asked.req.target, origin);
+        if self.orphaned(rt, &asked.share).await {
+            return Err(Error::NotFound(format!(
+                "not shared: a Space of share {id} was deleted"
+            )));
+        }
         let (ttl, allow) = tcp_terms(&asked.req, &self.settings())?;
-        let from = asked.req.origin.as_deref().map(|o| (o, always));
+        let from = origin.map(|o| (o, always));
         confirm::ask(
             rt,
             confirm::tcp_reason(&asked.req.target, ttl, &allow, from),
@@ -1024,18 +1058,23 @@ impl ShareHub {
         .await?;
         // It may have been withdrawn, turned down or replaced while the
         // prompt was open.
+        parties.check(rt).await?;
         let mut p = self.take_confirmed(&asked)?;
         // What the prompt named, whatever the default allowlist is by now.
         if let Some(tcp) = &mut p.req.tcp {
             tcp.allow = Some(allow);
         }
         if always && let Some(origin) = &p.req.origin {
-            self.edit_settings(|s| {
+            self.edit_settings("user", |s| {
                 s.always_allow_spaces.push(origin.clone());
                 Ok(())
             })?;
         }
-        self.create_tcp(rt, p.req, true, Some(p.share.handle)).await
+        let approval = Approved {
+            handle: p.share.handle,
+            parties,
+        };
+        self.create_tcp(rt, p.req, Some(approval)).await
     }
 
     /// Turns down a waiting share.

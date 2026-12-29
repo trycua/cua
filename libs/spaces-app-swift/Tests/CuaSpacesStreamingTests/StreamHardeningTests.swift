@@ -43,8 +43,12 @@ private final class OneSpace: SpaceStreamSourceProviding, @unchecked Sendable {
     private var frames: FrameSink?
     private var held: CheckedContinuation<Void, Never>?
     private let holdsWindows: Bool
+    private let failsWindows: Bool
 
-    init(holdsWindows: Bool = false) { self.holdsWindows = holdsWindows }
+    init(holdsWindows: Bool = false, failsWindows: Bool = false) {
+        self.holdsWindows = holdsWindows
+        self.failsWindows = failsWindows
+    }
 
     var opened: [Media] { lock.withLock { medias } }
     var sink: FrameSink? { lock.withLock { frames } }
@@ -56,6 +60,7 @@ private final class OneSpace: SpaceStreamSourceProviding, @unchecked Sendable {
 
     func availableWindows() async throws -> [StreamWindow] {
         if holdsWindows { await withCheckedContinuation { c in lock.withLock { held = c } } }
+        if failsWindows { throw StreamError.noStream("the list timed out") }
         return []
     }
     func openSession(_ source: StreamSource, frames: FrameSink, audio: AudioSink?) async throws -> SpaceStreamSession {
@@ -128,6 +133,31 @@ private final class Stage {
         CVPixelBufferCreate(nil, side, side, kCVPixelFormatType_32BGRA,
                             [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &b)
         return try #require(b)
+    }
+
+    // MARK: - A window list that fails
+
+    /// The menu's list is not the picture: a list that fails leaves a live
+    /// stream live (and so its reconnects), and says so beside the menu.
+    @Test func aFailedWindowListIsNotTheStreamsFailure() async throws {
+        let space = OneSpace(failsWindows: true)
+        let session = LiveStreamSession(provider: space)
+        await session.start()
+        session.ingest(try buffer(), descriptor: StreamFrameBacklogTests.descriptor(width: 64, height: 64, sequence: 1))
+        let before = session.status
+        await session.refreshWindows()
+        #expect(session.status == before)
+        #expect(session.windowsFailure?.contains("the list timed out") == true)
+        await session.stop()
+    }
+
+    /// A screen opens its desktop whether or not the Space lists its windows.
+    @Test func aScreenStartsWithoutAWindowList() async {
+        let space = OneSpace(failsWindows: true)
+        let session = LiveStreamSession(provider: space)
+        await session.screenAppeared(as: nil)
+        #expect(space.isStreaming)
+        await session.stop()
     }
 
     // MARK: - A view reused for another session

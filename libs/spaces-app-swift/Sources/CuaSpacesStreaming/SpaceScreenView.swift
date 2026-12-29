@@ -162,6 +162,7 @@ public struct StreamSourcePicker: View {
                 }
             }
             Divider()
+            if let failure = session.windowsFailure { Text(failure) }
             Button("Refresh windows") { Task { await session.refreshWindows() } }
         } label: {
             Label(session.source.label, systemImage: icon)

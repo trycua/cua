@@ -40,6 +40,8 @@ public final class LiveStreamSession: ObservableObject {
     @Published public private(set) var surfaceSize: CGSize = .zero
     @Published public private(set) var status: Status = .idle
     @Published public private(set) var windows: [StreamWindow] = []
+    /// Why the last window list failed (`nil` once one is read).
+    @Published public private(set) var windowsFailure: String?
     @Published public private(set) var source: StreamSource = .desktop
     @Published public private(set) var title: String = ""
     /// True while a stream that dropped opens again by itself (its Space or
@@ -204,14 +206,24 @@ public final class LiveStreamSession: ObservableObject {
     }
     private var openReported = false
 
+    /// Reads the windows the source menu offers. A list that could not be
+    /// read says why in `windowsFailure` and keeps the last one; it is not
+    /// the stream's failure: the picture and its reconnects go on.
     public func refreshWindows() async {
-        let generation = generation
+        _ = try? await listWindows()
+    }
+
+    /// The Space's windows now, or why they could not be listed.
+    @discardableResult
+    func listWindows() async throws -> [StreamWindow] {
         do {
-            windows = try await provider.availableWindows()
+            let listed = try await provider.availableWindows()
+            windows = listed
+            windowsFailure = nil
+            return listed
         } catch {
-            // Stopped or switched meanwhile: not this stream's failure.
-            guard self.generation == generation else { return }
-            status = .failed("could not list windows: \(error)")
+            windowsFailure = "could not list windows: \(error)"
+            throw error
         }
     }
 

@@ -315,21 +315,21 @@ extension WebUIBridge {
             return model.persistent.feedRows()
         case "notifications.markAllRead":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
-            await model.persistent.markAllRead()
+            try await model.persistent.markAllRead()
             return NSNull()
         case "notifications.markRead":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
             guard let ids = args["ids"] as? [String] else { throw Failure.badArgs("ids: array of strings") }
-            await model.persistent.markRead(ids: ids)
+            try await model.persistent.markRead(ids: ids)
             return NSNull()
         case "notifications.delete":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
             guard let ids = args["ids"] as? [String] else { throw Failure.badArgs("ids: array of strings") }
-            await model.persistent.deleteNotifications(ids: ids)
+            try await model.persistent.deleteNotifications(ids: ids)
             return NSNull()
         case "notifications.deleteAll":
             guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
-            await model.persistent.deleteAllNotifications()
+            try await model.persistent.deleteAllNotifications()
             return NSNull()
 
         // Usage events
@@ -689,11 +689,12 @@ extension WebUIBridge {
     func volumeOverview() async throws -> Any {
         guard model.persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
         func list(_ v: Any?, _ key: String) -> Any { (v as? [String: Any])?[key] as? [Any] ?? [] }
-        async let requests = try? tool("volume_requests")
-        async let grants = try? tool("volume_grants")
+        // A failed read of these is an error, never "nobody is asking".
+        async let requests = tool("volume_requests")
+        async let grants = tool("volume_grants")
         async let mount = try? tool("volume_mount_status")
         async let sync = try? tool("volume_sync_status")
-        let (r, g, m, s) = await (requests, grants, mount, sync)
+        let (r, g, m, s) = try await (requests, grants, mount, sync)
         return ["os": "macos", "home": userHome(), "requests": list(r, "requests"), "grants": list(g, "grants"),
                 "mount": (m as? [String: Any]) ?? NSNull(), "sync": (s as? [String: Any]) ?? NSNull()] as [String: Any]
     }
@@ -954,6 +955,9 @@ extension WebUIBridge {
         if let s = streams[id] { return s }
         guard let space = model.spaces.first(where: { $0.id == id }) else { throw Failure.notFound("no Space \(id)") }
         let provider = try await model.backend.streamProvider(id: id)
+        // Another request opened it meanwhile: a second set would orphan the
+        // first one's panels, which nothing could then list or close.
+        if let s = streams[id] { return s }
         let s = (rows: StreamRowsModel(space: space, provider: provider, backend: model.backend),
                  pips: StreamPiPSet(provider: provider))
         streams[id] = s
@@ -973,7 +977,12 @@ extension WebUIBridge {
             return
         }
         let session = try await surfaces.holdViewer(spaceId: id)
-        heldDesktops.insert(id)
+        // Another request popped it out while the stream opened: that panel
+        // has its hold, and gives back only one when it closes.
+        guard heldDesktops.insert(id).inserted else {
+            surfaces.releaseViewer(spaceId: id)
+            return
+        }
         stream.pips.popOut(.desktop, sharing: session)
     }
 

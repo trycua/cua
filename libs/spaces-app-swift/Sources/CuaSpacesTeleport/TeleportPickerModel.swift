@@ -127,6 +127,8 @@ public final class TeleportPickerModel: ObservableObject {
             }
             icons = next
         } catch {
+            // An app was opened meanwhile (a drop): it needs no catalog.
+            guard step == .loading || step == .error else { return }
             fail(error, back: .loading)
         }
     }
@@ -244,6 +246,8 @@ public final class TeleportPickerModel: ObservableObject {
             error = nil
             installPrompt = nil
             step = errorBack
+            // Nothing else reads the catalog again once the view is up.
+            if step == .loading { Task { await load() } }
         default:
             break
         }

@@ -186,6 +186,34 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         #expect(TeleportPickerModel.defaultMove(vscode, files: ["/a"]) == .appWithFiles)
     }
 
+    /// A catalog that fails after a drop opened an app does not take that
+    /// app's options away.
+    @Test func aFailedCatalogDoesNotCloseADroppedAppsOptions() async {
+        let host = FakeTeleportHost(entries: [vscode])
+        host.failCatalog = true
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        await m.load()
+        #expect(m.step == .options)
+        #expect(m.error == nil)
+        #expect(m.files == ["/tmp/note.txt"])
+    }
+
+    /// Back from a catalog that could not be read reads it again: the view's
+    /// own load ran once already.
+    @Test func backFromAFailedCatalogReadsItAgain() async {
+        let host = FakeTeleportHost(entries: [vscode])
+        host.failCatalog = true
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        await m.load()
+        #expect(m.step == .error)
+        host.failCatalog = false
+        m.back()
+        for _ in 0..<400 where m.step != .pick { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(m.step == .pick)
+        #expect(m.entries.map(\.id) == ["vscode"])
+    }
+
     @Test func dropsPreselectAppsAndLeaveFilesAlone() {
         let host = FakeTeleportHost(entries: [vscode])
         let app = URL(fileURLWithPath: "/fixture/Visual Studio Code.app")

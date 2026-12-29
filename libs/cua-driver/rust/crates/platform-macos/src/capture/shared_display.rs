@@ -3290,6 +3290,31 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_main_display_image_never_crops_a_secondary_window() {
+        let secondary = displays::Display {
+            id: 2,
+            main: false,
+            frame: bounds(-100., 0., 100., 80.),
+            scale: Some(1.),
+            mirrored: false,
+        };
+        let result = try_crop_window_with(
+            &win(10, 100, (-90., 20., 30., 25.), 0, true, 1.),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            Instant::now,
+            &StepTracker::new(),
+            |_| Bounded::Ready(vec![secondary]),
+            |_, _| unreachable!(),
+            || unreachable!(),
+            |_| unreachable!(),
+            |_, _, _, _| unreachable!("must not consult the main visible frame"),
+            |_| unreachable!(),
+        );
+        assert!(matches!(result, Err(SkipReason::NotMainDisplay)));
+    }
+
+    #[test]
     fn try_crop_window_answers_stale_occlusion_panel_and_verify_from_one_snapshot() {
         use std::cell::Cell;
 

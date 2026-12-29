@@ -4,7 +4,7 @@
 //! What native code reports, as values. No type here can hold a tool result,
 //! a JSON value or the wording of an answer: [`crate::wire`] writes those.
 
-use super::{Pid, WindowId};
+use super::{Pid, Refusal, RefusalCode, WindowId};
 use crate::{accessibility::Frame, image_utils::RgbaFrame};
 use cua_driver_contract::{AgentOverlayCapture, AppInfo, WindowKind};
 use std::time::Duration;
@@ -58,8 +58,6 @@ pub struct OsCapabilities {
     pub points: bool,
     /// A window image can be a smaller preview the compositor made.
     pub previews: bool,
-    /// Desktop actions take pixels of the capture, not of the screen.
-    pub desktop_pixels_of_capture: bool,
 }
 
 /// A zero long edge preserves the native dimensions.
@@ -116,7 +114,6 @@ impl OsCapabilities {
         lists_own_windows: false,
         points: false,
         previews: false,
-        desktop_pixels_of_capture: false,
     };
     pub const LINUX: Self = Self {
         windows_without_pid: true,
@@ -149,7 +146,6 @@ impl OsCapabilities {
     pub const WINDOWS: Self = Self {
         capture_timeout: Some(Duration::from_secs(4)),
         hides_scrolled_rows: true,
-        desktop_pixels_of_capture: true,
         ..Self::NONE
     };
 
@@ -293,7 +289,10 @@ pub struct Monitors {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Monitor {
+    /// An exact, round-trippable display selector.
     pub name: String,
+    /// Set where the OS designates a primary output.
+    pub primary: bool,
     pub size: Option<(u32, u32)>,
     pub scale: f64,
     pub powered: bool,
@@ -301,9 +300,113 @@ pub struct Monitor {
     pub frame_origin: Option<(i32, i32)>,
 }
 
-/// A capture of the primary display.
+/// The selected rectangle in global OS input coordinates. The scale describes
+/// backing pixels only. It never multiplies a point in an already mapped frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayFrame {
+    pub origin: (i32, i32),
+    pub screen: (u32, u32),
+    pub scale: f64,
+}
+
+impl DisplayFrame {
+    /// Check a named monitor again before publishing pixels read from a
+    /// desktop rectangle. A move can put another output in that rectangle.
+    pub fn check_current(self, current: Self) -> Result<(), Refusal> {
+        if self == current {
+            Ok(())
+        } else {
+            Err(Refusal::failed(
+                "The monitor layout changed during get_desktop_state. Refresh the display list and capture again.",
+            ))
+        }
+    }
+}
+
+impl Display {
+    /// Report the OS primary monitor as the default desktop. Both physical
+    /// and virtual displays are described in the platform's input units.
+    pub fn from_primary(unit: &'static str, mut outputs: Vec<Monitor>) -> Result<Self, Refusal> {
+        outputs.sort_by_key(|m| !m.primary);
+        let main = outputs
+            .first()
+            .filter(|m| m.primary)
+            .ok_or_else(|| Refusal::display_unavailable("primary"))?;
+        let (w, h) = main
+            .size
+            .ok_or_else(|| Refusal::display_unavailable("primary"))?;
+        Ok(Self {
+            width: w.into(),
+            height: h.into(),
+            unit,
+            scale: main.scale,
+            monitors: Some(Monitors {
+                origin: (0, 0),
+                outputs,
+            }),
+        })
+    }
+
+    /// The default desktop may span several outputs. Monitor offsets in the
+    /// report are relative to it, even when the desktop starts left of zero.
+    pub fn frame(&self, display_id: Option<&str>) -> Result<DisplayFrame, Refusal> {
+        let origin = self.monitors.as_ref().map_or((0, 0), |m| m.origin);
+        let Some(id) = display_id.filter(|id| *id != "primary") else {
+            let dimension = |d| {
+                u32::try_from(d)
+                    .ok()
+                    .filter(|&n| n != 0)
+                    .ok_or_else(|| Refusal::display_unavailable("primary"))
+            };
+            return Ok(DisplayFrame {
+                origin,
+                screen: (dimension(self.width)?, dimension(self.height)?),
+                scale: self.scale,
+            });
+        };
+        let monitor = self
+            .monitors
+            .as_ref()
+            .and_then(|m| m.outputs.iter().find(|output| output.name == id))
+            .ok_or_else(|| Refusal::display_unavailable(id))?;
+        if !monitor.powered {
+            return Err(Refusal::new(
+                RefusalCode::DisplayAsleep,
+                format!("Display {id:?} is in standby. Wake it and refresh the display list."),
+            ));
+        }
+        let Some(((x, y), screen)) = monitor
+            .frame_origin
+            .zip(monitor.size.filter(|&(w, h)| w > 0 && h > 0))
+        else {
+            return Err(Refusal::display_unavailable(id));
+        };
+        let origin = origin
+            .0
+            .checked_add(x)
+            .zip(origin.1.checked_add(y))
+            .ok_or_else(|| Refusal::display_unavailable(id))?;
+        Ok(DisplayFrame {
+            origin,
+            screen,
+            scale: monitor.scale,
+        })
+    }
+}
+
+impl Refusal {
+    pub fn display_unavailable(id: &str) -> Self {
+        Self::new(RefusalCode::CaptureUnavailable, format!(
+            "Display {id:?} is unknown or disconnected. Call get_desktop_state with metadata_only=\"display\" for current monitor names."
+        )).reason("display_not_found")
+    }
+}
+
+/// A monitor or composite desktop captured in one global action frame.
 pub struct RawDesktop {
     pub capture: RawCapture,
+    pub display_id: String,
+    pub origin: (i32, i32),
     /// The size desktop actions count in.
     pub screen: (u32, u32),
     /// `None` when it is how much denser the capture is than `screen`.
@@ -313,7 +416,7 @@ pub struct RawDesktop {
 }
 
 pub enum DesktopDetail {
-    /// The one display the OS calls main.
+    /// A single output captured at its backing resolution.
     Display,
     /// A frame over every output of a session, delivered in the units of
     /// `screen`.

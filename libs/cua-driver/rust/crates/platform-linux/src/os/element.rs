@@ -216,16 +216,17 @@ pub(crate) async fn refuse_if_disabled(
     Err(Refusal::new(RefusalCode::ElementDisabled, detail).target(pid, window))
 }
 
-/// The compositor snapshot a desktop-scope action is addressed in. One
-/// snapshot converts the action's points, places the overlay and sizes the
-/// virtual pointer, so they cannot disagree about the monitor layout.
-pub(crate) async fn desktop_input_space() -> Result<wayland::DesktopInputSpace, Refusal> {
-    let read = spawn_blocking(|| {
+/// Validate global points and size the virtual pointer from one layout.
+pub(crate) async fn desktop_input_space(
+    call: &cua_driver_core::command::Call,
+) -> Result<wayland::DesktopInputSpace, Refusal> {
+    let named = call.display_id() != "primary";
+    let read = spawn_blocking(move || {
         crate::interaction::admit_lock(LockScope::DesktopInput, None)?;
         if !wayland::is_wayland() {
             return Ok(wayland::DesktopInputSpace::default());
         }
-        wayland::DesktopInputSpace::current()
+        wayland::DesktopInputSpace::for_display(named)
     });
     worked(read.await)
 }

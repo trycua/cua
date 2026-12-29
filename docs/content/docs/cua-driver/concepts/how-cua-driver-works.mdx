@@ -38,7 +38,20 @@ a screenshot in one call. The tree says what is actionable (roles, labels, an
 `element_token` per element); the screenshot says which
 one, and shows what the tree omits or gets wrong. Pass
 `include_screenshot: false` to skip the image when you only need to re-index.
-`get_desktop_state` captures the whole primary display.
+
+`get_desktop_state` captures the default desktop. On macOS and Windows this
+is the primary display. On Linux it can span multiple monitors. Omitting
+`display_id` and passing `"primary"` select the same frame.
+
+To work on one monitor, call `get_desktop_state(metadata_only="display")` and
+choose a powered entry from `monitors`. For example, if the driver reports
+`DP-1`, call `get_desktop_state(display_id="DP-1")` and use
+`target: {kind: "desktop", display_id: "DP-1"}` on the action. Measure from the
+top left of that screenshot. The driver applies the monitor's position and
+scale, including for displays above or to the left of the main display.
+
+Each session remembers the latest actionable image for each display ID.
+If you supply a `capture_id`, use the same display ID as the capture.
 
 When neither the tree nor the browser view exposes the target, the optional
 [perception extension](#the-optional-perception-extension) can parse that same
@@ -52,7 +65,7 @@ Every input tool (`click`, `hover`, `type_text`, `press_key`, `scroll`,
 | Target | Coordinates | Delivery |
 | --- | --- | --- |
 | `{kind: "window", pid, window_id}` | Elements from that window's snapshot, or pixels in its screenshot | `background` (default) or `foreground` |
-| `{kind: "desktop", display_id: "primary"}` | Screen pixels from `get_desktop_state` | Foreground only |
+| `{kind: "desktop", display_id}` | Pixels from `get_desktop_state` for that display ID | Foreground only |
 
 The target is chosen per call; nothing is locked into a session. A malformed or
 ambiguous target fails before anything is sent.

@@ -12,7 +12,6 @@ use super::{
     pixel_route::{self, PointerGesture},
     px_frame,
     refuse::{bad_argument, needs_window},
-    screen::desktop_screenshot_point,
     window_target::native_window_id,
     Native,
 };
@@ -105,10 +104,7 @@ impl Native {
     async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let button = button(&input.action)?;
-        let points: Vec<(f64, f64)> = input
-            .waypoints(1.0)
-            .map(|(x, y)| desktop_screenshot_point(&input.call, x, y))
-            .collect();
+        let points = input.action.path.waypoints().to_vec();
         let to = *points.last().expect("drag has at least two waypoints");
         cover::check("drag", &input.call, points.clone()).await?;
         let aim = DragAim {

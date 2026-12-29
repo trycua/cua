@@ -5,7 +5,7 @@
 
 use super::super::capture::{screencopy_output, surface_identity_unproven};
 use super::super::ext_screencopy;
-use super::super::geometry::{crop_to_rect, fit_window, logical_output_size, rotate};
+use super::super::geometry::{crop_to_rect, fit_window, logical_output_size, orient};
 use super::*;
 use crate::capture::pixels;
 use cua_driver_core::image_utils::RgbaFrame;
@@ -186,8 +186,8 @@ pub(super) fn display_capture(wanted: Option<&str>) -> Result<DisplayCapture> {
     // Read the transforms on both sides of the copy: a change in between
     // would orient the buffer with a transform it was not taken in.
     let before = output_transforms()?;
-    let (frame, output) = screencopy_output(wanted)?;
-    let output = output.ok_or_else(|| {
+    let copy = screencopy_output(wanted)?;
+    let output = copy.name.ok_or_else(|| {
         anyhow!("niri capture needs the wl_output name (wl_output v4) of the copied output")
     })?;
     let transform = output_transforms()?
@@ -197,7 +197,7 @@ pub(super) fn display_capture(wanted: Option<&str>) -> Result<DisplayCapture> {
     if before.get(&output) != Some(&transform) {
         bail!("the transform of niri output {output:?} changed during capture");
     }
-    let pixels = orient(pixels(frame)?, transform)?;
+    let pixels = orient(pixels(copy.frame)?, transform)?;
     Ok(DisplayCapture {
         pixels,
         output,
@@ -244,17 +244,6 @@ pub(super) fn window_capture(xid: u64, pid: Option<u32>) -> Result<RgbaFrame> {
         (plan.width, plan.height),
         image::imageops::FilterType::Triangle,
     )
-}
-
-/// Orient output pixels to the logical layout. A nested niri also draws pure
-/// horizontal and vertical flips.
-fn orient(image: image::RgbaImage, transform: u32) -> Result<image::RgbaImage> {
-    match transform {
-        0..=3 => rotate(image, transform),
-        4 => Ok(image::imageops::flip_horizontal(&image)),
-        6 => Ok(image::imageops::flip_vertical(&image)),
-        other => bail!("niri output transform {other} is not supported for capture"),
-    }
 }
 
 #[cfg(test)]
@@ -542,9 +531,5 @@ mod tests {
             (red, blue)
         );
         assert_eq!(flip(0).unwrap(), img);
-        assert_eq!(
-            flip(5).unwrap_err().to_string(),
-            "niri output transform 5 is not supported for capture"
-        );
     }
 }

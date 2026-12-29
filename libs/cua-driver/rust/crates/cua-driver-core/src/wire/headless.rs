@@ -83,13 +83,13 @@ impl Os for Headless {
     fn acquire_foreground(&self, f: Self::Front) -> Result<Self::ForegroundGuard, Refusal> {
         match f {}
     }
-    fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+    fn window_action_size(&self, _: WindowTarget) -> Result<(u32, u32), Refusal> {
         unavailable()
     }
     fn captures(&self) -> Option<&CaptureService> {
         None
     }
-    fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
+    fn capture_display(&self, _: Option<&str>, _: u32) -> Result<RawDesktop, Refusal> {
         unavailable()
     }
     fn display(&self) -> Result<Display, Refusal> {

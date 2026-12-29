@@ -30,10 +30,16 @@ pub struct Call {
     pub desktop_scope: bool,
     /// `x,y` are screen pixels: `scope:"desktop"` or `coordinate_frame:"desktop"`.
     pub desktop_frame: bool,
+    /// The desktop screenshot and action selector. Omission means "primary".
+    pub display_id: Option<String>,
     pub capture_id: Option<String>,
 }
 
 impl Call {
+    pub fn display_id(&self) -> &str {
+        self.display_id.as_deref().unwrap_or("primary")
+    }
+
     /// An input that needs a desktop read may also carry an explicit image
     /// binding, or native points already resolved by the session.
     pub fn require_desktop_state(&self, tool: &'static str) -> Result<(), crate::os::Refusal> {

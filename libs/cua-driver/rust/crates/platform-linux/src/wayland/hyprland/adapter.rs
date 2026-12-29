@@ -80,7 +80,7 @@ impl WaylandCompositor for Adapter {
     }
 
     fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
-        capture_output(name).into()
+        crate::wayland::capture::grim_output(name).into()
     }
 
     fn display_transform(&self) -> Result<u32> {

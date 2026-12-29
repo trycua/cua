@@ -77,17 +77,23 @@ pub(super) fn logical_output_size(mode: (u32, u32), transform: u32) -> (u32, u32
     }
 }
 
-/// Rotate physical output pixels into logical layout orientation. Quarter and
-/// half turns are the same everywhere; an adapter handles any flip it supports.
-pub(super) fn rotate(image: image::RgbaImage, transform: u32) -> anyhow::Result<image::RgbaImage> {
+/// Map a copied buffer back to logical output orientation. A Wayland output
+/// transform flips around the vertical axis before turning counterclockwise.
+/// Undo it in reverse order, turning clockwise before any horizontal flip.
+pub(super) fn orient(image: image::RgbaImage, transform: u32) -> anyhow::Result<image::RgbaImage> {
     use image::imageops::*;
-    Ok(match transform {
-        0 => image,
-        1 => rotate90(&image),
+    let mut upright = match transform {
+        0 | 4 => image,
+        1 | 5 => rotate90(&image),
         2 => rotate180(&image),
-        3 => rotate270(&image),
-        other => anyhow::bail!("flipped output transform {other} is not supported"),
-    })
+        3 | 7 => rotate270(&image),
+        6 => return Ok(flip_vertical(&image)),
+        other => anyhow::bail!("invalid Wayland output transform {other}"),
+    };
+    if transform >= 4 {
+        flip_horizontal_in_place(&mut upright);
+    }
+    Ok(upright)
 }
 
 /// Window-local coordinates are logical. A compositor may supply physical
@@ -144,26 +150,24 @@ mod tests {
     }
 
     #[test]
-    fn capture_rotation_follows_the_output_transform() {
-        let red = image::Rgba([255, 0, 0, 255]);
-        let blue = image::Rgba([0, 0, 255, 255]);
-        let img = image::RgbaImage::from_fn(2, 1, |x, _| if x == 0 { red } else { blue });
-        let rotate = |transform| super::rotate(img.clone(), transform);
-        assert_eq!(rotate(0).unwrap(), img);
-        let quarter = rotate(1).unwrap();
-        assert_eq!(quarter.dimensions(), (1, 2));
-        assert_eq!(
-            (*quarter.get_pixel(0, 0), *quarter.get_pixel(0, 1)),
-            (red, blue)
-        );
-        let half = rotate(2).unwrap();
-        assert_eq!((*half.get_pixel(0, 0), *half.get_pixel(1, 0)), (blue, red));
-        let three = rotate(3).unwrap();
-        assert_eq!(three.dimensions(), (1, 2));
-        assert_eq!(
-            (*three.get_pixel(0, 0), *three.get_pixel(0, 1)),
-            (blue, red)
-        );
-        assert!(rotate(5).is_err());
+    fn capture_pixels_follow_all_eight_output_transforms() {
+        let image =
+            image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([(y * 3 + x + 1) as u8, 0, 0, 255]));
+        for (transform, expected) in [
+            (0, [1, 2, 3, 4, 5, 6]),
+            (1, [4, 1, 5, 2, 6, 3]),
+            (2, [6, 5, 4, 3, 2, 1]),
+            (3, [3, 6, 2, 5, 1, 4]),
+            (4, [3, 2, 1, 6, 5, 4]),
+            (5, [1, 4, 2, 5, 3, 6]),
+            (6, [4, 5, 6, 1, 2, 3]),
+            (7, [6, 3, 5, 2, 4, 1]),
+        ] {
+            let upright = orient(image.clone(), transform).unwrap();
+            assert_eq!(upright.dimensions(), logical_output_size((3, 2), transform));
+            let pixels: Vec<_> = upright.pixels().map(|pixel| pixel[0]).collect();
+            assert_eq!(pixels, expected, "transform {transform}");
+        }
+        assert!(orient(image, 8).is_err());
     }
 }

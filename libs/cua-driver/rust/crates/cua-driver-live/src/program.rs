@@ -409,20 +409,41 @@ impl View {
             x -= origin["x"].as_f64().context("invalid desktop origin")?;
             y -= origin["y"].as_f64().context("invalid desktop origin")?;
         }
-        ensure!(
-            (0.0..screen.width).contains(&x) && (0.0..screen.height).contains(&y),
-            "hover point outside the desktop frame"
-        );
-        let scale = if os::BOUNDS_IN_POINTS {
-            screen.scale_factor
+        // The default frame can be a composite or a single monitor. For a
+        // window crossing its edge, choose the output under the checked point.
+        let inside = |x, y, w, h| (0.0..w).contains(&x) && (0.0..h).contains(&y);
+        let (display_id, x, y, scale) = if inside(x, y, screen.width, screen.height) {
+            ("primary", x, y, screen.scale_factor)
         } else {
-            1.0
+            screen
+                .extensions
+                .get("monitors")
+                .and_then(Value::as_array)
+                .and_then(|outputs| {
+                    outputs.iter().find_map(|output| {
+                        let x = x - output["frame_x"].as_f64()?;
+                        let y = y - output["frame_y"].as_f64()?;
+                        if output["powered"] != true
+                            || !inside(x, y, output["width"].as_f64()?, output["height"].as_f64()?)
+                        {
+                            return None;
+                        }
+                        Some((
+                            output["display_id"].as_str()?,
+                            x,
+                            y,
+                            output["scale"].as_f64()?,
+                        ))
+                    })
+                })
+                .context("hover point outside the desktop frame")?
         };
+        let scale = if os::BOUNDS_IN_POINTS { scale } else { 1.0 };
         ensure!(scale > 0.0, "invalid desktop scale");
         let mut args = json!({
             "x": (x * scale).floor() as i64, "y": (y * scale).floor() as i64
         });
-        args["target"] = json!({"kind":"desktop","display_id":"primary"});
+        args["target"] = json!({"kind":"desktop","display_id":display_id});
         if let Some(dwell) = os::move_dwell_ms() {
             args["dwell_ms"] = json!(dwell);
         }
@@ -1122,6 +1143,37 @@ mod tests {
             steps[0]["hover"]["target"],
             json!({"kind":"desktop","display_id":"primary"})
         );
+    }
+
+    #[test]
+    fn foreground_hover_can_cross_from_primary_to_an_awake_adjacent_monitor() {
+        let mut current = view();
+        current.bounds = Some(WindowBounds {
+            x: -120.,
+            y: 50.,
+            width: 200.,
+            height: 120.,
+        });
+        let mut desktop: ScreenSizeOutput = serde_json::from_value(json!({
+            "width":1920, "height":1080, "scale_factor":1,
+            "frame_origin":{"x":0,"y":0},
+            "monitors":[{"display_id":"left","frame_x":-1280,"frame_y":-100,
+                "width":1280,"height":720,"powered":true,"scale":2}]
+        }))
+        .unwrap();
+        let left = current.hover([20, 15], Some(&desktop)).unwrap();
+        let scale = if os::BOUNDS_IN_POINTS { 2 } else { 1 };
+        assert_eq!(
+            left["target"],
+            json!({"kind":"desktop","display_id":"left"})
+        );
+        assert_eq!(left["x"], 1200 * scale);
+        assert_eq!(left["y"], 180 * scale);
+        let right = current.hover([70, 15], Some(&desktop)).unwrap();
+        assert_eq!(right["target"]["display_id"], "primary");
+        assert_eq!(right["x"], 20);
+        desktop.extensions.get_mut("monitors").unwrap()[0]["powered"] = json!(false);
+        assert!(current.hover([20, 15], Some(&desktop)).is_err());
     }
 
     #[test]

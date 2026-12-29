@@ -92,8 +92,12 @@ fn run(command: &mut Command, stderr: &Path, deadline: Instant) -> Result<(), Mi
     Err(Miss::error(detail.trim_end_matches(": ")))
 }
 
-/// Capture a window, or the main display without one.
-pub(super) fn capture(window: Option<u32>, deadline: Instant) -> Result<RgbaFrame, Miss> {
+pub(super) enum Target {
+    Window(u32),
+    Display(core_graphics::display::CGDirectDisplayID),
+}
+
+pub(super) fn capture(target: Target, deadline: Instant) -> Result<RgbaFrame, Miss> {
     if disabled() {
         return Err(off());
     }
@@ -101,9 +105,22 @@ pub(super) fn capture(window: Option<u32>, deadline: Instant) -> Result<RgbaFram
     let image = dir.0.join("image.png");
     let mut command = Command::new(TOOL);
     command.arg("-x"); // no sound
-    if let Some(window) = window {
-        // No shadow.
-        command.args(["-o", "-l", &window.to_string()]);
+    match target {
+        Target::Window(id) => {
+            command.args(["-o", "-l", &id.to_string()]);
+        }
+        Target::Display(id) if id == super::displays::main_id() => {
+            command.arg("-m");
+        }
+        Target::Display(id) => {
+            // -D takes an ordinal, not a CGDirectDisplayID. Use the selected
+            // display's global point rectangle, including signed origins.
+            let frame = super::displays::bounds(id);
+            command.arg(format!(
+                "-R{},{},{},{}",
+                frame.x, frame.y, frame.width, frame.height
+            ));
+        }
     }
     run(command.arg(&image), &dir.0.join("stderr.txt"), deadline)?;
     let png = fs::read(&image).map_err(Miss::error)?;

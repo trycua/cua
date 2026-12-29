@@ -350,7 +350,7 @@ pub(crate) fn facts(window: &Window) -> WindowFacts {
         frame: info.map(|w| Frame::Pixels(w.x, w.y, w.width, w.height)),
         scale: match window.x11 {
             Some(_) => Some(1.0),
-            None => wayland::desktop_layout()
+            None => wayland::desktop_layout(false)
                 .ok()
                 .flatten()
                 .map(|layout| layout.frame.scale),

@@ -43,12 +43,13 @@ pub fn normalize_action_target(tool_name: &str, args: &mut Value) -> Result<(), 
             "{tool_name} does not accept a per-call target"
         )));
     }
-    if object.contains_key("scope")
+    if object.contains_key("display_id")
+        || object.contains_key("scope")
         || object.contains_key("pid")
         || object.contains_key("window_id")
     {
         return Err(invalid_target(
-            "target cannot be combined with legacy scope, pid, or window_id fields",
+            "target cannot be combined with legacy scope, display_id, pid, or window_id fields",
         ));
     }
     let Some(target) = target.as_object() else {
@@ -76,21 +77,24 @@ pub fn normalize_action_target(tool_name: &str, args: &mut Value) -> Result<(), 
             object.insert("window_id".into(), Value::Number(window_id.into()));
         }
         Some("desktop") => {
-            let display_id = target
-                .get("display_id")
-                .and_then(Value::as_str)
-                .filter(|display_id| !display_id.is_empty())
-                .ok_or_else(|| invalid_target("desktop target requires display_id"))?;
-            if target.len() != 2 {
+            if target
+                .keys()
+                .any(|key| !matches!(key.as_str(), "kind" | "display_id"))
+            {
                 return Err(invalid_target(
                     "desktop target accepts only kind and display_id",
                 ));
             }
-            if display_id != "primary" {
-                return Err(invalid_target(
-                    "this release supports only display_id='primary'",
-                ));
-            }
+            let display_id = match target.get("display_id") {
+                None => "primary",
+                Some(Value::String(id)) if !id.trim().is_empty() => id,
+                _ => {
+                    return Err(invalid_target(
+                        "display_id must be a non-empty monitor name",
+                    ))
+                }
+            };
+            object.insert("display_id".into(), Value::String(display_id.into()));
             object.insert("scope".into(), Value::String("desktop".into()));
         }
         Some(_) => return Err(invalid_target("target.kind must be window or desktop")),
@@ -190,6 +194,24 @@ mod tests {
         normalize_action_target("click", &mut desktop).unwrap();
         assert_eq!(desktop["scope"], "desktop");
         assert!(desktop.get("pid").is_none());
+        let mut default = json!({"target":{"kind":"desktop"},"x":1,"y":2});
+        normalize_action_target("click", &mut default).unwrap();
+        assert_eq!(default, desktop);
+    }
+
+    #[test]
+    fn desktop_targets_keep_the_exact_monitor_name_for_dispatch() {
+        for name in ["primary", "DP-1", "display-7", r"\\.\DISPLAY2"] {
+            for tool in TARGETED_TOOLS {
+                let mut args = json!({"target":{"kind":"desktop","display_id":name}});
+                normalize_action_target(tool, &mut args).unwrap();
+                assert_eq!(args, json!({"scope":"desktop","display_id":name}));
+                assert_eq!(
+                    crate::command::Call::parse(&args).display_id.as_deref(),
+                    Some(name)
+                );
+            }
+        }
     }
 
     #[test]
@@ -199,7 +221,9 @@ mod tests {
                 "scope": "desktop",
                 "target": {"kind": "desktop", "display_id": "primary"}
             }),
-            json!({"target": {"kind": "desktop", "display_id": "secondary"}}),
+            json!({"target": {"kind": "desktop", "display_id": ""}}),
+            json!({"target": {"kind": "desktop", "display_id": "  "}}),
+            json!({"target": {"kind": "desktop", "display_id": 9}}),
             json!({"target": {"kind": "window", "pid": 7, "window_id": 0}}),
         ] {
             assert!(normalize_action_target("click", &mut args).is_err());

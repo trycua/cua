@@ -223,7 +223,33 @@ pub struct Click {
     pub recorded: Option<Arc<crate::recording::DispatchClick>>,
 }
 
+impl Call {
+    /// Resolve a selector on the blocking OS worker for both implicit frames
+    /// and atomic admission of a named capture.
+    pub(crate) async fn live_display(&self, os: &impl Os) -> Result<super::DisplayFrame, Refusal> {
+        let os = os.clone();
+        let selector = self.display_id.clone();
+        crate::desktop_state::spawn_blocking(move || os.display()?.frame(selector.as_deref()))
+            .await
+            .map_err(Refusal::task)?
+    }
+}
+
 impl<B: Os> Input<B, Click> {
+    /// The adapter admits a click at its last preflight, after any local
+    /// refusals. In either case the point is ready for native input.
+    pub async fn desktop_point(&self, os: &B) -> Result<(f64, f64), Refusal> {
+        if self.call.capture_id.is_some() {
+            return Ok(self.admit_pixels(os, false, &[]).await?.point());
+        }
+        self.point.ok_or_else(|| {
+            Refusal::new(
+                super::RefusalCode::InvalidArguments,
+                "A desktop click requires x and y.",
+            )
+        })
+    }
+
     /// Recording precedes admission. Use the named image's own transform even
     /// if a newer screenshot has since replaced the window's default scale.
     pub(crate) fn recording_point(&self, os: &B) -> Option<(f64, f64)> {
@@ -235,16 +261,16 @@ impl<B: Os> Input<B, Click> {
             let capture = captures
                 .read_for_perception(id.parse().ok()?, &binding)
                 .ok()?;
-            let target = if self.desktop {
-                CaptureTarget::PrimaryDesktop
-            } else {
-                CaptureTarget::Window {
-                    pid: self.pid,
-                    window_id: self.window_id?,
+            let matches = match capture.target() {
+                CaptureTarget::Desktop { display_id, .. } => {
+                    self.desktop && display_id == self.call.display_id()
                 }
+                CaptureTarget::Window { pid, window_id } => {
+                    !self.desktop && self.pid == *pid && self.window_id == Some(*window_id)
+                }
+                CaptureTarget::BrowserTab { .. } => false,
             };
-            return (capture.target() == &target)
-                .then(|| capture.screenshot_to_action().apply(x, y));
+            return matches.then(|| capture.screenshot_to_action().apply(x, y));
         }
         if self.desktop || self.call.desktop_frame {
             return Some((x, y));
@@ -277,19 +303,25 @@ impl<B: Os, T> Input<B, T> {
         if self.index().is_some() || !self.desktop && self.call.desktop_frame {
             return Err(invalid());
         }
-        let window = if self.desktop {
-            None
-        } else {
-            Some(super::WindowTarget::new(
-                self.pid,
-                self.window_id.ok_or_else(invalid)?,
-            ))
-        };
         let service = os.captures().ok_or_else(invalid)?;
-        let native = os.clone();
-        let live = crate::desktop_state::spawn_blocking(move || native.action_size(window))
-            .await
-            .map_err(Refusal::task)??;
-        service.admit_pixels(&self.call, window, live, point, path, preview)
+        let (target, size) = if self.desktop {
+            let frame = self.call.live_display(os).await?;
+            (
+                crate::capture_runtime::CaptureTarget::desktop(
+                    self.call.display_id(),
+                    frame.origin,
+                ),
+                frame.screen,
+            )
+        } else {
+            let window = super::WindowTarget::new(self.pid, self.window_id.ok_or_else(invalid)?);
+            let native = os.clone();
+            let size =
+                crate::desktop_state::spawn_blocking(move || native.window_action_size(window))
+                    .await
+                    .map_err(Refusal::task)??;
+            (window.into(), size)
+        };
+        service.admit_pixels(&self.call, target, size, point, path, preview)
     }
 }

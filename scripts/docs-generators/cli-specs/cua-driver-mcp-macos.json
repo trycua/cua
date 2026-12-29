@@ -572,9 +572,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
+      "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). Use the same display_id as get_desktop_state, defaulting to \"primary\".",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -681,9 +682,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -847,9 +849,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -984,9 +987,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -1128,9 +1132,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -1327,9 +1332,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -1433,7 +1439,7 @@
    "read_only": false
   },
   {
-   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass metadata_only \"display\" or \"pointer\".",
+   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass metadata_only \"display\" or \"pointer\".",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -1464,6 +1470,11 @@
        "height"
       ],
       "type": "object"
+     },
+     "display_id": {
+      "description": "Monitor name from metadata_only=\"display\". Omit or use \"primary\"\nfor the default desktop. Use the same display_id on desktop actions.",
+      "minLength": 1,
+      "type": "string"
      },
      "display_only": {
       "description": "Default false. Returns pixels for display without registering an action capture or changing the frame of desktop-scope x/y. The image cannot ground input actions.",

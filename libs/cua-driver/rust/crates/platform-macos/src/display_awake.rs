@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
-use core_graphics::display::CGDisplay;
+use core_graphics::display::{CGDirectDisplayID, CGDisplay};
 use cua_driver_core::tool_activity::IdleHold;
 
 use crate::events::AxWait;
@@ -82,7 +82,7 @@ extern "C" {
     fn IOPMAssertionRelease(assertion_id: IOPMAssertionID) -> IOReturn;
 }
 
-/// The main display stayed off, so there is nothing to capture.
+/// The selected display stayed off, so there is nothing to capture.
 #[derive(Debug)]
 pub struct DisplayAsleep;
 
@@ -106,18 +106,17 @@ impl std::error::Error for DisplayAsleep {}
 /// [`WAKE_WAIT`] for an active display, then up to [`SHIELD_WAIT`] for an
 /// unlocked session to drop the login shield and [`SHIELD_FADE`] for the
 /// desktop to fade in.
-pub fn wake_for_capture() -> Result<(), DisplayAsleep> {
-    if !display_off() {
+pub fn wake_for_capture(id: CGDirectDisplayID) -> Result<(), DisplayAsleep> {
+    let display = CGDisplay::new(id);
+    let awake = || display.is_active() && !display.is_asleep();
+    if awake() {
         return Ok(());
     }
     // The screen and session notifications wake both waits.
     crate::session::install_screen_lock_observer();
     let wait = AxWait::for_displays();
     declare_user_activity();
-    if wait
-        .until(WAKE_WAIT, |_| (!display_off()).then_some(()))
-        .is_none()
-    {
+    if wait.until(WAKE_WAIT, |_| awake().then_some(())).is_none() {
         return Err(DisplayAsleep);
     }
     if wait
@@ -129,10 +128,6 @@ pub fn wake_for_capture() -> Result<(), DisplayAsleep> {
         std::thread::sleep(SHIELD_FADE);
     }
     Ok(())
-}
-
-fn display_off() -> bool {
-    !CGDisplay::active_display_count().is_ok_and(|count| count > 0) || CGDisplay::main().is_asleep()
 }
 
 fn declare_user_activity() {

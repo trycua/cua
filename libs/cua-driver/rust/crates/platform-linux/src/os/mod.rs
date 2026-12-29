@@ -24,7 +24,7 @@ mod permissions_report;
 mod process;
 pub(crate) mod reach;
 pub(crate) mod refuse;
-mod screen;
+pub(crate) mod screen;
 mod scroll;
 mod sent;
 mod text;
@@ -146,21 +146,13 @@ impl Os for Native {
             desktop: 0,
         }
     }
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
-        match window {
-            Some(target) => {
-                let (pid, xid) = (target.pid.0, target.window.0);
-                self.verify_window(target)?;
-                Ok(crate::desktop::desktop()
-                    .capture_window_image_with_overlay_report(xid, Some(pid))?
-                    .0
-                    .native)
-            }
-            None => {
-                let screen = self.display()?;
-                Ok((screen.width as u32, screen.height as u32))
-            }
-        }
+    fn window_action_size(&self, target: WindowTarget) -> Result<(u32, u32), Refusal> {
+        let (pid, xid) = (target.pid.0, target.window.0);
+        self.verify_window(target)?;
+        Ok(crate::desktop::desktop()
+            .capture_window_image_with_overlay_report(xid, Some(pid))?
+            .0
+            .native)
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.capture_service)
@@ -168,8 +160,8 @@ impl Os for Native {
     fn admit_capture(&self) -> anyhow::Result<()> {
         crate::interaction::admit_lock(LockScope::Capture, None)
     }
-    fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
-        screen::capture_display()
+    fn capture_display(&self, display_id: Option<&str>, _cap: u32) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id)
     }
     fn display(&self) -> Result<Display, Refusal> {
         screen::display()

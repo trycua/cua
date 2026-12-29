@@ -1039,6 +1039,53 @@ impl XGetImageSession {
     }
 }
 
+#[test]
+fn a_monitor_crop_uses_the_output_offset_in_the_full_root_or_composite() {
+    use cua_driver_core::os::DisplayFrame;
+    for origin in [(0, 0), (-3, -2)] {
+        let full = DisplayFrame {
+            origin,
+            screen: (5, 4),
+            scale: 2.,
+        };
+        let output = DisplayFrame {
+            origin: (origin.0 + 3, origin.1 + 2),
+            screen: (2, 2),
+            scale: 1.,
+        };
+        let pixels = || RgbaFrame {
+            width: 5,
+            height: 4,
+            format: Default::default(),
+            pixels: (0..20).flat_map(|i| [i, 0, 0, 255]).collect(),
+        };
+        let image = full.crop_output(pixels(), output).unwrap();
+        assert_eq!(image.dimensions().unwrap(), output.screen);
+        assert_eq!(
+            image.pixels.iter().step_by(4).copied().collect::<Vec<_>>(),
+            [13, 14, 18, 19]
+        );
+        let dense = RgbaFrame {
+            width: 10,
+            height: 8,
+            format: Default::default(),
+            pixels: (0..80).flat_map(|i| [i, 0, 0, 255]).collect(),
+        };
+        let dense = full.crop_output(dense, output).unwrap();
+        assert_eq!(dense.dimensions().unwrap(), (4, 4));
+        assert_eq!(dense.pixels[0], 46);
+        assert!(full
+            .crop_output(
+                pixels(),
+                DisplayFrame {
+                    screen: (3, 2),
+                    ..output
+                }
+            )
+            .is_err());
+    }
+}
+
 /// Capture the desktop through its native backend.
 pub fn screenshot_display_image() -> Result<RgbaFrame> {
     crate::desktop::desktop()

@@ -11,11 +11,14 @@
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, GetDpiForMonitor, GetThreadDpiAwarenessContext,
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
 /// Configure the current Cua-owned thread to use the physical-pixel coordinate
 /// contract expected by the Windows backend.
@@ -69,6 +72,8 @@ pub fn current_thread_uses_per_monitor_v2() -> bool {
 
 /// One display monitor in physical pixels.
 pub(crate) struct Monitor {
+    pub(crate) name: String,
+    pub(crate) primary: bool,
     /// Left, top, right, bottom.
     pub(crate) bounds: (i32, i32, i32, i32),
     /// Physical pixels per logical pixel.
@@ -85,11 +90,38 @@ pub(crate) fn monitors() -> Vec<Monitor> {
     ) -> BOOL {
         let monitors = &mut *(data.0 as *mut Vec<Monitor>);
         if let Some(rect) = rect.as_ref() {
+            // Use the device name, never the enumeration index. Two monitors
+            // can have the same resolution and can exchange places.
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let described = GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool();
+            let len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let (name, primary) = if described && len > 0 {
+                (
+                    String::from_utf16_lossy(&info.szDevice[..len]),
+                    info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                )
+            } else {
+                (
+                    format!("display-{}", monitor.0 as usize),
+                    rect.left == 0 && rect.top == 0,
+                )
+            };
             let (mut dpi, mut dpi_y) = (0, 0);
             let known = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
             monitors.push(Monitor {
+                name,
+                primary,
                 bounds: (rect.left, rect.top, rect.right, rect.bottom),
-                scale: known.map_or(1.0, |()| f64::from(dpi) / 96.0),
+                scale: if known.is_ok() && dpi > 0 {
+                    f64::from(dpi) / 96.0
+                } else {
+                    1.0
+                },
             });
         }
         BOOL(1)

@@ -67,10 +67,12 @@ impl Native {
     }
 
     async fn scroll_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
-        let (x, y) = input.point.unwrap_or_default();
+        let point = input
+            .call
+            .desktop_pixel(input.point.unwrap_or_default(), f64::trunc);
         // On the desktop a page is one detent too.
         let (ticks, horizontal) = detents(&input.action, 1);
-        blocking(move || mouse::wheel((x as i32, y as i32), ticks, horizontal)).await??;
+        blocking(move || mouse::wheel(point, ticks, horizontal)).await??;
         Ok(on_desktop())
     }
 

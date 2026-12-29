@@ -350,8 +350,8 @@ fn capture_provenance(
             target_id: target_id.clone(),
             tab_id: tab_id.clone(),
         },
-        CaptureTarget::PrimaryDesktop => VisualCaptureSource::PrimaryDesktop {
-            display_id: "primary".into(),
+        CaptureTarget::Desktop { display_id, .. } => VisualCaptureSource::PrimaryDesktop {
+            display_id: display_id.clone(),
         },
     };
     let [m11, m12, m21, m22, tx, ty] = capture.screenshot_to_action().coefficients();
@@ -613,7 +613,7 @@ mod tests {
         let id = service
             .publish(CapturePublication {
                 png_bytes: png,
-                target: CaptureTarget::PrimaryDesktop,
+                target: CaptureTarget::desktop("primary", (0, 0)),
                 encoded_dimensions: EncodedScreenshotDimensions::new(1, 1).unwrap(),
                 native_action_dimensions: NativeActionDimensions::new(1, 1).unwrap(),
                 screenshot_to_action: ScreenshotToActionTransform::identity(),
@@ -1120,7 +1120,7 @@ else:
             .admit_action(crate::capture_runtime::CaptureActionRequest {
                 capture_id: service.parse_capture_id(&capture_id).unwrap(),
                 binding: action_binding.clone(),
-                target: CaptureTarget::PrimaryDesktop,
+                target: CaptureTarget::desktop("primary", (0, 0)),
                 current_native_action_dimensions: NativeActionDimensions::new(1, 1).unwrap(),
                 screenshot_x: 0.5,
                 screenshot_y: 0.5,
@@ -1133,7 +1133,7 @@ else:
                 .admit_action(crate::capture_runtime::CaptureActionRequest {
                     capture_id: service.parse_capture_id(&capture_id).unwrap(),
                     binding: action_binding,
-                    target: CaptureTarget::PrimaryDesktop,
+                    target: CaptureTarget::desktop("primary", (0, 0)),
                     current_native_action_dimensions: NativeActionDimensions::new(1, 1).unwrap(),
                     screenshot_x: 0.5,
                     screenshot_y: 0.5,

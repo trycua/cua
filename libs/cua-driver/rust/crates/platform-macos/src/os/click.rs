@@ -20,7 +20,6 @@ use super::{
     pixel_route::{self, PixelClickRoute},
     px_frame,
     refuse::{bad_argument, input_failed},
-    screen,
     timing::Steps,
     Native,
 };
@@ -465,12 +464,7 @@ impl Native {
     /// Click a point of the desktop screenshot, whatever window is there.
     async fn desktop_click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let call = &input.call;
-        let (shot_x, shot_y) = input.point.expect("desktop click requires a point");
-        let (x, y) = if call.capture_id.is_some() {
-            input.admit_pixels(self, false, &[]).await?.point()
-        } else {
-            screen::desktop_screenshot_point(call, shot_x, shot_y)
-        };
+        let (x, y) = input.desktop_point(self).await?;
         let Click {
             button,
             count,
@@ -556,7 +550,7 @@ impl Native {
                 let target = WindowTarget::new(pid as u32, wid.into());
                 self.state
                     .captures
-                    .admit_pixels(call, Some(target), frame.native_size, (x, y), &[], false)?
+                    .admit_pixels(call, target.into(), frame.native_size, (x, y), &[], false)?
                     .point()
             } else {
                 (x, y)

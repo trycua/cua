@@ -12,6 +12,8 @@
 //!
 //! - this machine's Spaces list within [`LOCAL_BUDGET`], and the list is
 //!   never empty while they exist;
+//! - the whole list is there within [`LIST_BUDGET`], also when the Spaces
+//!   API (team names) does not answer;
 //! - every Space on a computer that answers is reached within
 //!   [`ONLINE_BUDGET`];
 //! - every Space on an offline or unresponsive computer is marked within
@@ -24,7 +26,7 @@
 //! (default 10) Spaces each. Each scenario prints a `SCALE` line.
 
 use cua_host::relay::RegisterRequest;
-use cua_host::testing::FakeRelay;
+use cua_host::testing::{FakeRelay, FakeSpacesApi};
 use cua_spaces::relay::{AccountTokens, StaticToken};
 use cua_spaces::{RelayAccount, Spaces};
 use cua_spacesd_client::testing::{Fault, FaultProxy, MockAuth, MockServer};
@@ -88,6 +90,9 @@ struct World {
     relay: FakeRelay,
     /// In front of the relay: its faults are the relay's.
     relay_link: FaultProxy,
+    /// In front of the Spaces API: its faults are the API's.
+    api_link: FaultProxy,
+    _api: FakeSpacesApi,
     computers: Vec<Computer>,
     local: Vec<String>,
     _local_env: MockServer,
@@ -105,6 +110,10 @@ impl World {
         relay.set_refuse_offline(true);
         let relay_link =
             FaultProxy::start(relay.url.trim_start_matches("http://").parse().unwrap()).await;
+        let api = FakeSpacesApi::start().await;
+        api.add_account(TOKEN, "ada", "ada@example.com");
+        let api_link =
+            FaultProxy::start(api.url.trim_start_matches("http://").parse().unwrap()).await;
         let client = cua_host::RelayClient::new(&relay.url).unwrap();
         let mut computers = Vec::new();
         let mut n = 1;
@@ -193,6 +202,8 @@ impl World {
             home,
             relay,
             relay_link,
+            api_link,
+            _api: api,
             computers,
             local,
             _local_env: local_env,
@@ -237,7 +248,10 @@ impl World {
     fn spaces_with(&self, tokens: Arc<dyn AccountTokens>) -> Spaces {
         Spaces::builder()
             .home(&self.home)
-            .relay(RelayAccount::new(self.relay_link.url(), tokens))
+            .relay(
+                RelayAccount::new(self.relay_link.url(), tokens)
+                    .with_spaces_api(self.api_link.url()),
+            )
             .build()
     }
 
@@ -462,6 +476,19 @@ async fn scale_slow_and_unresponsive_computers() {
     let spaces = w.spaces();
     let run = app_poll(&w, &spaces, &health).await;
     check("slow_and_unresponsive", &run, n);
+}
+
+/// The Spaces API only adds team names: one that never answers does not hold
+/// up the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scale_unresponsive_spaces_api() {
+    let (w, n) = world().await;
+    w.api_link.set(Fault::Blackhole);
+    let health = vec![Health::Online; w.computers.len()];
+    let spaces = w.spaces();
+    let run = app_poll(&w, &spaces, &health).await;
+    check("unresponsive_spaces_api", &run, n);
+    assert_eq!(w.api_link.accepted(), 1, "the Spaces API was asked once");
 }
 
 /// Computers come back: reachable on the next poll, with no ghost and no

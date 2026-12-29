@@ -51,10 +51,12 @@ function Current() {
 // happy-dom rejects the animations that unmounting cancels
 MotionGlobalConfig.skipAnimations = true;
 
+let container: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  root = createRoot(document.createElement('div'));
+  container = document.createElement('div');
+  root = createRoot(container);
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -100,5 +102,30 @@ describe('choosing a computer', () => {
 
     expect(currentComputerId).toBe('3');
     expect(selected()).toBe('2');
+  });
+});
+
+describe('a chat without messages', () => {
+  it('says why nothing was sent', async () => {
+    const adapters = {
+      persistence: { loadChats: async () => [], saveChat: async (c: Chat) => c },
+      computer: { listComputers: async () => computers },
+      inference: { getAvailableModels: async () => [] },
+    } as unknown as PlaygroundAdapters;
+    await act(async () =>
+      root.render(
+        <PlaygroundProvider adapters={adapters}>
+          <ChatProvider chat={chat}>
+            <ChatContent />
+          </ChatProvider>
+        </PlaygroundProvider>
+      )
+    );
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => input.onInputChange('go'));
+    await act(async () => input.onSendMessage());
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Please select a model before sending a message.'
+    );
   });
 });

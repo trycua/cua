@@ -77,8 +77,7 @@ export function ComputerSelector({
   };
 
   const value =
-    selectedComputer &&
-    computers.find((c: Computer) => c.name === selectedComputer.name) !== undefined
+    selectedComputer && computers.some((c) => getComputerId(c) === getComputerId(selectedComputer))
       ? getComputerId(selectedComputer)
       : '';
 

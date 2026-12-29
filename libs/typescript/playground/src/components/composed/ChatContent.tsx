@@ -98,7 +98,7 @@ export function ChatContent({
   const chatDispatch = useChatDispatch();
   const hasAutoSentRef = useRef(false);
 
-  const { processedMessages, computer, model, currentInput, id: chatId } = chatState;
+  const { processedMessages, chatError, computer, model, currentInput, id: chatId } = chatState;
   const isGenerating = useIsChatGenerating(chatId);
 
   const handleSelectPrompt = (prompt: string) => {
@@ -217,6 +217,14 @@ export function ChatContent({
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.3, delay: 0.15 }}
           >
+            {chatError && (
+              <div role="alert" className="mb-4">
+                <p className="font-medium text-red-600 text-sm dark:text-red-400">Request Failed</p>
+                <p className="mt-1 text-neutral-700 text-sm dark:text-neutral-300">
+                  {chatError.message}
+                </p>
+              </div>
+            )}
             {vmStatusBanner}
             <ChatInput
               currentInput={currentInput}

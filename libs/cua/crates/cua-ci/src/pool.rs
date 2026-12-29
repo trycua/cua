@@ -67,7 +67,7 @@ const CAPACITY_RETRY_MS: u64 = 30_000;
 /// A started wrapper that has not written its pid by now never started.
 const START_GRACE_MS: u64 = 120_000;
 /// A guest that has not answered this many status checks in a row is lost.
-const GUEST_UNREACHABLE_CHECKS: u32 = 20;
+pub(crate) const GUEST_UNREACHABLE_CHECKS: u32 = 20;
 /// How long a Space create may take.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// Guest commands.
@@ -400,8 +400,16 @@ impl Pool {
         row.label(SPACE_LABEL_POOL) == Some(self.cfg.name.as_str())
     }
 
+    /// The runner has a name this pool gives: its prefix and a slot id
+    /// ([`Pool::new_slot_id`]). The prefix alone is not enough: the runners
+    /// of a pool `acme-mac` start with the prefix of a pool `acme` too.
     fn runner_is_ours(&self, r: &Runner) -> bool {
-        r.name.starts_with(&format!("{}-", self.cfg.prefix()))
+        r.name
+            .strip_prefix(&self.cfg.prefix())
+            .and_then(|n| n.strip_prefix('-'))
+            .is_some_and(|id| {
+                id.len() == 8 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
     }
 
     /// One reconcile pass. Returns the slots to provision (what
@@ -672,7 +680,7 @@ impl Pool {
             && let Some(a) = assigned
             && let Some(at) = crate::perf::timers::parse_iso_ms(&a)
         {
-            let host_at = (at as i64 - s.perf.guest_offset_ms.unwrap_or(0)).max(0) as u64;
+            let host_at = crate::perf::timers::host_ms(at, s.perf.guest_offset_ms.unwrap_or(0));
             s = self.mark_busy(&s, host_at.min(now));
         }
         if let Some(r) = &runner {
@@ -826,11 +834,16 @@ impl Pool {
                 ),
             }
         }
+        self.sweep_golden_builds(spaces, all).await;
         let Some(runners) = runners else { return };
         let slots = self.slots();
         for r in runners.iter().filter(|r| self.runner_is_ours(r)) {
-            let owned =
-                slots.iter().any(|s| s.runner_id == Some(r.id)) || adopted_runners.contains(&r.id);
+            // By name too: a runner is at GitHub before its slot knows its id
+            // (the job's files are still on their way into the VM).
+            let owned = slots
+                .iter()
+                .any(|s| s.runner_id == Some(r.id) || s.name == r.name)
+                || adopted_runners.contains(&r.id);
             if owned && !all {
                 continue;
             }
@@ -1473,8 +1486,12 @@ impl Pool {
             );
             self.rt.lock().expect("rt").last_sweep_ms = None;
         }
+        // Before the slot goes: whoever waits for the job sees the slot
+        // disappear and then reads how it ended.
+        let ran_job = ran_job || s.perf.ran;
+        self.record_end(&s, reason, ran_job);
         self.remove_slot(id);
-        self.after_teardown(&s, reason, ran_job || s.perf.ran).await;
+        self.after_teardown(&s, ran_job).await;
         let mut e = Event::new(self.now(), EventKind::SlotDeleted)
             .slot(id)
             .space(s.space_id.as_deref())
@@ -1516,7 +1533,7 @@ impl Pool {
                     .detail("copying runner logs timed out".to_string()),
             ),
         }
-        std::fs::read_to_string(dir.join("cua-run.log"))
+        guest::read_console(&dir.join("cua-run.log"))
             .map(|t| guest::parse_console(&t))
             .unwrap_or_default()
     }

@@ -472,17 +472,13 @@ def _run_env_worker(env_config, recv_queue, send_queue, worker_id, env_class):
     send_queue.put((worker_id, env_ret, meta_info))
 
     while True:
-        item = recv_queue.get()
-        wid, action, _ = item
+        wid, action, _ = recv_queue.get()
         if wid is None and action is None:
             break
         assert wid == worker_id
-        env_ret, meta_info = env.step(action)
+        # The action after a finished episode is ignored and starts the next one.
+        env_ret, meta_info = env.reset() if env_ret["done"] else env.step(action)
         send_queue.put((worker_id, env_ret, meta_info))
-        if env_ret["done"]:
-            item = recv_queue.get()
-            env_ret, meta_info = env.reset()
-            send_queue.put((worker_id, env_ret, meta_info))
 
 
 class MultiTurnDataloader:
@@ -833,11 +829,9 @@ class MultiTurnDataloader:
         """Close all workers and clean up resources."""
         self._running = False
 
-        # Signal workers to stop - send twice because worker may be waiting
-        # at either the outer loop or inner loop (after episode done)
+        # Signal workers to stop
         for wid in range(self.num_envs):
             try:
-                self._action_queues[wid].put((None, None, None))
                 self._action_queues[wid].put((None, None, None))
             except Exception:
                 pass

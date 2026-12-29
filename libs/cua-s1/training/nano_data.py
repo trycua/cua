@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +41,7 @@ try:
 except ImportError:  # pragma: no cover - only needed for the multimodal path
     Image = None  # type: ignore[assignment]
 
-from cua_bench_s1.task import CuaTask, load_jsonl
+from cua_bench_s1.task import CuaTask, load_jsonl, resolve_screenshot
 
 
 @dataclass(frozen=True)
@@ -164,7 +164,11 @@ def build_split(
     tasks = load_jsonl(tasks_path)
     examples: list[PreparedExample] = []
     for task in tasks:
-        examples.extend(explode_task(task, modality))
+        screenshot = resolve_screenshot(task, Path(tasks_path).parent)
+        examples.extend(
+            replace(example, screenshot=str(screenshot)) if example.screenshot else example
+            for example in explode_task(task, modality)
+        )
     if not examples:
         raise ValueError(f"no {modality} examples found in {tasks_path}")
 
@@ -227,7 +231,7 @@ class NanoPreparedDataset(Dataset):
         self.features = None
         if modality == "multimodal":
             if features_path is None:
-                features_path = Path(jsonl_path).with_suffix("").with_suffix(".features.pt")
+                features_path = Path(jsonl_path).with_suffix(".features.pt")
             self.features = torch.load(features_path, map_location="cpu", weights_only=True)
 
     def __len__(self) -> int:

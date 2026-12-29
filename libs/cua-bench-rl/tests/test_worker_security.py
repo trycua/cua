@@ -322,3 +322,18 @@ class TestCreateWorkers:
             assert worker_security.find_token(workers[0].api_url) == workers[0].token
         finally:
             await cleanup_workers(workers)
+
+    async def test_another_server_on_the_port_is_not_our_worker(self, tmp_path, monkeypatch):
+        """Another process can take the port between choosing it and binding it."""
+        first = await create_workers(n_workers=1, allowed_ips=["127.0.0.1"], task_roots=[tmp_path])
+        try:
+            monkeypatch.setattr(worker_manager, "_find_free_ports", lambda n: [first[0].port])
+            with pytest.raises(RuntimeError, match="failed to start"):
+                await cleanup_workers(
+                    await create_workers(
+                        n_workers=1, allowed_ips=["127.0.0.1"], task_roots=[tmp_path]
+                    )
+                )
+            assert await first[0].health_check()
+        finally:
+            await cleanup_workers(first)

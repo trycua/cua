@@ -93,6 +93,8 @@ class WorkerHandle:
     async def health_check(self, timeout: float = 5.0) -> bool:
         """Check if the worker is healthy.
 
+        Another server may hold the port, so the answer must come from our process.
+
         Args:
             timeout: Request timeout in seconds
 
@@ -106,7 +108,7 @@ class WorkerHandle:
                     timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as response:
                     if response.status == 200:
-                        return True
+                        return (await response.json())["pid"] == self.process.pid
         except Exception:
             pass
         return False
@@ -266,7 +268,7 @@ async def create_workers(
     async def wait_for_health(handle: WorkerHandle) -> bool:
         """Wait for a worker to become healthy."""
         start_time = asyncio.get_event_loop().time()
-        while asyncio.get_event_loop().time() - start_time < startup_timeout:
+        while handle.is_running and asyncio.get_event_loop().time() - start_time < startup_timeout:
             if await handle.health_check():
                 return True
             await asyncio.sleep(0.5)

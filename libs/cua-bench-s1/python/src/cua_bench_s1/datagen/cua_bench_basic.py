@@ -139,6 +139,7 @@ closed option set -- see `cua_bench_s1.agentic.cua_bench_basic_env`.
 """
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -789,7 +790,7 @@ async def record_episode(
         session.execute_action = recording_execute
         await env.solve()
         session.execute_action = original_execute
-        reward = _scalar_reward(await env.evaluate())
+        reward = scalar_reward(await env.evaluate())
     finally:
         await env.close()
 
@@ -806,19 +807,22 @@ async def record_episode(
     )
 
 
-def _scalar_reward(result: Any) -> float | None:
-    """cua-bench evaluators return `[1.0]`/`[0.0]`, a bare float, or a dict."""
+def scalar_reward(result: Any) -> float | None:
+    """cua-bench evaluators return `[1.0]`/`[0.0]`, a bare float, or a dict.
+
+    Raises `ValueError` for NaN or infinity: that is a broken grader, not a
+    failed or solved task."""
     if isinstance(result, (list, tuple)):
-        vals = [v for v in result if isinstance(v, (int, float))]
-        return float(sum(vals) / len(vals)) if vals else None
-    if isinstance(result, bool):
-        return 1.0 if result else 0.0
+        vals = [scalar_reward(v) for v in result if isinstance(v, (int, float))]
+        return sum(vals) / len(vals) if vals else None
     if isinstance(result, (int, float)):
+        if not math.isfinite(result):
+            raise ValueError(f"the grader returned a reward that is not finite: {result}")
         return float(result)
     if isinstance(result, dict):
         for k in ("reward", "score", "success"):
             if k in result:
-                return _scalar_reward(result[k])
+                return scalar_reward(result[k])
     return None
 
 

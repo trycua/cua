@@ -41,11 +41,11 @@ from pathlib import Path
 # source tree so this script and its tests also work in an environment that
 # only installed cua-s1's base/four-b dependencies.
 try:
-    from cua_bench_s1.task import CuaTask, load_jsonl
+    from cua_bench_s1.task import CuaTask, load_jsonl, resolve_screenshot
 except ImportError:
     _BENCH_S1_SRC = Path(__file__).resolve().parents[2] / "cua-bench-s1" / "python" / "src"
     sys.path.insert(0, str(_BENCH_S1_SRC))
-    from cua_bench_s1.task import CuaTask, load_jsonl  # noqa: E402
+    from cua_bench_s1.task import CuaTask, load_jsonl, resolve_screenshot  # noqa: E402
 
 from cua_s1.four_b import DEFAULT_BASE_MODEL, Option, assign_letters, build_prompt
 
@@ -135,11 +135,17 @@ def _augment_image(image):
 
 
 def build_example(
-    task: CuaTask, tokenizer, modality: str = "text", processor=None, augment: bool = False
+    task: CuaTask,
+    tokenizer,
+    modality: str = "text",
+    processor=None,
+    augment: bool = False,
+    data_root: Path = Path("."),
 ):
     """Build one training example: input_ids (+ pixel values for multimodal)
     for the prompt (ending right before the answer position) plus a soft
     target distribution over the option-letter token ids at that position.
+    `data_root` is the folder the task's screenshot path is relative to.
 
     Returns `None` if the task has no gold option this turn (e.g. an
     all-skip state) -- nothing to supervise.
@@ -159,12 +165,13 @@ def build_example(
             )
         letter_ids.append(toks[0])
 
+    screenshot = resolve_screenshot(task, data_root)
     messages = build_prompt(
         assignment,
         app=task.app,
         task_family=task.family,
         ax_tree=task.ax_tree,
-        screenshot=task.screenshot,
+        screenshot=screenshot,
         modality=modality,
     )
 
@@ -177,7 +184,7 @@ def build_example(
             raise ValueError("modality=multimodal requires a processor (image/text preprocessor)")
         from PIL import Image
 
-        image = Image.open(task.screenshot).convert("RGB")
+        image = Image.open(screenshot).convert("RGB")
         if augment:
             image = _augment_image(image)
 
@@ -243,6 +250,7 @@ def train(args: argparse.Namespace) -> None:
                 modality=args.modality,
                 processor=processor,
                 augment=(args.modality == "multimodal"),
+                data_root=Path(args.train).parent,
             )
         )
         is not None

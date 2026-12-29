@@ -66,11 +66,11 @@ from pathlib import Path
 # source tree so this script and its tests also work in an environment that
 # only installed cua-s1's base/four-b dependencies.
 try:
-    from cua_bench_s1.task import CuaTask, load_jsonl
+    from cua_bench_s1.task import CuaTask, load_jsonl, resolve_screenshot
 except ImportError:
     _BENCH_S1_SRC = Path(__file__).resolve().parents[2] / "cua-bench-s1" / "python" / "src"
     sys.path.insert(0, str(_BENCH_S1_SRC))
-    from cua_bench_s1.task import CuaTask, load_jsonl  # noqa: E402
+    from cua_bench_s1.task import CuaTask, load_jsonl, resolve_screenshot  # noqa: E402
 
 from cua_s1.four_b import DEFAULT_BASE_MODEL, Option, assign_letters, build_prompt
 
@@ -175,12 +175,8 @@ def plan_example(task: CuaTask, tokenizer, modality: str = "text", data_root: Pa
     }
 
     if modality == "multimodal":
-        image_path = Path(task.screenshot) if task.screenshot else None
-        if image_path is None:
-            return None
-        if not image_path.is_absolute() and data_root is not None:
-            image_path = data_root / task.screenshot
-        if not image_path.exists():
+        image_path = resolve_screenshot(task, data_root or Path("."))
+        if image_path is None or not image_path.exists():
             return None
         plan["image_path"] = image_path
         return plan

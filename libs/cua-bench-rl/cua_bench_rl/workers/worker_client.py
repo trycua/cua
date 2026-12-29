@@ -368,9 +368,10 @@ class CBEnvWorkerClient:
             direction = args[2]
             if direction not in ["up", "down"]:
                 return "wait()", default_action
-            amount = 100 if direction == "up" else -100
+            x = int(args[0] / 1000.0 * self.img_w)
+            y = int(args[1] / 1000.0 * self.img_h)
             return f"scroll({args[0]},{args[1]},{args[2]})", ScrollAction(
-                direction=direction, amount=abs(amount)
+                direction=direction, amount=100, x=x, y=y
             )
 
         elif fn_name == "wait":

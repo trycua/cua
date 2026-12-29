@@ -96,6 +96,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from ..datagen.cua_bench_basic import scalar_reward
+
 #: Hard per-episode step cap for agentic rollouts on this family.
 MAX_STEPS = 20
 
@@ -372,7 +374,7 @@ class CuaBenchBasicEnv:
         numeric."""
         if self._env is None:
             raise RuntimeError("call reset() before evaluate()")
-        return _scalar_reward(await self._env.evaluate())
+        return scalar_reward(await self._env.evaluate())
 
     async def solve(self) -> float | None:
         """Runs the env's own bundled reference solution and returns its real
@@ -407,21 +409,6 @@ def _first_window_pid(session: Any) -> str | None:
     return None
 
 
-def _scalar_reward(result: Any) -> float | None:
-    if isinstance(result, (list, tuple)):
-        vals = [v for v in result if isinstance(v, (int, float))]
-        return float(sum(vals) / len(vals)) if vals else None
-    if isinstance(result, bool):
-        return 1.0 if result else 0.0
-    if isinstance(result, (int, float)):
-        return float(result)
-    if isinstance(result, dict):
-        for k in ("reward", "score", "success"):
-            if k in result:
-                return _scalar_reward(result[k])
-    return None
-
-
 async def rollout(
     env_name: str,
     *,
@@ -437,7 +424,8 @@ async def rollout(
 
     A policy or evaluator exception is caught and reported in `EpisodeResult.error` with
     `success=False`, rather than crashing a training loop mid-batch -- but it
-    is never silently swallowed.
+    is never silently swallowed. A failure to close the environment is reported
+    there too, and leaves the episode's own result as it was.
     """
     env = CuaBenchBasicEnv(
         env_name,
@@ -447,7 +435,7 @@ async def rollout(
         split=split,
         max_steps=max_steps,
     )
-    error: str | None = None
+    errors: list[str] = []
     reward: float | None = None
     try:
         obs = await env.reset()
@@ -455,9 +443,12 @@ async def rollout(
             obs = await env.step(await policy(obs))
         reward = obs.reward if obs.reward is not None else await env.evaluate()
     except Exception as e:  # noqa: BLE001 - reported, never hidden
-        error = f"{type(e).__name__}: {e}"
+        errors.append(f"{type(e).__name__}: {e}")
     finally:
-        await env.close()
+        try:
+            await env.close()
+        except Exception as e:  # noqa: BLE001 - reported, never hidden
+            errors.append(f"{type(e).__name__}: {e}")
 
     return EpisodeResult(
         env_name=env_name,
@@ -467,7 +458,7 @@ async def rollout(
         n_steps=env.step_count,
         truncated=env.truncated,
         actions=list(env.actions),
-        error=error,
+        error="; ".join(errors) or None,
     )
 
 

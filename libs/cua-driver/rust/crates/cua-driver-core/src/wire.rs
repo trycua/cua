@@ -326,17 +326,32 @@ pub(crate) fn display(display: Display) -> ToolResult {
     let Some(monitors) = monitors else {
         return answer(format!("✅ Main display: {w}x{h} {unit} @ {scale}x"), facts);
     };
+    let inside = |monitor: &Monitor| match (monitor.size, monitor.frame_origin) {
+        (Some((width, height)), Some((x, y))) if monitor.powered => {
+            let (x, y) = (i64::from(x), i64::from(y));
+            x >= 0 && y >= 0 && x + i64::from(width) <= w && y + i64::from(height) <= h
+        }
+        _ => true,
+    };
+    // macOS captures and acts on its main display, with the others beside it.
+    let spans_all = monitors.outputs.iter().all(inside);
+    let (mut text, within) = if spans_all {
+        let text = format!(
+            "✅ Desktop frame: {w}x{h} {unit} @ {scale}x, spanning every monitor that is on.\n"
+        );
+        (text, " in the desktop frame")
+    } else {
+        let text = format!(
+            "✅ Main display: {w}x{h} {unit} @ {scale}x (desktop capture covers the main display \
+             only).\n"
+        );
+        (text, "")
+    };
     // Which monitors are on: the desktop frame covers those only, and changes
     // as they turn on or off.
-    let mut text = format!(
-        "✅ Desktop frame: {w}x{h} {unit} @ {scale}x, spanning every monitor that is on.\n"
-    );
     let line = |monitor: &Monitor| match (monitor.size, monitor.frame_origin) {
         (Some((w, h)), Some((x, y))) if monitor.powered => {
-            format!(
-                "{} {w}x{h} on, at ({x},{y}) in the desktop frame",
-                monitor.name
-            )
+            format!("{} {w}x{h} on, at ({x},{y}){within}", monitor.name)
         }
         _ => format!("{} off (standby), not in the desktop frame", monitor.name),
     };
@@ -506,15 +521,63 @@ mod tests {
             powered: frame_origin.is_some(),
             frame_origin,
         };
+        shown.width = 3840;
         shown.monitors = Some(Monitors {
             origin: (-1920, 0),
             outputs: vec![monitor("DP-1", Some((1920, 0))), monitor("DP-2", None)],
         });
         let (text, facts) = wire(display(shown));
+        assert!(text.starts_with(
+            "✅ Desktop frame: 3840x1080 pixels @ 1.5x, spanning every monitor that is on.\n"
+        ));
         assert!(text.contains("DP-1 1920x1080 on, at (1920,0) in the desktop frame"));
         assert!(text.contains("DP-2 off (standby), not in the desktop frame"));
         assert_eq!(facts["frame_origin"], json!({"x": -1920, "y": 0}));
         assert_eq!(facts["monitors"][1]["frame_x"], Value::Null);
+    }
+
+    #[test]
+    fn a_main_display_is_not_said_to_span_the_monitors_beside_it() {
+        let text = |at: (i32, i32)| {
+            let monitor = |name: &str, size, scale, at| Monitor {
+                name: name.into(),
+                size: Some(size),
+                scale,
+                powered: true,
+                frame_origin: Some(at),
+            };
+            let shown = Display {
+                width: 1728,
+                height: 1117,
+                unit: "points",
+                scale: 2.0,
+                monitors: Some(Monitors {
+                    origin: (0, 0),
+                    outputs: vec![
+                        monitor("display-1", (1728, 1117), 2.0, (0, 0)),
+                        monitor("display-7", (1000, 1000), 1.0, at),
+                    ],
+                }),
+            };
+            wire(display(shown)).0
+        };
+        // Left, above, right and below, then across the right and lower edges.
+        let beside = [(-1000, 0), (0, -1000), (1728, 0), (0, 1117)];
+        for (x, y) in beside.into_iter().chain([(729, 0), (0, 118)]) {
+            assert_eq!(
+                text((x, y)),
+                format!(
+                    "✅ Main display: 1728x1117 points @ 2x (desktop capture covers the main \
+                     display only).\n\
+                     display-1 1728x1117 on, at (0,0)\n\
+                     display-7 1000x1000 on, at ({x},{y})"
+                )
+            );
+        }
+        // Up to both edges is still inside.
+        assert!(text((728, 117)).starts_with("✅ Desktop frame: "));
+        // No corner is far enough out to wrap around.
+        assert!(text((i32::MAX, i32::MAX)).starts_with("✅ Main display: "));
     }
 
     #[test]

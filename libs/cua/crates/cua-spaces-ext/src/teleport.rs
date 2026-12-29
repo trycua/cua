@@ -550,9 +550,20 @@ pub struct ImportOptions {
     /// The caller already resolved and acknowledged
     /// [`cua_teleport::ux::TeleportPlan::relay_unsealed`] (an
     /// [`cua_teleport::ux::ApprovedPlan`] can only exist when that was
-    /// either false or acknowledged); threaded straight through as
+    /// either false or acknowledged); it reaches the upload as
     /// [`cua_teleport::SendOptions::relay_plaintext_ack`] (S1).
     pub relay_plaintext_ack: bool,
+}
+
+impl ImportOptions {
+    /// The choices the Keyvault carries to the delivery it makes.
+    /// `replace_existing` is not one of them: no receiver acts on it.
+    fn delivery(self) -> cua_keyvault::broker::DeliveryOptions {
+        cua_keyvault::broker::DeliveryOptions {
+            close_running_app: self.close_running_app,
+            relay_plaintext_ack: self.relay_plaintext_ack,
+        }
+    }
 }
 
 /// What the review chose beyond the approved paths: which sites' cookies to
@@ -679,22 +690,6 @@ impl SpaceTeleport for Space {
         &self,
         sessions: Arc<AppSessions>,
         approval: &Approval,
-        // `replace_existing` and `close_running_app` are already inert on
-        // the direct upload path too (`replace_existing` has no
-        // receiver-side effect at all; `close_running_app` is accepted and
-        // reported back as "not supported by this driver" --
-        // `cua-spacesd-server`'s `services/teleport.rs`), so routing
-        // through the Keyvault changes nothing about them. `launch_after`
-        // is threaded through the Keyvault's `import_and_teleport` (the
-        // receiver launches the app in the Space's GUI session and the
-        // receipt reports whether it did). `relay_plaintext_ack`
-        // (S1) is the direct upload path's own concern -- it answers
-        // whether *this* connection crosses an unsealed relay
-        // (`self.spacesd()`); the Keyvault's own delivery is a separate
-        // connection the broker makes on its own, which does not yet have
-        // (or need, pending its own transport) an equivalent check. All
-        // three are tracked as follow-up work, not specific to this path.
-        // `save_to_keyvault` is honored below.
         options: ImportOptions,
         stage: &mut (dyn FnMut(cua_keyvault::broker::TeleportStage) + Send),
     ) -> Result<TeleportReceipt> {
@@ -774,13 +769,16 @@ impl SpaceTeleport for Space {
             Some(items) => {
                 stage(cua_keyvault::broker::TeleportStage::Packing);
                 let out = client
-                    .teleport(cua_keyvault::broker::TeleportRequest {
-                        token: None,
-                        items: items.clone(),
-                        target: self.id().to_string(),
-                        include_passwords: selection.include_passwords,
-                        launch: options.launch_after,
-                    })
+                    .teleport_with_options(
+                        cua_keyvault::broker::TeleportRequest {
+                            token: None,
+                            items: items.clone(),
+                            target: self.id().to_string(),
+                            include_passwords: selection.include_passwords,
+                            launch: options.launch_after,
+                        },
+                        options.delivery(),
+                    )
                     .await
                     .map_err(|e| Error::TeleportRefused(format!("{}: {e}", approval.app)))?;
                 stage(cua_keyvault::broker::TeleportStage::Importing);
@@ -799,11 +797,12 @@ impl SpaceTeleport for Space {
                         .map_err(|e| Error::TeleportRefused(format!("{}: {e}", approval.app)))?;
                 }
                 client
-                    .import_and_teleport_launching(
+                    .import_and_teleport_with_options(
                         spec,
                         self.id().to_string(),
                         options.save_to_keyvault,
                         options.launch_after,
+                        options.delivery(),
                         stage,
                     )
                     .await

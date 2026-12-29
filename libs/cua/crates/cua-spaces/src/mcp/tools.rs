@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 #[cfg(feature = "spaces-files")]
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::Duration;
 
 /// The most Spaces one `create_space` call makes.
@@ -192,9 +193,30 @@ async fn dispatch(
     if let Some(what) = extension_capability(tool) {
         return Err(Error::needs_cua_spaces(what));
     }
+    run_tool(spaces, tool, a).await
+}
+
+/// One tool's call, on the heap.
+type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolOutcome>> + Send + 'a>>;
+
+/// Builds a tool's future on the heap, in a frame that is gone before the
+/// future is first polled. An unoptimized `async fn` gives every `.await` its
+/// own stack slots, so awaiting each tool from one function took the sum of
+/// all of them (over 800 KiB) whichever one ran, and every caller carried
+/// that state in its own frame too.
+#[inline(never)]
+fn boxed<'a, F>(call: impl FnOnce() -> F) -> ToolFuture<'a>
+where
+    F: Future<Output = Result<ToolOutcome>> + Send + 'a,
+{
+    Box::pin(call())
+}
+
+/// The tools this crate serves itself.
+fn run_tool<'a>(spaces: &'a Spaces, tool: &'a str, a: Value) -> ToolFuture<'a> {
     match tool {
         // --- lifecycle ------------------------------------------------------
-        "add_space" => {
+        "add_space" => boxed(move || async move {
             let a: i::AddSpace = args(tool, a)?;
             let info = spaces
                 .add_with_service(&a.url, a.token, a.name, a.service)
@@ -203,13 +225,13 @@ async fn dispatch(
                 &info,
                 json!({"phase": PHASE_READY}),
             )))
-        }
-        "remove_space" => {
+        }),
+        "remove_space" => boxed(move || async move {
             let a: i::RemoveSpace = args(tool, a)?;
             let info = spaces.remove(&a.space).await?;
             Ok(ToolOutcome::json(&json!({"removed": info})))
-        }
-        "list_spaces" => {
+        }),
+        "list_spaces" => boxed(move || async move {
             let filter: i::ListSpaces = args(tool, a)?;
             let want = filter.labels.unwrap_or_default();
             // `phase` is the state at the last handshake: a registered Space
@@ -246,8 +268,8 @@ async fn dispatch(
                 })
                 .collect();
             Ok(ToolOutcome::json(&rows))
-        }
-        "create_space" => {
+        }),
+        "create_space" => boxed(move || async move {
             let a: i::CreateSpace = args(tool, a)?;
             let place = |e: cua_sandbox_core::placement::PlacementError| {
                 Error::Sandbox(cua_sandbox_core::Error::InvalidPlacement(e))
@@ -362,53 +384,52 @@ async fn dispatch(
                 return Err(first_error.expect("an error"));
             }
             Ok(ToolOutcome::json(&rows))
-        }
-        "delete_space" => {
+        }),
+        "delete_space" => boxed(move || async move {
             let a: i::SpaceOnly = args(tool, a)?;
             Ok(ToolOutcome::text(spaces.delete(&a.space).await?))
-        }
-        "network_show" => {
+        }),
+        "network_show" => boxed(move || async move {
             let a: i::SpaceOnly = args(tool, a)?;
             Ok(ToolOutcome::json(&spaces.network_info(&a.space).await?))
-        }
-        "network_log" => {
+        }),
+        "network_log" => boxed(move || async move {
             let a: i::SpaceOnly = args(tool, a)?;
             Ok(ToolOutcome::json(&spaces.network_events(&a.space).await?))
-        }
-        // Boxed: its locals stay out of this function's frame.
-        "network_set" => Box::pin(network_set(spaces, tool, a)).await,
-        "stop_space" => {
+        }),
+        "network_set" => boxed(move || network_set(spaces, tool, a)),
+        "stop_space" => boxed(move || async move {
             let a: i::StopSpace = args(tool, a)?;
             if a.suspend.unwrap_or(false) {
                 Ok(ToolOutcome::json(&spaces.suspend(&a.space).await?))
             } else {
                 Ok(ToolOutcome::json(&spaces.stop(&a.space).await?))
             }
-        }
-        "resize_space" => {
+        }),
+        "resize_space" => boxed(move || async move {
             let a: i::ResizeSpace = args(tool, a)?;
             Ok(ToolOutcome::json(
                 &spaces
                     .resize(&a.space, a.cpus, a.memory_mb, a.disk_gb)
                     .await?,
             ))
-        }
-        "start_space" => {
+        }),
+        "start_space" => boxed(move || async move {
             let a: i::SpaceOnly = args(tool, a)?;
             Ok(ToolOutcome::json(&spaces.start(&a.space).await?))
-        }
+        }),
         // --- your cloud (the sandbox layer's cloud manager) ---------------
-        "cloud_status" => {
+        "cloud_status" => boxed(move || async move {
             let a: i::CloudStatus = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             Ok(json_of(&c.status(a.provider.as_deref()).await?))
-        }
-        "cloud_test" => {
+        }),
+        "cloud_test" => boxed(move || async move {
             let a: i::CloudTest = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             Ok(json_of(&c.test(&cloud_target(a.target)).await?))
-        }
-        "cloud_connect" => {
+        }),
+        "cloud_connect" => boxed(move || async move {
             let a: i::CloudConnect = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             let req = cua_sandbox_core::byoc::ConnectRequest {
@@ -434,23 +455,23 @@ async fn dispatch(
                     .or_else(cua_sandbox_core::byoc::cua_agent),
             };
             Ok(json_of(&c.connect_with(&req).await?))
-        }
-        "cloud_approve" => {
+        }),
+        "cloud_approve" => boxed(move || async move {
             let a: i::CloudApprove = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             Ok(json_of(
                 &c.approve(&a.provider, a.deny.unwrap_or(false)).await?,
             ))
-        }
-        "cloud_disconnect" => {
+        }),
+        "cloud_disconnect" => boxed(move || async move {
             let a: i::CloudDisconnect = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             Ok(json_of(
                 &c.disconnect(&a.provider, a.delete.unwrap_or(false)).await?,
             ))
-        }
+        }),
         // --- the elastic pool --------------------------------------------
-        "cloud_plan" => {
+        "cloud_plan" => boxed(move || async move {
             let a: i::CloudPlan = args(tool, a)?;
             let caller = match a.caller.as_deref().map(str::trim) {
                 None | Some("") => {
@@ -513,13 +534,13 @@ async fn dispatch(
                 v["added"] = json!(added.into_iter().flatten().collect::<Vec<_>>());
             }
             Ok(ToolOutcome::json(&v))
-        }
-        "cloud_hosts" => {
+        }),
+        "cloud_hosts" => boxed(move || async move {
             let _: i::CloudHosts = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             Ok(json_of(&c.hosts().await?))
-        }
-        "cloud_add_host" => {
+        }),
+        "cloud_add_host" => boxed(move || async move {
             let a: i::CloudAddHost = args(tool, a)?;
             let n = a.count.unwrap_or(1);
             if !(1..=10).contains(&n) {
@@ -562,8 +583,8 @@ async fn dispatch(
                 out.push(h);
             }
             Ok(json_of(&out))
-        }
-        "cloud_remove_host" => {
+        }),
+        "cloud_remove_host" => boxed(move || async move {
             let a: i::CloudRemoveHost = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             let (mut removed, mut failed) = (Vec::new(), Vec::new());
@@ -595,8 +616,8 @@ async fn dispatch(
             Ok(ToolOutcome::json(
                 &json!({"removed": removed, "failed": failed}),
             ))
-        }
-        "cloud_budget" => {
+        }),
+        "cloud_budget" => boxed(move || async move {
             // It once set the caps too. A call that still asks for that is
             // refused, never answered as if it had been a read.
             if a.as_object()
@@ -610,8 +631,8 @@ async fn dispatch(
             }
             let _: i::CloudBudget = args(tool, a)?;
             budget_view(spaces).await
-        }
-        "cloud_budget_set" => {
+        }),
+        "cloud_budget_set" => boxed(move || async move {
             refuse_budget_change_by_caller()?;
             let a: i::CloudBudgetSet = args(tool, a)?;
             let mut p = spaces.elastic_policy();
@@ -643,8 +664,8 @@ async fn dispatch(
             }
             spaces.set_elastic_policy(&p)?;
             budget_view(spaces).await
-        }
-        "prewarm" => {
+        }),
+        "prewarm" => boxed(move || async move {
             let a: i::Prewarm = args(tool, a)?;
             let p = spaces
                 .prewarm(crate::prewarm::PrewarmRequest {
@@ -660,22 +681,22 @@ async fn dispatch(
                 })
                 .await?;
             Ok(json_of(&p))
-        }
-        "prewarm_list" => {
+        }),
+        "prewarm_list" => boxed(move || async move {
             let _: i::PrewarmList = args(tool, a)?;
             Ok(json_of(&spaces.prewarms().await?))
-        }
-        "prewarm_remove" => {
+        }),
+        "prewarm_remove" => boxed(move || async move {
             let a: i::PrewarmRemove = args(tool, a)?;
             let removed = spaces.remove_prewarm(&a.id).await?;
             Ok(json_of(&serde_json::json!({ "removed": removed })))
-        }
-        "cloud_reconcile" => {
+        }),
+        "cloud_reconcile" => boxed(move || async move {
             let _: i::CloudReconcile = args(tool, a)?;
             let d = spaces.elastic_reconcile().await?;
             Ok(json_of(&d))
-        }
-        "cloud_sweep" => {
+        }),
+        "cloud_sweep" => boxed(move || async move {
             let a: i::CloudSweep = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             Ok(json_of(
@@ -686,14 +707,14 @@ async fn dispatch(
                 )
                 .await?,
             ))
-        }
-        "cloud_audit" => {
+        }),
+        "cloud_audit" => boxed(move || async move {
             let a: i::CloudAudit = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             let limit = a.limit.unwrap_or(50).clamp(1, 1000) as usize;
             Ok(json_of(&c.audit_for(a.provider.as_deref(), limit).await?))
-        }
-        "cloud_cost" => {
+        }),
+        "cloud_cost" => boxed(move || async move {
             let a: i::CloudCost = args(tool, a)?;
             let c = spaces.sandboxes().clouds()?;
             Ok(json_of(
@@ -704,20 +725,20 @@ async fn dispatch(
                 )
                 .await?,
             ))
-        }
+        }),
         // --- execution --------------------------------------------------------
-        "space_bash" => {
+        "space_bash" => boxed(move || async move {
             let a: i::SpaceBash = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             let t = Duration::from_secs(a.timeout.unwrap_or(60).clamp(1, 24 * 3600));
             Ok(ToolOutcome::text(s.bash(&a.command, t).await?.render()))
-        }
-        "space_service" => {
+        }),
+        "space_service" => boxed(move || async move {
             let a: i::SpaceService = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             Ok(ToolOutcome::json(&space_service(&s, a).await?))
-        }
-        "space_job" => {
+        }),
+        "space_job" => boxed(move || async move {
             let a: i::SpaceJob = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             let mut out = s.job(&a).await?;
@@ -725,8 +746,8 @@ async fn dispatch(
                 out["notify"] = crate::space_jobs::watch(spaces, &s, &out, &a).await;
             }
             Ok(json_of(&out))
-        }
-        "space_write" => {
+        }),
+        "space_write" => boxed(move || async move {
             let a: i::SpaceWrite = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             let r = s.write(&a.path, a.content.into_bytes()).await?;
@@ -734,18 +755,18 @@ async fn dispatch(
                 "wrote {} ({} bytes, sha256 {} verified in Space)",
                 r.path, r.bytes, r.sha256
             )))
-        }
+        }),
         #[cfg(feature = "spaces-files")]
-        "upload" => {
+        "upload" => boxed(move || async move {
             let a: i::Upload = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             Ok(ToolOutcome::json(
                 &s.upload(&expand_host_path(&a.path), a.dest.as_deref())
                     .await?,
             ))
-        }
+        }),
         #[cfg(feature = "spaces-files")]
-        "send_file" => {
+        "send_file" => boxed(move || async move {
             let a: i::SendFile = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             let needs_home = a
@@ -770,9 +791,9 @@ async fn dispatch(
                 )
                 .await?;
             Ok(ToolOutcome::json(&report))
-        }
+        }),
         #[cfg(feature = "spaces-files")]
-        "download" => {
+        "download" => boxed(move || async move {
             let a: i::Download = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             let dest = a
@@ -780,21 +801,23 @@ async fn dispatch(
                 .map(|d| expand_host_path(&d))
                 .unwrap_or_else(|| spaces.download_dir().to_path_buf());
             Ok(ToolOutcome::json(&s.download(&a.path, &dest).await?))
-        }
+        }),
         #[cfg(not(feature = "spaces-files"))]
-        "upload" | "send_file" | "download" => Err(unavailable("spaces-files")),
+        "upload" | "send_file" | "download" => {
+            boxed(move || async move { Err(unavailable("spaces-files")) })
+        }
         // --- streams ----------------------------------------------------------
         #[cfg(feature = "spaces-stream")]
-        "stream_endpoint" => Box::pin(tool_stream_endpoint(spaces, tool, a)).await,
+        "stream_endpoint" => boxed(move || tool_stream_endpoint(spaces, tool, a)),
         #[cfg(feature = "spaces-stream")]
-        "list_space_windows" => Box::pin(tool_list_space_windows(spaces, tool, a)).await,
+        "list_space_windows" => boxed(move || tool_list_space_windows(spaces, tool, a)),
         #[cfg(feature = "spaces-stream")]
-        "stream_space_window" => Box::pin(tool_stream_space_window(spaces, tool, a)).await,
+        "stream_space_window" => boxed(move || tool_stream_space_window(spaces, tool, a)),
         #[cfg(not(feature = "spaces-stream"))]
         "stream_endpoint" | "list_space_windows" | "stream_space_window" => {
-            Err(unavailable("spaces-stream"))
+            boxed(move || async move { Err(unavailable("spaces-stream")) })
         }
-        "show_space_pip" | "hide_space_pip" | "open_space_viewer" => {
+        "show_space_pip" | "hide_space_pip" | "open_space_viewer" => boxed(move || async move {
             let a: i::SpaceOnly = args(tool, a)?;
             let id = spaces.resolve(&a.space)?.to_string();
             let display = spaces.operator_display();
@@ -820,9 +843,9 @@ async fn dispatch(
                     )))
                 }
             }
-        }
+        }),
         // --- services ---------------------------------------------------------
-        "list_tools" => {
+        "list_tools" => boxed(move || async move {
             let a: i::ListTools = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             let route = s.resolve_service(a.service.as_deref())?;
@@ -859,8 +882,8 @@ async fn dispatch(
                 );
             }
             Ok(ToolOutcome::json(&out))
-        }
-        "call_tool" => {
+        }),
+        "call_tool" => boxed(move || async move {
             let a: i::CallTool = args(tool, a)?;
             let s = space_for(spaces, tool, &a.space).await?;
             let r = s
@@ -877,63 +900,65 @@ async fn dispatch(
                 is_error: r.is_error,
                 meta: r.meta,
             })
-        }
+        }),
         // --- agents -----------------------------------------------------------
         #[cfg(feature = "spaces-agents")]
         "agent_start" | "agent_message" | "agent_status" | "agent_events" | "agent_interrupt"
-        | "agent_stop" | "agent_list" | "agent_sign_in" => agents(spaces, tool, a).await,
+        | "agent_stop" | "agent_list" | "agent_sign_in" => boxed(move || agents(spaces, tool, a)),
         #[cfg(feature = "spaces-agents")]
-        "agent_capabilities" => {
+        "agent_capabilities" => boxed(move || async move {
             let _: i::AgentCapabilities = args(tool, a)?;
             Ok(ToolOutcome::json(&crate::agents::capabilities()))
-        }
+        }),
         #[cfg(not(feature = "spaces-agents"))]
         "agent_start" | "agent_message" | "agent_status" | "agent_events" | "agent_interrupt"
         | "agent_stop" | "agent_list" | "agent_capabilities" | "agent_sign_in" => {
-            Err(unavailable("spaces-agents"))
+            boxed(move || async move { Err(unavailable("spaces-agents")) })
         }
         // --- keyvault ---------------------------------------------------------
-        "request_site_login" => {
+        "request_site_login" => boxed(move || async move {
             let a = crate::site_login::parse_args(a)?;
             space_for(spaces, tool, &a.space).await?;
             Ok(ToolOutcome::json(
                 &crate::site_login::request_site_login(spaces, a, None).await?,
             ))
-        }
+        }),
         // --- hotspot ----------------------------------------------------------
         #[cfg(feature = "spaces-hotspot")]
-        "hotspot_start" => Box::pin(hotspot_start(spaces, tool, a)).await,
+        "hotspot_start" => boxed(move || hotspot_start(spaces, tool, a)),
         #[cfg(feature = "spaces-hotspot")]
-        "hotspot_stop" => {
+        "hotspot_stop" => boxed(move || async move {
             let a: i::HotspotTarget = args(tool, a)?;
             let stopped = spaces.hotspot_stop(a.space.as_deref()).await?;
             Ok(ToolOutcome::json(&json!({"stopped": stopped})))
-        }
+        }),
         #[cfg(feature = "spaces-hotspot")]
-        "hotspot_status" => {
+        "hotspot_status" => boxed(move || async move {
             let a: i::HotspotTarget = args(tool, a)?;
             Ok(ToolOutcome::json(&json!({
                 "hotspots": spaces.hotspot_statuses(a.space.as_deref()).await?
             })))
-        }
+        }),
         #[cfg(not(feature = "spaces-hotspot"))]
-        "hotspot_start" | "hotspot_stop" | "hotspot_status" => Err(unavailable("spaces-hotspot")),
+        "hotspot_start" | "hotspot_stop" | "hotspot_status" => {
+            boxed(move || async move { Err(unavailable("spaces-hotspot")) })
+        }
         // --- sharing ----------------------------------------------------------
         #[cfg(feature = "spaces-agents")]
-        "share_space" => {
+        "share_space" => boxed(move || async move {
             let a: i::ShareSpace = args(tool, a)?;
             let role = crate::share::ShareRole::parse(a.role.as_deref().unwrap_or("viewer"))?;
             let shares = spaces.share_space(&a.space, &a.who, role).await?;
             Ok(ToolOutcome::json(&shares))
-        }
+        }),
         #[cfg(feature = "spaces-agents")]
-        "unshare_space" => {
+        "unshare_space" => boxed(move || async move {
             let a: i::UnshareSpace = args(tool, a)?;
             let shares = spaces.unshare_space(&a.space, a.who.as_deref()).await?;
             Ok(ToolOutcome::json(&shares))
-        }
+        }),
         #[cfg(feature = "spaces-agents")]
-        "space_shares" => {
+        "space_shares" => boxed(move || async move {
             let a: i::SpaceShares = args(tool, a)?;
             let shares = spaces.space_shares(&a.space).await?;
             let mut out = serde_json::to_value(&shares)?;
@@ -942,14 +967,14 @@ async fn dispatch(
                     serde_json::to_value(spaces.share_audit(Some(&shares.space), n as usize)?)?;
             }
             Ok(ToolOutcome::json(&out))
-        }
+        }),
         #[cfg(feature = "spaces-agents")]
-        "relay_register_space" => {
+        "relay_register_space" => boxed(move || async move {
             let a: i::SpaceOnly = args(tool, a)?;
             Ok(ToolOutcome::json(&spaces.relay_register(&a.space).await?))
-        }
+        }),
         #[cfg(feature = "spaces-agents")]
-        "relay_unregister_space" => {
+        "relay_unregister_space" => boxed(move || async move {
             let a: i::RelayUnregisterSpace = args(tool, a)?;
             let unregistered = spaces
                 .remove_computer(&a.space, a.delete_spaces.unwrap_or(false))
@@ -958,14 +983,16 @@ async fn dispatch(
             Ok(ToolOutcome::json(
                 &json!({"space": space, "unregistered": unregistered}),
             ))
-        }
+        }),
         #[cfg(not(feature = "spaces-agents"))]
         "share_space"
         | "unshare_space"
         | "space_shares"
         | "relay_register_space"
-        | "relay_unregister_space" => Err(unavailable("spaces-agents")),
-        other => Err(Error::NotFound(format!("tool {other}"))),
+        | "relay_unregister_space" => {
+            boxed(move || async move { Err(unavailable("spaces-agents")) })
+        }
+        other => boxed(move || async move { Err(Error::NotFound(format!("tool {other}"))) }),
     }
 }
 
@@ -1217,8 +1244,9 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
         let lines: Vec<String> = evs.iter().filter_map(ag::AgentEvent::render).collect();
         lines[lines.len().saturating_sub(n)..].join("\n")
     };
-    match tool {
-        "agent_start" => {
+    let (s, agents) = (&s, &agents);
+    let call = match tool {
+        "agent_start" => boxed(move || async move {
             // `home`: a persistent agent's run (persistent agents ship with
             // Cua Spaces; `agent_start.home` is their extension's operation).
             if a.get("home").is_some_and(|h| !h.is_null()) {
@@ -1229,7 +1257,7 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                             tool: "agent_start.home",
                             args: a,
                             broker: None,
-                            pinned: Some(&s),
+                            pinned: Some(s),
                             caller: crate::extension::Caller::current(),
                         })
                         .await
@@ -1256,7 +1284,7 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
             // Spaces app all arrive here.
             let started = match started {
                 Ok(started) => {
-                    ag::telemetry::started(&agents, &s.id().to_string(), "spaces_tool", &started);
+                    ag::telemetry::started(agents, &s.id().to_string(), "spaces_tool", &started);
                     started
                 }
                 Err(e) => {
@@ -1276,7 +1304,7 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                 }
             };
             if a.show.unwrap_or(false) {
-                show(&s, &started.run_dir, &started.run_id).await;
+                show(s, &started.run_dir, &started.run_id).await;
             }
             // The daemon notifies the user once when the run or a turn of
             // it fails (persistent agents' runs have their own supervisor).
@@ -1287,7 +1315,7 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                     args: json!({"space": s.id().to_string(), "run_id": started.run_id,
                                  "agent": started.harness}),
                     broker: None,
-                    pinned: Some(&s),
+                    pinned: Some(s),
                     caller: crate::extension::Caller::current(),
                 };
                 if let Err(e) = ext.call_tool(call).await {
@@ -1305,8 +1333,8 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                 "process_tag": started.process_tag, "cwd": started.cwd, "notes": notes,
                 "hint": "follow with agent_events(cursor) or agent_status; continue with agent_message; cancel a turn with agent_interrupt",
             })))
-        }
-        "agent_message" => {
+        }),
+        "agent_message" => boxed(move || async move {
             let a: i::AgentMessage = args(tool, a)?;
             if a.force.unwrap_or(false) {
                 agents.interrupt(&a.run_id).await?;
@@ -1320,8 +1348,8 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                 "mode": if steered { "steered" } else if st.phase == "working" { "queued" } else { "started" },
                 "reason": if st.phase == "working" { "queued after the running turn" } else { "a new turn in the same session" },
             })))
-        }
-        "agent_events" => {
+        }),
+        "agent_events" => boxed(move || async move {
             let a: i::AgentEvents = args(tool, a)?;
             let raw = a.raw.unwrap_or(false);
             let page = agents
@@ -1338,8 +1366,8 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                 "events": page.events.iter().map(|e| compact(e, raw)).collect::<Vec<_>>(),
                 "cursor": page.cursor, "caught_up": page.caught_up,
             })))
-        }
-        "agent_sign_in" => {
+        }),
+        "agent_sign_in" => boxed(move || async move {
             let a: i::AgentSignIn = args(tool, a)?;
             let action = ag::remote_login::Action::parse(
                 a.action.as_deref().unwrap_or("status"),
@@ -1353,8 +1381,8 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
             out["space"] = json!(s.id().to_string());
             out["agent"] = json!(a.agent);
             Ok(ToolOutcome::json(&out))
-        }
-        "agent_status" => {
+        }),
+        "agent_status" => boxed(move || async move {
             let a: i::AgentStatus = args(tool, a)?;
             let st = agents.status(&a.run_id).await?;
             ag::telemetry::observe(&st);
@@ -1370,17 +1398,17 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                 "output_tail": tail_of(&tail.events, a.tail.unwrap_or(40) as usize),
                 "space": s.id().to_string(),
             })))
-        }
-        "agent_interrupt" => {
+        }),
+        "agent_interrupt" => boxed(move || async move {
             let a: i::AgentInterrupt = args(tool, a)?;
             let st = agents.interrupt(&a.run_id).await?;
             Ok(ToolOutcome::json(&json!({
                 "run_id": a.run_id, "interrupted": st.alive == Some(true), "status": st.status,
             })))
-        }
-        "agent_stop" => {
+        }),
+        "agent_stop" => boxed(move || async move {
             let a: i::AgentStop = args(tool, a)?;
-            ag::telemetry::before_stop(&agents, &a.run_id).await;
+            ag::telemetry::before_stop(agents, &a.run_id).await;
             let st = agents.stop(&a.run_id).await?;
             ag::telemetry::stopped(&a.run_id);
             Ok(ToolOutcome::json(&json!({
@@ -1391,9 +1419,14 @@ async fn agents(spaces: &Spaces, tool: &str, a: Value) -> Result<ToolOutcome> {
                     None => "could not confirm: the liveness probe did not run",
                 },
             })))
+        }),
+        _ => {
+            boxed(
+                move || async move { Err(Error::invalid(format!("{tool} is not an agent run tool"))) },
+            )
         }
-        _ => Err(Error::invalid(format!("{tool} is not an agent run tool"))),
-    }
+    };
+    call.await
 }
 
 /// One `agent_list` row. It carries the same published `reason`, `alive`

@@ -6,6 +6,7 @@
 
 use super::{blocking, posted, target::Target, Native};
 use crate::{
+    explorer_handoff::EXPLORER_WINDOW_CLASS,
     focus::{Front, Fronted, Purpose},
     input::{delivery, keyboard, NoActivateGuard},
     uia::{
@@ -35,8 +36,9 @@ pub(crate) struct Aim {
     target: Target,
     /// Where a click gives the field the focus, if UI Automation can't.
     at: Option<(i32, i32)>,
-    /// A foreground write set text through ValuePattern in a control without
-    /// the focus: its app may load its own text once the focus gets there.
+    /// A foreground write set text through ValuePattern in a File Explorer
+    /// field without the focus: Explorer may load its own text once the focus
+    /// gets there. No other app is known to, so nothing waits on them.
     watched: bool,
 }
 
@@ -269,7 +271,10 @@ fn write(
     let in_front = foreground && target_is_foreground(target.hwnd);
     let shield = crate::value_focus::should_shield_value_write(foreground, in_front);
     // Read ahead of the write, which can move the focus itself.
-    let unfocused = foreground && element.element_has_keyboard_focus() != Some(true);
+    let reloads = foreground
+        && combo::class_name(root_hwnd(HWND(target.hwnd as *mut _)).0 as isize)
+            == EXPLORER_WINDOW_CLASS
+        && element.element_has_keyboard_focus() != Some(true);
     let written = match text::set(element, target.hwnd, value, shield) {
         // Chromium echoes the write whether or not the page took it, so a
         // read-back proves nothing there.
@@ -279,7 +284,7 @@ fn write(
             Written::Done(sent(mode).by("UIA ValuePattern"))
         }
         Ok(ValueSet::ValuePattern) => {
-            *watched = unfocused;
+            *watched = reloads;
             Written::Accepted(sent(mode).by("UIA ValuePattern"))
         }
         Ok(ValueSet::RangeValuePattern) => {

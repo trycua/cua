@@ -10,8 +10,8 @@
 //! host; a Space is never reused; every Space this computer creates carries
 //! a label so [`SpaceJobRunner::sweep`] can delete what a crash left.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +33,8 @@ const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
 const SH_TIMEOUT: Duration = Duration::from_secs(60);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_secs(2);
+/// A job's end waits for this many tries to delete its Space.
+const DELETE_TRIES: u32 = 3;
 /// The runner must be up this long after it was started.
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -77,6 +79,8 @@ pub struct SpaceJobRunner {
     on: String,
     job_timeout: Duration,
     poll: Duration,
+    /// Spaces of ended jobs that are not deleted yet.
+    ended: Mutex<BTreeSet<String>>,
 }
 
 impl SpaceJobRunner {
@@ -99,6 +103,7 @@ impl SpaceJobRunner {
             on: on.to_string(),
             job_timeout: Duration::from_secs(6 * 3600),
             poll: POLL,
+            ended: Mutex::default(),
         }
     }
 
@@ -134,6 +139,22 @@ impl SpaceJobRunner {
             }
         }
         Ok(n)
+    }
+
+    /// Deletes the Spaces of ended jobs, and says whether none is left. One
+    /// that cannot be deleted now is tried again around the next job: it
+    /// holds a VM slot for as long as it is there.
+    async fn delete_ended(&self) -> bool {
+        let ids = self.ended.lock().expect("ended").clone();
+        for id in ids {
+            match self.spaces.delete(&id).await {
+                Ok(()) | Err(SpacesError::NotFound(_)) => {
+                    self.ended.lock().expect("ended").remove(&id);
+                }
+                Err(e) => tracing::warn!(space = %id, "deleting the Space: {e}"),
+            }
+        }
+        self.ended.lock().expect("ended").is_empty()
     }
 
     fn short(job_id: &str) -> String {
@@ -252,6 +273,7 @@ impl JobRunner for SpaceJobRunner {
             };
         }
         handle.state(ReportState::Booting).await;
+        self.delete_ended().await;
         let mut tl = Timeline {
             vm_started_ms: crate::unix_ms(),
             boot_ms: None,
@@ -261,9 +283,10 @@ impl JobRunner for SpaceJobRunner {
         };
 
         // The Space. A fork pull request (restricted) must have its egress
-        // policy enforced; a job that may carry secrets starts without one
-        // where the runtime cannot enforce it (macOS VMs today), as pools do.
-        let policy = if job.policy.egress == "off" {
+        // policy enforced, whatever the account's setting; a job that may
+        // carry secrets starts without one where the runtime cannot enforce
+        // it (macOS VMs today), as pools do.
+        let policy = if job.policy.egress == "off" && !job.is_fork() {
             None
         } else {
             egress::pool_policy(crate::config::EgressMode::DenyPrivate, &[], &[])
@@ -286,7 +309,7 @@ impl JobRunner for SpaceJobRunner {
         };
         let mut created = self.spaces.create(&spec).await;
         if let Err(SpacesError::EgressUnsupported(why)) = &created {
-            if job.restricted || job.fork {
+            if job.is_fork() {
                 return JobOutcome::Released {
                     detail: format!(
                         "a fork pull request needs an enforced egress policy and this computer \
@@ -317,13 +340,13 @@ impl JobRunner for SpaceJobRunner {
         let outcome = self.in_space(job, handle, &row.id, &spec, &mut tl).await;
 
         // Teardown, always.
-        let _ = self.spaces.delete(&row.id).await.or_else(|e| match e {
-            SpacesError::NotFound(_) => Ok(()),
-            other => {
-                tracing::warn!(space = %row.id, "deleting the Space: {other}");
-                Err(other)
+        self.ended.lock().expect("ended").insert(row.id);
+        for n in 1..=DELETE_TRIES {
+            if self.delete_ended().await || n == DELETE_TRIES {
+                break;
             }
-        });
+            tokio::time::sleep(self.poll).await;
+        }
         let end = crate::unix_ms();
         match outcome {
             Inner::Done { result } => JobOutcome::Finished {
@@ -700,7 +723,6 @@ mod tests {
 
     use crate::hosted::ServiceApi;
     use crate::testing::{FakeRunner, FakeSpaces, FakeTarballs};
-    use std::sync::Mutex;
     use tokio::sync::watch;
 
     const SECRET: &str = "ENCODED-JIT-CONFIG-SECRET";
@@ -993,6 +1015,50 @@ mod tests {
         };
         assert!(detail.contains("egress"), "{detail}");
         assert_eq!(*r.svc.jits.lock().unwrap(), 0);
+        assert!(r.spaces.ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fork_job_keeps_the_egress_policy_the_account_turned_off() {
+        let r = rig();
+        let mut j = job(Class::Linux, true);
+        j.policy.egress = "off".into();
+        j.check().unwrap();
+        let had_policy = Arc::new(Mutex::new(None));
+        let seen = had_policy.clone();
+        once_started(r.spaces.clone(), move |s| {
+            *seen.lock().unwrap() = Some(s.spec.egress.is_some());
+            s.console = "Job x completed with result: Succeeded\n".into();
+            s.runner = FakeRunner::Exited(0);
+        });
+        let (h, _tx) = handle(&r, &j);
+        let out = r.runner.run(&j, &h).await;
+        assert!(matches!(out, JobOutcome::Finished { .. }), "{out:?}");
+        assert_eq!(*had_policy.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_space_that_cannot_be_deleted_at_once_is_deleted_later() {
+        let r = rig();
+        let j = job(Class::Linux, false);
+        let run = async |failures: u32| {
+            *r.spaces.delete_failures.lock().unwrap() = failures;
+            let (h, _tx) = handle(&r, &j);
+            finish_when_started(
+                r.spaces.clone(),
+                "Job x completed with result: Succeeded\n",
+                0,
+            );
+            let out = r.runner.run(&j, &h).await;
+            assert!(matches!(out, JobOutcome::Finished { .. }), "{out:?}");
+        };
+        // A runtime that is busy for a moment.
+        run(1).await;
+        assert!(r.spaces.ids().is_empty(), "left behind");
+        // One that stays busy past the job's end: the next job cleans up.
+        run(3).await;
+        assert_eq!(r.spaces.ids().len(), 1);
+        run(0).await;
         assert!(r.spaces.ids().is_empty());
     }
 

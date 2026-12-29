@@ -90,17 +90,7 @@ pub fn convo(body: &Value) -> Convo {
 pub async fn generate(mock: &Mock, model: &str, body: &Value, stream: bool) -> Response {
     let reply = mock.plan(&convo(body));
     if let Some(f) = reply.fail {
-        let (status, v) = match f {
-            scenario::Failure::RateLimited => (
-                StatusCode::TOO_MANY_REQUESTS,
-                error(429, "mock: scripted rate limit", "RESOURCE_EXHAUSTED"),
-            ),
-            scenario::Failure::Server => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                error(500, "mock: scripted internal error", "INTERNAL"),
-            ),
-        };
-        return json_response(status, v);
+        return crate::failure(crate::Api::Gemini, f);
     }
     let prompt_tokens = scenario::tokens(&body["contents"].to_string());
     let parts: Vec<Value> = reply

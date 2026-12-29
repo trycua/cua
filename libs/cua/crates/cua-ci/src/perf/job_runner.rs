@@ -471,7 +471,7 @@ impl PerfJobRunner {
             default_branch: nonempty(&job.default_branch)
                 .or_else(|| info.as_ref().and_then(|i| nonempty(&i.default_branch))),
             private: job.private.or_else(|| info.map(|i| i.private)),
-            fork: Some(job.fork || job.restricted),
+            fork: Some(job.is_fork()),
             cache_policy: Some(match job.policy.cache {
                 CacheAccess::Rw => CachePolicy::Rw,
                 CacheAccess::Ro => CachePolicy::Ro,
@@ -491,8 +491,8 @@ impl PerfJobRunner {
                 api: self.api.clone(),
                 machine_id: self.machine_id.clone(),
             }))),
-            require_egress: (job.fork || job.restricted) && job.policy.egress != "off",
-            egress_off: job.policy.egress == "off",
+            require_egress: job.is_fork(),
+            egress_off: job.policy.egress == "off" && !job.is_fork(),
         }
     }
 
@@ -555,12 +555,19 @@ impl PerfJobRunner {
             };
         }
         match why {
+            // The runner exits with 0 whatever the job's result: without its
+            // word nobody here knows it.
+            "job_done" if end.runner_result.is_none() => JobOutcome::Failed {
+                infra: true,
+                detail: "the runner exited without a result".into(),
+                usage,
+            },
             "job_done" | "runner_exited" => JobOutcome::Finished {
-                result: match (&end.runner_result, why) {
-                    (Some(r), _) => normalize_result(r).to_string(),
-                    (None, "job_done") => "success".to_string(),
-                    _ => "failure".to_string(),
-                },
+                result: end
+                    .runner_result
+                    .as_deref()
+                    .map_or("failure", normalize_result)
+                    .to_string(),
                 usage,
             },
             "job_timeout" => JobOutcome::Failed {

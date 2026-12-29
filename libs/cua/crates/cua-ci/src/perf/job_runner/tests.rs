@@ -426,3 +426,37 @@ fn outcomes_follow_how_the_slot_ended() {
     assert_eq!(usage.start_mode, "fork");
     let _ = ManualClock::new(0);
 }
+
+#[tokio::test]
+async fn only_an_accounts_own_jobs_run_without_the_egress_policy() {
+    let r = rig(2, 0);
+    let claim = async |fork: bool| {
+        let mut j = job(fork);
+        j.policy.egress = "off".into();
+        j.check().unwrap();
+        r.runner.claim_of(&j).await
+    };
+    let own = claim(false).await;
+    assert!(own.egress_off && !own.require_egress);
+    let fork = claim(true).await;
+    assert!(fork.require_egress && !fork.egress_off);
+}
+
+#[test]
+fn a_runner_that_exits_without_a_result_is_not_a_success() {
+    let end = JobEnd {
+        reason: "job_done".into(),
+        ran: true,
+        runner_result: None,
+        exit_code: Some(0),
+        timeline: Default::default(),
+        claimed_ms: Some(1_000),
+        created_ms: 500,
+        start_mode: None,
+    };
+    let out = PerfJobRunner::outcome(&job(false), Some(end), false, 2_000);
+    assert!(
+        matches!(out, JobOutcome::Failed { infra: true, .. }),
+        "{out:?}"
+    );
+}

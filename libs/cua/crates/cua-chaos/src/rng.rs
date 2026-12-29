@@ -39,7 +39,12 @@ impl Rng {
         if hi <= lo {
             return lo;
         }
-        lo + self.below((hi - lo) as u64 + 1) as i64
+        // The distance of two `i64` always fits a `u64`; one more may not.
+        let off = match hi.abs_diff(lo).checked_add(1) {
+            Some(n) => self.below(n),
+            None => self.next_u64(),
+        };
+        lo.wrapping_add_unsigned(off)
     }
 
     /// True with probability `permille / 1000`.
@@ -122,6 +127,17 @@ mod tests {
         assert_eq!(hits[1], 0);
         assert!(hits[2] > hits[0]);
         assert!(r.weighted(&[0, 0]).is_none());
+    }
+
+    #[test]
+    fn a_range_may_be_as_wide_as_the_type() {
+        let mut r = Rng::new(7);
+        for (lo, hi) in [(i64::MIN, i64::MAX), (-2, i64::MAX), (i64::MIN, 1)] {
+            for _ in 0..100 {
+                let v = r.range(lo, hi);
+                assert!((lo..=hi).contains(&v), "{v} in {lo}..={hi}");
+            }
+        }
     }
 
     #[test]

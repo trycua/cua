@@ -319,9 +319,10 @@ impl FaultTable {
 
     /// Generic Linux faults. `$CHAOS_DIR` holds pidfiles written by the
     /// scenario (`gateway.pid`, `daemon.pid`), each with the start time of
-    /// its process (`gateway.pid.started`, see `kill_guard.sh`), and start
-    /// scripts (`gateway.start`, `daemon.start`); nothing here matches
-    /// processes by name, so a campaign only ever kills what it started.
+    /// its process (`gateway.pid.started`, see `kill_guard.sh`), start
+    /// scripts (`gateway.start`, `daemon.start`) and the port a partition
+    /// cuts off (`gateway.port`); nothing here matches processes by name, so
+    /// a campaign only ever kills what it started.
     pub fn host_defaults() -> Self {
         let mut f = BTreeMap::new();
         let mut add = |n: &str, a: &str, u: &str| {
@@ -345,16 +346,19 @@ impl FaultTable {
             "",
         );
         add("daemon_start", "sh \"$CHAOS_DIR/daemon.start\"", "");
+        let port = "port=$(cat \"$CHAOS_DIR/gateway.port\") || exit 1; ";
+        let rule = "OUTPUT -p tcp --dport \"$port\" -m comment --comment cua-chaos -j DROP";
+        // A heal step takes the rule away before the run undoes the fault:
+        // the second finds none, which is not an error.
+        let heal = format!(
+            "{port}if sudo -n iptables -C {rule} 2>/dev/null; then sudo -n iptables -D {rule}; fi"
+        );
         add(
             "partition",
-            "sudo -n iptables -I OUTPUT -p tcp --dport {port} -m comment --comment cua-chaos -j DROP",
-            "sudo -n iptables -D OUTPUT -p tcp --dport {port} -m comment --comment cua-chaos -j DROP",
+            &format!("{port}sudo -n iptables -I {rule}"),
+            &heal,
         );
-        add(
-            "partition_heal",
-            "sudo -n iptables -D OUTPUT -p tcp --dport {port} -m comment --comment cua-chaos -j DROP",
-            "",
-        );
+        add("partition_heal", &heal, "");
         f.into()
     }
 }

@@ -583,19 +583,31 @@ fn default_size() -> String {
 }
 
 impl ClaimedJob {
+    /// The job runs a fork pull request's code: always under the egress
+    /// policy, whatever the account's setting for its own jobs.
+    pub fn is_fork(&self) -> bool {
+        self.fork || self.restricted
+    }
+
     /// The checks a daemon makes before it starts anything: a fork's job
     /// must not carry secrets or a writable cache, whatever else the body
     /// says.
     pub fn check(&self) -> Result<(), String> {
-        if !self.repo.contains('/') {
+        if !parse_repo(&self.repo, false).is_ok_and(|r| r == self.repo) {
             return Err(format!("repo {:?} is not owner/name", self.repo));
+        }
+        // The Space and the folder its log is copied to are named after it.
+        if !self
+            .job_id
+            .trim_start_matches("job_")
+            .contains(|c: char| c.is_ascii_alphanumeric())
+        {
+            return Err(format!("job_id {:?} names no job", self.job_id));
         }
         if self.runner_name.is_empty() || self.runner_name.len() > 64 {
             return Err("runner_name: 1 to 64 characters".into());
         }
-        if (self.fork || self.restricted)
-            && (self.policy.secrets || self.policy.cache != CacheAccess::Ro)
-        {
+        if self.is_fork() && (self.policy.secrets || self.policy.cache != CacheAccess::Ro) {
             return Err(
                 "a fork pull request must run without secrets and with a read-only cache".into(),
             );
@@ -945,7 +957,7 @@ pub fn parse_repo(s: &str, pattern: bool) -> Result<String, String> {
         return Err(format!("{s:?}: use owner/name"));
     };
     let ok = |p: &str| {
-        !p.is_empty()
+        !matches!(p, "" | "." | "..")
             && p.len() <= 100
             && p.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -1644,6 +1656,35 @@ mod tests {
         assert!(j.check().is_err());
         j.repo = "nope".into();
         assert!(j.check().unwrap_err().contains("owner/name"));
+    }
+
+    #[test]
+    fn a_claim_that_names_no_repository_or_job_is_refused() {
+        let good: ClaimedJob = serde_json::from_value(job()).unwrap();
+        let mut accepted = vec![];
+        for repo in [
+            "../../x",
+            "../x",
+            "acme/..",
+            "acme/app/x",
+            "acme/*",
+            "/",
+            " acme/app",
+        ] {
+            let j = ClaimedJob {
+                repo: repo.into(),
+                ..good.clone()
+            };
+            accepted.extend(j.check().is_ok().then_some(repo));
+        }
+        for job_id in ["", "job_", "job_../.."] {
+            let j = ClaimedJob {
+                job_id: job_id.into(),
+                ..good.clone()
+            };
+            accepted.extend(j.check().is_ok().then_some(job_id));
+        }
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     #[test]

@@ -123,9 +123,36 @@ enum Action {
     Fail(Failure),
 }
 
+/// A directive's actions as written, one per `;`. The JSON arguments of a
+/// `tool` may hold a `;` of their own.
+fn split_actions(directive: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut rest = directive;
+    loop {
+        let end = rest.find(';').unwrap_or(rest.len());
+        let args = rest[..end]
+            .find('{')
+            .filter(|_| rest.trim_start().starts_with("tool "));
+        // Where the arguments end, when they are JSON.
+        let after = args.and_then(|i| {
+            let mut json = serde_json::Deserializer::from_str(&rest[i..]).into_iter::<Value>();
+            matches!(json.next(), Some(Ok(_))).then(|| i + json.byte_offset())
+        });
+        let end = match after {
+            Some(i) => rest[i..].find(';').map_or(rest.len(), |n| i + n),
+            None => end,
+        };
+        out.push(&rest[..end]);
+        match rest.get(end + 1..) {
+            Some(r) => rest = r,
+            None => return out,
+        }
+    }
+}
+
 fn parse_actions(directive: &str) -> Vec<Action> {
-    directive
-        .split(';')
+    split_actions(directive)
+        .into_iter()
         .filter_map(|raw| {
             let raw = raw.trim();
             let (verb, rest) = raw.split_once(' ').unwrap_or((raw, ""));
@@ -647,6 +674,26 @@ mod tests {
         assert_eq!(name, "mcp__cua-driver__click");
         assert_eq!(input["x"], json!(120));
         assert_eq!(input["y"], json!(48));
+    }
+
+    #[test]
+    fn a_semicolon_in_tool_arguments_does_not_end_the_action() {
+        assert_eq!(
+            parse_actions(r#"say hi; tool run {"cmd": "cd /x; ls", "n": {"a": ";"}} ; shell pwd"#),
+            vec![
+                Action::Say("hi".into()),
+                Action::Tool(
+                    "run".into(),
+                    Some(json!({"cmd": "cd /x; ls", "n": {"a": ";"}}))
+                ),
+                Action::Shell("pwd".into()),
+            ]
+        );
+        // Arguments that are not JSON end at the next `;`, as ever.
+        assert_eq!(
+            parse_actions("tool run {oops; say b;"),
+            vec![Action::Tool("run".into(), None), Action::Say("b".into())]
+        );
     }
 
     #[test]

@@ -557,8 +557,12 @@ async fn proxy(
     if upgrade {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     }
+    // The upstream's own replace the page's; one may have several values.
+    for name in upstream.headers.keys() {
+        headers.remove(name);
+    }
     for (name, value) in upstream.headers.iter() {
-        headers.insert(name.clone(), value.clone());
+        headers.append(name.clone(), value.clone());
     }
     if let Ok(host) =
         HeaderValue::from_str(&target[url::Position::BeforeHost..url::Position::AfterPort])
@@ -743,6 +747,54 @@ mod tests {
         let base = format!("http://{}/prefix", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (url::Url::parse(&base).unwrap(), seen)
+    }
+
+    /// Its one sandbox wants a transport header with two values.
+    struct TwoValues(url::Url);
+
+    #[async_trait::async_trait]
+    impl Sandboxes for TwoValues {
+        async fn list(&self) -> Result<Vec<SandboxEntry>, String> {
+            Ok(vec![])
+        }
+        async fn upstream(&self, _: &str) -> Result<Upstream, String> {
+            let mut headers = HeaderMap::new();
+            headers.append("x-transport", HeaderValue::from_static("a"));
+            headers.append("x-transport", HeaderValue::from_static("b"));
+            Ok(Upstream {
+                base: self.0.clone(),
+                headers,
+            })
+        }
+        async fn viewer_fragment(&self, _: &str) -> Result<String, String> {
+            Err("no ticket".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn every_value_of_a_transport_header_arrives_and_none_of_the_pages() {
+        let echo = Router::new().fallback(|headers: HeaderMap| async move {
+            let values: Vec<&str> = headers
+                .get_all("x-transport")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            values.join(",")
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, echo).await.unwrap() });
+        let sandboxes = TwoValues(url::Url::parse(&base).unwrap());
+        let mut call = req(&format!("/s/dev/{HEALTH}"));
+        let headers = call.headers_mut();
+        headers.insert(header::COOKIE, HeaderValue::from_static("cua_viewer_key=k"));
+        headers.insert("x-transport", HeaderValue::from_static("page"));
+        let r = router(Arc::new(sandboxes), "k".into())
+            .oneshot(call)
+            .await
+            .unwrap();
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"a,b");
     }
 
     const HEALTH: &str = "cua.env.v1.SystemService/Health";

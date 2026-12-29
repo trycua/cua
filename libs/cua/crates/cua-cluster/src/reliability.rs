@@ -155,7 +155,7 @@ pub fn probe() -> Facts {
     }
     #[cfg(target_os = "linux")]
     {
-        let (has, on_battery, pct) = linux_power();
+        let (has, on_battery, pct) = linux_power(std::path::Path::new("/sys/class/power_supply"));
         f.has_battery = has;
         f.on_battery = on_battery;
         f.battery_pct = pct;
@@ -269,16 +269,19 @@ pub fn link_of_port(ports: &str, iface: &str) -> Link {
     Link::Unknown
 }
 
-#[cfg(target_os = "linux")]
-fn linux_power() -> (bool, bool, Option<u8>) {
+/// This machine's own battery from Linux's `power_supply` directory: whether
+/// it has one, runs on it, and its charge. The battery of a wireless mouse,
+/// keyboard or headset (`scope` is `Device`) does not power the machine.
+pub fn linux_power(dir: &std::path::Path) -> (bool, bool, Option<u8>) {
     let mut has = false;
     let mut on_battery = false;
     let mut pct = None;
-    if let Ok(rd) = std::fs::read_dir("/sys/class/power_supply") {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
             let kind = std::fs::read_to_string(p.join("type")).unwrap_or_default();
-            if kind.trim() == "Battery" {
+            let scope = std::fs::read_to_string(p.join("scope")).unwrap_or_default();
+            if kind.trim() == "Battery" && scope.trim() != "Device" {
                 has = true;
                 let st = std::fs::read_to_string(p.join("status")).unwrap_or_default();
                 if st.trim() == "Discharging" {
@@ -402,6 +405,40 @@ mod tests {
         };
         assert_eq!(score(&f), 9000);
         assert!(!f.sleep_prone());
+    }
+
+    /// A desktop with a wireless mouse is not a laptop on battery.
+    #[test]
+    fn a_peripherals_battery_is_not_the_machines() {
+        let dir = tempfile::tempdir().unwrap();
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            let d = dir.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for (f, v) in files {
+                std::fs::write(d.join(f), format!("{v}\n")).unwrap();
+            }
+        };
+        supply(
+            "hidpp_battery_0",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Discharging"),
+                ("capacity", "40"),
+            ],
+        );
+        assert_eq!(linux_power(dir.path()), (false, false, None));
+        supply(
+            "BAT0",
+            &[
+                ("type", "Battery"),
+                ("status", "Discharging"),
+                ("capacity", "77"),
+            ],
+        );
+        assert_eq!(linux_power(dir.path()), (true, true, Some(77)));
+        supply("BAT0", &[("scope", "System"), ("status", "Charging")]);
+        assert_eq!(linux_power(dir.path()), (true, false, Some(77)));
     }
 
     #[test]

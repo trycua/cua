@@ -453,12 +453,18 @@ pub fn view(input: &DirectoryInput) -> DirectoryView {
             is_phone: false,
             current: false,
             unconfirmed: !row.confirmed,
-            capabilities: Capabilities {
-                v: CAPABILITIES_VERSION,
-                can_host_spaces: hosts,
-                images: if hosts { vec!["*".into()] } else { vec![] },
-                kinds: vec![],
-                desktop: true,
+            // An unconfirmed computer is shown and never used, whatever its
+            // own row says: placement goes by this.
+            capabilities: if row.confirmed {
+                Capabilities {
+                    v: CAPABILITIES_VERSION,
+                    can_host_spaces: hosts,
+                    images: if hosts { vec!["*".into()] } else { vec![] },
+                    kinds: vec![],
+                    desktop: true,
+                }
+            } else {
+                Capabilities::default()
             },
         });
     }
@@ -631,6 +637,35 @@ mod tests {
             {"id": "space-cc00000001", "name": "modal-box", "online": true, "sharing": true, "role": "owner",
              "meta": {"cua.cloud.provider": "modal"}},
         ])
+    }
+
+    /// A computer a stolen token could have planted says it runs Spaces; no
+    /// Space is placed on it until an enrolled device confirms it.
+    #[test]
+    fn an_unconfirmed_computer_is_never_offered_a_space() {
+        let row = |id: &str, confirmed: bool| {
+            serde_json::json!({
+                "id": id, "name": id, "online": true, "sharing": true,
+                "confirmed": confirmed,
+                "meta": { meta::PROVIDES_SPACES: "on", meta::PHONE_FEED: "1" },
+            })
+        };
+        let v = view(&input(serde_json::json!([
+            row("mine", true),
+            row("planted", false)
+        ])));
+        assert_eq!(v.computers.len(), 2, "both are listed");
+        let members: Vec<Member> = v
+            .computers
+            .iter()
+            .map(|c| Member {
+                id: c.id.clone(),
+                online: c.online,
+                hosts_spaces: c.hosts_spaces,
+                capabilities: c.capabilities.clone(),
+            })
+            .collect();
+        assert_eq!(offered(&members, &Need::default()), ["mine"]);
     }
 
     #[test]

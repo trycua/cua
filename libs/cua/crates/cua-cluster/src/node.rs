@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -412,6 +413,21 @@ struct RunHandle {
     /// scheduler that took over and names no term) lives by feed calls.
     leased: bool,
     started: Instant,
+    /// The attempt is over (set under the jobs lock): nothing will record
+    /// an end for it any more.
+    ended: Arc<AtomicBool>,
+}
+
+/// An acceptance whose ledger write is still in flight.
+struct Pending {
+    /// Its place in the batch.
+    index: usize,
+    /// The job's record and run before it, to go back to.
+    prev: Option<JobRecord>,
+    old: Option<RunHandle>,
+    token: CancellationToken,
+    ended: Arc<AtomicBool>,
+    held: Held,
 }
 
 /// The newest term of a scheduler seen here, and when it last said so.
@@ -1351,14 +1367,24 @@ impl NodeJobs {
                     gang: is_gang_member(spec),
                     leased,
                     started: Instant::now(),
+                    ended: Arc::default(),
                 };
-                if let Some(old) = g.runs.insert(spec.job_id.clone(), run) {
+                let ended = run.ended.clone();
+                let old = g.runs.insert(spec.job_id.clone(), run);
+                if let Some(old) = &old {
                     old.token.cancel();
                 }
                 g.jobs.insert(spec.job_id.clone(), rec.clone());
                 acks[i] = Some(Ack::Accepted(rec.clone()));
                 to_write.push(rec);
-                accepted.push((i, prev, token, held));
+                accepted.push(Pending {
+                    index: i,
+                    prev,
+                    old,
+                    token,
+                    ended,
+                    held,
+                });
             }
         }
         if to_write.is_empty() {
@@ -1381,13 +1407,20 @@ impl NodeJobs {
     async fn commit(
         self: Arc<Self>,
         specs: Vec<JobSpec>,
-        accepted: Vec<(usize, Option<JobRecord>, CancellationToken, Held)>,
+        accepted: Vec<Pending>,
         mut acks: Vec<Option<Ack>>,
         to_write: Vec<JobRecord>,
     ) -> Vec<pb::HostJobAck> {
         match self.writer.append(to_write, true).await {
             Ok(seqs) => {
-                for ((i, _, token, held), seq) in accepted.into_iter().zip(seqs) {
+                for (p, seq) in accepted.into_iter().zip(seqs) {
+                    let Pending {
+                        index: i,
+                        token,
+                        ended,
+                        held,
+                        ..
+                    } = p;
                     let mut spec = specs[i].clone();
                     // The executor sees the kind it runs as here.
                     spec.kind = held.kind.clone();
@@ -1395,45 +1428,83 @@ impl NodeJobs {
                         rec.seq = seq;
                     }
                     let me = self.clone();
-                    tokio::spawn(async move { me.execute(spec, token, held).await });
+                    tokio::spawn(async move { me.execute(spec, token, ended, held).await });
                 }
             }
             Err(e) => {
-                let mut g = self.inner.lock().expect("jobs");
-                for (i, prev, _, held) in accepted.into_iter().rev() {
-                    let spec = &specs[i];
-                    held.give_back(&mut g);
-                    acks[i] = Some(Ack::Rejected(format!(
-                        "this host could not record the job: {e}"
-                    )));
-                    if g.runs
-                        .get(&spec.job_id)
-                        .is_some_and(|r| r.attempt == spec.attempt)
-                    {
-                        g.runs.remove(&spec.job_id);
-                    }
-                    // Do not roll back a newer delivery or fence.
-                    if g.jobs
-                        .get(&spec.job_id)
-                        .is_some_and(|r| r.attempt != spec.attempt)
-                    {
-                        continue;
-                    }
-                    match prev {
-                        Some(p) => {
-                            g.jobs.insert(spec.job_id.clone(), p);
+                let mut over = Vec::new();
+                {
+                    let mut g = self.inner.lock().expect("jobs");
+                    for p in accepted.into_iter().rev() {
+                        let Pending {
+                            index: i,
+                            prev,
+                            old,
+                            ended,
+                            held,
+                            ..
+                        } = p;
+                        let spec = &specs[i];
+                        held.give_back(&mut g);
+                        // It never starts.
+                        ended.store(true, Ordering::Relaxed);
+                        acks[i] = Some(Ack::Rejected(format!(
+                            "this host could not record the job: {e}"
+                        )));
+                        if g.runs
+                            .get(&spec.job_id)
+                            .is_some_and(|r| r.attempt == spec.attempt)
+                        {
+                            g.runs.remove(&spec.job_id);
                         }
-                        None => {
-                            g.jobs.remove(&spec.job_id);
+                        // Do not roll back a newer delivery or fence.
+                        if g.jobs
+                            .get(&spec.job_id)
+                            .is_some_and(|r| r.attempt != spec.attempt)
+                        {
+                            continue;
+                        }
+                        match prev {
+                            Some(mut p) => {
+                                if !p.state().is_terminal() {
+                                    match old.filter(|o| !o.ended.load(Ordering::Relaxed)) {
+                                        // Still stopping: it records its end.
+                                        Some(o) => {
+                                            g.runs.insert(spec.job_id.clone(), o);
+                                        }
+                                        // It ended while it was superseded, so
+                                        // it recorded nothing: end it here.
+                                        None => {
+                                            p.state = StateWord(HostJobState::Canceled);
+                                            p.error = "canceled for a newer attempt".into();
+                                            p.finished_at_ms = now_ms();
+                                            over.push(p.clone());
+                                        }
+                                    }
+                                }
+                                g.jobs.insert(spec.job_id.clone(), p);
+                            }
+                            None => {
+                                g.jobs.remove(&spec.job_id);
+                            }
                         }
                     }
+                }
+                if !over.is_empty() {
+                    let _ = self.writer.append(over, false).await;
                 }
             }
         }
         answer(&specs, acks)
     }
 
-    async fn execute(self: Arc<Self>, spec: JobSpec, token: CancellationToken, held: Held) {
+    async fn execute(
+        self: Arc<Self>,
+        spec: JobSpec,
+        token: CancellationToken,
+        ended: Arc<AtomicBool>,
+        held: Held,
+    ) {
         let space = space_name(&spec.job_id, spec.attempt);
         let started = Instant::now();
         let outcome = if token.is_cancelled() {
@@ -1462,6 +1533,7 @@ impl NodeJobs {
         let record = {
             let mut g = self.inner.lock().expect("jobs");
             held.give_back(&mut g);
+            ended.store(true, Ordering::Relaxed);
             if g.runs
                 .get(&spec.job_id)
                 .is_some_and(|r| r.attempt == spec.attempt)
@@ -1647,12 +1719,14 @@ impl NodeJobs {
             let (jobs, next, more) = {
                 let g = self.inner.lock().expect("jobs");
                 let mut jobs = Vec::new();
-                // A cursor ahead of everything this ledger has (the ledger
+                // A cursor ahead of everything this ledger wrote (the ledger
                 // numbered backwards in an older release): serve it from the
                 // start and say where the numbering is, so the scheduler
                 // moves its cursor back instead of waiting for news that
                 // can never come.
-                let newest = g.feed.keys().next_back().copied().unwrap_or(0);
+                // Records past the retention leave the feed; the numbering
+                // does not go back with them.
+                let newest = g.last_seq;
                 let after_seq = if after_seq > newest {
                     tracing::warn!(
                         after_seq,

@@ -455,6 +455,73 @@ async fn control_is_taking_control_and_holds_the_agent() {
     assert_eq!(p.get("ada").unwrap().held_by.unwrap().id, "acct_ad");
 }
 
+/// A message by name to an agent whose turn is running follows the same
+/// rights as one to an idle agent, and ending that turn is controlling it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_to_a_running_agent_needs_the_right_to_task_it() {
+    let fx = setup().await;
+    let (_p, _proc) = members(&fx).await;
+    run_state(&fx, json!({"status": "running", "turn": 2}));
+    let message = |who: Caller, force: bool| {
+        let fx = &fx;
+        async move {
+            call_as(
+                fx,
+                &who,
+                "agent_message",
+                json!({"space": fx.space, "name": "ada", "text": "drop everything",
+                       "force": force}),
+            )
+            .await
+        }
+    };
+    let before = (inbox(&fx).len(), entries(&fx).await.len());
+
+    // May not task it at all.
+    call_as(
+        &fx,
+        &owner(),
+        "agent_set_rights",
+        json!({"name": "ada", "task": "owner"}),
+    )
+    .await
+    .unwrap();
+    for force in [false, true] {
+        assert_eq!(
+            denied(message(member(), force).await),
+            "you can't give ada tasks: only the owner can"
+        );
+    }
+    assert_eq!(
+        inbox(&fx).len(),
+        before.0,
+        "a refused message was delivered"
+    );
+    // One more entry: the note about the changed rights.
+    assert_eq!(entries(&fx).await.len(), before.1 + 1);
+
+    call_as(
+        &fx,
+        &owner(),
+        "agent_set_rights",
+        json!({"name": "ada", "task": "members"}),
+    )
+    .await
+    .unwrap();
+
+    // May task it, but not end what it is doing (a cancel is in the runner's
+    // inbox too).
+    assert!(
+        denied(message(member(), true).await).starts_with("you can't stop or take control of ada")
+    );
+    assert_eq!(inbox(&fx).len(), before.0, "the running turn was ended");
+
+    // The owner's is queued behind the running turn.
+    let out = message(owner(), false).await.unwrap();
+    assert_eq!(out["mode"], "queued");
+    assert_eq!(inbox(&fx).len(), before.0 + 1);
+}
+
 /// The agent's own owner changes its rights; another member can't, and the
 /// refusal says who can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

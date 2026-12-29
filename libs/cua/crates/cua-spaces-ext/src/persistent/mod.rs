@@ -795,6 +795,12 @@ impl Persistent {
             session_k: 0,
             extra: Default::default(),
         };
+        // A new agent starts with nothing allowed, also after an older Cua
+        // removed one of this name and left what it was allowed.
+        if !self.list()?.iter().any(|a| a.name == rec.name) {
+            self.access().forget(&rec.name)?;
+            crate::thread::grants::revoke_agent(&self.thread_store(&rec.space), &rec.name)?;
+        }
         let out = rec.clone();
         locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
             if all.iter().any(|a| a.name == rec.name) {
@@ -819,9 +825,7 @@ impl Persistent {
             if let Err(e) = self.fail_open_tasks(&rec, &format!("{name} was removed")) {
                 tracing::warn!(agent = name, "open tasks not closed: {e}");
             }
-            locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-                all.retain(|a| a.name != name)
-            })?;
+            self.forget_record(&rec)?;
             return Ok(rec);
         }
         if !rec.paused {
@@ -849,10 +853,26 @@ impl Persistent {
                 s.delete(&r.id)?;
             }
         }
-        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
-            all.retain(|a| a.name != name)
-        })?;
+        self.forget_record(&rec)?;
         Ok(rec)
+    }
+
+    /// Drops `rec`'s record, and first everything a person allowed that agent
+    /// by name: the computers it may use, its Cua Volume grants and its
+    /// standing answers. A later agent of the same name asks again. When one
+    /// cannot be taken back the record stays, so removing it can be retried.
+    pub(super) fn forget_record(&self, rec: &AgentRecord) -> Result<()> {
+        self.access().forget(&rec.name)?;
+        let me = cua_volume::Principal::Agent(rec.name.clone()).id();
+        for g in self.drive.grants().map_err(crate::drive_err)? {
+            if g.principal == me && !g.revoked {
+                self.drive.revoke(&g.id).map_err(crate::drive_err)?;
+            }
+        }
+        crate::thread::grants::revoke_agent(&self.thread_store(&rec.space), &rec.name)?;
+        locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
+            all.retain(|a| a.name != rec.name)
+        })
     }
 
     /// A Space was deleted: the persistent agents that lived in it go with

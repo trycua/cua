@@ -583,15 +583,42 @@ def _launch_error(proc: subprocess.Popen) -> str:
     return proc.stderr.read().decode(errors="replace")
 
 
-def _stop_failed_launch(processes: QemuProcesses, name: str, pidfile: str) -> bool:
-    """Stop a daemonized VM whose start failed. False when it may still run, and
-    then its disks have to stay."""
-    try:
-        processes.stop_launch(name, pidfile)
-        return True
-    except QemuProcessUnverified as exc:
-        logger.error(f"Could not stop QEMU VM {name}: {exc}")
-        return False
+class _DaemonLaunch:
+    """One start of a QEMU that puts itself in the background."""
+
+    def __init__(self, processes: QemuProcesses, name: str) -> None:
+        self._processes = processes
+        self._name = name
+        self._pidfile = ""
+        #: Whether QEMU came up; None when the launch was cut short.
+        self._started: Optional[bool] = False
+
+    def run(self, cmd: list[str], pidfile: str, **options: Any) -> None:
+        """Run ``cmd``, which returns once QEMU is up. Raises when it is not."""
+        self._pidfile = pidfile
+        self._started = None
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, **options)
+        except OSError:
+            self._started = False
+            raise
+        self._started = result.returncode == 0
+        if not self._started:
+            raise RuntimeError(f"QEMU launch failed: {result.stderr}")
+
+    def undo(self) -> bool:
+        """Stop the VM after a failed start. False when it may still run, and
+        then its disks have to stay."""
+        if self._started is False:
+            return True
+        try:
+            self._processes.stop_launch(
+                self._name, self._pidfile, finished=self._started is not None
+            )
+            return True
+        except QemuProcessUnverified as exc:
+            logger.error(f"Could not stop QEMU VM {self._name}: {exc}")
+            return False
 
 
 class NativeQEMURuntime(NativeRuntime):
@@ -1122,8 +1149,8 @@ class QEMUBaremetalRuntime(Runtime):
         new_efivars: Optional[Path] = None
 
         proc: Optional[subprocess.Popen] = None
-        daemonized = False
         processes = self._qemu_processes()
+        launch = _DaemonLaunch(processes, name)
         pidfile = ""
         qmp_port: Optional[int] = None
         recorded = False
@@ -1219,11 +1246,8 @@ class QEMUBaremetalRuntime(Runtime):
 
             logger.info(f"Starting bare-metal QEMU: {' '.join(cmd)}")
             if "-daemonize" in cmd:
-                # daemonize mode: QEMU forks to background and parent exits immediately
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise RuntimeError(f"QEMU launch failed: {result.stderr}")
-                daemonized = True
+                # QEMU forks to the background and the parent exits immediately
+                launch.run(cmd, pidfile)
             else:
                 # Popen mode: keep reference to the process
                 proc = _spawn(cmd)
@@ -1290,7 +1314,7 @@ class QEMUBaremetalRuntime(Runtime):
         except BaseException:
             if proc is not None:
                 _close_process(proc)
-            if not daemonized or _stop_failed_launch(processes, name, pidfile):
+            if launch.undo():
                 if qmp_port is not None:
                     _qmp.release(qmp_port)
                 if not recorded:  # a record that was written still names the disk
@@ -1703,13 +1727,10 @@ class QEMUBaremetalRuntime(Runtime):
 
         logger.info(f"Resuming bare-metal QEMU from snapshot: {' '.join(cmd)}")
         proc: Optional[subprocess.Popen] = None
-        daemonized = False
+        launch = _DaemonLaunch(processes, name)
         try:
             if "-daemonize" in cmd:
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise RuntimeError(f"QEMU resume failed: {result.stderr}")
-                daemonized = True
+                launch.run(cmd, pidfile)
             else:
                 proc = _spawn(cmd)
                 await _wait_until_started(proc, qmp_port)
@@ -1722,7 +1743,7 @@ class QEMUBaremetalRuntime(Runtime):
             # The state stays "suspended" and the snapshot in the disks: it can be retried.
             if proc is not None:
                 _close_process(proc)
-            if not daemonized or _stop_failed_launch(processes, name, pidfile):
+            if launch.undo():
                 _qmp.release(qmp_port)
             raise
 
@@ -1993,8 +2014,8 @@ class QEMUWSL2Runtime(Runtime):
         new_overlay = _owned_overlay_path(overlay, caller_disk)
         new_efivars: Optional[Path] = None
 
-        daemonized = False
         processes = self._qemu_processes()
+        launch = _DaemonLaunch(processes, name)
         pidfile = ""
         try:
             if not disk_path:
@@ -2088,15 +2109,7 @@ class QEMUWSL2Runtime(Runtime):
             logger.info(f"Starting QEMU in WSL2: {' '.join(cmd)}")
 
             # Launch QEMU inside WSL2 (daemonize means it returns immediately)
-            result = subprocess.run(
-                ["wsl", "--exec", *cmd],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(f"QEMU WSL2 launch failed: {result.stderr}")
-            daemonized = True
+            launch.run(["wsl", "--exec", *cmd], pidfile, timeout=30)
 
             info = RuntimeInfo(
                 host="localhost",
@@ -2106,7 +2119,7 @@ class QEMUWSL2Runtime(Runtime):
             )
             await self.is_ready(info)
         except BaseException:
-            if not daemonized or _stop_failed_launch(processes, name, pidfile):
+            if launch.undo():
                 _release_session_disk(
                     self._session_disks,
                     name,

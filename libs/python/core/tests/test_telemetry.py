@@ -467,3 +467,41 @@ class TestOtelExport:
         (trace,) = [body for path, _, body in collector if path == "/v1/traces"]
         assert b"typed-secret" not in trace
         assert b"Traceback" not in trace
+
+
+class TestPostHogQueue:
+    """Events recorded while there is no client yet."""
+
+    def test_the_queue_is_bounded(self, clean_env, mock_posthog_client):
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        factory, _ = mock_posthog_client
+        factory.side_effect = RuntimeError("no client")
+        client = PostHogTelemetryClient()
+        for index in range(5000):
+            client.record_event("e", {"index": index})
+        assert len(client.queued_events) <= 1000
+        assert client.queued_events[-1]["properties"]["index"] == 4999
+
+    def test_a_failed_replay_sends_no_event_twice(self, clean_env, mock_posthog_client):
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        factory, instance = mock_posthog_client
+        factory.side_effect = RuntimeError("no client")
+        client = PostHogTelemetryClient()
+        client.record_event("first")
+        client.record_event("second")
+
+        factory.reset_mock(side_effect=True)
+        sent = []
+
+        def capture(event, **_):
+            if event == "second":
+                raise RuntimeError("bad event")
+            sent.append(event)
+
+        instance.capture.side_effect = capture
+        client.record_event("third")
+        client.record_event("fourth")
+        assert sent == ["first", "third", "fourth"]
+        assert factory.call_count == 1

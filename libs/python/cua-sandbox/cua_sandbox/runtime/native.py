@@ -258,9 +258,9 @@ class NativeRuntime(Runtime):
             from cua_sandbox._placement import translate
 
             raise translate(error) from None
-        _remember(name, ephemeral=ephemeral, token=token)
-        info = self._info(name, handle, image)
         try:
+            _remember(name, ephemeral=ephemeral, token=token)
+            info = self._info(name, handle, image)
             if build is None:
                 await self._apply_layers(info, image)
             if post_boot and probes:

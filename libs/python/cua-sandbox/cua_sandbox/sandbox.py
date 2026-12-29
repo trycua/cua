@@ -1695,6 +1695,10 @@ class Sandbox:
 
             await QEMUBaremetalRuntime(use_sdk=False).stop(name)  # stop() deletes the state file
             return
+        elif runtime_type == "qemu-wsl2":
+            from cua_sandbox.runtime.qemu import QEMUWSL2Runtime
+
+            await QEMUWSL2Runtime().stop(name)
         elif runtime_type == "androidemulator":
             from cua_sandbox.runtime.android_emulator import AndroidEmulatorRuntime
 

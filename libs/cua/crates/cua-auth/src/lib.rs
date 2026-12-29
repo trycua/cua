@@ -2285,7 +2285,7 @@ impl Oidc {
     /// The shared client, asked for per request: most sessions only read the
     /// stored credentials, and a client reads the OS roots (F53).
     async fn http(&self) -> Result<reqwest::Client> {
-        http::shared_no_redirects(http::Shape {
+        http::shared_async(http::Shape {
             connect_timeout: Duration::from_secs(15),
             timeout: Duration::from_secs(60),
             user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),

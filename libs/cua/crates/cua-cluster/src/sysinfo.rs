@@ -1,5 +1,7 @@
 //! This machine's memory, for the capacity a host offers.
 
+use std::time::Duration;
+
 /// Total physical memory in MiB, when the OS says.
 pub fn total_memory_mb() -> Option<u64> {
     cua_home::memory::host_memory()
@@ -284,9 +286,16 @@ pub fn accelerators_free(reserved_mb: u64) -> Vec<String> {
     let nvidia_free = {
         let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_ref() {
-            Some((at, v)) if at.elapsed() < std::time::Duration::from_secs(5) => v.clone(),
+            // A driver that did not answer is asked again later: each try
+            // can take its whole time limit.
+            Some((at, v))
+                if at.elapsed() < Duration::from_secs(if v.is_empty() { 60 } else { 5 }) =>
+            {
+                v.clone()
+            }
             _ => {
                 let v = command_output(
+                    Duration::from_secs(10),
                     "nvidia-smi",
                     &["--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                 )
@@ -383,17 +392,48 @@ pub fn with_free(words: &[String], free_mb: &[u64], reserved_mb: u64) -> Vec<Str
         .collect()
 }
 
-fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
+/// What `cmd` prints, when it succeeds within `limit`. `nvidia-smi` hangs
+/// when the GPU driver is wedged, and its callers hold the host's job state
+/// while they ask: without a limit the host would answer nobody again.
+fn command_output(limit: Duration, cmd: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read as _;
     // `nvidia-smi` is a console program: no window from the app or daemon (#7641).
-    let out = cua_host::service::no_window(&mut std::process::Command::new(cmd))
+    let mut child = cua_host::service::no_window(&mut std::process::Command::new(cmd))
         .args(args)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.read_to_end(&mut out);
+        let _ = tx.send(read.map(|_| out));
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let out = rx.recv_timeout(limit).ok().and_then(Result::ok);
+    // The output ends as the command exits.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if out.is_some() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        tracing::warn!("{cmd} did not answer within {} s", limit.as_secs());
+        let _ = child.kill();
+        // One the kernel cannot stop yet holds up this thread, not the caller.
+        std::thread::spawn(move || child.wait());
+        return None;
+    };
+    status
         .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&out.unwrap_or_default()).into_owned())
 }
 
 fn detect_accelerators() -> Vec<String> {
@@ -404,6 +444,8 @@ fn detect_accelerators() -> Vec<String> {
     }
     if !cfg!(target_os = "macos")
         && let Some(text) = command_output(
+            // Asked once: waking many GPUs takes a while.
+            Duration::from_secs(60),
             "nvidia-smi",
             &[
                 "--query-gpu=name,memory.total",
@@ -419,6 +461,22 @@ fn detect_accelerators() -> Vec<String> {
 #[cfg(test)]
 mod gpu_free_tests {
     use super::*;
+
+    /// A GPU tool that hangs (a wedged driver) is given up on.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_hangs_is_given_up_on() {
+        let started = std::time::Instant::now();
+        let limit = Duration::from_millis(200);
+        assert_eq!(command_output(limit, "sleep", &["20"]), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let limit = Duration::from_secs(30);
+        assert_eq!(
+            command_output(limit, "echo", &["hi"]).as_deref(),
+            Some("hi\n")
+        );
+        assert_eq!(command_output(limit, "false", &[]), None);
+    }
 
     // `nvidia_gpus_asleep` ignores directory basenames; callers pass hyphenated
     // fixture names instead of Linux's colon-separated PCI addresses because
@@ -513,6 +571,7 @@ fn apple_gpu() -> Option<String> {
         .to_string();
     let mem_gb = total_memory_mb().map(|mb| (mb + 512) / 1024);
     let cores = command_output(
+        Duration::from_secs(10),
         "/usr/sbin/ioreg",
         &["-r", "-c", "AGXAccelerator", "-d", "1"],
     )

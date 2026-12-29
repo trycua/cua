@@ -40,6 +40,8 @@ pub fn install(t: Arc<dyn Transport>) -> bool {
 }
 
 /// Only the first event from a signed-in account needs to read the OS roots.
+/// The client follows no redirect: an event carries the account's token and
+/// this computer's device session, which are for the relay alone.
 const HTTP: cua_auth::http::Shape = cua_auth::http::Shape {
     connect_timeout: Duration::from_secs(10),
     timeout: Duration::from_secs(10),

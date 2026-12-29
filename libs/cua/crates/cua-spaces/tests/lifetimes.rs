@@ -6,7 +6,7 @@
 use cua_sandbox_core::LocalExpiry;
 use cua_sandbox_core::testing::McpTestServer;
 use cua_spaces::{Error, Spaces};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 async fn registered(spaces: &Spaces, url: &str, name: &str) -> String {
     spaces
@@ -95,4 +95,80 @@ async fn unknown_spaces_have_no_lifetime() {
         spaces.set_lifetime("direct:127.0.0.1:9", Duration::from_secs(1), None),
         Err(Error::NotFound(_))
     ));
+}
+
+/// 9999-12-31T23:59:59Z.
+const LAST_SECOND: u64 = 253_402_300_799;
+
+#[tokio::test]
+async fn a_lifetime_past_the_year_9999_is_refused() {
+    let server = McpTestServer::start("").await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let spaces = Spaces::builder().home(home.path()).build();
+    let id = registered(&spaces, &server.url, "long").await;
+    spaces
+        .set_lifetime(&id, Duration::from_secs(600), Some(LocalExpiry::Suspend))
+        .unwrap();
+    let kept = spaces.lifetime(&id).unwrap();
+    for too_long in [
+        Duration::MAX,
+        Duration::from_secs(i64::MAX as u64),
+        Duration::from_secs(LAST_SECOND),
+    ] {
+        assert!(matches!(
+            spaces.set_lifetime(&id, too_long, None),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(spaces.lifetime(&id).unwrap(), kept);
+    // A very long one that can be written is fine.
+    let years = Duration::from_secs(1000 * 365 * 24 * 3600);
+    assert!(spaces.set_lifetime(&id, years, None).unwrap() > SystemTime::now());
+}
+
+#[tokio::test]
+async fn a_recorded_end_no_clock_can_hold_never_comes_and_spares_the_others() {
+    let server = McpTestServer::start("").await.unwrap();
+    // Past the clock, past the year 9999, past 64 bits, before 1970.
+    for bad in [
+        "18446744073709551615",
+        "253402300800",
+        "99999999999999999999999",
+        "-1",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(home.path()).build();
+        let keep = registered(&spaces, &server.url, "keep").await;
+        std::fs::write(
+            home.path().join("space-lifetimes.json"),
+            format!(
+                r#"{{"{keep}": {{"expires_at_unix": {bad}, "on_expire": "delete"}},
+                    "direct:gone": {{"expires_at_unix": 1, "on_expire": "delete"}}}}"#
+            ),
+        )
+        .unwrap();
+        assert!(spaces.lifetime(&keep).is_none(), "{bad}");
+        assert_eq!(spaces.list().unwrap()[0].expires_at_unix, 0, "{bad}");
+        // The other one is still found and handled.
+        assert_eq!(
+            spaces.expired(SystemTime::now()),
+            [("direct:gone".to_string(), LocalExpiry::Delete)],
+            "{bad}"
+        );
+        assert!(spaces.reap_expired().await.is_empty(), "{bad}");
+        assert!(spaces.expired(SystemTime::now()).is_empty(), "{bad}");
+        assert_eq!(spaces.list().unwrap().len(), 1, "{bad}: the Space stays");
+    }
+}
+
+#[test]
+fn a_huge_end_reads_as_the_last_one() {
+    let l = cua_spaces::lifetimes::Lifetime {
+        expires_at_unix: u64::MAX,
+        on_expire: "delete".into(),
+    };
+    assert_eq!(
+        l.expires_at(),
+        UNIX_EPOCH + Duration::from_secs(LAST_SECOND)
+    );
 }

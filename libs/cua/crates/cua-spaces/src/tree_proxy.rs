@@ -201,7 +201,13 @@ async fn dial(
             "not a member of this Space's tree".to_string(),
         )
     })?;
-    let settings = crate::network::settings_of(spaces.inner.registry.meta(space).as_ref());
+    // Rules that can't be read are not the default ones.
+    let meta = spaces
+        .inner
+        .registry
+        .try_meta(space)
+        .map_err(|e| (NOT_ALLOWED, e.to_string()))?;
+    let settings = crate::network::settings_of(meta.as_ref());
     if !tree_allows(&settings, to, port) {
         return Err((
             NOT_ALLOWED,

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.9...cua-spacesd-v0.27.10) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** end whole process groups and keep file work off the worker ([#11166](https://github.com/trycua/cua/issues/11166)) ([539913b](https://github.com/trycua/cua/commit/539913b1dcdb8558fbb2501a3843fea94bef7b20))
+
 ## [0.27.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.8...cua-spacesd-v0.27.9) (2026-12-29)
 
 

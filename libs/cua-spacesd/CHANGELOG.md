@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.27.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.8...cua-spacesd-v0.27.9) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep pool data, process ends and uploads safe under faults ([#11100](https://github.com/trycua/cua/issues/11100)) ([24bcc91](https://github.com/trycua/cua/commit/24bcc91a84cc2ee123a5997499f22f1cc6c96821))
+* **spacesd:** harden session teleport recovery, microphone and rate control ([#11109](https://github.com/trycua/cua/issues/11109)) ([b8484ec](https://github.com/trycua/cua/commit/b8484ecc6cf70c07a5ff49ccebf1c35bf4fa465d))
+
 ## [0.27.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.7...cua-spacesd-v0.27.8) (2026-12-29)
 
 

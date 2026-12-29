@@ -173,6 +173,10 @@ pub struct AgentRecord {
     /// Paused: no runs, no routines, no notifications.
     #[serde(default)]
     pub paused: bool,
+    /// The pause is not done: its run may still work, or its home is not
+    /// saved, or its Space still runs. Pausing again finishes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pausing: bool,
     #[serde(default)]
     pub space_state: SpaceState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -766,6 +770,7 @@ impl Persistent {
             briefed_run: None,
             created_ms: cua_volume::now_ms(),
             paused: false,
+            pausing: false,
             space_state: SpaceState::Running,
             recreate: None,
             run_id: None,
@@ -828,7 +833,8 @@ impl Persistent {
             self.forget_record(&rec)?;
             return Ok(rec);
         }
-        if !rec.paused {
+        // A pause that stopped part-way may have left a run working.
+        if rec.space_state != SpaceState::Gone {
             for s in rec.session_views() {
                 if s.run_id.is_some() {
                     let _ = self.stop_run(&s).await;
@@ -968,6 +974,7 @@ impl Persistent {
             let done = self.update(&name, |r| {
                 r.space_state = SpaceState::Gone;
                 r.paused = true;
+                r.pausing = false;
                 r.run_id = None;
                 r.activity = None;
                 r.session_runs.clear();
@@ -1413,11 +1420,7 @@ impl Persistent {
         let k = view.k();
         let rec = self.get(&view.name)?.session(k);
         let name = rec.name.as_str();
-        if rec.paused {
-            return Err(Error::Agent(format!(
-                "{name} is paused; resume it first (agent_resume)"
-            )));
-        }
+        Self::may_start(&rec)?;
         // A Space the host put to sleep wakes for the message.
         self.wake_space(&rec.space).await?;
         // Why this run starts without Cua Volume, when it does: the volume
@@ -1547,6 +1550,12 @@ impl Persistent {
                 return Err(e);
             }
         };
+        // Getting here can take minutes: it may be paused or gone by now.
+        let still_wanted = self.get(&rec.name).and_then(|now| Self::may_start(&now));
+        if let Err(e) = still_wanted {
+            self.let_go_unstarted(&rec).await;
+            return Err(e);
+        }
         if let Some(why) = &offline {
             // A folder of its own on this computer: the home's copy here
             // (if any) is not touched, and nothing of this run is saved
@@ -1558,7 +1567,13 @@ impl Persistent {
         }
         // Its env, its env_from_host keys, and the keys saved in Cua Spaces
         // that its harness reads.
-        let (opts, missing) = rec.run_options(ag::keys::global())?;
+        let (opts, missing) = match rec.run_options(ag::keys::global()) {
+            Ok(o) => o,
+            Err(e) => {
+                self.release_writer(&rec).await;
+                return Err(e);
+            }
+        };
         if !missing.is_empty() {
             self.release_writer(&rec).await;
             return Err(Error::invalid(format!(
@@ -1625,7 +1640,8 @@ impl Persistent {
                 return Err(e);
             }
         };
-        self.update_in(&rec, |r| {
+        let recorded = self.update_in(&rec, |r| {
+            Self::may_start(r)?;
             r.run_id = Some(started.run_id.clone());
             r.cursor = 0;
             r.saved_turn = 0;
@@ -1638,7 +1654,17 @@ impl Persistent {
                 r.home_offline = offline.is_some();
                 r.home_route = home_route;
             }
-        })?;
+            Ok(())
+        });
+        if let Err(e) = recorded.and_then(|r| r) {
+            // Paused or removed while it was starting: a run no record names
+            // would work on with nobody able to see or stop it.
+            if let Err(stop) = agents.stop(&started.run_id).await {
+                tracing::warn!(agent = name, run = %started.run_id, "a run nothing records was not stopped: {stop}");
+            }
+            self.let_go_unstarted(&rec).await;
+            return Err(e);
+        }
         let notice = offline.as_deref().map(|why| offline_notice(name, why));
         if let Some(text) = &notice {
             let _ = self
@@ -1651,6 +1677,29 @@ impl Persistent {
             restored: Some(restored),
             notice,
         })
+    }
+
+    /// Refuses a run of a paused agent.
+    fn may_start(rec: &AgentRecord) -> Result<()> {
+        if rec.paused {
+            return Err(Error::Agent(format!(
+                "{} is paused; resume it first (agent_resume)",
+                rec.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Gives back what a start took for session 1, the home's one writer:
+    /// the volume and the home's lease.
+    async fn let_go_unstarted(&self, rec: &AgentRecord) {
+        if rec.k() == 1 {
+            let _ = self
+                .spaces
+                .volume_release_agent(&rec.space, &rec.name)
+                .await;
+        }
+        self.release_writer(rec).await;
     }
 
     /// Gives `name` a turn: a follow-up to its idle run, or a new run (with
@@ -1850,9 +1899,15 @@ impl Persistent {
 
     /// Pauses `name` in one call: stops its run, saves its home, releases
     /// the lease, keeps its routines from firing, and suspends a local
-    /// Space (a cloud Space is released; resume creates it again).
+    /// Space (a cloud Space is released; resume creates it again). A pause
+    /// that failed part-way keeps the agent paused, and is finished by
+    /// pausing again.
     pub async fn pause(&self, name: &str) -> Result<PauseReport> {
         let t0 = Instant::now();
+        let key = format!("{name}\u{0}pause");
+        let Some(_guard) = phases::ServingGuard::take(&self.dir, &key) else {
+            return Err(Error::Agent(format!("{name} is already being paused")));
+        };
         let rec = self.get(name)?;
         self.not_external(&rec)?;
         if rec.space_state == SpaceState::Gone {
@@ -1860,15 +1915,20 @@ impl Persistent {
                 "{name}'s Space was deleted; remove the agent with `agent rm {name}`"
             )));
         }
-        if rec.paused {
+        if rec.paused && !rec.pausing {
             return Ok(PauseReport {
                 space_state: rec.space_state,
                 ..Default::default()
             });
         }
         // Routines and notifications stop first, so nothing starts the
-        // agent again while it is being paused.
-        self.update(name, |r| r.paused = true)?;
+        // agent again while it is being paused. The record as it is then:
+        // a run may have started since it was read.
+        let rec = self.update(name, |r| {
+            r.paused = true;
+            r.pausing = true;
+            r.clone()
+        })?;
         // Its tasks go back to the queue and wait for the resume.
         for s in rec.session_views() {
             if let Err(e) = self.requeue(&s, &format!("{name} was paused")) {
@@ -1934,18 +1994,21 @@ impl Persistent {
         }
         .await;
         let state = report.space_state;
-        // A home that was not saved keeps its route, so it still can be.
+        // The runs are stopped before the home is saved. Until it is, they
+        // and how they kept it stay on record, so pausing again can stop and
+        // save them.
         let saved = report.saved.is_some();
         self.update(name, |r| {
             r.space_state = state;
+            r.pausing = result.is_err();
             if saved {
                 r.home_route = None;
-            }
-            r.run_id = None;
-            r.activity = None;
-            for s in &mut r.session_runs {
-                s.run_id = None;
-                s.activity = None;
+                r.run_id = None;
+                r.activity = None;
+                for s in &mut r.session_runs {
+                    s.run_id = None;
+                    s.activity = None;
+                }
             }
             r.last_error = result.as_ref().err().map(|e| e.to_string());
         })?;
@@ -2018,6 +2081,7 @@ impl Persistent {
         self.update(name, |r| {
             r.space_state = SpaceState::Running;
             r.paused = false;
+            r.pausing = false;
         })?;
         report.restored = Some(self.restore(name).await?);
         let rec = self.get(name)?;
@@ -2193,7 +2257,12 @@ impl Persistent {
                 next.insert(key, None);
                 continue;
             }
-            match tokio::time::timeout(AGENT_TICK_BUDGET, self.tick_watched_run(w, report)).await {
+            match tokio::time::timeout(
+                AGENT_TICK_BUDGET,
+                Box::pin(self.tick_watched_run(w, report)),
+            )
+            .await
+            {
                 Ok(Ok(w)) => {
                     next.insert(key, w);
                 }
@@ -2301,6 +2370,9 @@ impl Persistent {
     /// answer its bridge, save the home after each finished turn (and
     /// notify), and renew its lease. Only the process holding the
     /// supervisor lock does anything.
+    ///
+    /// Each step is boxed, here and below: a step's stack frame is freed when
+    /// it is done, and the steps never add up to more than a thread has.
     pub async fn tick(&self) -> TickReport {
         let mut report = TickReport::default();
         match self.claim_supervisor().await {
@@ -2313,7 +2385,7 @@ impl Persistent {
         }
         match self.routine_store().await {
             Ok(store) => {
-                for f in cua_spaces::routines::tick_shared(&store, Utc::now()).await {
+                for f in Box::pin(cua_spaces::routines::tick_shared(&store, Utc::now())).await {
                     report
                         .fired
                         .push(format!("{}: {}", f.title, f.firing.summary()));
@@ -2322,7 +2394,7 @@ impl Persistent {
             }
             Err(e) => report.errors.push(format!("routines: {e}")),
         }
-        self.reconcile_gone(GONE_GRACE).await;
+        Box::pin(self.reconcile_gone(GONE_GRACE)).await;
         let records = match self.list() {
             Ok(r) => r,
             Err(e) => {
@@ -2338,7 +2410,7 @@ impl Persistent {
             // A posted message is handed to its member first, ahead of
             // anything below that can wait on a Space; each session is read
             // on a task of its own (see `serve_sessions`).
-            self.dispatch(&mut report).await;
+            Box::pin(self.dispatch(&mut report)).await;
             self.serve_sessions(&records, &off, &asleep, &mut report);
         } else {
             let live_sessions: Vec<AgentRecord> = records
@@ -2348,7 +2420,7 @@ impl Persistent {
                 .filter(|r| r.run_id.is_some())
                 .collect();
             for rec in live_sessions {
-                self.tick_one(rec, &mut report).await;
+                Box::pin(self.tick_one(rec, &mut report)).await;
             }
         }
         // Durable members whose run is lost with their Space.
@@ -2367,17 +2439,17 @@ impl Persistent {
                 }
             }
         }
-        self.tick_setups(&mut report).await;
-        self.tick_standby(&mut report, false).await;
-        self.tick_sleep(&mut report).await;
+        Box::pin(self.tick_setups(&mut report)).await;
+        Box::pin(self.tick_standby(&mut report, false)).await;
+        Box::pin(self.tick_sleep(&mut report)).await;
         // Thread tasks for members that are free (after the turns that
         // ended above closed theirs).
         if !self.detach_dispatch {
-            self.dispatch(&mut report).await;
+            Box::pin(self.dispatch(&mut report)).await;
         }
-        self.tick_watched(&mut report).await;
-        self.tick_watched_jobs(&mut report).await;
-        self.tick_mirror(&mut report).await;
+        Box::pin(self.tick_watched(&mut report)).await;
+        Box::pin(self.tick_watched_jobs(&mut report)).await;
+        Box::pin(self.tick_mirror(&mut report)).await;
         report
     }
 
@@ -2422,7 +2494,7 @@ impl Persistent {
                 let mut fast_until: Option<Instant> = None;
                 loop {
                     let mut r = TickReport::default();
-                    me.tick_one(rec.clone(), &mut r).await;
+                    Box::pin(me.tick_one(rec.clone(), &mut r)).await;
                     if r.bridged > 0 {
                         fast_until = Some(Instant::now() + Duration::from_secs(10));
                     }
@@ -2455,7 +2527,8 @@ impl Persistent {
             k => format!("{} session {k}", rec.name),
         };
         let view = rec.clone();
-        match tokio::time::timeout(AGENT_TICK_BUDGET, self.tick_agent(rec, report)).await {
+        match tokio::time::timeout(AGENT_TICK_BUDGET, Box::pin(self.tick_agent(rec, report))).await
+        {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let msg = e.to_string();
@@ -2478,9 +2551,13 @@ impl Persistent {
         // A new member is settled (no `.cua/setup` hook) and its standby run
         // started here, ahead of the pass, which can be held up by a Space
         // that does not answer; a member with a setup hook is left to the pass.
-        let _ = tokio::time::timeout(Duration::from_secs(10), self.tick_setups(&mut report)).await;
-        self.tick_standby(&mut report, true).await;
-        self.dispatch(&mut report).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(self.tick_setups(&mut report)),
+        )
+        .await;
+        Box::pin(self.tick_standby(&mut report, true)).await;
+        Box::pin(self.dispatch(&mut report)).await;
         if let (Ok(records), off) = (self.list(), self.spaces_off()) {
             let asleep = self.asleep_spaces();
             self.serve_sessions(&records, &off, &asleep, &mut report);
@@ -2586,7 +2663,7 @@ impl Persistent {
     async fn tick_agent(&self, rec: AgentRecord, report: &mut TickReport) -> Result<()> {
         let space = rec.space.clone();
         let follow = rec.policy.durable && rec.durable_space.is_some() && !rec.relaunch;
-        let r = self.tick_agent_inner(rec.clone(), report).await;
+        let r = Box::pin(self.tick_agent_inner(rec.clone(), report)).await;
         if r.is_err() {
             // Reconnect on the next pass (the Space may have been recreated).
             self.forget_space(&space).await;
@@ -3002,10 +3079,18 @@ impl Persistent {
             .entry(run.clone())
             .or_default()
             .clone();
-        report.bridged +=
-            bridge::pump(agents.guest(), &run_dir, &mut *state.lock().await, &server).await?;
+        report.bridged += Box::pin(bridge::pump(
+            agents.guest(),
+            &run_dir,
+            &mut *state.lock().await,
+            &server,
+        ))
+        .await?;
         // A durable run: ship its journal, re-drive it after a crash.
-        if rec.policy.durable && !rec.relaunch && !self.tick_durable(&rec, &agents, report).await? {
+        if rec.policy.durable
+            && !rec.relaunch
+            && !Box::pin(self.tick_durable(&rec, &agents, report)).await?
+        {
             return Ok(());
         }
         // Then the run's events since the bookmark.
@@ -3065,7 +3150,7 @@ impl Persistent {
                     Some(_) => None,
                     None => Some(agents.result(&run).await?.text),
                 };
-                anchor = self.finish_task(&rec, &inflight, answer, error).await?;
+                anchor = Box::pin(self.finish_task(&rec, &inflight, answer, error)).await?;
                 task_ended = true;
             } else if page.caught_up
                 && let Ok(st) = agents.status(&run).await
@@ -3076,7 +3161,7 @@ impl Persistent {
                 // The run died without ending the turn (a durable one is
                 // re-driven instead, and its turn goes on).
                 let why = st.error.clone().unwrap_or_else(|| st.reason.clone());
-                anchor = self.finish_task(&rec, &inflight, None, Some(why)).await?;
+                anchor = Box::pin(self.finish_task(&rec, &inflight, None, Some(why))).await?;
                 task_ended = true;
             }
         }
@@ -3109,7 +3194,7 @@ impl Persistent {
         if task_ended && rec.policy.once {
             // `once`: its one task is done (its answer is the reply), so it
             // leaves; its home is saved first and stays.
-            if let Err(e) = self.save(&rec.name).await {
+            if let Err(e) = Box::pin(self.save(&rec.name)).await {
                 report
                     .errors
                     .push(format!("{} home not saved before it left: {e}", rec.name));
@@ -3121,7 +3206,7 @@ impl Persistent {
                     rec.task.as_ref().map(|t| t.seq),
                     format!("{} finished its task and left (added with once)", rec.name),
                 ));
-            self.remove(&rec.name).await?;
+            Box::pin(self.remove(&rec.name)).await?;
             return Ok(());
         }
         // What the turn is doing now, for the member's session state.
@@ -3163,7 +3248,7 @@ impl Persistent {
             // Session 1 is the home's one writer; the others' turns are
             // not saved.
             let saved = if rec.k() == 1 {
-                let saved = self.save(&rec.name).await?;
+                let saved = Box::pin(self.save(&rec.name)).await?;
                 report.saved.push(format!(
                     "{} turn {turn}: {} files, {} bytes, {} blocked",
                     rec.name,

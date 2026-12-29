@@ -259,6 +259,20 @@ fn entry_for(context: &Path, rel: &str, dest: String) -> Result<CopyEntry> {
     })
 }
 
+/// Refuses a source reached through a symlink that leads out of the context
+/// (`link/key` with `link -> ~/.ssh`): a checkout must not name this
+/// computer's own files. The source itself may be a symlink; it is copied as
+/// one.
+fn within_context(context: &Path, abs: &Path, src: &str) -> Result<()> {
+    let folder = abs.parent().unwrap_or(context);
+    if !folder.canonicalize()?.starts_with(context.canonicalize()?) {
+        return Err(Error::invalid(format!(
+            "COPY source {src:?} is outside the build context"
+        )));
+    }
+    Ok(())
+}
+
 /// What `sources` (context-relative paths or globs) copy to `dest` (absolute
 /// in the image), sorted. `unpack` is `ADD`.
 pub(super) fn plan_copy(
@@ -311,6 +325,9 @@ pub(super) fn plan_copy(
                 return Err(Error::invalid(format!(
                     "{verb} {src:?}: not found in the build context (or excluded by .dockerignore)"
                 )));
+            }
+            if !rel.is_empty() {
+                within_context(context, &abs, src)?;
             }
             matched.push(rel);
         }
@@ -598,6 +615,27 @@ mod tests {
                 target: "hello.txt".into()
             }
         );
+    }
+
+    /// A symlink in the context cannot reach this computer's other files; one
+    /// that stays inside it works.
+    #[cfg(unix)]
+    #[test]
+    fn sources_cannot_leave_the_context_through_a_symlink() {
+        let d = tree();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join("keys")).unwrap();
+        std::fs::write(other.path().join("keys/id"), "secret").unwrap();
+        std::os::unix::fs::symlink(other.path(), d.path().join("out")).unwrap();
+        for src in ["out/keys/id", "out/keys", "./out/keys/"] {
+            for unpack in [false, true] {
+                let e = plan_copy(Some(d.path()), &[src.into()], "/w/", unpack).unwrap_err();
+                assert!(e.to_string().contains("outside the build context"), "{e}");
+            }
+        }
+        std::os::unix::fs::symlink("app", d.path().join("in")).unwrap();
+        let e = plan_copy(Some(d.path()), &["in/main.py".into()], "/w/", false).unwrap();
+        assert_eq!(dests(&e), ["/w/main.py"]);
     }
 
     #[cfg(unix)]

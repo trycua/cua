@@ -619,6 +619,7 @@ impl Persistent {
                 env: Default::default(),
                 created_ms: now,
                 paused: false,
+                pausing: false,
                 space_state: Default::default(),
                 recreate: None,
                 run_id: None,

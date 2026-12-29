@@ -58,6 +58,18 @@ public protocol NotchSurface: AnyObject {
     func attach(openMain: @escaping () -> Void, openSettings: @escaping () -> Void)
 }
 
+extension NotchSurface {
+    /// A drop on a tile; false refuses it. Only files count: a link dragged
+    /// from a web page is a URL too, and its path would name a local file the
+    /// person never picked (`https://example.com/etc/hosts`).
+    func accept(_ urls: [URL], on tile: NotchData.Tile) -> Bool {
+        let files = urls.filter(\.isFileURL)
+        guard tile.dropTarget, !files.isEmpty else { return false }
+        drop(files, on: tile.id)
+        return true
+    }
+}
+
 private struct NotchOsIconKey: EnvironmentKey {
     static let defaultValue: (String) -> NotchData.OsIcon? = { _ in nil }
 }

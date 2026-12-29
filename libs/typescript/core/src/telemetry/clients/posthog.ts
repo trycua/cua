@@ -5,6 +5,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { pino } from 'pino';
 import { PostHog, type PostHogOptions } from 'posthog-node';
 import { v4 as uuidv4 } from 'uuid';
@@ -14,6 +15,9 @@ export const TELEMETRY_SAMPLE_RATE = 100; // 100% sampling rate
 
 // Longest shutdown() may hold up the host program, e.g. when it is offline
 const SHUTDOWN_TIMEOUT_MS = 5000;
+
+// Injected at build time
+const CORE_VERSION = typeof __CUA_VERSION__ === 'string' ? __CUA_VERSION__ : 'unknown';
 
 // Public PostHog config for anonymous telemetry
 // These values are intentionally public and meant for anonymous telemetry only
@@ -189,6 +193,9 @@ export interface TelemetryClientOptions {
 const defaultFactory: PostHogFactory = (apiKey, options) =>
   new PostHog(apiKey, options as PostHogOptions) as unknown as PostHogLike;
 
+/** No prototype, so that a counter can have any name, `constructor` included. */
+const emptyCounters = (): Record<string, number> => Object.create(null);
+
 export class PostHogTelemetryClient {
   private config: {
     enabled: boolean;
@@ -201,7 +208,7 @@ export class PostHogTelemetryClient {
   private dropping = 0;
   private startTime: number; // seconds
   private posthogClient?: PostHogLike;
-  private counters: Record<string, number> = {};
+  private counters = emptyCounters();
   private readonly clientFactory: PostHogFactory;
   private readonly env: Env;
   private readonly homeDir: string;
@@ -297,8 +304,10 @@ export class PostHogTelemetryClient {
 
     try {
       const eventProperties = {
-        ...properties,
-        version: process.env.npm_package_version || 'unknown',
+        // PostHog keeps a batch it cannot serialize and never sends anything after it, so a
+        // property like a BigInt has to fail here, where it costs this event only.
+        ...JSON.parse(JSON.stringify(properties ?? {})),
+        version: CORE_VERSION,
         platform: process.platform,
         node_version: process.versions.node.split('.')[0],
         is_ci: isCI(),
@@ -368,7 +377,7 @@ export class PostHogTelemetryClient {
   /** Hand the counters to PostHog, which queues them until they are sent, and start again at zero. */
   private _captureCounters(): void {
     const counters = this.counters;
-    this.counters = {};
+    this.counters = emptyCounters();
     if (this.config.sampleRate <= 0) return;
     if (Object.keys(counters).length > 0) {
       this._captureEvent('telemetry_counters', {
@@ -382,13 +391,17 @@ export class PostHogTelemetryClient {
    * Flush any pending events to PostHog.
    */
   async flush(): Promise<boolean> {
-    if (!this._isActive() || !this.posthogClient) {
+    const client = this.posthogClient;
+    if (!this._isActive() || !client) {
       return false;
     }
 
     try {
       this._captureCounters();
-      await this.posthogClient.flush();
+      // PostHog queues an event a few promise callbacks after capture(), and flush() sends only
+      // what is queued.
+      await setImmediate();
+      await client.flush();
       return true;
     } catch (error) {
       this.logger.debug(`Failed to flush telemetry: ${(error as Error)?.name ?? 'Error'}`);
@@ -419,7 +432,7 @@ export class PostHogTelemetryClient {
     // shutdown() may let go of the client while its events are being dropped
     const client = this.posthogClient;
     this.config.enabled = false;
-    this.counters = {};
+    this.counters = emptyCounters();
     this.dropping += 1;
     try {
       await client?.disable?.();

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.27.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.5...cua-spacesd-v0.27.6) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd, cua-spaces:** free stopped ports for real and change the account in one paint ([#11034](https://github.com/trycua/cua/issues/11034)) ([4e9a2ce](https://github.com/trycua/cua/commit/4e9a2ce47d97bf7dfb8f42644040e54b7cfb6cc8))
+* **cua-spacesd:** close leaks, hangs and an origin gap in the daemon and desktop ([#11017](https://github.com/trycua/cua/issues/11017)) ([5fe8bbb](https://github.com/trycua/cua/commit/5fe8bbbbd7a4635dc29094b64e90cb34d4b5c319))
+* harden the microVM init, transcript renderer and spacesd doctor ([#11025](https://github.com/trycua/cua/issues/11025)) ([87e6cbc](https://github.com/trycua/cua/commit/87e6cbc5bcbc9409e2e623dca223a4473426facf))
+
 ## [0.27.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.4...cua-spacesd-v0.27.5) (2026-12-28)
 
 

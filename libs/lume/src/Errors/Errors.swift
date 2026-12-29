@@ -183,7 +183,7 @@ enum VMDirectoryError: Error, LocalizedError {
     case sessionNotFound
     case invalidSessionData
     
-    var errorDescription: String {
+    var errorDescription: String? {
         switch self {
         case .configNotFound:
             return "VM configuration file not found"

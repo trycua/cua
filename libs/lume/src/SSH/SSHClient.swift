@@ -534,6 +534,35 @@ final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendable {
 
 // MARK: - Interactive Session Handler
 
+enum SSHInput {
+    /// Hands what `fd` delivers to `onData`, then calls `onEnd` once when it ends
+    /// or fails. A descriptor at its end stays readable, so the source has to stop
+    /// there: it would otherwise fire without pause for the rest of the session.
+    ///
+    /// The source has its own serial queue. The global queues share a limited set
+    /// of threads, so blocked work elsewhere in the process held up input there.
+    static func forward(
+        _ fd: Int32,
+        onData: @escaping @Sendable (Data) -> Void,
+        onEnd: @escaping @Sendable () -> Void
+    ) -> DispatchSourceRead {
+        let queue = DispatchQueue(label: "com.trycua.lume.ssh-input", qos: .userInitiated)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler { [weak source] in
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            let bytesRead = Darwin.read(fd, &buffer, buffer.count)
+            if bytesRead > 0 {
+                onData(Data(buffer[0..<bytesRead]))
+            } else if bytesRead == 0 || (errno != EINTR && errno != EAGAIN) {
+                source?.cancel()
+                onEnd()
+            }
+        }
+        source.resume()
+        return source
+    }
+}
+
 /// Handles interactive SSH sessions with stdin/stdout passthrough
 /// Note: @unchecked Sendable is safe because this handler is only used on a single event loop
 private final class InteractiveSessionHandler: ChannelDuplexHandler, @unchecked Sendable {
@@ -593,6 +622,9 @@ private final class InteractiveSessionHandler: ChannelDuplexHandler, @unchecked 
     }
 
     private func setupTerminalAndStdin(context: ChannelHandlerContext) {
+        // The session may have ended meanwhile, and nothing would clean up after it.
+        guard completePromise != nil else { return }
+
         // Save and set raw terminal mode
         var rawTermios = termios()
         if tcgetattr(stdinFD, &rawTermios) == 0 {
@@ -601,43 +633,24 @@ private final class InteractiveSessionHandler: ChannelDuplexHandler, @unchecked 
             tcsetattr(stdinFD, TCSANOW, &rawTermios)
         }
 
-        // Set up stdin reading
-        let source = DispatchSource.makeReadSource(fileDescriptor: stdinFD, queue: .global())
-        stdinSource = source
-
         // Capture channel and eventLoop directly (both are Sendable)
         // Don't use NIOLoopBound as accessing .value requires being on the event loop
         let channel = context.channel
         let eventLoop = context.eventLoop
-        let fd = stdinFD
-
-        source.setEventHandler { [weak self] in
-            guard self != nil else { return }
-
-            var buffer = [UInt8](repeating: 0, count: 1024)
-            let bytesRead = Darwin.read(fd, &buffer, buffer.count)
-
-            if bytesRead > 0 {
-                let data = Data(buffer[0..<bytesRead])
+        stdinSource = SSHInput.forward(
+            stdinFD,
+            onData: { data in
                 eventLoop.execute {
-                    var byteBuffer = channel.allocator.buffer(capacity: bytesRead)
-                    byteBuffer.writeBytes(data)
-                    let channelData = SSHChannelData(type: .channel, data: .byteBuffer(byteBuffer))
+                    let channelData = SSHChannelData(
+                        type: .channel, data: .byteBuffer(channel.allocator.buffer(data: data)))
                     channel.writeAndFlush(NIOAny(channelData), promise: nil)
                 }
-            } else if bytesRead == 0 {
-                // EOF on stdin
+            },
+            onEnd: {
                 eventLoop.execute {
                     channel.close(mode: .output, promise: nil)
                 }
-            }
-        }
-
-        source.setCancelHandler { [weak self] in
-            self?.restoreTerminal()
-        }
-
-        source.resume()
+            })
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {

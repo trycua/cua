@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y wget unzip dos2unix && \
     mkdir -p /opt/android-sdk/cmdline-tools && \
     cd /opt/android-sdk/cmdline-tools && \
     wget -q https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip && \
+    echo "bd1aa17c7ef10066949c88dc6c9c8d536be27f992a1f3b5a584f9bd2ba5646a0  commandlinetools-linux-9477386_latest.zip" | sha256sum -c - && \
     unzip commandlinetools-linux-9477386_latest.zip && \
     rm commandlinetools-linux-9477386_latest.zip && \
     mv cmdline-tools latest
@@ -22,6 +23,7 @@ WORKDIR /build/wallpaper-manager
 
 RUN curl -fsSL -o gradle/wrapper/gradle-wrapper.jar \
     https://raw.githubusercontent.com/gradle/gradle/v7.6.0/gradle/wrapper/gradle-wrapper.jar && \
+    echo "c5a643cf80162e665cc228f7b16f343fef868e47d3a4836f62e18b7e17ac018a  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c - && \
     dos2unix gradlew && \
     chmod +x gradlew
 

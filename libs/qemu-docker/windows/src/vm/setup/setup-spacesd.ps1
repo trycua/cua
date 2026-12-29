@@ -27,6 +27,7 @@ $Port = if ($env:CUA_ENV_PORT) { $env:CUA_ENV_PORT } else { '3211' }
 $InstallDir = 'C:\Program Files\cua-spacesd'
 $DataDir = 'C:\ProgramData\cua'
 $TokenFile = Join-Path $DataDir 'env-token'
+$Username = 'Docker'  # Default user for Dockur Windows
 $Url = "https://github.com/trycua/cua/releases/download/cua-spacesd-v$Version/cua-spacesd-x86_64-pc-windows-msvc.zip"
 
 Write-Log -LogFile $script:LogFile -Message "=== Installing cua-spacesd $Version ==="
@@ -56,13 +57,23 @@ Write-Log -LogFile $script:LogFile -Message "cua-spacesd installed at $Exe"
 
 # Persistent token
 $oemToken = Join-Path $scriptFolder 'env-token'
-if (Test-Path $oemToken) {
-  Copy-Item $oemToken $TokenFile -Force
-} elseif (!(Test-Path $TokenFile)) {
+$token = ''
+foreach ($source in $oemToken, $TokenFile) {
+  if (-not $token -and (Test-Path $source)) { $token = "$(Get-Content -Raw $source)".Trim() }
+}
+if (-not $token) {
   $bytes = New-Object byte[] 32
   [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-  Set-Content -Path $TokenFile -Value (($bytes | ForEach-Object { $_.ToString('x2') }) -join '') -NoNewline -Encoding ASCII
+  $token = ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
 }
+# Whoever has the token controls this desktop, and every local user can read new
+# files in ProgramData. So the file is closed to them before the token goes in:
+# SYSTEM and Administrators own it, the user the daemon runs as may read it.
+Remove-Item $TokenFile -Force -ErrorAction SilentlyContinue
+New-Item -ItemType File -Path $TokenFile -Force -ErrorAction Stop | Out-Null
+icacls $TokenFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "${Username}:R" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Could not restrict access to $TokenFile" }
+Set-Content -Path $TokenFile -Value $token -NoNewline -Encoding ASCII -ErrorAction Stop
 Write-Log -LogFile $script:LogFile -Message "Token stored at $TokenFile"
 
 try {
@@ -94,7 +105,6 @@ Set-Content -Path $VbsWrapper -Value $VbsContent -Encoding ASCII
 
 try {
   $TaskName = 'Cua-Spacesd'
-  $Username = 'Docker'  # Default user for Dockur Windows
   $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if ($existingTask) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false }
 

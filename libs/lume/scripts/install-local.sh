@@ -290,10 +290,10 @@ build_lume() {
       echo "${YELLOW}Bridged networking requires a provisioning profile from Apple Developer portal for $BUNDLE_ID.${NORMAL}"
     fi
 
-    # Sign the bundle
+    # Sign the bundle. This also signs its executable, so the entitlements
+    # belong here: signing the bundle without them removes them.
     clear_signature_metadata "$APP_BUNDLE/Contents/MacOS/$LOCAL_BIN_NAME"
-    codesign --force --entitlements "$ENTITLEMENTS_FILE" --sign - "$APP_BUNDLE/Contents/MacOS/$LOCAL_BIN_NAME"
-    codesign --force --sign - "$APP_BUNDLE"
+    codesign --force --entitlements "$ENTITLEMENTS_FILE" --sign - "$APP_BUNDLE"
 
     # Verify the signed binary can launch from the bundle
     if "$APP_BUNDLE/Contents/MacOS/$LOCAL_BIN_NAME" --version >/dev/null 2>&1; then

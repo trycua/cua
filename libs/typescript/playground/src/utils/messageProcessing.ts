@@ -53,6 +53,10 @@ function normalizeMessage(message: Fields): AgentMessage {
     case 'function_call_output':
       return { ...message, output: toText(message.output) } as unknown as AgentMessage;
   }
+  // The type of a user message is optional
+  if (message.type === undefined && typeof message.role === 'string') {
+    return normalizeMessage({ ...message, type: 'message' });
+  }
   return message as unknown as AgentMessage;
 }
 

@@ -302,9 +302,9 @@ export function useAgentRequest() {
           run.iterationCount += 1;
 
           // A failure can come without a reason: servers send the text of the exception, which can
-          // be empty. Going on would send the failed step again, up to the step limit.
+          // be empty. Going on without output would send the same step again, up to the step limit.
           const failed = res.status === 'failed';
-          if (failed || !res.output) {
+          if (failed || !res.output?.length) {
             trackTrajectoryFailed({ model, errorType: 'agent_error' });
             endRun(run);
             if (!agentRuns.isSuperseded(run)) {

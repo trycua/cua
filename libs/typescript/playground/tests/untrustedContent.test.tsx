@@ -102,6 +102,19 @@ describe('malformed messages', () => {
     expect(container.textContent).toContain('still here');
   });
 
+  it('shows a user message without a type, and the actions that follow it', () => {
+    const [user, actions] = processMessagesForRendering([
+      { role: 'user', content: 'go' },
+      { type: 'computer_call', call_id: '1', status: 'completed', action: { type: 'wait' } },
+    ]);
+    expect(user).toEqual({
+      type: 'single',
+      message: { type: 'message', role: 'user', content: 'go' },
+    });
+    expect(actions.message).toMatchObject({ role: 'assistant' });
+    expect(actions.toolCalls).toHaveLength(1);
+  });
+
   it('keeps the same object for a message that has not changed', () => {
     const messages = [{ type: 'reasoning', summary: [] }, assistant('a')] as AgentMessage[];
     const first = processMessagesForRendering(messages);

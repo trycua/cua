@@ -265,12 +265,13 @@ def test_rust_cache_families_have_matching_cargo_env_and_main_writers():
     assert "ci-cua-driver-contract-clients.yml/runtime-parity" in windows["windows-unit"]
     assert windows["cua-driver-e2e-browser"] == {
         "e2e-rust-standalone-browser-build.yml/build",
-        "e2e-rust-windows.yml/desktop-build",
+        "e2e-rust-windows.yml/desktop-driver",
         "e2e-rust-windows.yml/installer",
     }
     browser = workflows["e2e-rust-standalone-browser-build.yml"]["jobs"]["build"]
     seed = next(s["with"] for s in browser["steps"] if s.get("uses") == CACHE)
     assert "!inputs.driver_from_cd" in seed["save-if"]
+    assert "!inputs.driver_from_gate" in seed["save-if"]
     assert "steps.source.outputs.commit == github.sha" in seed["save-if"]
 
 

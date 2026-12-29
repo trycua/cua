@@ -361,6 +361,25 @@ def test_main_gate_serializes_full_runs_and_only_cancels_superseded_pr_runs():
     }
 
 
+@pytest.mark.parametrize("failed_event", ["push", "schedule", "workflow_dispatch"])
+def test_mixed_main_events_preserve_the_newest_failure_and_only_certification(failed_event):
+    # Run IDs order the proof, independently of the event type or API order.
+    passed = run(number=120)
+    failed = run(number=121, event=failed_event, conclusion="failure")
+    replaced = run(number=122, event="schedule", conclusion="cancelled")
+    pending = run(number=123, event="workflow_dispatch", status="queued", conclusion=None)
+    data = answers(passed, pending, replaced, failed)
+    with pytest.raises(gate.Refuse, match="full gate failure"):
+        find(data)
+    assert gate.certified_run(data.__getitem__, REPO, NOW) is None
+    # A queued dispatch cannot certify the pin itself. It can only yield to
+    # an already verified pass, and only while no newer failure bars reuse.
+    with pytest.raises(gate.Refuse, match="full gate queued"):
+        find(answers(pending, replaced))
+    assert "Full gate 120" in find(answers(pending, replaced, passed))
+    assert "Full gate 124" in find(answers(failed, passed, run(number=124, event="schedule")))
+
+
 @pytest.mark.parametrize("change", [
     {"files": []}, {"files": [dict(filename="docs/a.md", status="modified")] * 300},
     {"files": [dict(filename="", status="removed")]},

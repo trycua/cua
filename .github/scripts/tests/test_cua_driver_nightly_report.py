@@ -27,8 +27,17 @@ def full_run_lanes(overrides=None):
     # quick and macos-pr run only on PR events, so a full run reports them skipped.
     lanes["quick"] = {"result": "skipped"}
     lanes["macos-pr"] = {"result": "skipped"}
+    lanes["windows"]["outputs"] = {"windows_browsers": "success"}
+    lanes["browsers"]["outputs"] = {"linux_browsers": "success"}
     for name, result in (overrides or {}).items():
-        lanes[name]["result"] = result
+        if name.endswith("_browsers"):
+            outputs = lanes["windows" if name == "windows_browsers" else "browsers"]["outputs"]
+            if result is None:
+                del outputs[name]
+            else:
+                outputs[name] = result
+        else:
+            lanes[name]["result"] = result
     return lanes
 
 
@@ -162,3 +171,13 @@ def test_full_run_result_fails_on_a_skipped_lane(tmp_path, lane):
 
     assert result.returncode == 1
     assert f"{lane}=skipped" in result.stdout
+
+
+@pytest.mark.parametrize("matrix", ["windows_browsers", "linux_browsers"])
+@pytest.mark.parametrize("status", [None, "skipped", "cancelled", "failure", "incomplete"])
+def test_full_gate_requires_each_nested_browser_matrix_even_if_the_caller_passed(tmp_path, matrix, status):
+    result = run_result(tmp_path, overrides={matrix: status})
+    assert result.returncode == 1 and "standalone browser matrix" in result.stdout
+    report, calls, summary = run_report(tmp_path, overrides={matrix: status})
+    assert report.returncode == 1 and "issue create" in calls
+    assert f"`{matrix.replace('_', '-')}`: {status or 'missing'}" in summary

@@ -68,19 +68,26 @@ def test_desktop_jobs_read_the_shared_cache_without_competing_for_writes(platfor
         assert "key" not in cache
         assert cache["save-if"] == "false"
         assert cache["fast-link"] == "${{ " + quick + " }}"
-    builds = [s for s in jobs["desktop-build"]["steps"] if s.get("uses") == "./.github/actions/rust-cache"]
-    driver, tests = builds
-    # Windows PRs have a separate action that provides the fast driver.
-    condition = "matrix.part == 'driver'"
+    def caches_for(job):
+        return [s for s in jobs[job]["steps"] if s.get("uses") == "./.github/actions/rust-cache"]
+
     if platform == "windows":
-        condition += " && github.event_name != 'pull_request'"
-    assert driver["if"] == condition
+        driver, = caches_for("desktop-driver")
+        tests, = caches_for("desktop-tests")
+        assert driver["if"] == "github.event_name != 'pull_request'"
+        assert "inputs.gate_browsers" in driver["with"]["save-if"]
+        assert "github.ref == 'refs/heads/main'" in driver["with"]["save-if"]
+        assert "needs.source.outputs.sha == github.sha" in driver["with"]["save-if"]
+        assert "if" not in tests
+    else:
+        driver, tests = caches_for("desktop-build")
+        assert driver["if"] == "matrix.part == 'driver'"
+        assert driver["with"]["save-if"] == "false"
+        assert tests["if"] == "matrix.part == 'tests'"
     assert driver["with"]["shared-key"] == (
         "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}"
     )
     assert driver["with"]["fast-link"] == "${{ " + quick + " }}"
-    assert driver["with"]["save-if"] == "false"
-    assert tests["if"] == "matrix.part == 'tests'"
     assert tests["with"]["shared-key"] == "cua-driver-e2e-shared"
     assert "fast-link" not in tests["with"]
     assert "needs.source.outputs.sha == github.sha" in tests["with"]["save-if"]
@@ -92,19 +99,24 @@ def test_desktop_jobs_read_the_shared_cache_without_competing_for_writes(platfor
 @pytest.mark.parametrize("platform", ["linux", "windows"])
 def test_native_and_capture_consume_the_same_run_driver(platform: str) -> None:
     jobs = yaml.safe_load((WORKFLOWS / f"e2e-rust-{platform}.yml").read_text())["jobs"]
-    build = jobs["desktop-build"]
-    bundle = next(s["with"] for s in build["steps"] if "upload-artifact@" in s.get("uses", ""))
     prefix = f"desktop-{platform}-" + "${{ needs.source.outputs.sha }}"
-    assert bundle["name"] == prefix + "-${{ matrix.part }}"
-    assert bundle["retention-days"] == 1 and bundle["if-no-files-found"] == "error"
-    assert bundle["overwrite"] is True
+    producers = {"desktop-build": "${{ matrix.part }}"} if platform == "linux" else {
+        "desktop-driver": "driver", "desktop-tests": "tests",
+    }
+    for producer, part in producers.items():
+        build = jobs[producer]
+        bundle = next(s["with"] for s in build["steps"] if "upload-artifact@" in s.get("uses", ""))
+        assert bundle["name"] == prefix + "-" + part
+        assert bundle["retention-days"] == 1 and bundle["if-no-files-found"] == "error"
+        assert bundle["overwrite"] is True
     for name in ("native", "capture"):
         job = jobs[name]
-        assert "desktop-build" in job["needs"]
+        for producer in producers:
+            assert producer in job["needs"]
+            assert f"needs.{producer}.result == 'success'" in job["if"]
         assert "!failure()" in job["if"] and "!cancelled()" in job["if"]
         download = next(s for s in job["steps"] if s.get("uses") == "./.github/actions/download-fresh-artifact")
         assert download["with"]["pattern"] == prefix + "-*"
-        assert "needs.desktop-build.result == 'success'" in job["if"]
         if platform == "windows":
             assert job["env"]["CUA_E2E_DESKTOP"] == "${{ needs.source.outputs.desktop }}"
             assert "windows-latest" in str(jobs["source"]["steps"])
@@ -146,7 +158,10 @@ def test_browsers_share_one_build(platform: str, job: str, products: list[str]) 
     assert "from_cd" not in gate["jobs"]["browsers"]["with"]
     build, browser = workflow["jobs"][f"build-{platform}"], workflow["jobs"][job]
     assert build["needs"] == "source"
-    assert build["if"] == "${{ !inputs.from_cd }}"
+    assert build["if"] == (
+        "${{ !inputs.from_cd && !inputs.gate_platform }}" if platform == "windows" else
+        "${{ !inputs.from_cd && inputs.gate_platform != 'windows' }}"
+    )
     assert build["uses"] == "./.github/workflows/e2e-rust-standalone-browser-build.yml"
     assert build["with"] == {"ref": "${{ needs.source.outputs.sha }}", "platform": platform}
     bundle = yaml.safe_load((ROOT / build["uses"]).read_text())
@@ -158,12 +173,25 @@ def test_browsers_share_one_build(platform: str, job: str, products: list[str]) 
     assert packager["env"]["CUA_E2E_BROWSER_DRIVER_FROM_CD"] == "${{ inputs.driver_from_cd && '1' || '0' }}"
     assert browser["needs"] == ["source", f"build-{platform}"]
     assert "!failure() && !cancelled() && needs.source.result == 'success'" in browser["if"]
-    assert f"(inputs.from_cd || needs.build-{platform}.result == 'success')" in browser["if"]
+    external = "inputs.from_cd || " + ("inputs.gate_platform == 'windows' || " if platform == "windows" else "")
+    assert f"({external}needs.build-{platform}.result == 'success')" in browser["if"]
+    other = "windows" if platform == "linux" else "linux"
+    assert f"inputs.gate_platform != '{other}'" in browser["if"]
     assert [row["products"] for row in browser["strategy"]["matrix"]["include"]] == products
+    assert browser["outputs"] == {
+        name: "${{ matrix.products == '" + name + "' && steps.suite.outcome || '' }}" for name in products
+    }
+    suite, = [s for s in browser["steps"] if s.get("id") == "suite"]
+    assert "standalone-browser-e2e" in suite["run"] and not suite.get("continue-on-error")
+    result = workflow[True]["workflow_call"]["outputs"][f"{platform}_browsers"]["value"]
+    passed = " && ".join(f"jobs.{job}.outputs.{name} == 'success'" for name in products)
+    assert " ".join(result.split()) == "${{ " + passed + " && 'success' || 'incomplete' }}"
     upload = next(step["with"] for step in build_steps if "upload-artifact@" in step.get("uses", ""))
     assert upload["name"] == "standalone-browser-${{ inputs.platform }}-${{ steps.source.outputs.commit }}"
     assert upload["retention-days"] == 1 and upload["if-no-files-found"] == "error"
-    tests, driver = [s for s in browser["steps"] if s.get("uses") == "./.github/actions/download-fresh-artifact"]
+    tests, driver, *gate_driver = [s for s in browser["steps"]
+                                   if s.get("uses") == "./.github/actions/download-fresh-artifact"]
+    assert len(gate_driver) == int(platform == "windows")
     assert "if" not in tests
     assert tests["with"]["name"] == f"standalone-browser-{platform}-" + "${{ needs.source.outputs.sha }}"
     assert driver["if"] == "inputs.from_cd"
@@ -174,23 +202,116 @@ def test_browsers_share_one_build(platform: str, job: str, products: list[str]) 
     assert not any(tool in steps for tool in ("cargo ", "rust-toolchain", "rust-cache", "-dev "))
 
 
+def test_full_gate_windows_browser_dependencies_and_evidence():
+    def workflow(name):
+        return yaml.safe_load((WORKFLOWS / f"{name}.yml").read_text())
+
+    gate = workflow("e2e-cua-driver-release-gate")["jobs"]
+    windows = workflow("e2e-rust-windows")
+    jobs = windows["jobs"]
+    browsers = workflow("e2e-rust-standalone-browsers")
+    builder = workflow("e2e-rust-standalone-browser-build")
+    assert gate["windows"]["with"]["gate_browsers"] == "${{ needs.decide.outputs.lanes == 'full' }}"
+    assert gate["browsers"]["with"] == {"ref": "${{ github.sha }}", "gate_platform": "linux"}
+    assert gate["browsers"]["needs"] == gate["windows"]["needs"] == ["quick", "decide"]
+    assert "inputs.gate_platform" in browsers["concurrency"]["group"]
+    assert browsers["concurrency"]["cancel-in-progress"] is False
+    assert windows[True]["workflow_call"]["inputs"]["gate_browsers"]["default"] is False
+    assert "gate_browsers" not in windows[True]["workflow_dispatch"]["inputs"]
+    assert windows["env"]["CUA_E2E_GATE_WINDOWS"] == "${{ inputs.gate_browsers && '1' || '0' }}"
+    assert set(browsers[True]["workflow_dispatch"]["inputs"]) == {"ref"}
+    assert builder[True]["workflow_call"]["inputs"]["driver_from_gate"]["default"] is False
+    assert all(jobs[name]["needs"] == "source"
+               for name in ("desktop-driver", "desktop-tests", "browser-tests", "installer"))
+    tests = jobs["browser-tests"]
+    assert tests["if"] == "inputs.gate_browsers && needs.source.outputs.desktop == 'all'"
+    assert tests["uses"] == "./.github/workflows/e2e-rust-standalone-browser-build.yml"
+    assert tests["with"] == {"ref": "${{ needs.source.outputs.sha }}", "platform": "windows",
+                             "driver_from_gate": True}
+    build = builder["jobs"]["build"]
+    assert build["outputs"]["proof"] == "${{ steps.manifest.outputs.proof }}"
+    assert builder[True]["workflow_call"]["outputs"]["proof"]["value"] == "${{ jobs.build.outputs.proof }}"
+    bundle, manifest, upload = build["steps"][-3:]
+    assert bundle["env"]["CUA_DRIVER_SOURCE_SHA"] == "${{ steps.source.outputs.commit }}"
+    assert bundle["env"]["CUA_E2E_BROWSER_DRIVER_FROM_GATE"] == "${{ inputs.driver_from_gate && '1' || '0' }}"
+    assert manifest["id"] == "manifest" and manifest["if"] == "inputs.driver_from_gate"
+    assert manifest["run"] == "python scripts/ci/lib/desktop_e2e.py build browser"
+    assert upload["with"]["overwrite"] is True
+    driver = jobs["desktop-driver"]
+    assert driver["outputs"]["proof"] == "${{ steps.driver.outputs.proof }}"
+    assert driver["steps"][-2]["id"] == "driver"
+    assert driver["steps"][1] == build["steps"][2]
+    for name in ("shared", "native", "capture"):
+        assert jobs[name]["env"]["CUA_E2E_GATE_DRIVER_PROOF"] == "${{ needs.desktop-driver.outputs.proof }}"
+    run = jobs["browser-windows"]
+    assert set(run["needs"]) == {"source", "desktop-driver", "browser-tests"}
+    assert "inputs.gate_browsers" in run["if"]
+    assert all(f"needs.{name}.result == 'success'" in run["if"] for name in ("desktop-driver", "browser-tests"))
+    assert run["uses"] == gate["browsers"]["uses"]
+    assert run["with"] == {"ref": tests["with"]["ref"], "gate_platform": "windows",
+                           "gate_driver_proof": "${{ needs.desktop-driver.outputs.proof }}",
+                           "gate_browser_proof": "${{ needs.browser-tests.outputs.proof }}"}
+    steps = browsers["jobs"]["browser-windows"]["steps"]
+    download, verify = [step for step in steps if step.get("if") == "inputs.gate_platform == 'windows'"]
+    assert download["with"]["name"] == driver["steps"][-1]["with"]["name"]
+    assert download["uses"] == "./.github/actions/download-fresh-artifact"
+    assert verify["env"] == {"CUA_E2E_DESKTOP": "all", "CUA_E2E_GATE_WINDOWS": "1",
+                             "CUA_E2E_GATE_DRIVER_PROOF": "${{ inputs.gate_driver_proof }}",
+                             "CUA_E2E_GATE_BROWSER_PROOF": "${{ inputs.gate_browser_proof }}"}
+    assert verify["run"] == "python scripts/ci/lib/desktop_e2e.py restore browser"
+    assert steps.index(verify) < next(i for i, s in enumerate(steps) if s.get("id") == "suite")
+    assert windows[True]["workflow_call"]["outputs"]["windows_browsers"]["value"] == (
+        "${{ jobs.browser-windows.outputs.windows_browsers }}"
+    )
+
+
+def test_only_the_windows_gate_can_request_both_producers(tmp_path):
+    workflow = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browsers.yml").read_text())
+    step = workflow["jobs"]["source"]["steps"][0]
+    proof = "1:" + "b" * 64
+    for platform, cd, driver, tests, sha, valid in (
+        ("", "", "", "", "", True), ("", "", "", "", "c" * 40, True),
+        ("", "true", "", "", "d" * 40, True), ("linux", "false", "", "", "a" * 40, True),
+        ("windows", "false", proof, proof, "a" * 40, True),
+        ("windows", "false", proof, "", "a" * 40, False),
+        ("windows", "false", "", proof, "a" * 40, False),
+        ("windows", "false", proof, "bad", "a" * 40, False),
+        ("windows", "false", proof, proof, "b" * 40, False),
+        ("windows", "true", proof, proof, "a" * 40, False),
+        ("linux", "true", "", "", "a" * 40, False),
+        ("", "false", proof, proof, "a" * 40, False), ("other", "false", "", "", "a" * 40, False),
+    ):
+        env = dict(os.environ, PLATFORM=platform, FROM_CD=cd, DRIVER_PROOF=driver, BROWSER_PROOF=tests,
+                   DISPATCH_SHA="a" * 40, REQUESTED_SHA=sha, GITHUB_OUTPUT=str(tmp_path / "out"))
+        assert (subprocess.run(["bash", "-ec", step["run"]], env=env).returncode == 0) is valid
+
+
 def test_browser_build_checks_the_exact_source(tmp_path: Path) -> None:
     workflow = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browser-build.yml").read_text())
     check = next(s for s in workflow["jobs"]["build"]["steps"] if "EXPECTED" in s.get("env", {}))
-    assert check["env"] == {"EXPECTED": "${{ inputs.ref }}", "PLATFORM": "${{ inputs.platform }}"}
+    assert check["env"] == {"EXPECTED": "${{ inputs.ref }}", "PLATFORM": "${{ inputs.platform }}",
+                            "GATE": "${{ inputs.driver_from_gate }}", "CD": "${{ inputs.driver_from_cd }}"}
     executable(tmp_path / "git", 'test "$*" = "rev-parse HEAD"\necho ' + "a" * 40)
     for platform, sha, valid in (
         ("linux", "a" * 40, True), ("windows", "A" * 40, True), ("linux", "b" * 40, False),
         ("linux", "main", False), ("linux", "a" * 7, False), ("unknown", "a" * 40, False),
     ):
-        env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", PLATFORM=platform, EXPECTED=sha)
+        env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", PLATFORM=platform, EXPECTED=sha,
+                   GATE="false", CD="false")
+        assert (subprocess.run(["bash", "-c", check["run"]], env=env).returncode == 0) is valid
+    for platform, cd, head, valid in (
+        ("windows", "false", "a", True), ("linux", "false", "a", False),
+        ("windows", "true", "a", False), ("windows", "false", "b", False),
+    ):
+        env.update(GATE="true", CD=cd, GITHUB_SHA=head * 40, PLATFORM=platform, EXPECTED="a" * 40)
         assert (subprocess.run(["bash", "-c", check["run"]], env=env).returncode == 0) is valid
 
 
-def test_windows_browser_bundle_skips_only_the_driver_for_cd() -> None:
+def test_windows_browser_bundle_skips_only_the_driver_for_cd_and_the_full_gate() -> None:
     script = (ROOT / "scripts/ci/windows/build-standalone-browser-e2e.ps1").read_text()
-    assert '$driverFromCD = $env:CUA_E2E_BROWSER_DRIVER_FROM_CD -eq "1"' in script
-    guarded = re.findall(r"if \(-not \$driverFromCD\) \{(.*?)\n\}", script, re.S)
+    assert ('$externalDriver = $env:CUA_E2E_BROWSER_DRIVER_FROM_CD -eq "1" -or '
+            '$env:CUA_E2E_BROWSER_DRIVER_FROM_GATE -eq "1"') in script
+    guarded = re.findall(r"if \(-not \$externalDriver\) \{(.*?)\n\}", script, re.S)
     assert len(guarded) == 2
     assert 'Invoke-Cargo @("build", "--locked", "--release", "-p", "cua-driver")' in guarded[0]
     assert r'"driver\cua-driver.exe"' in guarded[1]

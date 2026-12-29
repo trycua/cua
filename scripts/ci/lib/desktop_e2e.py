@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -131,6 +132,60 @@ def digest(path):
     return h.hexdigest()
 
 
+def gate_proof(mode, part, lanes, sha):
+    """Bind the approved release profile and the producing job's attempt.
+
+    Re-running just a shard keeps its successful dependencies. A producer
+    rerun instead supplies a new attempt and digest through needs, so a
+    previous upload with the same name cannot be substituted.
+    """
+    if (HOST != "win32" or platform.machine().lower() not in ("amd64", "x86_64")
+            or lanes != "all" or sha != os.environ["GITHUB_SHA"]
+            or os.environ["GITHUB_EVENT_NAME"] not in ("push", "schedule", "workflow_dispatch")
+            or os.environ.get("CUA_E2E_PR_DRIVER")):
+        raise ValueError("unexpected Windows release gate build")
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    if mode == "build":
+        compiler = subprocess.check_output(["rustc", "-vV"], cwd=RUST, text=True).splitlines()
+        if "host: x86_64-pc-windows-msvc" not in compiler:
+            raise ValueError("expected the x86_64 Windows MSVC toolchain")
+        return attempt, None
+    proof = os.environ.get(f"CUA_E2E_GATE_{part.upper()}_PROOF", "")
+    match = re.fullmatch(r"([1-9][0-9]*):([0-9a-f]{64})", proof)
+    if not match or int(match[1]) > int(attempt):
+        raise ValueError(f"invalid Windows gate {part} proof")
+    return match.groups()
+
+
+def publish_proof(path, attempt):
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print(f"proof={attempt}:{digest(path)}", file=output)
+
+
+def browser_bundle(mode, identity, attempt, expected):
+    """Verify the entire test-only tree, including the Electron resources."""
+    root = Path(os.environ["RUNNER_TEMP"]) / "standalone-browser-prebuilt"
+    manifest = root / "gate-manifest.json"
+    files = {path.relative_to(root).as_posix(): digest(path)
+             for path in root.rglob("*") if path.is_file() and path != manifest}
+    required = {"tests/standalone_browser_behavior_test.exe", "report/cua-e2e-report.exe",
+                "test-apps/harness-electron/CuaTestHarness.Electron.exe"}
+    if not required.issubset(files) or any(name.lower().startswith("driver/") for name in files):
+        raise ValueError("expected a Windows test-only browser bundle")
+    content = json.dumps({"identity": identity, "files": files}, sort_keys=True).encode()
+    if mode == "build":
+        manifest.write_bytes(content)
+        publish_proof(manifest, attempt)
+        return
+    if digest(manifest) != expected or manifest.read_bytes() != content:
+        raise ValueError("browser bundle provenance or digest mismatch")
+    # Use exactly the same archive reader, workspace and per-file checks as
+    # the native shards. Only the final path in the browser bundle differs.
+    transfer("restore", "driver", "all")
+    (root / "driver").mkdir(exist_ok=True)
+    shutil.move(TARGET / "release/cua-driver.exe", root / "driver/cua-driver.exe")
+
+
 def transfer(mode, part, lanes):
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=RUST, text=True).strip()
     if sha != os.environ["CUA_E2E_SOURCE_SHA"].lower():
@@ -139,6 +194,18 @@ def transfer(mode, part, lanes):
     if mode == "local":
         compile_tests(lanes)
         return
+    # The manifest binds binaries with compile-time paths to the same workspace
+    # layout. Never extract arbitrary archive paths or follow archive links.
+    identity = [sha, os.environ["GITHUB_RUN_ID"], sys.platform, platform.machine(),
+                str(RUST), str(TARGET), lanes, part]
+    shared = os.environ.get("CUA_E2E_GATE_WINDOWS") == "1" and part in ("driver", "browser")
+    if shared:
+        attempt, expected = gate_proof(mode, part, lanes, sha)
+        identity.extend(["x86_64-pc-windows-msvc/release/default", attempt])
+    if part == "browser":
+        if not shared:
+            raise ValueError("browser bundle requires a full Windows gate")
+        return browser_bundle(mode, identity, attempt, expected)
     if part == "driver":
         names = ["cua-driver"]
         if HOST == "darwin" and lanes != "queue":
@@ -146,12 +213,8 @@ def transfer(mode, part, lanes):
         paths = {name: TARGET / "release" / (name + EXE) for name in names}
     else:
         paths = test_paths(lanes)
-    # The manifest binds binaries with compile-time paths to the same workspace
-    # layout. Never extract arbitrary archive paths or follow archive links.
-    identity = [sha, os.environ["GITHUB_RUN_ID"], sys.platform, platform.machine(),
-                str(RUST), str(TARGET), lanes, part]
     archive = Path(os.environ["RUNNER_TEMP"]) / f"desktop-{part}.tar"
-    compressed = str(archive) + ".zst"
+    compressed = archive.with_suffix(".tar.zst")
     if mode == "build":
         if part == "driver" and os.environ.get("CUA_E2E_PR_DRIVER"):
             # The PR action already built or verified this executable. Wrap it
@@ -172,7 +235,11 @@ def transfer(mode, part, lanes):
                 with path.open("rb") as source:
                     tar.addfile(member, source)
         subprocess.run(["zstd", "-3", "-T2", "--long=28", "--rm", archive], check=True)
+        if shared:
+            publish_proof(compressed, attempt)
     else:
+        if shared and digest(compressed) != expected:
+            raise ValueError("Windows gate driver archive digest mismatch")
         subprocess.run(["zstd", "-d", "--long=28", compressed, "-o", archive], check=True)
         with tarfile.open(archive) as tar:
             if tar.pax_headers.get("identity") != json.dumps(identity):
@@ -236,7 +303,8 @@ if __name__ == "__main__":
         "win32": ("all", "shared", "queue"),
         "darwin": ("all", "quick"),
     }
-    if (mode not in ("local", "build", "restore") or part not in ("driver", "tests")
+    if (mode not in ("local", "build", "restore") or part not in ("driver", "tests", "browser")
+            or (part == "browser" and mode == "local")
             or lanes not in selections.get(HOST, ()) or (lanes == "installer" and part != "driver")):
         sys.exit("invalid desktop E2E request")
     transfer(mode, part, lanes)

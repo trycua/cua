@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -78,24 +79,33 @@ def test_batched_targets_match_the_runner(desktop, monkeypatch, host):
 @pytest.mark.parametrize("platform,producer,consumers", [
     ("macos", "build", ["matrix"]),
     ("linux", "desktop-build", ["shared", "native", "capture", "verify-skill"]),
-    ("windows", "desktop-build", ["shared", "native", "capture"]),
+    ("windows", "desktop-driver", ["shared", "native", "capture"]),
+    ("windows", "desktop-tests", ["shared", "native", "capture"]),
 ])
 def test_same_run_producers_required(desktop, platform, producer, consumers):
     jobs = yaml.safe_load((ROOT / f".github/workflows/e2e-rust-{platform}.yml").read_text())["jobs"]
     build = jobs[producer]
-    assert build["strategy"]["matrix"]["part"] == ["driver", "tests"]
+    part = "${{ matrix.part }}"
+    if platform == "windows":
+        part = producer.removeprefix("desktop-")
+        assert build["needs"] == "source" and build["runs-on"] == "windows-latest"
+        assert build["if"] == "needs.source.outputs.desktop == 'all' || needs.source.outputs.desktop == 'queue'"
+        assert f"python scripts/ci/lib/desktop_e2e.py build {part}" in [s.get("run") for s in build["steps"]]
+    else:
+        assert build["strategy"]["matrix"]["part"] == ["driver", "tests"]
     upload = next(s["with"] for s in build["steps"] if "upload-artifact@" in s.get("uses", ""))
     assert upload["retention-days"] == 1
     assert upload["if-no-files-found"] == "error"
     assert upload["name"].startswith(f"desktop-{platform}-")
-    assert upload["path"].endswith("desktop-${{ matrix.part }}.tar.zst")
+    assert upload["path"].endswith(f"desktop-{part}.tar.zst")
+    assert upload["name"].endswith("-" + part)
     for name in consumers:
         job = jobs[name]
         assert producer in job["needs"]
         assert f"needs.{producer}.result == 'success'" in job["if"]
         download = next(s["with"] for s in job["steps"]
                         if s.get("uses") == "./.github/actions/download-fresh-artifact")
-        assert download == dict(pattern=upload["name"].replace("${{ matrix.part }}", "*"),
+        assert download == dict(pattern=upload["name"].removesuffix(part) + "*",
                                 path="${{ runner.temp }}", **{"merge-multiple": "true"})
     if platform == "windows":
         assert producer not in jobs["installer"]["needs"]
@@ -217,6 +227,130 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
     monkeypatch.setenv("CUA_E2E_SOURCE_SHA", "b" * 40)
     with pytest.raises(ValueError, match="checkout"):
         desktop.transfer("restore", "driver", "all")
+
+
+@pytest.fixture
+def windows_gate(desktop, monkeypatch, tmp_path):
+    """Exercise the real manifest, archive and staging code with a stand-in compiler."""
+    if not shutil.which("zstd"):
+        pytest.skip("requires hosted image compression tool")
+    monkeypatch.setattr(desktop, "HOST", "win32")
+    monkeypatch.setattr(desktop, "EXE", ".exe")
+    monkeypatch.setattr(desktop, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(desktop, "platform", SimpleNamespace(machine=lambda: "AMD64"))
+    output = tmp_path / "output"
+    for key, value in dict(GITHUB_SHA="a" * 40, GITHUB_OUTPUT=str(output), GITHUB_RUN_ATTEMPT="1",
+                           GITHUB_EVENT_NAME="push", CUA_E2E_GATE_WINDOWS="1", CUA_E2E_PR_DRIVER="").items():
+        monkeypatch.setenv(key, value)
+    driver = desktop.TARGET / "release/cua-driver.exe"
+    root = tmp_path / "standalone-browser-prebuilt"
+    tests = ("tests/standalone_browser_behavior_test.exe", "report/cua-e2e-report.exe",
+             "test-apps/harness-electron/CuaTestHarness.Electron.exe",
+             "test-apps/harness-electron/resources/app/main.js")
+    for name in tests:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+
+    def identify(args, **kwargs):
+        assert kwargs["cwd"] == desktop.RUST
+        if args == ["rustc", "-vV"]:
+            return "host: x86_64-pc-windows-msvc\nrelease: 1.97.1"
+        assert args == ["git", "rev-parse", "HEAD"]
+        return "a" * 40
+
+    real_run = subprocess.run
+    builds = []
+
+    def build(args, **kwargs):
+        if args[0] != "cargo":
+            return real_run(args, **kwargs)
+        assert kwargs == {"cwd": desktop.RUST, "check": True}
+        assert args == "cargo build --release --locked -p cua-driver".split()
+        assert os.environ["CUA_DRIVER_SOURCE_SHA"] == "a" * 40
+        builds.append(args)
+        driver.parent.mkdir(parents=True, exist_ok=True)
+        driver.write_bytes(b"release")
+
+    monkeypatch.setattr(subprocess, "check_output", identify)
+    monkeypatch.setattr(subprocess, "run", build)
+    for part in ("driver", "browser"):
+        desktop.transfer("build", part, "all")
+        proof = output.read_text().splitlines()[-1].removeprefix("proof=")
+        assert re.fullmatch("1:[a-f0-9]{64}", proof)
+        monkeypatch.setenv(f"CUA_E2E_GATE_{part.upper()}_PROOF", proof)
+    driver.unlink()
+    return SimpleNamespace(root=root, tests=tests, builds=builds, driver=driver,
+                           archive=tmp_path / "desktop-driver.tar.zst")
+
+
+def test_windows_gate_shares_exact_bytes_and_allows_only_its_producer_on_retry(desktop, windows_gate, monkeypatch):
+    desktop.transfer("restore", "driver", "all")
+    native = windows_gate.driver.read_bytes()
+    windows_gate.driver.unlink()
+    # A failed-shard rerun keeps the original producers' outputs.
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    desktop.transfer("restore", "browser", "all")
+    assert (windows_gate.root / "driver/cua-driver.exe").read_bytes() == native == b"release"
+    assert len(windows_gate.builds) == 1
+
+
+@pytest.mark.parametrize("part,problem", [
+    (part, problem) for part in ("driver", "browser") for problem in (
+        "driver-digest", "run", "sha", "platform", "arch", "pr", "fast", "profile",
+        "stale-driver", "future", "missing-proof",
+    )
+] + [("browser", problem) for problem in (
+    "browser-digest", "resource", "driver-in-tests", "missing-test", "stale-tests",
+)])
+def test_windows_gate_refuses_unverified_inputs(desktop, windows_gate, monkeypatch, part, problem):
+    w = windows_gate
+    proof = "CUA_E2E_GATE_DRIVER_PROOF"
+    if problem == "driver-digest":
+        w.archive.write_bytes(b"bad archive")
+    elif problem == "browser-digest":
+        monkeypatch.setenv("CUA_E2E_GATE_BROWSER_PROOF", "1:" + "0" * 64)
+    elif problem == "resource":
+        (w.root / w.tests[-1]).write_bytes(b"changed")
+    elif problem == "driver-in-tests":
+        (w.root / "driver").mkdir()
+        (w.root / "driver/cua-driver.exe").write_bytes(b"other")
+    elif problem == "missing-test":
+        (w.root / w.tests[0]).unlink()
+    elif problem == "platform":
+        monkeypatch.setattr(desktop.sys, "platform", "linux")
+    elif problem == "arch":
+        monkeypatch.setattr(desktop.platform, "machine", lambda: "ARM64")
+    elif problem in ("stale-driver", "stale-tests"):
+        if problem == "stale-tests":
+            proof = "CUA_E2E_GATE_BROWSER_PROOF"
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+        # The producer reran but the download served the first attempt.
+        monkeypatch.setenv(proof, "2:" + os.environ[proof].split(":")[1])
+    elif problem == "future":
+        monkeypatch.setenv(proof, "3:" + os.environ[proof].split(":")[1])
+    elif problem == "missing-proof":
+        monkeypatch.delenv(proof)
+    elif problem != "profile":
+        key, value = {"sha": ("GITHUB_SHA", "b" * 40), "run": ("GITHUB_RUN_ID", "456"),
+                      "pr": ("GITHUB_EVENT_NAME", "pull_request"), "fast": ("CUA_E2E_PR_DRIVER", "pr.exe")}[problem]
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError):
+        desktop.transfer("restore", part, "queue" if problem == "profile" else "all")
+    assert not w.driver.exists()
+    if problem != "driver-in-tests":
+        assert not (w.root / "driver/cua-driver.exe").exists()
+
+
+@pytest.mark.parametrize("part", ["driver", "browser"])
+def test_windows_gate_rejects_an_incompatible_compiler_before_publishing(desktop, windows_gate, monkeypatch, part):
+    def wrong_host(args, **kwargs):
+        return "host: x86_64-pc-windows-gnu" if args[0] == "rustc" else "a" * 40
+
+    monkeypatch.setattr(subprocess, "check_output", wrong_host)
+    with pytest.raises(ValueError, match="MSVC toolchain"):
+        desktop.transfer("build", part, "all")
+    assert len(windows_gate.builds) == 1
 
 
 def test_hosted_recording_and_retry_policy(tmp_path):

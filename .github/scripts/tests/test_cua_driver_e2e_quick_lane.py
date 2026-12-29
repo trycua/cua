@@ -572,9 +572,13 @@ class PlatformGate(unittest.TestCase):
             ("merge_group", "desktop", "all", ["quick", "linux", "windows"]),
             ("push", "full", "all", ["linux", "windows", "macos", "browsers"]),
             ("schedule", "full", "all", ["linux", "windows", "macos", "browsers"]),
+            ("workflow_dispatch", "full", "all", ["linux", "windows", "macos", "browsers"]),
         ):
             lanes = {key: {"result": "success" if key in required else "skipped"}
                      for key in ("linux", "windows", "quick", "macos", "macos-pr", "browsers")}
+            if size == "full":
+                lanes["windows"]["outputs"] = {"windows_browsers": "success"}
+                lanes["browsers"]["outputs"] = {"linux_browsers": "success"}
 
             def check():
                 env = dict(os.environ, EVENT=event, LANES_SIZE=size, PLATFORM=platform, SAME_REPO="true",

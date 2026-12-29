@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.66](https://github.com/trycua/cua/compare/bench-v0.4.65...bench-v0.4.66) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume,cua-bench:** never resume a stale VM state, and keep traces of failed runs ([#11302](https://github.com/trycua/cua/issues/11302)) ([9fa3edc](https://github.com/trycua/cua/commit/9fa3edcc472d815fbfc00acf727b5daea369d0f4))
+
 ## [0.4.65](https://github.com/trycua/cua/compare/bench-v0.4.64...bench-v0.4.65) (2026-12-29)
 
 

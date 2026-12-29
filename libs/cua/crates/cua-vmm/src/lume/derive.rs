@@ -19,8 +19,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, ChildStderr};
 
 use crate::error::{Result, VmmError};
+use crate::process::{ProcId, Signal};
 use crate::progress::{Phase, Progress};
 
 use super::builtin::LumeCmd;
@@ -35,6 +37,10 @@ pub const DEV_IMAGE_ESTIMATE: u64 = 35 * (1 << 30);
 /// The most a build may take: the Xcode copy, the runtime download and the
 /// tools, on a slow connection.
 pub const DERIVE_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// How long a build that was told to end has to remove what it made (stop its
+/// VM, delete it, remove the staged Xcode) before it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(120);
 
 /// The recipe files, as built into this crate (libs/images/macos).
 const DERIVE_LOCAL: &str = include_str!(concat!(env!("OUT_DIR"), "/macos-derive-local.sh"));
@@ -212,6 +218,83 @@ fn message_of(tail: &str, marker: &str) -> String {
     }
 }
 
+/// The right to build in `work`, one build at a time across every process of
+/// this user: the staging files and the VM a build makes have fixed names.
+/// Waits for a build that is running. The script holds the lock as well
+/// ([`Derive::run_script`]), so it stays taken until a build whose caller
+/// went away has cleaned up.
+pub async fn lock(work: &Path) -> Result<std::fs::File> {
+    std::fs::create_dir_all(work)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(work.join("build.lock"))?;
+    let mut told = false;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if !told {
+                    crate::progress::report(
+                        Progress::phase(Phase::Creating)
+                            .detail("Waiting for another build of the macOS Space"),
+                    );
+                    told = true;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// The running script. Dropped before it ended (a cancelled create), it is
+/// told to end and finishes its own clean-up in the background: a script that
+/// is killed leaves its VM running and its copy of Xcode on the disk.
+struct Script(Option<(Child, BufReader<ChildStderr>)>);
+
+impl Script {
+    fn tell_to_end(child: &Child) {
+        // Not waited for yet, so the pid is still this child's.
+        if let Some(id) = child.id().and_then(ProcId::of) {
+            id.signal(Signal::Term);
+        }
+    }
+
+    async fn ended(mut child: Child, mut out: BufReader<ChildStderr>) {
+        // Read on, or the script stops at a full pipe.
+        let drain =
+            tokio::spawn(async move { tokio::io::copy(&mut out, &mut tokio::io::sink()).await });
+        if tokio::time::timeout(STOP_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the macOS Space build did not clean up in time; killing it");
+            let _ = child.kill().await;
+        }
+        drain.abort();
+    }
+
+    /// Ends the script and waits for its clean-up.
+    async fn stop(mut self) {
+        if let Some((child, out)) = self.0.take() {
+            Self::tell_to_end(&child);
+            Self::ended(child, out).await;
+        }
+    }
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        if let Some((child, out)) = self.0.take() {
+            Self::tell_to_end(&child);
+            crate::cleanup::spawn(Self::ended(child, out));
+        }
+    }
+}
+
 /// One run of the build.
 pub struct Derive<'a> {
     /// The Lume that runs the VMs.
@@ -224,6 +307,8 @@ pub struct Derive<'a> {
     pub name: &'a str,
     /// Scratch space for staging and logs.
     pub work: &'a Path,
+    /// The right to build there ([`lock`]).
+    pub lock: &'a std::fs::File,
 }
 
 impl Derive<'_> {
@@ -236,7 +321,11 @@ impl Derive<'_> {
 
     /// [`Self::run`] with `script` as the build (tests).
     pub async fn run_script(&self, script: &Path) -> Result<()> {
-        std::fs::create_dir_all(self.work)?;
+        // What a build that was killed (or a power loss) left: a copy of Xcode.
+        match std::fs::remove_dir_all(self.work.join("out")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         let mut cmd = tokio::process::Command::new("/bin/bash");
         cmd.arg(script)
             .args(["--base-vm", self.base_vm, "--name", self.name, "--out"])
@@ -244,10 +333,10 @@ impl Derive<'_> {
             .envs(self.lume.env().iter().map(|(k, v)| (k, v)))
             .env("CUA_LUME_BIN", self.lume.bin())
             .env("CUA_LUME_STORAGE", self.storage)
-            .stdin(Stdio::null())
+            // An empty file, and the lock: held for as long as the script runs.
+            .stdin(Stdio::from(self.lock.try_clone()?))
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         tracing::info!(
             base = self.base_vm,
             name = self.name,
@@ -259,10 +348,16 @@ impl Derive<'_> {
             stderr: e.to_string(),
         })?;
         let stderr = child.stderr.take().expect("stderr is piped");
-        let mut lines = BufReader::new(stderr).lines();
+        let mut script = Script(Some((child, BufReader::new(stderr))));
         let mut tail: std::collections::VecDeque<String> = Default::default();
         let read = async {
-            while let Some(line) = lines.next_line().await? {
+            let (child, out) = script.0.as_mut().expect("running");
+            let mut raw = Vec::new();
+            // Not `lines()`: one byte that is not UTF-8 in a tool's output
+            // would end a build of hours.
+            while out.read_until(b'\n', &mut raw).await? > 0 {
+                let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+                raw.clear();
                 if let Some(p) = progress_of(&line) {
                     crate::progress::report(p);
                 }
@@ -274,13 +369,18 @@ impl Derive<'_> {
             }
             child.wait().await
         };
-        let status = tokio::time::timeout(DERIVE_TIMEOUT, read)
-            .await
-            .map_err(|_| VmmError::Timeout {
-                name: self.name.to_string(),
-                secs: DERIVE_TIMEOUT.as_secs(),
-                detail: "building the macOS Space with developer tools".into(),
-            })??;
+        let status = match tokio::time::timeout(DERIVE_TIMEOUT, read).await {
+            Ok(status) => status?,
+            Err(_) => {
+                script.stop().await;
+                return Err(VmmError::Timeout {
+                    name: self.name.to_string(),
+                    secs: DERIVE_TIMEOUT.as_secs(),
+                    detail: "building the macOS Space with developer tools".into(),
+                });
+            }
+        };
+        script.0 = None;
         if status.success() {
             return Ok(());
         }
@@ -437,12 +537,15 @@ mod tests {
         let script = d.path().join("stub.sh");
         std::fs::write(&script, format!("#!/bin/bash\n{body}\n")).unwrap();
         let lume = LumeCmd::plain("/usr/bin/true");
+        let work = d.path().join("work");
+        let lock = lock(&work).await?;
         Derive {
             lume: &lume,
             storage: d.path(),
             base_vm: "cua-base-x",
             name: "cua-base-y",
-            work: &d.path().join("work"),
+            work: &work,
+            lock: &lock,
         }
         .run_script(&script)
         .await
@@ -482,6 +585,58 @@ mod tests {
         assert!(
             matches!(e, VmmError::Command { code: Some(9), .. }),
             "{e:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_that_is_not_text_does_not_end_a_build() {
+        run_stub(r"printf 'caf\351\n' >&2; sleep 0.1; echo done >&2")
+            .await
+            .unwrap();
+    }
+
+    /// A create that is cancelled leaves nothing behind: the script gets to
+    /// run its clean-up, and nobody else builds there until it has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_build_cleans_up_before_the_next_one() {
+        let d = tempfile::tempdir().unwrap();
+        let (work, script) = (d.path().join("work"), d.path().join("stub.sh"));
+        std::fs::write(
+            &script,
+            "trap 'echo cleaning >&2; sleep 0.5; echo done >&2; : >\"$CUA_LUME_STORAGE/cleaned\"' EXIT\n\
+             : >\"$CUA_LUME_STORAGE/started\"\nsleep 30 </dev/null\n",
+        )
+        .unwrap();
+        let lume = LumeCmd::plain("/usr/bin/true");
+        let held = lock(&work).await.unwrap();
+        let started = async {
+            while !d.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let derive = Derive {
+            lume: &lume,
+            storage: d.path(),
+            base_vm: "cua-base-x",
+            name: "cua-base-y",
+            work: &work,
+            lock: &held,
+        };
+        tokio::select! {
+            r = derive.run_script(&script) => panic!("ended: {r:?}"),
+            () = started => {}
+        }
+        drop(held);
+        assert!(!d.path().join("cleaned").exists());
+        tokio::time::timeout(Duration::from_secs(20), lock(&work))
+            .await
+            .expect("the lock is free once the script ended")
+            .unwrap();
+        assert!(
+            d.path().join("cleaned").exists(),
+            "killed, or not waited for"
         );
     }
 }

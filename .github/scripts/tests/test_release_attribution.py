@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 
 import pytest
+import yaml
 from jsonschema import Draft202012Validator
 
 from release_attribution import (
@@ -1373,3 +1375,27 @@ def test_cla_coauthor_trailer_uses_the_pull_requests_own_commit_email_link():
     assert unsigned(commits[1:], {"lead", "signer"}) == [
         f"Signer <{email}> (no GitHub login) has not signed the CLA; sign it on #7"
     ]
+
+
+@pytest.mark.parametrize(
+    ("title", "labels", "accepted"),
+    [
+        ("fix(cua-driver): keep the CLI", [], True),
+        ("chore(main): release cua-driver-rs 0.88.1", [], True),
+        ("fix(cua-driver): explain a!: in a title", [], True),
+        ("feat(cua-driver)!: remove commands", [], False),
+        ("feat!: remove commands", ["no-release"], False),
+        ("feat(cua-driver)!: remove commands", ["breaking-change-approved"], True),
+    ],
+)
+def test_a_breaking_title_needs_the_approval_label(title, labels, accepted):
+    workflow = Path(__file__).resolve().parents[2] / "workflows/ci-release-metadata.yml"
+    steps = yaml.safe_load(workflow.read_text())["jobs"]["validate"]["steps"]
+    step = next(s for s in steps if s.get("name") == "Require approval for a breaking title")
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step["run"]],
+        env={**os.environ, "PR_TITLE": title, "PR_LABELS": json.dumps(labels)},
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is accepted, result.stdout + result.stderr

@@ -383,6 +383,8 @@ impl<O: Os> Session<O> {
         state.failures = failures;
         state.phase = Phase::Ended;
         self.life.drained.notify_waiters();
+        drop(state);
+        crate::server::observe_agent_session_ended(session::public_session_label(id));
     }
     /// Native focus and hardware-pointer loans last for one call only.
     /// A persistent hold must address a specific receiver without such a loan.

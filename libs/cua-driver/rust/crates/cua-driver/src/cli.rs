@@ -11,9 +11,12 @@ pub mod args;
 pub mod config;
 pub mod daemon;
 mod docs;
+mod manifest;
+mod mcp_config;
 pub mod permissions;
 pub mod recording;
 pub mod tools;
+mod update;
 mod vnc;
 
 use args::{Cli, Cmd, KwinCommand, PermissionsCommand, SessionsCommand, TelemetryCommand};
@@ -42,9 +45,11 @@ pub fn complete(code: i32) -> bool {
     true
 }
 
-/// Early exits do not unwind the stack or return to main.
+/// Early exits do not unwind the stack or return to main, so they give
+/// telemetry in flight, such as a failed update, the same chance to finish.
 pub fn exit(code: i32) -> ! {
     complete(code);
+    crate::telemetry::flush_pending();
     std::process::exit(code)
 }
 
@@ -70,15 +75,93 @@ fn exit_with(error: clap::Error) -> ! {
 /// Parse `argv` (without the program name), and name the command for
 /// telemetry. Neither a tool name nor any argument is part of that name.
 fn parse(argv: Vec<String>) -> Result<(Cli, String), clap::Error> {
-    let argv = argv.into_iter().filter(|arg| !is_serial_number(arg));
+    let definition = Cli::command();
+    let argv = argv
+        .into_iter()
+        .filter(|arg| !is_serial_number(arg))
+        .collect();
+    let argv = options_after_command(&definition, argv);
     let matches =
-        Cli::command().try_get_matches_from(std::iter::once("cua-driver".into()).chain(argv))?;
+        definition.try_get_matches_from(std::iter::once("cua-driver".into()).chain(argv))?;
     let cli = Cli::from_arg_matches(&matches)?;
     let name = match (&cli.command, matches.subcommand_name()) {
         (Some(Cmd::Tool(_)), _) => "call",
         (_, name) => name.unwrap_or("mcp"),
     };
     Ok((cli, name.replace('-', "_")))
+}
+
+/// Saved MCP configurations put options before the command
+/// (`--socket /s mcp`) or leave `mcp` out (`--legacy-mcp`). Move such options
+/// behind the innermost command that takes them, for clap to check there.
+fn options_after_command(root: &clap::Command, argv: Vec<String>) -> Vec<String> {
+    let mut path: Vec<(String, &clap::Command, Vec<String>)> = Vec::new();
+    let mut early = Vec::new();
+    let mut words = argv.iter().cloned().peekable();
+    while let Some(word) = words.peek().cloned() {
+        if word.starts_with('-') {
+            let name = word.split('=').next().unwrap_or_default().to_owned();
+            let takes_value = match name.as_str() {
+                "-h" | "--help" | "-V" | "--version" if path.is_empty() => return vec![word],
+                _ => find_option(root, &name),
+            };
+            let Some(takes_value) = takes_value else {
+                return argv;
+            };
+            let more = usize::from(takes_value && !word.contains('='));
+            early.push((name, words.by_ref().take(1 + more).collect::<Vec<_>>()));
+            continue;
+        }
+        let parent = path.last().map_or(root, |(_, command, _)| *command);
+        let command = match parent.find_subcommand(&word) {
+            Some(command) => command,
+            // Any other first word is a tool name.
+            None if path.is_empty() => root.find_subcommand("call").expect("`call` exists"),
+            None => break,
+        };
+        words.next();
+        path.push((word, command, Vec::new()));
+        if !command.has_subcommands() {
+            break;
+        }
+    }
+    if early.is_empty() {
+        return argv;
+    }
+    if path.is_empty() {
+        let mcp = root.find_subcommand("mcp").expect("`mcp` exists");
+        path.push(("mcp".into(), mcp, Vec::new()));
+    }
+    for (name, option) in early {
+        let owner = path
+            .iter()
+            .rposition(|(_, command, _)| own_option(command, &name).is_some())
+            .unwrap_or(path.len() - 1);
+        path[owner].2.extend(option);
+    }
+    path.into_iter()
+        .flat_map(|(word, _, options)| std::iter::once(word).chain(options))
+        .chain(words)
+        .collect()
+}
+
+/// Whether `command` itself has the option `name`, and if it takes a value.
+fn own_option(command: &clap::Command, name: &str) -> Option<bool> {
+    let option = command.get_arguments().find(|arg| {
+        let long = arg.get_long().map(|long| format!("--{long}"));
+        let short = arg.get_short().map(|short| format!("-{short}"));
+        long.as_deref() == Some(name) || short.as_deref() == Some(name)
+    })?;
+    Some(option.get_action().takes_values())
+}
+
+/// [`own_option`] of `command` or of any command under it.
+fn find_option(command: &clap::Command, name: &str) -> Option<bool> {
+    own_option(command, name).or_else(|| {
+        command
+            .get_subcommands()
+            .find_map(|command| find_option(command, name))
+    })
 }
 
 /// macOS LaunchServices may add a process serial number, `-psn_<high>_<low>`,
@@ -105,7 +188,7 @@ pub fn run() -> Option<Command> {
             }
             return Some(Command::Mcp(McpOptions::default()));
         }
-        Some(Cmd::Mcp(options)) => {
+        Some(Cmd::Mcp(options) | Cmd::Live(options)) => {
             options.export_environment();
             if let Some(warning) = options.foreground_direct_warning(cfg!(target_os = "macos")) {
                 eprintln!("{warning}");
@@ -129,7 +212,7 @@ pub fn run() -> Option<Command> {
 fn run_finite(command: Cmd) {
     let inventory = crate::inspect_tools_without_runtime;
     match command {
-        Cmd::Mcp(_) | Cmd::Serve(_) => unreachable!("long-lived commands return to main"),
+        Cmd::Mcp(_) | Cmd::Live(_) | Cmd::Serve(_) => unreachable!("long-lived commands return to main"),
         Cmd::Version => println!("cua-driver {}", env!("CARGO_PKG_VERSION")),
         Cmd::ListTools => tools::list(&inventory()),
         Cmd::Describe { tool } => tools::describe(&inventory(), &tool),
@@ -186,12 +269,30 @@ fn run_finite(command: Cmd) {
             TelemetryCommand::Enable => crate::telemetry::run_set_enabled(true),
             TelemetryCommand::Disable => crate::telemetry::run_set_enabled(false),
             TelemetryCommand::Status { json } => crate::telemetry::run_status(json),
+            TelemetryCommand::Inspect { event, json: _ } => {
+                println!("{:#}", crate::telemetry::inspect(&event));
+            }
             TelemetryCommand::ResetId => crate::telemetry::run_reset_id(),
             TelemetryCommand::InstallEvent => crate::telemetry::capture_install(),
         },
-        Cmd::Doctor { json } => {
-            let report = crate::doctor::run();
-            if json {
+        Cmd::Update { apply, json } => update::update(apply, json),
+        Cmd::CheckUpdate { json, no_cache } => update::check(json, no_cache),
+        Cmd::Channel { json, command } => update::channel(command.unwrap_or_default(), json),
+        Cmd::Connect(options) => crate::connect::run_connect(
+            &[options.clients, options.client].concat(),
+            &inventory(),
+            options.dry_run,
+            options.replace,
+            options.json,
+        ),
+        Cmd::McpConfig(options) => {
+            mcp_config::run(options.name.or(options.client).as_deref(), options.no_skills)
+        }
+        Cmd::Skills { command } => crate::skills::run(command.unwrap_or_default()),
+        Cmd::Manifest { pretty } => print_json(&manifest::build(), pretty),
+        Cmd::Doctor(args) | Cmd::Test(args) | Cmd::Diagnose(args) => {
+            let report = crate::doctor::run(args.fix);
+            if args.json {
                 print_json(&report.to_json(), true);
             } else {
                 print!("{}", report.to_text());
@@ -319,6 +420,29 @@ mod tests {
             "telemetry install-event",
             "dump-docs --type cli -p",
             "call click {} --socket /s --screenshot-out-file a.png",
+            "update --apply --json",
+            "check-update --json --no-cache",
+            "channel",
+            "channel --json",
+            "channel show --json",
+            "channel status",
+            "channel set nightly --json",
+            "connect",
+            "connect claude codex --dry-run --replace --json",
+            "connect --client claude --client codex",
+            "mcp-config",
+            "mcp-config codex",
+            "mcp-config --client codex --no-skills",
+            "skills",
+            "skills install --from=main --all-platforms --force",
+            "skills update --from main --all-platforms",
+            "skills uninstall --all",
+            "skills path",
+            "manifest -p",
+            "doctor --fix --json",
+            "test --json",
+            "diagnose --json",
+            "telemetry inspect cua_driver_cli_completed --json",
         ] {
             assert!(parse_line(line).is_ok(), "{line}: {:?}", parse_line(line).err());
         }
@@ -365,6 +489,122 @@ mod tests {
             "autostart bogus",
             "perception parse --image a.png --capture c.json --json --bogus",
             "--bogus",
+            "update --aply",
+            "check-update --apply",
+            "channel set",
+            "channel set beta",
+            "mcp-config codex --client cursor",
+            "skills install --from dev",
+            "skills update --force",
+            "skills bogus",
+            "telemetry inspect",
+            "telemetry inspect bogus",
+            "--bogus mcp",
+            "--socket",
+            "--json",
+            "--permission-mode bounded mcp",
+            // `status` never had `--json`.
+            "--json status",
+            "live",
+        ] {
+            assert!(parse_line(line).is_err(), "{line}");
+        }
+    }
+
+    /// Every spelling on the left is in saved MCP configurations and scripts.
+    #[test]
+    fn options_before_the_command_mean_the_same_as_after_it() {
+        for (early, late) in [
+            ("--socket /tmp/x mcp", "mcp --socket /tmp/x"),
+            ("--socket=/tmp/x mcp", "mcp --socket=/tmp/x"),
+            (
+                "--embedded --socket /s mcp --legacy-mcp",
+                "mcp --embedded --socket /s --legacy-mcp",
+            ),
+            ("--legacy-mcp", "mcp --legacy-mcp"),
+            ("--text-only", "mcp --text-only"),
+            ("--socket /tmp/x", "mcp --socket /tmp/x"),
+            ("--embedded", "mcp --embedded"),
+            ("--direct", "mcp --direct"),
+            (
+                "--grant existing-profile --direct",
+                "mcp --grant existing-profile --direct",
+            ),
+            ("--json doctor", "doctor --json"),
+            ("--socket /s stop", "stop --socket /s"),
+            ("--json sessions list", "sessions list --json"),
+            (
+                "--json --socket /s permissions status",
+                "permissions status --json --socket /s",
+            ),
+            ("permissions --json status", "permissions status --json"),
+            ("--json telemetry status", "telemetry status --json"),
+            ("--json channel set nightly", "channel --json set nightly"),
+            (
+                "--socket /s config get image.format",
+                "config --socket /s get image.format",
+            ),
+            ("--socket /s click {}", "click --socket /s {}"),
+            ("--socket /s call click {}", "call --socket /s click {}"),
+        ] {
+            let parsed = |line| {
+                let (cli, name) = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+                (format!("{:?}", cli.command), name)
+            };
+            assert_eq!(parsed(early), parsed(late), "{early}");
+        }
+        let help = parse_line("--socket /s --help").unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+    }
+
+    /// One option name must not take a value in one command and none in
+    /// another, or `options_after_command` could not tell where it ends.
+    #[test]
+    fn an_option_name_means_one_shape_everywhere() {
+        fn check(command: &clap::Command, root: &clap::Command) {
+            for long in command.get_arguments().filter_map(|arg| arg.get_long()) {
+                let name = format!("--{long}");
+                assert_eq!(
+                    own_option(command, &name),
+                    find_option(root, &name),
+                    "{name}"
+                );
+            }
+            command
+                .get_subcommands()
+                .for_each(|child| check(child, root));
+        }
+        let root = Cli::command();
+        check(&root, &root);
+    }
+
+    #[test]
+    fn the_earlier_live_spellings_still_select_a_live_session() {
+        let pid = |line: &str| match parse_line(line).map(|(cli, _)| cli.command) {
+            Ok(Some(Cmd::Mcp(options) | Cmd::Live(options))) => {
+                assert!(options.owns_runtime() || options.pid.is_some(), "{line}");
+                options.live().expect("a live session")
+            }
+            other => panic!("{line}: {other:?}"),
+        };
+        let locked = Grant {
+            pid: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(pid("live --pid 5"), locked);
+        assert_eq!(pid("mcp --live --pid 5"), locked);
+        let everything = pid("live --pid 5 --foreground --image-format jpeg --image-quality 75");
+        assert!(everything.foreground);
+        assert_eq!(everything.image.quality, Some(75));
+        assert_eq!(pid("mcp --live"), Grant::default());
+        for line in [
+            "live --foreground",
+            "live --pid 5 --socket /s",
+            "live --pid 5 --text-only",
+            "mcp --live --socket /s",
+            "mcp --live --legacy-mcp",
+            "mcp --live --text-only",
+            "mcp --live --embedded",
         ] {
             assert!(parse_line(line).is_err(), "{line}");
         }

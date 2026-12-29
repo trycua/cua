@@ -70,6 +70,10 @@ fn tools_list_schema_shape() {
         names.contains("run_steps"),
         "runtime-only batch tool missing"
     );
+    assert!(
+        names.contains("check_for_update"),
+        "host update tool missing"
+    );
     let platform = if cfg!(target_os = "macos") {
         cua_driver_contract::Platform::Macos
     } else if cfg!(target_os = "windows") {

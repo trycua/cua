@@ -12,7 +12,7 @@ use std::any::TypeId;
 const EXIT_CODES: [(i32, &str); 4] = [
     (0, "Success."),
     (1, "Failure: the daemon is not running or is incompatible, a tool call returned an error, or the operation failed. `call` exits with the daemon's result code (1 on a tool error)."),
-    (2, "Invalid input: tool arguments that are not valid JSON."),
+    (2, "Invalid input: tool arguments that are not valid JSON, or an agent name `connect` or `mcp-config` does not know. Also a local build refusing `update --apply`."),
     (64, "Usage error: an unknown or missing command, option or value, or conflicting options."),
 ];
 
@@ -89,14 +89,22 @@ fn argument(arg: &Arg) -> Value {
     docs
 }
 
-fn value_type(arg: &Arg) -> &'static str {
+fn is_integer(arg: &Arg) -> bool {
     let id = arg.get_value_parser().type_id();
-    if [TypeId::of::<u8>(), TypeId::of::<u16>(), TypeId::of::<u32>()]
+    [TypeId::of::<u8>(), TypeId::of::<u16>(), TypeId::of::<u32>()]
         .iter()
         .any(|integer| id == *integer)
-    {
+}
+
+pub(super) fn is_number(arg: &Arg) -> bool {
+    is_integer(arg) || arg.get_value_parser().type_id() == TypeId::of::<f64>()
+}
+
+fn value_type(arg: &Arg) -> &'static str {
+    let id = arg.get_value_parser().type_id();
+    if is_integer(arg) {
         "integer"
-    } else if id == TypeId::of::<f64>() {
+    } else if is_number(arg) {
         "number"
     } else if id == TypeId::of::<std::path::PathBuf>()
         || arg

@@ -1759,6 +1759,14 @@ jobs:
           cp libs/cua-driver/scripts/uninstall.sh       release-upload/uninstall.sh
           cp libs/cua-driver/scripts/uninstall.ps1      release-upload/uninstall.ps1
 
+          # `cua-driver skills install` downloads this archive for its own
+          # version and strips the wrapper directory. The files are the same on
+          # every OS, so there is one per tag.
+          SKILLS_STAGE="cua-driver-rs-v${VERSION}-skills"
+          mkdir -p "${SKILLS_STAGE}"
+          cp -R libs/cua-driver/rust/Skills/cua-driver/. "${SKILLS_STAGE}/"
+          tar -czf "release-upload/${SKILLS_STAGE}.tar.gz" "${SKILLS_STAGE}"
+
           echo "Release files:"
           ls -lh release-upload/
 

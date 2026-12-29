@@ -90,6 +90,13 @@ impl ToolProvider for Wire {
 pub trait ServerObserver: Send + Sync + 'static {
     fn on_session_started(&self, metadata: InitializeMetadata);
     fn on_tool_completed(&self, outcome: ToolCompletionObservation, transport: SessionTransport);
+    /// A daemon call ran in the agent session `session`. The label only pairs
+    /// a session's calls with its end and must not leave the process. Called
+    /// for every call but `end_session`; `explicit` marks `start_session`.
+    fn on_agent_call(&self, session: &str, explicit: bool, transport: SessionTransport);
+    /// The call returned a result. `modalities` are fixed names.
+    fn on_agent_call_completed(&self, session: &str, modalities: &[&'static str]);
+    fn on_agent_session_ended(&self, session: &str);
 }
 
 static SERVER_OBSERVER: OnceLock<Arc<dyn ServerObserver>> = OnceLock::new();
@@ -491,6 +498,69 @@ pub fn observe_tool_completed(outcome: ToolCompletionObservation, transport: Ses
     if let Some(observer) = SERVER_OBSERVER.get() {
         observer.on_tool_completed(outcome, transport);
     }
+}
+
+/// One daemon call inside an agent session, from admission to its result.
+pub struct AgentCall {
+    session: String,
+    modalities: Vec<&'static str>,
+}
+
+impl AgentCall {
+    pub fn begin(
+        session: &str,
+        tool_name: &str,
+        args: &serde_json::Value,
+        transport: SessionTransport,
+    ) -> Option<Self> {
+        let observer = SERVER_OBSERVER.get()?;
+        if session.is_empty() || session == "default" {
+            return None;
+        }
+        if tool_name != "end_session" {
+            observer.on_agent_call(session, tool_name == "start_session", transport);
+        }
+        Some(Self {
+            session: session.to_owned(),
+            modalities: tool_modalities(tool_name, args),
+        })
+    }
+
+    pub fn complete(self) {
+        if let Some(observer) = SERVER_OBSERVER.get() {
+            observer.on_agent_call_completed(&self.session, &self.modalities);
+        }
+    }
+}
+
+/// Tell the registered observer that an agent session finished its cleanup.
+pub(crate) fn observe_agent_session_ended(session: &str) {
+    if let Some(observer) = SERVER_OBSERVER.get() {
+        observer.on_agent_session_ended(session);
+    }
+}
+
+/// The kinds of surface a call used, as fixed names. Argument values pick a
+/// name and are never part of it.
+fn tool_modalities(tool_name: &str, args: &serde_json::Value) -> Vec<&'static str> {
+    let kind = args["target"]["kind"].as_str().or(args["scope"].as_str());
+    let capture = match (kind, tool_name) {
+        (Some("window"), _) => Some("window"),
+        (Some("desktop"), _) => Some("desktop"),
+        (Some(_), _) => None,
+        _ if args["pid"].is_number() || args["window_id"].is_number() => Some("window"),
+        (_, "get_window_state") => Some("window"),
+        (_, "get_desktop_state") => Some("desktop"),
+        _ => None,
+    };
+    let family = match tool_name {
+        "get_browser_state" | "browser_prepare" | "browser_cdp" => Some("browser"),
+        "set_agent_cursor" | "get_agent_cursor_state" => Some("cursor"),
+        "start_recording" | "stop_recording" => Some("recording"),
+        "set_config" => Some("config_write"),
+        _ => None,
+    };
+    capture.into_iter().chain(family).collect()
 }
 
 /// Build a completion timer from a `tools/call` request while extracting only
@@ -1084,6 +1154,7 @@ mod dispatch_contract_tests {
 #[cfg(test)]
 mod observation_tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Mutex;
 
     struct CapturingProvider {
@@ -1480,6 +1551,32 @@ mod observation_tests {
             assert!(!debug.contains("private prose"));
             assert!(!debug.contains("private detail"));
             assert!(!debug.contains("private_custom_error"));
+        }
+    }
+
+    #[test]
+    fn modalities_are_fixed_names_picked_by_the_target() {
+        for (tool, args, expected) in [
+            (
+                "click",
+                json!({"target": {"kind": "desktop"}}),
+                vec!["desktop"],
+            ),
+            ("click", json!({"scope": "window"}), vec!["window"]),
+            ("click", json!({"scope": "secret", "pid": 1}), vec![]),
+            ("click", json!({"pid": 1}), vec!["window"]),
+            ("click", json!({"pid": "1"}), vec![]),
+            ("get_desktop_state", json!({}), vec!["desktop"]),
+            (
+                "get_browser_state",
+                json!({"window_id": 7}),
+                vec!["window", "browser"],
+            ),
+            ("start_recording", json!({}), vec!["recording"]),
+            ("set_agent_cursor", json!(null), vec!["cursor"]),
+            ("set_config", json!({"key": "secret"}), vec!["config_write"]),
+        ] {
+            assert_eq!(tool_modalities(tool, &args), expected, "{tool} {args}");
         }
     }
 

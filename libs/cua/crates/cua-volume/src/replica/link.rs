@@ -99,6 +99,12 @@ impl std::fmt::Display for CallError {
     }
 }
 
+fn abort_all(tasks: &mut Vec<tokio::task::AbortHandle>) {
+    for t in tasks.drain(..) {
+        t.abort();
+    }
+}
+
 impl Link {
     /// Starts the reader and writer tasks over `stream`.
     #[allow(clippy::too_many_arguments)]
@@ -174,10 +180,15 @@ impl Link {
             l.close();
             on_close(l);
         });
-        link.tasks
-            .lock()
-            .expect("tasks")
-            .extend([wtask.abort_handle(), rtask.abort_handle()]);
+        {
+            let mut tasks = link.tasks.lock().expect("tasks");
+            tasks.extend([wtask.abort_handle(), rtask.abort_handle()]);
+            // A stream that ended at once closed the link before its tasks
+            // were known here, so `close` had nothing to end.
+            if link.is_closed() {
+                abort_all(&mut tasks);
+            }
+        }
         link
     }
 
@@ -196,9 +207,7 @@ impl Link {
             self.closed_notify.notify_waiters();
             // A dead connection must not keep its tasks (and so its socket)
             // alive: the peer sees the end of the stream and redials.
-            for t in self.tasks.lock().expect("tasks").drain(..) {
-                t.abort();
-            }
+            abort_all(&mut self.tasks.lock().expect("tasks"));
         }
     }
 
@@ -364,5 +373,73 @@ mod tests {
             )
             .await;
         assert!(r.is_err() || la.is_closed());
+    }
+
+    /// A stream whose other side is gone before the link is set up: nothing
+    /// may keep this side of it open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_link_over_an_ended_stream_lets_go_of_it() {
+        /// A stream that has ended, and counts itself while it is held.
+        struct Ended(Arc<AtomicU64>);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl AsyncRead for Ended {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for Ended {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                b: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(b.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        let held = Arc::new(AtomicU64::new(0));
+        for _ in 0..20_000 {
+            held.fetch_add(1, Ordering::SeqCst);
+            Link::spawn(
+                Box::new(Ended(held.clone())),
+                "b".into(),
+                "B".into(),
+                Chan::Data,
+                true,
+                Arc::new(Counters::default()),
+                echo(),
+                |_| {},
+            );
+        }
+        let gone = tokio::time::timeout(Duration::from_secs(20), async {
+            while held.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            gone.is_ok(),
+            "{} streams are still held",
+            held.load(Ordering::SeqCst)
+        );
     }
 }

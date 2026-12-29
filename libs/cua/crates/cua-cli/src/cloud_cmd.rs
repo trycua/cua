@@ -2010,4 +2010,25 @@ mod tests {
         assert_eq!(cost_table(&empty), vec!["Nothing ran since 2026-10-01."]);
         assert_eq!(cost_json(&r)["rows"][0]["key"], "research");
     }
+
+    #[test]
+    fn a_token_that_did_not_arrive_never_falls_back_to_another_sign_in() {
+        let t = TargetArgs {
+            provider: "hetzner".into(),
+            token_stdin: true,
+            ..Default::default()
+        };
+        let e = t.target_with(|| Ok("\n".into())).unwrap_err();
+        assert!(e.to_string().contains("no API token on stdin"), "{e}");
+        let broken = || Err(CuaError::Internal("the pipe broke".into()));
+        let e = t.target_with(broken).unwrap_err();
+        assert!(e.to_string().contains("the pipe broke"), "{e}");
+        // Without the flag stdin is left alone.
+        let t = TargetArgs {
+            token_stdin: false,
+            ..t
+        };
+        let unread = || panic!("stdin was read without --token-stdin");
+        assert_eq!(t.target_with(unread).unwrap().token, None);
+    }
 }

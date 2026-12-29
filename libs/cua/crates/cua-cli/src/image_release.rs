@@ -743,6 +743,9 @@ pub fn plan(rel: &ReleaseFile, ctx: &Context) -> Result<Vec<Planned>, CuaError> 
                 }
                 let r = |t: &String| render(t, &vars);
                 let id = r(&def.id)?;
+                if def.run.is_empty() {
+                    return Err(bad(format!("release.json: step {id} has nothing to run")));
+                }
                 let required = def.required.on(arch.as_deref());
                 steps.push(Planned {
                     id,
@@ -2569,5 +2572,52 @@ mod tests {
             }
         }
         assert!(found >= 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_that_is_not_utf8_neither_stops_a_step_nor_cuts_its_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::write(
+            dir.path().join("release.json"),
+            r#"{"schema_version":1,"repo":"r","arches":["amd64"],"series":"1","steps":[
+              {"id":"a","phase":"gate","stdout":"{work}/a.out","run":["sh","-c",
+                "printf 'one\\n\\377two\\n'; i=0; while [ $i -lt 20000 ]; do echo more-$i || exit 9; i=$((i+1)); done; echo last"]}]}"#,
+        )
+        .unwrap();
+        release(&ReleaseOpts {
+            dir: dir.path().into(),
+            work: Some(work.clone()),
+            stamp: Some("20260926-abcdef1".into()),
+            caps: Some(Caps::default()),
+            ..Default::default()
+        })
+        .unwrap();
+        let out = std::fs::read(work.join("a.out")).unwrap();
+        assert!(out.starts_with(b"one\n\xfftwo\nmore-0\n"));
+        assert!(out.ends_with(b"more-19999\nlast\n"));
+        let log = std::fs::read(work.join("evidence/logs/a.log")).unwrap();
+        assert!(log.ends_with(b"last\n"));
+    }
+
+    #[test]
+    fn a_step_with_nothing_to_run_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("release.json"),
+            r#"{"schema_version":1,"repo":"r","arches":["amd64"],"series":"1","steps":[
+              {"id":"a","phase":"gate","run":[]}]}"#,
+        )
+        .unwrap();
+        let e = release(&ReleaseOpts {
+            dir: dir.path().into(),
+            work: Some(dir.path().join("work")),
+            stamp: Some("20260926-abcdef1".into()),
+            caps: Some(Caps::default()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("step a has nothing to run"), "{e}");
     }
 }

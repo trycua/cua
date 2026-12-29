@@ -1158,6 +1158,36 @@ fn rm_refusal(id: &str, cloud_delete: &str, local_sandbox_exists: bool) -> Optio
     (id.starts_with("local:") && local_sandbox_exists).then(|| rm_refused_for_local(id))
 }
 
+/// Whether a sandbox that was looked up exists. Only "not found" means it is
+/// gone: after any other failure nobody knows, and forgetting its Space could
+/// leave it running with nothing pointing at it.
+fn still_exists<T>(looked_up: Result<T, CuaError>) -> Result<bool, CuaError> {
+    match looked_up {
+        Ok(_) => Ok(true),
+        Err(CuaError::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Cancels creates 1 to `count` with `cancel`, every one of them whatever the
+/// others answer. Returns what to say about each: a create that could not be
+/// cancelled may leave a sandbox running.
+async fn cancel_creates<F>(count: u32, cancel: impl Fn(u32) -> F) -> Vec<String>
+where
+    F: Future<Output = Result<cua_sdk::SpaceCancelOutcome, CuaError>>,
+{
+    let all = futures_util::future::join_all((1..=count).map(cancel)).await;
+    all.into_iter()
+        .zip(1..)
+        .filter_map(|(r, n)| match r {
+            Ok(o) => (o.state != "not_creating").then_some(o.message),
+            Err(e) => Some(format!(
+                "Create {n} could not be cancelled ({e}); look for its Space in `cua spaces list`."
+            )),
+        })
+        .collect()
+}
+
 fn space_json(s: &cua_sdk::SpaceInfo) -> serde_json::Value {
     serde_json::json!({
         "id": s.id,
@@ -1307,7 +1337,7 @@ pub async fn run_spaces_sdk(
             let local_exists = match info.id.strip_prefix("local:") {
                 Some(name) => {
                     let sandboxes = cua.sandboxes();
-                    boxed(|| sandboxes.get(name.to_string())).await.is_ok()
+                    still_exists(boxed(|| sandboxes.get(name.to_string())).await)?
                 }
                 None => false,
             };
@@ -1912,15 +1942,19 @@ pub async fn run_spaces_sdk(
                     many.stop();
                     crate::util::clear_program_status();
                     eprintln!("\nCancelling...");
-                    let mut messages = Vec::new();
-                    for n in 1..=count {
-                        let o = boxed(|| spaces.cancel_create(format!("cli:{run}:{n}"))).await?;
-                        if o.state != "not_creating" {
-                            messages.push(o.message);
-                        }
-                    }
-                    // The creates end with `Cancelled` once cleaned up.
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(120), all).await;
+                    let mut messages = cancel_creates(count, |n| {
+                        let (spaces, id) = (spaces.clone(), format!("cli:{run}:{n}"));
+                        async move { boxed(|| spaces.cancel_create(id)).await }
+                    })
+                    .await;
+                    // The creates end with `Cancelled` once cleaned up; one
+                    // that was ready before the Ctrl-C keeps its Space.
+                    let ended =
+                        tokio::time::timeout(std::time::Duration::from_secs(120), all).await;
+                    let ready = ended.unwrap_or_default().into_iter().flatten();
+                    messages.extend(ready.filter_map(|c| c.space).map(|s| {
+                        format!("{} was ready already and is still there: {}.", s.name, s.id)
+                    }));
                     let message = if messages.is_empty() {
                         "Cancelled.".to_string()
                     } else {
@@ -7502,6 +7536,48 @@ mod tests {
         assert!(out.contains("\"name\":\"studio\""), "{out}");
         assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "studio");
         assert_eq!(relay.machine(&id).unwrap().name, "studio");
+    }
+
+    #[test]
+    fn a_failed_look_up_is_not_a_sandbox_that_is_gone() {
+        assert!(still_exists(Ok(())).unwrap());
+        assert!(!still_exists::<()>(Err(CuaError::NotFound("studio".into()))).unwrap());
+        for e in [
+            CuaError::Timeout("docker did not answer".into()),
+            CuaError::Internal("the cua daemon went away".into()),
+            CuaError::PermissionDenied("the state folder".into()),
+        ] {
+            assert!(still_exists::<()>(Err(e)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_cancels_every_create_even_when_one_cancel_fails() {
+        let asked = std::sync::Mutex::new(vec![]);
+        let said = cancel_creates(4, |n| {
+            asked.lock().unwrap().push(n);
+            async move {
+                let done = |state: &str, message: &str| cua_sdk::SpaceCancelOutcome {
+                    id: format!("local:{n}"),
+                    state: state.into(),
+                    message: message.into(),
+                };
+                match n {
+                    1 => Err(CuaError::Internal("no answer".into())),
+                    2 => Ok(done("cancelling", "Cancelling two.")),
+                    3 => Ok(done("not_creating", "Nothing to cancel.")),
+                    _ => Ok(done("cancelling", "Cancelling four.")),
+                }
+            }
+        })
+        .await;
+        assert_eq!(*asked.lock().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(
+            said[0].contains("Create 1 could not be cancelled"),
+            "{said:?}"
+        );
+        assert_eq!(said[1..], ["Cancelling two.", "Cancelling four."]);
     }
 }
 

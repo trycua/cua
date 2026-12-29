@@ -1,12 +1,12 @@
-//! `cua skills record` when the recording or the answers it needs do not
-//! arrive as they should.
+//! `cua skills record` and `cua cloud --token-stdin` when the recording, the
+//! answers or the token they need do not arrive as they should.
 #![cfg(unix)]
 
 mod common;
 use common::Home;
 use futures_util::SinkExt;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 type Viewer =
@@ -80,7 +80,7 @@ async fn finish(mut child: tokio::process::Child) -> (bool, String) {
         (ok, String::from_utf8_lossy(&text).into())
     })
     .await
-    .expect("cua skills record ends")
+    .expect("the command ends")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -125,4 +125,20 @@ async fn a_description_of_several_lines_stays_one_front_matter_value() {
         listed[0]["description"], "Click OK --- in the dialog",
         "{listed}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stdin_token_that_cannot_be_read_ends_the_command() {
+    let h = Home::new();
+    for (stdin, error) in [
+        (&b"\n"[..], "no API token on stdin"),
+        (&b"\xff\n"[..], "valid UTF-8"),
+    ] {
+        let mut child = h.spawn(&["cloud", "test", "hetzner", "--token-stdin"]);
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(stdin).await.unwrap();
+        drop(pipe);
+        let (ok, stderr) = finish(child).await;
+        assert!(!ok && stderr.contains(error), "{stderr}");
+    }
 }

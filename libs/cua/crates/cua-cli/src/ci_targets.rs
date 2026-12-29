@@ -635,6 +635,16 @@ fn forget_managed_host(_name: &str) -> Result<(), CuaError> {
     Ok(())
 }
 
+/// The account's monthly budget once a target of `kind` is gone and `rest`
+/// stays. Only clouds carry a part of it: removing another computer leaves
+/// `now`, which the user may have set themselves.
+fn budget_without(kind: Kind, rest: &[TargetState], now: Option<u64>) -> Option<u64> {
+    if !kind.is_cloud() {
+        return now;
+    }
+    Some(account_budget_micros(rest)).filter(|m| *m > 0)
+}
+
 /// Removes a target: asks its capacity manager to tear down through the
 /// ledger (only recorded, tagged resources), then forgets it.
 pub async fn remove(
@@ -764,9 +774,11 @@ pub async fn remove(
                 .filter(|x| x.name != name)
                 .collect();
             let (mut s, etag) = api.settings().await.map_err(err)?;
-            let m = account_budget_micros(&rest);
-            s.budget.monthly_micros = (m > 0).then_some(m);
-            api.put_settings(&s, etag.as_deref()).await.map_err(err)?;
+            let now = s.budget.monthly_micros;
+            s.budget.monthly_micros = budget_without(kind, &rest, now);
+            if s.budget.monthly_micros != now {
+                api.put_settings(&s, etag.as_deref()).await.map_err(err)?;
+            }
         }
         if let Some(service) = kind.token_service() {
             let _ = secret_store(paths).delete(service, &name);
@@ -1010,5 +1022,16 @@ mod tests {
         async fn tarball(&self, _p: &str) -> cua_ci::Result<cua_ci::cache::Tarball> {
             Err(cua_ci::Error::Config("none".into()))
         }
+    }
+
+    #[test]
+    fn removing_a_computer_that_is_no_cloud_keeps_the_budget() {
+        assert_eq!(
+            budget_without(Kind::Host, &[], Some(50_000_000)),
+            Some(50_000_000)
+        );
+        assert_eq!(budget_without(Kind::Host, &[], None), None);
+        // The last cloud takes its part along.
+        assert_eq!(budget_without(Kind::Aws, &[], Some(50_000_000)), None);
     }
 }

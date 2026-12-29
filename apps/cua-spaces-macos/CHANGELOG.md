@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.40](https://github.com/trycua/cua/compare/cua-spaces-v0.46.39...cua-spaces-v0.46.40) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-sdk,cua-sandbox-core,cua-host:** redact secrets in Debug, close checkpoint races, and bound the permission check ([#11280](https://github.com/trycua/cua/issues/11280)) ([c4e2f99](https://github.com/trycua/cua/commit/c4e2f996d231abd911e2a92dcd5612eb11f34f47))
+
 ## [0.46.39](https://github.com/trycua/cua/compare/cua-spaces-v0.46.38...cua-spaces-v0.46.39) (2026-12-29)
 
 

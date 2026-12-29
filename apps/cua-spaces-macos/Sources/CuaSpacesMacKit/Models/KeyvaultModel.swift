@@ -24,6 +24,20 @@ public struct PendingDelete: Identifiable, Equatable {
     public var id: String { ids.joined(separator: ",") }
 }
 
+/// One action's own answer: `error` says why it failed. The model's `error`
+/// is only the latest failure to show, which another action running beside
+/// this one clears or replaces.
+public struct KvResult {
+    public var outcome: KvOutcome?
+    public var error: String?
+}
+
+/// A credential's own answer: the recovery key of a setup, to show once.
+public struct CredentialResult {
+    public var recoveryKey: String?
+    public var error: String?
+}
+
 /// The Keyvault browser: the broker's overview (through the core's
 /// `KeyvaultClient`) and the core's views of it. The app never reads secret
 /// values (the broker has none to give), never runs its own Touch ID prompt
@@ -80,7 +94,9 @@ public final class KeyvaultModel {
         return v
     }
     public var approval: KvApprovalState?
-    public private(set) var busy = false
+    /// Actions waiting for the broker.
+    private var running = 0
+    public var busy: Bool { running > 0 }
     public var error: String?
     public var recoveryKey: String?
     /// The setup and unlock form's secure fields. Held only while the user
@@ -191,7 +207,8 @@ public final class KeyvaultModel {
     }
 
     /// Shows the items' names (Touch ID, asked by the daemon).
-    public func showItems() async { await run(.browse) }
+    @discardableResult
+    public func showItems() async -> KvResult { await run(.browse) }
 
     // MARK: - Locks (one prompt and one Touch ID for a batch)
 
@@ -222,9 +239,10 @@ public final class KeyvaultModel {
     }
 
     /// Locks items (narrowing: no prompt, no Touch ID).
-    public func lock(ids: [String]) async {
-        guard !ids.isEmpty else { return }
-        await run(kvLockCommand(ids: ids))
+    @discardableResult
+    public func lock(ids: [String]) async -> KvResult {
+        guard !ids.isEmpty else { return KvResult() }
+        return await run(kvLockCommand(ids: ids))
     }
 
     /// The batch bar's and a row's delete: confirm first.
@@ -235,16 +253,18 @@ public final class KeyvaultModel {
     }
 
     /// Deletes the items and wipes their live copies in Spaces.
-    public func confirmDelete() async {
-        guard let pending = deleteConfirm else { return }
+    @discardableResult
+    public func confirmDelete() async -> KvResult {
+        guard let pending = deleteConfirm else { return KvResult() }
         deleteConfirm = nil
-        await run(kvDeleteCommand(ids: pending.ids))
+        return await run(kvDeleteCommand(ids: pending.ids))
     }
 
     /// "Never ask again" is on (Settings turns it back off).
     public var unlockPromptShows: Bool? { overview.status?.skipUnlockPrompt.map { !$0 } }
 
-    public func setSkipUnlockPrompt(_ on: Bool) async { await run(.setSkipUnlockPrompt(on: on)) }
+    @discardableResult
+    public func setSkipUnlockPrompt(_ on: Bool) async -> KvResult { await run(.setSkipUnlockPrompt(on: on)) }
 
     // MARK: - App icons
 
@@ -330,9 +350,10 @@ public final class KeyvaultModel {
         await run(command)
     }
 
-    public func deny(_ requestId: String) async {
+    @discardableResult
+    public func deny(_ requestId: String) async -> KvResult {
         approval = nil
-        await run(kvApprovalDenyCommand(state: kvApprovalOpen(requestId: requestId)))
+        return await run(kvApprovalDenyCommand(state: kvApprovalOpen(requestId: requestId)))
     }
 
     // MARK: - Setup and unlock (Touch ID or a passphrase, as the daemon allows)
@@ -350,29 +371,40 @@ public final class KeyvaultModel {
     }
 
     /// Sets up or unlocks the vault the way the form offers.
-    public func submitCredential() async {
-        guard let client, let form = page.form, canSubmitCredential else { return }
+    @discardableResult
+    public func submitCredential() async -> CredentialResult {
+        guard let client, let form = page.form else { return CredentialResult() }
+        guard !busy else {
+            passphrase = ""
+            passphraseConfirm = ""
+            return CredentialResult(error: "Another Keyvault change is still running. Try again when it finishes.")
+        }
+        guard canSubmitCredential else { return CredentialResult(error: passphraseCheck?.hint ?? "Check the passphrase.") }
         let secret = passphrase
         passphrase = ""
         passphraseConfirm = ""
-        busy = true
+        running += 1
         error = nil
+        var result = CredentialResult()
         do {
             switch (form.mode, form.method) {
             case (.setup, .touchId):
-                if case .recoveryKey(let key) = try await client.execute(command: .setup) { recoveryKey = key }
+                if case .recoveryKey(let key) = try await client.execute(command: .setup) { result.recoveryKey = key }
             case (.setup, .passphrase):
-                recoveryKey = try await client.setupWithPassphrase(passphrase: secret)
+                result.recoveryKey = try await client.setupWithPassphrase(passphrase: secret)
             case (.unlock, .touchId):
                 _ = try await client.execute(command: .unlock)
             case (.unlock, .passphrase):
                 try await client.unlockWithPassphrase(passphrase: secret)
             }
+            if let key = result.recoveryKey { recoveryKey = key }
         } catch {
-            self.error = Self.words(error)
+            result.error = Self.words(error)
+            self.error = result.error
         }
-        busy = false
+        running -= 1
         await refresh()
+        return result
     }
 
     /// The broker's sentence, without the SDK error kind in front
@@ -386,30 +418,33 @@ public final class KeyvaultModel {
 
     // MARK: - Actions (each one broker request)
 
-    public func setDisabled(_ disabled: Bool) async { await run(.setDisabled(disabled: disabled)) }
+    @discardableResult
+    public func setDisabled(_ disabled: Bool) async -> KvResult { await run(.setDisabled(disabled: disabled)) }
 
     /// Auto-wipe of access given to Spaces (off by default; turning it off
     /// makes the daemon ask for Touch ID).
     public var autoWipe: Bool? { overview.status?.autoWipe }
 
-    public func setAutoWipe(_ on: Bool) async { await run(.setAutoWipe(on: on)) }
-
-    /// Sends one command, then re-reads the broker. Returns what the broker
-    /// answered (nil when it failed: `error` says why, or with no client).
     @discardableResult
-    public func run(_ command: KvCommand) async -> KvOutcome? {
-        guard let client else { return nil }
-        busy = true
+    public func setAutoWipe(_ on: Bool) async -> KvResult { await run(.setAutoWipe(on: on)) }
+
+    /// Sends one command, then re-reads the broker. Returns this
+    /// command's own answer (`outcome` is nil when it failed, or with no client).
+    @discardableResult
+    public func run(_ command: KvCommand) async -> KvResult {
+        guard let client else { return KvResult() }
+        running += 1
         error = nil
-        var result: KvOutcome?
+        var result = KvResult()
         do {
             let outcome = try await client.execute(command: command)
             if case .recoveryKey(let key) = outcome { recoveryKey = key }
-            result = outcome
+            result.outcome = outcome
         } catch {
-            self.error = Self.words(error)
+            result.error = Self.words(error)
+            self.error = result.error
         }
-        busy = false
+        running -= 1
         await refresh()
         return result
     }

@@ -67,6 +67,7 @@ export class HostModel {
   private askedLocalNetwork = false;
   private accountCheckedAt: number | null = null;
   private reconciling = false;
+  private reconcileAgain = false;
 
   static readonly signInProgress = "Sign in to Cua in your browser to continue. Setup finishes on its own after that.";
 
@@ -342,45 +343,58 @@ export class HostModel {
    * from the app's refresh.
    */
   async reconcileAccount(olderThanMs = 0): Promise<void> {
-    if (!this.host || !this.accountToken || this.reconciling) return;
+    if (!this.host || !this.accountToken) return;
+    if (this.reconciling) {
+      // A sign-in or sign-out during a running check: that one may have read
+      // the account from before it, so it runs once more.
+      if (olderThanMs === 0) this.reconcileAgain = true;
+      return;
+    }
     if (olderThanMs > 0 && this.accountCheckedAt !== null && Date.now() - this.accountCheckedAt < olderThanMs) return;
     this.reconciling = true;
     try {
-      let signedIn: AppHostAccount | null;
-      try {
-        signedIn = (await this.readToken(false)) === null ? null : (this.currentAccount?.() ?? { display: this.identity ?? undefined });
-      } catch {
-        return;
-      }
-      this.accountCheckedAt = Date.now();
-      this.account = signedIn;
-      if (!this.state) await this.refresh();
-      else this.state = { ...this.state, account: signedIn ?? undefined };
-      if (!this.state) return;
-      try {
-        switch (this.native.appHostAccountStep(this.state, signedIn ?? undefined)) {
-          case this.native.AppHostAccountStep.Pause:
-            this.apply(await this.host.pauseSignedOut());
-            this.actionFailure = null;
-            break;
-          case this.native.AppHostAccountStep.Resume:
-            if (signedIn) this.apply(await this.host.resumeSignedIn(this.native.appHostAccountKey(signedIn)));
-            this.actionFailure = null;
-            break;
-          default:
-            break;
-        }
-      } catch (error) {
-        this.error = words(error);
-        this.actionFailure = presentHostFailure(words(error), this.platform);
-        this.failedAction = this.native.AppHostActionId.ResumeSharing;
-        // What the failure left behind: a switch of account pauses the old
-        // registration first, so Retry goes through the sign-in check again,
-        // never straight to starting the old one.
-        await this.refresh();
-      }
+      do {
+        this.reconcileAgain = false;
+        await this.followAccount(this.host);
+      } while (this.reconcileAgain);
     } finally {
       this.reconciling = false;
+    }
+  }
+
+  private async followAccount(host: HostLike): Promise<void> {
+    let signedIn: AppHostAccount | null;
+    try {
+      signedIn = (await this.readToken(false)) === null ? null : (this.currentAccount?.() ?? { display: this.identity ?? undefined });
+    } catch {
+      return;
+    }
+    this.accountCheckedAt = Date.now();
+    this.account = signedIn;
+    if (!this.state) await this.refresh();
+    else this.state = { ...this.state, account: signedIn ?? undefined };
+    if (!this.state) return;
+    try {
+      switch (this.native.appHostAccountStep(this.state, signedIn ?? undefined)) {
+        case this.native.AppHostAccountStep.Pause:
+          this.apply(await host.pauseSignedOut());
+          this.actionFailure = null;
+          break;
+        case this.native.AppHostAccountStep.Resume:
+          if (signedIn) this.apply(await host.resumeSignedIn(this.native.appHostAccountKey(signedIn)));
+          this.actionFailure = null;
+          break;
+        default:
+          break;
+      }
+    } catch (error) {
+      this.error = words(error);
+      this.actionFailure = presentHostFailure(words(error), this.platform);
+      this.failedAction = this.native.AppHostActionId.ResumeSharing;
+      // What the failure left behind: a switch of account pauses the old
+      // registration first, so Retry goes through the sign-in check again,
+      // never straight to starting the old one.
+      await this.refresh();
     }
   }
 }

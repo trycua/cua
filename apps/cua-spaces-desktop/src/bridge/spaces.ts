@@ -11,7 +11,8 @@ import { AppModel } from "../model/app-model";
 import { RUNTIME_FIX_ACTIONS, type RuntimeFix, type RuntimeFixAction } from "../model/windows-runtime";
 import { createExtras, createExtrasOf, createNetworks, kindOf, osOf, runtimeOf } from "../model/backend";
 import { isCancelled } from "../model/errors";
-import { cuaHomeOf, homeGrantsOf, writeHomeGrants } from "../model/home-grants";
+import { cuaHome } from "../model/daemon";
+import { homeGrantsOf, writeHomeGrants } from "../model/home-grants";
 import { bool, string } from "./args";
 import type { BridgeContext } from "./context";
 import { Failure, type BridgeArgs, type Handlers } from "./host";
@@ -246,7 +247,7 @@ export function spacesMethods(ctx: BridgeContext): Handlers {
       const [clipboard, volume] = [word("clipboard"), word("volume")];
       // An agent home's grants (CUA-2630): the file this machine's daemon reads.
       const home = homeGrantsOf(args.home);
-      if (home) await writeHomeGrants(cuaHomeOf(ctx.env), string(args, "spaceId"), home);
+      if (home) await writeHomeGrants(cuaHome(ctx.env), string(args, "spaceId"), home);
       if (home && clipboard === null && volume === null) return {};
       if (!b.setAccess) throw Failure.unsupported("these settings");
       await b.setAccess(string(args, "spaceId"), clipboard, volume);

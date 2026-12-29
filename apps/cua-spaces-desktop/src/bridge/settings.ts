@@ -255,16 +255,18 @@ export function settingsMethods(ctx: BridgeContext): Handlers {
         if (login.error) throw Failure.failed(login.error);
         return;
       }
-      case "keyvault-auto-wipe":
+      case "keyvault-auto-wipe": {
         // Off asks for presence in the daemon.
-        await model.keyvault.setAutoWipe(option === "on");
-        if (model.keyvault.error) throw Failure.failed(model.keyvault.error);
+        const { error } = await model.keyvault.setAutoWipe(option === "on");
+        if (error) throw Failure.failed(error);
         return;
-      case "keyvault-unlock-prompt":
+      }
+      case "keyvault-unlock-prompt": {
         // On shows the prompt; off is the stored "Never ask again".
-        await model.keyvault.setSkipUnlockPrompt(option !== "on");
-        if (model.keyvault.error) throw Failure.failed(model.keyvault.error);
+        const { error } = await model.keyvault.setSkipUnlockPrompt(option !== "on");
+        if (error) throw Failure.failed(error);
         return;
+      }
       case "keyvault-site-icons":
         save({ keyvaultSiteIcons: option === "on" });
         return;

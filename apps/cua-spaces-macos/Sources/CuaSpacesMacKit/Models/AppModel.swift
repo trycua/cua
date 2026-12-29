@@ -2368,8 +2368,7 @@ public final class AppModel {
         case "launch-at-login":
             setLaunchAtLogin(option == "on")
         case "keyvault-auto-wipe":
-            await keyvault.setAutoWipe(option == "on")
-            if let error = keyvault.error { show(error: error) }
+            if let error = await keyvault.setAutoWipe(option == "on").error { show(error: error) }
         case "keyvault-site-icons":
             settings.keyvaultSiteIcons = option == "on"
             saveSettings()
@@ -2378,8 +2377,7 @@ public final class AppModel {
         case "keyvault-unlock-prompt":
             // On shows the prompt (Never ask again off); off is the stored
             // "Never ask again".
-            await keyvault.setSkipUnlockPrompt(option != "on")
-            if let error = keyvault.error { show(error: error) }
+            if let error = await keyvault.setSkipUnlockPrompt(option != "on").error { show(error: error) }
         case "tips", "reset-tips", "close-window", "close-notice":
             // General's Show tips, Reset tips and "When I close the window": the core's rule (`settings::choose`).
             settings = appSettingsChoose(settings: settings, row: row, option: option)

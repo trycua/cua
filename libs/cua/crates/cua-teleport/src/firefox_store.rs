@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use cua_teleport_bundle::cookies::{CookieExtra, CookieItem};
 use cua_teleport_bundle::firefox_nss::{self, LoginKey};
-use cua_teleport_bundle::local_storage::LocalStorageItem;
+use cua_teleport_bundle::local_storage::{self, LocalStorageItem};
 use cua_teleport_bundle::logins::{LoginItem, signon_realm};
 
 use crate::TeleportError;
@@ -236,9 +236,10 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
                 host_key: r.get(2)?,
                 name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 value: r
-                    .get::<_, Option<String>>(1)?
+                    .get_ref(1)?
+                    .as_bytes_or_null()?
                     .unwrap_or_default()
-                    .into_bytes(),
+                    .to_vec(),
                 path: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 // 0 is a session cookie.
                 expires_utc: if expiry > 0 {
@@ -250,7 +251,12 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
                 },
                 is_secure: r.get::<_, i64>(7)? != 0,
                 is_httponly: r.get::<_, i64>(8)? != 0,
-                samesite: r.get::<_, i64>(9)?,
+                // Firefox and Chrome number none, lax and strict alike;
+                // Firefox's "not given" (256) is Chrome's -1.
+                samesite: match r.get::<_, i64>(9)? {
+                    known @ 0..=2 => known,
+                    _ => -1,
+                },
                 extra: CookieExtra {
                     creation_utc: micros(created),
                     last_access_utc: micros(last),
@@ -283,7 +289,13 @@ pub fn origin_of_dir(dir_name: &str) -> String {
 /// per origin group, so a real value is far below it.
 const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
 
-fn decode_value(conversion: i64, compression: i64, blob: &[u8]) -> Result<String, TeleportError> {
+/// A stored value as text, and its exact form when text cannot hold it
+/// ([`local_storage::text_of_utf16le`]).
+fn decode_value(
+    conversion: i64,
+    compression: i64,
+    blob: &[u8],
+) -> Result<(String, Option<String>), TeleportError> {
     let bytes = if compression == 1 {
         // The length is the block's own claim (up to 4 GiB) and is allocated
         // before anything is decoded.
@@ -301,13 +313,9 @@ fn decode_value(conversion: i64, compression: i64, blob: &[u8]) -> Result<String
         blob.to_vec()
     };
     if conversion == 1 {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), None))
     } else {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        Ok(String::from_utf16_lossy(&units))
+        Ok(local_storage::text_of_utf16le(&bytes))
     }
 }
 
@@ -352,12 +360,13 @@ pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, Telep
             .map_err(perr)?;
         for row in rows {
             let (key, conv, comp, blob) = row.map_err(perr)?;
+            let (value, value_raw) = decode_value(conv, comp, &blob)?;
             out.push(LocalStorageItem {
                 origin: origin.clone(),
                 key,
-                value: decode_value(conv, comp, &blob)?,
+                value,
                 key_raw: None,
-                value_raw: None,
+                value_raw,
             });
         }
     }
@@ -675,6 +684,75 @@ mod tests {
         );
         assert!(gh.is_secure && gh.is_httponly && gh.samesite == 1);
         assert_eq!(partition_of("^userContextId=1"), None);
+    }
+
+    /// Firefox writes 256 for a cookie that named no `SameSite`. Passed on, a
+    /// Firefox destination would take it for the nearest value it knows:
+    /// strict, which signs the user out of every cross-site login.
+    #[test]
+    fn a_cookie_without_same_site_stays_without_one() {
+        let p = tempfile::tempdir().unwrap();
+        let names = ["none", "lax", "strict", "unset"];
+        let rows = names.map(|n| ("a.test", n, "v", "/", 0, ""));
+        write_cookies(p.path(), &rows);
+        let conn = rusqlite::Connection::open(p.path().join("cookies.sqlite")).unwrap();
+        for (name, stored) in names.iter().zip([0, 1, 2, 256]) {
+            conn.execute(
+                "UPDATE moz_cookies SET sameSite = ?1 WHERE name = ?2",
+                rusqlite::params![stored, name],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let got: Vec<_> = read_cookies(p.path())
+            .unwrap()
+            .iter()
+            .map(|c| (c.name.clone(), c.samesite))
+            .collect();
+        for want in [("none", 0), ("lax", 1), ("strict", 2), ("unset", -1)] {
+            assert!(got.contains(&(want.0.to_string(), want.1)), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_value_that_is_not_utf8_travels_byte_for_byte() {
+        let p = tempfile::tempdir().unwrap();
+        write_cookies(p.path(), &[("a.test", "sid", "v", "/", 0, "")]);
+        rusqlite::Connection::open(p.path().join("cookies.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE moz_cookies SET value = CAST(X'636166e9' AS TEXT)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(read_cookies(p.path()).unwrap()[0].value, b"caf\xe9");
+    }
+
+    /// Firefox keeps a value as UTF-16 when it is not valid text, as the ones
+    /// sites pack binary data into are.
+    #[test]
+    fn a_value_with_a_lone_surrogate_keeps_its_exact_characters() {
+        let p = tempfile::tempdir().unwrap();
+        let rows = [("packed", "", false), ("plain", "", false)];
+        write_local_storage(p.path(), "https+++a.test", "https://a.test", &rows);
+        let db = p
+            .path()
+            .join("storage/default/https+++a.test/ls/data.sqlite");
+        let conn = rusqlite::Connection::open(db).unwrap();
+        for (key, value) in [("packed", &[0x41u8, 0, 0, 0xd8][..]), ("plain", &[0x41, 0])] {
+            conn.execute(
+                "UPDATE data SET conversion_type = 0, value = ?1 WHERE key = ?2",
+                rusqlite::params![value, key],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let mut got = read_local_storage(p.path()).unwrap();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(got[0].value, "A\u{fffd}");
+        // The format byte 0 (UTF-16LE), then the characters.
+        assert_eq!(got[0].value_raw.as_deref(), Some("AEEAANg="));
+        assert_eq!((got[1].value.as_str(), &got[1].value_raw), ("A", &None));
     }
 
     #[test]

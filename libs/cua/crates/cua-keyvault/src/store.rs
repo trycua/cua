@@ -285,6 +285,11 @@ fn blob_aad(vault_id: &str, hash: &str) -> Vec<u8> {
     format!("cua-keyvault/v2/blob|{vault_id}|{hash}").into_bytes()
 }
 
+/// Whether `name` is a [`write_private`] temporary file.
+fn is_temporary(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp")
+}
+
 fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -804,10 +809,10 @@ impl Vault {
             .collect();
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let Some(hash) = name.strip_suffix(".sealed") else {
-                continue;
-            };
-            if !live.contains(hash) {
+            let unused = name
+                .strip_suffix(".sealed")
+                .is_some_and(|hash| !live.contains(hash));
+            if unused || is_temporary(&name) {
                 let _ = shred(&e.path());
             }
         }
@@ -1105,22 +1110,31 @@ impl Vault {
 
     /// Shreds every item record, and deletes every blob, the index does not
     /// name: a delete that stopped once its index was written, or an upsert
-    /// that stopped before. Nothing else would remove them, since a second
-    /// delete no longer finds the item. Call it only once the index is
+    /// that stopped before. Also what a write that stopped before its rename
+    /// left: a whole sealed file under a temporary name. Nothing else would
+    /// remove them, since a second delete no longer finds the item. The vault
+    /// has one writer, so no write is under way. Call it only once the index is
     /// durable. What cannot be removed does not keep the vault shut; the next
     /// call tries again.
     fn shred_unindexed_records(&self) {
         let sweep = || -> Result<()> {
             let meta = self.meta()?;
+            for entry in std::fs::read_dir(&self.dir)? {
+                let entry = entry?;
+                if is_temporary(&entry.file_name().to_string_lossy())
+                    && let Err(e) = shred(&entry.path())
+                {
+                    tracing::warn!(error = %e, "an unfinished Keyvault write is still there");
+                }
+            }
             for entry in std::fs::read_dir(self.dir.join("items"))? {
                 let entry = entry?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                let Some(id) = name.strip_suffix(".sealed") else {
-                    continue;
-                };
-                if valid_id(id)
-                    && !meta.items.contains_key(id)
+                let deleted = name
+                    .strip_suffix(".sealed")
+                    .is_some_and(|id| valid_id(id) && !meta.items.contains_key(id));
+                if (deleted || is_temporary(&name))
                     && let Err(e) = shred(&entry.path())
                 {
                     tracing::warn!(error = %e, "a deleted Keyvault item's record is still there");
@@ -2945,6 +2959,44 @@ mod tests {
         }
         assert_eq!(blobs(), 0, "a deleted file's bytes outlived it");
         assert_eq!(v.read_payload(&ids[2]).unwrap(), sample_payload("b"));
+    }
+
+    /// A crash between writing a sealed file and renaming it into place leaves
+    /// the whole file, with its wrapped key, under a temporary name.
+    #[test]
+    fn unlock_and_delete_shred_what_an_interrupted_write_left() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let id = v.put_item(sample_meta(), &sample_payload("a")).unwrap();
+        v.put_blob(b"kept only while an item names it").unwrap();
+        let root = d.path().join("kv");
+        let sealed = std::fs::read(v.item_path(&id).unwrap()).unwrap();
+        let left = [
+            root.join(format!("items/.{id}.sealed.{}.tmp", "ab".repeat(16))),
+            root.join(format!("blobs/.{}.sealed.x.tmp", "0".repeat(64))),
+            root.join(".meta.sealed.x.tmp"),
+            root.join(".vault.json.x.tmp"),
+        ];
+        let leave = || {
+            for path in &left {
+                std::fs::write(path, &sealed).unwrap();
+            }
+        };
+        let gone = |when: &str| {
+            for path in &left {
+                assert!(!path.exists(), "{} outlived {when}", path.display());
+            }
+        };
+        leave();
+        v.lock();
+        v.unlock(&pp()).unwrap();
+        gone("an unlock");
+        assert_eq!(v.read_payload(&id).unwrap(), sample_payload("a"));
+
+        leave();
+        v.delete_item(&id).unwrap();
+        gone("a delete");
+        assert!(v.verify_audit().unwrap().ok());
     }
 
     #[test]

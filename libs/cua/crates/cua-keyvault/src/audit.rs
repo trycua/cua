@@ -200,10 +200,11 @@ impl AuditLog {
         let v = verify_file(&path, None, None)?;
         // Opening never refuses a damaged log: appends keep chaining from the
         // last readable line and verification keeps reporting the damage.
-        // lines() accepts a complete last record without a trailing newline.
-        // Keep the next append from joining two JSON objects on that line.
-        let needs_separator = if v.ok() && v.entries != 0 {
-            let mut file = open_log(&path, OpenOptions::new().read(true))?;
+        // The last line may lack its newline: a complete record, or part of
+        // one that a crash cut short. The next append must not join it, or
+        // that event is lost with it.
+        let mut file = open_log(&path, OpenOptions::new().read(true))?;
+        let needs_separator = if file.metadata()?.len() != 0 {
             file.seek(SeekFrom::End(-1))?;
             let mut byte = [0u8];
             file.read_exact(&mut byte)?;
@@ -303,7 +304,12 @@ impl AuditLog {
             if i >= MAX_LINES {
                 break;
             }
-            let Ok(line) = line else { break };
+            let line = match line {
+                Ok(line) => line,
+                // Not text: damage on this line only.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(e) => return Err(e.into()),
+            };
             if let Ok(e) = serde_json::from_str::<AuditEntry>(&line) {
                 if out.len() == limit {
                     out.pop_front();
@@ -390,6 +396,8 @@ impl AuditLog {
             tracing::warn!(error = %e, "keyvault audit repair deferred");
             return Ok(false);
         }
+        // The line now ends with its newline.
+        self.needs_separator = false;
         self.head = next.head();
         Ok(true)
     }
@@ -814,6 +822,53 @@ mod tests {
         let v = log.verify(Some(&key), Some(log.head())).unwrap();
         assert_eq!(v.tamper.unwrap().line, 2);
         assert_eq!(log.tail(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_line_that_is_not_text_does_not_hide_later_entries() {
+        let key = SecretKey::generate().unwrap();
+        let (_d, log) = log_with(3, &key);
+        let mut bytes = std::fs::read(log.path()).unwrap();
+        let second = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        bytes.splice(second..second, *b"\xff\n");
+        std::fs::write(log.path(), bytes).unwrap();
+        let v = log.verify(Some(&key), Some(log.head())).unwrap();
+        assert_eq!(v.tamper.unwrap().line, 2);
+        assert_eq!(log.tail(10).unwrap().len(), 3);
+    }
+
+    /// A crash in the middle of an append leaves part of a line. The next
+    /// event gets a line of its own instead of being lost on that one.
+    #[test]
+    fn an_event_after_a_cut_off_line_is_still_readable() {
+        let key = SecretKey::generate().unwrap();
+        let (_d, log) = log_with(2, &key);
+        let path = log.path().to_path_buf();
+        drop(log);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(br#"{"seq":3,"ts_ms":17"#);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut log = AuditLog::open(&path).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "opening writes nothing"
+        );
+        log.append(ev("after"), Some(&key)).unwrap();
+        log.append(ev("later"), Some(&key)).unwrap();
+        let kinds: Vec<_> = log
+            .tail(10)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.kind)
+            .collect();
+        assert_eq!(kinds, ["e0", "e1", "after", "later"]);
+        // The damage is still reported.
+        assert_eq!(
+            log.verify(Some(&key), None).unwrap().tamper.unwrap().line,
+            3
+        );
     }
 
     #[cfg(unix)]

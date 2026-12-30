@@ -1121,13 +1121,10 @@ impl CloudApi for ModalApi {
     }
 
     async fn host_types(&self, conn: &Connection) -> Result<Vec<HostType>> {
-        // Modal list prices (modal.com/pricing, 2026-10-21): $0.0000131 per
-        // physical core-second (1 physical core = 2 vCPU) and $0.00000222
-        // per GiB-second. Each "type" is one Space of that size.
+        // Each "type" is one Space of that size, at the sandbox prices.
         let regions = self.capabilities(conn).regions;
         let size = |vcpus: u32, gib: u64| {
-            let usd =
-                (f64::from(vcpus) / 2.0) * 0.0000131 * 3600.0 + gib as f64 * 0.00000222 * 3600.0;
+            let usd = usd_per_hour(vcpus, gib * 1024);
             HostType {
                 name: format!("{vcpus}x{gib}"),
                 arch: "amd64".into(),

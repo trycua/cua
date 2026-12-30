@@ -193,6 +193,19 @@ pub fn machine_type(provider: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The domain of `region`'s public EC2 host names. us-east-1 has its own.
+fn aws_domain(region: &str) -> String {
+    match region {
+        "us-east-1" => "compute-1.amazonaws.com".into(),
+        r => format!("{r}.compute.amazonaws.com"),
+    }
+}
+
+/// AWS's public host name of the address `ip` in `region`.
+pub fn aws_host(ip: &str, region: &str) -> String {
+    format!("ec2-{}.{}", ip.replace('.', "-"), aws_domain(region))
+}
+
 /// Plans the edge of `inp.owner` in `inp.region`.
 pub fn plan(inp: &EdgeInputs<'_>) -> EdgePlan {
     let (machine_type, arch) = machine_type(inp.provider);
@@ -228,7 +241,7 @@ pub fn plan(inp: &EdgeInputs<'_>) -> EdgePlan {
             why: "public TCP shares (one port each, closed in the edge unless shared)".into(),
         },
     ];
-    let user_data = user_data(&image, inp.token, EDGE_PORTS);
+    let user_data = user_data(&image, inp.token, EDGE_PORTS, inp.region);
     EdgePlan {
         provider: inp.provider.to_owned(),
         region: inp.region.to_owned(),
@@ -248,11 +261,22 @@ pub fn plan(inp: &EdgeInputs<'_>) -> EdgePlan {
 /// The edge's first-boot script: unattended upgrades, Docker, Caddy in
 /// front of cua-relay in edge mode, structured logs to the journal, and no
 /// way in but the tunnel (no SSH key, the SSH server disabled).
-pub fn user_data(image: &str, token: &str, ports: (u16, u16)) -> String {
+pub fn user_data(image: &str, token: &str, ports: (u16, u16), region: &str) -> String {
     let mut s = String::from("#!/bin/bash\nset -euo pipefail\n");
     s.push_str(
         "# Cua share edge. No SSH: the only way in is the tunnel on 443.\n\
          systemctl disable --now ssh.service ssh.socket 2>/dev/null || true\n\
+         # The edge's address attaches once this computer runs. Nothing can be\n\
+         # downloaded before it does, and the host name comes from it: the\n\
+         # metadata has no public-hostname in a VPC without DNS hostnames.\n\
+         IP=\n\
+         for _ in $(seq 1 120); do\n\
+         \x20 TOKEN_IMDS=$(curl -sf -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)\n\
+         \x20 IP=$(curl -sf -m 5 -H \"X-aws-ec2-metadata-token: $TOKEN_IMDS\" http://169.254.169.254/latest/meta-data/public-ipv4 || true)\n\
+         \x20 [ -z \"$IP\" ] || break\n\
+         \x20 sleep 5\n\
+         done\n\
+         [ -n \"$IP\" ] || { echo 'cua share edge: no public address' >&2; exit 1; }\n\
          export DEBIAN_FRONTEND=noninteractive\n\
          apt-get update -q\n\
          apt-get install -yq unattended-upgrades docker.io caddy\n\
@@ -260,13 +284,12 @@ pub fn user_data(image: &str, token: &str, ports: (u16, u16)) -> String {
          printf 'APT::Periodic::Update-Package-Lists \"1\";\\nAPT::Periodic::Unattended-Upgrade \"1\";\\n' > /etc/apt/apt.conf.d/20auto-upgrades\n\
          printf 'Unattended-Upgrade::Automatic-Reboot \"true\";\\nUnattended-Upgrade::Automatic-Reboot-Time \"04:00\";\\n' > /etc/apt/apt.conf.d/52cua-reboot\n\
          systemctl enable --now unattended-upgrades docker\n\
-         # The edge's own host name, for its own certificate.\n\
-         TOKEN_IMDS=$(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)\n\
-         HOST=$(curl -s -H \"X-aws-ec2-metadata-token: $TOKEN_IMDS\" http://169.254.169.254/latest/meta-data/public-hostname || hostname -f)\n\
          install -d -m 0700 /etc/cua\n",
     );
     s.push_str(&format!(
-        "printf '%s\\n' {token} > /etc/cua/edge-token\n\
+        "# The edge's own host name, for its own certificate.\n\
+         HOST=ec2-${{IP//./-}}.{domain}\n\
+         printf '%s\\n' {token} > /etc/cua/edge-token\n\
          chmod 0600 /etc/cua/edge-token\n\
          cat > /etc/caddy/Caddyfile <<CADDY\n\
          $HOST {{\n\
@@ -292,6 +315,7 @@ pub fn user_data(image: &str, token: &str, ports: (u16, u16)) -> String {
          \x20 -e RUST_LOG=info \\\n\
          \x20 -v /etc/cua/edge-token:/run/cua/edge-token:ro \\\n\
          \x20 {image}\n",
+        domain = sh_quote(&aws_domain(region)),
         token = sh_quote(token),
         image = sh_quote(image),
         first = ports.0,
@@ -374,8 +398,96 @@ mod tests {
     }
 
     #[test]
+    fn host_names_are_the_ones_aws_resolves() {
+        assert_eq!(
+            aws_host("198.51.100.10", "us-west-2"),
+            "ec2-198-51-100-10.us-west-2.compute.amazonaws.com"
+        );
+        assert_eq!(
+            aws_host("198.51.100.10", "us-east-1"),
+            "ec2-198-51-100-10.compute-1.amazonaws.com"
+        );
+    }
+
+    /// Runs the boot script with every command that changes the computer
+    /// replaced, on a machine whose VPC has no DNS hostnames (AWS's default
+    /// for a VPC that is not the default one): the metadata answers 404 for
+    /// `public-hostname`. The second one's address attaches late.
+    #[cfg(unix)]
+    #[test]
+    fn the_edge_serves_the_name_the_tunnel_dials() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (region, late, host) in [
+            (
+                "us-west-2",
+                false,
+                "ec2-198-51-100-10.us-west-2.compute.amazonaws.com",
+            ),
+            (
+                "us-east-1",
+                true,
+                "ec2-198-51-100-10.compute-1.amazonaws.com",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for d in ["bin", "etc/apt/apt.conf.d", "etc/caddy"] {
+                std::fs::create_dir_all(root.join(d)).unwrap();
+            }
+            let stub = |name: &str, body: &str| {
+                let p = root.join("bin").join(name);
+                std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            for name in ["systemctl", "docker", "sleep"] {
+                stub(name, "exit 0");
+            }
+            if !late {
+                std::fs::write(root.join("up"), "").unwrap();
+            }
+            let up = root.join("up").display().to_string();
+            stub(
+                "apt-get",
+                &format!("[ -e '{up}' ] || {{ echo no network >&2; exit 100; }}"),
+            );
+            // Without -f, curl prints the body of a 404 and succeeds.
+            stub(
+                "curl",
+                &format!(
+                    "missing() {{ case \"$*\" in -sf*) exit 22;; esac; echo '<h1>404</h1>'; exit 0; }}\n\
+                     case \"$*\" in\n\
+                     *api/token*) echo imds;;\n\
+                     *public-ipv4) [ -e '{up}' ] || {{ : > '{up}'; missing \"$@\"; }}; echo 198.51.100.10;;\n\
+                     *) missing \"$@\";;\n\
+                     esac"
+                ),
+            );
+            let inp = EdgeInputs { region, ..inputs() };
+            let script = plan(&inp)
+                .user_data
+                .replace("/etc/", &format!("{}/etc/", root.display()));
+            let out = std::process::Command::new("/bin/bash")
+                .args(["-c", &script])
+                .env_clear()
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", root.join("bin").display()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let caddy = std::fs::read_to_string(root.join("etc/caddy/Caddyfile")).unwrap();
+            assert_eq!(caddy.lines().next(), Some(format!("{host} {{").as_str()));
+        }
+    }
+
+    #[test]
     fn quoting_keeps_the_script_safe() {
-        let u = user_data("img'; rm -rf /", "t'x", (1, 2));
+        let u = user_data("img'; rm -rf /", "t'x", (1, 2), "us-west-2");
         assert!(u.contains(r"'img'\''; rm -rf /'"));
         assert!(u.contains(r"'t'\''x'"));
     }

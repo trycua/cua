@@ -336,11 +336,7 @@ impl ShareNetApi for Aws {
                 .send()
                 .await
                 .map_err(|e| err("attach the share edge's address", e))?;
-            made.host = format!(
-                "ec2-{}.{}.compute.amazonaws.com",
-                made.ip.replace('.', "-"),
-                conn.region
-            );
+            made.host = crate::share_edge::aws_host(&made.ip, &conn.region);
             Ok(())
         }
         .await;
@@ -521,11 +517,7 @@ impl ShareNetApi for Aws {
                 host: if ip.is_empty() {
                     String::new()
                 } else {
-                    format!(
-                        "ec2-{}.{}.compute.amazonaws.com",
-                        ip.replace('.', "-"),
-                        conn.region
-                    )
+                    crate::share_edge::aws_host(&ip, &conn.region)
                 },
                 ip,
                 ports: crate::share_edge::EDGE_PORTS,

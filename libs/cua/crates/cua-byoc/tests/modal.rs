@@ -514,3 +514,26 @@ async fn a_token_being_checked_is_not_used_by_other_calls() {
     assert_eq!(used.len(), 1);
     assert_eq!(used[0].1, "ak-other");
 }
+
+/// The machine types and the prices of the images are of the same sandboxes.
+#[tokio::test]
+async fn machine_types_cost_what_a_sandbox_of_their_size_costs() {
+    use cua_byoc::api::CloudApi as _;
+    let api = ModalApi::with(
+        Arc::new(FakeModal::default()),
+        Arc::new(FixedConfigSource(ImageConfig::default())),
+        None,
+    );
+    let conn = api.resolve(&target()).unwrap();
+    let types = api.host_types(&conn).await.unwrap();
+    assert!(!types.is_empty());
+    for t in types {
+        let want = cua_byoc::modal::usd_per_hour(t.vcpus, t.memory_mb);
+        assert!(
+            (t.usd_per_hour - want).abs() < 0.0001,
+            "{}: {} is not {want}",
+            t.name,
+            t.usd_per_hour
+        );
+    }
+}

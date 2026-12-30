@@ -15,10 +15,10 @@ if TYPE_CHECKING:
 
 
 def convert_screenshot(png_bytes: bytes, format: str, quality: int) -> bytes:
-    """Convert raw PNG bytes to the requested format.
+    """Encode a screenshot as JPEG or pass through the original PNG.
 
     Args:
-        png_bytes: Raw PNG image bytes.
+        png_bytes: PNG bytes. For JPEG output, QMP can also supply a P6 PPM frame.
         format: "png", "jpeg", or "jpg".
         quality: JPEG quality (1-95), ignored for PNG.
     """

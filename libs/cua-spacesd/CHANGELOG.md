@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.6...cua-spacesd-v0.28.7) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd-session:** end revoked control at once and keep video decodable ([#11498](https://github.com/trycua/cua/issues/11498)) ([478fe6b](https://github.com/trycua/cua/commit/478fe6bd117db61cb93f7c108315c2920345e67f))
+
 ## [0.28.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.5...cua-spacesd-v0.28.6) (2026-12-30)
 
 

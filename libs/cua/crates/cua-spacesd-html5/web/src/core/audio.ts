@@ -9,13 +9,16 @@
  * Loss handling: a sequence gap is loss (DTX does not advance the sequence).
  * WebCodecs exposes neither Opus in-band FEC nor packet-loss concealment, so a
  * lost packet is concealed with silence of its duration, which keeps the
- * playout clock aligned. Late/duplicate packets are dropped, never played.
+ * playout clock aligned. Audio the sender dropped (`discontinuity`) is not
+ * concealed: it was dropped to catch up, and silence would add the delay back.
+ * Late/duplicate packets are dropped, never played.
  *
  * Everything degrades to a no-op where WebCodecs/AudioWorklet are absent
  * (jsdom, older webviews): the video keeps streaming.
  */
 
 import {
+  audioTrackRestarted,
   classifyAudioSequence,
   JitterController,
   type AudioPacketHeader,
@@ -75,6 +78,7 @@ interface Track {
   node: AudioWorkletNode | null;
   jitter: JitterController;
   lastSequence: number | null;
+  lastPtsUs: number;
   stats: AudioTrackStats;
 }
 
@@ -121,6 +125,7 @@ export class AudioPlayer {
       node: null,
       jitter: new JitterController(Math.max(2.5, config.frame_ms || 20)),
       lastSequence: null,
+      lastPtsUs: 0,
       stats: {
         trackId: config.track_id,
         packets: 0,
@@ -187,12 +192,14 @@ export class AudioPlayer {
     const track = this.tracks.get(header.trackId);
     if (!track) return; // unknown track: drop (§12.2)
     if (header.configEpoch !== (track.config.config_epoch & 0xff)) return; // stale epoch
-    const verdict = classifyAudioSequence(track.lastSequence, header.sequence);
+    const restarted = audioTrackRestarted(header.discontinuity, header.ptsUs, track.lastPtsUs);
+    const verdict = classifyAudioSequence(restarted ? null : track.lastSequence, header.sequence);
     if (verdict.kind === "late") {
       track.stats.late += 1;
       return;
     }
     track.lastSequence = header.sequence;
+    track.lastPtsUs = header.ptsUs;
     track.stats.packets += 1;
     track.jitter.onPacket(header.ptsUs, performance.now());
     if (verdict.kind === "gap") {

@@ -196,6 +196,13 @@ export function classifyAudioSequence(last: number | null, next: number): AudioS
   return { kind: "gap", lost: d - 1 };
 }
 
+/** Whether the sender dropped audio, or restarted the track, after the last
+ * packet played (§12.2). The sequence may then continue anywhere, also behind
+ * the last one; the media time still advances, unlike a late packet's. */
+export function audioTrackRestarted(discontinuity: boolean, ptsUs: number, lastPtsUs: number): boolean {
+  return discontinuity && ptsUs > lastPtsUs;
+}
+
 /**
  * Interactive-input sequencer (§6): the first batch on a socket may start
  * anywhere and the server adopts it; later batches must be contiguous. On

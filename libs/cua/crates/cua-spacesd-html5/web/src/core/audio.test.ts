@@ -62,6 +62,35 @@ describe("AudioPlayer without WebAudio (jsdom)", () => {
     player.close();
   });
 
+  it.each([
+    ["continues after audio the server dropped", 21],
+    ["continues when the track restarts behind its last sequence", 3],
+  ])("%s, without adding silence", (_name, sequence) => {
+    const player = new AudioPlayer();
+    player.configure({
+      track_id: 3,
+      config_epoch: 1,
+      direction: "down",
+      codec: "pcm_s16le",
+      sample_rate_hz: 48_000,
+      channels: 1,
+      frame_ms: 20,
+    });
+    const send = (sequence: number, ptsUs: number, discontinuity = false) =>
+      player.packet(
+        { flags: 0, discontinuity, dtx: false, trackId: 3, sequence, ptsUs, frameSamples: 960, configEpoch: 1 },
+        new Uint8Array(960 * 2),
+      );
+    send(10, 200_000);
+    send(sequence, 420_000, true);
+    send(sequence + 1, 440_000);
+    expect(player.stats()[0]).toMatchObject({ packets: 3, decoded: 3, lost: 0, late: 0, concealed: 0 });
+    // A late packet stays late, whatever its flag says.
+    send(sequence, 420_000, true);
+    expect(player.stats()[0]).toMatchObject({ packets: 3, late: 1 });
+    player.close();
+  });
+
   it("ignores uplink configs (the downlink player only plays down tracks)", () => {
     const player = new AudioPlayer();
     player.configure({

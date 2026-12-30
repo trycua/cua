@@ -182,6 +182,8 @@ public struct ScreenBuffer: Sendable, Hashable {
     mutating func clearRow(_ row: Int, from: Int, through: Int, blank: ScreenCell) {
         let first = max(0, from), last = min(columns - 1, through)
         guard row >= 0, row < rows, first <= last else { return }
+        splitWide(row, first)
+        splitWide(row, last + 1)
         for column in first...last { cells[row * columns + column] = blank }
     }
 
@@ -190,9 +192,30 @@ public struct ScreenBuffer: Sendable, Hashable {
     /// holds no text, so a mark on it belongs to the first half.
     mutating func append(_ mark: Character, row: Int, column: Int) {
         guard row >= 0, row < rows, column >= 0, column < columns else { return }
-        var index = row * columns + column
-        if column > 0, cells[index].isWideContinuation { index -= 1 }
-        cells[index].append(mark)
+        cells[row * columns + characterColumn(row, column)].append(mark)
+    }
+
+    /// Where the character that covers a cell starts.
+    func characterColumn(_ row: Int, _ column: Int) -> Int {
+        column > 0 && self[row, column].isWideContinuation ? column - 1 : column
+    }
+
+    /// Whether the character that starts in a cell covers the next one too.
+    func isWide(_ row: Int, _ column: Int) -> Bool { self[row, column + 1].isWideContinuation }
+
+    /// Removes what a cell holds, leaving a blank with the same attributes.
+    mutating func take(_ row: Int, _ column: Int) -> ScreenCell {
+        let cell = self[row, column]
+        self[row, column] = ScreenCell(attributes: cell.attributes)
+        return cell
+    }
+
+    /// Blanks a wide character that lies across the left edge of `column`.
+    /// Changing only one of its halves would leave the other on screen.
+    mutating func splitWide(_ row: Int, _ column: Int) {
+        guard column > 0, self[row, column].isWideContinuation else { return }
+        _ = take(row, column - 1)
+        _ = take(row, column)
     }
 
     mutating func scrollUp(top: Int, bottom: Int, count: Int, blank: ScreenCell) {
@@ -208,6 +231,25 @@ public struct ScreenBuffer: Sendable, Hashable {
         let n = min(count, bottom - top + 1)
         cells.removeSubrange((bottom + 1 - n) * columns..<(bottom + 1) * columns)
         cells.insert(contentsOf: repeatElement(blank, count: n * columns), at: top * columns)
+    }
+
+    /// Moves the cells of `row` from `column` on `count` places right, blanking
+    /// the gap. Cells pushed past the edge are lost.
+    mutating func insertCells(row: Int, column: Int, count: Int, blank: ScreenCell) {
+        splitWide(row, column)
+        splitWide(row, columns - count)
+        let end = (row + 1) * columns
+        cells.replaceSubrange(row * columns + column..<end,
+                              with: repeatElement(blank, count: count) + cells[row * columns + column..<end - count])
+    }
+
+    /// Removes `count` cells of `row` at `column`, moving the rest left.
+    mutating func deleteCells(row: Int, column: Int, count: Int, blank: ScreenCell) {
+        splitWide(row, column)
+        splitWide(row, column + count)
+        let end = (row + 1) * columns
+        cells.replaceSubrange(row * columns + column..<end,
+                              with: cells[row * columns + column + count..<end] + repeatElement(blank, count: count))
     }
 
     mutating func fillAll(_ blank: ScreenCell) {

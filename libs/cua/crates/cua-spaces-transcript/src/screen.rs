@@ -118,13 +118,47 @@ impl ScreenBuffer {
     /// Adds a combining mark to a cell in place. Copying the cell instead
     /// makes a run of marks quadratic. The second half of a wide character
     /// holds no text, so a mark on it belongs to the first half.
-    pub(crate) fn append(&mut self, row: usize, column: usize, mark: &str) {
+    pub(crate) fn append(&mut self, row: usize, column: usize, mark: char) {
         if row < self.rows && column < self.columns {
-            let mut index = row * self.columns + column;
-            if column > 0 && self.cells[index].is_wide_continuation {
-                index -= 1;
-            }
-            self.cells[index].character.push_str(mark);
+            let index = row * self.columns + self.character_column(row, column);
+            self.cells[index].character.push(mark);
+        }
+    }
+
+    /// Where the character that covers a cell starts.
+    pub(crate) fn character_column(&self, row: usize, column: usize) -> usize {
+        column - usize::from(column > 0 && self.is_continuation(row, column))
+    }
+
+    /// Whether the character that starts in a cell covers the next one too.
+    pub(crate) fn is_wide(&self, row: usize, column: usize) -> bool {
+        self.is_continuation(row, column + 1)
+    }
+
+    fn is_continuation(&self, row: usize, column: usize) -> bool {
+        column < self.columns && self.cells[row * self.columns + column].is_wide_continuation
+    }
+
+    pub(crate) fn text_at(&self, row: usize, column: usize) -> &str {
+        &self.cells[row * self.columns + column].character
+    }
+
+    /// Removes what a cell holds, leaving a blank with the same attributes.
+    pub(crate) fn take(&mut self, row: usize, column: usize) -> ScreenCell {
+        let cell = &mut self.cells[row * self.columns + column];
+        let blank = ScreenCell {
+            attributes: cell.attributes,
+            ..ScreenCell::blank()
+        };
+        std::mem::replace(cell, blank)
+    }
+
+    /// Blanks a wide character that lies across the left edge of `column`.
+    /// Changing only one of its halves would leave the other on screen.
+    pub(crate) fn split_wide(&mut self, row: usize, column: usize) {
+        if column > 0 && self.is_continuation(row, column) {
+            self.take(row, column - 1);
+            self.take(row, column);
         }
     }
 
@@ -177,6 +211,8 @@ impl ScreenBuffer {
             return;
         }
         let through = (through as usize).min(self.columns - 1);
+        self.split_wide(row, from);
+        self.split_wide(row, through + 1);
         for column in from..=through {
             self.cells[row * self.columns + column] = blank.clone();
         }
@@ -218,6 +254,8 @@ impl ScreenBuffer {
     /// Moves the cells of `row` from `column` on `n` places right, blanking
     /// the gap. Cells pushed past the edge are lost.
     pub(crate) fn insert_cells(&mut self, row: usize, column: usize, n: usize, blank: &ScreenCell) {
+        self.split_wide(row, column);
+        self.split_wide(row, self.columns - n);
         let tail = &mut self.cells[row * self.columns + column..(row + 1) * self.columns];
         tail.rotate_right(n);
         tail[..n].fill(blank.clone());
@@ -225,6 +263,8 @@ impl ScreenBuffer {
 
     /// Removes `n` cells of `row` at `column`, moving the rest left.
     pub(crate) fn delete_cells(&mut self, row: usize, column: usize, n: usize, blank: &ScreenCell) {
+        self.split_wide(row, column);
+        self.split_wide(row, column + n);
         let tail = &mut self.cells[row * self.columns + column..(row + 1) * self.columns];
         tail.rotate_left(n);
         let kept = tail.len() - n;

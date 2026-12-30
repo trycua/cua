@@ -65,7 +65,7 @@ public struct CastRecording: Sendable {
         guard !lines.isEmpty else { throw TranscriptError.malformedCast("empty file") }
         let headerLine = lines.removeFirst()
 
-        guard let raw = try JSONSerialization.jsonObject(with: Data(headerLine)) as? [String: Any],
+        guard let raw = (try? JSONSerialization.jsonObject(with: Data(headerLine))) as? [String: Any],
               let version = raw["version"] as? Int,
               let width = raw["width"] as? Int,
               let height = raw["height"] as? Int

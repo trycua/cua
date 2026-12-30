@@ -11,6 +11,7 @@
 //! than quietly trusted.
 
 use crate::screen::{CellAttributes, ScreenBuffer, ScreenCell, TerminalColor};
+use crate::width::{cell_width, continues_emoji};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,7 +23,7 @@ enum State {
     OscEscape,
     Dcs,
     DcsEscape,
-    Charset,
+    EscapeIntermediate,
 }
 
 /// Largest value a control sequence parameter takes; anything bigger means
@@ -33,11 +34,14 @@ const MAX_PARAMETER: i64 = 65535;
 /// sequence, kept. A longer one is read to its end and dropped.
 const MAX_STRING: usize = 1 << 16;
 
-#[derive(Clone, Copy)]
+/// What DECSC saves. The default is what DECRC restores when nothing was saved.
+#[derive(Clone, Copy, Default)]
 struct SavedCursor {
     row: usize,
     column: usize,
     attributes: CellAttributes,
+    pending_wrap: bool,
+    origin_mode: bool,
 }
 
 pub struct TerminalEmulator {
@@ -46,13 +50,16 @@ pub struct TerminalEmulator {
     pub unsupported_sequences: u32,
 
     attributes: CellAttributes,
-    saved_cursor: Option<SavedCursor>,
+    saved_cursor: SavedCursor,
     scroll_top: usize,
     scroll_bottom: usize,
     autowrap: bool,
     pending_wrap: bool,
+    /// Rows are counted from the top of the scroll region, and stay in it.
+    origin_mode: bool,
     tab_stops: BTreeSet<usize>,
-    saved_primary: Option<ScreenBuffer>,
+    /// The primary screen and its saved cursor, while the alternate one shows.
+    saved_primary: Option<(ScreenBuffer, SavedCursor)>,
 
     state: State,
     parameter_bytes: Vec<u8>,
@@ -78,11 +85,12 @@ impl TerminalEmulator {
             window_title: String::new(),
             unsupported_sequences: 0,
             attributes: CellAttributes::default(),
-            saved_cursor: None,
+            saved_cursor: SavedCursor::default(),
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
             autowrap: true,
             pending_wrap: false,
+            origin_mode: false,
             tab_stops,
             saved_primary: None,
             state: State::Ground,
@@ -141,6 +149,16 @@ impl TerminalEmulator {
                     }
                     return;
                 }
+                // Other control characters act without ending the sequence.
+                0x00..=0x1f | 0x7f
+                    if matches!(
+                        self.state,
+                        State::Escape | State::Csi | State::EscapeIntermediate
+                    ) =>
+                {
+                    self.control(byte);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -170,10 +188,12 @@ impl TerminalEmulator {
                 // The string never ended: its ESC began this sequence.
                 self.unsupported_sequences += 1;
                 self.begin_escape();
-                self.escape(byte);
+                self.consume(byte);
             }
-            State::Charset => {
-                self.state = State::Ground;
+            State::EscapeIntermediate => {
+                if !(0x20..=0x2f).contains(&byte) {
+                    self.state = State::Ground;
+                }
             }
         }
     }
@@ -188,7 +208,21 @@ impl TerminalEmulator {
     fn ground(&mut self, byte: u8) {
         match byte {
             0x1b => self.begin_escape(),
-            0x07 => {}
+            0x00..=0x1f | 0x7f => {
+                self.utf8.reset();
+                self.control(byte);
+            }
+            _ => {
+                if let Some(character) = self.utf8.push(byte) {
+                    self.put(character);
+                }
+            }
+        }
+    }
+
+    /// A control character. Those that move nothing draw nothing either.
+    fn control(&mut self, byte: u8) {
+        match byte {
             0x08 => {
                 self.pending_wrap = false;
                 self.screen.cursor_column = self.screen.cursor_column.saturating_sub(1);
@@ -199,12 +233,7 @@ impl TerminalEmulator {
                 self.pending_wrap = false;
                 self.screen.cursor_column = 0;
             }
-            0x0e | 0x0f | 0x18 | 0x1a => {}
-            _ => {
-                if let Some(scalar) = self.utf8.push(byte) {
-                    self.put(scalar);
-                }
-            }
+            _ => {}
         }
     }
 
@@ -215,14 +244,17 @@ impl TerminalEmulator {
                 self.string_buffer.clear();
                 self.state = State::Osc;
             }
-            0x50 => self.state = State::Dcs,
-            0x28..=0x2b => self.state = State::Charset,
+            // DCS, SOS, PM and APC strings.
+            0x50 | 0x58 | 0x5e | 0x5f => self.state = State::Dcs,
+            0x20..=0x2f => {
+                // Designating a character set (`ESC ( B`) shows nothing.
+                if !(0x28..=0x2b).contains(&byte) {
+                    self.unsupported_sequences += 1;
+                }
+                self.state = State::EscapeIntermediate;
+            }
             0x37 => {
-                self.saved_cursor = Some(SavedCursor {
-                    row: self.screen.cursor_row,
-                    column: self.screen.cursor_column,
-                    attributes: self.attributes,
-                });
+                self.save_cursor();
                 self.state = State::Ground;
             }
             0x38 => {
@@ -290,23 +322,13 @@ impl TerminalEmulator {
     // MARK: CSI dispatch
 
     fn parameters(&self) -> Vec<i64> {
-        let filtered: Vec<u8> = self
-            .parameter_bytes
-            .iter()
-            .copied()
-            .filter(|b| *b != 0x3f && *b != 0x3c && *b != 0x3e)
-            .collect();
-        if filtered.is_empty() {
+        if self.parameter_bytes.is_empty() {
             return Vec::new();
         }
-        parameter_groups(&filtered)
+        parameter_groups(&self.parameter_bytes)
             .iter()
             .map(|group| group[0])
             .collect()
-    }
-
-    fn is_private(&self) -> bool {
-        self.parameter_bytes.first() == Some(&0x3f)
     }
 
     fn parameter(&self, index: usize, default: i64) -> i64 {
@@ -319,20 +341,61 @@ impl TerminalEmulator {
     }
 
     fn dispatch_csi(&mut self, final_byte: u8) {
-        self.pending_wrap = false;
+        // A private marker (`<`, `=`, `>` or `?`) or an intermediate byte makes
+        // another command of the same final byte: `CSI > 4;2 m` sets a
+        // keyboard option, not a style.
+        let is_marker = |byte: &u8| (0x3c..=0x3f).contains(byte);
+        let marker = self.parameter_bytes.first().copied().filter(is_marker);
+        if marker.is_some() {
+            self.parameter_bytes.remove(0);
+        }
+        if self.parameter_bytes.iter().any(is_marker) {
+            self.unsupported_sequences += 1;
+            return;
+        }
+        if !self.intermediate_bytes.is_empty() {
+            // Cursor shapes and mode queries show nothing.
+            let is_query = final_byte == b'p' && self.intermediate_bytes != b"!";
+            if final_byte != b'q' && !is_query {
+                self.unsupported_sequences += 1;
+            }
+            return;
+        }
+        match (marker, final_byte) {
+            (None, _) => {}
+            (Some(b'?'), b'h') => return self.set_modes(true),
+            (Some(b'?'), b'l') => return self.set_modes(false),
+            // Erasing all but protected characters; none are protected.
+            (Some(b'?'), b'J' | b'K') => {}
+            // Queries, reports, and keyboard and title options.
+            (_, b'S' | b'T' | b'c' | b'h' | b'l' | b'm' | b'n' | b'p' | b'q' | b't' | b'u') => {
+                return;
+            }
+            _ => {
+                self.unsupported_sequences += 1;
+                return;
+            }
+        }
+        // Moving, erasing and shifting give up a pending wrap. Styles, modes,
+        // tabs and scrolling keep it.
+        if matches!(
+            final_byte,
+            b'@'..=b'H' | b'J'..=b'M' | b'P' | b'X' | b'Z' | b'`' | b'd' | b'f'
+        ) {
+            self.pending_wrap = false;
+        }
         let rows = self.screen.rows;
         let columns = self.screen.columns;
         match final_byte {
             0x41 => {
                 // A — CUU
                 let n = self.parameter(0, 1).max(0) as usize;
-                let target = self.screen.cursor_row.saturating_sub(n);
-                self.screen.cursor_row = target.max(self.scroll_top);
+                self.cursor_up(n);
             }
             0x42 => {
                 // B — CUD
                 let n = self.parameter(0, 1).max(0) as usize;
-                self.screen.cursor_row = (self.screen.cursor_row + n).min(rows - 1);
+                self.cursor_down(n);
             }
             0x43 => {
                 // C — CUF
@@ -347,13 +410,13 @@ impl TerminalEmulator {
             0x45 => {
                 // E — CNL
                 let n = self.parameter(0, 1).max(0) as usize;
-                self.screen.cursor_row = (self.screen.cursor_row + n).min(rows - 1);
+                self.cursor_down(n);
                 self.screen.cursor_column = 0;
             }
             0x46 => {
                 // F — CPL
                 let n = self.parameter(0, 1).max(0) as usize;
-                self.screen.cursor_row = self.screen.cursor_row.saturating_sub(n);
+                self.cursor_up(n);
                 self.screen.cursor_column = 0;
             }
             0x47 | 0x60 => {
@@ -362,7 +425,7 @@ impl TerminalEmulator {
             }
             0x48 | 0x66 => {
                 // H, f — CUP / HVP
-                self.screen.cursor_row = self.clamp_row(self.parameter(0, 1) - 1);
+                self.move_to_row(self.parameter(0, 1) - 1);
                 self.screen.cursor_column = self.clamp_column(self.parameter(1, 1) - 1);
             }
             0x49 => {
@@ -441,19 +504,23 @@ impl TerminalEmulator {
             }
             0x64 => {
                 // d — VPA
-                self.screen.cursor_row = self.clamp_row(self.parameter(0, 1) - 1);
+                self.move_to_row(self.parameter(0, 1) - 1);
             }
             0x67 => {
                 // g — TBC
-                if self.parameters().first().copied().unwrap_or(0) == 3 {
-                    self.tab_stops.clear();
-                } else {
-                    let column = self.screen.cursor_column;
-                    self.tab_stops.remove(&column);
+                match self.parameters().first().copied().unwrap_or(0) {
+                    0 => {
+                        let column = self.screen.cursor_column;
+                        self.tab_stops.remove(&column);
+                    }
+                    3 => self.tab_stops.clear(),
+                    _ => {}
                 }
             }
-            0x68 => self.set_modes(true),
-            0x6c => self.set_modes(false),
+            // h — SM: insert and new-line modes, which are not implemented.
+            0x68 => self.unsupported_sequences += 1,
+            // l — RM: they are never on.
+            0x6c => {}
             0x6d => self.apply_sgr(),
             0x72 => {
                 // r — DECSTBM
@@ -468,87 +535,73 @@ impl TerminalEmulator {
                 if top < bottom {
                     self.scroll_top = top;
                     self.scroll_bottom = bottom;
-                } else {
-                    self.scroll_top = 0;
-                    self.scroll_bottom = rows - 1;
-                }
-                self.screen.cursor_row = self.scroll_top;
-                self.screen.cursor_column = 0;
-            }
-            0x73 => {
-                self.saved_cursor = Some(SavedCursor {
-                    row: self.screen.cursor_row,
-                    column: self.screen.cursor_column,
-                    attributes: self.attributes,
-                });
-            }
-            0x75 => {
-                // u — restore cursor, or kitty keyboard push/pop
-                match self.parameter_bytes.first() {
-                    Some(0x3c) | Some(0x3e) | Some(0x3f) => {}
-                    _ => self.restore_cursor(),
+                    self.home();
                 }
             }
+            0x73 => self.save_cursor(),
+            0x75 => self.restore_cursor(),
             0x63 | 0x6e | 0x70 | 0x71 | 0x74 => {}
             _ => self.unsupported_sequences += 1,
         }
     }
 
+    fn save_cursor(&mut self) {
+        self.saved_cursor = SavedCursor {
+            row: self.screen.cursor_row,
+            column: self.screen.cursor_column,
+            attributes: self.attributes,
+            pending_wrap: self.pending_wrap,
+            origin_mode: self.origin_mode,
+        };
+    }
+
     fn restore_cursor(&mut self) {
-        if let Some(saved) = self.saved_cursor {
-            self.screen.cursor_row = saved.row;
-            self.screen.cursor_column = saved.column;
-            self.attributes = saved.attributes;
-        }
+        let saved = self.saved_cursor;
+        self.screen.cursor_row = saved.row;
+        self.screen.cursor_column = saved.column;
+        self.attributes = saved.attributes;
+        self.pending_wrap = saved.pending_wrap;
+        self.origin_mode = saved.origin_mode;
     }
 
     fn set_modes(&mut self, on: bool) {
-        if !self.is_private() {
-            return;
-        }
         for mode in self.parameters() {
             match mode {
+                6 => {
+                    self.origin_mode = on;
+                    self.home();
+                }
                 7 => self.autowrap = on,
                 25 => self.screen.cursor_visible = on,
                 1047 | 1049 => self.switch_alternate_screen(on),
-                1048 => {
-                    if on {
-                        self.saved_cursor = Some(SavedCursor {
-                            row: self.screen.cursor_row,
-                            column: self.screen.cursor_column,
-                            attributes: self.attributes,
-                        });
-                    } else {
-                        self.restore_cursor();
-                    }
-                }
+                1048 if on => self.save_cursor(),
+                1048 => self.restore_cursor(),
                 _ => {}
             }
         }
     }
 
+    /// Each screen has a saved cursor of its own.
     fn switch_alternate_screen(&mut self, on: bool) {
         if on {
             if self.saved_primary.is_some() {
                 return;
             }
-            self.saved_cursor = Some(SavedCursor {
-                row: self.screen.cursor_row,
-                column: self.screen.cursor_column,
-                attributes: self.attributes,
-            });
+            self.save_cursor();
             let mut alternate = ScreenBuffer::new(self.screen.columns, self.screen.rows);
             alternate.fill_all(&self.blank_cell());
             alternate.cursor_visible = self.screen.cursor_visible;
             alternate.is_alternate_screen = true;
-            self.saved_primary = Some(std::mem::replace(&mut self.screen, alternate));
+            let primary = std::mem::replace(&mut self.screen, alternate);
+            self.saved_primary = Some((primary, std::mem::take(&mut self.saved_cursor)));
+            self.pending_wrap = false;
         } else {
-            let Some(mut primary) = self.saved_primary.take() else {
+            let Some((mut primary, saved_cursor)) = self.saved_primary.take() else {
                 return;
             };
             primary.cursor_visible = self.screen.cursor_visible;
             self.screen = primary;
-            self.screen.is_alternate_screen = false;
+            self.saved_cursor = saved_cursor;
             self.restore_cursor();
         }
     }
@@ -570,9 +623,11 @@ impl TerminalEmulator {
                 3 => self.attributes.italic = true,
                 // `4:3` is a curly underline and `4:0` is none.
                 4 => self.attributes.underline = group.get(1) != Some(&0),
+                // A double underline.
+                21 => self.attributes.underline = true,
                 7 => self.attributes.inverse = true,
                 9 => self.attributes.strikethrough = true,
-                21 | 22 => {
+                22 => {
                     self.attributes.bold = false;
                     self.attributes.dim = false;
                 }
@@ -656,21 +711,83 @@ impl TerminalEmulator {
         column.max(0).min(self.screen.columns as i64 - 1) as usize
     }
 
-    fn put(&mut self, character: String) {
-        let width = terminal_width(&character);
-        if width == 0 {
-            // A combining mark belongs to the cell that was just written. That
-            // is the one under the cursor while a wrap is pending.
-            let back = usize::from(!self.pending_wrap);
-            let target = self.screen.cursor_column.saturating_sub(back);
-            let row = self.screen.cursor_row;
-            self.screen.append(row, target, &character);
+    /// The top-left corner, or that of the scroll region in origin mode.
+    fn home(&mut self) {
+        self.move_to_row(0);
+        self.screen.cursor_column = 0;
+        self.pending_wrap = false;
+    }
+
+    fn move_to_row(&mut self, row: i64) {
+        self.screen.cursor_row = if self.origin_mode {
+            self.clamp_row(row + self.scroll_top as i64)
+                .min(self.scroll_bottom)
+        } else {
+            self.clamp_row(row)
+        };
+    }
+
+    /// Stops at the top of the scroll region, unless it starts above it.
+    fn cursor_up(&mut self, count: usize) {
+        let row = self.screen.cursor_row;
+        let first = if row >= self.scroll_top {
+            self.scroll_top
+        } else {
+            0
+        };
+        self.screen.cursor_row = row.saturating_sub(count).max(first);
+    }
+
+    /// Stops at the bottom of the scroll region, unless it starts below it.
+    fn cursor_down(&mut self, count: usize) {
+        let row = self.screen.cursor_row;
+        let last = if row <= self.scroll_bottom {
+            self.scroll_bottom
+        } else {
+            self.screen.rows - 1
+        };
+        self.screen.cursor_row = (row + count).min(last);
+    }
+
+    fn put(&mut self, character: char) {
+        // C1 controls draw nothing.
+        if character.is_control() {
             return;
         }
+        let width = cell_width(character);
+        // The character that was just written. It is under the cursor while a
+        // wrap is pending.
+        let back = usize::from(!self.pending_wrap);
+        let row = self.screen.cursor_row;
+        let column = self
+            .screen
+            .character_column(row, self.screen.cursor_column.saturating_sub(back));
+        let columns = self.screen.columns;
+        if self.screen.cursor_column >= back
+            && continues_emoji(self.screen.text_at(row, column), character)
+        {
+            let has_room = columns > 1 && (column + 1 < columns || self.autowrap);
+            if self.screen.is_wide(row, column) || !has_room {
+                self.screen.append(row, column, character);
+            } else {
+                // Drawn narrow so far: draw it again, wide.
+                let mut cell = self.screen.take(row, column);
+                cell.character.push(character);
+                self.screen.cursor_column = column;
+                self.pending_wrap = false;
+                self.draw(cell.character, cell.attributes, 2);
+            }
+        } else if width == 0 {
+            self.screen.append(row, column, character);
+        } else {
+            self.draw(character.to_string(), self.attributes, width);
+        }
+    }
+
+    fn draw(&mut self, character: String, attributes: CellAttributes, width: usize) {
         if self.pending_wrap && self.autowrap {
             self.screen.cursor_column = 0;
             self.line_feed();
-            self.pending_wrap = false;
         }
         if self.screen.cursor_column + width > self.screen.columns {
             if self.autowrap {
@@ -683,12 +800,14 @@ impl TerminalEmulator {
         }
         let row = self.screen.cursor_row;
         let column = self.screen.cursor_column;
+        self.screen.split_wide(row, column);
+        self.screen.split_wide(row, column + width);
         self.screen.set(
             row,
             column,
             ScreenCell {
                 character,
-                attributes: self.attributes,
+                attributes,
                 is_wide_continuation: false,
             },
         );
@@ -698,7 +817,7 @@ impl TerminalEmulator {
                 column + 1,
                 ScreenCell {
                     character: " ".to_string(),
-                    attributes: self.attributes,
+                    attributes,
                     is_wide_continuation: true,
                 },
             );
@@ -715,6 +834,7 @@ impl TerminalEmulator {
     }
 
     fn line_feed(&mut self) {
+        self.pending_wrap = false;
         if self.screen.cursor_row == self.scroll_bottom {
             let blank = self.blank_cell();
             let (top, bottom) = (self.scroll_top, self.scroll_bottom);
@@ -725,6 +845,7 @@ impl TerminalEmulator {
     }
 
     fn reverse_index(&mut self) {
+        self.pending_wrap = false;
         if self.screen.cursor_row == self.scroll_top {
             let blank = self.blank_cell();
             let (top, bottom) = (self.scroll_top, self.scroll_bottom);
@@ -776,7 +897,10 @@ impl TerminalEmulator {
                     self.screen.clear_row(r, 0, columns as i64 - 1, &blank);
                 }
             }
-            _ => self.screen.fill_all(&blank),
+            2 => self.screen.fill_all(&blank),
+            // The scrollback, which is not kept.
+            3 => {}
+            _ => self.unsupported_sequences += 1,
         }
     }
 
@@ -790,7 +914,8 @@ impl TerminalEmulator {
                 .screen
                 .clear_row(row, column, columns as i64 - 1, &blank),
             1 => self.screen.clear_row(row, 0, column as i64, &blank),
-            _ => self.screen.clear_row(row, 0, columns as i64 - 1, &blank),
+            2 => self.screen.clear_row(row, 0, columns as i64 - 1, &blank),
+            _ => self.unsupported_sequences += 1,
         }
     }
 
@@ -879,10 +1004,10 @@ impl Utf8Accumulator {
         self.expected = 0;
     }
 
-    fn push(&mut self, byte: u8) -> Option<String> {
+    fn push(&mut self, byte: u8) -> Option<char> {
         if self.expected == 0 {
             match byte {
-                0x00..=0x7f => return Some((byte as char).to_string()),
+                0x00..=0x7f => return Some(byte as char),
                 0xc2..=0xdf => self.expected = 1,
                 0xe0..=0xef => self.expected = 2,
                 0xf0..=0xf4 => self.expected = 3,
@@ -902,43 +1027,9 @@ impl Utf8Accumulator {
         if self.expected != 0 {
             return None;
         }
-        let decoded = String::from_utf8_lossy(&self.buffer).to_string();
+        let decoded = String::from_utf8_lossy(&self.buffer).chars().next();
         self.buffer.clear();
-        decoded.chars().next().map(|c| c.to_string())
-    }
-}
-
-/// Terminal cell width: 0 for combining marks and variation selectors, 2 for
-/// East Asian wide and the emoji ranges, 1 otherwise. A working approximation
-/// of `wcwidth`, not a full Unicode database, and deliberately identical to
-/// the Swift `Character.terminalWidth` it was ported from.
-pub fn terminal_width(character: &str) -> usize {
-    let mut scalars = character.chars();
-    let Some(first) = scalars.next() else {
-        return 1;
-    };
-    if character.chars().count() > 1 && character.chars().any(|c| c as u32 == 0xFE0F) {
-        return 2;
-    }
-    let value = first as u32;
-    match value {
-        0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F | 0x20D0..=0x20FF => 0,
-        0x1100..=0x115F
-        | 0x2E80..=0x303E
-        | 0x3041..=0x33FF
-        | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
-        | 0xA000..=0xA4CF
-        | 0xAC00..=0xD7A3
-        | 0xF900..=0xFAFF
-        | 0xFE30..=0xFE6F
-        | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6
-        | 0x1F300..=0x1F64F
-        | 0x1F900..=0x1F9FF
-        | 0x1FA70..=0x1FAFF
-        | 0x20000..=0x3FFFD => 2,
-        _ => 1,
+        decoded
     }
 }
 

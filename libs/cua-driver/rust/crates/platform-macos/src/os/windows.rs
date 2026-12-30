@@ -39,6 +39,9 @@ fn order(windows: &mut [WindowInfo]) {
 
 pub(crate) fn list(scope: WindowScope<'_>) -> WindowInventory {
     let pid = scope.pid.map(|pid| pid as i32);
+    if let Some(target_pid) = pid {
+        crate::windows::prewarm_panel_service_for_pid(target_pid);
+    }
     let found = crate::windows::listed_windows(pid, scope.on_screen_only);
     let mut windows = found.windows;
     // Telling a popup from a window costs a query per window.

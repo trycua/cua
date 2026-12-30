@@ -247,6 +247,24 @@ pub(crate) fn active_window_parent_observer_generation(pid: u32) -> Option<u64> 
         })
         .map(|active| active.generation)
 }
+
+/// Generation of the active, attached, subscribed `AXObserver` for `pid` when
+/// it registered `AXWindowCreated`, `AXUIElementDestroyed`, `AXSheetCreated`,
+/// `AXMoved`, and `AXResized` (required to retain observer-scoped negative
+/// Open/Save panel confirmations), or `None` otherwise.
+pub(crate) fn active_panel_observer_generation(pid: u32) -> Option<u64> {
+    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .filter(|active| {
+            active.pid == pid
+                && active.subscribed
+                && active.attached
+                && active.sheet_created_registered
+                && active.geometry_registered
+                && is_current_generation(active.generation)
+        })
+        .map(|active| active.generation)
+}
 /// `(observer_generation, focused_ui_element_epoch)` for `pid` when its active,
 /// attached, subscribed `AXObserver` registered `AXFocusedUIElementChanged`, or
 /// `None` otherwise.
@@ -520,6 +538,7 @@ fn invalidate_caches_on_dispatch_drop() {
     invalidate_focused_ui_element_epoch();
     bump_ax_callback_epoch();
     crate::windows::invalidate_window_description_cache();
+    crate::windows::invalidate_panel_negative_cache();
     crate::capture::invalidate_window_parent_cache();
     crate::input::skylight::invalidate_primed_key_windows();
 }
@@ -633,8 +652,10 @@ fn invalidate_cache_for_ax_notification(name: &str, window_id: u64, is_non_windo
             if let Ok(wid) = u32::try_from(window_id) {
                 if wid != 0 {
                     crate::windows::invalidate_window_description(wid);
+                    crate::windows::invalidate_panel_negative_window(wid);
                 } else {
                     crate::windows::invalidate_window_description_cache();
+                    crate::windows::invalidate_panel_negative_cache();
                 }
             }
         }
@@ -645,15 +666,18 @@ fn invalidate_cache_for_ax_notification(name: &str, window_id: u64, is_non_windo
             if let Ok(wid) = u32::try_from(window_id) {
                 if wid != 0 {
                     crate::windows::invalidate_window_description(wid);
+                    crate::windows::invalidate_panel_negative_window(wid);
                     crate::capture::invalidate_window_parent(wid);
                 } else {
                     crate::windows::invalidate_window_description_cache();
+                    crate::windows::invalidate_panel_negative_cache();
                     crate::capture::invalidate_window_parent_cache();
                 }
             }
         }
         "AXSheetCreated" => {
             crate::windows::invalidate_window_description_cache();
+            crate::windows::invalidate_panel_negative_cache();
             crate::capture::invalidate_window_parent_cache();
         }
         _ => {}
@@ -750,6 +774,21 @@ fn note_ax_notification_in_callback(pid: u32, name: &str) -> bool {
     }
     if name == "AXSheetCreated" {
         crate::capture::invalidate_window_parent_cache();
+        crate::windows::invalidate_panel_negative_cache();
+    } else if matches!(
+        name,
+        "AXWindowCreated"
+            | "AXUIElementDestroyed"
+            | "AXMoved"
+            | "AXResized"
+            | "AXWindowMiniaturized"
+            | "AXWindowDeminiaturized"
+    ) {
+        if let Ok(pid_i32) = i32::try_from(pid) {
+            crate::windows::invalidate_panel_negative_for_pid(pid_i32);
+        } else {
+            crate::windows::invalidate_panel_negative_cache();
+        }
     }
     // Last, so a woken waiter never reads a cache this notice retires.
     signals::note(pid, name);
@@ -1018,6 +1057,7 @@ fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Wind
             for id in ids {
                 if let Ok(window_id) = u32::try_from(id) {
                     crate::windows::invalidate_window_description(window_id);
+                    crate::windows::invalidate_panel_negative_window(window_id);
                     crate::capture::invalidate_window_parent(window_id);
                 }
                 publish(Window { pid, id });
@@ -1025,6 +1065,7 @@ fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Wind
         }
         IdLessDestroy::Unresolved => {
             crate::windows::invalidate_window_description_cache();
+            crate::windows::invalidate_panel_negative_cache();
             crate::capture::invalidate_window_parent_cache();
             crate::input::skylight::invalidate_primed_key_windows();
             publish(Window { pid, id: 0 });
@@ -1148,6 +1189,7 @@ fn teardown_observer(
     bump_ax_callback_epoch();
     crate::input::skylight::invalidate_primed_key_windows();
     crate::windows::clear_on_screen_cache();
+    crate::windows::invalidate_panel_negative_cache();
     crate::capture::invalidate_window_parent_cache();
     if let Some(aborted) = aborted {
         aborted.store(true, Ordering::Release);
@@ -1517,6 +1559,7 @@ fn attach_and_run_observer(
     bump_ax_callback_epoch();
     crate::input::skylight::invalidate_primed_key_windows();
     crate::windows::clear_on_screen_cache();
+    crate::windows::invalidate_panel_negative_cache();
 
     // FIFO ordering on `_dispatch_main_q` guarantees every
     // `___AXObserverAddNotificationAndCheckRemote_block_invoke` enqueued above
@@ -1589,6 +1632,7 @@ fn attach_and_run_observer(
         bump_ax_callback_epoch();
         crate::input::skylight::invalidate_primed_key_windows();
         crate::windows::clear_on_screen_cache();
+        crate::windows::invalidate_panel_negative_cache();
         mark_active_observer_attached(observer_addr, generation);
     });
 
@@ -2828,6 +2872,58 @@ mod tests {
     }
 
     #[test]
+    fn ax_notifications_invalidate_panel_negative_cache() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _win = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        for name in [
+            "AXWindowCreated",
+            "AXUIElementDestroyed",
+            "AXSheetCreated",
+            "AXMoved",
+            "AXResized",
+            "AXWindowMiniaturized",
+            "AXWindowDeminiaturized",
+        ] {
+            crate::windows::seed_panel_negative_for_test(9001, 42);
+            crate::windows::seed_panel_service_windows_for_test();
+            assert!(crate::windows::has_cached_panel_negative_for_test(9001));
+            assert!(crate::windows::has_cached_panel_service_windows_for_test());
+            let _ = note_ax_notification_in_callback(42, name);
+            assert!(
+                !crate::windows::has_cached_panel_negative_for_test(9001),
+                "{name} callback must synchronously invalidate panel negative cache for pid"
+            );
+            assert!(
+                !crate::windows::has_cached_panel_service_windows_for_test(),
+                "{name} callback must synchronously invalidate panel service windows cache"
+            );
+
+            crate::windows::seed_panel_negative_for_test(9002, 42);
+            crate::windows::seed_panel_service_windows_for_test();
+            invalidate_cache_for_ax_notification(name, 9002, false);
+            assert!(
+                !crate::windows::has_cached_panel_negative_for_test(9002),
+                "{name} dispatch must invalidate panel negative cache for window"
+            );
+            assert!(
+                !crate::windows::has_cached_panel_service_windows_for_test(),
+                "{name} dispatch must invalidate panel service windows cache"
+            );
+        }
+
+        // Dispatch drop / overflow invalidates all cached panel negative confirmations
+        // and any cached panel service window snapshot.
+        crate::windows::seed_panel_negative_for_test(9003, 42);
+        crate::windows::seed_panel_service_windows_for_test();
+        invalidate_caches_on_dispatch_drop();
+        assert!(!crate::windows::has_cached_panel_negative_for_test(9003));
+        assert!(!crate::windows::has_cached_panel_service_windows_for_test());
+    }
+
+    #[test]
     fn active_observer_generation_helpers_check_pid_attach_subscribe_and_flags() {
         let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
@@ -2858,6 +2954,7 @@ mod tests {
         assert_eq!(active_primed_observer_generation(42), None);
         assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_window_parent_observer_generation(42), None);
+        assert_eq!(active_panel_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
         assert_eq!(current_geometry_observer(), None);
 
@@ -2887,6 +2984,8 @@ mod tests {
             Some(generation)
         );
         assert_eq!(active_window_parent_observer_generation(43), None);
+        assert_eq!(active_panel_observer_generation(42), Some(generation));
+        assert_eq!(active_panel_observer_generation(43), None);
         let (obs_gen, focus_epoch_0) =
             active_focused_element_observer_state(42).expect("focused element observer active");
         assert_eq!(obs_gen, generation);
@@ -2922,13 +3021,29 @@ mod tests {
             assert_eq!(active_primed_observer_generation(42), None);
         }
 
-        // Clearing sheet_created disables window-parent observer tracking;
-        // clearing unrelated optional flags (e.g. menus) does not.
+        // Clearing sheet_created disables window-parent and panel observer tracking;
+        // clearing geometry disables panel observer tracking; clearing unrelated
+        // optional flags (e.g. menus) does not.
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
             sheet_created_registered: false,
             ..full
         });
         assert_eq!(active_window_parent_observer_generation(42), None);
+        assert_eq!(active_panel_observer_generation(42), None);
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            geometry_registered: false,
+            ..full
+        });
+        assert_eq!(active_panel_observer_generation(42), None);
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            menus_registered: false,
+            ..full
+        });
+        assert_eq!(active_panel_observer_generation(42), Some(generation));
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            sheet_created_registered: false,
+            ..full
+        });
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
             menus_registered: false,
             ..full

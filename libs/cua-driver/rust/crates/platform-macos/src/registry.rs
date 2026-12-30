@@ -49,6 +49,7 @@ pub(crate) fn register_all_with_overlay_reason(
     if crate::session::install_screen_lock_observer() {
         crate::session::prewarm_screen_lock_cache();
     }
+    crate::windows::prewarm_panel_service_cache();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(State::new_with_runtime_services(
         Arc::default(),

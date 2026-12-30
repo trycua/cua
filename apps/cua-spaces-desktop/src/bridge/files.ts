@@ -5,8 +5,8 @@
 // `spaces.sendFiles`), as the SwiftUI host's WebUIBridge+Files.swift: "Send
 // file…" picks files with the native picker, files dropped on the well are
 // read from the drop itself (the page sees only their names), and either
-// list is sent with the app's transfer. Only paths picked or dropped here
-// are ever sent.
+// list is sent with the app's transfer, or beside an app by Teleport
+// (`teleport.plan`). Only paths picked or dropped here are ever sent.
 //
 // The drop: the sandboxed page cannot read a dropped file's path. The
 // preload can (`webUtils.getPathForFile`): it keeps the last drop's paths
@@ -19,7 +19,7 @@ import type { BridgeContext } from "./context";
 import { Failure, type Handlers } from "./host";
 import { encode } from "./value";
 
-/** The paths picked or dropped in this run: the only ones `spaces.sendFiles` sends. */
+/** The paths picked or dropped in this run: the only ones `spaces.sendFiles` and `teleport.plan` send. */
 export class FileOffers {
   private readonly offered = new Set<string>();
 
@@ -32,6 +32,11 @@ export class FileOffers {
 
   has(path: string): boolean {
     return this.offered.has(path);
+  }
+
+  /** Refuses `paths` unless every one was picked or dropped here. */
+  check(paths: readonly string[]): void {
+    if (!paths.every((p) => this.has(p))) throw new Failure("forbidden", "only files picked or dropped here are sent");
   }
 
   private fromNotch: string[] = [];
@@ -59,7 +64,7 @@ export function dropped(paths: readonly string[], names: readonly string[]): str
 /** Sends offered paths into a listed Space (`spaces.sendFiles`): the transfer's report per path. */
 export async function sendOffered(model: AppModel, offers: FileOffers, spaceId: string, paths: string[]) {
   if (paths.length === 0) throw Failure.badArgs("paths: [string]");
-  if (!paths.every((p) => offers.has(p))) throw new Failure("forbidden", "only files picked or dropped here are sent");
+  offers.check(paths);
   if (!model.spaces.some((s) => s.id === spaceId)) throw Failure.notFound(`no Space ${spaceId}`);
   model.recordFeature("file_send");
   return model.backend.sendFiles(spaceId, paths);

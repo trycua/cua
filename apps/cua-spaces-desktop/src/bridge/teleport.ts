@@ -10,6 +10,7 @@ import { dataURL, groupsOf, iconRequest, liveSources, moveOf, rememberChoice, ru
 import { object, optionalString, string } from "./args";
 import { spaceStreams } from "./space-detail";
 import type { BridgeContext } from "./context";
+import { fileOffers } from "./files";
 import { Failure, type BridgeArgs, type Handlers } from "./host";
 import { encode } from "./value";
 
@@ -87,12 +88,13 @@ export function teleportMethods(ctx: BridgeContext): Handlers {
       }
     },
     "teleport.plan": async (args) => {
+      const files = Array.isArray(args.files) && args.files.every((f) => typeof f === "string") ? (args.files as string[]) : [];
+      fileOffers(model).check(files);
       const keep = cache.startPlan(spaceId(args));
       const { teleport, space } = await context(args);
       const entry = object(args, "entry");
       const sdk = cache.entry(string(entry, "id"));
       if (!sdk) throw Failure.notFound("Read the catalog again");
-      const files = Array.isArray(args.files) && args.files.every((f) => typeof f === "string") ? (args.files as string[]) : [];
       const plan = await teleport.plan(sdk, space, {
         moves: moveOf(native, string(args, "move")),
         files,

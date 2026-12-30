@@ -1189,8 +1189,9 @@ pub struct FailDecision {
     /// The finer cause.
     pub subclass: Subclass,
     /// [`Retry::Once`] only for a first attempt that failed for a reason
-    /// that usually passes; never while cancelling, or
-    /// on the second attempt.
+    /// that usually passes; never while cancelling, on the second attempt,
+    /// or for an agent's create (the app did not start it, so it has
+    /// nothing to run again).
     pub retry: Retry,
 }
 
@@ -1209,6 +1210,7 @@ pub fn fail_decision(p: &PendingCreate, error: &str, error_variant: &str) -> Fai
     let retry = if !limited
         && p.attempt == 0
         && !p.cancelling
+        && !is_agent_pending(&p.id)
         && p.space_id.is_none()
         && !error.trim().is_empty()
     {
@@ -2302,6 +2304,37 @@ mod tests {
         let p = &s.pending[0];
         assert!(!p.retry_pending && p.error.is_some() && p.attempt == 1);
         assert!(!pending_space(p).progress.unwrap().retrying);
+    }
+
+    /// Nothing here can run an agent's create again: a failure that usually
+    /// passes shows at once, and polling the same record again does not make
+    /// it a second failure.
+    #[test]
+    fn an_agents_failed_create_shows_at_once_and_counts_once() {
+        let failed = [AgentCreate {
+            key: "dev".into(),
+            name: "dev".into(),
+            os: "Linux".into(),
+            state: "failed".into(),
+            phase: String::new(),
+            percent: None,
+            space: String::new(),
+            error: "The image download stopped before it finished (connection reset by peer). \
+                    Try again; it picks up where it stopped."
+                .into(),
+            started_ms: 500,
+            parent: String::new(),
+        }];
+        let mut s = CreatesState::default();
+        for now in [900, 1_900] {
+            for a in agent_actions(&s.clone(), &failed, now) {
+                s = reduce(&s, &a);
+            }
+            let p = &s.pending[0];
+            assert!(!p.retry_pending && p.error.is_some(), "{p:?}");
+            assert!(p.fix.is_none(), "it failed once: {:?}", p.fix);
+            assert_eq!(s.streaks[0].count, 1);
+        }
     }
 
     #[test]

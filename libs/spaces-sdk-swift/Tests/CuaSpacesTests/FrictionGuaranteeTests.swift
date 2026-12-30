@@ -459,6 +459,24 @@ import Testing
         XCTAssertEqual(tick.changed.count, 9, "the first tick reports everything as changed")
     }
 
+    /// A Space that blips repeats the roster as it was: same rows, same order.
+    @Test func testAFailedTickKeepsTheRosterInOrder() async throws {
+        let space = try await localSpace()
+        for _ in 0..<12 { _ = try await space.startAgent(prompt: "x") }
+        var before: [RunID] = []
+        for await tick in space.roster(pollingEvery: .milliseconds(20)).stream() {
+            if before.isEmpty {
+                before = tick.runs.map(\.id)
+                await backend.setFailNext("agent_list", "the Space did not answer")
+            } else if tick.roundTrips == 0 {
+                XCTAssertEqual(tick.runs.map(\.id), before)
+                XCTAssertTrue(tick.changed.isEmpty)
+                break
+            }
+        }
+        XCTAssertEqual(before.count, 12)
+    }
+
     /// Output is only fetched for the runs a caller actually watches.
     @Test func testWatchingOneRunCostsExactlyOneExtraRoundTrip() async throws {
         let space = try await localSpace()

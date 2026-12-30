@@ -66,14 +66,15 @@ public final class StreamPiPController: NSObject, ObservableObject, NSWindowDele
 
     /// Pop out one source on a session of its own: a single window of the
     /// Space (or its desktop) streamed independently of the app's session.
-    /// The session starts now and stops when the panel closes.
+    /// The session starts now and stops when the panel closes. A panel open
+    /// on another source closes first.
     public func popOut(provider: SpaceStreamSourceProviding, source: StreamSource,
                        interactive: Bool = true) {
-        if let panel {
+        if let panel, self.source.pipKey == source.pipKey {
             if Self.presentsPanels { panel.makeKeyAndOrderFront(nil) }
-            isOpen = true
             return
         }
+        if panel != nil { popIn() }
         let session = LiveStreamSession(provider: provider)
         self.ownedSession = session
         self.source = source

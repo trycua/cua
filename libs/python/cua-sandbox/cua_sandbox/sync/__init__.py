@@ -308,10 +308,11 @@ def sandbox(
     ``runtime``.
     """
     from cua_sandbox import _placement
-    from cua_sandbox.sandbox import _place_new
+    from cua_sandbox.sandbox import _apply_on, _place_new
 
     engine = None
     if image is not None and not (url or http_url or ws_url):
+        on, local, runtime = _apply_on(on, local, runtime)
         place, image = _place_new(image, on=on, local=local, kind=kind, runtime=runtime)
         local, engine, runtime = place.local, place.runtime, place.legacy_runtime
     elif on is not None:

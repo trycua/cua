@@ -83,7 +83,7 @@ def main():
                 layers = ""
                 if meta.exists():
                     m = json.loads(meta.read_text())
-                    layers = f" ({len(m.get('layers', []))} layers)"
+                    layers = f" ({len(m.get('inputs', {}).get('steps', []))} layers)"
                 print(f"  {d.name}: {size}{layers}")
 
     else:

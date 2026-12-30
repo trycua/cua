@@ -65,9 +65,9 @@ class SandboxHandler:
         if not path:
             return
         start = path[0]
-        await self._sb.mouse.mouse_down(start["x"], start["y"])
         last = start
         try:
+            await self._sb.mouse.mouse_down(start["x"], start["y"])
             for point in path[1:]:
                 await self._sb.mouse.move(point["x"], point["y"])
                 last = point

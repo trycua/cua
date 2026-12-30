@@ -226,3 +226,11 @@ async def test_drag_does_not_release_if_mouse_down_fails(qmp: _RecordingQMP) -> 
         await qmp.send("drag", path=[[0, 0], [10, 10]])
 
     assert qmp.calls == []
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), asyncio.CancelledError()])
+async def test_drag_releases_a_press_that_qemu_did_not_answer(qmp: _RecordingQMP, error) -> None:
+    qmp.fail_on_down = error
+    with pytest.raises(type(error)):
+        await qmp.send("drag", path=[[5, 6], [10, 10]])
+    assert qmp.calls == [("up", 5, 6, "left")]

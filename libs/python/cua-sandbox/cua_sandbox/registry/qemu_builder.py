@@ -832,6 +832,7 @@ def push_image(
 
                 # Push blob
                 r.upload_blob(str(chunk_path), target, layers[-1]).raise_for_status()
+                chunk_path.unlink()  # or the whole disk would be in the temporary directory
 
         # Push config blob
         config_blob = {

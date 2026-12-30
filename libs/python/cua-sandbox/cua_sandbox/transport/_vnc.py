@@ -9,6 +9,7 @@ the threads of Twisted's pool would: nothing here may use that pool.
 
 from __future__ import annotations
 
+import queue
 import socket
 import tempfile
 from pathlib import Path
@@ -16,8 +17,6 @@ from typing import Any, Optional
 
 #: Seconds to wait for the VNC server in each call. vncdotool's default is forever.
 TIMEOUT = 30.0
-#: Seconds to wait for a connection to close.
-_CLOSE_TIMEOUT = 5.0
 
 
 def _addresses(host: str, port: int) -> list[str]:
@@ -35,23 +34,37 @@ def _dial(addresses: list[str], port: int, password: Optional[str]) -> Any:
     forever. ``connectTCP`` with an IP address uses the reactor thread only.
     """
     from twisted.internet import reactor
+    from twisted.internet.defer import maybeDeferred
+    from twisted.python.failure import Failure
     from vncdotool import api
     from vncdotool.client import VNCDoToolFactory
 
     left = iter(addresses)
 
     class Factory(VNCDoToolFactory):
+        connector: Any = None
+        closing = False
+
         def dial(self, address: str) -> None:
-            reactor.connectTCP(address, port, self, timeout=TIMEOUT / len(addresses))
+            self.connector = reactor.connectTCP(
+                address, port, self, timeout=TIMEOUT / len(addresses)
+            )
+
+        def hang_up(self) -> None:
+            self.closing = True
+            if self.connector is not None and self.connector.state != "disconnected":
+                self.connector.disconnect()
 
         def clientConnectionFailed(self, connector: Any, reason: Any) -> None:
-            address = next(left, None)
+            address = None if self.closing else next(left, None)
             if address is None:
                 super().clientConnectionFailed(connector, reason)
             else:
                 self.dial(address)
 
     class Proxy(api.ThreadedVNCClientProxy):
+        factory: Any  # a Factory; vncdotool declares its type
+
         def connect(self, *_args: Any, **_kwargs: Any) -> None:
             self.factory.deferred.addCallback(self._connected)
             reactor.callFromThread(self.factory.dial, next(left))
@@ -59,6 +72,44 @@ def _dial(addresses: list[str], port: int, password: Optional[str]) -> Any:
         def _connected(self, protocol: Any) -> Any:
             self.protocol = protocol
             return protocol
+
+        def disconnect(self) -> None:
+            # vncdotool's own waits behind the calls before it. After one the
+            # server never answers, or an unfinished handshake, that is forever.
+            reactor.callFromThread(self.factory.hang_up)
+
+        def __getattr__(self, attr: str) -> Any:
+            # vncdotool 1.x puts the results of all calls in one queue: calls from
+            # two threads take each other's, and the late answer of a call that
+            # timed out passes for that of the next. Here each call has its own.
+            method = getattr(self.factory.protocol, attr)
+            if not callable(method):
+                return getattr(self.protocol, attr)
+
+            def call(*args: Any, **kwargs: Any) -> Any:
+                results: queue.SimpleQueue[Any] = queue.SimpleQueue()
+
+                def run(protocol: Any) -> Any:
+                    def deliver(result: Any) -> Any:
+                        results.put(result)
+                        return protocol  # what the next call gets, also after a failure
+
+                    return maybeDeferred(method, protocol, *args, **kwargs).addBoth(deliver)
+
+                def not_connected(reason: Any) -> Any:
+                    results.put(reason)
+                    return reason
+
+                reactor.callFromThread(self.factory.deferred.addCallbacks, run, not_connected)
+                try:
+                    result = results.get(timeout=self.timeout)
+                except queue.Empty:
+                    raise TimeoutError("Timeout while waiting for client response") from None
+                if isinstance(result, Failure):
+                    result.raiseException()
+                return result
+
+            return call
 
     return api.connect(
         f"::{port}", password=password, factory_class=Factory, proxy=Proxy, timeout=TIMEOUT
@@ -72,7 +123,6 @@ def connect(host: str, port: int, password: Optional[str]) -> Any:
         # _dial() returns at once; the first call waits for the connection.
         client.pause(0)
     except BaseException as error:
-        client.timeout = 0.1  # do not wait again for a server that does not answer
         client.disconnect()
         if isinstance(error, TimeoutError):
             raise TimeoutError(
@@ -98,5 +148,4 @@ def screen_size(client: Any) -> dict[str, int]:
 
 def close(client: Any) -> None:
     """Close this connection only."""
-    client.timeout = _CLOSE_TIMEOUT
     client.disconnect()

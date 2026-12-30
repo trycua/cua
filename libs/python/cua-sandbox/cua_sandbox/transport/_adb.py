@@ -7,7 +7,9 @@ import logging
 import re
 import subprocess
 from collections.abc import Callable
+from functools import partial
 
+from cua_sandbox._teardown import run_all
 from cua_sandbox._threads import acquire
 from cua_sandbox.interfaces.tunnel import TunnelInfo
 
@@ -63,12 +65,17 @@ class AdbForwards:
     async def close_all(self) -> None:
         """Remove what is left of the forwards: the adb server would keep them,
         and the device's ports reachable on this machine, after this process."""
-        for info in list(self._open):
+
+        async def close(info: TunnelInfo) -> None:
             try:
                 await self.close(info)
-            except Exception as error:  # noqa: BLE001 - the others are still to close
+            except Exception as error:  # noqa: BLE001 - reported, not raised
                 logger.warning("Failed to remove the adb forward of port %s: %s", info.port, error)
-        self._open.clear()
+
+        try:
+            await run_all([partial(close, info) for info in self._open])
+        finally:
+            self._open.clear()
 
     def _add(self, target: str) -> int:
         result = self._run("forward", "tcp:0", target)

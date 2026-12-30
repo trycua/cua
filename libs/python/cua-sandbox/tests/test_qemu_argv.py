@@ -742,6 +742,26 @@ def test_a_pushed_image_can_be_pulled(registry, tmp_path):
     assert len(registry.requests) == before  # served from the cache
 
 
+def test_a_push_keeps_one_part_of_the_disk_at_a_time(registry, tmp_path, monkeypatch):
+    import oras.provider
+
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    monkeypatch.setattr(qemu_builder, "CHUNK_SIZE", len(qcow2()) // 3)
+    registry_class = oras.provider.Registry.func  # the fixture makes it a partial
+    parts, upload = [], registry_class.upload_blob
+
+    def recorded(self, blob, *args, **kwargs):
+        parts.append(len(list(Path(blob).parent.glob("disk.part.*"))))
+        return upload(self, blob, *args, **kwargs)
+
+    monkeypatch.setattr(registry_class, "upload_blob", recorded)
+    qemu_builder.push_image(disk, f"{registry.ref}:parts")
+    assert len(parts) > 3
+    assert max(parts) == 1
+    assert qemu_builder.pull_qemu_image(f"{registry.ref}:parts")[1].read_bytes() == qcow2()
+
+
 def test_a_digest_names_exactly_one_manifest(registry, tmp_path):
     from cua_sandbox.registry.cache import ImageCache
 

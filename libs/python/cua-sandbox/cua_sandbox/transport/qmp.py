@@ -369,7 +369,12 @@ class QMPTransport(Transport):
         points = _normalize_drag_path(path, start_x, start_y, end_x, end_y)
         sx, sy = points[0]
         ex, ey = points[-1]
-        await self._mouse_down(sx, sy, button)
+        try:
+            await self._mouse_down(sx, sy, button)
+        except (asyncio.CancelledError, TimeoutError):
+            # QEMU may have the command already, or run it later.
+            await self._release_button(sx, sy, button)
+            raise
         last_x, last_y = sx, sy
         try:
             await asyncio.sleep(0.05)
@@ -383,12 +388,16 @@ class QMPTransport(Transport):
                     last_x, last_y = ix, iy
                     await asyncio.sleep(0.01)
         except BaseException:
-            try:
-                await self._mouse_up(last_x, last_y, button)
-            except Exception:
-                logger.debug("QMP: best-effort mouse_up during drag cleanup failed", exc_info=True)
+            await self._release_button(last_x, last_y, button)
             raise
         await self._mouse_up(ex, ey, button)
+
+    async def _release_button(self, x: int, y: int, button: str) -> None:
+        """Release the button of a drag that failed."""
+        try:
+            await self._mouse_up(x, y, button)
+        except Exception:
+            logger.debug("QMP: best-effort mouse_up during drag cleanup failed", exc_info=True)
 
     # ── Keyboard actions ──────────────────────────────────────────────────
 

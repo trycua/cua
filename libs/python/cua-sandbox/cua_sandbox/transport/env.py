@@ -29,6 +29,7 @@ from cua_sandbox._sdk import (
     millis,
     native,
 )
+from cua_sandbox._teardown import run_all
 from cua_sandbox.transport.base import Transport, convert_screenshot
 
 if TYPE_CHECKING:
@@ -252,31 +253,31 @@ class EnvTransport(Transport):
         #: By id() of the TunnelInfo, which is kept too: an id is reused after it.
         self._forwards: Dict[int, tuple[TunnelInfo, Any]] = {}
         self._connected = False
+        self._closed = False
 
     # ── lifecycle ────────────────────────────────────────────────────────
 
     async def connect(self) -> None:
         # Daemon-agnostic: connecting never probes the guest.
         self._connected = True
+        self._closed = False
 
     async def disconnect(self) -> None:
         self._connected = False
-        for process in list(self._processes.values()):
-            try:
-                await process.detach()
-            except Exception:  # noqa: BLE001 - best effort on teardown
-                pass
-        self._processes.clear()
-        for _info, forward in list(self._forwards.values()):
-            try:
-                await forward.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self._forwards.clear()
+        self._closed = True  # a probe still running must not connect the fallback
+        processes, self._processes = self._processes, {}
+        forwards, self._forwards = self._forwards, {}
+        delegate, self._delegate = self._delegate, None
         self._client = None
-        if self._delegate is not None:
-            delegate, self._delegate = self._delegate, None
-            await delegate.disconnect()
+
+        async def close_forwards() -> None:
+            await run_all(
+                [process.detach for process in processes.values()]
+                + [forward.close for _info, forward in forwards.values()],
+                on_error=lambda error: logger.debug("Teardown step failed: %s", error),
+            )
+
+        await run_all([close_forwards, *([delegate.disconnect] if delegate else [])])
 
     @property
     def url(self) -> Optional[str]:
@@ -324,6 +325,7 @@ class EnvTransport(Transport):
                     booting = is_env_not_available(error)
                     if not booting and not isinstance(error, SpacesdNotAvailable):
                         raise
+                    self._require_open()
                     if booting and time.monotonic() < deadline:
                         await asyncio.sleep(delay)
                         delay = min(delay * 2, 5.0)
@@ -335,9 +337,16 @@ class EnvTransport(Transport):
                             type(self._fallback).__name__,
                         )
                         await self._fallback.connect()
+                        if self._closed:
+                            await self._fallback.disconnect()
+                        self._require_open()
                         self._delegate = self._fallback
                         return None
                     raise SpacesdNotAvailable(str(error)) from error
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("the sandbox was disconnected")
 
     async def _require_env(self, action: str) -> Any:
         client = await self._env_or_fallback()

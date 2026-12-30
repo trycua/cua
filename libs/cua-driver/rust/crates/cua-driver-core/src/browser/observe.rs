@@ -254,6 +254,14 @@ fn hierarchy(nodes: &[Value]) -> (Vec<Vec<usize>>, Vec<usize>) {
     (children, roots)
 }
 
+fn node_description<'a>(node: &'a Value, name: &str) -> &'a str {
+    node["description"]["value"]
+        .as_str()
+        .map(str::trim)
+        .filter(|desc| !desc.is_empty() && *desc != name.trim())
+        .unwrap_or("")
+}
+
 /// AX owns the order, roles, names and stable backend DOM references.
 /// The pinned renderer supplements unique role/name pairs with clipped
 /// viewport rectangles. Never guess between identically named controls.
@@ -289,23 +297,52 @@ fn format_tree(tree: &Value, view: &Value, query: Option<&str>) -> Result<String
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    let matches_text = |text: &str| {
+        if terms.is_empty() {
+            return true;
+        }
+        let hay = text.to_lowercase();
+        terms.iter().any(|term| hay.contains(term))
+    };
     let (children, roots) = hierarchy(nodes);
-    let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, 0usize)).collect();
+    let mut stack: Vec<_> = roots
+        .into_iter()
+        .rev()
+        .map(|i| (i, 0usize, false))
+        .collect();
     let mut out = String::new();
     let mut index = 0;
-    while let Some((i, level)) = stack.pop() {
+    while let Some((i, level, parent_desc_matched)) = stack.pop() {
         let node = &nodes[i];
         let role = node["role"]["value"].as_str().unwrap_or("");
         let name = node["name"]["value"].as_str().unwrap_or("");
-        let display = node["ignored"] != true
+        let desc = node_description(node, name);
+        let visible = node["ignored"] != true
             && !matches!(role, "" | "none" | "InlineTextBox")
-            && !(role == "generic" && name.is_empty())
-            && (terms.is_empty() || {
-                let hay = format!("{role} {name}").to_lowercase();
-                terms.iter().any(|term| hay.contains(term))
-            });
+            && !(role == "generic" && name.is_empty() && desc.is_empty());
+        let desc_matched = visible && !terms.is_empty() && !desc.is_empty() && matches_text(desc);
+        let display = visible
+            && (terms.is_empty()
+                || matches_text(&format!("{role} {name}"))
+                || desc_matched
+                || (parent_desc_matched && role == "StaticText" && !name.trim().is_empty())
+                || (!desc.is_empty()
+                    && children[i].iter().any(|&child| {
+                        let c = &nodes[child];
+                        let c_role = c["role"]["value"].as_str().unwrap_or("");
+                        let c_name = c["name"]["value"].as_str().unwrap_or("");
+                        c["ignored"] != true
+                            && !matches!(c_role, "" | "none" | "InlineTextBox")
+                            && !(c_role == "generic" && c_name.is_empty())
+                            && matches_text(&format!("{c_role} {c_name}"))
+                    })));
         let depth = (level + usize::from(display)).min(12);
-        stack.extend(children[i].iter().rev().map(|&child| (child, depth)));
+        stack.extend(
+            children[i]
+                .iter()
+                .rev()
+                .map(|&child| (child, depth, desc_matched)),
+        );
         if !display {
             continue;
         }
@@ -315,6 +352,10 @@ fn format_tree(tree: &Value, view: &Value, query: Option<&str>) -> Result<String
         }
         let label: String = name.chars().take(256).collect();
         let _ = write!(out, "{}[{index}] {role} {label:?}", "  ".repeat(level));
+        if !desc.is_empty() {
+            let text: String = desc.chars().take(256).collect();
+            let _ = write!(out, " description={text:?}");
+        }
         if let Some(id) = node["backendDOMNodeId"].as_u64() {
             let _ = write!(out, " backendDOMNodeId={id}");
         }
@@ -386,13 +427,21 @@ mod tests {
             ),
             "{full}"
         );
-        assert!(full.contains("description=\"2026-11-18 09:20 UTC\""), "{full}");
-        assert!(full.contains("description=\"2026-11-17 14:05 UTC\""), "{full}");
+        assert!(
+            full.contains("description=\"2026-11-18 09:20 UTC\""),
+            "{full}"
+        );
+        assert!(
+            full.contains("description=\"2026-11-17 14:05 UTC\""),
+            "{full}"
+        );
         // Container title appears once on the wrapper, not repeated on nested paragraphs.
         assert_eq!(full.matches("description=\"BIG\"").count(), 1, "{full}");
         // Cleared text under <p title="Outer"> does not get a false description attribute.
         assert!(
-            !full.lines().any(|line| line.contains("StaticText \"Cleared\"") && line.contains("description=")),
+            !full.lines().any(
+                |line| line.contains("StaticText \"Cleared\"") && line.contains("description=")
+            ),
             "{full}"
         );
         assert!(
@@ -401,7 +450,9 @@ mod tests {
         );
         // Redundant description identical to accessible name is omitted.
         assert!(
-            full.lines().any(|line| line.contains("button \"Same\" backendDOMNodeId=28") && !line.contains("description=")),
+            full.lines()
+                .any(|line| line.contains("button \"Same\" backendDOMNodeId=28")
+                    && !line.contains("description=")),
             "{full}"
         );
 
@@ -440,6 +491,9 @@ mod tests {
 
         // Container tooltip query returns the wrapper without exploding into nested paragraphs.
         let by_big = format_tree(&tree, &empty_view, Some("BIG")).unwrap();
-        assert_eq!(by_big, "[0] generic \"\" description=\"BIG\" backendDOMNodeId=20");
+        assert_eq!(
+            by_big,
+            "[0] generic \"\" description=\"BIG\" backendDOMNodeId=20"
+        );
     }
 }

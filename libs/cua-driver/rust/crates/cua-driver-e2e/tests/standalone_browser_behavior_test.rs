@@ -1823,9 +1823,14 @@ fn run_with_background_oracles(
 
 fn run_browser_state(spec: &BrowserSpec) {
     execute_case(case(&spec.name, "browser_state_snapshot"), |evidence| {
-        let mut fixture = launch_browser(
+        let html = standalone_fixture_html().replace(
+            "</body>",
+            r#"<p><span title="18 November 2026, 09:20 UTC">1 month ago</span></p></body>"#,
+        );
+        let mut fixture = launch_browser_with_html(
             spec,
             &format!("{}-{}-browser-state", std::env::consts::OS, spec.name),
+            html,
         );
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("browser-state-{}", fixture.pid);
@@ -1846,12 +1851,36 @@ fn run_browser_state(spec: &BrowserSpec) {
             let tree = state["snapshot"].as_str().expect("indexed Chrome tree");
             assert!(tree.contains("counter=0"), "{tree}");
             assert!(
+                tree.contains("description=\"18 November 2026, 09:20 UTC\"")
+                    && tree.contains("StaticText \"1 month ago\""),
+                "{tree}"
+            );
+            assert!(
                 tree.lines()
                     .any(|line| line.contains("] button \"Increment\"")
                         && line.contains("bounds=")
                         && line.contains("#btn-increment")),
                 "{tree}"
             );
+            for query in ["1 month ago", "18 November 2026"] {
+                let filtered = fixture.driver.call(
+                    "get_browser_state",
+                    serde_json::json!({
+                        "session":session,"pid":fixture.pid,"window_id":fixture.window_id,
+                        "refresh_target_id":target,"tab_id":tab,
+                        "query":query
+                    }),
+                );
+                assert!(!filtered.is_error(), "query={query}: {}", filtered.text());
+                let filtered_tree = filtered.structured()["snapshot"]
+                    .as_str()
+                    .expect("filtered Chrome tree");
+                assert!(
+                    filtered_tree.contains("description=\"18 November 2026, 09:20 UTC\"")
+                        && filtered_tree.contains("StaticText \"1 month ago\""),
+                    "query={query}: {filtered_tree}"
+                );
+            }
             assert!(state["capture_id"].as_str().is_some_and(|s| !s.is_empty()));
             let encoded = response.raw["result"]["content"]
                 .as_array()

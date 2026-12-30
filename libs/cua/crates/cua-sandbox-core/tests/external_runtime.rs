@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use cua_sandbox_core::external::{ExternalRuntime, Registry, WithExternal};
 use cua_sandbox_core::placement::{Kind, Runtime, local_capabilities_with};
 use cua_sandbox_core::{
-    InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
-    RuntimeError, RuntimeResult,
+    DeleteOwned, InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec,
+    LocalSummary, RuntimeError, RuntimeResult,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -617,6 +617,8 @@ async fn exec_and_status_and_doctor_speak_the_protocol() {
 #[derive(Default)]
 struct Builtin {
     calls: Mutex<Vec<String>>,
+    /// Names it does not have.
+    missing: Vec<String>,
 }
 
 impl Builtin {
@@ -625,6 +627,12 @@ impl Builtin {
     }
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+    fn has(&self, name: &str) -> RuntimeResult<()> {
+        match self.missing.iter().any(|m| m == name) {
+            true => Err(RuntimeError::NotFound(name.into())),
+            false => Ok(()),
+        }
     }
 }
 
@@ -659,6 +667,7 @@ impl LocalRuntime for Builtin {
     }
     async fn status(&self, name: &str) -> RuntimeResult<InstanceStatus> {
         self.log(format!("status {name}"));
+        self.has(name)?;
         Ok(InstanceStatus::Running)
     }
     async fn status_on(&self, name: &str, runtime_type: &str) -> RuntimeResult<InstanceStatus> {
@@ -667,7 +676,14 @@ impl LocalRuntime for Builtin {
     }
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
         self.log(format!("delete {name}"));
-        Ok(())
+        self.has(name)
+    }
+    async fn delete_if_owned(&self, name: &str, _create_id: &str) -> RuntimeResult<DeleteOwned> {
+        self.log(format!("delete_if_owned {name}"));
+        Ok(match self.has(name) {
+            Ok(()) => DeleteOwned::Deleted,
+            Err(_) => DeleteOwned::NotFound,
+        })
     }
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
         self.log(format!("endpoints {name}"));
@@ -764,6 +780,44 @@ async fn calls_route_to_the_provider_that_owns_the_instance() {
         ]
     );
     assert_eq!(inner.calls(), ["start b1", "list", "stop b1"]);
+}
+
+/// A provider that cannot list its instances may still run the one asked
+/// for: "not found" by the built-in engines alone does not say it is gone.
+#[tokio::test]
+async fn an_instance_is_not_gone_while_a_provider_cannot_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::install(dir.path(), "acme", manifest("acme"));
+    f.fail("list", "unavailable", "the hypervisor is starting", "");
+    let inner = Arc::new(Builtin {
+        missing: vec!["ext1".into()],
+        ..Default::default()
+    });
+    // A new process: which provider `ext1` runs on is not known yet.
+    let rt = WithExternal::new(inner.clone(), Registry::with_dirs(vec![dir.path().into()]));
+    for e in [
+        rt.delete("ext1").await.unwrap_err(),
+        rt.status("ext1").await.unwrap_err(),
+        rt.delete_if_owned("ext1", "id").await.unwrap_err(),
+    ] {
+        assert!(!matches!(e, RuntimeError::NotFound(_)), "{e}");
+        let e = e.to_string();
+        assert!(e.contains("ext1") && e.contains("acme"), "{e}");
+    }
+    // The built-in engines' own instances do not depend on the provider.
+    rt.delete("b1").await.unwrap();
+
+    // The provider answers again: gone is gone, and what it lists it deletes.
+    std::fs::remove_file(f.state.join("list.code")).unwrap();
+    f.answer("list", json!([]));
+    let e = rt.delete("ext1").await.unwrap_err();
+    assert!(matches!(e, RuntimeError::NotFound(_)), "{e}");
+    f.answer(
+        "list",
+        json!([{"name": "ext1", "backend": "acme", "status": "running"}]),
+    );
+    rt.delete("ext1").await.unwrap();
+    assert!(f.verbs().iter().any(|v| v == "delete"));
 }
 
 /// Replaces the provider `name` in `dir` by a script that answers `info` as

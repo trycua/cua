@@ -104,7 +104,8 @@ def _result_path(value) -> str | None:
     """The file or directory that goes back to the caller (None: nothing)."""
     if value is None:
         return None
-    if isinstance(value, (str, os.PathLike)) and Path(value).exists():
+    # os.path.exists: "" and strings no path can hold (too long, NUL) are no files.
+    if isinstance(value, (str, os.PathLike)) and os.path.exists(value):
         return str(Path(value).resolve())
     out = Path(tempfile.mkdtemp(prefix="cua-result-"))
     if isinstance(value, (bytes, bytearray)):
@@ -376,16 +377,18 @@ def space_line(env=os.environ) -> str | None:
 # --------------------------------------------------------------------------
 # Run one member
 # --------------------------------------------------------------------------
-def export_launch_env(cluster) -> None:
-    """MASTER_ADDR/.../LOCAL_RANK for torch, MLX_HOSTFILE/MLX_RANK for MLX."""
+def export_launch_env(cluster) -> Path | None:
+    """MASTER_ADDR/.../LOCAL_RANK for torch, MLX_HOSTFILE/MLX_RANK for MLX.
+    Returns the hostfile: this process's own (other runs share the temp dir),
+    for the caller to remove."""
     os.environ.update(cluster._launch_env())
-    if cluster.world_size > 1:
-        tag = re.sub(r"[^A-Za-z0-9_.-]", "_", cluster.run_id or "local")
-        path = Path(tempfile.gettempdir()) / f"cua-mlx-hostfile-{tag}-a{cluster.attempt}-r{cluster.rank}.json"
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(cluster._mlx_hostfile()))
-        os.replace(tmp, path)
-        os.environ["MLX_HOSTFILE"] = str(path)
+    if cluster.world_size <= 1:
+        return None
+    fd, name = tempfile.mkstemp(prefix="cua-mlx-hostfile-", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(cluster._mlx_hostfile(), f)
+    os.environ["MLX_HOSTFILE"] = name
+    return Path(name)
 
 
 class _Syncer:
@@ -434,8 +437,9 @@ def run(fn) -> int:
     cluster.data_dir.mkdir(parents=True, exist_ok=True)
     live = Liveness().start() if os.environ.get("CUA_HEARTBEAT") else None
     syncer = None
+    hostfile = None
     try:
-        export_launch_env(cluster)
+        hostfile = export_launch_env(cluster)
         url = os.environ.get("CUA_CHECKPOINT_URL", "")
         sync = None
         if url:
@@ -469,6 +473,8 @@ def run(fn) -> int:
     finally:
         if live:
             live.stop()
+        if hostfile:
+            hostfile.unlink(missing_ok=True)
 
 
 def call_args(func, cluster) -> list:

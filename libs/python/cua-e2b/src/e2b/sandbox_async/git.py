@@ -292,11 +292,12 @@ class Git:
         clean, url_username, url_password = _split_credentials(url)
         if not (username or password):
             username, password = url_username, url_password
-        args = ["clone", clean]
+        args = ["clone"]
         if branch:
             args += ["--branch", branch, "--single-branch"]
         if depth:
             args += ["--depth", str(depth)]
+        args += ["--", clean]  # a URL like `--upload-pack=<program>` is no option
         if path:
             args.append(path)
         if not (username or password):
@@ -450,8 +451,9 @@ class Git:
         timeout=None,
         request_timeout=None,
     ):
+        # Without `--`, a name that is no branch but a file discards its changes.
         return await self._git(
-            ["checkout", branch], path, envs, user, cwd, timeout, request_timeout
+            ["checkout", branch, "--"], path, envs, user, cwd, timeout, request_timeout
         )
 
     async def delete_branch(

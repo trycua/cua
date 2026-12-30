@@ -333,6 +333,31 @@ def test_status_reports_file_names_as_they_are(guest):
     assert renamed.status == "renamed" and renamed.staged
 
 
+def test_checking_out_a_missing_branch_keeps_the_file_of_that_name(guest):
+    """`git checkout notes` restores the file `notes` when there is no such branch."""
+    git, repo = guest.sb.git, guest.home / "c"
+    do(git.init(str(repo)))
+    (repo / "notes").write_text("committed")
+    do(git.add(str(repo)))
+    do(git.commit(str(repo), "one"))
+    (repo / "notes").write_text("not committed yet")
+    with pytest.raises(CommandExitException):
+        do(git.checkout_branch(str(repo), "notes"))
+    assert (repo / "notes").read_text() == "not committed yet"
+    do(git.create_branch(str(repo), "topic"))
+    do(git.checkout_branch(str(repo), "main"))
+    assert do(git.status(str(repo))).current_branch == "main"
+
+
+def test_a_clone_url_is_not_read_as_an_option(guest, tmp_path):
+    """git runs the program that `--upload-pack` names."""
+    git, source, ran = guest.sb.git, tmp_path / "source", tmp_path / "ran"
+    do(git.init(str(source)))
+    with pytest.raises(CommandExitException):
+        do(git.clone(f"--upload-pack=touch {ran};", str(source), cwd=str(guest.home)))
+    assert not ran.exists()
+
+
 def test_credentials_in_the_clone_url_are_taken_out_of_it(guest, remote):
     url = remote.url.replace("://", f"://bot%40corp:{QUOTED}@")
     do(guest.sb.git.clone(url, cwd=str(guest.home)))

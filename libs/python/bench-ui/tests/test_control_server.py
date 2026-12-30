@@ -459,3 +459,26 @@ def test_a_page_that_never_answers_does_not_block_other_calls(child):
     finally:
         release.set()
         stuck.join(5)
+
+
+def test_a_script_larger_than_a_megabyte_runs(control, monkeypatch):
+    port, ran = control
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(port, TOKEN)})
+    script = "/*" + "x" * (3 * 1024 * 1024) + "*/ 42"
+    assert api.execute_javascript(1, script) == 42
+    assert ran == [script]
+
+
+@pytest.mark.parametrize("path", ["/eval", "/rect"])
+@pytest.mark.parametrize("body", ["[]", "null", '"text"', "7", "{"])
+def test_a_body_that_is_not_an_object_is_a_bad_request(control, path, body):
+    port, ran = control
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("POST", path, body, {"Authorization": f"Bearer {TOKEN}"})
+        response = connection.getresponse()
+        assert response.status == 400
+        assert json.loads(response.read()) == {"error": "invalid_json"}
+    finally:
+        connection.close()
+    assert not ran

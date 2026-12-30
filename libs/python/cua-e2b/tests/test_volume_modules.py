@@ -564,3 +564,11 @@ async def test_a_metadata_write_that_fails_is_raised_and_not_repeated(vol, backe
     with pytest.raises(VolumeException, match="quota exceeded"):
         await vol.write_file("f", "x", mode=0o600)
     assert len(tried) == 1
+
+
+@pytest.mark.parametrize("volume_id", ["..", "../../other", "", "a/b", ".hidden"])
+@pytest.mark.parametrize("cls", [AsyncVolume, Volume])
+def test_an_object_for_a_place_outside_the_volumes_is_refused(cls, volume_id):
+    """Its file calls would reach the rest of the user's Cua Volume."""
+    with pytest.raises(InvalidArgumentException, match="one folder name"):
+        cls(volume_id, "data")

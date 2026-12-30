@@ -46,6 +46,59 @@ def mock_posthog_client(monkeypatch):
 
 
 @pytest.fixture
+def real_posthog(clean_env, monkeypatch):
+    """The real PostHog client against a local server: `(received, hang)`.
+    While `hang` is set the server answers nothing."""
+    import gzip
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from cua_core.telemetry import posthog as ph_mod
+
+    received: list = []
+    hang, closing = threading.Event(), threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            received.append(body)
+            while hang.is_set() and not closing.wait(0.05):
+                pass
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(
+        ph_mod, "PUBLIC_POSTHOG_HOST", f"http://127.0.0.1:{server.server_address[1]}"
+    )
+    monkeypatch.setattr(ph_mod.PostHogTelemetryClient, "_singleton", None)
+    yield received, hang
+    closing.set()
+    hang.clear()
+    ph_mod.PostHogTelemetryClient.destroy_client()
+    server.shutdown()
+    server.server_close()
+
+
+def _returns_within(seconds, call):
+    """Whether `call` returns in time (run aside, so a hang fails the test)."""
+    import threading
+
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return not worker.is_alive()
+
+
+@pytest.fixture
 def no_network(monkeypatch):
     """Fail the test if anything tries to open a network connection."""
 
@@ -92,13 +145,63 @@ class TestTelemetryEnabled:
         monkeypatch.setenv("CUA_TELEMETRY", "1")
         assert is_telemetry_enabled() is True
 
-    def test_unreadable_machine_setting_keeps_default(self, clean_env):
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b"not = [valid toml\n",
+            b"\xff\xfe not utf-8",
+            b"x = " + b"[" * 100_000,
+            b'[telemetry]\nenabled = "flase"\n',
+            b"[telemetry]\nenabled = 1.0\n",
+            b"[telemetry]\nenabled = []\n",
+            b'telemetry = "off"\n',
+            b"telemetry = false\n",
+        ],
+        ids=["toml", "utf8", "nesting", "typo", "float", "array", "scalar-off", "scalar-false"],
+    )
+    def test_a_machine_setting_in_doubt_is_off(self, clean_env, content):
+        """The file may hold an opt-out: what cannot be understood is off."""
         from cua_core.telemetry import is_telemetry_enabled
 
         cua_home = clean_env / ".cua"
         cua_home.mkdir()
-        (cua_home / "config.toml").write_text("not = [valid toml\n")
+        (cua_home / "config.toml").write_bytes(content)
+        assert is_telemetry_enabled() is False
+
+    def test_a_machine_setting_that_cannot_be_opened_is_off(self, clean_env):
+        from cua_core.telemetry import is_telemetry_enabled
+
+        (clean_env / ".cua" / "config.toml").mkdir(parents=True)
+        assert is_telemetry_enabled() is False
+
+    @pytest.mark.parametrize(
+        "content", ["", "[telemetry]\n", 'telemetry = "on"\n', "[telemetry]\nenabled = 1\n"]
+    )
+    def test_a_machine_setting_unset_or_on_keeps_telemetry_on(self, clean_env, content):
+        from cua_core.telemetry import is_telemetry_enabled
+
+        cua_home = clean_env / ".cua"
+        cua_home.mkdir()
+        (cua_home / "config.toml").write_text(content)
         assert is_telemetry_enabled() is True
+
+    @pytest.mark.parametrize("home", ["", None])
+    def test_the_machine_setting_is_found_without_home(self, clean_env, monkeypatch, home):
+        """A service may run without HOME; its account still has a home."""
+        pwd = pytest.importorskip("pwd")
+        from types import SimpleNamespace
+
+        from cua_core.telemetry import is_telemetry_enabled
+
+        (clean_env / ".cua").mkdir()
+        (clean_env / ".cua" / "config.toml").write_text('[telemetry]\nenabled = "off"\n')
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(clean_env)))
+        monkeypatch.delenv("USERPROFILE")
+        if home is None:
+            monkeypatch.delenv("HOME")
+        else:
+            monkeypatch.setenv("HOME", home)
+        assert is_telemetry_enabled() is False
 
     def test_telemetry_disabled_with_legacy_flag(self, clean_env, monkeypatch):
         monkeypatch.setenv("CUA_TELEMETRY_ENABLED", "false")
@@ -120,7 +223,9 @@ class TestTelemetryEnabled:
 
         assert is_telemetry_enabled() is True
 
-    @pytest.mark.parametrize("value", ["0", "false", "no", "off"])
+    @pytest.mark.parametrize(
+        "value", ["0", "false", "no", "off", "disable", "disabled", "flase", "none"]
+    )
     def test_cua_telemetry_off(self, clean_env, monkeypatch, value):
         monkeypatch.setenv("CUA_TELEMETRY", value)
         from cua_core.telemetry import is_telemetry_enabled
@@ -155,7 +260,19 @@ class TestTelemetryEnabled:
 
         assert is_telemetry_enabled() is False
 
-    @pytest.mark.parametrize("ci_var", list(CI_ENV_VARS))
+    @pytest.mark.parametrize(
+        "ci_var",
+        [
+            *CI_ENV_VARS,
+            "TEAMCITY_VERSION",
+            "TRAVIS",
+            "APPVEYOR",
+            "BITBUCKET_BUILD_NUMBER",
+            "CODEBUILD_BUILD_ID",
+            "DRONE",
+            "HUDSON_URL",
+        ],
+    )
     def test_ci_defaults_off(self, clean_env, monkeypatch, ci_var):
         monkeypatch.setenv(ci_var, "true")
         from cua_core.telemetry import is_telemetry_enabled
@@ -456,6 +573,53 @@ class TestOtelExport:
             assert b"host-secret" not in body
             assert b"cua-sdk" in body
 
+    def test_nothing_is_exported_after_an_opt_out(self, collector, monkeypatch):
+        """`cua telemetry off`, or a `.env` loaded late, in a running process."""
+        from cua_core.telemetry import otel
+
+        with otel.create_span("op"):
+            otel.record_operation("op", 0.1)
+        monkeypatch.setenv("DO_NOT_TRACK", "1")
+        otel._shutdown_otel()
+        assert collector == []
+
+    def test_nothing_is_recorded_after_an_opt_out(self, collector, monkeypatch):
+        from cua_core.telemetry import otel
+
+        otel.record_operation("before", 0.1)
+        monkeypatch.setenv("CUA_TELEMETRY", "0")
+        otel.record_operation("while-off", 0.1)
+        otel.record_error("while-off", "while-off")
+        with otel.create_span("while-off") as span:
+            assert span is None
+        monkeypatch.setenv("CUA_TELEMETRY", "1")
+        otel.record_operation("after", 0.1)
+        otel._shutdown_otel()
+
+        sent = b"".join(body for _, _, body in collector)
+        assert b"before" in sent and b"after" in sent
+        assert b"while-off" not in sent
+
+    def test_the_applications_timeout_does_not_hold_up_the_exit(self, collector, monkeypatch):
+        """`OTEL_EXPORTER_OTLP_TIMEOUT` is for the application's collector."""
+        from cua_core.telemetry import otel
+
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "3600")
+        import requests
+
+        timeouts = []
+        send = requests.Session.send
+
+        def spy(self, request, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            return send(self, request, **kwargs)
+
+        monkeypatch.setattr(requests.Session, "send", spy)
+        with otel.create_span("op"):
+            otel.record_operation("op", 0.1)
+        otel._shutdown_otel()
+        assert len(timeouts) == 2 and max(timeouts) <= 5
+
     def test_a_failed_span_has_no_exception_text(self, collector):
         from cua_core.telemetry import otel
 
@@ -569,3 +733,126 @@ class TestPostHogQueue:
         client.record_event("fourth")
         assert sent == ["first", "third", "fourth"]
         assert factory.call_count == 1
+
+
+class TestPostHogDelivery:
+    """The real client: what is sent, and how long that may take."""
+
+    def test_events_are_sent_on_flush_and_on_destroy(self, real_posthog):
+        from cua_core.telemetry import record_event
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        received, _ = real_posthog
+        record_event("event-flushed")
+        assert PostHogTelemetryClient.get_client().flush() is True
+        assert b"event-flushed" in b"".join(received)
+        record_event("event-destroyed")
+        PostHogTelemetryClient.destroy_client()
+        assert b"event-destroyed" in b"".join(received)
+
+    @pytest.mark.parametrize("then", ["record", "flush", "destroy"])
+    def test_events_pending_at_an_opt_out_are_dropped(self, real_posthog, monkeypatch, then):
+        import threading
+        import time
+
+        from cua_core.telemetry import posthog as ph_mod
+        from cua_core.telemetry import record_event
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        received, hang = real_posthog
+        real = ph_mod.posthog.Posthog
+        monkeypatch.setattr(
+            ph_mod.posthog, "Posthog", lambda *a, **k: real(*a, **k, flush_interval=0.1)
+        )
+        client = PostHogTelemetryClient.get_client()
+        # The first upload is under way, so the second event waits its turn.
+        hang.set()
+        record_event("event-under-way")
+        for _ in range(100):
+            if received:
+                break
+            time.sleep(0.05)
+        record_event("event-queued")
+
+        monkeypatch.setenv("CUA_TELEMETRY", "0")
+        call = {
+            "record": lambda: record_event("event-after"),
+            "flush": client.flush,
+            "destroy": PostHogTelemetryClient.destroy_client,
+        }[then]
+        worker = threading.Thread(target=call, daemon=True)
+        worker.start()
+        worker.join(0.3)
+        hang.clear()  # the network is back
+        worker.join(8)
+        time.sleep(0.7)
+        sent = b"".join(received)
+        assert b"event-under-way" in sent
+        assert b"event-queued" not in sent and b"event-after" not in sent
+
+    def test_telemetry_can_be_turned_on_again(self, real_posthog, monkeypatch):
+        from cua_core.telemetry import record_event
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        received, _ = real_posthog
+        monkeypatch.setenv("CUA_TELEMETRY", "0")
+        record_event("event-off")
+        monkeypatch.setenv("CUA_TELEMETRY", "1")
+        record_event("event-on")
+        assert PostHogTelemetryClient.get_client().flush() is True
+        assert b"event-on" in b"".join(received) and b"event-off" not in b"".join(received)
+
+    @pytest.mark.parametrize("how", ["flush", "destroy"])
+    def test_a_dead_network_does_not_block_the_caller(self, real_posthog, how):
+        from cua_core.telemetry import record_event
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        _, hang = real_posthog
+        hang.set()
+        record_event("event")
+        client = PostHogTelemetryClient.get_client()
+        call = client.flush if how == "flush" else PostHogTelemetryClient.destroy_client
+        assert _returns_within(8, call)
+
+    def test_uploads_are_bounded_for_the_exit_of_the_process(self, clean_env, mock_posthog_client):
+        """The exit hook of posthog 7 waits for the upload in flight."""
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        factory, _ = mock_posthog_client
+        PostHogTelemetryClient()
+        options = factory.call_args.kwargs
+        assert options["timeout"] * (options["max_retries"] + 1) <= 10
+
+    def test_two_threads_share_one_client(self, clean_env, mock_posthog_client):
+        import threading
+        import time
+
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        factory, instance = mock_posthog_client
+
+        def slow(*_args, **_kwargs):
+            time.sleep(0.1)
+            return instance
+
+        factory.side_effect = slow
+        clients: list = []
+        threads = [
+            threading.Thread(target=lambda: clients.append(PostHogTelemetryClient.get_client()))
+            for _ in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len({id(client) for client in clients}) == 1
+        assert factory.call_count == 1
+
+
+def test_events_carry_the_version_of_the_package():
+    from importlib.metadata import version
+
+    import cua_core
+    from cua_core.telemetry import otel
+
+    assert cua_core.__version__ == otel._get_sdk_version() == version("cua-core")

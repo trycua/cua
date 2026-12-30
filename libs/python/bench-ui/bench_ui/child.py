@@ -85,6 +85,15 @@ def _content_app(html_content: str | None = None, folder_path: str | None = None
     return app
 
 
+async def _json_object(request: web.Request) -> Optional[dict]:
+    """The JSON object in the body of ``request``, or None."""
+    try:
+        data = await request.json()
+    except (ValueError, LookupError, RecursionError):  # LookupError: an unknown charset
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _control_app(window: webview.Window, ready_event: threading.Event, token: str):
     """``/rect`` and ``/eval``, only for callers that have ``token``.
 
@@ -93,9 +102,8 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
     """
 
     async def rect_handler(request: web.Request):
-        try:
-            data = await request.json()
-        except Exception:
+        data = await _json_object(request)
+        if data is None:
             return web.json_response({"error": "invalid_json"}, status=400)
         selector = data.get("selector")
         space = data.get("space", "window")
@@ -157,9 +165,8 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
         return web.json_response({"rect": result})
 
     async def eval_handler(request: web.Request):
-        try:
-            data = await request.json()
-        except Exception:
+        data = await _json_object(request)
+        if data is None:
             return web.json_response({"error": "invalid_json"}, status=400)
         code = data.get("javascript") or data.get("code")
         if not isinstance(code, str):
@@ -176,7 +183,12 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
             return web.json_response({"error": str(e)}, status=500)
         return web.json_response({"result": result})
 
-    app = web.Application(middlewares=[_require_loopback_host, _require_control_access(token)])
+    app = web.Application(
+        middlewares=[_require_loopback_host, _require_control_access(token)],
+        # Only the holder of the token gets to send a body, and a script may be
+        # larger than aiohttp's default of 1 MiB. 0: no limit.
+        client_max_size=0,
+    )
     app.router.add_post("/rect", rect_handler)
     app.router.add_post("/eval", eval_handler)
     return app

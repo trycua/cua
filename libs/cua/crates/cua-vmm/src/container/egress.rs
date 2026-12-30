@@ -3783,9 +3783,9 @@ mod tests {
             "192.168.0.0/16",
         ]
         .into_iter()
-        .chain(crate::network::METADATA)
         .chain(crate::network::DEFAULT_DENY_RESERVED)
         .map(|s| Net::parse(s).unwrap())
+        .chain(crate::network::metadata_nets())
         .collect();
         for pool in &pool_nets {
             for bad in &excluded {

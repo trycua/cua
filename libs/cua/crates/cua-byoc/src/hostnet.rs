@@ -18,9 +18,9 @@
 //! (`docker0`, `br-*`), first match wins:
 //!
 //! 1. DNS (port 53) to the resolver the computer itself uses, so names work;
-//! 2. the **platform denies**: the metadata services of AWS, Google Cloud,
-//!    Azure, Alibaba and ECS (`169.254.169.254`, `169.254.170.2`,
-//!    `fd00:ec2::254`, `168.63.129.16`, `100.100.100.200`);
+//! 2. the **platform denies**: the metadata and credentials services of AWS
+//!    (ECS and EKS too), Google Cloud, Azure and Alibaba
+//!    ([`METADATA_V4`], [`METADATA_V6`]);
 //! 3. the computer's **own network**: the VPC or VNet and the subnet the
 //!    machine sits in, read at boot;
 //! 4. the **default denies**: private, shared, link-local, loopback,
@@ -39,20 +39,9 @@
 //! a VM Space runs behind its own network namespace, where the per-Space
 //! rules apply.
 
+use cua_vmm::network::{METADATA_V4, METADATA_V6};
+
 use crate::bootstrap::sh_quote;
-
-/// Addresses of cloud services a Space never reaches, whatever its settings:
-/// AWS and Google Cloud and most clouds' metadata (`169.254.169.254`), the ECS
-/// task credentials endpoint, Azure's wire server, Alibaba's metadata.
-pub const PLATFORM_DENY_V4: &[&str] = &[
-    "169.254.169.254/32",
-    "169.254.170.2/32",
-    "168.63.129.16/32",
-    "100.100.100.200/32",
-];
-
-/// The IPv6 form of the AWS metadata service.
-pub const PLATFORM_DENY_V6: &[&str] = &["fd00:ec2::254/128"];
 
 /// Ranges blocked unless a Space's network settings lift them where the
 /// machine allows it: this host layer never lifts them.
@@ -263,8 +252,8 @@ if [ "${{CUA_NET_DRY:-0}}" = 1 ] || command -v ip6tables >/dev/null 2>&1; then
 fi
 "#,
         provider = sh_quote(net.provider),
-        platform_v4 = list(PLATFORM_DENY_V4),
-        platform_v6 = list(PLATFORM_DENY_V6),
+        platform_v4 = list(&METADATA_V4),
+        platform_v6 = list(&METADATA_V6),
         default_v4 = list(DEFAULT_DENY_V4),
         default_v6 = list(DEFAULT_DENY_V6),
     );
@@ -505,6 +494,7 @@ mod tests {
         for ip_s in [
             "169.254.169.254",
             "169.254.170.2",
+            "169.254.170.23",
             "168.63.129.16",
             "100.100.100.200",
         ] {
@@ -520,6 +510,26 @@ mod tests {
         assert!(!forwarded(&r, ip("169.254.1.1"), "tcp", 80));
         assert!(!forwarded(&r, ip("224.0.0.251"), "udp", 5353));
         assert!(!forwarded(&r, ip("255.255.255.255"), "udp", 67));
+    }
+
+    /// Each endpoint has a rule of its own, not only the default denies'.
+    #[test]
+    fn every_metadata_endpoint_is_a_platform_deny() {
+        let lines = run_dry(&aws(), "", "");
+        let alibaba_v4 = format!("{}/32", Ipv4Addr::new(100, 100, 100, 200));
+        for (tool, net) in [
+            ("iptables", "169.254.169.254/32"),
+            ("iptables", "169.254.170.2/32"),
+            ("iptables", "169.254.170.23/32"),
+            ("iptables", "168.63.129.16/32"),
+            ("iptables", alibaba_v4.as_str()),
+            ("ip6tables", "fd00:ec2::23/128"),
+            ("ip6tables", "fd00:ec2::254/128"),
+            ("ip6tables", "fd20:ce::254/128"),
+        ] {
+            let want = format!("{tool} -A CUA-SPACE-GUARD -d {net} -j DROP");
+            assert!(lines.contains(&want), "missing {want}");
+        }
     }
 
     #[test]

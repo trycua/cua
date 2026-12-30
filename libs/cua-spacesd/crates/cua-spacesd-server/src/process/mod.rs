@@ -118,7 +118,10 @@ pub struct ProcessEntry {
     /// `StartProcessRequest.epoch` (0: unfenced).
     epoch: u64,
     config: ProcessConfig,
-    pty: Option<PtyMaster>,
+    /// Set when it runs under a PTY. The master is let go as the process
+    /// ends: an ended entry is kept for a while, and must not keep a
+    /// terminal with it.
+    pty: Option<Mutex<Option<PtyMaster>>>,
     started_at: SystemTime,
     output: Arc<Output>,
     input: tokio::sync::Mutex<InputState>,
@@ -142,6 +145,11 @@ impl ProcessEntry {
     /// Its output ring.
     pub fn output(&self) -> &Arc<Output> {
         &self.output
+    }
+
+    /// Its PTY, while it has one and has not ended.
+    fn pty_master(&self) -> Option<PtyMaster> {
+        self.pty.as_ref()?.lock().expect("pty lock").clone()
     }
 
     /// Waits until it has ended, and how.
@@ -761,11 +769,23 @@ impl ProcessManager {
             }
             Ok(Started::Failed(end))
         };
-        if !spec.cwd.is_dir() {
+        // Only what is certain is refused here. This process may not be able to
+        // look at a directory that the process's own user can enter.
+        let bad_cwd = match std::fs::metadata(&spec.cwd) {
+            Ok(meta) if meta.is_dir() => None,
+            Ok(_) => Some("is not a directory"),
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                    Some("does not exist")
+                }
+                _ => None,
+            },
+        };
+        if let Some(why) = bad_cwd {
             return failed(
                 self,
                 ProcessEnd {
-                    error: format!("working directory {} does not exist", spec.cwd.display()),
+                    error: format!("working directory {} {why}", spec.cwd.display()),
                     ended_at: Some(crate::util::now_ts()),
                     ..Default::default()
                 },
@@ -782,7 +802,11 @@ impl ProcessManager {
                 let message = if error.kind() == std::io::ErrorKind::NotFound {
                     format!("executable not found: {}", spec.command)
                 } else {
-                    format!("failed to start {}: {error}", spec.command)
+                    format!(
+                        "failed to start {} in {}: {error}",
+                        spec.command,
+                        spec.cwd.display()
+                    )
                 };
                 return failed(
                     self,
@@ -815,7 +839,7 @@ impl ProcessManager {
             request_id: request.request_id.clone(),
             epoch: request.epoch,
             config,
-            pty: pty.clone(),
+            pty: pty.clone().map(|master| Mutex::new(Some(master))),
             started_at,
             output: Arc::new(if request_id.is_empty() {
                 Output::new(scrollback)
@@ -895,7 +919,7 @@ impl ProcessManager {
             // ConPTY keeps the output pipe open after the child exits;
             // closing the pseudo console lets the reader reach EOF.
             #[cfg(windows)]
-            if let Some(master) = waited.pty.clone() {
+            if let Some(master) = waited.pty_master() {
                 let _ = tokio::task::spawn_blocking(move || master.close()).await;
             }
             // Drain what the readers still have, bounded.
@@ -925,6 +949,9 @@ impl ProcessManager {
                 Err(error) => end.error = format!("wait failed: {error}"),
             }
             *waited.end.lock().expect("end lock") = Some((end.clone(), Instant::now()));
+            if let Some(pty) = &waited.pty {
+                pty.lock().expect("pty lock").take();
+            }
             if !waited.request_id.is_empty() {
                 // Recorded before the output closes, so a client that saw
                 // `ProcessEnd` finds the outcome in the ledger.
@@ -1611,20 +1638,22 @@ impl ProcessService for ProcessServiceImpl {
     ) -> Result<Response<ResizePtyResponse>, Status> {
         let body = request.into_inner();
         let entry = self.manager.select(body.process.as_ref())?;
-        let Some(master) = &entry.pty else {
+        if entry.pty.is_none() {
             return Err(status(
                 Code::FailedPrecondition,
                 ErrorReason::Unspecified,
                 "process does not run under a PTY",
             ));
-        };
+        }
         let size = body
             .size
             .ok_or_else(|| crate::error::invalid("size is required"))?;
         if size.cols == 0 || size.rows == 0 {
             return Err(crate::error::invalid("cols and rows must be at least 1"));
         }
-        master
+        entry
+            .pty_master()
+            .ok_or_else(process_exited)?
             .resize(
                 size.cols.min(u16::MAX as u32) as u16,
                 size.rows.min(u16::MAX as u32) as u16,
@@ -1939,6 +1968,101 @@ mod tests {
             Started::Replay(record) => record,
             _ => panic!("expected a ledger replay"),
         }
+    }
+
+    /// Whether this process holds the master of the terminal `slave`.
+    #[cfg(unix)]
+    fn holds_master_of(slave: &str) -> bool {
+        extern "C" {
+            fn ptsname_r(fd: libc::c_int, buf: *mut libc::c_char, len: usize) -> libc::c_int;
+        }
+        (0..4096).any(|fd| {
+            let mut name = [0u8; 128];
+            // SAFETY: a buffer of the given length; a descriptor that is
+            // closed or not a master is an error.
+            let rc = unsafe { ptsname_r(fd, name.as_mut_ptr().cast(), name.len()) };
+            let len = name.iter().position(|b| *b == 0).unwrap_or(0);
+            rc == 0 && &name[..len] == slave.as_bytes()
+        })
+    }
+
+    /// Ended processes stay listed; their terminals must not stay open, or
+    /// enough short commands use up every terminal and descriptor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_process_lets_go_of_its_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        // The line end is printf's: not every `tty` ends its line (uutils
+        // 0.10, the one in Ubuntu 26.04, does not).
+        let line = r#"printf '%s\n' "$(tty)"; read line"#;
+        let mut request = sh(dir.path(), line, "", 0);
+        request.pty = Some(cua_proto::env::v1::PtyConfig::default());
+        let entry = new_entry(manager.start(&request).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let slave = loop {
+            let read = entry.output.read_from(0, 1024);
+            let text: Vec<u8> = read.chunks.iter().flat_map(|c| c.data.to_vec()).collect();
+            let text = String::from_utf8(text).unwrap();
+            if let Some((name, _)) = text.split_once("\r\n") {
+                break name.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no line with the terminal's name: output {text:?}, end {:?}",
+                entry.end_event()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(
+            holds_master_of(&slave),
+            "{slave} is not found while it runs"
+        );
+
+        let input = cua_proto::env::v1::ProcessInput {
+            input: Some(Input::Pty(b"\n".to_vec())),
+        };
+        apply_input(&entry, Some(&input), 0, "").await.unwrap();
+        exited(&entry).await;
+        while holds_master_of(&slave) {
+            assert!(Instant::now() < deadline, "{slave} is still open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let listed = manager.list(true, "");
+        assert!(listed.iter().any(|p| p.pid == entry.pid() && p.pty));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_working_directory_out_of_reach_is_not_called_missing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root reaches everything.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        let cwd = locked.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let manager = manager_in(dir.path());
+        let error = |cwd: &std::path::Path| match manager.start(&sh(cwd, "true", "", 0)) {
+            Ok(Started::Failed(end)) => end.error,
+            _ => panic!("it started"),
+        };
+        mode(0o000);
+        let out_of_reach = error(&cwd);
+        mode(0o700);
+        assert!(
+            out_of_reach.contains("ermission denied") && !out_of_reach.contains("does not exist"),
+            "{out_of_reach}"
+        );
+        assert!(error(&locked.join("none")).contains("does not exist"));
+        let file = locked.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(error(&file).contains("is not a directory"));
     }
 
     #[cfg(unix)]

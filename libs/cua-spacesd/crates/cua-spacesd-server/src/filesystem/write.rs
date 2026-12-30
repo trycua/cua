@@ -117,13 +117,10 @@ fn open_output(target: &WriteTarget) -> Result<Opened, Status> {
         options.append(true).create(true);
         None
     } else {
-        let name = target
-            .dest
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "file".into());
         options.write(true).create_new(true);
-        Some(parent_of(&target.dest).join(format!(".{name}.cua-{}.part", random_id(6))))
+        // Without the destination's name, which may already be as long as a
+        // name can be.
+        Some(parent_of(&target.dest).join(format!(".cua-{}.part", random_id(12))))
     };
     #[cfg(unix)]
     {

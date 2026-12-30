@@ -22,6 +22,7 @@ import {
   TransactionalLimitExceeded,
   TransactionalUnsupported,
 } from "../dist/transactional.js"
+import { exit, FakeSpacesd } from "./fakes.mjs"
 import { context, open } from "./fixture.mjs"
 import { CountingSnapshots, LocalSpacesd, workspaceListing } from "./local-space.mjs"
 
@@ -249,6 +250,19 @@ test("a call that makes a file unreadable ends transactional mode instead of dro
   } finally {
     await s.close()
   }
+})
+
+test("a file name or link target that is not UTF-8 is refused, not recorded under another name", async () => {
+  // Scripted output: some file systems (APFS) cannot hold such a name.
+  const latin1 = (text) => ({ kind: 0, offset: 0n, data: new Uint8Array(Buffer.from(text, "latin1")).buffer })
+  const spacesd = (stat, hashes) => new FakeSpacesd((command) => [latin1(command.args[1].includes("STAT=") ? stat : hashes), exit({ code: 0 })])
+  const refused = (e) => e instanceof TransactionalUnsupported && /not UTF-8/.test(e.message)
+  const sum = "a".repeat(64)
+  await assert.rejects(scan(spacesd("regular file|644|3|./caf\xe9.txt\n", `${sum}  ./caf\xe9.txt\n`), "/work", limits), refused)
+  await assert.rejects(scan(spacesd("symbolic link|777|4|./link\n", "L|./link|caf\xe9\n"), "/work", limits), refused)
+  const utf8 = Buffer.from("café.txt").toString("latin1")
+  const kept = await scan(spacesd(`regular file|644|3|./${utf8}\n`, `${sum}  ./${utf8}\n`), "/work", limits)
+  assert.deepEqual([...kept.keys()], ["café.txt"])
 })
 
 test("names the scan refuses can still be deleted", async () => {

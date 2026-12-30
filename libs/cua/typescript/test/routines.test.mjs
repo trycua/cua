@@ -366,6 +366,32 @@ test("stop and start during a tick leave one loop, and a stopped loop starts not
   assert.equal(ticks, 0)
 })
 
+test("a failing subscriber neither undoes a change nor crashes the process", async (t) => {
+  const unhandled = []
+  const onUnhandled = (e) => unhandled.push(e)
+  process.on("unhandledRejection", onUnhandled)
+  t.after(() => process.off("unhandledRejection", onUnhandled))
+  let release
+  const store = new RoutineStore(memoryStorage(), { fire: () => new Promise((resolve) => (release = resolve)) })
+  store.fireTimeoutSeconds = 0.02
+  let told = 0
+  store.subscribe(() => {
+    throw new Error("broken view")
+  })
+  store.subscribe(() => told++)
+  store.create({ botID: "bot", title: "A", prompt: "p", schedule: { kind: "everyMinutes", minutes: 1 }, now: t0 })
+  assert.equal(told, 1, "the other subscribers still hear of it")
+  assert.equal(store.routines.length, 1)
+  const fired = await store.tick(new Date(t0.getTime() + 61_000))
+  assert.deepEqual(fired.map((f) => f.firing.kind), ["failed"])
+  // The runner answers after its time limit: nobody awaits this any more.
+  release({ kind: "started", runId: "late" })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(unhandled, [])
+  assert.equal(store.routines[0].lastRunID, "late")
+  assert.ok(store.log.some((l) => l.firing.kind === "failed" && /broken view/.test(l.firing.reason)))
+})
+
 class Messenger {
   delivered = []
   replies = new Map()

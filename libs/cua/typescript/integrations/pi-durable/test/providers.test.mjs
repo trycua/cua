@@ -212,6 +212,22 @@ test("a stale driver can neither checkpoint, restore, delete a checkpoint nor ov
   assert.equal(readFileSync(join(cwd, "a.txt"), "utf8"), "old")
 })
 
+test("checkpoints cannot be kept inside the tree a restore empties", () => {
+  const spaces = localSpaces(new LocalSpacesd(mkdtempSync(join(tmpdir(), "pi-nested-"))))
+  for (const options of [
+    { root: "/work", guestDir: "/work/.checkpoints" },
+    { root: "/work/", guestDir: "/work" },
+    { root: "/work", guestDir: "/other/../work/.checkpoints" },
+    { root: "/work", guestDir: "/work/..checkpoints" },
+    { root: "/var/tmp" },
+    { root: "/" },
+  ]) {
+    assert.throws(() => new WorkspaceSnapshots({ spaces, ...options }), /inside the workspace/, JSON.stringify(options))
+  }
+  new WorkspaceSnapshots({ spaces, root: "/work", guestDir: "/work-checkpoints" })
+  new WorkspaceSnapshots({ spaces, root: "/work/tree", guestDir: "/work" })
+})
+
 test("a damaged archive leaves the workspace as it was", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-damaged-"))
   const cwd = join(dir, "ws")

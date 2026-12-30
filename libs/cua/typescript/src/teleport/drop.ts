@@ -32,8 +32,10 @@ function isAbsolute(p: string): boolean {
 }
 
 function trimSeparators(p: string): string {
-  const t = p.replace(/[/\\]+$/, "")
-  return t === "" ? p : t
+  // Not a regex: one anchored at the end backtracks over every run of slashes.
+  let end = p.length
+  while (end > 0 && (p[end - 1] === "/" || p[end - 1] === "\\")) end--
+  return end === 0 ? p : p.slice(0, end)
 }
 
 function percentDecode(s: string): string | null {

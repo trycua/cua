@@ -325,6 +325,19 @@ test("a thread's events stop when the run settles, with a state event per change
   assert.deepEqual(events.filter((e) => e.kind === "text").map((e) => e.text), ["working", "wrote /root/out/a.md", "done"])
 })
 
+test("events not read before a watch ended come with the next one", async () => {
+  const space = scriptedSpace(["awaiting_input"], ["wrote /root/out/a.md, see https://x.dev/a\nDeploy? [y/N]"])
+  const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
+  const seen = []
+  for await (const e of thread.events({ intervalMs: 1 })) {
+    seen.push(e)
+    break
+  }
+  for await (const e of thread.events({ intervalMs: 1 })) seen.push(e)
+  assert.deepEqual(seen.map((e) => e.kind), ["text", "link", "file", "approval_request", "state"])
+  assert.deepEqual(seen.map((e) => e.seq), [0, 1, 2, 3, 4])
+})
+
 test("event numbers grow over a whole thread, state events included", async () => {
   const space = scriptedSpace(["running", "idle"], ["one\n", "one\ntwo\n"])
   const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
@@ -740,6 +753,22 @@ test("a logged or serialized MCP client does not show the bearer", async () => {
     const shown = inspect(s, { depth: 9 }) + JSON.stringify(s)
     assert.doesNotMatch(shown, /daemon-token|sess-1/)
   })
+})
+
+test("a failed MCP request does not put a credential in its error", async () => {
+  const message = { jsonrpc: "2.0", id: 1, method: "initialize" }
+  // fetch quotes the header it refuses (a token pasted with a line break), and a URL with a password.
+  for (const options of [
+    { url: "http://127.0.0.1:9", token: "secret-1\nsecret-2\n" },
+    { url: "https://user:secret-1@secret-2@127.0.0.1:9" },
+  ]) {
+    await assert.rejects(new McpHttpTransport(options).send(message), (e) => {
+      assert.ok(e instanceof TransportError)
+      assert.match(e.message, /initialize: the daemon at https?:.*127\.0\.0\.1:9\/mcp did not answer/)
+      assert.doesNotMatch(inspect(e, { depth: 9 }), /secret-/)
+      return true
+    })
+  }
 })
 
 test("closing an MCP client gives up on a daemon that does not answer", async (t) => {

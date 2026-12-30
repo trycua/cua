@@ -5,13 +5,13 @@
 //! sandboxed app, and the indicator of a shared window.
 
 use super::*;
-use crate::event_cache::Bounded;
+use crate::event_cache::{jittered_observer_ttl, Bounded};
 type ProcessStartStamp = (u64, u64);
 use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, Once, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -22,6 +22,7 @@ const PANEL_SERVICE_CACHE_TTL: Duration = Duration::from_secs(60);
 struct CachedPanelService {
     stamp: ProcessStartStamp,
     is_panel: bool,
+    responsible_pid: Option<i32>,
     fetched_at: Instant,
     last_used: u64,
 }
@@ -39,7 +40,12 @@ impl PanelServiceCache {
         }
     }
 
-    fn lookup(&mut self, pid: i32, stamp: ProcessStartStamp, now: Instant) -> Option<bool> {
+    fn lookup(
+        &mut self,
+        pid: i32,
+        stamp: ProcessStartStamp,
+        now: Instant,
+    ) -> Option<(bool, Option<i32>)> {
         let entry = self.entries.get_mut(&pid)?;
         if entry.stamp != stamp
             || now
@@ -52,10 +58,17 @@ impl PanelServiceCache {
         }
         self.clock = self.clock.wrapping_add(1);
         entry.last_used = self.clock;
-        Some(entry.is_panel)
+        Some((entry.is_panel, entry.responsible_pid))
     }
 
-    fn remember(&mut self, pid: i32, stamp: ProcessStartStamp, is_panel: bool, now: Instant) {
+    fn remember(
+        &mut self,
+        pid: i32,
+        stamp: ProcessStartStamp,
+        is_panel: bool,
+        responsible_pid: Option<i32>,
+        now: Instant,
+    ) {
         if !self.entries.contains_key(&pid) && self.entries.len() >= MAX_PANEL_SERVICE_CACHE_ENTRIES
         {
             self.entries.retain(|_, entry| {
@@ -77,6 +90,7 @@ impl PanelServiceCache {
             CachedPanelService {
                 stamp,
                 is_panel,
+                responsible_pid: responsible_pid.filter(|&resp| resp > 0),
                 fetched_at: now,
                 last_used: self.clock,
             },
@@ -174,10 +188,21 @@ fn path_is_open_save_panel_service(path: &str) -> bool {
         && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
 }
 
+fn responsible_pid_of(pid: i32) -> Option<i32> {
+    if pid <= 0 {
+        return None;
+    }
+    let resp = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+    (resp > 0).then_some(resp)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelServiceProbe {
     NotService,
-    Service(ProcessStartStamp),
+    Service {
+        stamp: ProcessStartStamp,
+        responsible_pid: Option<i32>,
+    },
     ServiceWithoutStamp,
 }
 
@@ -187,19 +212,23 @@ fn probe_open_save_panel_service_with(
     now: Instant,
     get_stamp: impl FnOnce(i32) -> Option<ProcessStartStamp>,
     executable_path: impl FnOnce(i32) -> Option<String>,
+    get_responsible: impl FnOnce(i32) -> Option<i32>,
 ) -> PanelServiceProbe {
     if pid <= 0 {
         return PanelServiceProbe::NotService;
     }
     let stamp = get_stamp(pid);
     if let Some(stamp) = stamp {
-        if let Some(hit) = cache
+        if let Some((is_panel, responsible_pid)) = cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .lookup(pid, stamp, now)
         {
-            return if hit {
-                PanelServiceProbe::Service(stamp)
+            return if is_panel {
+                PanelServiceProbe::Service {
+                    stamp,
+                    responsible_pid,
+                }
             } else {
                 PanelServiceProbe::NotService
             };
@@ -209,13 +238,24 @@ fn probe_open_save_panel_service_with(
         return PanelServiceProbe::NotService;
     };
     let is_panel = path_is_open_save_panel_service(&path);
+    let responsible_pid = if is_panel {
+        get_responsible(pid).filter(|&resp| resp > 0)
+    } else {
+        None
+    };
     if let Some(stamp) = stamp {
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remember(pid, stamp, is_panel, now);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remember(
+            pid,
+            stamp,
+            is_panel,
+            responsible_pid,
+            now,
+        );
         if is_panel {
-            PanelServiceProbe::Service(stamp)
+            PanelServiceProbe::Service {
+                stamp,
+                responsible_pid,
+            }
         } else {
             PanelServiceProbe::NotService
         }
@@ -232,9 +272,17 @@ fn is_open_save_panel_service_with(
     now: Instant,
     get_stamp: impl FnOnce(i32) -> Option<ProcessStartStamp>,
     executable_path: impl FnOnce(i32) -> Option<String>,
+    get_responsible: impl FnOnce(i32) -> Option<i32>,
 ) -> bool {
     !matches!(
-        probe_open_save_panel_service_with(cache, pid, now, get_stamp, executable_path),
+        probe_open_save_panel_service_with(
+            cache,
+            pid,
+            now,
+            get_stamp,
+            executable_path,
+            get_responsible
+        ),
         PanelServiceProbe::NotService
     )
 }
@@ -250,6 +298,7 @@ fn is_open_save_panel_service(pid: i32) -> bool {
         Instant::now(),
         crate::ax::enablement::process_start_stamp,
         executable_for_pid,
+        responsible_pid_of,
     )
 }
 
@@ -322,6 +371,32 @@ fn open_save_panel_service_pids() -> Option<Vec<i32>> {
 
 type PanelServiceKey = Vec<(i32, ProcessStartStamp)>;
 
+/// Whether a running `openAndSavePanelService` instance can belong to
+/// `target_pid` (or fails closed when attribution is unavailable).
+///
+/// AppKit spawns one XPC panel service per host app, so its responsible PID is
+/// the host application. Unattributed (`<= 0` / `None`) or self-attributed
+/// (`== service_pid`) services, as well as targets whose own responsible PID is
+/// unavailable (`<= 0` / `None`), are always kept fail-closed.
+fn panel_service_matches_target(
+    service_pid: i32,
+    service_responsible: Option<i32>,
+    target_pid: i32,
+    target_responsible: Option<i32>,
+) -> bool {
+    if target_pid <= 0 {
+        return true;
+    }
+    let service_resp = service_responsible.filter(|&pid| pid > 0);
+    let target_resp = target_responsible.filter(|&pid| pid > 0);
+    match service_resp {
+        None => true,
+        Some(resp) if resp == service_pid => true,
+        Some(resp) if resp == target_pid => true,
+        Some(resp) => target_resp.is_none_or(|target| target == resp),
+    }
+}
+
 fn open_save_panel_service_instances_with(
     pids: Option<Vec<i32>>,
     mut probe: impl FnMut(i32) -> PanelServiceProbe,
@@ -331,7 +406,42 @@ fn open_save_panel_service_instances_with(
     for pid in pids {
         match probe(pid) {
             PanelServiceProbe::NotService => {}
-            PanelServiceProbe::Service(stamp) => instances.push((pid, stamp)),
+            PanelServiceProbe::Service { stamp, .. } => instances.push((pid, stamp)),
+            // Fail closed when a panel service exists without a verifiable start
+            // stamp so PID reuse can never masquerade as a cached process.
+            PanelServiceProbe::ServiceWithoutStamp => return None,
+        }
+    }
+    instances.sort_unstable();
+    instances.dedup();
+    Some(instances)
+}
+
+fn open_save_panel_service_instances_for_pid_with(
+    target_pid: i32,
+    pids: Option<Vec<i32>>,
+    mut get_responsible: impl FnMut(i32) -> Option<i32>,
+    mut probe: impl FnMut(i32) -> PanelServiceProbe,
+) -> Option<PanelServiceKey> {
+    let pids = pids?;
+    let mut instances = Vec::new();
+    let mut target_responsible: Option<Option<i32>> = None;
+    for pid in pids {
+        match probe(pid) {
+            PanelServiceProbe::NotService => {}
+            PanelServiceProbe::Service {
+                stamp,
+                responsible_pid,
+            } => {
+                let target_resp = *target_responsible.get_or_insert_with(|| {
+                    (target_pid > 0)
+                        .then(|| get_responsible(target_pid).filter(|&resp| resp > 0))
+                        .flatten()
+                });
+                if panel_service_matches_target(pid, responsible_pid, target_pid, target_resp) {
+                    instances.push((pid, stamp));
+                }
+            }
             // Fail closed when a panel service exists without a verifiable start
             // stamp so PID reuse can never masquerade as a cached process.
             PanelServiceProbe::ServiceWithoutStamp => return None,
@@ -355,8 +465,33 @@ fn open_save_panel_service_instances() -> Option<PanelServiceKey> {
             now,
             crate::ax::enablement::process_start_stamp,
             executable_for_pid,
+            responsible_pid_of,
         )
     })
+}
+
+/// Like [`open_save_panel_service_instances`], scoped to panel services whose
+/// XPC responsible PID matches `target_pid`, `target_pid`'s responsible PID,
+/// is unattributed/self-attributed, or cannot be ruled out because
+/// `target_pid`'s responsible PID is unavailable (fail-closed). Idle panel
+/// services belonging to unrelated apps are skipped with zero WindowServer IPC.
+fn open_save_panel_service_instances_for_pid(target_pid: i32) -> Option<PanelServiceKey> {
+    let now = Instant::now();
+    open_save_panel_service_instances_for_pid_with(
+        target_pid,
+        current_user_pids(),
+        responsible_pid_of,
+        |pid| {
+            probe_open_save_panel_service_with(
+                panel_service_cache(),
+                pid,
+                now,
+                crate::ax::enablement::process_start_stamp,
+                executable_for_pid,
+                responsible_pid_of,
+            )
+        },
+    )
 }
 
 /// Short safety TTL for cached [`panel_service_windows`] snapshots (measured
@@ -370,6 +505,308 @@ const PANEL_SERVICE_WINDOWS_CACHE_TTL: Duration = Duration::from_millis(250);
 /// Fallback bound on a single [`panel_service_windows`] lookup when the caller
 /// passes no explicit `deadline`.
 const PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an orphaned single-flight [`panel_service_windows`] probe may run
+/// after earlier waiters time out before subsequent callers fail fast instead
+/// of coalescing onto it. Matches [`PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT`] so
+/// one tight-deadline caller timing out cannot starve follow-up callers during
+/// a slow cold lookup, while genuinely wedged probes still fail fast past 5 s.
+const PANEL_SERVICE_STALL_PATIENCE: Duration = PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT;
+
+/// Observer-backed safety TTL for per-window negative Open/Save panel
+/// confirmations (scaled per process by [`jittered_observer_ttl`]), matching
+/// [`crate::capture::parent`]'s observer-scoped caching contract.
+const PANEL_NEGATIVE_CACHE_CONNECTED_TTL: Duration = Duration::from_secs(300);
+const MAX_PANEL_NEGATIVE_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelWindowScope {
+    /// Connected to an active `AXObserver` for `pid` subscribed to
+    /// `AXWindowCreated`, `AXUIElementDestroyed`, `AXSheetCreated`, `AXMoved`,
+    /// and `AXResized`, with system display, workspace, Space, and screen-lock
+    /// push invalidators installed. Survives unrelated `clear_on_screen_cache()`
+    /// / `windows_epoch` bumps.
+    Observed { observer_generation: u64 },
+    /// No active panel-invalidating observer for `pid`; keyed on the global
+    /// `windows_epoch` with the short fallback TTL.
+    Unobserved { windows_epoch: u64 },
+}
+
+impl PanelWindowScope {
+    fn is_observed(self) -> bool {
+        matches!(self, Self::Observed { .. })
+    }
+}
+
+fn bounds_finite(bounds: &WindowBounds) -> bool {
+    bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.width.is_finite()
+        && bounds.height.is_finite()
+}
+
+fn bounds_finite_eq(left: &WindowBounds, right: &WindowBounds) -> bool {
+    bounds_finite(left) && bounds_finite(right) && left == right
+}
+
+struct CachedPanelNegative {
+    pid: i32,
+    bounds: WindowBounds,
+    services: PanelServiceKey,
+    scope: PanelWindowScope,
+    fetched_at: Instant,
+}
+
+#[derive(Default)]
+struct PanelNegativeCache {
+    generation: u64,
+    entries: HashMap<u32, CachedPanelNegative>,
+}
+
+impl PanelNegativeCache {
+    fn invalidate_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+
+    fn invalidate_window(&mut self, window_id: u32) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.remove(&window_id);
+    }
+
+    fn invalidate_pid(&mut self, pid: i32) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.retain(|_, entry| entry.pid != pid);
+    }
+
+    fn lookup(
+        &self,
+        window: &WindowDescription,
+        services: &[(i32, ProcessStartStamp)],
+        scope: PanelWindowScope,
+        ttl: Duration,
+        now: Instant,
+    ) -> bool {
+        if !scope.is_observed()
+            || window.window_id == 0
+            || !window.is_on_screen
+            || window.layer != 0
+            || !bounds_finite(&window.bounds)
+        {
+            return false;
+        }
+        let Some(entry) = self.entries.get(&window.window_id) else {
+            return false;
+        };
+        entry.pid == window.pid
+            && bounds_finite_eq(&entry.bounds, &window.bounds)
+            && entry.services.as_slice() == services
+            && entry.scope == scope
+            && now
+                .checked_duration_since(entry.fetched_at)
+                .is_some_and(|age| age < ttl)
+    }
+
+    fn store(
+        &mut self,
+        expected_generation: u64,
+        window: &WindowDescription,
+        services: PanelServiceKey,
+        scope: PanelWindowScope,
+        fetched_at: Instant,
+    ) {
+        if self.generation != expected_generation
+            || !scope.is_observed()
+            || window.window_id == 0
+            || !window.is_on_screen
+            || window.layer != 0
+            || !bounds_finite(&window.bounds)
+        {
+            return;
+        }
+        if !self.entries.contains_key(&window.window_id)
+            && self.entries.len() >= MAX_PANEL_NEGATIVE_CACHE_ENTRIES
+        {
+            if let Some((&oldest, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            window.window_id,
+            CachedPanelNegative {
+                pid: window.pid,
+                bounds: window.bounds.clone(),
+                services,
+                scope,
+                fetched_at,
+            },
+        );
+    }
+}
+
+fn panel_negative_cache() -> &'static Mutex<PanelNegativeCache> {
+    static CACHE: OnceLock<Mutex<PanelNegativeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PanelNegativeCache::default()))
+}
+
+/// Immediately discard all observer-scoped negative panel confirmations and
+/// advance the cache generation so in-flight lookups cannot write back stale
+/// negative results. Also invalidates `panel_service_windows_cache` first
+/// (without holding nested locks) so a pre-event snapshot cannot be promoted
+/// into the long-lived negative cache.
+pub(crate) fn invalidate_panel_negative_cache() {
+    invalidate_panel_service_windows_cache();
+    panel_negative_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate_all();
+}
+
+/// Discard any observer-scoped negative panel confirmation for `window_id` and
+/// advance the cache generation, invalidating `panel_service_windows_cache`
+/// first (without holding nested locks) so a pre-event snapshot cannot be
+/// promoted into the negative cache.
+pub(crate) fn invalidate_panel_negative_window(window_id: u32) {
+    if window_id != 0 {
+        invalidate_panel_service_windows_cache();
+        panel_negative_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_window(window_id);
+    }
+}
+
+/// Discard all observer-scoped negative panel confirmations for `pid` and
+/// advance the cache generation, invalidating `panel_service_windows_cache`
+/// first (without holding nested locks) so a pre-event snapshot cannot be
+/// promoted into the negative cache.
+pub(crate) fn invalidate_panel_negative_for_pid(pid: i32) {
+    if pid > 0 {
+        invalidate_panel_service_windows_cache();
+        panel_negative_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate_pid(pid);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_panel_negative_for_test(window_id: u32, pid: i32) {
+    let mut guard = panel_negative_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let generation = guard.generation;
+    let window = WindowDescription {
+        window_id,
+        pid,
+        app_name: String::new(),
+        title: String::new(),
+        bounds: WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        },
+        layer: 0,
+        alpha: 1.0,
+        is_on_screen: true,
+    };
+    guard.store(
+        generation,
+        &window,
+        vec![(999, (1, 1))],
+        PanelWindowScope::Observed {
+            observer_generation: 1,
+        },
+        Instant::now(),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn has_cached_panel_negative_for_test(window_id: u32) -> bool {
+    panel_negative_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .contains_key(&window_id)
+}
+
+#[cfg(test)]
+pub(crate) fn seed_panel_service_windows_for_test() {
+    let mut guard = panel_service_windows_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let generation = guard.generation;
+    guard.store(
+        generation,
+        vec![(999, (1, 1))],
+        1,
+        Instant::now(),
+        Vec::new(),
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn has_cached_panel_service_windows_for_test() -> bool {
+    panel_service_windows_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry
+        .is_some()
+}
+
+fn ensure_panel_service_observers() -> bool {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Acquire) {
+        return true;
+    }
+    let display_ok = crate::os::screen::watch_displays();
+    let workspace_ok = crate::apps::ensure_frontmost_pid_observer();
+    let space_ok = crate::input::skylight::ensure_active_space_observer();
+    let lock_ok = crate::session::install_screen_lock_observer();
+    if display_ok && workspace_ok && space_ok && lock_ok {
+        invalidate_panel_negative_cache();
+        INSTALLED.store(true, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+fn panel_negative_cache_ttl(observer_backed: bool) -> Duration {
+    if observer_backed {
+        jittered_observer_ttl(PANEL_NEGATIVE_CACHE_CONNECTED_TTL)
+    } else {
+        PANEL_SERVICE_WINDOWS_CACHE_TTL
+    }
+}
+
+fn current_panel_window_scope(pid: i32) -> (PanelWindowScope, Duration) {
+    let observers_ready = ensure_panel_service_observers();
+    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+    // Capture `observer_generation` strictly before any WindowServer query so
+    // an entry read prior to observer attachment can never be stamped with a
+    // later generation.
+    let scope = if observers_ready && snap.connected && pid > 0 {
+        match crate::events::active_panel_observer_generation(pid as u32) {
+            Some(observer_generation) => PanelWindowScope::Observed {
+                observer_generation,
+            },
+            None => PanelWindowScope::Unobserved {
+                windows_epoch: snap.windows_epoch,
+            },
+        }
+    } else {
+        PanelWindowScope::Unobserved {
+            windows_epoch: snap.windows_epoch,
+        }
+    };
+    (scope, panel_negative_cache_ttl(scope.is_observed()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PanelServiceWindowsFence {
@@ -396,19 +833,19 @@ impl PanelServiceWindowsCache {
         self.entry = None;
     }
 
-    fn lookup(
+    fn lookup_stamped(
         &self,
         services: &[(i32, ProcessStartStamp)],
         windows_epoch: u64,
         ttl: Duration,
         now: Instant,
-    ) -> Option<Vec<WindowDescription>> {
+    ) -> Option<(Vec<WindowDescription>, Instant)> {
         let entry = self.entry.as_ref()?;
         if entry.services.as_slice() != services || entry.windows_epoch != windows_epoch {
             return None;
         }
         let age = now.checked_duration_since(entry.fetched_at)?;
-        (age < ttl).then(|| entry.windows.clone())
+        (age < ttl).then(|| (entry.windows.clone(), entry.fetched_at))
     }
 
     fn store(
@@ -444,24 +881,34 @@ pub(super) fn invalidate_panel_service_windows_cache() {
         .invalidate();
 }
 
+type StampedPanelWindows = (Vec<WindowDescription>, Instant);
+
 struct PanelServiceFlightState {
-    /// `None` while the worker runs, `Some(Some(windows))` on normal return,
-    /// and `Some(None)` if the lookup returned `None` or the worker panicked.
-    result: Option<Option<Vec<WindowDescription>>>,
+    /// `None` while the worker runs, `Some(Some((windows, fetched_at)))` on
+    /// normal return, and `Some(None)` if the lookup returned `None` or the
+    /// worker panicked.
+    result: Option<Option<StampedPanelWindows>>,
     /// Active callers still waiting on this flight.
     waiters: usize,
-    /// Set once the last active waiter times out so later cold callers fail
-    /// fast without spawning extra worker threads until the abandoned worker
-    /// exits.
+    /// Set once the last active waiter times out. Follow-up callers observing
+    /// the same `(services, fence)` while the flight is younger than
+    /// `stall_patience` re-join it; once `stall_patience` elapses with no
+    /// active waiters, later cold callers fail fast until the worker exits.
     stalled: bool,
 }
 
 struct PanelServiceFlight {
     services: PanelServiceKey,
     fence: PanelServiceWindowsFence,
+    wall_started_at: Instant,
     state: Mutex<PanelServiceFlightState>,
     done: Condvar,
-    expired: Arc<AtomicBool>,
+}
+
+enum SlotAction {
+    FailFast,
+    Join(Arc<PanelServiceFlight>, Instant),
+    Wait(Instant),
 }
 
 /// Single-slot, generation-fenced worker gate for bounded
@@ -469,25 +916,33 @@ struct PanelServiceFlight {
 ///
 /// Concurrent callers sharing the same `(services, fence)` coalesce onto one
 /// worker thread up to their own `effective_deadline`. Once every waiter has
-/// timed out, the flight is marked `stalled` and `expired`: later cold callers
-/// return [`Bounded::TimedOut`] immediately (capping abandoned WindowServer
-/// worker threads to one) and a late result is not written into the cache.
-/// Callers observing a newer `(services, fence)` while a healthy flight runs
-/// wait on `slot_changed` up to their deadline so they neither join stale data
-/// nor spawn a second concurrent worker.
+/// timed out, the flight is marked `stalled`: a follow-up caller with the same
+/// `(services, fence)` arriving before `stall_patience` elapses re-joins the
+/// in-flight probe (capped to remaining patience) instead of immediately
+/// dropping the warm-up work. Once `stall_patience` elapses with no active
+/// waiters, later callers return [`Bounded::TimedOut`] immediately (capping
+/// abandoned WindowServer worker threads to one). A completed valid probe still
+/// warms [`PanelServiceWindowsCache`] (stamped with pre-probe `started_at`) as
+/// long as its generation and `windows_epoch` fence remain unchanged.
 ///
 /// Lock order is strictly `current` -> `flight.state` (never reversed, and the
 /// cache mutex is never held while acquiring either lock).
 struct PanelServiceWindowsGate {
     current: Mutex<Option<Arc<PanelServiceFlight>>>,
     slot_changed: Condvar,
+    stall_patience: Duration,
 }
 
 impl PanelServiceWindowsGate {
     fn new() -> Self {
+        Self::with_stall_patience(PANEL_SERVICE_STALL_PATIENCE)
+    }
+
+    fn with_stall_patience(stall_patience: Duration) -> Self {
         Self {
             current: Mutex::new(None),
             slot_changed: Condvar::new(),
+            stall_patience,
         }
     }
 
@@ -529,19 +984,15 @@ impl PanelServiceWindowsGate {
         effective_deadline: Instant,
         mut probe_cache: T,
         probe: F,
-    ) -> Bounded<Option<Vec<WindowDescription>>>
+    ) -> Bounded<Option<StampedPanelWindows>>
     where
-        T: FnMut() -> Result<Vec<WindowDescription>, (PanelServiceWindowsFence, Instant)>,
-        F: FnOnce(
-                PanelServiceWindowsFence,
-                Instant,
-                Arc<AtomicBool>,
-            ) -> Option<Vec<WindowDescription>>
+        T: FnMut() -> Result<StampedPanelWindows, (PanelServiceWindowsFence, Instant)>,
+        F: FnOnce(PanelServiceWindowsFence, Instant) -> Option<StampedPanelWindows>
             + Send
             + 'static,
     {
         let mut probe = Some(probe);
-        let flight = loop {
+        let (flight, wait_deadline) = loop {
             let (fence, started_at) = match probe_cache() {
                 Ok(cached) => return Bounded::Ready(Some(cached)),
                 Err(miss) => miss,
@@ -551,56 +1002,79 @@ impl PanelServiceWindowsGate {
             }
             let mut slot = self.current.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = slot.as_ref() {
-                let stalled = {
+                let patience_deadline = existing.wall_started_at + self.stall_patience;
+                let action = {
                     let mut st = existing.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.stalled {
-                        true
-                    } else if existing.services == *services && existing.fence == fence {
-                        st.waiters = st.waiters.saturating_add(1);
-                        break Arc::clone(existing);
+                    if existing.services == *services && existing.fence == fence {
+                        if st.stalled {
+                            if Instant::now() >= patience_deadline {
+                                SlotAction::FailFast
+                            } else {
+                                // Re-admit caller while orphaned probe is still
+                                // younger than `stall_patience` so a tight-deadline
+                                // caller cannot starve follow-up cold lookups.
+                                st.stalled = false;
+                                st.waiters = st.waiters.saturating_add(1);
+                                SlotAction::Join(
+                                    Arc::clone(existing),
+                                    effective_deadline.min(patience_deadline),
+                                )
+                            }
+                        } else {
+                            st.waiters = st.waiters.saturating_add(1);
+                            SlotAction::Join(Arc::clone(existing), effective_deadline)
+                        }
+                    } else if st.stalled {
+                        if Instant::now() >= patience_deadline {
+                            SlotAction::FailFast
+                        } else {
+                            SlotAction::Wait(effective_deadline.min(patience_deadline))
+                        }
                     } else {
-                        false
+                        SlotAction::Wait(effective_deadline)
                     }
                 };
-                if stalled {
-                    return Bounded::TimedOut;
+                match action {
+                    SlotAction::FailFast => return Bounded::TimedOut,
+                    SlotAction::Join(flight, deadline) => break (flight, deadline),
+                    SlotAction::Wait(wait_until) => {
+                        let Some(remaining) = wait_until.checked_duration_since(Instant::now())
+                        else {
+                            return Bounded::TimedOut;
+                        };
+                        if remaining.is_zero() {
+                            return Bounded::TimedOut;
+                        }
+                        let (_guard, timeout) = self
+                            .slot_changed
+                            .wait_timeout(slot, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if timeout.timed_out() {
+                            return Bounded::TimedOut;
+                        }
+                        continue;
+                    }
                 }
-                let Some(remaining) = effective_deadline.checked_duration_since(Instant::now())
-                else {
-                    return Bounded::TimedOut;
-                };
-                if remaining.is_zero() {
-                    return Bounded::TimedOut;
-                }
-                let (_guard, timeout) = self
-                    .slot_changed
-                    .wait_timeout(slot, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                if timeout.timed_out() {
-                    return Bounded::TimedOut;
-                }
-                continue;
             }
             let flight = Arc::new(PanelServiceFlight {
                 services: services.clone(),
                 fence,
+                wall_started_at: Instant::now(),
                 state: Mutex::new(PanelServiceFlightState {
                     result: None,
                     waiters: 1,
                     stalled: false,
                 }),
                 done: Condvar::new(),
-                expired: Arc::new(AtomicBool::new(false)),
             });
             let worker_gate = Arc::clone(self);
             let worker_flight = Arc::clone(&flight);
-            let worker_expired = Arc::clone(&flight.expired);
             let run_probe = probe.take().expect("gate spawns probe at most once");
             if std::thread::Builder::new()
                 .name("cua-panel-windows".into())
                 .spawn(move || {
                     let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_probe(fence, started_at, worker_expired)
+                        run_probe(fence, started_at)
                     }))
                     .ok()
                     .flatten();
@@ -631,12 +1105,12 @@ impl PanelServiceWindowsGate {
                 return Bounded::Ready(None);
             }
             *slot = Some(Arc::clone(&flight));
-            break flight;
+            break (flight, effective_deadline);
         };
 
         let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.result.is_none() {
-            let Some(remaining) = effective_deadline.checked_duration_since(Instant::now()) else {
+            let Some(remaining) = wait_deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
             if remaining.is_zero() {
@@ -657,7 +1131,6 @@ impl PanelServiceWindowsGate {
         }
         let became_stalled = if st.waiters == 0 {
             st.stalled = true;
-            flight.expired.store(true, Ordering::Release);
             true
         } else {
             false
@@ -680,7 +1153,7 @@ fn panel_service_windows_gate() -> &'static Arc<PanelServiceWindowsGate> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cached_panel_service_windows_with<N, E, F>(
+fn cached_panel_service_windows_stamped_with<N, E, F>(
     cache: &Arc<Mutex<PanelServiceWindowsCache>>,
     gate: &Arc<PanelServiceWindowsGate>,
     services: Option<PanelServiceKey>,
@@ -690,7 +1163,7 @@ fn cached_panel_service_windows_with<N, E, F>(
     now: N,
     current_windows_epoch: E,
     fetch: F,
-) -> Bounded<Option<Vec<WindowDescription>>>
+) -> Bounded<Option<StampedPanelWindows>>
 where
     N: Fn() -> Instant + Send + Sync + 'static,
     E: Fn() -> u64 + Send + Sync + 'static,
@@ -700,7 +1173,7 @@ where
         return Bounded::Ready(None);
     };
     if services.is_empty() {
-        return Bounded::Ready(Some(Vec::new()));
+        return Bounded::Ready(Some((Vec::new(), now())));
     }
     let effective_deadline = deadline.unwrap_or_else(|| Instant::now() + default_timeout);
     let now = Arc::new(now);
@@ -714,7 +1187,9 @@ where
         let guard = cache_for_probe.lock().unwrap_or_else(|e| e.into_inner());
         let windows_epoch = epoch_for_probe();
         let current_now = now_for_probe();
-        if let Some(cached) = guard.lookup(&services_for_probe, windows_epoch, ttl, current_now) {
+        if let Some(cached) =
+            guard.lookup_stamped(&services_for_probe, windows_epoch, ttl, current_now)
+        {
             Ok(cached)
         } else {
             Err((
@@ -734,38 +1209,182 @@ where
         &services,
         effective_deadline,
         probe_cache,
-        move |fence, started_at, expired| {
-            if expired.load(Ordering::Acquire) {
-                return None;
-            }
+        move |fence, started_at| {
             {
                 let guard = cache_for_worker.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(cached) =
-                    guard.lookup(&services_for_worker, current_windows_epoch(), ttl, now())
+                    guard.lookup_stamped(&services_for_worker, current_windows_epoch(), ttl, now())
                 {
                     return Some(cached);
                 }
             }
             let answer = fetch(worker_pids);
-            if let Some(ref windows) = answer {
-                if !expired.load(Ordering::Acquire) {
-                    let mut guard = cache_for_worker.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.generation == fence.generation
-                        && current_windows_epoch() == fence.windows_epoch
-                    {
-                        guard.store(
-                            fence.generation,
-                            services_for_worker,
-                            fence.windows_epoch,
-                            started_at,
-                            windows.clone(),
-                        );
-                    }
+            if let Some(windows) = answer {
+                // Allow a completed valid probe to seed the cache even after an
+                // earlier tight-deadline caller timed out, fenced strictly by
+                // cache generation and `windows_epoch` and stamped with
+                // pre-probe `started_at`.
+                let mut guard = cache_for_worker.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation == fence.generation
+                    && current_windows_epoch() == fence.windows_epoch
+                {
+                    guard.store(
+                        fence.generation,
+                        services_for_worker,
+                        fence.windows_epoch,
+                        started_at,
+                        windows.clone(),
+                    );
                 }
+                return Some((windows, started_at));
             }
-            answer
+            None
         },
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn cached_panel_service_windows_with<N, E, F>(
+    cache: &Arc<Mutex<PanelServiceWindowsCache>>,
+    gate: &Arc<PanelServiceWindowsGate>,
+    services: Option<PanelServiceKey>,
+    ttl: Duration,
+    default_timeout: Duration,
+    deadline: Option<Instant>,
+    now: N,
+    current_windows_epoch: E,
+    fetch: F,
+) -> Bounded<Option<Vec<WindowDescription>>>
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    E: Fn() -> u64 + Send + Sync + 'static,
+    F: FnOnce(Vec<i32>) -> Option<Vec<WindowDescription>> + Send + 'static,
+{
+    match cached_panel_service_windows_stamped_with(
+        cache,
+        gate,
+        services,
+        ttl,
+        default_timeout,
+        deadline,
+        now,
+        current_windows_epoch,
+        fetch,
+    ) {
+        Bounded::Ready(Some((windows, _))) => Bounded::Ready(Some(windows)),
+        Bounded::Ready(None) => Bounded::Ready(None),
+        Bounded::TimedOut => Bounded::TimedOut,
+    }
+}
+
+struct ResetPrewarmFlag(&'static AtomicBool);
+
+impl Drop for ResetPrewarmFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn warm_panel_services_snapshot(services: PanelServiceKey) {
+    if services.is_empty() {
+        return;
+    }
+    let _ = super::cache::ensure_window_description_observers();
+    let _ = ensure_panel_service_observers();
+    let windows_epoch = cua_driver_core::desktop_state::desktop()
+        .snapshot()
+        .windows_epoch;
+    let already_warm = panel_service_windows_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_stamped(
+            &services,
+            windows_epoch,
+            PANEL_SERVICE_WINDOWS_CACHE_TTL,
+            Instant::now(),
+        )
+        .is_some();
+    if already_warm {
+        return;
+    }
+    let _ = cached_panel_service_windows_stamped_with(
+        panel_service_windows_cache(),
+        panel_service_windows_gate(),
+        Some(services),
+        PANEL_SERVICE_WINDOWS_CACHE_TTL,
+        PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
+        None,
+        Instant::now,
+        || {
+            cua_driver_core::desktop_state::desktop()
+                .snapshot()
+                .windows_epoch
+        },
+        |pids| panel_service_windows(Some(pids), &[]),
+    );
+}
+
+fn startup_prewarm_panel_services_with(
+    instances: Option<PanelServiceKey>,
+    mut warm_snapshot: impl FnMut(PanelServiceKey),
+) {
+    if let Some(services) = instances.filter(|list| list.len() == 1) {
+        warm_snapshot(services);
+    }
+}
+
+/// Spawn one non-blocking background prewarm at startup to populate
+/// [`panel_service_cache`] from local kernel metadata and, when exactly one
+/// panel service is already running, warm its WindowServer connection ID and
+/// initial snapshot. Multi-service sets are left to per-PID prewarm so startup
+/// never occupies the single-slot [`PanelServiceWindowsGate`] with an unscoped
+/// key that per-PID callers cannot coalesce onto. No-op without graphic access.
+pub(crate) fn prewarm_panel_service_cache() {
+    static STARTED: Once = Once::new();
+    if STARTED.is_completed() || !crate::session::has_graphic_access() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("cua-panel-prewarm".into())
+            .spawn(|| {
+                let _ = ensure_panel_service_observers();
+                startup_prewarm_panel_services_with(
+                    open_save_panel_service_instances(),
+                    warm_panel_services_snapshot,
+                );
+            });
+    });
+}
+
+/// Non-blocking off-critical-path prewarm for `pid`: resolves any matching
+/// panel service for `pid` and kicks off a single-flight background fetch
+/// (coalescing through [`PanelServiceWindowsGate`]) so cold WindowServer IPC
+/// overlaps with preflight/accessibility work instead of blocking capture.
+pub(crate) fn prewarm_panel_service_for_pid(pid: i32) {
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if pid <= 0 || !crate::session::has_graphic_access() {
+        return;
+    }
+    if IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("cua-panel-pid-prewarm".into())
+        .spawn(move || {
+            let _reset = ResetPrewarmFlag(&IN_FLIGHT);
+            if let Some(services) = open_save_panel_service_instances_for_pid(pid) {
+                warm_panel_services_snapshot(services);
+            }
+        })
+        .is_err()
+    {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 fn is_theme_widget_service(pid: i32) -> bool {
@@ -836,29 +1455,86 @@ pub(crate) fn is_open_save_panel_within(
     window: &WindowDescription,
     deadline: Option<Instant>,
 ) -> Bounded<bool> {
-    is_open_save_panel_within_with(window, is_open_save_panel_service, || {
-        let services = open_save_panel_service_instances();
-        if services.as_ref().is_some_and(|list| !list.is_empty()) {
-            let _ = super::cache::ensure_window_description_observers();
-        }
-        cached_panel_service_windows_with(
-            panel_service_windows_cache(),
-            panel_service_windows_gate(),
-            services,
-            PANEL_SERVICE_WINDOWS_CACHE_TTL,
-            PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
-            deadline,
-            Instant::now,
-            || {
-                cua_driver_core::desktop_state::desktop()
-                    .snapshot()
-                    .windows_epoch
-            },
-            |pids| panel_service_windows(Some(pids), &[]),
-        )
-    })
+    if is_open_save_panel_service(window.pid) {
+        return Bounded::Ready(true);
+    }
+    let services = open_save_panel_service_instances_for_pid(window.pid);
+    if services.as_ref().is_some_and(|list| !list.is_empty()) {
+        let _ = super::cache::ensure_window_description_observers();
+    }
+    let (scope, negative_ttl) = current_panel_window_scope(window.pid);
+    is_open_save_panel_cached_with(
+        panel_negative_cache(),
+        window,
+        services,
+        scope,
+        negative_ttl,
+        Instant::now,
+        is_open_save_panel_service,
+        |matching_services| {
+            cached_panel_service_windows_stamped_with(
+                panel_service_windows_cache(),
+                panel_service_windows_gate(),
+                Some(matching_services),
+                PANEL_SERVICE_WINDOWS_CACHE_TTL,
+                PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
+                deadline,
+                Instant::now,
+                || {
+                    cua_driver_core::desktop_state::desktop()
+                        .snapshot()
+                        .windows_epoch
+                },
+                |pids| panel_service_windows(Some(pids), &[]),
+            )
+        },
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn is_open_save_panel_cached_with(
+    negative_cache: &Mutex<PanelNegativeCache>,
+    window: &WindowDescription,
+    services: Option<PanelServiceKey>,
+    scope: PanelWindowScope,
+    negative_ttl: Duration,
+    now: impl Fn() -> Instant,
+    is_panel_service: impl Fn(i32) -> bool,
+    service_windows: impl FnOnce(PanelServiceKey) -> Bounded<Option<StampedPanelWindows>>,
+) -> Bounded<bool> {
+    if is_panel_service(window.pid) {
+        return Bounded::Ready(true);
+    }
+    let Some(services) = services else {
+        return Bounded::Ready(true);
+    };
+    if services.is_empty() {
+        return Bounded::Ready(false);
+    }
+    let neg_generation = {
+        let guard = negative_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.lookup(window, &services, scope, negative_ttl, now()) {
+            return Bounded::Ready(false);
+        }
+        guard.generation
+    };
+    match service_windows(services.clone()) {
+        Bounded::Ready(Some((windows, fetched_at))) => {
+            let is_panel = is_open_save_panel_in(&windows, window, is_panel_service);
+            if !is_panel {
+                negative_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .store(neg_generation, window, services, scope, fetched_at);
+            }
+            Bounded::Ready(is_panel)
+        }
+        Bounded::Ready(None) => Bounded::Ready(true),
+        Bounded::TimedOut => Bounded::TimedOut,
+    }
+}
+
+#[cfg(test)]
 fn is_open_save_panel_within_with(
     window: &WindowDescription,
     is_panel_service: impl Fn(i32) -> bool,
@@ -1452,6 +2128,7 @@ mod tests {
             t0,
             |_| Some((1, 2)),
             |_| Some(panel_path.into()),
+            |_| Some(900),
         ));
         assert!(is_open_save_panel_service_with(
             &cache,
@@ -1459,6 +2136,7 @@ mod tests {
             t0 + Duration::from_secs(1),
             |_| Some((1, 2)),
             |_| panic!("cache hit must skip proc_pidpath"),
+            |_| panic!("cache hit must skip responsibility lookup"),
         ));
         // PID reuse (different start stamp) re-probes immediately.
         assert!(!is_open_save_panel_service_with(
@@ -1467,6 +2145,7 @@ mod tests {
             t0 + Duration::from_secs(2),
             |_| Some((9, 9)),
             |_| Some("/usr/bin/true".into()),
+            |_| panic!("non-panel process must not query responsibility"),
         ));
         // Expired TTL re-probes.
         assert!(is_open_save_panel_service_with(
@@ -1475,6 +2154,7 @@ mod tests {
             t0 + Duration::from_secs(2) + PANEL_SERVICE_CACHE_TTL,
             |_| Some((9, 9)),
             |_| Some(panel_path.into()),
+            |_| Some(901),
         ));
 
         // Sizing retry and fail-closed None on persistent overflow.
@@ -1520,9 +2200,15 @@ mod tests {
         );
         assert_eq!(
             open_save_panel_service_instances_with(Some(vec![30, 10, 20, 10]), |pid| match pid {
-                10 => PanelServiceProbe::Service((1, 2)),
+                10 => PanelServiceProbe::Service {
+                    stamp: (1, 2),
+                    responsible_pid: Some(100),
+                },
                 20 => PanelServiceProbe::NotService,
-                30 => PanelServiceProbe::Service((3, 4)),
+                30 => PanelServiceProbe::Service {
+                    stamp: (3, 4),
+                    responsible_pid: None,
+                },
                 _ => unreachable!(),
             }),
             Some(vec![(10, (1, 2)), (30, (3, 4))])
@@ -1536,13 +2222,17 @@ mod tests {
                 t0,
                 |_| None,
                 |_| Some(panel_path.into()),
+                |_| Some(100),
             ),
             PanelServiceProbe::ServiceWithoutStamp
         );
         assert_eq!(
             open_save_panel_service_instances_with(Some(vec![10, 77]), |pid| {
                 if pid == 10 {
-                    PanelServiceProbe::Service((1, 2))
+                    PanelServiceProbe::Service {
+                        stamp: (1, 2),
+                        responsible_pid: Some(100),
+                    }
                 } else {
                     PanelServiceProbe::ServiceWithoutStamp
                 }
@@ -1806,16 +2496,77 @@ mod tests {
             Bounded::Ready(Some(roster.clone()))
         );
 
-        // 2. When the last waiter times out, the flight becomes stalled and
-        //    expired: later cold callers fail fast without spawning, empty
-        //    service lists still short-circuit, and late writeback is dropped.
+        // 2a. Within `stall_patience`, a follow-up caller with the same
+        //     `(services, fence)` coalesces onto an orphaned flight instead of
+        //     failing fast, and a completed late probe warms the cache under a
+        //     matching generation and epoch.
+        let short_gate = Arc::new(PanelServiceWindowsGate::with_stall_patience(
+            Duration::from_millis(80),
+        ));
         cache.lock().unwrap().invalidate();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let stale = vec![roster[0].clone()];
         let cs = Arc::clone(&cache);
         let gs = Arc::clone(&gate);
         let ss = services.clone();
+        let warm_roster = vec![roster[0].clone()];
+        let tight_leader = std::thread::spawn(move || {
+            cached_panel_service_windows_with(
+                &cs,
+                &gs,
+                Some(ss),
+                ttl,
+                Duration::from_secs(2),
+                Some(Instant::now() + Duration::from_millis(20)),
+                Instant::now,
+                || 1,
+                move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Some(warm_roster)
+                },
+            )
+        });
+        entered_rx.recv().unwrap();
+        assert_eq!(tight_leader.join().unwrap(), Bounded::TimedOut);
+        assert!(gate.is_stalled());
+
+        let c_follow = Arc::clone(&cache);
+        let g_follow = Arc::clone(&gate);
+        let s_follow = services.clone();
+        let coalesced_followup = std::thread::spawn(move || {
+            cached_panel_service_windows_with(
+                &c_follow,
+                &g_follow,
+                Some(s_follow),
+                ttl,
+                Duration::from_secs(2),
+                Some(Instant::now() + Duration::from_secs(2)),
+                Instant::now,
+                || 1,
+                |_| panic!("follow-up within stall_patience must coalesce onto orphaned flight"),
+            )
+        });
+        wait_until(|| gate.active_waiters() == 1 && !gate.is_stalled());
+        let _ = release_tx.send(());
+        assert_eq!(
+            coalesced_followup.join().unwrap(),
+            Bounded::Ready(Some(vec![roster[0].clone()]))
+        );
+        wait_until(|| !gate.has_active_flight());
+        assert!(cache.lock().unwrap().entry.is_some());
+
+        // 2b. Past `stall_patience`, later cold callers fail fast without
+        //     spawning, empty service lists still short-circuit, and a late
+        //     valid completion still warms the cache (fenced by generation).
+        cache.lock().unwrap().invalidate();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let late_warm = vec![roster[0].clone()];
+        let cs = Arc::clone(&cache);
+        let gs = Arc::clone(&short_gate);
+        let ss = services.clone();
+        let started_stalling = Instant::now();
         let stalling_caller = std::thread::spawn(move || {
             cached_panel_service_windows_with(
                 &cs,
@@ -1823,38 +2574,42 @@ mod tests {
                 Some(ss),
                 ttl,
                 Duration::from_secs(2),
-                Some(Instant::now() + Duration::from_millis(150)),
+                Some(Instant::now() + Duration::from_millis(20)),
                 Instant::now,
                 || 1,
                 move |_| {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
-                    Some(stale)
+                    Some(late_warm)
                 },
             )
         });
         entered_rx.recv().unwrap();
         assert_eq!(stalling_caller.join().unwrap(), Bounded::TimedOut);
-        assert!(gate.is_stalled());
+        assert!(short_gate.is_stalled());
+        if let Some(remaining) = Duration::from_millis(100).checked_sub(started_stalling.elapsed())
+        {
+            std::thread::sleep(remaining);
+        }
 
         assert_eq!(
             cached_panel_service_windows_with(
                 &cache,
-                &gate,
+                &short_gate,
                 Some(services.clone()),
                 ttl,
                 Duration::from_secs(2),
                 Some(Instant::now() + Duration::from_secs(2)),
                 Instant::now,
                 || 1,
-                |_| panic!("stalled gate must fail fast without fetching"),
+                |_| panic!("probe past stall_patience must fail fast without fetching"),
             ),
             Bounded::TimedOut
         );
         assert_eq!(
             cached_panel_service_windows_with(
                 &cache,
-                &gate,
+                &short_gate,
                 Some(vec![]),
                 ttl,
                 Duration::from_secs(2),
@@ -1867,11 +2622,16 @@ mod tests {
         );
 
         let _ = release_tx.send(());
-        wait_until(|| !gate.has_active_flight());
-        assert!(cache.lock().unwrap().entry.is_none());
+        wait_until(|| !short_gate.has_active_flight());
+        assert_eq!(
+            cache.lock().unwrap().entry.as_ref().map(|e| &e.windows),
+            Some(&vec![roster[0].clone()]),
+            "late valid probe under unchanged generation and epoch must warm cache"
+        );
 
         // 3. Mid-flight invalidation blocks stale writeback and prevents a
         //    newer-fence caller from joining the older flight.
+        cache.lock().unwrap().invalidate();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let c3 = Arc::clone(&cache);
@@ -1934,13 +2694,15 @@ mod tests {
             Bounded::Ready(Some(roster.clone()))
         );
 
-        // 3b. A newer-fence caller waiting on `slot_changed` wakes immediately
-        //     with `Bounded::TimedOut` when the older flight stalls.
+        // 3b. A newer-fence caller waiting on `slot_changed` wakes with
+        //     `Bounded::TimedOut` once the older orphaned flight exceeds
+        //     `stall_patience`, and late writeback from the invalidated flight
+        //     is strictly blocked by the generation fence.
         cache.lock().unwrap().invalidate();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let c5 = Arc::clone(&cache);
-        let g5 = Arc::clone(&gate);
+        let g5 = Arc::clone(&short_gate);
         let s5 = services.clone();
         let stalling = std::thread::spawn(move || {
             cached_panel_service_windows_with(
@@ -1949,7 +2711,7 @@ mod tests {
                 Some(s5),
                 ttl,
                 Duration::from_secs(2),
-                Some(Instant::now() + Duration::from_millis(150)),
+                Some(Instant::now() + Duration::from_millis(20)),
                 Instant::now,
                 || 1,
                 move |_| {
@@ -1962,7 +2724,7 @@ mod tests {
         entered_rx.recv().unwrap();
         cache.lock().unwrap().invalidate();
         let c6 = Arc::clone(&cache);
-        let g6 = Arc::clone(&gate);
+        let g6 = Arc::clone(&short_gate);
         let s6 = services.clone();
         let long_waiter_start = Instant::now();
         let long_waiter = std::thread::spawn(move || {
@@ -1982,10 +2744,14 @@ mod tests {
         assert_eq!(long_waiter.join().unwrap(), Bounded::TimedOut);
         assert!(
             long_waiter_start.elapsed() < Duration::from_secs(2),
-            "newer-fence waiter should wake when older flight stalls"
+            "newer-fence waiter should wake when older flight exceeds stall_patience"
         );
         let _ = release_tx.send(());
-        wait_until(|| !gate.has_active_flight());
+        wait_until(|| !short_gate.has_active_flight());
+        assert!(
+            cache.lock().unwrap().entry.is_none(),
+            "generation fence must block late writeback after mid-flight invalidation"
+        );
 
         // 4. Worker panic returns fail-closed None and leaves the gate reusable.
         cache.lock().unwrap().invalidate();
@@ -2063,5 +2829,611 @@ mod tests {
             assert_ne!(guard.generation, before, "{label} must advance generation");
             assert!(guard.entry.is_none(), "{label} must clear cached entry");
         }
+    }
+
+    #[test]
+    fn panel_service_discovery_scopes_by_responsible_pid_and_fails_closed() {
+        const TARGET_APP: i32 = 100;
+        const HELPER_CHILD: i32 = 101;
+        const UNRELATED_APP: i32 = 200;
+
+        // 1. Panel services belonging solely to an unrelated app are skipped.
+        let skipped = open_save_panel_service_instances_for_pid_with(
+            TARGET_APP,
+            Some(vec![10, 20, 30]),
+            |pid| match pid {
+                TARGET_APP => Some(TARGET_APP),
+                _ => None,
+            },
+            |pid| match pid {
+                10 => PanelServiceProbe::Service {
+                    stamp: (1, 1),
+                    responsible_pid: Some(UNRELATED_APP),
+                },
+                20 => PanelServiceProbe::NotService,
+                30 => PanelServiceProbe::Service {
+                    stamp: (3, 1),
+                    responsible_pid: Some(UNRELATED_APP + 1),
+                },
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(skipped, Some(vec![]));
+
+        // 2. Keeps services attributed to target_pid, attributed to target_pid's
+        //    responsible PID (helper/child process), or unattributed/self-attributed
+        //    (<= 0 / None / == service_pid, fail-closed).
+        let kept = open_save_panel_service_instances_for_pid_with(
+            HELPER_CHILD,
+            Some(vec![11, 12, 13, 14, 15, 16]),
+            |pid| match pid {
+                HELPER_CHILD => Some(TARGET_APP),
+                _ => None,
+            },
+            |pid| match pid {
+                // Direct match on window.pid
+                11 => PanelServiceProbe::Service {
+                    stamp: (11, 1),
+                    responsible_pid: Some(HELPER_CHILD),
+                },
+                // Shared host app responsible PID match
+                12 => PanelServiceProbe::Service {
+                    stamp: (12, 1),
+                    responsible_pid: Some(TARGET_APP),
+                },
+                // Unattributed (None) -> fail-closed kept
+                13 => PanelServiceProbe::Service {
+                    stamp: (13, 1),
+                    responsible_pid: None,
+                },
+                // Self-attributed (== service_pid) -> fail-closed kept
+                14 => PanelServiceProbe::Service {
+                    stamp: (14, 1),
+                    responsible_pid: Some(14),
+                },
+                // Negative / zero responsible PID -> fail-closed kept
+                15 => PanelServiceProbe::Service {
+                    stamp: (15, 1),
+                    responsible_pid: Some(-1),
+                },
+                // Unrelated app -> skipped
+                16 => PanelServiceProbe::Service {
+                    stamp: (16, 1),
+                    responsible_pid: Some(UNRELATED_APP),
+                },
+                _ => unreachable!(),
+            },
+        );
+        assert_eq!(
+            kept,
+            Some(vec![
+                (11, (11, 1)),
+                (12, (12, 1)),
+                (13, (13, 1)),
+                (14, (14, 1)),
+                (15, (15, 1)),
+            ])
+        );
+
+        // 3. Unreadable process list or missing start stamp still fails closed (`None`).
+        assert_eq!(
+            open_save_panel_service_instances_for_pid_with(
+                TARGET_APP,
+                None,
+                |_| panic!("must not read responsibility"),
+                |_| panic!("must not probe"),
+            ),
+            None
+        );
+        assert_eq!(
+            open_save_panel_service_instances_for_pid_with(
+                TARGET_APP,
+                Some(vec![11, 99]),
+                |_| Some(TARGET_APP),
+                |pid| {
+                    if pid == 11 {
+                        PanelServiceProbe::Service {
+                            stamp: (11, 1),
+                            responsible_pid: Some(UNRELATED_APP),
+                        }
+                    } else {
+                        PanelServiceProbe::ServiceWithoutStamp
+                    }
+                },
+            ),
+            None
+        );
+
+        // 4. Missing or non-positive target responsible PID fails closed and
+        //    retains the panel service instead of dropping it.
+        for missing_target_resp in [None, Some(0), Some(-1)] {
+            assert_eq!(
+                open_save_panel_service_instances_for_pid_with(
+                    HELPER_CHILD,
+                    Some(vec![12]),
+                    |_| missing_target_resp,
+                    |_| PanelServiceProbe::Service {
+                        stamp: (12, 1),
+                        responsible_pid: Some(UNRELATED_APP),
+                    },
+                ),
+                Some(vec![(12, (12, 1))]),
+                "missing target responsibility ({missing_target_resp:?}) must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_negative_cache_observed_scope_invalidates_precisely_and_never_caches_positive_or_offscreen(
+    ) {
+        use std::cell::Cell;
+
+        let neg_cache = Mutex::new(PanelNegativeCache::default());
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let ttl = Duration::from_secs(300);
+        let scope = PanelWindowScope::Observed {
+            observer_generation: 7,
+        };
+        let services = vec![(20, (1, 1))];
+        let doc_win = sized(100, 10, 0., 0., (800., 600.));
+        let probes = Cell::new(0usize);
+
+        // First probe misses and caches the negative confirmation under Observed scope.
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &doc_win,
+                Some(services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 1);
+
+        // Repeated check hits negative cache with 0 WindowServer probes.
+        clock.set(t0 + Duration::from_secs(10));
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &doc_win,
+                Some(services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| panic!("observed negative cache hit must not probe"),
+            ),
+            Bounded::Ready(false)
+        );
+
+        // New window_id (newly opened free-standing panel) always misses immediately.
+        let panel_frame = sized(101, 10, 120., 120., (640., 420.));
+        let panel_shadow = sized(201, 20, 120., 120., (640., 420.));
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &panel_frame,
+                Some(services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![panel_shadow.clone()], clock.get())))
+                },
+            ),
+            Bounded::Ready(true)
+        );
+        assert_eq!(probes.get(), 2);
+
+        // Positive (`true`) result is NEVER cached in PanelNegativeCache.
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &panel_frame,
+                Some(services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![panel_shadow.clone()], clock.get())))
+                },
+            ),
+            Bounded::Ready(true)
+        );
+        assert_eq!(probes.get(), 3);
+
+        // Off-screen window (`!is_on_screen`) is NEVER cached even when negative.
+        let mut off_screen = sized(102, 10, 0., 0., (800., 600.));
+        off_screen.is_on_screen = false;
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &off_screen,
+                Some(services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &off_screen,
+                Some(services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 5);
+
+        // Bounds change misses immediately.
+        let moved_doc = sized(100, 10, 10., 0., (800., 600.));
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &moved_doc,
+                Some(services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 6);
+
+        // Panel-service set change (new service or PID reuse) misses immediately.
+        let changed_services = vec![(20, (1, 2))];
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &moved_doc,
+                Some(changed_services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 7);
+
+        // Unobserved scope never hits or writes PanelNegativeCache.
+        let unobserved = PanelWindowScope::Unobserved { windows_epoch: 1 };
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &moved_doc,
+                Some(changed_services.clone()),
+                unobserved,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 8);
+
+        // Per-window, per-pid, and global invalidations all miss immediately.
+        neg_cache.lock().unwrap().invalidate_window(100);
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &moved_doc,
+                Some(changed_services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 9);
+
+        neg_cache.lock().unwrap().invalidate_pid(10);
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &moved_doc,
+                Some(changed_services.clone()),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 10);
+
+        // TTL expiry misses immediately.
+        clock.set(t0 + Duration::from_secs(10) + ttl);
+        assert_eq!(
+            is_open_save_panel_cached_with(
+                &neg_cache,
+                &moved_doc,
+                Some(changed_services),
+                scope,
+                ttl,
+                || clock.get(),
+                |pid| pid == 20,
+                |_| {
+                    probes.set(probes.get() + 1);
+                    Bounded::Ready(Some((vec![], clock.get())))
+                },
+            ),
+            Bounded::Ready(false)
+        );
+        assert_eq!(probes.get(), 11);
+    }
+
+    #[test]
+    fn panel_negative_cache_survives_clear_on_screen_cache_and_clears_on_space_and_workspace_events(
+    ) {
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let doc_win = sized(777, 10, 0., 0., (800., 600.));
+        let services = vec![(20, (1, 1))];
+        let scope = PanelWindowScope::Observed {
+            observer_generation: 3,
+        };
+        let seed = || {
+            let mut guard = panel_negative_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let gen = guard.generation;
+            guard.store(gen, &doc_win, services.clone(), scope, Instant::now());
+            gen
+        };
+
+        // Unrelated `clear_on_screen_cache()` and `InvalidateWindowCacheGuard`
+        // must NOT clear observer-scoped negative confirmations.
+        seed();
+        clear_on_screen_cache();
+        assert!(panel_negative_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(
+                &doc_win,
+                &services,
+                scope,
+                Duration::from_secs(300),
+                Instant::now()
+            ));
+        invalidate_window_description_cache();
+        assert!(panel_negative_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(
+                &doc_win,
+                &services,
+                scope,
+                Duration::from_secs(300),
+                Instant::now()
+            ));
+
+        // Space/display/lock invalidation (`invalidate_space_cache`) and
+        // workspace hide/terminate notifications MUST clear it immediately.
+        for (label, invalidate) in [
+            (
+                "invalidate_space_cache",
+                crate::input::skylight::invalidate_space_cache as fn(),
+            ),
+            (
+                "workspace_did_hide",
+                (|| {
+                    crate::apps::handle_workspace_invalidation_notification(
+                        "NSWorkspaceDidHideApplicationNotification",
+                    )
+                }) as fn(),
+            ),
+        ] {
+            let before = seed();
+            invalidate();
+            let guard = panel_negative_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_ne!(guard.generation, before, "{label} must advance generation");
+            assert!(
+                guard.entries.is_empty(),
+                "{label} must clear observer-scoped negative confirmations"
+            );
+        }
+    }
+
+    #[test]
+    fn panel_negative_invalidations_clear_service_windows_cache_and_prevent_stale_promotion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let doc_win = sized(778, 10, 0., 0., (800., 600.));
+        let panel_shadow = sized(888, 20, 0., 0., (800., 600.));
+        let services = vec![(20, (1, 1))];
+        let scope = PanelWindowScope::Observed {
+            observer_generation: 5,
+        };
+
+        for (label, invalidate) in [
+            (
+                "invalidate_panel_negative_cache",
+                invalidate_panel_negative_cache as fn(),
+            ),
+            (
+                "invalidate_panel_negative_window",
+                (|| invalidate_panel_negative_window(778)) as fn(),
+            ),
+            (
+                "invalidate_panel_negative_for_pid",
+                (|| invalidate_panel_negative_for_pid(10)) as fn(),
+            ),
+        ] {
+            let t0 = Instant::now();
+            let win_gen_before = {
+                let mut guard = panel_service_windows_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let gen = guard.generation;
+                guard.store(gen, services.clone(), 1, t0, Vec::new());
+                gen
+            };
+            let neg_gen_before = {
+                let mut guard = panel_negative_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let gen = guard.generation;
+                guard.store(gen, &doc_win, services.clone(), scope, t0);
+                gen
+            };
+
+            invalidate();
+
+            {
+                let guard = panel_service_windows_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                assert_ne!(
+                    guard.generation, win_gen_before,
+                    "{label} must advance PanelServiceWindowsCache generation"
+                );
+                assert!(
+                    guard.entry.is_none(),
+                    "{label} must clear PanelServiceWindowsCache entry"
+                );
+            }
+            {
+                let guard = panel_negative_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                assert_ne!(
+                    guard.generation, neg_gen_before,
+                    "{label} must advance PanelNegativeCache generation"
+                );
+                assert!(
+                    !guard.entries.contains_key(&778),
+                    "{label} must evict negative entry for window 778"
+                );
+            }
+
+            // A follow-up check still within the 250 ms TTL must re-probe rather
+            // than promoting the pre-event empty snapshot into PanelNegativeCache.
+            let probes = Arc::new(AtomicUsize::new(0));
+            let probes_for_fetch = Arc::clone(&probes);
+            let shadow = panel_shadow.clone();
+            let gate = Arc::new(PanelServiceWindowsGate::new());
+            let after_event = t0 + Duration::from_millis(10);
+            let result = is_open_save_panel_cached_with(
+                panel_negative_cache(),
+                &doc_win,
+                Some(services.clone()),
+                scope,
+                Duration::from_secs(300),
+                || after_event,
+                |pid| pid == 20,
+                |matching_services| {
+                    cached_panel_service_windows_stamped_with(
+                        panel_service_windows_cache(),
+                        &gate,
+                        Some(matching_services),
+                        PANEL_SERVICE_WINDOWS_CACHE_TTL,
+                        PANEL_SERVICE_WINDOWS_DEFAULT_TIMEOUT,
+                        None,
+                        move || after_event,
+                        || 1,
+                        move |_| {
+                            probes_for_fetch.fetch_add(1, Ordering::AcqRel);
+                            Some(vec![shadow])
+                        },
+                    )
+                },
+            );
+            assert_eq!(
+                result,
+                Bounded::Ready(true),
+                "{label} must force a fresh probe that sees the newly opened panel"
+            );
+            assert_eq!(probes.load(Ordering::Acquire), 1);
+            assert!(
+                !has_cached_panel_negative_for_test(778),
+                "{label} must not promote a stale empty snapshot into PanelNegativeCache"
+            );
+        }
+
+        // Zero / non-positive identifiers remain no-ops for both caches.
+        let t0 = Instant::now();
+        {
+            let mut guard = panel_service_windows_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let gen = guard.generation;
+            guard.store(gen, services, 1, t0, Vec::new());
+        }
+        invalidate_panel_negative_window(0);
+        invalidate_panel_negative_for_pid(0);
+        invalidate_panel_negative_for_pid(-5);
+        assert!(has_cached_panel_service_windows_for_test());
+
+        invalidate_panel_negative_cache();
+    }
+
+    #[test]
+    fn startup_prewarm_only_warms_snapshot_for_single_service() {
+        let s1 = (10, (1, 1));
+        let s2 = (20, (2, 1));
+        let mut warmed: Vec<PanelServiceKey> = Vec::new();
+
+        startup_prewarm_panel_services_with(None, |s| warmed.push(s));
+        startup_prewarm_panel_services_with(Some(Vec::new()), |s| warmed.push(s));
+        startup_prewarm_panel_services_with(Some(vec![s1, s2]), |s| warmed.push(s));
+        assert!(warmed.is_empty());
+
+        startup_prewarm_panel_services_with(Some(vec![s1]), |s| warmed.push(s));
+        assert_eq!(warmed, vec![vec![s1]]);
     }
 }

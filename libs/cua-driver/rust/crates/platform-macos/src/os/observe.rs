@@ -102,6 +102,7 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
             try_cached_preflight_window_owner(pid, wid)
         {
             crate::events::adopt_observed_window(&seen);
+            crate::windows::prewarm_panel_service_for_pid(seen.pid);
             return Ok(Window {
                 target,
                 seen,
@@ -112,6 +113,7 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
     }
     let seen = look_up(target)?;
     crate::events::adopt_observed_window(&seen);
+    crate::windows::prewarm_panel_service_for_pid(seen.pid);
     Ok(Window {
         target,
         on_current_space: on_current_space_for_description(&seen),

@@ -1255,58 +1255,210 @@ pub fn window_parent_id(window_id: u32) -> Option<u32> {
 /// describes every window in the session and can take seconds on a busy
 /// desktop. `None` when the process has no WindowServer connection, its
 /// connection now belongs to another process, or a query fails.
-pub(crate) fn window_ids_of_pid(pid: pid_t) -> Option<Vec<u32>> {
-    if pid <= 0 {
-        return None;
+const MAX_PID_CONNECTION_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct CachedPidConnection {
+    stamp: crate::ax::enablement::ProcessStartStamp,
+    connection_id: u32,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct PidConnectionCache {
+    clock: u64,
+    entries: HashMap<pid_t, CachedPidConnection>,
+}
+
+impl PidConnectionCache {
+    fn lookup(
+        &mut self,
+        pid: pid_t,
+        stamp: crate::ax::enablement::ProcessStartStamp,
+    ) -> Option<u32> {
+        let entry = self.entries.get_mut(&pid)?;
+        if entry.stamp != stamp {
+            self.entries.remove(&pid);
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.connection_id)
     }
-    let cid = main_connection_id()?;
+
+    fn remember(
+        &mut self,
+        pid: pid_t,
+        stamp: crate::ax::enablement::ProcessStartStamp,
+        connection_id: u32,
+    ) {
+        if pid <= 0 || connection_id == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&pid)
+            && self.entries.len() >= MAX_PID_CONNECTION_CACHE_ENTRIES
+        {
+            if let Some((&oldest, _)) = self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            pid,
+            CachedPidConnection {
+                stamp,
+                connection_id,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn evict_if_matches(
+        &mut self,
+        pid: pid_t,
+        stamp: crate::ax::enablement::ProcessStartStamp,
+        connection_id: u32,
+    ) {
+        if self
+            .entries
+            .get(&pid)
+            .is_some_and(|entry| entry.stamp == stamp && entry.connection_id == connection_id)
+        {
+            self.entries.remove(&pid);
+        }
+    }
+}
+
+fn pid_connection_cache() -> &'static Mutex<PidConnectionCache> {
+    static CACHE: OnceLock<Mutex<PidConnectionCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PidConnectionCache::default()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowIdsReadError {
+    QueryFailed,
+    Overflow,
+}
+
+fn resolve_connection_id_for_pid(cid: u32, pid: pid_t) -> Option<u32> {
     let psn = process_psn_for_pid(pid)?;
     let mut owner = 0u32;
     // SAFETY: `psn` and `owner` are valid initialized locals matching
     // `SLSGetConnectionIDForPSN(CGSConnectionID, const ProcessSerialNumber *,
     // CGSConnectionID *)`.
     let status = unsafe { connection_for_psn_fn()?(cid, &psn, &mut owner) };
-    if status != 0 || owner == 0 || connection_pid(owner) != Some(pid) {
+    (status == 0 && owner != 0 && connection_pid(owner) == Some(pid)).then_some(owner)
+}
+
+fn window_ids_of_pid_with(
+    cache: &Mutex<PidConnectionCache>,
+    pid: pid_t,
+    get_stamp: impl Fn(pid_t) -> Option<crate::ax::enablement::ProcessStartStamp>,
+    mut resolve_owner: impl FnMut(pid_t) -> Option<u32>,
+    mut read_windows: impl FnMut(u32) -> Result<Vec<u32>, WindowIdsReadError>,
+) -> Option<Vec<u32>> {
+    if pid <= 0 {
         return None;
     }
+    let stamp = get_stamp(pid);
+    if let Some(stamp) = stamp {
+        let cached_owner = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(pid, stamp);
+        if let Some(owner) = cached_owner {
+            match read_windows(owner) {
+                Ok(ids) => return Some(ids),
+                Err(WindowIdsReadError::Overflow) => return None,
+                Err(WindowIdsReadError::QueryFailed) => {
+                    // Evict stale connection id and fall through to one fresh resolution.
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .evict_if_matches(pid, stamp, owner);
+                }
+            }
+        }
+    }
+    let owner = resolve_owner(pid)?;
+    if owner == 0 {
+        return None;
+    }
+    let ids = read_windows(owner).ok()?;
+    if let Some(stamp) = stamp {
+        if get_stamp(pid) == Some(stamp) {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remember(pid, stamp, owner);
+        }
+    }
+    Some(ids)
+}
+
+pub(crate) fn window_ids_of_pid(pid: pid_t) -> Option<Vec<u32>> {
+    if pid <= 0 {
+        return None;
+    }
+    let cid = main_connection_id()?;
     let count = window_count_fn()?;
     let list = window_list_fn()?;
-    window_ids_with(
-        || {
-            let mut n: c_int = 0;
-            // SAFETY: `n` is a valid initialized local.
-            let status = unsafe { count(cid, owner, &mut n) };
-            (status == 0).then(|| usize::try_from(n).ok()).flatten()
-        },
-        |buffer| {
-            let capacity = c_int::try_from(buffer.len()).ok()?;
-            let mut n: c_int = 0;
-            // SAFETY: `buffer` holds `capacity` writable ids.
-            let status = unsafe { list(cid, owner, capacity, buffer.as_mut_ptr(), &mut n) };
-            (status == 0).then(|| usize::try_from(n).ok()).flatten()
+    window_ids_of_pid_with(
+        pid_connection_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        |target_pid| resolve_connection_id_for_pid(cid, target_pid),
+        |owner| {
+            window_ids_result_with(
+                || {
+                    let mut n: c_int = 0;
+                    // SAFETY: `n` is a valid initialized local.
+                    let status = unsafe { count(cid, owner, &mut n) };
+                    (status == 0).then(|| usize::try_from(n).ok()).flatten()
+                },
+                |buffer| {
+                    let capacity = c_int::try_from(buffer.len()).ok()?;
+                    let mut n: c_int = 0;
+                    // SAFETY: `buffer` holds `capacity` writable ids.
+                    let status = unsafe { list(cid, owner, capacity, buffer.as_mut_ptr(), &mut n) };
+                    (status == 0).then(|| usize::try_from(n).ok()).flatten()
+                },
+            )
         },
     )
 }
 
 /// Read a window id list sized by `count` into a buffer filled by `list`.
 /// Windows created between the two calls get one retry with more room; a list
-/// that still fills the buffer is refused (`None`) rather than truncated.
-fn window_ids_with(
+/// that still fills the buffer is refused (`Err(WindowIdsReadError::Overflow)`)
+/// rather than truncated.
+fn window_ids_result_with(
     mut count: impl FnMut() -> Option<usize>,
     mut list: impl FnMut(&mut [u32]) -> Option<usize>,
-) -> Option<Vec<u32>> {
+) -> Result<Vec<u32>, WindowIdsReadError> {
     for slack in [16usize, 256] {
-        let capacity = count()?.checked_add(slack)?;
+        let capacity = count()
+            .and_then(|n| n.checked_add(slack))
+            .ok_or(WindowIdsReadError::QueryFailed)?;
         let mut ids = vec![0u32; capacity];
-        let written = list(&mut ids)?;
+        let written = list(&mut ids).ok_or(WindowIdsReadError::QueryFailed)?;
         if written >= capacity {
             continue;
         }
         ids.truncate(written);
         ids.retain(|id| *id != 0);
-        return Some(ids);
+        return Ok(ids);
     }
-    None
+    Err(WindowIdsReadError::Overflow)
+}
+
+#[cfg(test)]
+fn window_ids_with(
+    count: impl FnMut() -> Option<usize>,
+    list: impl FnMut(&mut [u32]) -> Option<usize>,
+) -> Option<Vec<u32>> {
+    window_ids_result_with(count, list).ok()
 }
 
 /// [`window_parent_id`] for callers that must not read a failed query as "no
@@ -1393,6 +1545,7 @@ pub(crate) fn invalidate_space_cache() {
     MANAGED_SPACES.invalidate();
     invalidate_primed_key_windows();
     crate::windows::invalidate_window_description_cache();
+    crate::windows::invalidate_panel_negative_cache();
     crate::capture::invalidate_window_parent_cache();
     crate::capture::invalidate_visible_frame_cache();
 }
@@ -4290,7 +4443,152 @@ mod press_key_ipc_tests {
 
 #[cfg(test)]
 mod window_ids_tests {
-    use super::window_ids_with;
+    use super::{
+        window_ids_of_pid_with, window_ids_with, PidConnectionCache, WindowIdsReadError,
+        MAX_PID_CONNECTION_CACHE_ENTRIES,
+    };
+    use std::cell::Cell;
+    use std::sync::Mutex;
+
+    #[test]
+    fn window_ids_of_pid_caches_connection_and_evicts_on_stamp_or_query_error() {
+        let cache = Mutex::new(PidConnectionCache::default());
+        let resolves = Cell::new(0usize);
+        let stamp = Cell::new(Some((100u64, 1u64)));
+
+        // First call resolves and caches the verified connection id.
+        let ids = window_ids_of_pid_with(
+            &cache,
+            500,
+            |_| stamp.get(),
+            |_| {
+                resolves.set(resolves.get() + 1);
+                Some(42)
+            },
+            |owner| {
+                assert_eq!(owner, 42);
+                Ok(vec![10, 20])
+            },
+        );
+        assert_eq!(ids, Some(vec![10, 20]));
+        assert_eq!(resolves.get(), 1);
+
+        // Second call with matching (pid, start_stamp) reuses cached connection id
+        // without calling `resolve_owner` (skipping GetProcessForPID / PSN / ConnectionGetPID).
+        let ids = window_ids_of_pid_with(
+            &cache,
+            500,
+            |_| stamp.get(),
+            |_| panic!("cache hit must not re-resolve connection id"),
+            |owner| {
+                assert_eq!(owner, 42);
+                Ok(vec![10, 21])
+            },
+        );
+        assert_eq!(ids, Some(vec![10, 21]));
+        assert_eq!(resolves.get(), 1);
+
+        // Start stamp change (PID reuse) evicts and re-resolves immediately.
+        stamp.set(Some((100u64, 2u64)));
+        let ids = window_ids_of_pid_with(
+            &cache,
+            500,
+            |_| stamp.get(),
+            |_| {
+                resolves.set(resolves.get() + 1);
+                Some(43)
+            },
+            |owner| {
+                assert_eq!(owner, 43);
+                Ok(vec![30])
+            },
+        );
+        assert_eq!(ids, Some(vec![30]));
+        assert_eq!(resolves.get(), 2);
+
+        // Query failure on a cached connection id evicts and re-resolves once.
+        let read_attempts = Cell::new(0usize);
+        let ids = window_ids_of_pid_with(
+            &cache,
+            500,
+            |_| stamp.get(),
+            |_| {
+                resolves.set(resolves.get() + 1);
+                Some(44)
+            },
+            |owner| {
+                read_attempts.set(read_attempts.get() + 1);
+                if owner == 43 {
+                    Err(WindowIdsReadError::QueryFailed)
+                } else {
+                    assert_eq!(owner, 44);
+                    Ok(vec![40])
+                }
+            },
+        );
+        assert_eq!(ids, Some(vec![40]));
+        assert_eq!(resolves.get(), 3);
+        assert_eq!(read_attempts.get(), 2);
+
+        // Repeated query failure after one fresh resolution fails closed (`None`)
+        // and does not leave a broken connection id cached.
+        let ids = window_ids_of_pid_with(
+            &cache,
+            500,
+            |_| stamp.get(),
+            |_| {
+                resolves.set(resolves.get() + 1);
+                Some(45)
+            },
+            |_| Err(WindowIdsReadError::QueryFailed),
+        );
+        assert_eq!(ids, None);
+        assert_eq!(resolves.get(), 4);
+        assert!(!cache.lock().unwrap().entries.contains_key(&500));
+
+        // Overflow on a cached connection returns `None` without discarding or
+        // retrying resolution.
+        assert_eq!(
+            window_ids_of_pid_with(&cache, 500, |_| stamp.get(), |_| Some(46), |_| Ok(vec![1]),),
+            Some(vec![1])
+        );
+        assert_eq!(
+            window_ids_of_pid_with(
+                &cache,
+                500,
+                |_| stamp.get(),
+                |_| panic!("overflow must not re-resolve connection"),
+                |owner| {
+                    assert_eq!(owner, 46);
+                    Err(WindowIdsReadError::Overflow)
+                },
+            ),
+            None
+        );
+
+        // Missing start stamp bypasses the cache without inserting.
+        assert_eq!(
+            window_ids_of_pid_with(&cache, 600, |_| None, |_| Some(66), |_| Ok(vec![6])),
+            Some(vec![6])
+        );
+        assert!(!cache.lock().unwrap().entries.contains_key(&600));
+
+        // Capacity stays bounded at MAX_PID_CONNECTION_CACHE_ENTRIES.
+        let cap_cache = Mutex::new(PidConnectionCache::default());
+        for pid in 1..=(MAX_PID_CONNECTION_CACHE_ENTRIES as i32 + 5) {
+            let _ = window_ids_of_pid_with(
+                &cap_cache,
+                pid,
+                |p| Some((p as u64, 1)),
+                |p| Some(p as u32 + 1000),
+                |_| Ok(vec![]),
+            );
+        }
+        assert_eq!(
+            cap_cache.lock().unwrap().entries.len(),
+            MAX_PID_CONNECTION_CACHE_ENTRIES
+        );
+    }
 
     #[test]
     fn window_ids_are_read_whole_or_not_at_all() {

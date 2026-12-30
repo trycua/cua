@@ -1099,6 +1099,7 @@ pub(super) fn prewarm_visible_frame() {
         return;
     }
     prewarm_active_displays();
+    crate::windows::prewarm_panel_service_cache();
     let warm = || {
         let observers_ok = ensure_visible_frame_observers();
         let observer_backed = visible_frame_is_observer_backed(

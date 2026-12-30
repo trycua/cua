@@ -138,7 +138,10 @@ impl ClientTransport {
         }
         let host = crate::v2::resolver_host(&parsed).ok_or("QUIC URL has no host")?;
         let port = parsed.port().ok_or("QUIC URL has no port")?;
-        let rustls = rustls::ClientConfig::builder()
+        // Named, not the process default: a build with two providers has none.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let rustls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(PinnedCertificate::new(expected))
             .with_no_client_auth();

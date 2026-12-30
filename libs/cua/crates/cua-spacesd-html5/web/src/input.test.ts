@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { InteractiveInputEvent } from "./core/mediaWire";
 import { chord, InputController, mapBeforeInput, mapKey, shortcutKey, type KeyLike } from "./input";
@@ -206,5 +206,119 @@ describe("held keys and buttons", () => {
     mouse("pointerdown", 2, 2);
     input.dispose();
     expect(sent).toEqual(["left:down", "left:cancel", "right:down", "right:cancel"]);
+  });
+});
+
+describe("input made after a paste", () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  /** A controller whose guest takes each pasted clipboard when the test says so. */
+  function controller() {
+    const surface = document.createElement("div");
+    const sent: string[] = [];
+    const answers: Array<(ok: boolean) => void> = [];
+    const input = new InputController({
+      surface,
+      screen: () => surface,
+      emit: (e) => {
+        if (e.kind === "key") sent.push(`${e.key}:${e.state}`);
+        else if (e.kind === "text_commit") sent.push(e.text);
+        else if (e.kind === "pointer" && e.phase !== "move") sent.push(`${e.button}:${e.phase}`);
+      },
+      keyOptions: () => ({ metaAsControl: false }),
+      onPaste: () => new Promise<boolean>((resolve) => answers.push(resolve)),
+    });
+    const press = (type: string, init: KeyboardEventInit) => input.textarea.dispatchEvent(new KeyboardEvent(type, { cancelable: true, ...init }));
+    const pasteEvent = (text: string) => {
+      // As in a browser: the data can be read only while the event is dispatched.
+      let readable = true;
+      const event = new Event("paste", { cancelable: true });
+      Object.defineProperty(event, "clipboardData", { value: { getData: () => (readable ? text : ""), items: [] } });
+      input.textarea.dispatchEvent(event);
+      readable = false;
+    };
+    const paste = () => {
+      press("keydown", { key: "v", code: "KeyV", ctrlKey: true });
+      pasteEvent("clip");
+    };
+    const type = (data: string) => input.textarea.dispatchEvent(new InputEvent("beforeinput", { inputType: "insertText", data, cancelable: true }));
+    const enter = () => {
+      press("keydown", { key: "Enter", code: "Enter" });
+      press("keyup", { key: "Enter", code: "Enter" });
+    };
+    const click = () => {
+      for (const [name, buttons] of [["pointerdown", 1], ["pointerup", 0]] as const) {
+        const event = new MouseEvent(name, { button: 0, buttons, cancelable: true });
+        Object.defineProperties(event, { pointerType: { value: "mouse" }, pointerId: { value: 1 } });
+        surface.dispatchEvent(event);
+      }
+    };
+    const answer = async (n: number, ok = true) => {
+      answers[n]!(ok);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { input, sent, press, paste, pasteEvent, type, enter, click, answer };
+  }
+
+  it("reaches the guest after the paste, in order", async () => {
+    const c = controller();
+    c.paste();
+    c.type("a");
+    c.enter();
+    c.click();
+    expect(c.sent).toEqual([]);
+    await c.answer(0);
+    expect(c.sent).toEqual(["v:down", "v:up", "a", "enter:down", "enter:up", "left:down", "left:up"]);
+    c.input.dispose();
+  });
+
+  it("keeps its place between two pastes", async () => {
+    const c = controller();
+    c.paste();
+    c.type("a");
+    c.paste();
+    c.type("b");
+    await c.answer(1);
+    expect(c.sent).toEqual([]);
+    await c.answer(0);
+    expect(c.sent).toEqual(["v:down", "v:up", "a", "v:down", "v:up", "b"]);
+    c.input.dispose();
+  });
+
+  it("still goes when the paste fails, the guest does not answer or focus is lost", async () => {
+    const failed = controller();
+    failed.paste();
+    failed.type("a");
+    await failed.answer(0, false);
+    expect(failed.sent).toEqual(["a"]);
+    failed.input.dispose();
+
+    const silent = controller();
+    silent.paste();
+    silent.type("a");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(silent.sent).toEqual(["a"]);
+    await silent.answer(0); // late, but not lost
+    expect(silent.sent).toEqual(["a", "v:down", "v:up"]);
+    silent.input.dispose();
+
+    const left = controller();
+    left.paste();
+    left.press("keydown", { key: "ArrowDown", code: "ArrowDown" });
+    left.input.textarea.dispatchEvent(new FocusEvent("blur"));
+    expect(left.sent).toEqual(["arrowdown:down", "arrowdown:up"]);
+    await left.answer(0);
+    expect(left.sent).toHaveLength(2);
+    left.input.dispose();
+  });
+
+  it("types the text of a paste made without the shortcut", async () => {
+    const c = controller();
+    c.pasteEvent("from the menu");
+    c.type("a");
+    await c.answer(0);
+    expect(c.sent).toEqual(["from the menu", "a"]);
+    c.input.dispose();
   });
 });

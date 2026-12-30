@@ -205,6 +205,16 @@ pub(crate) fn write_entry(
     Ok(record.write_file(dest, mode, &entry.bytes)?)
 }
 
+/// Reports the `count` bundle entries an importer left out because the app's
+/// layout has no landing place for them ([`cua_teleport_bundle::layout`]).
+pub(crate) fn note_left_out(count: usize, record: &mut ImportRecord) {
+    if count > 0 {
+        record.notices.push(format!(
+            "{count} files were left out: they are not part of this app's session."
+        ));
+    }
+}
+
 /// Test fixtures: bundles written with the shared [`BundleWriter`], exactly
 /// as the sender lays them out, so importer tests never need the sender.
 ///

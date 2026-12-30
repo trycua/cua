@@ -261,9 +261,9 @@ impl ChromeCookies {
         self
     }
 
-    /// The macOS Keychain service holding this app's Safe Storage key, for an
-    /// app that is not a catalog browser (an Electron app: `"Slack Safe
-    /// Storage"`).
+    /// The Safe Storage name this app keeps its key under (the macOS Keychain
+    /// service; on Linux it names the libsecret item), for an app that is not a
+    /// catalog browser (an Electron app: `"Slack Safe Storage"`).
     pub fn with_safe_storage_service(mut self, service: &'static str) -> Self {
         self.service = Some(service);
         self
@@ -388,18 +388,17 @@ impl ChromeCookies {
             return Err(self.missing_store(&dir));
         }
         let service = match self.platform {
-            Platform::MacOS if self.service.is_some() => self.service.unwrap_or_default(),
-            Platform::MacOS => chromium_crypto::macos_safe_storage_service(&self.browser_id)
-                .ok_or_else(|| {
+            // Its key is in Local State, not under a name.
+            Platform::Windows => "",
+            _ if self.service.is_some() => self.service.unwrap_or_default(),
+            _ => {
+                chromium_crypto::macos_safe_storage_service(&self.browser_id).ok_or_else(|| {
                     TeleportError::Provider(format!(
                         "{} is not a Chromium-family browser this build can decrypt",
                         self.browser_id
                     ))
-                })?,
-            // Linux keys don't depend on the browser's own service name
-            // (the v10 password is fixed and v11 reads the shared "chrome"
-            // libsecret application); Windows is refused before it matters.
-            Platform::Linux | Platform::Windows => "",
+                })?
+            }
         };
         let rows = read_rows(&db).map_err(plain)?;
         let wanted: Vec<String> = sites

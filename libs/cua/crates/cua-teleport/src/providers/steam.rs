@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::bundle::{BundleWriter, DEFAULT_MAX_TOTAL_BYTES};
 use crate::host::{HostEffects, default_host};
 use crate::layout::steam::{
-    APP_IDS as STEAM_APP_IDS, BUNDLE_PREFIX, LOGIN_FILES, SENTRY_PREFIX, root_for,
+    APP_IDS as STEAM_APP_IDS, BUNDLE_PREFIX, LOGIN_FILES, is_sentry, login_file, root_for,
 };
 use crate::providers::util::{add_file_best_effort, file_len};
 use crate::{
@@ -77,7 +77,7 @@ impl SteamProvider {
         if let Ok(entries) = std::fs::read_dir(root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(SENTRY_PREFIX) && entry.path().is_file() {
+                if is_sentry(&name) && entry.path().is_file() {
                     out.push(name);
                 }
             }
@@ -128,7 +128,7 @@ impl ExportProvider for SteamProvider {
         let mut total = 0u64;
         if let Some(root) = &root {
             for rel in LOGIN_FILES {
-                let disk = root.join(rel);
+                let disk = login_file(root, rel, app.platform);
                 if disk.is_file() {
                     let bytes = file_len(&disk);
                     total += bytes;
@@ -182,7 +182,7 @@ impl ExportProvider for SteamProvider {
         for rel in LOGIN_FILES {
             let bundle_rel = format!("{BUNDLE_PREFIX}/{rel}");
             if wants(&bundle_rel) {
-                let disk = root.join(rel);
+                let disk = login_file(&root, rel, app.platform);
                 if disk.is_file() {
                     add_file_best_effort(&mut writer, &disk, &bundle_rel)?;
                 }
@@ -296,6 +296,34 @@ mod tests {
                 "steam/ssfn1234567890"
             ]
         );
+    }
+
+    /// Linux Steam keeps `registry.vdf` in `~/.steam`, beside its root.
+    #[test]
+    fn linux_auto_login_setting_is_listed_and_exported() {
+        let home = tempfile::tempdir().unwrap();
+        let steam = home.path().join(".steam");
+        std::fs::create_dir_all(steam.join("steam/config")).unwrap();
+        std::fs::write(steam.join("steam/config/config.vdf"), b"tokens").unwrap();
+        std::fs::write(steam.join("registry.vdf"), b"AutoLoginUser").unwrap();
+        let p = SteamProvider::new().with_host(Arc::new(
+            crate::host::FakeHost::new().with_home(home.path()),
+        ));
+        let app = AppRef {
+            platform: Platform::Linux,
+            ..app()
+        };
+        let m = p.manifest(&app, None, TransferScope::FullProfile).unwrap();
+        assert!(m.items.iter().any(|i| i.rel_path == "steam/registry.vdf"));
+        let mut bundle = Vec::new();
+        p.export(&app, TransferScope::FullProfile, &mut bundle)
+            .unwrap();
+        let entries = BundleReader::open(Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let registry = entries.iter().find(|e| e.rel_path == "steam/registry.vdf");
+        assert_eq!(registry.unwrap().bytes, b"AutoLoginUser");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 use cua_teleport_bundle::layout::claude_code::{launch_terminal_spec, remap, DISPLAY, ID};
 use cua_teleport_bundle::{LaunchSpec, Platform};
 
-use super::write_entry;
+use super::{note_left_out, write_entry};
 use crate::{ImportProvider, ImportRecord, Result};
 
 /// The Claude Code importer.
@@ -51,13 +51,15 @@ impl ImportProvider for ClaudeCodeImporter {
     ) -> Result<LaunchSpec> {
         let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
         record.create_dir_all(&dest_home.join(".claude"))?;
+        let mut left_out = 0;
         while let Some(entry) = reader.next_entry()? {
-            // An unexpected entry path is ignored rather than fatal.
-            let Some(rel) = remap(&entry.rel_path) else {
-                continue;
-            };
-            write_entry(&dest_home.join(rel), &entry, record)?;
+            // An unexpected entry path is left out rather than fatal.
+            match remap(&entry.rel_path) {
+                Some(rel) => write_entry(&dest_home.join(rel), &entry, record)?,
+                None => left_out += 1,
+            }
         }
+        note_left_out(left_out, record);
         Ok(launch_terminal_spec())
     }
 }

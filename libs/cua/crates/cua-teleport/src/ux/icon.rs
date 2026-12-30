@@ -150,6 +150,13 @@ mod cache_key_tests {
 
     #[test]
     fn host_icons_key_on_the_bundle_id_and_version_not_the_path() {
+        let scope = if cfg!(target_os = "macos") {
+            "host-macos"
+        } else if cfg!(windows) {
+            "host-windows"
+        } else {
+            "host-linux"
+        };
         let dir = tempfile::tempdir().unwrap();
         let a = fixture_app(
             dir.path(),
@@ -168,13 +175,34 @@ mod cache_key_tests {
         );
         let key = |p: &Path| host_icon_key(p.to_str().unwrap());
         assert_eq!(key(&a), key(&b), "one app, two paths: one entry");
-        assert!(key(&a).as_str().contains("com.tinyspeck.slackmacgap"));
-        assert!(key(&a).as_str().ends_with("1.0.0"));
+        assert_eq!(
+            key(&a),
+            IconKey::new(scope, "com.tinyspeck.slackmacgap", "1.0.0")
+        );
+        assert_ne!(
+            key(&a),
+            IconKey::new(scope, "com.tinyspeck.slackmacgap", "2.0.0")
+        );
         let d = fixture_desktop(dir.path(), "org.gnome.gedit", "Text Editor", "gedit %U", "");
-        assert!(key(&d).as_str().contains("org.gnome.gedit"));
+        assert_eq!(key(&d), IconKey::new(scope, "org.gnome.gedit", ""));
         // No metadata: the path and its modification time.
         let f = dir.path().join("tool");
         std::fs::write(&f, b"x").unwrap();
-        assert!(key(&f).as_str().contains("path:"));
+        let modified = std::fs::metadata(&f)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .to_string();
+        assert_eq!(
+            key(&f),
+            IconKey::new(scope, &format!("path:{}", f.display()), &modified)
+        );
+        assert_ne!(
+            key(&f),
+            IconKey::new(scope, &format!("path:{}", f.display()), "")
+        );
     }
 }

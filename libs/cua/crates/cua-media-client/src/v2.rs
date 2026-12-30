@@ -87,9 +87,11 @@ pub(crate) fn check_track_limit<T>(tracks: &HashMap<u16, T>, id: u16) -> Result<
     Ok(())
 }
 
+/// What packets are checked against. The server writes the rest of the
+/// `audio_config`, names of any length included, so it is not kept.
 #[derive(Debug)]
 struct TrackState {
-    config: AudioConfig,
+    config_epoch: u8,
     last_sequence: Option<u32>,
     last_pts_us: u64,
 }
@@ -198,7 +200,7 @@ impl MediaClient {
                 self.tracks.insert(
                     config.track_id,
                     TrackState {
-                        config: config.clone(),
+                        config_epoch: config.config_epoch,
                         last_sequence: None,
                         last_pts_us: 0,
                     },
@@ -257,7 +259,7 @@ impl MediaClient {
             let Some(track) = self.tracks.get_mut(&header.track_id) else {
                 return Ok(None);
             };
-            if track.config.config_epoch != header.config_epoch {
+            if track.config_epoch != header.config_epoch {
                 return Ok(None);
             }
             let restarted = track_restarted(header.discontinuity, header.pts_us, track.last_pts_us);
@@ -557,6 +559,21 @@ mod tests {
         client
             .apply(ServerMessage::AudioConfig(audio_config(1_000)))
             .expect("a track that ended makes room for another");
+    }
+
+    #[test]
+    fn a_track_does_not_hold_the_names_the_server_gave_it() {
+        // No heap memory behind a track, so the track limit bounds memory.
+        assert!(!std::mem::needs_drop::<TrackState>());
+        let mut client = attached();
+        let mut config = audio_config(1);
+        config.source.source_id = "s".repeat(1024 * 1024);
+        assert_eq!(
+            client
+                .apply(ServerMessage::AudioConfig(config.clone()))
+                .unwrap(),
+            MediaEvent::AudioConfigured(config)
+        );
     }
 
     #[test]

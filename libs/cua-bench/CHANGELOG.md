@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.73](https://github.com/trycua/cua/compare/bench-v0.4.72...bench-v0.4.73) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench:** keep registry credentials private and one bad input from ending a run ([#11401](https://github.com/trycua/cua/issues/11401)) ([abd063b](https://github.com/trycua/cua/commit/abd063bfc1bab35bd52d8d76e760bc66746fb4f7))
+
 ## [0.4.72](https://github.com/trycua/cua/compare/bench-v0.4.71...bench-v0.4.72) (2026-12-30)
 
 

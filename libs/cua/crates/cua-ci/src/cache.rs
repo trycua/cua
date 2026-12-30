@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -64,20 +65,40 @@ impl ReleaseSource for GitHubClient {
     }
 }
 
-/// The tarball cache.
+/// How often a cache that another download holds is tried again.
+const LOCK_POLL: Duration = Duration::from_millis(200);
+
+/// The tarball cache. Every pool of this computer has one on the same
+/// folder, each in its own process.
 pub struct TarballCache {
     dir: PathBuf,
     source: Arc<dyn ReleaseSource>,
-    lock: tokio::sync::Mutex<()>,
 }
 
 impl TarballCache {
     /// Under `dir`, filled from `source`.
     pub fn new(dir: PathBuf, source: Arc<dyn ReleaseSource>) -> Self {
-        Self {
-            dir,
-            source,
-            lock: tokio::sync::Mutex::new(()),
+        Self { dir, source }
+    }
+
+    /// The folder to ourselves, until the file is dropped: two downloads
+    /// into one `.part` file spoil each other. Polled, so that a caller that
+    /// is cancelled leaves no thread waiting.
+    async fn lock(&self) -> Result<std::fs::File> {
+        let path = self.dir.join(".lock");
+        cua_home::guard_write(&path)?;
+        std::fs::create_dir_all(&self.dir)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(LOCK_POLL).await,
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
         }
     }
 
@@ -137,7 +158,7 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 #[async_trait]
 impl TarballSource for TarballCache {
     async fn tarball(&self, platform: &str) -> Result<Tarball> {
-        let _one = self.lock.lock().await;
+        let _one = self.lock().await?;
         let release = self.release(crate::unix_ms()).await?;
         let asset = release.asset(platform).ok_or_else(|| {
             Error::GitHub(format!(
@@ -239,8 +260,14 @@ mod tests {
 
         async fn download(&self, _url: &str, dest: &Path) -> Result<String> {
             self.downloads.fetch_add(1, Ordering::SeqCst);
-            std::fs::write(dest, &self.body)?;
-            Ok(sha256_file(dest)?)
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(dest)?;
+            let (a, b) = self.body.split_at(self.body.len() / 2);
+            f.write_all(a)?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            f.write_all(b)?;
+            // Of the bytes received, as the real one hashes them.
+            Ok(sha(&self.body))
         }
     }
 
@@ -257,6 +284,28 @@ mod tests {
     fn sha(b: &[u8]) -> String {
         use sha2::Digest as _;
         hex::encode(sha2::Sha256::digest(b))
+    }
+
+    /// Each pool's process has a cache of its own on the one folder.
+    #[tokio::test]
+    async fn two_pools_starting_at_once_do_not_spoil_each_others_download() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(b"tarball", Some(sha(b"tarball")));
+        let first = TarballCache::new(d.path().to_path_buf(), f.clone());
+        let second = TarballCache::new(d.path().to_path_buf(), f.clone());
+        // While the first is halfway.
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            second.tarball("osx-arm64").await
+        };
+        let early = async {
+            let t = first.tarball("osx-arm64").await.unwrap();
+            std::fs::read(t.path).unwrap()
+        };
+        let (early, late) = tokio::join!(early, late);
+        assert_eq!(early, b"tarball", "handed out as verified");
+        assert_eq!(std::fs::read(late.unwrap().path).unwrap(), b"tarball");
+        assert_eq!(f.downloads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

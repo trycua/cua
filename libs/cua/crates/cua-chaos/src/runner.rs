@@ -5,7 +5,7 @@
 //! reports its seed and the exact command that replays it.
 
 use crate::collect::{Sources, collect};
-use crate::inject::{End, FaultTable, run_child, run_sh};
+use crate::inject::{End, FaultTable, UNDO_TIMEOUT, run_child, run_sh};
 use crate::inventory::{Report, Wanted};
 use crate::plan::{Plan, Step, StepKind};
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ pub fn run(cfg: &RunConfig, plan: &Plan, scope: &str) -> RunResult {
     // Undo every fault, newest first, whatever happened.
     for a in applied.iter().rev() {
         if let Some(u) = &a.undo
-            && let Err(out) = run_sh(u, &base_env, Duration::from_secs(60))
+            && let Err(out) = run_sh(u, &base_env, UNDO_TIMEOUT)
         {
             fault_errors.push(format!("undo of {} failed: {}", a.name, out.trim()));
         }
@@ -404,5 +404,40 @@ esac
         let r = run(&c, &plan, "t");
         assert_eq!(r.faults_injected.len(), 1);
         assert!(marker.exists());
+    }
+
+    /// A partition whose script fails after its first rule must not outlive
+    /// the run.
+    #[test]
+    fn a_fault_that_failed_halfway_is_undone_too() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("state")).unwrap();
+        let mut c = cfg(d.path(), "true");
+        let rule = d.path().join("rule");
+        c.faults.faults.insert(
+            "partition".into(),
+            FaultCmd {
+                apply: format!("touch {}; echo second rule refused; exit 1", rule.display()),
+                undo: format!("rm {}", rule.display()),
+            },
+        );
+        let plan = Plan {
+            seed: 9,
+            profile: "t".into(),
+            steps: vec![Step {
+                at_ms: 0,
+                actor: 0,
+                kind: StepKind::Fault,
+                name: "partition".into(),
+                args: Default::default(),
+            }],
+        };
+        let r = run(&c, &plan, "t");
+        assert!(!rule.exists(), "the host is left partitioned");
+        assert!(r.faults_injected.is_empty());
+        assert_eq!(
+            r.fault_errors,
+            ["fault 'partition' failed: second rule refused"]
+        );
     }
 }

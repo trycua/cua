@@ -527,7 +527,7 @@ impl Engine {
 
     /// Whether `addr` may be sent to or pinged: not a local-network address
     /// while the local network is forbidden ([`Self::set_lan_allowed`]).
-    fn may_use(&self, addr: &SocketAddr) -> bool {
+    pub(crate) fn may_use(&self, addr: &SocketAddr) -> bool {
         self.lan_allowed.load(Ordering::Relaxed) || !is_lan(addr)
     }
 

@@ -136,6 +136,9 @@ impl Proxy {
                 if sh.stop.load(Ordering::SeqCst) {
                     return;
                 }
+                // Before the check, and before the target is dialed: a reset
+                // from here on is one of this connection too.
+                let epoch = sh.epoch.load(Ordering::SeqCst);
                 if sh.sever.load(Ordering::SeqCst) {
                     sh.stats.refused.fetch_add(1, Ordering::Relaxed);
                     drop(client);
@@ -143,7 +146,7 @@ impl Proxy {
                 }
                 let sh2 = sh.clone();
                 tokio::spawn(async move {
-                    let _ = connection(sh2, client, target).await;
+                    let _ = connection(sh2, client, target, epoch).await;
                 });
             }
         });
@@ -218,12 +221,16 @@ impl Drop for Proxy {
     }
 }
 
-async fn connection(sh: Arc<Shared>, client: TcpStream, target: SocketAddr) -> std::io::Result<()> {
+async fn connection(
+    sh: Arc<Shared>,
+    client: TcpStream,
+    target: SocketAddr,
+    epoch: u64,
+) -> std::io::Result<()> {
     let upstream = TcpStream::connect(target).await?;
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
     sh.stats.connections.fetch_add(1, Ordering::Relaxed);
-    let epoch = sh.epoch.load(Ordering::SeqCst);
     let (cr, cw) = client.into_split();
     let (ur, uw) = upstream.into_split();
     let a = pump(sh.clone(), cr, uw, true, epoch);
@@ -423,6 +430,26 @@ mod tests {
         p.sever(false);
         let mut c3 = TcpStream::connect(p.listen).await.unwrap();
         assert!(rt(&mut c3).await < Duration::from_millis(200));
+        p.stop();
+    }
+
+    /// On one thread, so the outage begins between the dial and its end.
+    #[tokio::test]
+    async fn an_outage_reaches_a_connection_that_is_still_being_made() {
+        let p = Proxy::start("127.0.0.1:0".parse().unwrap(), echo().await)
+            .await
+            .unwrap();
+        let idle = Arc::strong_count(&p.shared);
+        let mut c = TcpStream::connect(p.listen).await.unwrap();
+        while Arc::strong_count(&p.shared) == idle {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(p.stats().2, 0, "still dialing the target");
+        p.sever(true);
+        c.write_all(b"ping").await.unwrap();
+        let mut b = [0u8; 4];
+        let r = tokio::time::timeout(Duration::from_secs(2), c.read(&mut b)).await;
+        assert!(matches!(r, Ok(Ok(0)) | Ok(Err(_))), "{r:?}");
         p.stop();
     }
 

@@ -167,7 +167,7 @@ impl PushHub {
             Err(ProviderError::InvalidToken) => {
                 if self
                     .registry
-                    .unregister_token(account, &phone.token)
+                    .unregister_unchanged(account, phone)
                     .unwrap_or(false)
                 {
                     Sent::Dropped
@@ -189,7 +189,7 @@ enum Sent {
     Yes,
     /// Its token is dead and its registration was removed.
     Dropped,
-    /// Its token is dead and its registration was gone already.
+    /// Its token is dead and its registration was gone, or replaced, already.
     AlreadyGone,
     NotConfigured,
     Failed,
@@ -287,6 +287,52 @@ mod tests {
         assert_eq!((again.sent, again.skipped), (0, Some("duplicate")));
         assert_eq!(mock.sent().len(), 2);
         assert_eq!(mock.sent()[0].1.title, "Claude Code needs you");
+    }
+
+    /// A phone corrects its registration (here: the sandbox flag) while an
+    /// alert to the old one is on its way.
+    #[tokio::test]
+    async fn a_dead_send_does_not_drop_a_registration_made_since() {
+        struct Corrected(std::sync::Weak<PushHub>);
+        #[async_trait::async_trait]
+        impl PushProvider for Corrected {
+            fn name(&self) -> &'static str {
+                "corrected"
+            }
+            fn serves(&self, _: &Registration) -> bool {
+                true
+            }
+            async fn send(&self, reg: &Registration, _: &Payload) -> Result<(), ProviderError> {
+                if reg.sandbox {
+                    return Ok(());
+                }
+                let hub = self.0.upgrade().unwrap();
+                hub.registry
+                    .register(
+                        "a",
+                        &reg.id,
+                        Platform::Ios,
+                        &reg.token,
+                        "app",
+                        true,
+                        "",
+                        None,
+                        "en",
+                        true,
+                    )
+                    .unwrap();
+                Err(ProviderError::InvalidToken)
+            }
+        }
+        let h = Arc::new_cyclic(|hub| {
+            PushHub::new(Registry::in_memory(), Arc::new(Corrected(hub.clone())))
+        });
+        add(&h, "a", 1);
+        let d = h.notify("a", &ev("n1", EventKind::TaskFailed)).await;
+        assert_eq!((d.sent, d.dropped), (0, 0));
+        assert_eq!(h.registry.phones("a").len(), 1, "the phone is forgotten");
+        let d = h.notify("a", &ev("n2", EventKind::TaskFailed)).await;
+        assert_eq!(d.sent, 1);
     }
 
     #[tokio::test]

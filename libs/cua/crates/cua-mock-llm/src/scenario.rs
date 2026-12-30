@@ -559,7 +559,8 @@ pub fn fill(schema: &Value, hint: &str, depth: usize) -> Value {
                             sub.get("type").and_then(Value::as_str),
                             Some("integer" | "number")
                         );
-                        let v = if is_int {
+                        let listed = sub.get("enum").is_some() || sub.get("const").is_some();
+                        let v = if is_int && !listed {
                             int_for(name)
                         } else {
                             fill(sub, &field_hint(name, hint), depth + 1)
@@ -659,6 +660,18 @@ mod tests {
                 "x": {"type": "number"}, "y": {"type": "number"},
                 "window_id": {"type": "string"}}, "required": ["x", "y"]}),
         }
+    }
+
+    #[test]
+    fn a_required_number_is_one_its_schema_allows() {
+        let schema = json!({"type": "object", "properties": {
+            "version": {"type": "integer", "const": 2},
+            "size": {"type": "integer", "enum": [5, 10]},
+            "count": {"type": "integer"}}, "required": ["version", "size", "count"]});
+        assert_eq!(
+            fill(&schema, "", 0),
+            json!({"version": 2, "size": 5, "count": 1})
+        );
     }
 
     #[test]

@@ -197,6 +197,72 @@ async fn a_node_without_the_local_network_still_carries_streams() {
     }
 }
 
+/// The local addresses of a node that may not use the local network are not
+/// told to anyone: not when it starts that way, nor from the moment it is
+/// set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_the_local_network_does_not_advertise_its_local_addresses() {
+    // A STUN server on the local network, so the nodes have a local address
+    // on any computer.
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let lan_stun = sock.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+            if let Some(tx) = cua_mesh::stun::parse_request(&buf[..n]) {
+                let local = "192.168.77.7:4500".parse().unwrap();
+                let reply = cua_mesh::stun::response(tx, local);
+                sock.send_to(&reply, from).await.unwrap();
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let watcher = node(&coord, NodeKind::Client, dir.path(), "w", false).await;
+    let machine = async |name: &str, lan: bool| {
+        let id = ("x-cua-machine-id".to_owned(), format!("machine-{name}"));
+        let mut cfg = MeshConfig::new(
+            coord.url.clone(),
+            NodeKind::Machine,
+            Some(dir.path().join(format!("{name}.json"))),
+            static_auth(vec![id]),
+        );
+        cfg.stun = vec![coord.stun.to_string(), lan_stun.to_string()];
+        cfg.lan = lan;
+        cfg.approved_path = Some(dir.path().join(format!("{name}-approved.json")));
+        let m = Mesh::start(cfg).await.expect("start");
+        m.wait_ready(READY).await.expect("ready");
+        m
+    };
+    let local = |eps: &[std::net::SocketAddr]| eps.iter().any(cua_mesh::engine::is_lan);
+    let told = |m: &Mesh| {
+        let peers = watcher.peers();
+        let peer = peers.iter().find(|p| p.node_key == m.node_key());
+        peer.map(|p| p.endpoints.clone()).unwrap_or_default()
+    };
+    let hears = async |m: &Mesh, want_local: bool| {
+        for _ in 0..100 {
+            let eps = told(m);
+            if !eps.is_empty() && local(&eps) == want_local {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("wanted local={want_local}, told {:?}", told(m));
+    };
+
+    let shut = machine("shut", false).await;
+    hears(&shut, false).await;
+    assert!(!local(&shut.status().endpoints));
+
+    let open = machine("open", true).await;
+    hears(&open, true).await;
+    open.set_lan(false);
+    assert!(!local(&open.status().endpoints));
+    hears(&open, false).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_relay_carries_only_ciphertext_when_direct_fails() {
     let dir = tempfile::tempdir().unwrap();

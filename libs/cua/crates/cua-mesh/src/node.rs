@@ -1086,6 +1086,10 @@ impl Mesh {
     /// [`MeshConfig::lan`]); forbidding forgets the ones learned.
     pub fn set_lan(&self, on: bool) {
         self.inner.engine.set_lan_allowed(on);
+        // The coordinator and the peers it tells forget them too, now.
+        if !on {
+            advertise(&self.inner, None);
+        }
     }
 
     /// Pins the path to every peer ([`crate::engine::Prefer`]); `auto`
@@ -1476,10 +1480,22 @@ async fn refresh_endpoints(inner: &Arc<Inner>) -> Vec<SocketAddr> {
     }
     eps.sort();
     eps.dedup();
-    inner.engine.set_local_endpoints(eps.clone());
-    inner.control.set_endpoints(eps.clone());
-    *inner.endpoints.lock().expect("endpoints") = eps.clone();
-    eps
+    advertise(inner, Some(eps))
+}
+
+/// Advertises `found` (`None`: what is advertised already) to the peers and
+/// the coordinator, without the addresses this node may not use. One at a
+/// time, so a refresh that began before the local network was forbidden
+/// cannot bring its addresses back.
+fn advertise(inner: &Inner, found: Option<Vec<SocketAddr>>) -> Vec<SocketAddr> {
+    let mut endpoints = inner.endpoints.lock().expect("endpoints");
+    if let Some(found) = found {
+        *endpoints = found;
+    }
+    endpoints.retain(|a| inner.engine.may_use(a));
+    inner.engine.set_local_endpoints(endpoints.clone());
+    inner.control.set_endpoints(endpoints.clone());
+    endpoints.clone()
 }
 
 async fn discovery_loop(inner: std::sync::Weak<Inner>) {

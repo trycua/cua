@@ -730,11 +730,11 @@ pub async fn upload_bundle(
     };
     progress(0);
     let mut offset = 0u64;
+    // Tries in a row that got the guest no further than it had ever been. The
+    // total is not bounded: a long upload may be interrupted many times.
+    let mut furthest = 0u64;
     let mut failures = 0u32;
-    // Hard bound: every chunk once, plus one extra round trip per allowed
-    // failure and per offset correction.
-    let max_calls = total / chunk + 2 + 2 * u64::from(policy.max_attempts);
-    for _ in 0..max_calls {
+    loop {
         let end = (offset + chunk).min(total);
         let commit = end == total;
         if commit {
@@ -765,10 +765,9 @@ pub async fn upload_bundle(
                 broker_grant: options.broker_grant.clone().unwrap_or_default(),
             }),
         };
-        match env.teleport().import_session(request).await {
+        let (held, moved) = match env.teleport().import_session(request).await {
             Ok(response) => {
                 let response = response.into_inner();
-                failures = 0;
                 progress(response.received_bytes.min(total));
                 if commit {
                     return response.result.ok_or_else(|| {
@@ -783,25 +782,36 @@ pub async fn upload_bundle(
                         response.received_bytes
                     ))));
                 }
-                offset = response.received_bytes;
+                (response.received_bytes, response.received_bytes > offset)
             }
             Err(status) => match cua_spacesd_client::Error::from(status) {
                 cua_spacesd_client::Error::OffsetMismatch {
                     expected_offset: Some(expected),
                     ..
-                } if expected <= total => offset = expected,
+                } if expected <= total => (expected, false),
                 e if e.is_retryable() && failures + 1 < policy.max_attempts => {
                     failures += 1;
                     tracing::debug!(offset, error = %e, "teleport upload interrupted; retrying");
                     tokio::time::sleep(policy.backoff(failures)).await;
+                    continue;
                 }
                 e => return Err(e.into()),
             },
+        };
+        offset = held;
+        if offset > furthest {
+            furthest = offset;
+            failures = 0;
+        } else if !moved {
+            failures += 1;
+            if failures >= policy.max_attempts {
+                return Err(Error::Env(cua_spacesd_client::Error::Protocol(format!(
+                    "the Space stopped taking the teleport at {offset} of {total} bytes"
+                ))));
+            }
+            tokio::time::sleep(policy.backoff(failures)).await;
         }
     }
-    Err(Error::Env(cua_spacesd_client::Error::Protocol(format!(
-        "teleport upload made no progress after {max_calls} calls"
-    ))))
 }
 
 #[cfg(test)]

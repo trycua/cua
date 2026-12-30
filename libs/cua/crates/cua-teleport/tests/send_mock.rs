@@ -11,7 +11,7 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use cua_spacesd_client::testing::{MockAuth, MockServer};
-use cua_spacesd_client::{ConnectOptions, SpacesdClient, TransportPreference};
+use cua_spacesd_client::{ConnectOptions, RetryPolicy, SpacesdClient, TransportPreference};
 use cua_teleport::bundle::BundleReader;
 use cua_teleport::layout::chrome::user_data_dir_for;
 use cua_teleport::providers::chrome::ChromeProvider;
@@ -154,6 +154,52 @@ async fn uploads_in_offset_addressed_chunks_over_both_transports() {
         let n = outcome.bundle_bytes;
         assert_eq!(sent.iter().filter(|p| **p == (n, n)).count(), 2, "{sent:?}");
     }
+}
+
+/// A long upload over a bad link: what ends it is a chunk that keeps failing,
+/// not how many chunks each needed a second try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_survives_an_interruption_of_every_chunk() {
+    let mock = MockServer::start(MockAuth {
+        token: Some("t".into()),
+        ..Default::default()
+    })
+    .await;
+    mock.state.interrupt_every_teleport_chunk_once();
+    let home = fake_chrome();
+    let (_host, t) = teleporter(home.path());
+    let t = t.options(SendOptions {
+        chunk_bytes: Some(512),
+        ..Default::default()
+    });
+    let retry = RetryPolicy {
+        max_attempts: 2,
+        initial_backoff: std::time::Duration::from_millis(1),
+        max_backoff: std::time::Duration::from_millis(1),
+    };
+    let env = SpacesdClient::connect(
+        ConnectOptions::parse(&mock.url())
+            .unwrap()
+            .token("t")
+            .transport(TransportPreference::Native)
+            .retry(retry),
+    )
+    .await
+    .unwrap();
+    let outcome = t
+        .send(
+            &env,
+            &chrome(),
+            TransferScope::FullProfile,
+            Selection::Default,
+            Arc::new(AutoApprove),
+        )
+        .await
+        .unwrap();
+    let imports = mock.state.teleport_imports();
+    assert_eq!(imports.len(), 1);
+    assert!(imports[0].chunks >= 8, "{} chunks", imports[0].chunks);
+    assert_eq!(imports[0].bundle.len() as u64, outcome.bundle_bytes);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

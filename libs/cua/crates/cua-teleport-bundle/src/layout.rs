@@ -645,8 +645,8 @@ pub mod electron {
     }
 
     /// Standard Chromium profile files that carry the logged-in session. The
-    /// `-wal`/`-shm` sidecars are included so a Cookies DB captured while the app
-    /// runs (WAL mode) still carries its most recent writes.
+    /// logs beside a database (`-wal`, `-shm`, `-journal`) are listed for older
+    /// senders, which sent them as files; now they are applied before sending.
     pub const PROFILE_FILES: &[(&str, bool)] = &[
         ("Cookies", true),
         ("Cookies-journal", true),

@@ -191,15 +191,10 @@ pub async fn push(
                 size: bytes.len() as u64,
             };
         }
-        match path::normalize(&rel) {
-            Ok(key) if key == rel => batch.push((format!("{prefix}{rel}"), bytes)),
-            // It would land on another file's name, and take its place.
-            Ok(_) => {
-                recorded.remove(&rel);
-                let why = "a name may not start or end with a space";
-                report.blocked.push((rel, why.into()));
-            }
-            // One name the drive cannot hold does not keep the rest out.
+        match path::check_exact(&rel) {
+            Ok(()) => batch.push((format!("{prefix}{rel}"), bytes)),
+            // It would land on another file's name, or on none. One such
+            // name does not keep the rest out.
             Err(e) => {
                 recorded.remove(&rel);
                 report.blocked.push((rel, e.to_string()));
@@ -294,11 +289,12 @@ pub async fn pull(
     let objects = session.walk(&prefix).await?;
     let (m, written_ms) = dated_manifest(session, &prefix).await?;
     for o in objects {
-        let rel = o.key[prefix.len()..].to_string();
+        let rel = path::below(&o.key, &prefix).to_string();
         if ignored(&rel) {
             continue;
         }
-        if let Err(e) = path::normalize(&o.key) {
+        // Also one whose name reads as another file's.
+        if let Err(e) = path::check_exact(&o.key) {
             tracing::warn!(key = %o.key, error = %e, "sync: left out a file this system cannot hold");
             continue;
         }
@@ -391,6 +387,47 @@ fn through_a_link(dir: &Path, rel: &str) -> bool {
     })
 }
 
+/// Removes `dir` if it holds nothing but empty folders.
+fn remove_empty_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_empty_tree(&entry.path())?;
+        }
+    }
+    // Fails while anything is left in it.
+    std::fs::remove_dir(dir)
+}
+
+/// Makes way for a file at `rel` in `dir`: the folders it is in, and no
+/// folder of its own name. Fails when something that is not synced is there.
+fn make_way(dir: &Path, rel: &str) -> std::io::Result<()> {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_dir() => remove_empty_tree(&path),
+        _ => Ok(()),
+    }
+}
+
+/// Whether something in `dir` other than a folder is where `rel` needs one,
+/// or a folder is where `rel` goes.
+fn is_blocked(dir: &Path, rel: &str) -> bool {
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.is_dir());
+    let mut at = dir.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(c) = parts.next() {
+        at.push(c);
+        let folder = parts.peek().is_some();
+        if is_dir(&at).is_ok_and(|d| d != folder) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Puts `bytes` at `path` whole: a crash leaves the old file or the new one,
 /// and a link there is replaced, not followed. A file that was there keeps
 /// its mode.
@@ -442,7 +479,8 @@ pub async fn push_dir(
 
 /// Pulls `prefix` into a local directory: writes what differs and removes
 /// what the drive no longer holds. A folder that is a link in `dir` is left
-/// alone, with everything the drive has in it.
+/// alone, with everything the drive has in it, and so is a file or folder that
+/// is not synced and has the name of one that is.
 pub async fn pull_dir(session: &Session, prefix: &str, dir: &Path) -> Result<Pulled> {
     let have = scan_dir(dir)?;
     let mut pulled = pull(session, prefix, &have).await?;
@@ -456,17 +494,25 @@ pub async fn pull_dir(session: &Session, prefix: &str, dir: &Path) -> Result<Pul
         pulled.held.remove(&rel);
         pulled.bytes -= bytes.len() as u64;
     }
-    for (rel, bytes) in &pulled.files {
-        let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        replace(&p, bytes)?;
-    }
+    // First: a new file may need the name of one that is gone, as its folder,
+    // or as itself on a disk that ignores case.
     for rel in &pulled.removed {
         if !through_a_link(dir, rel) {
             let _ = std::fs::remove_file(dir.join(rel));
         }
+    }
+    for (rel, bytes) in std::mem::take(&mut pulled.files) {
+        if let Err(e) = make_way(dir, &rel) {
+            if !is_blocked(dir, &rel) {
+                return Err(e.into());
+            }
+            tracing::warn!(%rel, "sync: left out a file whose name is taken here by one that is not synced");
+            pulled.held.remove(&rel);
+            pulled.bytes -= bytes.len() as u64;
+            continue;
+        }
+        replace(&dir.join(&rel), &bytes)?;
+        pulled.files.push((rel, bytes));
     }
     Ok(pulled)
 }
@@ -768,5 +814,77 @@ mod tests {
         assert_eq!(r.blocked[0].0, "notes.txt ");
         let (kept, _) = ada.read("agents/ada/notes.txt", None).await.unwrap();
         assert_eq!(kept, b"mine");
+    }
+
+    async fn put_all(s: &Session, files: &[(&str, &str)]) {
+        for (rel, body) in files {
+            let key = format!("agents/ada/{rel}");
+            let body = body.as_bytes().to_vec();
+            s.write(&key, body, Condition::None).await.unwrap();
+        }
+    }
+
+    /// A file became a folder on the drive, and a folder a file.
+    #[tokio::test]
+    async fn a_pull_swaps_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        put_all(&ada, &[("one/a.md", "1"), ("two.md/b/c.md", "2")]).await;
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(dst.join("two.md/b")).unwrap();
+        std::fs::write(dst.join("one"), "file").unwrap();
+        std::fs::write(dst.join("two.md/b/c.md"), "2").unwrap();
+        pull_dir(&ada, "agents/ada/", &dst).await.unwrap();
+        assert_eq!(std::fs::read(dst.join("one/a.md")).unwrap(), b"1");
+
+        ada.remove_tree("agents/ada/two.md/").await.unwrap();
+        put_all(&ada, &[("two.md", "now a file"), ("env", "e")]).await;
+        // A folder with something in it that is not synced stays.
+        std::fs::create_dir_all(dst.join("env")).unwrap();
+        std::fs::write(dst.join("env/.env"), "KEY=x").unwrap();
+        let p = pull_dir(&ada, "agents/ada/", &dst).await.unwrap();
+        assert_eq!(std::fs::read(dst.join("two.md")).unwrap(), b"now a file");
+        assert_eq!(std::fs::read(dst.join("env/.env")).unwrap(), b"KEY=x");
+        assert!(!p.held.contains("env") && p.files.iter().all(|(r, _)| r != "env"));
+        // What was left out is not deleted by the push that follows.
+        push_dir(&ada, "agents/ada/", &dst, &p.held).await.unwrap();
+        assert!(ada.read("agents/ada/env", None).await.is_ok());
+    }
+
+    /// `Notes.md` was renamed `notes.md` on the drive. On a disk that ignores
+    /// case both are one file, which must be there after the pull, or the next
+    /// push deletes it from the drive.
+    #[tokio::test]
+    async fn a_pull_follows_a_rename_that_only_changes_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::new(
+            std::sync::Arc::<crate::shelf::Shelf>::default(),
+            dir.path().join("state"),
+        );
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        put_all(&ada, &[("notes.md", "tea")]).await;
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("Notes.md"), "tea").unwrap();
+        let p = pull_dir(&ada, "agents/ada/", &dst).await.unwrap();
+        assert_eq!(std::fs::read(dst.join("notes.md")).unwrap(), b"tea");
+        push_dir(&ada, "agents/ada/", &dst, &p.held).await.unwrap();
+        assert!(ada.read("agents/ada/notes.md", None).await.is_ok());
+    }
+
+    /// Another tool stored `log.md `, which the drive reads as `log.md`.
+    #[tokio::test]
+    async fn a_pull_leaves_out_a_stored_name_with_a_space_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        put_all(&ada, &[("a.md", "a")]).await;
+        let odd = "agents/ada/log.md ";
+        let b = d.backend();
+        b.put(odd, b"x".to_vec(), Condition::None).await.unwrap();
+        let p = pull(&ada, "agents/ada/", &BTreeMap::new()).await.unwrap();
+        assert_eq!(p.files, [("a.md".to_string(), b"a".to_vec())]);
+        assert!(!p.held.contains("log.md "));
     }
 }

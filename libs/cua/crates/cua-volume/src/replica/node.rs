@@ -26,6 +26,7 @@ use super::status::{PeerView, PendingView, ReplicaStatus};
 use super::transport::Transport;
 use super::wire::{self, Beat, Chan, Frame, Hello, Msg};
 use super::words::Summary;
+use super::xfer::INCOMING;
 use super::{MachineId, backend::ReplicatedBackend};
 use crate::backend::Backend as _;
 use crate::fs::FsBackend;
@@ -452,6 +453,7 @@ impl ReplicaNode {
         let copy = open_copy(&dir, me, &eras, was_known, &mut log)?;
         let outbox = Outbox::open(&dir)?;
         let spool = FsBackend::new(dir.join("spool"));
+        crate::drive::forget_abandoned(&dir.join(INCOMING));
         let (acks, _) = watch::channel(0u64);
         let (applied_tx, _) = watch::channel(log.tail());
         let (frozen, _) = watch::channel(false);

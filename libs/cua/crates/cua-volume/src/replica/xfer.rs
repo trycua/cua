@@ -22,6 +22,9 @@ use super::wire::{MAX_FRAME, Msg, Src};
 use crate::backend::{MAX_OBJECT, ObjectMeta};
 use crate::{Error, Result, sha256_hex};
 
+/// The folder of the files being fetched, under `replica/`.
+pub(super) const INCOMING: &str = "incoming";
+
 /// Checks a block size a peer asks for: a block has to fit in a frame.
 fn check_block(block: u64) -> Result<()> {
     if (1..=MAX_FRAME as u64).contains(&block) {
@@ -173,7 +176,8 @@ impl Inner {
     }
 
     /// Fetches `meta` from `link`'s machine into a file in the incoming
-    /// directory, verified, and returns its path. `seed` is this machine's
+    /// directory, verified, and returns its path; the caller moves it away or
+    /// removes it. `seed` is this machine's
     /// own previous version of the key, whose unchanged blocks are reused.
     pub(super) async fn pull(
         self: &Arc<Self>,
@@ -186,7 +190,7 @@ impl Inner {
         let size = meta.size;
         let nblocks = size.div_ceil(block);
         let stem = stem_of(meta)?;
-        let inc = self.dir.join("incoming");
+        let inc = self.dir.join(INCOMING);
         std::fs::create_dir_all(&inc)?;
         let part = inc.join(format!("{stem}.part"));
         let havef = inc.join(format!("{stem}.have"));

@@ -17,6 +17,7 @@
 //! `RUN --mount/--network/--security`, `ONBUILD`, heredocs, `ADD` of a URL or
 //! git reference, and flags that change what is copied.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// A parsed single-stage Dockerfile.
@@ -639,10 +640,17 @@ impl Dockerfile {
 /// nests without end would end the process.
 const MAX_NESTING: usize = 32;
 
+/// The most a value may grow to by what is substituted into it: the longest
+/// argument or environment variable a Linux program can be started with.
+/// Values are built from earlier ones, so without a limit each line of a file
+/// can double them.
+const MAX_EXPANDED: usize = 128 << 10;
+
 /// Expands `$VAR`, `${VAR}`, `${VAR:-d}`, `${VAR-d}`, `${VAR:+a}`,
 /// `${VAR+a}` against `env`; `\$` is a literal dollar, and `\\` before a
 /// dollar a literal backslash. Unset variables
-/// expand to nothing, and what nests deeper than [`MAX_NESTING`] stays as it is.
+/// expand to nothing. What nests deeper than [`MAX_NESTING`], or would make the
+/// result longer than [`MAX_EXPANDED`], stays as it is.
 pub fn expand(s: &str, env: &BTreeMap<String, String>) -> String {
     expand_nested(s, env, 0)
 }
@@ -652,9 +660,13 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
         return s.to_string();
     }
     let cs: Vec<char> = s.chars().collect();
+    // What the file itself spells out is as long as it is.
+    let longest = MAX_EXPANDED.max(s.len());
     let mut out = String::new();
     let mut i = 0;
     while i < cs.len() {
+        let start = i;
+        let mut value = Cow::Borrowed("");
         match cs[i] {
             '\\' => {
                 let run = cs[i..].iter().take_while(|c| **c == '\\').count();
@@ -698,19 +710,22 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
                     Some(v) => !colon || !v.is_empty(),
                     None => false,
                 };
-                if let Some(d) = rest.strip_prefix('-') {
-                    out.push_str(&if set(val) {
-                        val.cloned().unwrap_or_default()
+                let as_set = Cow::Borrowed(val.map_or("", String::as_str));
+                value = if let Some(d) = rest.strip_prefix('-') {
+                    if set(val) {
+                        as_set
                     } else {
-                        expand_nested(d, env, depth + 1)
-                    });
+                        Cow::Owned(expand_nested(d, env, depth + 1))
+                    }
                 } else if let Some(a) = rest.strip_prefix('+') {
                     if set(val) {
-                        out.push_str(&expand_nested(a, env, depth + 1));
+                        Cow::Owned(expand_nested(a, env, depth + 1))
+                    } else {
+                        value
                     }
-                } else if let Some(v) = val {
-                    out.push_str(v);
-                }
+                } else {
+                    as_set
+                };
             }
             '$' if i + 1 < cs.len() && (cs[i + 1].is_ascii_alphabetic() || cs[i + 1] == '_') => {
                 let mut j = i + 1;
@@ -719,7 +734,7 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
                 }
                 let name: String = cs[i + 1..j].iter().collect();
                 if let Some(v) = env.get(&name) {
-                    out.push_str(v);
+                    value = Cow::Borrowed(v);
                 }
                 i = j;
             }
@@ -727,6 +742,11 @@ fn expand_nested(s: &str, env: &BTreeMap<String, String>, depth: usize) -> Strin
                 out.push(c);
                 i += 1;
             }
+        }
+        if out.len() + value.len() > longest && !value.is_empty() {
+            out.extend(&cs[start..i]);
+        } else {
+            out.push_str(&value);
         }
     }
     out
@@ -751,6 +771,29 @@ mod tests {
             .into_iter()
             .map(|l| l.instr)
             .collect()
+    }
+
+    /// Nor may a few lines, each twice the one before, take all its memory.
+    #[test]
+    fn values_that_double_stay_small() {
+        let mut e = env(&[("V", "0123456789abcdef")]);
+        for _ in 0..24 {
+            for twice in ["$V${V}", "${V:-x}${V:+$V}"] {
+                let v = expand(twice, &e);
+                // What is left as written still takes its own few bytes.
+                let most = MAX_EXPANDED + twice.len();
+                assert!(v.len() <= most, "{} bytes", v.len());
+                e.insert("V".into(), v);
+            }
+        }
+        // What the file itself says is kept, however long.
+        let long = "x".repeat(MAX_EXPANDED + 1);
+        assert_eq!(expand(&long, &e), long);
+        assert_eq!(expand(&format!("${{A:-{long}}}"), &e), long);
+        // The doubled value was left as it was written once it was too long.
+        let full = env(&[("V", &long[1..])]);
+        assert_eq!(expand("$V", &full), long[1..]);
+        assert_eq!(expand("$V-${V}", &full), format!("{}-${{V}}", &long[1..]));
     }
 
     /// A file from an API caller must not overflow the stack of the daemon.

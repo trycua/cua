@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.57](https://github.com/trycua/cua/compare/cua-spaces-v0.46.56...cua-spaces-v0.46.57) (2026-12-30)
+
+
+### Bug Fixes
+
+* **deps:** bump minimatch to 11.0.25 and postcss-selector-parser to 7.1.8 ([#11486](https://github.com/trycua/cua/issues/11486)) ([8927c95](https://github.com/trycua/cua/commit/8927c95bdcfd5785a47435b7c8f526490da6a3d0))
+* **spaces-macos:** bundle cua 0.36.27 in Cua Spaces ([#11482](https://github.com/trycua/cua/issues/11482)) ([78effb6](https://github.com/trycua/cua/commit/78effb68b967e47c418bbbce840795e81ff6e5d5))
+
 ## [0.46.56](https://github.com/trycua/cua/compare/cua-spaces-v0.46.55...cua-spaces-v0.46.56) (2026-12-30)
 
 

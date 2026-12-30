@@ -5,7 +5,6 @@
 //! snapshot, and put right a copy that was on the wrong side of a takeover.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::copymark::CopyMark;
@@ -737,11 +736,6 @@ impl Inner {
             p.copy_complete = None;
         }
         self.refresh_roles(&mut st);
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn incoming_dir(&self) -> PathBuf {
-        self.dir.join("incoming")
     }
 }
 

@@ -25,7 +25,7 @@ use super::oplog::{Op, Record};
 use super::status::Durability;
 use super::wire::{Chan, Cond, MAX_CONTENT, Msg, Outcome, Pending, Rep, Req, Src};
 use crate::backend::{Backend, Condition, ObjectMeta};
-use crate::fs::{ApplySource, FsBackend, check_content};
+use crate::fs::{ApplySource, FsBackend, Temp, check_content};
 use crate::{Error, Result};
 
 /// What the owner says when asked to write and it is not the owner (the
@@ -673,12 +673,14 @@ impl Inner {
         Msg::Submitted { outcomes }
     }
 
+    /// The bytes of a pending write. A file fetched for it is a second copy
+    /// (the store makes its own), gone when the [`Temp`] is dropped.
     async fn fetch_body(
         self: &Arc<Self>,
         link: Option<&Arc<Link>>,
         op: &Pending,
         data: &[u8],
-    ) -> Result<Body> {
+    ) -> Result<(Body, Option<Temp>)> {
         let meta = op.meta.as_ref().expect("a put");
         // The owner's own outbox: the bytes are on this machine.
         let Some(link) = link else {
@@ -686,13 +688,13 @@ impl Inner {
                 Src::Spool { key, version } => self.spool.version_file(key, version)?,
                 Src::Data { key, version } => self.store.version_file(key, version)?,
             };
-            return Ok(Body::File(path));
+            return Ok((Body::File(path), None));
         };
         if let Some((off, len)) = op.body {
             let bytes = part_of(data, off, len)
                 .ok_or_else(|| Error::Backend("a body outside its frame".into()))?;
             check_content(meta, bytes)?;
-            return Ok(Body::Bytes(bytes.to_vec()));
+            return Ok((Body::Bytes(bytes.to_vec()), None));
         }
         let dl = match self.data_link(&link.peer).await {
             Some(l) => l,
@@ -700,7 +702,7 @@ impl Inner {
         };
         let seed = self.store.head(&op.key).await.ok().flatten();
         let path = self.pull(&dl, op.src.clone(), meta, seed.as_ref()).await?;
-        Ok(Body::File(path))
+        Ok((Body::File(path.clone()), Some(Temp(path))))
     }
 
     /// [`Inner::begin_write`] for a pending change.
@@ -827,7 +829,7 @@ impl Inner {
         };
         if op.overwrite {
             // Judged as any forwarded write: nothing to merge with.
-            let body = match self.fetch_body(link, op, data).await {
+            let (body, _fetched) = match self.fetch_body(link, op, data).await {
                 Ok(b) => b,
                 Err(e) => {
                     return Outcome::Failed {
@@ -864,11 +866,11 @@ impl Inner {
         // already; a conditional one still has to be judged.
         let have_same =
             matches!(cond, Condition::None) && head0.as_ref().is_some_and(|h| h.etag == meta.etag);
-        let body = if have_same {
-            None
+        let (body, _fetched) = if have_same {
+            (None, None)
         } else {
             match self.fetch_body(link, op, data).await {
-                Ok(b) => Some(b),
+                Ok((b, fetched)) => (Some(b), fetched),
                 Err(e) => {
                     return Outcome::Failed {
                         message: e.to_string(),

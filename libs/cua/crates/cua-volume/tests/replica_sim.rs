@@ -1944,3 +1944,45 @@ async fn a_big_file_saved_again_on_the_laptop_replaces_the_old_one() {
     }
     sim.shutdown().await;
 }
+
+/// The files a machine is fetching, or left behind.
+fn incoming(sim: &Sim, id: &str) -> Vec<std::path::PathBuf> {
+    let dir = sim.get(id).dir.path().join("replica/incoming");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().path())
+        .collect()
+}
+
+/// The owner fetches a large file another machine writes. Once it is in the
+/// store, or was refused, no second copy of it stays on the owner's disk.
+#[tokio::test]
+async fn a_big_file_from_the_laptop_is_kept_once() {
+    let mut sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], disk_tolerant_fast()).await;
+    group_ready(&sim, "studio").await;
+    let key = "agents/ada/big.bin";
+    let size = sim.cfg.push_max + 4096;
+    let write = |seed, cond| {
+        let laptop = sim.get("laptop").backend.clone();
+        async move { laptop.put(key, sample(size, seed), cond).await }
+    };
+    let none: Vec<std::path::PathBuf> = vec![];
+    write(1, Condition::None).await.unwrap();
+    assert_eq!(incoming(&sim, "studio"), none);
+    let e = write(2, Condition::IfNoneMatch).await.unwrap_err();
+    assert_eq!(e.tag(), "precondition_failed");
+    assert_eq!(incoming(&sim, "studio"), none);
+
+    // What a stopped machine was fetching goes too, once nobody has asked
+    // for the rest of it for long. A recent start is continued.
+    let dir = sim.get("studio").dir.path().join("replica/incoming");
+    for (name, days) in [("old.part", 2), ("recent.part", 0)] {
+        let f = std::fs::File::create(dir.join(name)).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+        f.set_modified(at).unwrap();
+    }
+    sim.restart("studio").await;
+    assert_eq!(incoming(&sim, "studio"), [dir.join("recent.part")]);
+    sim.shutdown().await;
+}

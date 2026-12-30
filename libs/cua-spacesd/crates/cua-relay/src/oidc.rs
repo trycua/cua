@@ -12,6 +12,7 @@ use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 
 use crate::auth_log::Reason;
+use crate::connector::{ConnectorClient, CLIENT_CLAIM, CONNECTOR_PARTY};
 
 /// Default audience relay account tokens must carry.
 pub const DEFAULT_AUDIENCE: &str = "cua-relay";
@@ -396,10 +397,42 @@ impl OidcValidator {
 
     /// Validates an account token. A request handler asks
     /// `Relay::account_for_token`, which also knows about erased accounts.
+    /// The remote gateway's token is not one ([`Self::validate_connector`]).
     pub async fn validate(&self, token: &str) -> Result<Identity, TokenError> {
-        self.validate_inner(token)
-            .await
-            .map_err(|(reason, message)| self.refusal(token, reason, message))
+        let checked = self.validate_inner(token).await.and_then(|(who, _)| {
+            if who.azp.as_deref() == Some(CONNECTOR_PARTY) {
+                return Err(unauthorized_party(crate::connector::ONLY_ITS_CALL));
+            }
+            Ok(who)
+        });
+        checked.map_err(|(reason, message)| self.refusal(token, reason, message))
+    }
+
+    /// Validates the remote gateway's token: whose it is, and which chat it is
+    /// for. A request handler asks `Relay::connector_for_token`.
+    pub async fn validate_connector(
+        &self,
+        token: &str,
+    ) -> Result<(Identity, ConnectorClient), TokenError> {
+        let checked = self.validate_inner(token).await.and_then(|(who, claims)| {
+            // Listed by name: accepting any client does not turn this on.
+            if who.azp.as_deref() != Some(CONNECTOR_PARTY)
+                || !self
+                    .config
+                    .authorized_parties
+                    .iter()
+                    .any(|p| p == CONNECTOR_PARTY)
+            {
+                return Err(unauthorized_party(crate::connector::ONLY_FOR_CHATS));
+            }
+            claims
+                .get(CLIENT_CLAIM)
+                .and_then(|v| v.as_str())
+                .and_then(ConnectorClient::parse)
+                .map(|client| (who, client))
+                .ok_or_else(|| unauthorized_party("this chat cannot be connected"))
+        });
+        checked.map_err(|(reason, message)| self.refusal(token, reason, message))
     }
 
     /// Why `token` is refused, with what is safe to log about it.
@@ -417,7 +450,11 @@ impl OidcValidator {
         }
     }
 
-    async fn validate_inner(&self, token: &str) -> Result<Identity, (Reason, String)> {
+    /// The identity a token proves, and the claims it was read from.
+    async fn validate_inner(
+        &self,
+        token: &str,
+    ) -> Result<(Identity, serde_json::Value), (Reason, String)> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|_| (Reason::Malformed, "not a JWT".to_owned()))?;
         if matches!(
@@ -467,10 +504,7 @@ impl OidcValidator {
                 .as_deref()
                 .is_some_and(|a| self.config.authorized_parties.iter().any(|p| p == a))
         {
-            return Err((
-                Reason::UnauthorizedParty,
-                "this client may not use this relay".to_owned(),
-            ));
+            return Err(unauthorized_party("this client may not use this relay"));
         }
         let text = |name: &str| {
             claims
@@ -506,7 +540,7 @@ impl OidcValidator {
                     .iter()
                     .any(|v| v.eq_ignore_ascii_case(m))
             });
-        Ok(Identity {
+        let who = Identity {
             user,
             account,
             email: text("email")
@@ -518,8 +552,13 @@ impl OidcValidator {
             mfa,
             orgs: org_claims(&claims),
             azp,
-        })
+        };
+        Ok((who, claims))
     }
+}
+
+fn unauthorized_party(message: &str) -> (Reason, String) {
+    (Reason::UnauthorizedParty, message.to_owned())
 }
 
 /// A refused account token: the bare reason message (without a leading
@@ -575,6 +614,8 @@ pub mod testing {
         acrs: std::sync::Mutex<std::collections::HashMap<String, String>>,
         /// `organization` claims per subject (none by default).
         orgs: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+        /// [`CLIENT_CLAIM`]s per subject (none by default).
+        clients: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
         kid: String,
         encoding: jsonwebtoken::EncodingKey,
         public: Vec<u8>,
@@ -594,6 +635,7 @@ pub mod testing {
                 amrs: std::sync::Mutex::default(),
                 acrs: std::sync::Mutex::default(),
                 orgs: std::sync::Mutex::default(),
+                clients: std::sync::Mutex::default(),
                 kid: format!("fake-{}", uuid::Uuid::new_v4().simple()),
                 encoding: jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref()),
                 public: pair.public_key().as_ref().to_vec(),
@@ -656,6 +698,15 @@ pub mod testing {
                 .lock()
                 .expect("orgs")
                 .insert(sub.to_owned(), organization);
+        }
+
+        /// Tokens for `sub` carry this [`CLIENT_CLAIM`] from now on, the way
+        /// the remote gateway's do (`null` for none).
+        pub fn set_client(&self, sub: &str, client: serde_json::Value) {
+            self.clients
+                .lock()
+                .expect("clients")
+                .insert(sub.to_owned(), client);
         }
 
         /// The issuer's JWKS as JSON.
@@ -741,6 +792,9 @@ pub mod testing {
             }
             if let Some(orgs) = self.orgs.lock().expect("orgs").get(sub).cloned() {
                 claims["organization"] = orgs;
+            }
+            if let Some(client) = self.clients.lock().expect("clients").get(sub).cloned() {
+                claims[CLIENT_CLAIM] = client;
             }
             if let Some(email) = email {
                 claims["email"] = email.into();
@@ -844,6 +898,54 @@ mod tests {
         ] {
             let id = read(Some(odd.clone())).await.unwrap();
             assert_eq!(id.auth_time, None, "{odd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gateways_token_is_for_a_known_chat_and_never_an_account_sign_in() {
+        let issuer = FakeIssuer::new("https://auth.example/realms/cua");
+        let validator = |parties: &[&str]| {
+            let mut config = OidcConfig::new(issuer.issuer.clone());
+            config.authorized_parties = parties.iter().map(|p| p.to_string()).collect();
+            OidcValidator::with_jwks(config, issuer.jwks())
+        };
+        let on = validator(&["cua-cli", CONNECTOR_PARTY]);
+        let token = |azp: &str| issuer.token_for_client("u1", None, "cua-relay", 300, azp);
+        for client in [ConnectorClient::ChatGpt, ConnectorClient::Claude] {
+            issuer.set_client("u1", client.as_str().into());
+            let (who, said) = on
+                .validate_connector(&token(CONNECTOR_PARTY))
+                .await
+                .unwrap();
+            assert_eq!((who.account.as_str(), said), ("u1", client));
+            assert!(on.validate(&token(CONNECTOR_PARTY)).await.is_err());
+            // Another client that names a chat is still an account.
+            assert!(on.validate_connector(&token("cua-cli")).await.is_err());
+            assert!(on.validate(&token("cua-cli")).await.is_ok());
+            // Not listed by name, it is off, for a relay that takes any client too.
+            for off in [validator(&[]), validator(&["cua-cli"])] {
+                for refused in [
+                    off.validate_connector(&token(CONNECTOR_PARTY)).await.err(),
+                    off.validate(&token(CONNECTOR_PARTY)).await.err(),
+                ] {
+                    assert_eq!(refused.unwrap().reason, Reason::UnauthorizedParty);
+                }
+            }
+        }
+        for odd in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("ChatGPT"),
+            serde_json::json!("gemini"),
+            serde_json::json!(["claude"]),
+            serde_json::json!(true),
+        ] {
+            issuer.set_client("u1", odd.clone());
+            let refused = on
+                .validate_connector(&token(CONNECTOR_PARTY))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.reason, Reason::UnauthorizedParty, "{odd}");
         }
     }
 

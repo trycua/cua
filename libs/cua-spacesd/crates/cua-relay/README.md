@@ -888,6 +888,16 @@ removed: registering the same key again as a computer does not undo it.
   restricts account tokens to the listed OAuth clients (`azp`). Unset accepts
   any client of the issuer, as before. With phone support on, set it to the
   clients meant for this relay (the CLI, the apps and `cua-spaces-mobile`).
+- **Connected chats** (ChatGPT, Claude.ai, through Cua's remote gateway) are a
+  caller class of their own, off until `CUA_RELAY_OIDC_AUTHORIZED_PARTIES` lists
+  `cua-live-mcp`. That client's token, with `cua_live_client` `chatgpt` or
+  `claude`, opens `POST /m/<computer>/cua.live.v1.LiveConnector/Call` on a Cua
+  Live computer its account owns. `GET /v1/machines` lists those computers for it
+  (id, name, role, online, sharing, confirmed and the `cua.live` mark, nothing
+  else). Everything else on the relay answers it with 403. No phone,
+  computer, ticket or share opens that path. The assertion says
+  `dcls: "connector"` and `client`. It needs path mode (with a host domain,
+  `CUA_RELAY_KEEP_PATH_MODE=on`).
 - **The push key.** `CUA_PUSH_APNS_KEY_FILE` must be readable by its owner
   only (`0600` or `0400`); the relay refuses to start with a looser one and
   never logs the key.

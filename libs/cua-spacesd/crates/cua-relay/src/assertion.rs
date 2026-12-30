@@ -76,11 +76,15 @@ pub struct AssertionClaims {
     /// device session). Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev: Option<String>,
-    /// The device class (`mobile`, see [`crate::phone`]); absent for a computer.
+    /// The device class (`mobile`, see [`crate::phone`], or `connector`, see
+    /// [`crate::connector`]); absent for a computer.
     /// A machine that predates it sees a full caller, which is why the relay
     /// also limits a phone's calls itself. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dcls: Option<String>,
+    /// The chat a `connector` call is for: `chatgpt` or `claude`. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     /// When the user last signed in interactively (Unix seconds), as the
     /// identity provider's verified token says ([`crate::oidc::Identity`]);
     /// absent when it did not. Refreshing a session keeps it. Additive.
@@ -666,6 +670,7 @@ mod tests {
             space_role: None,
             dev: None,
             dcls: None,
+            client: None,
             auth_time: None,
         }
     }

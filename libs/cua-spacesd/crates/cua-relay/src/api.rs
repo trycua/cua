@@ -6,7 +6,8 @@
 //! - `GET  /.well-known/jwks.json`: the assertion signing key.
 //! - `GET  /v1/info`
 //! - `POST /v1/machines` (account): register a machine, get its token.
-//! - `GET  /v1/machines` (account): owned + shared machines.
+//! - `GET  /v1/machines` (account): owned + shared machines. A connected chat
+//!   gets its owner's Cua Live computers, in brief ([`crate::connector`]).
 //! - `GET | PATCH | DELETE /v1/machines/{id}`: removing a computer detaches
 //!   the Spaces it provided (records whose `host` it is): they are kept, not
 //!   listed and refused (403, "its computer was removed from the account")
@@ -400,10 +401,18 @@ pub(crate) async fn account_caller(
     }
 }
 
-fn view(relay: &Relay, headers: &HeaderMap, record: &MachineRecord, role: Role) -> MachineView {
-    let live = relay.machine(&record.id).filter(
+/// The connection of `record`'s computer, while it is online.
+pub(crate) fn live(
+    relay: &Relay,
+    record: &MachineRecord,
+) -> Option<std::sync::Arc<crate::server::Machine>> {
+    relay.machine(&record.id).filter(
         |m| matches!(&m.registrant, Registrant::Account(owner) if owner == &record.owner.id),
-    );
+    )
+}
+
+fn view(relay: &Relay, headers: &HeaderMap, record: &MachineRecord, role: Role) -> MachineView {
+    let live = live(relay, record);
     let clients = live
         .as_ref()
         .map(|m| {
@@ -797,7 +806,20 @@ async fn register(
     }
 }
 
-async fn list(State(relay): State<Relay>, caller: Caller, headers: HeaderMap) -> Response {
+async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
+    if crate::connector::presents_connector(&headers) {
+        return match crate::connector::caller(&relay, &headers, Route::Machines).await {
+            Ok((who, _)) => {
+                let machines = crate::connector::machines(&relay, &who);
+                Json(serde_json::json!({ "machines": machines })).into_response()
+            }
+            Err((status, message)) => error(status, message),
+        };
+    }
+    let caller = match caller(&relay, &headers).await {
+        Ok(caller) => caller,
+        Err(refused) => return refused,
+    };
     // A signed-in device that is not enrolled (never, waiting for
     // approval, expired) and so sends no device session still sees which
     // machines the account has, so the apps can list them with a

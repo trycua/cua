@@ -588,7 +588,8 @@ remove(botID, chatID): void;
 send(text, chatID): Promise<GroupDelivery[]>;
 ```
 
-Sends one message to every member; returns each member's delivery.
+Sends one message to everyone who is a member now; returns each member's
+delivery. A Bot removed while the others are being told does not get it.
 
 ###### Parameters
 
@@ -1683,6 +1684,30 @@ Reset for a new turn that restarts the session (codex `resume` does this).
 ###### Returns
 
 `void`
+
+##### state()
+
+```ts
+state(
+   state,
+   reason,
+   now?
+): StateEvent;
+```
+
+A status change the runtime reported, numbered with the derived events.
+
+###### Parameters
+
+| Parameter | Type |
+| ------ | ------ |
+| `state` | [`AgentStatus`](#agentstatus) |
+| `reason` | `string` |
+| `now` | () => `Date` |
+
+###### Returns
+
+[`StateEvent`](#stateevent)
 
 ## Interfaces
 
@@ -2788,7 +2813,7 @@ The hot spot is at `cursorArt(shape).hotspot * size / CURSOR_ART.canvas`.
 ### detectApproval()
 
 ```ts
-function detectApproval(fresh):
+function detectApproval(output):
   | {
   options: string[];
   prompt: string;
@@ -2798,7 +2823,7 @@ function detectApproval(fresh):
 
 Spot a terminal prompt that is waiting on a human.
 
-Only fires on a prompt at the very end of the fresh output: a question in
+Only fires on a prompt at the very end of the output: a question in
 the middle of the scrollback has already been answered. Recognizes the two
 common shapes: a `[y/N]`-style suffix and a numbered choice list followed by
 a prompt line.
@@ -2807,7 +2832,7 @@ a prompt line.
 
 | Parameter | Type |
 | ------ | ------ |
-| `fresh` | `string` |
+| `output` | `string` |
 
 #### Returns
 

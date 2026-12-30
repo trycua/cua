@@ -33,9 +33,9 @@ use crate::{
     event_cache::{jittered_observer_ttl, Bounded, KeyedSingleFlight},
     permissions::dock::Screen,
     windows::{
-        all_descriptions, executable_for_pid, is_description_indicator_shaped,
-        is_open_save_panel_among, is_visible_window, on_screen_descriptions_since_within,
-        window_sharing_indicator_ids_in, WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
+        all_descriptions, executable_for_pid, is_description_indicator_shaped, is_open_save_panel,
+        is_visible_window, on_screen_descriptions_since_within, window_sharing_indicator_ids_in,
+        WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
     },
 };
 use cua_driver_core::{
@@ -498,8 +498,9 @@ pub(super) fn try_crop_window(
                 }
             };
             // At most one full (off-screen included) window list per crop,
-            // read only if the Open/Save panel check or the sharing-indicator
-            // fallback needs it, and shared between them.
+            // read only if the sharing-indicator fallback needs it. The
+            // Open/Save panel check never reads it: it lists only the panel
+            // service's own windows.
             let full_list = OnceCell::new();
             let all_windows = || full_list.get_or_init(all_descriptions).as_slice();
             let metadata = info.as_ref().and_then(|info| caller_metadata(info, &seen));
@@ -534,7 +535,7 @@ pub(super) fn try_crop_window(
                         all_windows,
                     )
                 },
-                |target| is_open_save_panel_among(target, all_windows),
+                is_open_save_panel,
             )
         },
     );
@@ -688,8 +689,9 @@ fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
 ///    what the separate `describe_window` round trip used to provide.
 /// 4. `verify`, `dock` and `panel` answer from that snapshot in memory. Only
 ///    a confirmed Dock backing window, a sharing-indicator candidate, or a
-///    live Open/Save panel service needs anything more, and those lookups are
-///    cached or share one full window list.
+///    live Open/Save panel service needs anything more. The first two are
+///    cached or read the full window list; the panel check lists only the
+///    windows of the running panel service processes.
 ///
 /// Every check still fails closed: a missing, moved, covered, off-screen,
 /// parented or panel window is refused, and a timed-out lookup is refused.

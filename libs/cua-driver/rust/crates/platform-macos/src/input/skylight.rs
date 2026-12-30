@@ -120,6 +120,15 @@ symbols! {
     fn iterator_advance_fn(*const c_void) -> bool = c"SLSWindowIteratorAdvance";
     fn iterator_parent_id_fn(*const c_void) -> u32 = c"SLSWindowIteratorGetParentID";
     fn iterator_window_id_fn(*const c_void) -> u32 = c"SLSWindowIteratorGetWindowID";
+    /// `(cid, psn, out connection)`: the WindowServer connection of a process.
+    fn connection_for_psn_fn(u32, *const Psn, *mut u32) -> i32
+        = c"SLSGetConnectionIDForPSN" | c"CGSGetConnectionIDForPSN";
+    /// `(cid, owner connection, out count)`: how many windows `owner` has.
+    fn window_count_fn(u32, u32, *mut c_int) -> i32 = c"SLSGetWindowCount" | c"CGSGetWindowCount";
+    /// `(cid, owner connection, capacity, out ids, out count)`: the ids of
+    /// every window `owner` has, on screen or not.
+    fn window_list_fn(u32, u32, c_int, *mut u32, *mut c_int) -> i32
+        = c"SLSGetWindowList" | c"CGSGetWindowList";
 }
 
 /// How the exact window became the app's key window.
@@ -1237,6 +1246,67 @@ pub(crate) fn connection_pid(cid: u32) -> Option<i32> {
 /// [`query_window_parent`] tells the two apart.
 pub fn window_parent_id(window_id: u32) -> Option<u32> {
     query_window_parent(window_id).flatten()
+}
+
+/// The ids of every window process `pid` owns, on screen or not, read from
+/// that process's own WindowServer connection.
+///
+/// It costs a few small queries about one process, where the full window list
+/// describes every window in the session and can take seconds on a busy
+/// desktop. `None` when the process has no WindowServer connection, its
+/// connection now belongs to another process, or a query fails.
+pub(crate) fn window_ids_of_pid(pid: pid_t) -> Option<Vec<u32>> {
+    if pid <= 0 {
+        return None;
+    }
+    let cid = main_connection_id()?;
+    let psn = process_psn_for_pid(pid)?;
+    let mut owner = 0u32;
+    // SAFETY: `psn` and `owner` are valid initialized locals matching
+    // `SLSGetConnectionIDForPSN(CGSConnectionID, const ProcessSerialNumber *,
+    // CGSConnectionID *)`.
+    let status = unsafe { connection_for_psn_fn()?(cid, &psn, &mut owner) };
+    if status != 0 || owner == 0 || connection_pid(owner) != Some(pid) {
+        return None;
+    }
+    let count = window_count_fn()?;
+    let list = window_list_fn()?;
+    window_ids_with(
+        || {
+            let mut n: c_int = 0;
+            // SAFETY: `n` is a valid initialized local.
+            let status = unsafe { count(cid, owner, &mut n) };
+            (status == 0).then(|| usize::try_from(n).ok()).flatten()
+        },
+        |buffer| {
+            let capacity = c_int::try_from(buffer.len()).ok()?;
+            let mut n: c_int = 0;
+            // SAFETY: `buffer` holds `capacity` writable ids.
+            let status = unsafe { list(cid, owner, capacity, buffer.as_mut_ptr(), &mut n) };
+            (status == 0).then(|| usize::try_from(n).ok()).flatten()
+        },
+    )
+}
+
+/// Read a window id list sized by `count` into a buffer filled by `list`.
+/// Windows created between the two calls get one retry with more room; a list
+/// that still fills the buffer is refused (`None`) rather than truncated.
+fn window_ids_with(
+    mut count: impl FnMut() -> Option<usize>,
+    mut list: impl FnMut(&mut [u32]) -> Option<usize>,
+) -> Option<Vec<u32>> {
+    for slack in [16usize, 256] {
+        let capacity = count()?.checked_add(slack)?;
+        let mut ids = vec![0u32; capacity];
+        let written = list(&mut ids)?;
+        if written >= capacity {
+            continue;
+        }
+        ids.truncate(written);
+        ids.retain(|id| *id != 0);
+        return Some(ids);
+    }
+    None
 }
 
 /// [`window_parent_id`] for callers that must not read a failed query as "no
@@ -4215,5 +4285,54 @@ mod press_key_ipc_tests {
         let before = thread_primed_invalidations_for_test();
         crate::session::handle_screen_lock_invalidation();
         assert_eq!(thread_primed_invalidations_for_test(), before + 1);
+    }
+}
+
+#[cfg(test)]
+mod window_ids_tests {
+    use super::window_ids_with;
+
+    #[test]
+    fn window_ids_are_read_whole_or_not_at_all() {
+        // A stable list is read once, without the zero padding.
+        let mut lists = 0;
+        let ids = window_ids_with(
+            || Some(2),
+            |buffer| {
+                lists += 1;
+                buffer[..2].copy_from_slice(&[28053, 28059]);
+                Some(2)
+            },
+        );
+        assert_eq!(ids, Some(vec![28053, 28059]));
+        assert_eq!(lists, 1);
+
+        // Windows created after the count get one retry with more room.
+        let mut lists = 0;
+        let ids = window_ids_with(
+            || Some(1),
+            |buffer| {
+                lists += 1;
+                if lists == 1 {
+                    buffer.fill(7);
+                    return Some(buffer.len());
+                }
+                buffer[..3].copy_from_slice(&[7, 8, 9]);
+                Some(3)
+            },
+        );
+        assert_eq!(ids, Some(vec![7, 8, 9]));
+        assert_eq!(lists, 2);
+
+        // A list that keeps filling the buffer is refused, never truncated.
+        assert_eq!(
+            window_ids_with(|| Some(1), |buffer| Some(buffer.len())),
+            None
+        );
+        // A failed count or list is refused.
+        assert_eq!(window_ids_with(|| None, |_| panic!("no count")), None);
+        assert_eq!(window_ids_with(|| Some(3), |_| None), None);
+        // A process without windows has an empty list.
+        assert_eq!(window_ids_with(|| Some(0), |_| Some(0)), Some(vec![]));
     }
 }

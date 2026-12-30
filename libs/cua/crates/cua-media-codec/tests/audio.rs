@@ -136,6 +136,13 @@ fn opus_tone_sequence_frequencies_survive() {
     }
 }
 
+/// libopus takes it for a lost packet and makes up 120 ms of sound.
+#[test]
+fn an_empty_opus_packet_is_refused() {
+    let mut dec = open_audio_decoder(&AudioEncodingConfig::uplink()).unwrap();
+    assert!(dec.decode(&[]).is_err());
+}
+
 /// FEC under 10 % simulated loss: recovering lost frames from the next
 /// packet's in-band FEC must beat plain concealment and stay above an SNR
 /// floor. Uses a speech-range configuration (mono, 24 kbit/s), where

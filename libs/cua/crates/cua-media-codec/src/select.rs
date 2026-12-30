@@ -380,6 +380,9 @@ impl VideoEncoder for FallbackEncoder {
             match enc.encode(frame) {
                 Ok(mut units) => {
                     self.failures = 0;
+                    // A frame of another size restarted the backend at it.
+                    self.config.width = enc.config().width;
+                    self.config.height = enc.config().height;
                     for au in &mut units {
                         au.codec_epoch += self.epoch_base;
                         self.last_inner_epoch =

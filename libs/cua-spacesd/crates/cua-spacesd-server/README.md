@@ -191,8 +191,15 @@ exposes nothing else.
 - Client credentials (`authorization`, the assertion, the env token header,
   device session) are removed before forwarding. Request and response bodies
   stream; WebSocket upgrades are spliced through.
-- Each forwarded request is one access-log line with a public token cut to
-  its first six characters.
+- A request from a page of this host's own origin (a shared app calling
+  itself) counts as the caller's; one from another site's page does not act
+  as a tailnet caller, here or on any other route.
+- Forwarded requests are in the access log by share (`share /share/<id>`, a
+  public token cut to its first six characters), never by path. Links the
+  gateway does not know share one line a minute (`share (not opened)`), so
+  made-up ones cannot push other entries out.
+- WebSockets close when the machine's token is rotated or revoked by its
+  token file, like every other open connection.
 
 ## Tests
 

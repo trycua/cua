@@ -78,8 +78,13 @@ _SCRUB_RULES: list[tuple[re.Pattern[bytes], bytes]] = [
     # GitHub tokens.
     (re.compile(rb"github_pat_[A-Za-z0-9_]{16,}"), b"github_pat_REDACTED"),
     (re.compile(rb"gh[pousr]_[A-Za-z0-9]{16,}"), b"ghp_REDACTED"),
-    # AWS access key ids.
-    (re.compile(rb"AKIA[0-9A-Z]{16}"), b"AKIAREDACTEDREDACTED"),
+    # AWS access key ids: long-lived (AKIA) and temporary (ASIA).
+    (re.compile(rb"(AKIA|ASIA)[0-9A-Z]{16}"), rb"\1REDACTEDREDACTED"),
+    # Slack, GitLab, Hugging Face and Google API credentials.
+    (re.compile(rb"\b(xox[a-z]|xapp)-[A-Za-z0-9\-]{10,}"), rb"\1-REDACTED"),
+    (re.compile(rb"\bglpat-[A-Za-z0-9_\-]{16,}"), b"glpat-REDACTED"),
+    (re.compile(rb"\bhf_[A-Za-z0-9]{20,}"), b"hf_REDACTED"),
+    (re.compile(rb"\bAIza[A-Za-z0-9_\-]{35}"), b"AIzaREDACTED"),
     # Bearer tokens in any header-ish context.
     (re.compile(rb"(?i)(bearer\s+)[A-Za-z0-9._\-]{16,}"), rb"\1REDACTED"),
     # Claude Code's resume banner prints the session id on exit. Not a

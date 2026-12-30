@@ -165,13 +165,22 @@ function gh(args: string[]): string {
   });
 }
 
+const RELEASE_LIMIT = 10_000;
+
 /**
  * Fetch all releases at once (without body) to avoid per-SDK limit issues.
- * Uses --limit 500 to get all releases across the entire repo.
+ * gh stops at --limit without saying so, and the releases it leaves out would
+ * vanish from the changelog: a full list is an error, not a complete one.
  */
 function fetchAllReleases(): GitHubRelease[] {
   const fields = 'tagName,name,publishedAt,isDraft,isPrerelease';
-  return JSON.parse(gh(['release', 'list', '--limit', '500', '--json', fields]));
+  const releases: GitHubRelease[] = JSON.parse(
+    gh(['release', 'list', '--limit', String(RELEASE_LIMIT), '--json', fields])
+  );
+  if (releases.length >= RELEASE_LIMIT) {
+    throw new Error(`gh listed ${releases.length} releases, its limit; older ones may be missing`);
+  }
+  return releases;
 }
 
 /**

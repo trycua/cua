@@ -61,3 +61,25 @@ test('a failed release body fails instead of reading as an empty release', () =>
 test('a tag name reaches gh as data', () => {
   assert.deepEqual(check(listOne, `echo '{"body":"* fix"}'`).views, [TAG]);
 });
+
+test('releases past the first 500 are kept', () => {
+  // Like gh, print at most --limit releases: 600 other ones, then the oldest, lume's.
+  const list = `node -e '
+    const n = Number(process.argv[process.argv.indexOf("--limit") + 1]);
+    const at = { name: "x", publishedAt: "2026-01-01T00:00:00Z", isDraft: false, isPrerelease: false };
+    const all = Array.from({ length: 600 }, (_, i) => ({ ...at, tagName: "other-v0.0." + i }));
+    all.push({ ...at, tagName: "lume-v0.0.1" });
+    process.stdout.write(JSON.stringify(all.slice(0, n)));
+  ' -- "$@"`;
+  assert.deepEqual(check(list, `echo '{"body":"* fix"}'`).views, ['lume-v0.0.1']);
+});
+
+test('a release list cut off at the limit fails', () => {
+  const list = `node -e '
+    const n = Number(process.argv[process.argv.indexOf("--limit") + 1]);
+    process.stdout.write(JSON.stringify(Array(n).fill({ tagName: "other-v1.0.0" })));
+  ' -- "$@"`;
+  const run = check(list, 'exit 1');
+  assert.notEqual(run.status, 0, run.stdout);
+  assert.match(run.stderr, /older ones may be missing/);
+});

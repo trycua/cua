@@ -4,7 +4,6 @@ Recursively crawls all documentation pages and saves content to JSON files.
 """
 
 import asyncio
-import html
 from html.parser import HTMLParser
 import json
 import re
@@ -164,16 +163,29 @@ def html_to_markdown(page_html: str) -> str:
     return parser.markdown()
 
 
+class DescriptionParser(HTMLParser):
+    """The content of the page's first ``<meta name="description">``.
+
+    Parsed, not matched with a pattern: a description may hold either quote
+    character, and the attributes may come in any order.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.description: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "meta" or self.description is not None:
+            return
+        values = dict(attrs)
+        if (values.get("name") or "").lower() == "description":
+            self.description = values.get("content") or ""
+
+
 def extract_metadata(page_html: str, title: str) -> dict[str, str]:
-    description = ""
-    match = re.search(
-        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']*)["\']',
-        page_html,
-        re.IGNORECASE,
-    )
-    if match:
-        description = html.unescape(match.group(1))
-    return {"title": title, "description": description}
+    parser = DescriptionParser()
+    parser.feed(page_html)
+    return {"title": title, "description": parser.description or ""}
 
 
 class CuaDocsCrawler:

@@ -124,6 +124,70 @@ class SpacesBuildGraph(Case):
                 self.assertEqual(got.returncode, want, got.stdout + got.stderr[-500:])
 
 
+@unittest.skipIf(os.name == "nt" or not shutil.which("jq"), "POSIX shell scripts, with jq")
+class WaylandArtifacts(Case):
+    def test_every_file_goes_to_the_chosen_artifact_directory(self):
+        script = self.root / "repo/scripts/ci/linux/run-rust-e2e-wayland.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy(SCRIPTS / "ci/linux/run-rust-e2e-wayland.sh", script)
+        # A desktop that answers every question. The bus names no pid, so cleanup stops only the script's own children.
+        self.tool("dbus-daemon", "echo unix:path=/nowhere\n")
+        self.write("share/dbus-1/session.conf", "")
+        self.tool("readlink", 'echo "$2"\n')
+        self.tool("gdbus", """case "$*" in *GetAddress) echo "('unix:path=/nowhere',)" ;; esac\n""")
+        launcher = self.tool("at-spi", "exec sleep 60\n")
+        self.tool("sway", "exec sleep 60\n")
+        self.tool("sed", """if [ "$1" = -i ]; then exit 0; fi; for real in /usr/bin/sed /bin/sed; do [ -x "$real" ] && exec "$real" "$@"; done\n""")
+        self.tool("find", """case "$*" in *wayland-*) echo /run/wayland-1 ;; *sway-ipc*) echo /run/sway-ipc.1.sock ;; *) echo /tmp/.X11-unix/X9 ;; esac\n""")
+        self.tool("xdpyinfo", "")
+        self.tool("swaymsg", "echo '{}'\n")
+        runner = self.tool("runner", "echo ran; exit 7\n")
+        chosen = self.root / "chosen"
+        got = self.run_in("bash", script, CUA_E2E_WAYLAND_SESSION="sway-xwayland", CUA_E2E_ARTIFACT_DIR=str(chosen),
+                          CUA_AT_SPI_BUS_LAUNCHER=str(launcher), CUA_E2E_WAYLAND_RUNNER=str(runner), TMPDIR=str(self.root))
+        self.assertEqual((got.returncode, got.stdout.splitlines()[-1:]), (7, ["ran"]), got.stdout + got.stderr)
+        self.assertLessEqual({"sway-xwayland.log", "wayland-xwayland-preflight.json"}, {p.name for p in chosen.iterdir()})
+        self.assertFalse((self.root / "repo/artifacts").exists())
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell scripts")
+class NoEmDash(Case):
+    DASH = "a \u2014 b\n"
+
+    def setUp(self):
+        super().setUp()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+
+    def check(self, *files, cwd="."):
+        return subprocess.run(["bash", str(SCRIPTS / "check-no-em-dash.sh"), *files], cwd=self.root / cwd,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_file_named_from_a_subdirectory_is_read(self):
+        self.write("docs/page.md", self.DASH)
+        self.write("docs/clean.md", "a, b\n")
+        self.write("blog/post.md", self.DASH)  # excluded, however it is named
+        for files, cwd, want in ((("page.md",), "docs", 1), (("docs/page.md",), ".", 1), ((str(self.root / "docs/page.md"),), ".", 1),
+                                 (("clean.md",), "docs", 0), (("../blog/post.md",), "docs", 0)):
+            with self.subTest(files=files, cwd=cwd):
+                got = self.check(*files, cwd=cwd)
+                self.assertEqual(got.returncode, want, got.stdout + got.stderr)
+
+    def test_a_missing_file_fails(self):
+        got = self.check("gone.md")
+        self.assertEqual(got.returncode, 2, got.stdout)
+        self.assertIn("no such file: gone.md", got.stderr)
+
+    def test_every_tracked_name_is_read(self):
+        for name in ("caf\u00e9.md", "a b.mdx", "-n.md"):
+            with self.subTest(name):
+                path = self.write(name, self.DASH)
+                subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+                got = self.check()
+                self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+                path.unlink()  # still tracked: skipped, not an error
+                self.assertEqual(self.check().returncode, 0)
+
+
 @unittest.skipIf(os.name == "nt", "POSIX shell scripts")
 class X11Session(Case):
     def test_each_session_logs_to_its_own_private_directory(self):

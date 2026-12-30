@@ -1199,6 +1199,7 @@ impl Persistent {
         let rec = self.get(name)?;
         self.not_external(&rec)?;
         let t0 = Instant::now();
+        self.keep_unsaved(&rec).await?;
         let (t, route) = if self.mounted_home(&rec).await.is_some() {
             let millis = t0.elapsed().as_millis() as u64;
             (home::Transfer::mounted(millis), home::HomeRoute::Volume)
@@ -1225,6 +1226,28 @@ impl Persistent {
         Ok(t)
     }
 
+    /// Saves what an earlier run left unsaved in session 1's copy of the
+    /// home (it died in the middle of a turn), before the folder is restored
+    /// over or left behind for the mounted volume. The list of what the copy
+    /// held is forgotten only once that is done: until then the next start
+    /// tries again.
+    async fn keep_unsaved(&self, rec: &AgentRecord) -> Result<()> {
+        let Some(base) = home::Restored::in_space(&self.dir, &rec.name, &rec.space) else {
+            return Ok(());
+        };
+        let agents = self.agents_for(&rec.space).await?;
+        let dir = agents.agent_home_dir(&rec.name);
+        let session = self.session(rec);
+        let device = host_name();
+        let t =
+            home::save_unsaved(agents.guest(), &session, &rec.name, &dir, &base, &device).await?;
+        if t.files > 0 || !t.blocked.is_empty() {
+            let blocked = t.blocked.len();
+            tracing::info!(agent = %rec.name, files = t.files, blocked, "saved what the last run left unsaved");
+        }
+        home::Restored::forget(&self.dir, &rec.name)
+    }
+
     /// Copies the home into `dir`, the one session 1 works in, and records
     /// which files it holds.
     async fn restore_copy(
@@ -1238,7 +1261,7 @@ impl Persistent {
         home::Restored::forget(&self.dir, &rec.name)?;
         let (t, files) = home::restore(agents.guest(), &self.session(rec), &rec.name, dir).await?;
         let id = cua_volume::new_id();
-        home::Restored::write(&self.dir, &rec.name, &id, files)?;
+        home::Restored::write(&self.dir, &rec.name, &id, &rec.space, files)?;
         Ok((t, home::HomeRoute::Copy { restored: id }))
     }
 
@@ -1359,7 +1382,7 @@ impl Persistent {
                 let session = self.session(&rec);
                 let (t, held) =
                     home::save(agents.guest(), &session, &rec.name, &dir, &held).await?;
-                home::Restored::write(&self.dir, name, restored, held)?;
+                home::Restored::write(&self.dir, name, restored, &rec.space, held)?;
                 t
             }
         };
@@ -1462,6 +1485,23 @@ impl Persistent {
             Duration::from_secs(300),
         )
         .await;
+        // Work the last run left unsaved goes to the home first. When it
+        // cannot, this run leaves the folder alone and starts without the
+        // volume, and the next start tries again.
+        if k == 1 && offline.is_none() {
+            match tokio::time::timeout(COPY_FALLBACK_TIMEOUT, self.keep_unsaved(&rec)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    offline = Some(format!("the last run's files could not be saved: {e}"))
+                }
+                Err(_) => {
+                    offline = Some(format!(
+                        "the last run's files could not be saved within {} s",
+                        COPY_FALLBACK_TIMEOUT.as_secs()
+                    ))
+                }
+            }
+        }
         // Session 1 works on the mounted volume when its folder there
         // answers; one that does not is a volume that is not ready.
         let mut not_ready: Option<String> = None;

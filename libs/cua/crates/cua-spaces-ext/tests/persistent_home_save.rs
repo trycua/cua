@@ -348,6 +348,83 @@ async fn a_restored_copy_saves_its_edits_and_deletions() {
     assert_eq!(fx.stored("new.md").await, None);
 }
 
+/// A run that dies in the middle of a turn was never saved: the next start
+/// saves what it left before the home is restored over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_keeps_what_a_dead_run_left_unsaved() {
+    let fx = Fx::new().await;
+    fx.write("edit.md", "edited");
+    fx.write("new.md", "new");
+    std::fs::remove_file(fx.dir().join("drop.md")).unwrap();
+    fx.start().await;
+    for (f, body) in [
+        ("keep.md", "keep.md"),
+        ("edit.md", "edited"),
+        ("new.md", "new"),
+    ] {
+        assert_eq!(fx.stored(f).await.as_deref(), Some(body), "{f}");
+        let there = std::fs::read_to_string(fx.dir().join(f)).unwrap();
+        assert_eq!(there, body, "{f}");
+    }
+    // What is missing from a dead run's folder is no word that it was deleted.
+    assert_eq!(fx.stored("drop.md").await.as_deref(), Some("drop.md"));
+    // So does a restore on its own.
+    fx.write("later.md", "later");
+    fx.p.restore("ada").await.unwrap();
+    assert_eq!(fx.stored("later.md").await.as_deref(), Some("later"));
+    assert!(fx.dir().join("later.md").exists());
+}
+
+/// The home moved on elsewhere since: neither version is lost, and files the
+/// dead run did not touch never go back to an older version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsaved_work_never_replaces_a_newer_home() {
+    let fx = Fx::new().await;
+    let user = fx.spaces.drive().session(cua_volume::Context::user());
+    for f in ["keep.md", "edit.md"] {
+        let key = format!("agents/ada/{f}");
+        let newer = b"newer".to_vec();
+        user.write(&key, newer, cua_volume::Condition::None)
+            .await
+            .unwrap();
+    }
+    fx.write("edit.md", "edited");
+    fx.start().await;
+    for f in ["keep.md", "edit.md"] {
+        assert_eq!(fx.stored(f).await.as_deref(), Some("newer"), "{f}");
+        let there = std::fs::read_to_string(fx.dir().join(f)).unwrap();
+        assert_eq!(there, "newer", "{f}");
+    }
+    let copies: Vec<String> = std::fs::read_dir(fx.dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains("conflict from"))
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(fx.stored(&copies[0]).await.as_deref(), Some("edited"));
+}
+
+/// Unsaved work that cannot be saved now stays where it is until it can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsaved_work_that_cannot_be_saved_yet_is_left_alone() {
+    let fx = Fx::new().await;
+    fx.write("new.md", "new");
+    *fx.fault.lock().unwrap() = Fault::ArchiveCut;
+    fx.write("edit.md", "edited");
+    let d = fx.p.start("ada", "hello").await.unwrap();
+    assert!(d.restored.as_ref().is_some_and(|t| t.offline), "{d:?}");
+    assert!(d.notice.unwrap().contains("could not be saved"));
+    let there = |f: &str| std::fs::read_to_string(fx.dir().join(f)).unwrap();
+    assert_eq!(
+        (there("new.md"), there("edit.md")),
+        ("new".into(), "edited".into())
+    );
+    *fx.fault.lock().unwrap() = Fault::None;
+    fx.start().await;
+    assert_eq!(fx.stored("new.md").await.as_deref(), Some("new"));
+    assert_eq!(fx.stored("edit.md").await.as_deref(), Some("edited"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listing_cut_short_deletes_nothing() {
     let fx = Fx::new().await;

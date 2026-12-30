@@ -15,6 +15,10 @@
 //! A save deletes a stored file only when the run being saved is known to
 //! have held it ([`Restored`]), so a folder that was never filled, or is not
 //! there, can never empty the home.
+//!
+//! A run that dies in the middle of a turn leaves work in its folder that no
+//! save has seen. The next start saves that first ([`save_unsaved`]): a
+//! restore makes the folder what the drive holds, and would delete it.
 
 use crate::DriveResult as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,13 +68,36 @@ pub enum HomeRoute {
     Copy { restored: String },
 }
 
+/// The files a copy of a home held when it last matched the drive, by path,
+/// each with its SHA-256.
+pub type Held = BTreeMap<String, String>;
+
 /// The files a copied home is known to have held: what its restore put
 /// there, then what each save found. The only ones a save may delete from
-/// the drive. Kept on this computer, one list per agent.
+/// the drive. Kept on this computer, one list per agent, for as long as the
+/// folder may hold work the drive does not have.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Restored {
     id: String,
-    files: BTreeSet<String>,
+    /// The Space the folder is in; `None` in a list from before it was kept.
+    #[serde(default)]
+    space: Option<String>,
+    #[serde(deserialize_with = "held_or_names")]
+    files: Held,
+}
+
+/// [`Held`], or the plain list of names kept before the hashes were.
+fn held_or_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Held, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Files {
+        Held(Held),
+        Names(Vec<String>),
+    }
+    Ok(match Files::deserialize(d)? {
+        Files::Held(h) => h,
+        Files::Names(n) => n.into_iter().map(|f| (f, String::new())).collect(),
+    })
 }
 
 impl Restored {
@@ -78,18 +105,30 @@ impl Restored {
         dir.join("homes").join(format!("{name}.json"))
     }
 
+    fn read(dir: &Path, name: &str) -> Option<Restored> {
+        let raw = std::fs::read(Self::path(dir, name)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
     /// The files list `id` holds. Empty (a save then deletes nothing) when
     /// the agent's list is another run's, or cannot be read.
-    pub(crate) fn files(dir: &Path, name: &str, id: &str) -> BTreeSet<String> {
-        std::fs::read(Self::path(dir, name))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Restored>(&b).ok())
+    pub(crate) fn files(dir: &Path, name: &str, id: &str) -> Held {
+        Self::read(dir, name)
             .filter(|r| r.id == id)
             .map(|r| r.files)
             .unwrap_or_default()
     }
 
-    pub(crate) fn write(dir: &Path, name: &str, id: &str, files: BTreeSet<String>) -> Result<()> {
+    /// The files `name`'s copy in `space` held when it last matched the
+    /// drive, whichever run that was. `None`: the folder there is not known
+    /// to hold anything newer than the drive.
+    pub(crate) fn in_space(dir: &Path, name: &str, space: &str) -> Option<Held> {
+        Self::read(dir, name)
+            .filter(|r| r.space.as_deref() == Some(space))
+            .map(|r| r.files)
+    }
+
+    pub(crate) fn write(dir: &Path, name: &str, id: &str, space: &str, files: Held) -> Result<()> {
         let path = Self::path(dir, name);
         cua_home::guard_write(&path)?;
         if let Some(parent) = path.parent() {
@@ -97,6 +136,7 @@ impl Restored {
         }
         let list = Restored {
             id: id.to_string(),
+            space: Some(space.to_string()),
             files,
         };
         cua_home::write_private(&path, &serde_json::to_vec(&list)?)?;
@@ -301,7 +341,7 @@ pub async fn restore(
     session: &cua_volume::Session,
     name: &str,
     dir: &str,
-) -> Result<(Transfer, BTreeSet<String>)> {
+) -> Result<(Transfer, Held)> {
     let t0 = Instant::now();
     let prefix = cua_volume::path::agent_home(name).drive()?;
     sh(
@@ -378,7 +418,18 @@ pub async fn restore(
         .await?;
     }
     report.millis = t0.elapsed().as_millis() as u64;
-    Ok((report, pulled.held))
+    let mut held = hashes(&have);
+    for (rel, bytes) in &pulled.files {
+        held.insert(rel.clone(), cua_volume::sha256_hex(bytes));
+    }
+    held.retain(|rel, _| pulled.held.contains(rel));
+    Ok((report, held))
+}
+
+fn hashes(m: &BTreeMap<String, FileState>) -> Held {
+    m.iter()
+        .map(|(rel, s)| (rel.clone(), s.sha256.clone()))
+        .collect()
 }
 
 /// The list `tar -T` reads. GNU tar takes a line that starts with `-` as an
@@ -479,6 +530,126 @@ fn unpack_within(
     }
 }
 
+/// Every file of the home folder `dir`, refused when they are too big to move.
+async fn sized_manifest(
+    guest: &SpacesdClient,
+    name: &str,
+    dir: &str,
+) -> Result<BTreeMap<String, FileState>> {
+    let local = guest_manifest(guest, dir).await?;
+    let total = total_size(&local);
+    if total > MAX_HOME_BYTES {
+        return Err(Error::invalid(format!(
+            "agent home {name} is {total} bytes; the limit per transfer is {MAX_HOME_BYTES}"
+        )));
+    }
+    Ok(local)
+}
+
+/// The bytes of the files `paths` of `dir` in the guest: all of them, or an
+/// error.
+async fn fetch(
+    guest: &SpacesdClient,
+    dir: &str,
+    paths: &[String],
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let id = cua_volume::new_id();
+    let list = format!("{dir}/.cua-save-{id}.list");
+    let tarball = format!("{dir}/.cua-save-{id}.tar");
+    guest
+        .upload(
+            &list,
+            archive_list(paths).into_bytes(),
+            UploadOptions {
+                mode: pb::WriteMode::Overwrite,
+                create_parents: true,
+                permissions: 0o600,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(Error::Env)?;
+    sh(
+        guest,
+        &format!(
+            "cd -- {d} && tar -cf {t} -T {l}",
+            d = quote(dir),
+            t = quote(&tarball),
+            l = quote(&list)
+        ),
+        Duration::from_secs(300),
+    )
+    .await?;
+    let bytes = download_archive(guest, &tarball, archive_limit(paths)).await;
+    let _ = sh(
+        guest,
+        &format!("rm -f -- {} {}", quote(&tarball), quote(&list)),
+        Duration::from_secs(30),
+    )
+    .await;
+    unpack(&bytes?, paths)
+}
+
+/// Saves what a run left in `dir` in the guest without a save of its own (it
+/// died in the middle of a turn): the files that differ from `base`, what the
+/// folder held when it last matched the drive. Deletes nothing. A file the
+/// drive has changed since too stays as it is there, and the one from `dir`
+/// is saved next to it as a conflict copy from `device`. A folder that is not
+/// there has nothing to save.
+pub(crate) async fn save_unsaved(
+    guest: &SpacesdClient,
+    session: &cua_volume::Session,
+    name: &str,
+    dir: &str,
+    base: &Held,
+    device: &str,
+) -> Result<Transfer> {
+    let t0 = Instant::now();
+    let there = format!("if [ -d {} ]; then echo yes; fi", quote(dir));
+    if sh(guest, &there, Duration::from_secs(30)).await?.is_empty() {
+        return Ok(Transfer::default());
+    }
+    let prefix = cua_volume::path::agent_home(name).drive()?;
+    let mut edited = sized_manifest(guest, name, dir).await?;
+    edited.retain(|rel, s| base.get(rel) != Some(&s.sha256));
+    if edited.is_empty() {
+        return Ok(Transfer::default());
+    }
+    let paths: Vec<String> = edited.keys().cloned().collect();
+    let mut files = vec![];
+    for (rel, bytes) in fetch(guest, dir, &paths).await? {
+        let stored = match session.read(&format!("{prefix}{rel}"), None).await {
+            Ok((b, _)) => Some(cua_volume::sha256_hex(&b)),
+            // A name the drive cannot hold is reported by the push.
+            Err(cua_volume::Error::NotFound(_) | cua_volume::Error::Invalid(_)) => None,
+            Err(e) => return Err(crate::drive_err(e)),
+        };
+        let ours = cua_volume::sha256_hex(&bytes);
+        if stored.is_some_and(|s| s != ours && base.get(&rel) != Some(&s)) {
+            let copy = cua_volume::feed::conflict_path(&rel, device, cua_volume::now_ms());
+            if let Some(state) = edited.remove(&rel) {
+                edited.insert(copy.clone(), state);
+            }
+            files.push((copy, bytes));
+        } else {
+            files.push((rel, bytes));
+        }
+    }
+    let pushed = sync::push(session, &prefix, &edited, files, &BTreeSet::new())
+        .await
+        .drive()?;
+    Ok(Transfer {
+        files: pushed.uploaded.len(),
+        bytes: pushed.bytes,
+        blocked: pushed.blocked,
+        millis: t0.elapsed().as_millis() as u64,
+        ..Default::default()
+    })
+}
+
 /// Pushes what changed in `dir` in the guest into the drive's copy of
 /// `name`'s home. A stored file missing from `dir` is deleted only when it
 /// is in `restored`, the files this copy is known to have held; also returns
@@ -488,60 +659,22 @@ pub async fn save(
     session: &cua_volume::Session,
     name: &str,
     dir: &str,
-    restored: &BTreeSet<String>,
-) -> Result<(Transfer, BTreeSet<String>)> {
+    restored: &Held,
+) -> Result<(Transfer, Held)> {
     let t0 = Instant::now();
     let prefix = cua_volume::path::agent_home(name).drive()?;
-    let local = guest_manifest(guest, dir).await?;
-    let total = total_size(&local);
-    if total > MAX_HOME_BYTES {
-        return Err(Error::invalid(format!(
-            "agent home {name} is {total} bytes; the limit per transfer is {MAX_HOME_BYTES}"
-        )));
-    }
+    let local = sized_manifest(guest, name, dir).await?;
     let remote = sync::manifest(session, &prefix).await.drive()?;
     let changed = sync::changed(&local, &remote);
-    let mut files = BTreeMap::new();
-    if !changed.is_empty() {
-        let id = cua_volume::new_id();
-        let list = format!("{dir}/.cua-save-{id}.list");
-        let tarball = format!("{dir}/.cua-save-{id}.tar");
-        guest
-            .upload(
-                &list,
-                archive_list(&changed).into_bytes(),
-                UploadOptions {
-                    mode: pb::WriteMode::Overwrite,
-                    create_parents: true,
-                    permissions: 0o600,
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(Error::Env)?;
-        sh(
-            guest,
-            &format!(
-                "cd -- {d} && tar -cf {t} -T {l}",
-                d = quote(dir),
-                t = quote(&tarball),
-                l = quote(&list)
-            ),
-            Duration::from_secs(300),
-        )
-        .await?;
-        let bytes = download_archive(guest, &tarball, archive_limit(&changed)).await;
-        let _ = sh(
-            guest,
-            &format!("rm -f -- {} {}", quote(&tarball), quote(&list)),
-            Duration::from_secs(30),
-        )
-        .await;
-        let bytes = bytes?;
-        files = unpack(&bytes, &changed)?;
+    let files = fetch(guest, dir, &changed).await?;
+    let mut held = hashes(&local);
+    for (rel, bytes) in &files {
+        // It may have changed since it was listed.
+        held.insert(rel.clone(), cua_volume::sha256_hex(bytes));
     }
+    let restored = restored.keys().cloned().collect();
     let files = files.into_iter().collect();
-    let pushed = sync::push(session, &prefix, &local, files, restored)
+    let pushed = sync::push(session, &prefix, &local, files, &restored)
         .await
         .drive()?;
     let moved = Transfer {
@@ -553,7 +686,8 @@ pub async fn save(
         millis: t0.elapsed().as_millis() as u64,
         ..Default::default()
     };
-    Ok((moved, pushed.held))
+    held.retain(|rel, _| pushed.held.contains(rel));
+    Ok((moved, held))
 }
 
 #[cfg(all(test, unix))]

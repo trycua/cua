@@ -76,7 +76,8 @@
   "pnpm": {
     "overrides": {
       "postcss": "8.5.23",
-      "tar@<8.2.3": "8.2.3"
+      "tar@<8.2.3": "8.2.3",
+      "postcss-selector-parser@>=7.0.0 <7.1.8": "7.1.8"
     }
   }
 }

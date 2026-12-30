@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.27](https://github.com/trycua/cua/compare/cua-sdk-v0.36.26...cua-sdk-v0.36.27) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spaces-app-core:** keep names and hosts out of reports and respect cancelled steps ([#11463](https://github.com/trycua/cua/issues/11463)) ([4269da8](https://github.com/trycua/cua/commit/4269da829f7f055f4ad1dc428ab6dee8232e4799))
+* **cua-vmm:** keep a Space's network settings, pending forks and tree address ([#11461](https://github.com/trycua/cua/issues/11461)) ([dbb7ba2](https://github.com/trycua/cua/commit/dbb7ba28b065361fc632233f033b5603dd0210d9))
+
 ## [0.36.26](https://github.com/trycua/cua/compare/cua-sdk-v0.36.25...cua-sdk-v0.36.26) (2026-12-30)
 
 

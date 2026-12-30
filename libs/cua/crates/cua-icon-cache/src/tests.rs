@@ -465,3 +465,58 @@ fn keys_with_a_separator_in_a_part_do_not_collide() {
     // Every other key is what it was: caches on disk stay valid.
     assert_eq!(IconKey::new("s", "a", "1").as_str(), "s\u{1f}a\u{1f}1");
 }
+
+/// A fetch that lands between another caller's lookup and its claim of the
+/// key is found, not made again.
+#[test]
+fn a_fetch_that_just_landed_is_not_made_again() {
+    const ROUNDS: usize = 20_000;
+    let config = Config {
+        memory_entries: ROUNDS,
+        ..Config::default()
+    };
+    let cache = IconCache::new(None, config);
+    let icon = png(8, 8);
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                for round in 0..ROUNDS {
+                    // Most apps here have no icon (an icon takes long to scale).
+                    let source = (round % 64 == 0).then(|| icon.clone());
+                    let key = key(&format!("app-{round}"));
+                    start.wait();
+                    let got = rt
+                        .block_on(cache.get_or_fetch(&key, || async { Ok::<_, ()>(source) }))
+                        .unwrap();
+                    assert_eq!(got.is_some(), round % 64 == 0);
+                }
+            });
+        }
+    });
+    assert_eq!(cache.stats().fetched, ROUNDS as u64);
+}
+
+/// "No icon" read from the disk is as old as its file: a process that starts
+/// late does not hold on to it for another whole lifetime.
+#[test]
+fn a_negative_from_the_disk_keeps_its_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        negative_ttl: Duration::from_secs(60),
+        ..Config::default()
+    };
+    let k = key("none");
+    cache(dir.path(), config).put(&k, None);
+    let file = dir.path().join(format!("{}.none", k.stem()));
+    let found = SystemTime::now() - Duration::from_millis(59_000);
+    let opened = std::fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(found).unwrap();
+    let late = cache(dir.path(), config);
+    assert_eq!(late.lookup(&k), Lookup::Negative);
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(late.lookup(&k), Lookup::Miss);
+}

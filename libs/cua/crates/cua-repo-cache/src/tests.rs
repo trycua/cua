@@ -653,6 +653,7 @@ async fn turning_the_cache_off_stops_spaces_using_what_it_holds() {
     // A Space may still report a damaged mirror: that one goes, the rest stay
     // unused.
     let other = source(&src, "b", 2, 16);
+    on.sync_config();
     assert!(matches!(on.ensure(&other).await, Outcome::Filled { .. }));
     off.sync_config();
     let packs = store::mirror_dir(&root, &other.key).join("objects/pack");
@@ -1307,4 +1308,107 @@ async fn a_repository_that_cannot_be_cached_is_not_downloaded_for_every_clone() 
     assert_eq!(packs.swap(0, Ordering::SeqCst), 1);
     assert_eq!(roomy.ensure(&headless).await, bad);
     assert_eq!(packs.load(Ordering::SeqCst), 0, "downloaded again");
+}
+
+/// What a process that has not used `root` yet does first.
+fn first_use_by_another_process(root: &Path) {
+    crate::state().swept.lock().unwrap().remove(root);
+    cache(root, None).prepare().unwrap();
+}
+
+/// The `cua` command and the app open the cache the daemon is filling.
+#[tokio::test]
+async fn a_process_that_starts_leaves_the_download_of_another_alone() {
+    // Asked for in the middle of a fill, once its directory is there.
+    fn another_starts(root: &Path) -> Option<u64> {
+        first_use_by_another_process(root);
+        let at_work = std::fs::read_dir(store::tmp_dir(root)).unwrap().count() > 0;
+        Some(if at_work { 1 << 40 } else { 0 })
+    }
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy.free_bytes = another_starts;
+    let out = c.ensure(&repo).await;
+    assert!(matches!(out, Outcome::Filled { .. }), "{out:?}");
+    // What nobody works on goes at the next start.
+    let left = store::tmp_dir(&root).join("left.git");
+    std::fs::create_dir(&left).unwrap();
+    first_use_by_another_process(&root);
+    assert!(!left.exists());
+}
+
+/// A crash between two steps leaves a mirror nothing lists: it would take its
+/// room on the disk for good, outside the cap.
+#[tokio::test]
+async fn a_mirror_nothing_lists_is_removed_at_the_next_start() {
+    let (_t, src, root) = dirs();
+    let c = cache(&root, Some(1 << 30));
+    let repos = ["a", "b", "c"].map(|name| source(&src, name, 2, 16));
+    for repo in &repos {
+        assert!(matches!(c.ensure(repo).await, Outcome::Filled { .. }));
+    }
+    let [no_stamp, no_record, whole] = repos;
+    std::fs::remove_file(store::side(&root, &no_stamp.key, "ok")).unwrap();
+    std::fs::write(store::side(&root, &no_record.key, "json"), "{}").unwrap();
+    first_use_by_another_process(&root);
+    assert!(!store::mirror_dir(&root, &no_stamp.key).exists());
+    assert!(!store::mirror_dir(&root, &no_record.key).exists());
+    assert_eq!(
+        c.entries().iter().map(|e| &e.key).collect::<Vec<_>>(),
+        [&whole.key]
+    );
+}
+
+/// A download that was waiting or running when the cache was turned off must
+/// not turn it on again for the Spaces.
+#[tokio::test]
+async fn work_in_hand_does_not_undo_turning_the_cache_off() {
+    let (_t, src, root) = dirs();
+    let on = cache(&root, Some(1 << 30));
+    let first = source(&src, "a", 2, 16);
+    assert!(matches!(on.ensure(&first).await, Outcome::Filled { .. }));
+    let config = || std::fs::read_to_string(root.join("gitconfig")).unwrap();
+    assert!(config().contains(&first.key));
+
+    let off = RepoCache::new(
+        &root,
+        Config {
+            enabled: false,
+            cap_bytes: None,
+        },
+    );
+    off.sync_config();
+    // What a fill does when it ends.
+    crate::shim::write_config(&root).unwrap();
+    assert!(!config().contains(&first.key), "a fill turned it on again");
+    // One whose turn comes now, with the setting it read before.
+    let second = source(&src, "b", 2, 16);
+    assert_eq!(on.ensure(&second).await, Outcome::Skipped(Reason::Disabled));
+    assert!(!config().contains("insteadOf"));
+
+    // On again: whoever reads the settings now uses it.
+    on.prepare().unwrap();
+    assert!(config().contains(&first.key));
+    assert!(matches!(on.ensure(&second).await, Outcome::Filled { .. }));
+}
+
+/// A refresh replaces packs before it records them. A Space that sees that
+/// reports a mirror that failed its checks; it is not damaged.
+#[tokio::test]
+async fn a_mirror_being_refreshed_is_not_dropped_as_damaged() {
+    let (_t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    let mut e = c.entries().remove(0);
+    e.packs[0].size += 1;
+    store::publish(&root, &e, None).unwrap();
+    let report = format!("1700000000 skipped {} 0\n", repo.key);
+    let refreshing = store::try_lock(&root).unwrap().unwrap();
+    c.ingest_guest_log(&report);
+    assert!(store::entry(&root, &repo.key).is_some());
+    drop(refreshing);
+    c.ingest_guest_log(&report);
+    assert!(store::entry(&root, &repo.key).is_none());
 }

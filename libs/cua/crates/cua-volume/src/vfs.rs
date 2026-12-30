@@ -3587,6 +3587,37 @@ mod tests {
         assert_eq!(shelf.get("public/a", None).await.unwrap().0, b"NEW");
     }
 
+    /// The copy's name is longer than the file's, which is nearly as long as
+    /// a disk takes: the edit still lands, and the other version is kept.
+    #[tokio::test]
+    async fn a_conflict_on_a_file_with_a_long_name_keeps_both_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("shared");
+        let (da, _fa, va) = home(dir.path(), "a", &data);
+        let key = format!("public/{}.md", "n".repeat(240));
+        let s = da.session(Context::user());
+        s.write(&key, b"v1".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let file = find(&va, &key).await.unwrap();
+        va.write(file.ino, 0, b"A2").await.unwrap();
+        s.write(&key, b"B2".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        va.flush(&key).await.unwrap();
+        assert_eq!(s.read(&key, None).await.unwrap().0, b"A2");
+        let copies: Vec<String> = s
+            .ls("public/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .filter(|p| *p != key)
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(s.read(&copies[0], None).await.unwrap().0, b"B2");
+    }
+
     /// The other device's version is copied aside once, not again on every
     /// try of an upload that keeps failing after the copy.
     #[tokio::test]

@@ -860,7 +860,10 @@ impl Inner {
         // Content first, before taking a turn.
         let cond: Condition = op.cond.clone().into();
         let head0 = self.store.head(&op.key).await.ok().flatten();
-        let have_same = head0.as_ref().is_some_and(|h| h.etag == meta.etag);
+        // Only an unconditional write is done when its content is there
+        // already; a conditional one still has to be judged.
+        let have_same =
+            matches!(cond, Condition::None) && head0.as_ref().is_some_and(|h| h.etag == meta.etag);
         let body = if have_same {
             None
         } else {
@@ -2980,5 +2983,85 @@ mod tests {
             let keys = store.list("").await.unwrap();
             assert!(!keys.iter().any(|m| m.key.contains("conflict")), "{keys:?}");
         }
+    }
+
+    /// A change to `key` that another machine made and sends in.
+    fn sent_in(key: &str, bytes: &[u8], base: Option<&str>, cond: Cond) -> Pending {
+        let version = FsBackend::new_version();
+        Pending {
+            id: crate::new_id(),
+            key: key.into(),
+            meta: Some(ObjectMeta {
+                key: key.into(),
+                size: bytes.len() as u64,
+                etag: crate::sha256_hex(bytes),
+                version: version.clone(),
+                modified_ms: 0,
+            }),
+            base: base.map(Into::into),
+            cond,
+            machine: "laptop".into(),
+            name: "laptop".into(),
+            ts_ms: crate::now_ms(),
+            src: Src::Spool {
+                key: key.into(),
+                version,
+            },
+            body: Some((0, bytes.len() as u64)),
+            overwrite: false,
+        }
+    }
+
+    /// A conditional write is answered by its condition, also when the file
+    /// already has the content it carries.
+    #[tokio::test]
+    async fn a_conditional_change_with_the_content_already_there_gets_its_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let head = put(&node, "a", b"same").await;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let submit = async |cond: Cond| {
+            let op = sent_in("a", b"same", None, cond);
+            let m = node
+                .inner
+                .handle_submit(&link, vec![op], b"same".to_vec())
+                .await;
+            let Msg::Submitted { mut outcomes } = m else {
+                panic!("{m:?}");
+            };
+            outcomes.remove(0)
+        };
+        let o = submit(Cond::IfNoneMatch).await;
+        assert!(matches!(o, Outcome::Precondition { .. }), "{o:?}");
+        let o = submit(Cond::IfMatch("other".into())).await;
+        assert!(matches!(o, Outcome::Precondition { .. }), "{o:?}");
+        let o = submit(Cond::IfMatch(head.etag)).await;
+        assert!(matches!(o, Outcome::Applied { .. }), "{o:?}");
+        // Without a condition there is nothing to write.
+        let o = submit(Cond::None).await;
+        assert!(matches!(o, Outcome::Merged), "{o:?}");
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_change_to_a_file_with_a_long_name_is_kept_as_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let key = format!("{}.md", "n".repeat(240));
+        put(&node, &key, b"ours").await;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let op = sent_in(&key, b"theirs", Some("gone"), Cond::None);
+        let m = node
+            .inner
+            .handle_submit(&link, vec![op], b"theirs".to_vec())
+            .await;
+        let Msg::Submitted { outcomes } = m else {
+            panic!("{m:?}");
+        };
+        let [Outcome::Copy { key: copy, .. }] = &outcomes[..] else {
+            panic!("{outcomes:?}");
+        };
+        let store = &node.inner.store;
+        assert_eq!(store.get(copy, None).await.unwrap().0, b"theirs");
+        assert_eq!(store.get(&key, None).await.unwrap().0, b"ours");
     }
 }

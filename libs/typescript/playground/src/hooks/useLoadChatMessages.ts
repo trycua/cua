@@ -9,7 +9,7 @@ import { usePlayground } from './usePlayground';
  * `load` resolves to true once the messages are in memory. Until then nothing can be sent in a chat
  * that looks empty, because saving the new message would replace the history that has not arrived.
  */
-export function useLoadChatMessages(onError?: (message: string, chatId: string) => void) {
+export function useLoadChatMessages(onError?: (message: string) => void) {
   const { adapters, dispatch, agentRuns } = usePlayground();
   const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
 
@@ -42,7 +42,7 @@ export function useLoadChatMessages(onError?: (message: string, chatId: string) 
         return await loading;
       } catch (error) {
         console.error('Failed to load chat messages:', error);
-        onError?.(`Failed to load chat: ${getErrorMessage(error)}`, chat.id);
+        onError?.(`Failed to load chat: ${getErrorMessage(error)}`);
         return false;
       } finally {
         // Another chat may have started loading since

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.67](https://github.com/trycua/cua/compare/bench-v0.4.66...bench-v0.4.67) (2026-12-30)
+
+
+### Bug Fixes
+
+* **bench,sdk:** correct lost scores, unreachable traces and dropped input ([#11322](https://github.com/trycua/cua/issues/11322)) ([4568edd](https://github.com/trycua/cua/commit/4568edd170f78f87b7f319dc5a6afbbc49063232))
+
 ## [0.4.66](https://github.com/trycua/cua/compare/bench-v0.4.65...bench-v0.4.66) (2026-12-29)
 
 

@@ -240,9 +240,17 @@ pub fn read_secret(
     }
 }
 
+/// The longest line `security -i` takes, its newline included. It reads into a
+/// buffer of 4096 bytes and runs what is past that as a command of its own.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_COMMAND_LINE: usize = 4095;
+
 /// The `security -i` line that adds `item` to `keychain`: every argument
 /// double-quoted with `\` and `"` escaped, the secret hex-encoded (`-X`).
 /// A newline or NUL in a name cannot be expressed on one line and is refused.
+/// So is an item too long for one ([`MAX_COMMAND_LINE`]): cut off before the
+/// keychain's name, the command would put part of the secret into the login
+/// keychain, and the rest of the line, which the bundle chose, would be run.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn add_command_line(item: &KeychainItem, keychain: &str) -> std::io::Result<String> {
     fn quote(value: &str) -> std::io::Result<String> {
@@ -257,13 +265,20 @@ fn add_command_line(item: &KeychainItem, keychain: &str) -> std::io::Result<Stri
             value.replace('\\', "\\\\").replace('"', "\\\"")
         ))
     }
-    Ok(format!(
+    let line = format!(
         "add-generic-password -U -s {} -a {} -X {} -A {}\n",
         quote(&item.service)?,
         quote(&item.account)?,
         hex::encode(&item.secret),
         quote(keychain)?,
-    ))
+    );
+    if line.len() > MAX_COMMAND_LINE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the item is too long to be added to a keychain",
+        ));
+    }
+    Ok(line)
 }
 
 /// Install one generic-password item into spacesd's keychain. Non-macOS is a
@@ -322,6 +337,9 @@ fn install_into(
     item: &KeychainItem,
     keychain: &str,
 ) -> std::io::Result<bool> {
+    // Before anything changes: an item that cannot be added replaces none.
+    let line = add_command_line(item, keychain)?;
+
     // Delete this service+account from OUR keychain first, rather than
     // replacing it with `-U`: updating an item the caller does not own needs
     // authorization (an unanswerable dialog in a Space). Creating a fresh item
@@ -354,7 +372,6 @@ fn install_into(
     // a single-user throwaway VM whose whole purpose is to act as the user, the
     // keychain is spacesd's own, and anything that could read the item could
     // equally read the profile it decrypts.
-    let line = add_command_line(item, keychain)?;
     let output = security(
         host,
         EffectKind::KeychainWrite,
@@ -406,6 +423,12 @@ pub(crate) fn install_for(
     item: &KeychainItem,
     record: &mut ImportRecord,
 ) -> std::io::Result<()> {
+    // One that cannot be added at all is refused here: what follows would take
+    // out the item an earlier import has under the same name.
+    #[cfg(target_os = "macos")]
+    if let Some(keychain) = cua_keychain_path(host) {
+        add_command_line(item, &keychain.to_string_lossy())?;
+    }
     record.installing_keychain(&item.service, &item.account)?;
     let installed = install_generic_noted(host, item, &mut record.notices);
     let there = match &installed {
@@ -1465,6 +1488,46 @@ mod tests {
             trust_app: None,
         };
         assert!(add_command_line(&item, "/k").is_err());
+    }
+
+    /// `security -i` runs what is past its buffer as another command, so a
+    /// longer line is never made, whichever part of the item is long.
+    #[test]
+    fn an_item_too_long_for_one_command_is_refused() {
+        let item = |service: usize, secret: usize| KeychainItem {
+            service: "s".repeat(service),
+            account: "a".into(),
+            secret: vec![7; secret],
+            trust_app: None,
+        };
+        // The newline is the last byte that `security` reads with the line.
+        let fixed = add_command_line(&item(1, 0), "/k").unwrap().len();
+        let longest = add_command_line(&item(1 + 4095 - fixed, 0), "/k").unwrap();
+        assert_eq!(longest.len(), 4095);
+        assert!(add_command_line(&item(2 + 4095 - fixed, 0), "/k").is_err());
+        assert!(add_command_line(&item(1, 3000), "/k").is_err());
+    }
+
+    /// The end of a long name is not run, and the item an earlier import has
+    /// under that name stays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_item_too_long_to_add_changes_no_keychain() {
+        let home = tempfile::tempdir().unwrap();
+        let (host, there) = space_with_keychain(home.path(), true, &[]);
+        let item = KeychainItem {
+            service: format!("{} delete-keychain login.keychain", "s".repeat(4100)),
+            account: "a".into(),
+            secret: b"secret".to_vec(),
+            trust_app: None,
+        };
+        let mut record = ImportRecord::default();
+        let bytes = cua_teleport_bundle::keychain::serialize(&[item]);
+        assert_eq!(install_all_recorded(&host, &bytes, &mut record), 0);
+        assert!(there.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(host.calls().iter().all(|call| call.stdin.is_none()));
+        assert!(record.keychain_items.is_empty());
+        assert!(record.notices[0].contains("too long"));
     }
 
     #[cfg(target_os = "macos")]

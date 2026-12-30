@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use cua_proto::env::v1::teleport_service_server::{TeleportService, TeleportServiceServer};
 use cua_proto::env::v1::*;
 use cua_spacesd_teleport::bundle::DEFAULT_MAX_TOTAL_BYTES;
-use cua_spacesd_teleport::ledger::{create_private_dir_all, now_ms, LEGACY_ROOT};
+use cua_spacesd_teleport::ledger::{
+    create_new_private, create_private_dir_all, now_ms, LEGACY_ROOT,
+};
 use cua_spacesd_teleport::{
     conflict_free_path, validate_relative_path, Delivery, IgnoreRules, LedgerStore, Receiver,
 };
@@ -53,6 +55,13 @@ const MAX_SEALED_BYTES: u64 = cua_machine_seal::MAX_PLAINTEXT_LEN as u64 + 1024 
 
 /// Extension of a staged upload in the staging directory.
 const STAGING_EXTENSION: &str = "bundle";
+
+/// Extension of the notes in the staging directory that say where a transfer
+/// keeps its files until the commit ([`note_transfer`]).
+const TRANSFER_EXTENSION: &str = "transfer";
+
+/// Starts the name of a transfer's staging directory; a random id follows.
+const TRANSFER_PREFIX: &str = ".cua-transfer-";
 
 /// A staged upload on disk. It holds plaintext credentials, so it is deleted
 /// on drop, however the import ends.
@@ -119,6 +128,8 @@ impl Import {
 struct Transfer {
     root: PathBuf,
     staging: PathBuf,
+    /// Says where `staging` is, for a spacesd that starts after this one ended.
+    note: PathBuf,
     accepted: Vec<TransferEntry>,
     ignored: Vec<String>,
     received: Vec<u64>,
@@ -153,6 +164,19 @@ impl Transfer {
     /// the file system ignores case.
     fn staged_path(&self, index: usize) -> PathBuf {
         self.staging.join(index.to_string())
+    }
+
+    /// Deletes what is staged. A directory that could not be deleted keeps its
+    /// note, so the next start tries again.
+    async fn discard(&self) {
+        match tokio::fs::remove_dir_all(&self.staging).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %self.staging.display(), error = %e, "transfer staging not removed");
+            }
+            _ => {
+                let _ = tokio::fs::remove_file(&self.note).await;
+            }
+        }
     }
 
     /// Moves every entry that is not yet dealt with to its place. Blocking.
@@ -412,7 +436,7 @@ impl TeleportServiceImpl {
                 let mut transfer = entry.lock().await;
                 if !transfer.closed && transfer.expires <= now {
                     self.close_transfer(&id, &mut transfer);
-                    let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
+                    transfer.discard().await;
                 }
             }
         }
@@ -457,8 +481,44 @@ impl TeleportServiceImpl {
     }
 }
 
-/// Deletes the uploads a crash or restart left in the staging directory. The
-/// ledgers next to them stay.
+/// Writes `note`, which names the directory `staging` that is about to be
+/// created. That one is in the folder the transfer goes to, which can be any
+/// folder below Downloads, so nothing else tells a later spacesd where to look.
+/// Blocking.
+fn note_transfer(note: &Path, staging: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = note.parent() {
+        create_private_dir_all(dir)?;
+    }
+    create_new_private(note)?.write_all(staging.as_os_str().as_encoded_bytes())
+}
+
+/// Deletes the staging directory that `note` names, then `note` itself. Only a
+/// directory with the note's own random id is deleted.
+fn remove_noted_transfer(note: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(note)?;
+    #[cfg(unix)]
+    let staging = {
+        use std::os::unix::ffi::OsStringExt as _;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    };
+    #[cfg(not(unix))]
+    let staging = PathBuf::from(String::from_utf8_lossy(&bytes).into_owned());
+    let id = note.file_stem().and_then(|id| id.to_str());
+    let name = id.map(|id| format!("{TRANSFER_PREFIX}{id}"));
+    let named = staging.file_name().and_then(|n| n.to_str());
+    // A note that was cut off names nothing: its directory was not made yet.
+    if staging.is_absolute() && name.is_some() && named == name.as_deref() {
+        match std::fs::remove_dir_all(&staging) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    std::fs::remove_file(note)
+}
+
+/// Deletes the uploads and transfers a crash or restart left behind. The
+/// ledgers in the staging directory stay.
 fn remove_stale_staging(dir: &Path) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -472,9 +532,12 @@ fn remove_stale_staging(dir: &Path) {
     for entry in entries {
         let result = entry.and_then(|entry| {
             let path = entry.path();
-            let staged = path.extension().is_some_and(|e| e == STAGING_EXTENSION);
-            if staged && !entry.file_type()?.is_dir() {
+            let is = |extension| path.extension().is_some_and(|e| e == extension);
+            if is(STAGING_EXTENSION) && !entry.file_type()?.is_dir() {
                 std::fs::remove_file(&path)?;
+                removed += 1;
+            } else if is(TRANSFER_EXTENSION) && entry.file_type()?.is_file() {
+                remove_noted_transfer(&path)?;
                 removed += 1;
             }
             Ok(())
@@ -900,7 +963,11 @@ impl TeleportService for TeleportServiceImpl {
             .map_err(|e| io_status(&e, &root))?;
         // Staging inside the destination keeps the final renames on one
         // filesystem.
-        let staging = root.join(format!(".cua-transfer-{}", crate::util::random_id(9)));
+        let staging_id = crate::util::random_id(9);
+        let staging = root.join(format!("{TRANSFER_PREFIX}{staging_id}"));
+        let note = self
+            .staging_dir()
+            .join(format!("{staging_id}.{TRANSFER_EXTENSION}"));
         // Private: a file gets its own mode only when it is published.
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = tokio::fs::DirBuilder::new();
@@ -914,6 +981,7 @@ impl TeleportService for TeleportServiceImpl {
         let transfer = Transfer {
             root,
             staging: staging.clone(),
+            note: note.clone(),
             accepted,
             ignored,
             received: vec![0; count],
@@ -929,10 +997,16 @@ impl TeleportService for TeleportServiceImpl {
         };
         let response = progress(&body.transfer_id, &transfer);
         loop {
-            builder
-                .create(&staging)
+            // Before the directory: one that nothing names would stay for good.
+            let noted = (note.clone(), staging.clone());
+            tokio::task::spawn_blocking(move || note_transfer(&noted.0, &noted.1))
                 .await
-                .map_err(|e| io_status(&e, &staging))?;
+                .map_err(|e| crate::error::internal(e.to_string()))?
+                .map_err(|e| io_status(&e, &note))?;
+            if let Err(e) = builder.create(&staging).await {
+                let _ = tokio::fs::remove_file(&note).await;
+                return Err(io_status(&e, &staging));
+            }
             {
                 use std::collections::hash_map::Entry;
                 let mut transfers = self.transfers.lock().expect("transfers");
@@ -943,6 +1017,7 @@ impl TeleportService for TeleportServiceImpl {
             }
             // The same transfer was begun by another request meanwhile.
             let _ = tokio::fs::remove_dir(&staging).await;
+            let _ = tokio::fs::remove_file(&note).await;
             if let Some(existing) = self.transfer_progress(&body.transfer_id).await {
                 return Ok(Response::new(existing));
             }
@@ -1072,7 +1147,7 @@ impl TeleportService for TeleportServiceImpl {
                 Some(Outcome::Directory) | None => {}
             }
         }
-        let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
+        transfer.discard().await;
         let destination = transfer.root.display().to_string();
         self.close_transfer(&body.transfer_id, &mut transfer);
         Ok(Response::new(CommitReceiveFilesResponse {
@@ -1108,7 +1183,7 @@ impl TeleportService for TeleportServiceImpl {
             return Err(session_not_found("transfer", &body.transfer_id));
         }
         self.close_transfer(&body.transfer_id, &mut transfer);
-        let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
+        transfer.discard().await;
         Ok(Response::new(AbortReceiveFilesResponse {}))
     }
 }
@@ -1801,6 +1876,74 @@ mod tests {
         h.service = TeleportServiceImpl::new(ctx.clone(), h.service.receiver.clone());
         h.ctx = ctx;
         h
+    }
+
+    /// What is in the directory of uploads and notes beside the ledgers.
+    fn notes(h: &Harness) -> usize {
+        std::fs::read_dir(h.data.join("teleport")).map_or(0, |d| d.count())
+    }
+
+    #[tokio::test]
+    async fn startup_removes_transfers_a_crash_left_behind() {
+        let mut h = receiving();
+        let mut begin = transfer_of("f", b"content");
+        begin.destination_subdir = "some/folder".into();
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"cont"))
+            .await
+            .unwrap();
+        let folder = h.service.downloads().join("some/folder");
+        std::fs::write(folder.join("mine"), b"keep").unwrap();
+        let names = || -> Vec<_> {
+            let entries = std::fs::read_dir(&folder).unwrap();
+            entries.map(|e| e.unwrap().file_name()).collect()
+        };
+        assert_eq!(names().len(), 2);
+        // A new spacesd knows no transfer of the old one.
+        h.service = TeleportServiceImpl::new(h.ctx.clone(), h.service.receiver.clone());
+        assert_eq!(names(), ["mine"]);
+        assert_eq!(notes(&h), 0);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_is_noted_until_it_ends() {
+        let h = receiving();
+        let begin = || Request::new(transfer_of("f", b"content"));
+        h.service.begin_receive_files(begin()).await.unwrap();
+        assert_eq!(notes(&h), 1, "one while it is under way");
+        h.service
+            .receive_files_chunk(part(0, b"content"))
+            .await
+            .unwrap();
+        h.service.commit_receive_files(commit()).await.unwrap();
+        h.service.begin_receive_files(begin()).await.unwrap();
+        h.service.abort_receive_files(abort()).await.unwrap();
+        let (one, two) = tokio::join!(
+            h.service.begin_receive_files(begin()),
+            h.service.begin_receive_files(begin()),
+        );
+        one.and(two).unwrap();
+        h.service.abort_receive_files(abort()).await.unwrap();
+        assert_eq!(notes(&h), 0);
+    }
+
+    /// A note is only believed about a directory with its own id.
+    #[tokio::test]
+    async fn a_note_that_names_another_directory_deletes_nothing() {
+        let mut h = receiving();
+        let theirs = h.service.downloads().join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let dir = h.data.join("teleport");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("abc.transfer"), theirs.to_str().unwrap()).unwrap();
+        std::fs::write(dir.join("def.transfer"), b"").unwrap();
+        h.service = TeleportServiceImpl::new(h.ctx.clone(), h.service.receiver.clone());
+        assert!(theirs.is_dir());
+        assert_eq!(notes(&h), 0);
     }
 
     #[tokio::test]

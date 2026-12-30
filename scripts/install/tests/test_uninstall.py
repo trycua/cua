@@ -217,6 +217,12 @@ esac
         return path.exists() or path.is_symlink()
 
 
+@contextlib.contextmanager
+def sandbox():
+    with tempfile.TemporaryDirectory(prefix="cua-uninstall-test-") as root:
+        yield Sandbox(root)
+
+
 def shells():
     found = ["/bin/sh"]
     dash = shutil.which("dash")
@@ -635,6 +641,79 @@ class UninstallMacTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("# Added by the cua installer", (box.home / ".zshrc").read_text())
         self.assertIn("Cua Driver is separate", result.stdout)
+
+    def test_the_path_line_stays_for_cua_driver_in_a_folder_with_a_space(self):
+        with sandbox() as box:
+            installed_mac(box)
+            prefix = box.home / "my tools"
+            box.cli("my tools/bin/cua")
+            box.put("my tools/bin/cua-driver", "#!/bin/sh\n", 0o755)
+            line = f'export PATH="{prefix}/bin:$PATH"\n'
+            box.put(".zshrc", "\n# Added by the cua installer\n" + line)
+            result = box.run("--yes", "--prefix", str(prefix))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(line, (box.home / ".zshrc").read_text())
+
+    def test_an_escaped_path_line_is_removed_and_matched_to_its_folder(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared), sandbox() as box:
+                installed_mac(box)
+                prefix = box.home / 'a$b`c"d\\e'
+                box.cli(f"{prefix.name}/bin/cua")
+                if shared:
+                    box.put(f"{prefix.name}/bin/cua-driver", "#!/bin/sh\n", 0o755)
+                line = f'export PATH="{box.home}/a\\$b\\`c\\"d\\\\e/bin:$PATH"\n'
+                box.put(".zshrc", "alias a=b\n\n# Added by the cua installer\n" + line)
+                result = box.run("--yes", "--prefix", str(prefix))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = (box.home / ".zshrc").read_text()
+                self.assertEqual(line in text, shared)
+                self.assertIn("alias a=b\n", text)
+
+    def test_the_programs_installed_next_to_the_cli_go_with_it(self):
+        helpers = ("cua-vz", "cua-netgw", "cua-microvm-init", "cua-spacesd-linux-aarch64", "cua-spacesd-linux-x86_64")
+        with sandbox() as box:
+            installed_mac(box)
+            for name in helpers:
+                box.put(f".local/bin/{name}", "bin\n", 0o755)
+            box.put(".local/bin/cua-other", "mine\n", 0o755)
+            result = box.run("--dry-run")
+            for name in helpers:
+                self.assertIn(f"[dry-run] remove {box.home}/.local/bin/{name}\n", result.stdout)
+                self.assertTrue(box.exists(f".local/bin/{name}"))
+            result = box.run("--yes")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([p.name for p in (box.home / ".local/bin").iterdir()], ["cua-other"])
+
+    def test_the_programs_next_to_a_cua_that_stays_are_kept(self):
+        with sandbox() as box:
+            installed_mac(box)
+            box.cli(".local/bin/cua-spaces")
+            box.put(".local/bin/cua", "#!/bin/sh\necho 'cua 1.2.0'\n", 0o755)
+            box.put(".local/bin/cua-netgw", "bin\n", 0o755)
+            for args in (["--dry-run"], ["--yes"]):
+                result = box.run(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("cua-netgw", result.stdout)
+            self.assertFalse(box.exists(".local/bin/cua-spaces"))
+            self.assertTrue(box.exists(".local/bin/cua-netgw"))
+
+    def test_a_closed_terminal_leaves_no_temp_folder(self):
+        for shell in shells():
+            with self.subTest(shell=shell), sandbox() as box:
+                installed_mac(box)
+                pid = box.root / "pid"
+                # Hangs up the uninstaller while it looks at the mounts.
+                write_executable(
+                    box.bin / "mount",
+                    f'#!/bin/sh\nwhile [ ! -s "{pid}" ]; do sleep 0.1; done\nkill -HUP "$(cat "{pid}")"\n',
+                )
+                p = subprocess.Popen([shell, str(SCRIPT), "--yes"], env=box.env, cwd=str(box.root),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                (box.root / "pid.new").write_text(str(p.pid))
+                (box.root / "pid.new").rename(pid)
+                self.assertEqual(p.wait(60), 130)
+                self.assertEqual(list((box.root / "tmp").iterdir()), [])
 
     def test_no_modify_path_never_edits_the_profile(self):
         box = self.box()

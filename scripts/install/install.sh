@@ -218,7 +218,8 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+# HUP (the terminal closed) too: dash runs no EXIT trap for a signal without one.
+trap 'exit 130' HUP INT TERM
 
 # ---------------------------------------------------------------- telemetry
 
@@ -251,16 +252,52 @@ tel_bool() {
     esac
 }
 
-# The [telemetry] enabled value in $CUA_HOME/config.toml (on, off, or nothing).
+# The telemetry switch in $CUA_HOME/config.toml (on, off, or nothing): enabled
+# under [telemetry], telemetry.enabled, telemetry = { enabled = ... } or
+# telemetry = "off". As in config.rs, doubt means off: a file that cannot be
+# read, or a value that is neither on nor off.
 tel_config() {
     f="${CUA_HOME:-$HOME/.cua}/config.toml"
-    [ -r "$f" ] || return 0
-    v="$(awk '
-        /^[[:space:]]*\[/ { sect = $0; gsub(/[[:space:]\[\]]/, "", sect); next }
-        sect == "telemetry" && /^[[:space:]]*enabled[[:space:]]*=/ {
-            sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*(#.*)?$/, ""); gsub(/"/, ""); print; exit
-        }' "$f" 2>/dev/null)"
-    tel_bool "$v"
+    [ -e "$f" ] || return 0
+    [ -f "$f" ] && [ -r "$f" ] || {
+        echo off
+        return 0
+    }
+    awk '
+        function switch_of(v, q, end) {
+            q = substr(v, 1, 1)
+            if (q == "\"" || q == "\047") {
+                v = substr(v, 2)
+                end = index(v, q)
+                v = end ? tolower(substr(v, 1, end - 1)) : ""
+                gsub(/^[ \t]+|[ \t]+$/, "", v)
+                return (v ~ /^(1|true|yes|on|enable|enabled)$/) ? "on" : "off"
+            }
+            sub(/[ \t]*([#,}].*)?$/, "", v)
+            return (v == "true" || (v ~ /^[+-]?[0-9][0-9_]*$/ && v ~ /[1-9]/)) ? "on" : "off"
+        }
+        { sub(/\r$/, "") }
+        /^[ \t]*\[[^]]*\]+[ \t]*(#.*)?$/ {
+            sect = $0
+            sub(/^[ \t]*\[+/, "", sect)
+            sub(/\].*/, "", sect)
+            gsub(/[ \t"\047]/, "", sect)
+            next
+        }
+        /^[ \t]*#/ || !index($0, "=") { next }
+        {
+            key = substr($0, 1, index($0, "=") - 1)
+            value = substr($0, index($0, "=") + 1)
+            gsub(/[ \t"\047]/, "", key)
+            sub(/^[ \t]+/, "", value)
+            if (sect != "") key = sect "." key
+            if (key == "telemetry" && value ~ /^\{/) {
+                if (!match(value, /[{,][ \t]*["\047]?enabled["\047]?[ \t]*=[ \t]*/)) exit
+                value = substr(value, RSTART + RLENGTH)
+            } else if (key != "telemetry" && key != "telemetry.enabled") next
+            print switch_of(value)
+            exit
+        }' "$f" 2>/dev/null || echo off
 }
 
 tel_is_ci() {
@@ -1284,12 +1321,14 @@ profile_file() {
     esac
 }
 
+# The folder is text in double quotes: what would expand there is escaped
+# (uninstall.sh reads it back). fish expands no backquotes in quotes.
 path_line() { # dir profile
     case "$2" in
-    *.fish) printf 'fish_add_path "%s"\n' "$1" ;;
+    *.fish) printf 'fish_add_path "%s"\n' "$(printf '%s\n' "$1" | sed 's/[\\"$]/\\&/g')" ;;
     *)
         # shellcheck disable=SC2016 # $PATH is expanded by the profile, not here.
-        printf 'export PATH="%s:$PATH"\n' "$1"
+        printf 'export PATH="%s:$PATH"\n' "$(printf '%s\n' "$1" | sed 's/[\\"$`]/\\&/g')"
         ;;
     esac
 }
@@ -1318,16 +1357,17 @@ ensure_path() { # dir
             say "[dry-run] append PATH line to $profile"
             return
         fi
-        mkdir -p "$(dirname "$profile")"
-        printf '\n# Added by the cua installer\n%s\n' "$line" >>"$profile"
-        step "Added $1 to PATH in $profile (open a new Terminal window to use cua)"
-    else
-        # Said at the end, after what was installed.
-        path_hint="$1 is not on your PATH, the list of places your Terminal looks for programs.
+        if (mkdir -p "$(dirname "$profile")" && printf '\n# Added by the cua installer\n%s\n' "$line" >>"$profile") 2>/dev/null; then
+            step "Added $1 to PATH in $profile (open a new Terminal window to use cua)"
+            return
+        fi
+        warn "could not add $1 to PATH in $profile (check who owns that file)"
+    fi
+    # Said at the end, after what was installed.
+    path_hint="$1 is not on your PATH, the list of places your Terminal looks for programs.
 To use cua, run this one line, then open a new Terminal window:
   echo '$line' >> $profile
 (or rerun the installer with --modify-path)"
-    fi
 }
 
 # version_gt A B: succeeds when cua version A is strictly newer than B (semver:
@@ -1886,7 +1926,7 @@ host_pair() {
     fi
     # A CLI released before pairing exists would fail with a bare
     # "unexpected argument '--pair'"; say what to do instead.
-    setup_help="$("$cua_bin" host setup --help 2>&1 </dev/null)"
+    setup_help="$("$cua_bin" host setup --help 2>&1 </dev/null || true)"
     if ! printf '%s\n' "$setup_help" | grep -q -e '--pair'; then
         die "the installed cua CLI ($("$cua_bin" --version 2>/dev/null || echo unknown)) cannot add a machine with a code (no 'cua host setup --pair'); update the CLI (cua update, or install a newer release: --version) or sign in instead: cua auth login && cua host setup"
     fi

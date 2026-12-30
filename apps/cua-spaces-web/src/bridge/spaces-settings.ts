@@ -12,6 +12,7 @@
 
 import { useContext, useSyncExternalStore } from "react";
 
+import { accountWatch, onAccountLeft } from "../lib/account-storage";
 import { isUnsupported, type DataAdapter } from "./adapter";
 import { BridgeContext } from "./BridgeProvider";
 import type { DefaultSpace, SpacesSettings, SpacesSettingsInput } from "./ops/spaces-settings";
@@ -36,7 +37,9 @@ class SpacesDefaultStore {
   private stop: (() => void) | null = null;
   private generation = 0;
 
-  constructor(private readonly adapter: DataAdapter) {}
+  constructor(private readonly adapter: DataAdapter) {
+    onAccountLeft(() => this.accountLeft());
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -65,9 +68,18 @@ class SpacesDefaultStore {
     }
   }
 
+  /** The account whose setting this is left: the next one starts from its own. */
+  private accountLeft(): void {
+    this.generation++;
+    this.set({ ...EMPTY, unsupported: this.snap.unsupported });
+    if (this.stop) void this.read();
+  }
+
   /** Replaces the setting, then reads the resolution again. */
   async save(next: SpacesSettingsInput): Promise<void> {
+    const left = accountWatch();
     const saved = await this.adapter.call("spaces.setSettings", { defaultSpace: next.defaultSpace, fallback: [...next.fallback], fallbackOn: next.fallbackOn });
+    if (left()) return;
     this.set({ ...this.snap, settings: saved });
     await this.read();
   }

@@ -303,6 +303,86 @@ Remove-Item -Recurse -Force -LiteralPath `$dir
         (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $check 2>&1 | Out-String) | Should -Match 'all good'
     }
 
+    It 'reads what cua says on stderr without stopping the install' {
+        # Windows PowerShell 5.1 makes an error record of each redirected stderr
+        # line, which 'Stop' turns into a failed install. This script does the same anywhere.
+        $ErrorActionPreference = 'Stop'
+        $cua = Join-Path $env:CUA_TEST_ROOT 'stderr-cua.ps1'
+        Set-Content -LiteralPath $cua -Value @'
+Write-Error 'warning: an old config'
+if ("$args" -eq '--version') { 'cua 0.0.9 (test)' }
+if ("$args" -eq 'host setup --help') { '  --no-desktop' }
+if ("$args" -eq 'host status --json') { '{"configured": true}' }
+exit 0
+'@
+        $DryRun = [switch]$false; $NoProvideSpaces = [switch]$false; $Relay = ''; $Pair = 'K7QM-4XPB-2RHD'
+        { Invoke-HostPair $cua } | Should -Throw '*(cua 0.0.9) cannot add a machine with a code*'
+        $Pair = ''; $script:DidHost = $false
+        Invoke-HostSetup $cua @{ host = $false }
+        $script:DidHost | Should -BeTrue
+    }
+
+    It 'replaces a program that is running, and puts it back when that fails' {
+        $dir = Join-Path $env:CUA_TEST_ROOT 'in-use'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $target = Join-Path $dir 'cua.exe'; $source = Join-Path $env:CUA_TEST_ROOT 'in-use-new.exe'
+        Set-Content -LiteralPath $target -Value 'old' -NoNewline
+        Set-Content -LiteralPath $source -Value 'new' -NoNewline
+        # Like a running program on Windows: it may be renamed, not written to.
+        $held = [IO.File]::Open($target, 'Open', 'Read', 'Read, Delete')
+        try { Install-CuaFile $source $target } finally { $held.Dispose() }
+        Get-Content -Raw -LiteralPath $target | Should -Be 'new'
+
+        $realMoveItem = Get-Command Move-Item -CommandType Cmdlet
+        Mock Move-Item { & $realMoveItem @PesterBoundParameters }
+        Mock Move-Item { throw 'disk full' } -ParameterFilter { $Destination -eq $target -and $LiteralPath -like '*.new-*' }
+        Set-Content -LiteralPath $source -Value 'newer' -NoNewline
+        { Install-CuaFile $source $target } | Should -Throw '*disk full*'
+        Get-Content -Raw -LiteralPath $target | Should -Be 'new'
+        @(Get-ChildItem -LiteralPath $dir).Name | Should -Be @('cua.exe')
+    }
+
+    It 'clears away the old copy that an earlier update could not delete' {
+        $dir = Join-Path $env:CUA_TEST_ROOT 'left-over'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        foreach ($name in 'cua.exe', 'cua.exe.old-0123456789abcdef0123456789abcdef', 'cua.exe.old-mine') { Set-Content -LiteralPath (Join-Path $dir $name) -Value 'x' }
+        Install-CuaFile (Join-Path $dir 'cua.exe.old-mine') (Join-Path $dir 'cua.exe')
+        @(Get-ChildItem -LiteralPath $dir).Name | Sort-Object | Should -Be @('cua.exe', 'cua.exe.old-mine')
+    }
+
+    It 'restarts a daemon of another version, and only that' -Skip:($IsWindows) {
+        $dir = Join-Path $env:CUA_TEST_ROOT 'daemon'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $cua = Join-Path $dir 'cua'; $log = Join-Path $dir 'calls.log'
+        Set-Content -LiteralPath $cua -NoNewline -Value "#!/bin/sh`ncase `"`$*`" in --version) echo 'cua 1.2.3 (x)' ;; 'daemon status') echo 'cua daemon 0.1.0 (pid 42) socket=x' ;; *) echo `"`$*`" >>'$log' ;; esac"
+        chmod +x $cua
+        Get-RunningDaemonVersion $cua | Should -Be '0.1.0'
+        Restart-OldDaemon $cua ''
+        Restart-OldDaemon $cua '1.2.3'
+        $log | Should -Not -Exist
+        Restart-OldDaemon $cua '0.1.0' *>&1 | Out-String | Should -Match '0.1.0 -> 1.2.3'
+        Get-Content -LiteralPath $log | Should -Be @('daemon stop', 'daemon start')
+    }
+
+    It 'asks for the running daemon before it replaces cua.exe, and restarts it after' {
+        $CliOnly = [switch]$true; $Only = ''; $Version = ''; $DryRun = [switch]$false; $NoModifyPath = [switch]$true
+        $Prefix = Join-Path $env:CUA_TEST_ROOT 'daemon-order'
+        $target = Join-Path (Join-Path $Prefix 'bin') 'cua.exe'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Set-Content -LiteralPath $target -Value 'old' -NoNewline
+        $staging = Join-Path $env:CUA_TEST_ROOT 'daemon-order-tmp'
+        $zip = Join-Path (Split-Path -Parent ([uri]$env:CUA_TEST_MANIFEST_URL).LocalPath) 'cua-cli-1.2.3-windows-x64.zip'
+        Mock Find-Artifact { [pscustomobject]@{ version = '1.2.3' } }
+        Mock Get-Artifact { @{ Path = $zip; Signed = $false } }
+        Mock Test-CliAuthenticodeRequired { $false }
+        Mock Get-CuaVersion { '0.1.0' }
+        Mock Get-RunningDaemonVersion { if ((Get-Content -Raw -LiteralPath $target) -eq 'old') { '0.1.0' } else { 'asked too late' } }
+        Mock Restart-OldDaemon { }
+        Install-Cli $null 'https://example.com/m.json' 'windows-x64' $staging *>&1 | Out-Null
+        Get-Content -Raw -LiteralPath $target | Should -Match 'fake cua'
+        Should -Invoke Restart-OldDaemon -Times 1 -Exactly -ParameterFilter { $Cua -eq $target -and $OldVersion -eq '0.1.0' }
+    }
+
     It 'resolves relative artifact URLs against the manifest' {
         Resolve-ArtifactUrl 'a.zip' 'https://x/rel/release-artifacts.json' | Should -Be 'https://x/rel/a.zip'
         Resolve-ArtifactUrl 'https://y/b.zip' 'https://x/r.json' | Should -Be 'https://y/b.zip'
@@ -318,6 +398,15 @@ Describe 'install.ps1' {
         $out | Should -Match 'Next: run "cua auth login" to sign in, then "cua agents setup" to connect your AI agents\.'
         $out | Should -Match 'To add this computer to your account, run "cua host setup" after signing in\.'
         $out | Should -Match 'is not on your PATH'
+    }
+
+    It 'reads a relative -Prefix from the current folder' {
+        $here = Join-Path $env:CUA_TEST_ROOT 'relative'
+        New-Item -ItemType Directory -Force -Path $here | Out-Null
+        Push-Location -LiteralPath $here
+        try { $out = Invoke-Installer @{ CliOnly = $true; Yes = $true; NoOnboarding = $true; NoModifyPath = $true; Prefix = 'tools' } } finally { Pop-Location }
+        $out | Should -Match ([regex]::Escape("$(Join-Path (Join-Path $here 'tools') 'bin') is not on your PATH"))
+        Join-Path $here 'tools/bin/cua.exe' | Should -Exist
     }
 
     It 'prints one plain line per step by default, and the detail with -Verbose' {
@@ -636,6 +725,27 @@ Describe 'install telemetry' {
         With-Env @{ CI = 'true'; CUA_TELEMETRY = '1' } { Test-TelemetryEnabled $h } | Should -BeTrue
         Set-Content -LiteralPath (Join-Path $h 'config.toml') -Value "[other]`nenabled = `"on`"`n[telemetry]`nenabled = `"off`""
         With-Env @{} { Test-TelemetryEnabled $h } | Should -BeFalse
+    }
+
+    It 'follows every way to write the switch in config.toml; doubt means off' {
+        $h = Join-Path $env:CUA_TEST_ROOT 'tel-config'
+        New-Item -ItemType Directory -Force -Path $h | Out-Null
+        $file = Join-Path $h 'config.toml'
+        foreach ($text in "[telemetry] # usage data`nenabled = `"off`"", "[telemetry]`nenabled = 'off'", "[telemetry]`n`"enabled`" = false # no",
+            "telemetry.enabled = false`n[other]`nx = 1", 'telemetry = "off"', 'telemetry = false', 'telemetry = { enabled = false }',
+            'telemetry = { level = 1, enabled = "no" }', "[telemetry]`nenabled = 0", "[telemetry]`nenabled = `"never`"", "[telemetry]`nenabled = []",
+            "x = [`n  [`"a`"],`n]`ntelemetry.enabled = false") {
+            Set-Content -LiteralPath $file -Value $text
+            With-Env @{} { Test-TelemetryEnabled $h } | Should -BeFalse -Because $text
+        }
+        foreach ($text in "[telemetry]`nenabled = 1", "telemetry = 'on' # yes", 'telemetry = { enabled = true }', "[telemetry]`nlevel = 1",
+            "[other]`nenabled = false`ntelemetry = `"off`"", '# telemetry = false', '') {
+            Set-Content -LiteralPath $file -Value $text
+            With-Env @{} { Test-TelemetryEnabled $h } | Should -BeTrue -Because $text
+        }
+        Remove-Item -LiteralPath $file
+        New-Item -ItemType Directory -Path $file | Out-Null
+        With-Env @{} { Test-TelemetryEnabled $h } | Should -BeFalse -Because 'it cannot be read'
     }
 
     It 'names a failure with a fixed word, never the message' {

@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.90.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.89.0...cua-driver-rs-v0.90.0) (2026-12-30)
+
+
+### Features
+
+* **cua-driver:** discover native OS default and preferred apps across macOS, Linux, and Windows ([#11439](https://github.com/trycua/cua/issues/11439)) ([32cdc78](https://github.com/trycua/cua/commit/32cdc78caab5ed88235f542ae0ca5d62f1aa7bc0))
+
+
+### Bug Fixes
+
+* **cua-driver:** cache macOS screen-lock checks and panel-service lookups ([#11468](https://github.com/trycua/cua/issues/11468)) ([8fbb395](https://github.com/trycua/cua/commit/8fbb395b6f79558b0be9a5b131158d6cff31edb2))
+* **cua-driver:** check macOS Open/Save panels without reading every window ([#11411](https://github.com/trycua/cua/issues/11411)) ([258103d](https://github.com/trycua/cua/commit/258103dcbc221e487eccc77231b6dc0123449fdd))
+* **cua-driver:** deliver the first Windows click in a reopened WinUI menu ([#11432](https://github.com/trycua/cua/issues/11432)) ([e9af099](https://github.com/trycua/cua/commit/e9af099f1464dc72a8fdc2611243c156f56ebf80))
+* **cua-driver:** keep macOS input admission fast when the screen is unlocked ([#11446](https://github.com/trycua/cua/issues/11446)) ([1838873](https://github.com/trycua/cua/commit/1838873dd5f64e4a5085efb7cd026106e42858f0))
+
+
+### Performance Improvements
+
+* **cua-driver:** wake live checks on paints and verify native presses ([#11448](https://github.com/trycua/cua/issues/11448)) ([422ec01](https://github.com/trycua/cua/commit/422ec01b210a10c69ddd57843335c68b12af6abb))
+
 ## [0.89.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.88.2...cua-driver-rs-v0.89.0) (2026-12-30)
 
 

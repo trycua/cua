@@ -139,8 +139,8 @@ task's agent log directory (`harness-events.jsonl`, `harness-result.json`).
   `session.launch_window(html=...)` need bench-ui in the image.
 - `cb image create|shell|clone|delete`, `cb platform`, `cb prune --docker` and
   `cb agent build|push` are deprecated no-ops; use `--image <registry ref>`.
-- RL workers, the dataloader and trainers moved to
-  [cua-bench-rl](../cua-bench-rl) (`cua_bench.workers` still imports, with a warning).
+- RL workers, the dataloader and trainers were removed: `cua_bench.workers` and
+  `cua_bench.trainer` no longer import, and the `server` and `rl` extras are gone.
 - `RemoteDesktopSession` keeps 0.2.7 semantics for code written against it (for example
   Agents' Last Exam): `run_command` reports `return_code` 0 unless
   `strict_exit_codes=True`, there is no shell timeout unless `timeout=` is set, `api_url`

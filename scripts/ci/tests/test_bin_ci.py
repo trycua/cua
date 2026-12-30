@@ -131,7 +131,7 @@ class Routing(unittest.TestCase):
 
     def test_python_checks_mirror_ci_scope(self):
         # PR 6318: a uv.lock change made black fail a file the PR never touched.
-        for files, want in ((["tests/e2e/cua-sdk/python/conftest.py"], 1), (["uv.lock"], 1), (["libs/cua-s1/x.py"], 0)):
+        for files, want in ((["tests/e2e/cua-sdk/python/conftest.py"], 1), (["uv.lock"], 1), (["libs/cua-bench/x.py"], 0)):
             checks = ci.python_checks(ci.Changes("HEAD", "HEAD", files))
             self.assertEqual(len(checks), want, files)
         self.assertIn("black --check libs/python tests", ci.python_checks(ci.Changes("HEAD", "HEAD", ["uv.lock"]))[0].cmd)

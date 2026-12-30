@@ -638,7 +638,7 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.66.0" },
     { name = "xmltodict", marker = "extra == 'osworld'", specifier = ">=0.13" },
 ]
-provides-extras = ["all", "packaging", "browser", "agents", "otel", "spice", "server", "windows", "osworld", "dev", "rl"]
+provides-extras = ["all", "packaging", "browser", "agents", "otel", "spice", "windows", "osworld", "dev"]
 
 [package.metadata.requires-dev]
 dev = [

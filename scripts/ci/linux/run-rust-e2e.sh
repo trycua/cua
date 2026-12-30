@@ -34,9 +34,10 @@ done
 case "$SUITE" in
   shared|native|capture|all|verify) ;;
   s1-perception)
-    # Model-backed perception decision row. It is not part of `all`: it needs
-    # the pinned Cua-S1-4B weights, which only
-    # .github/workflows/ci-cua-s1-weights.yml provisions.
+    # Model-backed perception decision row. It is not part of `all`, and no
+    # workflow runs it: the decision model's source and its weights workflow
+    # were removed. The lane stays while the driver keeps the ignored row,
+    # which test_cua_driver_e2e_inventory.py requires a runner to route.
     if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
       echo "the s1-perception lane runs on X11 only" >&2
       exit 2

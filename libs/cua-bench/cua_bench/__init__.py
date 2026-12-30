@@ -21,14 +21,11 @@ from .types import (
 )
 
 from .compat import install_computer_alias as _install_computer_alias
-from .compat import install_moved_modules as _install_moved_modules
 
 # `import computer` (the retired cua-computer) resolves to cua-bench's
 # compatibility surface when that package is not installed; 0.2.x pulled it
 # in and harnesses import it directly. CUA_BENCH_COMPUTER_ALIAS=0 turns it off.
 _install_computer_alias()
-# cua_bench.workers / cua_bench.trainer moved to the cua-bench-rl package.
-_install_moved_modules()
 
 # MobileSession placeholder (not yet implemented)
 MobileSession = DesktopSession

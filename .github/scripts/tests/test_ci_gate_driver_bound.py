@@ -79,7 +79,7 @@ def test_the_allowlist_is_the_sync_scripts_file_list():
     # The helper reads the list from the sync script itself, so the two cannot drift.
     assert gate.ALLOWED == frozenset(sync.FILES)
     assert gate.REQUIRED == sync.PYPROJECT in gate.ALLOWED
-    assert len(sync.FILES) == len(set(sync.FILES)) == 7
+    assert len(sync.FILES) == len(set(sync.FILES)) == 6
     assert gate.BRANCH in (ROOT / '.github/workflows/release-please.yml').read_text()
 
 

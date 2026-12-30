@@ -64,7 +64,7 @@ OUR_PROJECTS = (
     "cua", "cua-cli", "cua-driver", "cua-sdk", "cua-agent", "cua-core", "cua-computer",
     "cua-computer-server", "cua-mcp-server", "cua-auto", "cua-fleet",
     "cua-sandbox", "cua-sandbox-apps", "cua-som", "cua-bench", "cua-bench-ui",
-    "cua-bench-rl", "cua-bench-s1", "cua-e2b", "cua-s1",
+    "cua-e2b",
 )
 
 Fetch = Callable[[str], "dict | None"]

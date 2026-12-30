@@ -94,10 +94,10 @@ async function main() {
   // A commit in a sibling directory that shares a name prefix must not leak.
   const split = new CommitSplit({ packagePaths: Object.keys(config.packages) });
   const leaked = split.split([
-    { sha: 'c'.repeat(40), message: 'fix: x', files: ['libs/cua-bench-rl/a.py'] },
+    { sha: 'c'.repeat(40), message: 'fix: x', files: ['libs/cua-bench-sibling/a.py'] },
     { sha: 'd'.repeat(40), message: 'fix: y', files: ['libs/python/cua-sandbox/z.py'] },
   ]);
-  assert.equal(leaked['libs/cua-bench'], undefined, 'libs/cua-bench-rl must not bump cua-bench');
+  assert.equal(leaked['libs/cua-bench'], undefined, 'libs/cua-bench-sibling must not bump cua-bench');
 
   for (const packagePath of Object.keys(PACKAGES)) {
     assert.ok(config.packages[packagePath], `${packagePath} is enrolled`);

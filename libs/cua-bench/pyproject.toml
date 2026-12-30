@@ -81,10 +81,6 @@ spice = [
     "PySpice>=1.5",
 ]
 
-# Deprecated and empty: the env worker server moved to the cua-bench-rl
-# package in 0.3 (pip install cua-bench-rl).
-server = []
-
 # Windows-specific
 windows = [
     "pypiwin32>=223",
@@ -135,10 +131,6 @@ dev = [
     "httpx>=0.27.0",
     "ruff>=0.1.0",
 ]
-
-# Deprecated and empty: RL workers, the dataloader and trainers moved to the
-# cua-bench-rl package in 0.3 (pip install "cua-bench-rl[torch]").
-rl = []
 
 [project.urls]
 Homepage = "https://github.com/trycua/cua"

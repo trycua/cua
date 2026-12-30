@@ -51,9 +51,10 @@ const STALE_TEMP: Duration = Duration::from_secs(60 * 60);
 /// How every complete PNG ends.
 const PNG_END: &[u8] = b"IEND\xae\x42\x60\x82";
 
-/// A stable app identity.
+/// A stable app identity: the SHA-256 of its parts. The cache keeps thousands
+/// of keys, and a guest names its apps, so a key never holds the name itself.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct IconKey(String);
+pub struct IconKey([u8; 32]);
 
 impl IconKey {
     /// `scope` is where the app lives (`guest-linux:<image digest>`,
@@ -69,22 +70,13 @@ impl IconKey {
                 .replace('\u{1e}', "\u{1e}e")
                 .replace('\u{1f}', "\u{1e}f")
         };
-        IconKey(format!(
-            "{}\u{1f}{}\u{1f}{}",
-            norm(scope),
-            norm(app),
-            norm(version)
-        ))
+        let text = format!("{}\u{1f}{}\u{1f}{}", norm(scope), norm(app), norm(version));
+        IconKey(Sha256::digest(text.as_bytes()).into())
     }
 
-    /// The readable key.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// The file name stem on disk (hex of the key's SHA-256, 32 chars).
+    /// The file name stem on disk (the start of the key in hex, 32 chars).
     pub fn stem(&self) -> String {
-        hex::encode(&Sha256::digest(self.0.as_bytes())[..16])
+        hex::encode(&self.0[..16])
     }
 }
 
@@ -744,8 +736,9 @@ fn touch(path: &Path) {
 #[cfg(test)]
 mod tests;
 
-/// Most memory the previews of a [`Thumbnails`] take. The guest picks a
-/// preview's bytes, so their number alone bounds nothing.
+/// Most memory the previews of a [`Thumbnails`] take, with their keys. The
+/// guest picks a preview's bytes and its window's id, so their number alone
+/// bounds nothing.
 const MAX_PREVIEW_BYTES: usize = 32 * 1024 * 1024;
 
 /// Live window previews (the teleport picker's tiles, window-drag
@@ -797,13 +790,14 @@ impl Thumbnails {
         let value = png.map(Arc::new);
         let mut entries = self.entries.lock().expect("thumbnails");
         entries.retain(|k, (at, _)| k != key && at.elapsed() < self.ttl);
-        let size = |v: &Option<Arc<Vec<u8>>>| v.as_ref().map_or(0, |b| b.len());
-        let new = size(&value);
+        let size =
+            |key: &str, v: &Option<Arc<Vec<u8>>>| key.len() + v.as_ref().map_or(0, |b| b.len());
+        let new = size(key, &value);
         if new > MAX_PREVIEW_BYTES {
             return value;
         }
         while entries.len() >= self.capacity
-            || entries.values().map(|(_, v)| size(v)).sum::<usize>() + new > MAX_PREVIEW_BYTES
+            || entries.iter().map(|(k, (_, v))| size(k, v)).sum::<usize>() + new > MAX_PREVIEW_BYTES
         {
             let Some(oldest) = entries
                 .iter()

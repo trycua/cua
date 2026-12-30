@@ -252,6 +252,30 @@ fn previews_stay_within_a_memory_budget() {
     assert_eq!(held(&t), before);
 }
 
+#[test]
+fn preview_keys_count_towards_the_memory_budget() {
+    let t = Thumbnails::new(Duration::from_secs(60), 128);
+    // A guest picks its window ids; these windows even gave no picture.
+    for i in 0..64 {
+        t.put(&format!("{i}{}", "w".repeat(1024 * 1024)), None);
+    }
+    let kept: usize = t.entries.lock().unwrap().keys().map(String::len).sum();
+    assert!(kept <= MAX_PREVIEW_BYTES, "{kept} bytes of keys");
+    assert!(kept > 0);
+}
+
+#[test]
+fn a_key_does_not_hold_the_name_a_guest_gave_its_app() {
+    // No heap memory behind a key, so the entry limits bound memory.
+    assert!(!std::mem::needs_drop::<IconKey>());
+    let long = "\u{e9}".repeat(1024 * 1024);
+    assert_ne!(key(&long), key(&format!("{long}x")));
+    let cache = IconCache::new(None, Config::default());
+    cache.put(&key(&long), None);
+    assert_eq!(cache.lookup(&key(&long)), Lookup::Negative);
+    assert_eq!(cache.lookup(&key("other")), Lookup::Miss);
+}
+
 /// What a window showed does not stay in memory once it is stale.
 #[test]
 fn an_expired_preview_is_dropped_by_the_next_lookup() {
@@ -462,8 +486,12 @@ fn keys_with_a_separator_in_a_part_do_not_collide() {
             assert_ne!(a.stem(), b.stem(), "{a:?} {b:?}");
         }
     }
-    // Every other key is what it was: caches on disk stay valid.
-    assert_eq!(IconKey::new("s", "a", "1").as_str(), "s\u{1f}a\u{1f}1");
+    // Every other key is what it was (the SHA-256 of "s\u{1f}a\u{1f}1"):
+    // caches on disk stay valid.
+    assert_eq!(
+        IconKey::new("s", "a", "1").stem(),
+        "173de16614182a95a762424018f5be3f"
+    );
 }
 
 /// A fetch that lands between another caller's lookup and its claim of the

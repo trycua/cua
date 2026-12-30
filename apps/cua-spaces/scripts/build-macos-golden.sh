@@ -94,7 +94,8 @@ if [ -n "$PUSH_IMAGE" ]; then
   # silently lacks the push scope, so check the returned scope, not just the 200.
   _img="${PUSH_IMAGE%%:*}"
   _scope="repository:$PUSH_ORG/$_img:pull,push"
-  _resp="$(curl -sS -u "$GITHUB_USERNAME:$GITHUB_TOKEN" \
+  # Like lume_curl: the token stays out of the process arguments.
+  _resp="$(curl -sS -K <(printf 'user = "%s:%s"\n' "$GITHUB_USERNAME" "$GITHUB_TOKEN") \
     "https://ghcr.io/token?scope=$_scope&service=ghcr.io" 2>/dev/null || true)"
   if ! printf '%s' "$_resp" | grep -q '"token"'; then
     echo "FATAL: ghcr.io refused the credentials for $PUSH_ORG/$_img." >&2

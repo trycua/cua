@@ -71,8 +71,11 @@ def _existing_names(catalog_path: Path) -> set[str]:
     return names
 
 
-def _make_ingress_tool(catalog_path: Path):
-    """Create the submit_apps MCP tool that ingests entries into the catalog."""
+def _make_ingress_tool(catalog_path: Path, added: list[dict] | None = None):
+    """Create the submit_apps MCP tool that ingests entries into the catalog.
+
+    The entries that were new are also appended to ``added``.
+    """
     from claude_agent_sdk import tool
 
     @tool(
@@ -129,6 +132,8 @@ def _make_ingress_tool(catalog_path: Path):
 
             if new_entries:
                 write_jsonl(new_entries, catalog_path)
+                if added is not None:
+                    added.extend(new_entries)
 
         total = _count_catalog(catalog_path)
         msg = (
@@ -197,10 +202,15 @@ async def discover_software_for_group(
 
     If the agent submits fewer than min_new_entries new items, it is re-prompted
     up to 2 extra times to search from a different sub-angle.
+
+    Returns how many entries this agent added. Raises its last error when no
+    session worked and nothing was added.
     """
     from claude_agent_sdk import create_sdk_mcp_server, query
 
-    submit_tool = _make_ingress_tool(catalog_path)
+    # Not the growth of the catalog: other agents add to it at the same time.
+    added: list[dict] = []
+    submit_tool = _make_ingress_tool(catalog_path, added)
     ingress_server = create_sdk_mcp_server(
         name="ingress",
         version="1.0.0",
@@ -227,12 +237,12 @@ async def discover_software_for_group(
         f"Call submit_apps with whatever you find. Every new entry helps."
     )
 
-    count_before = _count_catalog(catalog_path)
-    total_added = 0
     session_id: str | None = None
+    completed = 0
+    error: Exception | None = None
 
     for attempt in range(3):
-        attempt_before = _count_catalog(catalog_path)
+        attempt_before = len(added)
         try:
             options = web_agent_options(
                 server_name="ingress",
@@ -251,34 +261,36 @@ async def discover_software_for_group(
                 # Capture session_id for potential resume
                 if hasattr(msg, "session_id") and msg.session_id:
                     session_id = msg.session_id
+            completed += 1
 
         except Exception as e:
+            error = e
             logger.error(
                 "Discovery agent failed for %s (attempt %d): %s", occupation_group, attempt, e
             )
 
-        added_this_attempt = _count_catalog(catalog_path) - attempt_before
-        total_added += added_this_attempt
         logger.info(
             "%s attempt %d: +%d new entries (total this call: %d)",
             occupation_group,
             attempt,
-            added_this_attempt,
-            total_added,
+            len(added) - attempt_before,
+            len(added),
         )
 
-        if total_added >= min_new_entries:
+        if len(added) >= min_new_entries:
             break
         if attempt < 2:
             logger.info(
                 "%s: only %d new entries (< %d), resuming session %s...",
                 occupation_group,
-                total_added,
+                len(added),
                 min_new_entries,
                 session_id,
             )
 
-    return total_added
+    if error is not None and not completed and not added:
+        raise error
+    return len(added)
 
 
 async def run_discovery(

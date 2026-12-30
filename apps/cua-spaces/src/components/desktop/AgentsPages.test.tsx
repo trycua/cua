@@ -465,6 +465,16 @@ describe("notifications", () => {
     }
   });
 
+  it("posts the other entries when one cannot be posted", async () => {
+    window.localStorage.setItem(NOTIFICATIONS_SEEN_KEY, String(NOW - 60_000));
+    const post = vi.fn(async () => {});
+    post.mockRejectedValueOnce(new Error("not posted"));
+    const bridge = bridgeOver(async () => [row("n1", NOW - 2), row("n2", NOW - 1), row("n3", NOW)]);
+    const { unmount } = renderHook(() => useAgentNotifications(bridge, post, 60_000));
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(3));
+    unmount();
+  });
+
   it("keeps the newer feed when an older poll answers last", async () => {
     vi.useFakeTimers();
     try {

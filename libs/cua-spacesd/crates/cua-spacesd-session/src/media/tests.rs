@@ -1695,6 +1695,43 @@ async fn a_resize_that_cannot_start_keeps_the_running_capture() {
     assert_eq!(fixture.capture.sinks.lock().unwrap().len(), 2);
 }
 
+/// The window goes away while its stream is resized, which is also why the
+/// new capture cannot start. Only the running one reports it, and only once.
+#[tokio::test]
+async fn a_window_that_closes_while_a_resize_fails_ends_its_session() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(window())).await;
+    let viewer = opened.session.attach().unwrap();
+    drain(&viewer);
+    let capture = fixture.capture.clone();
+    *fixture.capture.on_start.lock().unwrap() =
+        Some(Box::new(move || capture.event(CaptureEvent::Closed)));
+    fixture.capture.refuses.store(true, Ordering::SeqCst);
+    assert!(opened.session.set_preferences(0, 720, 0).is_err());
+    assert!(
+        matches!(drain(&viewer).last(), Some(Outbound::Close(4410))),
+        "the viewer kept a frozen picture"
+    );
+    assert_eq!(fixture.runtime.session_count(), 0);
+}
+
+/// Later frames of the running capture build on the ones it sends while the
+/// new one fails to start.
+#[tokio::test]
+async fn a_resize_that_cannot_start_loses_no_frame() {
+    let fixture = fixture();
+    let opened = open(&fixture, params(window())).await;
+    let viewer = opened.session.attach().unwrap();
+    assert_eq!(videos(&drain(&viewer)).len(), 1);
+    let capture = fixture.capture.clone();
+    *fixture.capture.on_start.lock().unwrap() =
+        Some(Box::new(move || capture.emit(false, 640, 480, 1)));
+    fixture.capture.refuses.store(true, Ordering::SeqCst);
+    assert!(opened.session.set_preferences(0, 720, 0).is_err());
+    fixture.capture.emit(false, 640, 480, 1);
+    assert_eq!(videos(&drain(&viewer)).len(), 2, "a frame was lost");
+}
+
 #[tokio::test]
 async fn resizes_at_the_same_time_leave_the_newest_capture_running() {
     let fixture = fixture();

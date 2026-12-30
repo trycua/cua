@@ -1504,6 +1504,12 @@ resources:
             ),
             0,
         );
+        assert!(!decoded(
+            &session.os,
+            Operation::TypeText,
+            json!({"pid": PID, "text": "hello", "locked_input": true}),
+        )
+        .admits_locked_window_input());
         for (op, args) in [
             (
                 Operation::TypeText,
@@ -1516,10 +1522,6 @@ resources:
             (
                 Operation::TypeText,
                 json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true, "delivery_mode": "foreground"}),
-            ),
-            (
-                Operation::TypeText,
-                json!({"pid": PID, "text": "hello", "locked_input": true}),
             ),
             (
                 Operation::TypeText,

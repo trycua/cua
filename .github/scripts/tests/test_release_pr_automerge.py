@@ -238,6 +238,16 @@ class StaleReleaseBranch(unittest.TestCase):
     def test_release_tooling_change_counts(self):
         self.assertEqual(rp.stale_files([".github/scripts/release_attribution.py"], ["libs/lume"], []), [".github/scripts/release_attribution.py"])
 
+    def test_unrelated_github_scripts_do_not_count(self):
+        self.assertEqual(
+            rp.stale_files(
+                [".github/scripts/ci_weekly_report.py", ".github/scripts/tests/test_ci_weekly_report.py"],
+                ["libs/cua-bench"],
+                [],
+            ),
+            [],
+        )
+
     def test_renames_and_missing_diffs_cannot_pass_for_other_components(self):
         moved = {"filename": "notes.md", "previous_filename": "libs/lume/a.swift"}
         for entries in ([], [moved]):

@@ -21,7 +21,10 @@ use crate::host::{HostEffects, default_host};
 use crate::layout::firefox::{
     APP_IDS as FIREFOX_APP_IDS, BUNDLE_PREFIX, PROFILE_DIRS, PROFILE_FILES, TABS_JSON,
 };
-use crate::providers::util::{add_dir_recursive, add_file_best_effort, dir_len, file_len};
+use crate::providers::util::{
+    add_database_best_effort, add_dir_recursive, add_file_best_effort, count_sqlite_rows, dir_len,
+    file_len,
+};
 use crate::{
     AppRef, ExportProvider, ManifestItem, Platform, Result, TeleportError, TransferManifest,
     TransferScope,
@@ -256,7 +259,7 @@ impl ExportProvider for FirefoxProvider {
                 }
                 let disk = profile.join(name);
                 if disk.is_file() {
-                    add_file_best_effort(&mut writer, &disk, &rel)?;
+                    add_database_best_effort(&mut writer, &disk, &rel)?;
                 }
             }
             for (name, _sensitive) in PROFILE_DIRS {
@@ -568,17 +571,15 @@ fn tabs_from_sessionstore(value: &serde_json::Value) -> Vec<String> {
         return live;
     }
     // Only the single most-recently-closed window, to avoid resurrecting a long
-    // history of closed windows.
-    let mut closed = Vec::new();
-    if let Some(last) = value
+    // history of closed windows. Firefox keeps the newest first.
+    let Some(newest) = value
         .get("_closedWindows")
         .and_then(|w| w.as_array())
-        .and_then(|a| a.last())
-    {
-        let single = serde_json::json!({ "windows": [last] });
-        closed = tabs_from_sessionstore(&single);
-    }
-    closed
+        .and_then(|a| a.first())
+    else {
+        return Vec::new();
+    };
+    tabs_from_sessionstore(&serde_json::json!({ "windows": [newest] }))
 }
 
 /// Decode a mozLz4 blob (`mozLz40\0` + LE u32 decompressed size + one raw LZ4
@@ -664,24 +665,6 @@ fn count_logins(path: &Path) -> Option<(u64, &'static str)> {
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let n = value.get("logins")?.as_array()?.len() as u64;
     Some((n, "logins"))
-}
-
-/// Count rows of a table in a SQLite DB opened read-only. `None` on any failure
-/// (locked, absent, unexpected schema).
-fn count_sqlite_rows(path: &Path, table: &str) -> Option<u64> {
-    use rusqlite::OpenFlags;
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    // Table name can't be bound; it comes from our own constant list, never input.
-    let count: i64 = conn
-        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .ok()?;
-    Some(count.max(0) as u64)
 }
 
 #[cfg(test)]
@@ -773,6 +756,80 @@ mod tests {
             .unwrap();
         assert!(logins.sensitive);
         assert_eq!(logins.count, Some(2));
+    }
+
+    /// A running Firefox holds its databases locked. The preview still counts
+    /// them, without waiting for the lock.
+    #[test]
+    fn a_locked_database_is_counted_without_waiting() {
+        let dir = fake_profile();
+        let provider = provider_for(dir.path());
+        let db = dir
+            .path()
+            .join("Profiles/abc.default-release/places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        let firefox = rusqlite::Connection::open(&db).unwrap();
+        firefox
+            .execute_batch(
+                "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+                 INSERT INTO moz_places (url) VALUES ('https://a'), ('https://b');
+                 BEGIN EXCLUSIVE;",
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        let manifest = provider
+            .manifest(&app(Platform::MacOS), None, TransferScope::FullProfile)
+            .unwrap();
+        let places = manifest
+            .items
+            .iter()
+            .find(|i| i.rel_path == "firefox/places.sqlite")
+            .unwrap();
+        assert_eq!(places.count, Some(2));
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// Firefox keeps its latest commits in the write-ahead log while it runs.
+    #[test]
+    fn rows_only_in_the_log_of_a_running_firefox_are_exported() {
+        let dir = fake_profile();
+        let provider = provider_for(dir.path());
+        let db = dir
+            .path()
+            .join("Profiles/abc.default-release/places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        let firefox = rusqlite::Connection::open(&db).unwrap();
+        firefox
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+                 INSERT INTO moz_places (url) VALUES ('https://a');
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 INSERT INTO moz_places (url) VALUES ('https://b'), ('https://c');",
+            )
+            .unwrap();
+        let include: HashSet<String> = ["firefox/places.sqlite".to_string()].into();
+        let mut bundle = Vec::new();
+        provider
+            .capture_selected(
+                &app(Platform::MacOS),
+                TransferScope::FullProfile,
+                Some(&include),
+                &mut bundle,
+            )
+            .unwrap();
+        let entries = BundleReader::open(Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let out = dir.path().join("exported.sqlite");
+        std::fs::write(&out, &entries[0].bytes).unwrap();
+        let n: i64 = rusqlite::Connection::open(&out)
+            .unwrap()
+            .query_row("SELECT count(*) FROM moz_places", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3);
     }
 
     /// Nothing credential-shaped moves by default, and every withheld item
@@ -966,6 +1023,26 @@ mod tests {
                 "https://github.com/trycua/cua".to_string()
             ]
         );
+    }
+
+    /// Firefox inserts a closed window before the ones closed earlier.
+    #[test]
+    fn with_no_window_open_the_last_closed_one_is_restored() {
+        let window = |url: &str, closed_at: u64| {
+            serde_json::json!({
+                "closedAt": closed_at,
+                "tabs": [{"index": 1, "entries": [{"url": url}]}]
+            })
+        };
+        let value = serde_json::json!({
+            "windows": [],
+            "_closedWindows": [
+                window("https://newest.example/", 3000),
+                window("https://older.example/", 2000),
+                window("https://oldest.example/", 1000)
+            ]
+        });
+        assert_eq!(tabs_from_sessionstore(&value), ["https://newest.example/"]);
     }
 
     #[test]

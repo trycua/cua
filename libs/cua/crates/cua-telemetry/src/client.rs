@@ -7,7 +7,7 @@
 use rand::Rng;
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -353,8 +353,10 @@ impl Telemetry {
                 let _files = lock(&self.inner.files);
                 fsutil::remove(&dir.join(SPOOL_FILE))?;
                 // Off also stops linking; the next sign-in offers it again.
-                fsutil::remove(&dir.join(link::ACCOUNT_FILE))?;
-                fsutil::remove(&dir.join(link::LINKED_FILE))?;
+                // An install id that was linked is part of the account's
+                // person, so it goes too: events after opting back in are
+                // not that person's.
+                self.unlink(&dir)?;
                 fsutil::remove(&dir.join(link::CHECKED_FILE))?;
             }
         }
@@ -430,7 +432,9 @@ impl Telemetry {
     /// The server offered `account_id` for the signed-in account (the
     /// `analytics_id` of `GET /v1/me`), or none: not signed in, or linking
     /// is off on the server. None (or anything that is not an account id)
-    /// unlinks. Nothing is written while usage data is off.
+    /// unlinks, and when something was linked starts over with a new install
+    /// id: the old one is part of the account's person. Nothing is written
+    /// while usage data is off.
     pub fn offer_account(&self, account_id: Option<&str>) -> LinkState {
         let Some(dir) = self.state_dir() else {
             return LinkState::NotOffered;
@@ -439,8 +443,8 @@ impl Telemetry {
             .map(str::trim)
             .filter(|id| link::valid_account_id(id));
         let Some(id) = id else {
-            let _ = fsutil::remove(&dir.join(link::ACCOUNT_FILE));
-            let _ = fsutil::remove(&dir.join(link::LINKED_FILE));
+            // The time of the last check stays: the server just answered.
+            let _ = self.unlink(&dir);
             return self.link_state();
         };
         if !self.is_enabled() {
@@ -465,14 +469,21 @@ impl Telemetry {
         let Some(dir) = self.state_dir() else {
             return Ok(());
         };
+        self.unlink(&dir)?;
+        fsutil::remove(&dir.join(link::CHECKED_FILE))?;
+        Ok(())
+    }
+
+    /// Removes the account, and the install id when it was linked to it.
+    fn unlink(&self, dir: &Path) -> std::io::Result<()> {
         let was_linked = dir.join(link::LINKED_FILE).exists();
         fsutil::remove(&dir.join(link::ACCOUNT_FILE))?;
-        fsutil::remove(&dir.join(link::LINKED_FILE))?;
-        fsutil::remove(&dir.join(link::CHECKED_FILE))?;
         if was_linked {
+            // The mark goes last: a failed reset is tried again.
             *lock(&self.inner.identity) = None;
-            identity::reset(&dir)?;
+            identity::reset(dir)?;
         }
+        fsutil::remove(&dir.join(link::LINKED_FILE))?;
         Ok(())
     }
 

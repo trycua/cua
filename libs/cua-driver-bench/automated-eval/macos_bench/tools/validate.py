@@ -442,6 +442,13 @@ def run_task(task: str, rnd: int, out: Path) -> dict[str, Any]:
     return r
 
 
+def ok(result: dict[str, Any]) -> bool:
+    """Every check of the task that ran held (a task without an oracle has only the first two)."""
+    return all(
+        result[k] for k in ("noop_ok", "reset_clean", "oracle_ok", "wrong_ok") if k in result
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", nargs="*", default=sorted(ORACLES))
@@ -457,7 +464,10 @@ def main() -> int:
         data["tasks"][task] = run_task(task, a.round, out)
         print(json.dumps(data["tasks"][task], indent=1), flush=True)
         res_path.write_text(json.dumps(data, indent=2, sort_keys=True))
-    return 0
+    bad = [task for task in a.tasks if not ok(data["tasks"][task])]
+    if bad:
+        print(f"NOT VALID: {' '.join(bad)}", file=sys.stderr)
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

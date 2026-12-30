@@ -228,9 +228,12 @@ def discover_batch_fetch(
     out = Path(output) if output else DEFAULT_DATA_DIR / "enriched_software.jsonl"
 
     click.echo(f"Fetching results for job {job_arn} → {out}")
-    count = fetch_results(
-        job_arn, out, region=region, poll=not no_poll, poll_interval=poll_interval
-    )
+    try:
+        count = fetch_results(
+            job_arn, out, region=region, poll=not no_poll, poll_interval=poll_interval
+        )
+    except RuntimeError as error:
+        raise click.ClickException(str(error)) from error
     click.echo(f"Done: {count} entries written to {out}")
 
 

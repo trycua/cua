@@ -205,8 +205,15 @@ variable unset on a Mac someone is using.
 
 ## Update
 
-Run the installer again. It installs the newest release of your channel and
-keeps your settings:
+```bash test="cli-shape" id="cua-driver-check-update"
+cua-driver check-update
+cua-driver update --apply
+```
+
+`check-update` only checks (`--json` for scripts, `--no-cache` to skip the
+1-hour cache). `update --apply` runs the canonical installer for the newest
+release of your channel and keeps your settings. 0.88.0 has neither command:
+run the installer yourself to leave it.
 
 <Tabs items={['macOS and Linux', 'Windows']}>
   <Tab value="macOS and Linux">
@@ -228,13 +235,13 @@ irm https://cua.ai/driver/install.ps1 | iex
 On macOS the installer reloads the active LaunchAgent above with its saved
 arguments and environment. An unloaded job stays unloaded. For other setups,
 restart the daemon with your usual start command, keeping any mode flags and
-environment settings. `cua-driver --version` prints the installed version, and
-[GitHub Releases](https://github.com/trycua/cua/releases) lists the newest one.
+environment settings.
 
 If pacman owns the executable, update with `sudo pacman -Syu`. The Cua Driver
 inside Cua Spaces for Mac updates with the app: use **Cua Spaces > Check for
 Updates…**. The Cua Driver inside the `cua-driver` Python package updates with
-`python -m pip install --upgrade cua-driver`. If you also use the standalone
+`python -m pip install --upgrade cua-driver`. In all three, Driver's own update
+and channel commands refuse and say this. If you also use the standalone
 installer, the copy that comes first on your `PATH` is the one that runs.
 
 ### Before updating to 0.88
@@ -243,18 +250,13 @@ The command line is smaller, and its options are stricter. Restart the daemon
 after updating: clients and daemons from before 0.79 no longer connect to newer
 ones.
 
-1. **Options follow the command.** Write `cua-driver mcp --socket <path>`, not
-   `cua-driver --socket <path> mcp`. Check hand-written MCP configurations.
-2. **`connect`, `mcp-config` and `skills` were removed.** Use
-   [`cua connect setup --cua-driver`](/cua-driver/guides/connect-your-agent).
-   The installer no longer connects agents.
-3. **`update`, `check-update` and `channel` were removed**, with the
-   `check_for_update` tool. Run the installer again, with `--channel` to change
-   channels.
-4. **`manifest`, `test`, `diagnose`, `doctor --fix` and `telemetry inspect`
-   were removed.** `doctor` runs the checks, and
-   `dump-docs` prints the command line and tools as JSON.
-5. **Cua Driver serves MCP over stdio only.** `CUA_DRIVER_RS_MCP_HTTP_PORT`,
+1. **Skip 0.88.0 if you use `connect`, `mcp-config`, `skills`, `update`,
+   `check-update`, `channel`, `manifest`, `test`, `diagnose`, `doctor --fix`,
+   `telemetry inspect` or the `check_for_update` tool.** They are missing from
+   that release only; 0.88.1 has them again. 0.88.0 also refuses options before
+   the command (`cua-driver --socket <path> mcp`) and MCP options without one
+   (`cua-driver --legacy-mcp`).
+2. **Cua Driver serves MCP over stdio only.** `CUA_DRIVER_RS_MCP_HTTP_PORT`,
    `CUA_DRIVER_RS_MCP_HTTP_TOKEN`, `CUA_DRIVER_MCP_ENVELOPES` and
    `CUA_DRIVER_ENVELOPE_HTTP_PORT` do nothing.
 
@@ -349,9 +351,10 @@ the SDK and the daemon together: a mismatched pair refuses to connect.
    whose element is gone now fails with `stale_element_token` instead of being
    matched to a similar row. Tool names must be exact (`press_key`, not
    `press`).
-3. **`cua-driver test` and `cua-driver diagnose` run `doctor`.** 0.88 removes
-   both names. On macOS, `cua-driver permissions status` reports the
-   Accessibility and Screen Recording grants.
+3. **`cua-driver test` and `cua-driver diagnose` run `doctor`.** They no longer
+   type into TextEdit or print signing and permission-database details. On
+   macOS, `cua-driver permissions status` reports the Accessibility and Screen
+   Recording grants.
 
 The packed `computer` tool still accepts a control's name and `expect`.
 
@@ -403,8 +406,14 @@ its tokens or pixels.
 
 Stable is the default. Nightlies are immutable builds of `main`.
 
-Choose the channel when you run the installer. It is saved, so later runs keep
-it; `--channel stable` switches back.
+```bash test="cli-shape" id="cua-driver-channel-set-nightly"
+cua-driver channel status
+cua-driver channel set nightly
+cua-driver update --apply
+```
+
+`channel set` only saves the preference; `update --apply` installs. Fresh
+installs can choose the channel directly:
 
 <Tabs items={['macOS and Linux', 'Windows']}>
   <Tab value="macOS and Linux">
@@ -547,22 +556,26 @@ endpoint, on by default. The installer shows a notice before the first event.
 ```bash test="cli-shape" id="cua-driver-telemetry-status"
 cua-driver telemetry status --json
 cua-driver telemetry disable
+cua-driver telemetry inspect cua_driver_daily_summary --json
 cua-driver telemetry reset-id
 ```
 
 `CUA_DRIVER_RS_TELEMETRY_ENABLED=false` overrides the saved setting for one
 process. The switches every Cua program shares also turn it off:
 `DO_NOT_TRACK=1`, `CUA_TELEMETRY=0` and `cua telemetry off` (see
-[Telemetry and privacy](/cua-sdk/concepts/telemetry)). `reset-id`
-creates a new installation ID. The uninstaller keeps your ID and preferences
+[Telemetry and privacy](/cua-sdk/concepts/telemetry)). `inspect` prints a
+sample event without sending it; `reset-id` creates a new installation ID. The uninstaller keeps your ID and preferences
 by default. To delete them and any local history files saved by older releases,
 pass `--purge` on Linux or macOS. On Windows, set
 `$env:CUA_DRIVER_RS_UNINSTALL_PURGE = '1'` before running the uninstaller.
 
-Usage is counted on your computer and sent as one summary a day. Two more events
-record a new installation and a new release. Events carry the product version, OS
+Usage is counted on your computer and sent as one summary a day. Separate events
+record a new installation, a new release, the steps of the macOS permission
+guide, and the start and result of `update --apply`. At most 10 events are sent
+in 24 hours. Events carry the product version, OS
 family and major version, architecture, transport, command and built-in tool names
-(any other tool is `other`), the kind of MCP client, and how many calls failed.
+(any other tool is `other`), the kind of MCP client, how many sessions ran and
+which kinds of surface they used, and how many calls failed.
 GeoIP lookup is disabled on every event. Never collected: prompts, tool arguments or results, typed text,
 screenshots, accessibility trees, window titles, app names, file paths, URLs, or
 error messages. See the [privacy policy](https://cua.ai/privacy-policy).

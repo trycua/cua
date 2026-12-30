@@ -68,6 +68,14 @@ describe('createAgentResponse', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([408, 409])('does not take %i as proof that the step did not run', async (code) => {
+    fetchMock.mockResolvedValue(status(code));
+    const error = await run().catch((e) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(AgentRequestRejectedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it.each([429, 503])('retries %i with the same idempotency key', async (code) => {
     fetchMock.mockResolvedValueOnce(status(code)).mockResolvedValueOnce(status(200));
     const onRetry = vi.fn();
@@ -95,6 +103,31 @@ describe('createAgentResponse', () => {
       [2, 3],
       [3, 3],
     ]);
+  });
+
+  it.each([
+    ['seconds', () => '20'],
+    ['a date', () => new Date(Date.now() + 20_000).toUTCString()],
+  ])('waits as long as the server asks for in %s', async (_name, retryAfter) => {
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response('{}', { status: 429, headers: { 'Retry-After': retryAfter() } })
+      )
+      .mockResolvedValueOnce(status(200));
+    const result = run();
+    await vi.advanceTimersByTimeAsync(19_999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(result).resolves.toEqual({});
+  });
+
+  it('gives up at once when the server asks for more time than a step has', async () => {
+    fetchMock.mockResolvedValue(
+      new Response('{}', { status: 503, headers: { 'Retry-After': '3600' } })
+    );
+    await expect(run()).rejects.toBeInstanceOf(AgentRequestRejectedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('stops waiting to retry when aborted', async () => {

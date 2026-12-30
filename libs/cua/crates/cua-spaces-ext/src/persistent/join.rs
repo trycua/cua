@@ -415,14 +415,26 @@ impl Persistent {
                 "only who made a code, the owner or an admin cancels it",
             ));
         }
+        // What the code is when it is changed decides, not what it was above:
+        // a computer may redeem it in between.
+        let now = cua_volume::now_ms();
+        let was = locked_json(&self.codes_path(), |all: &mut Vec<JoinCode>| {
+            let c = all.iter_mut().find(|c| c.id == id)?;
+            let was = c.clone();
+            if matches!(c.state, CodeState::Open | CodeState::PendingApproval) {
+                c.state = CodeState::Cancelled;
+                c.ended_ms = Some(now);
+            }
+            Some(was)
+        })?;
+        let code = was.ok_or_else(|| Error::NotFound(format!("join code {id} in this Space")))?;
         match code.state {
-            CodeState::Open => {}
+            CodeState::Open | CodeState::Cancelled => {}
             CodeState::PendingApproval => {
                 if let Some(rec) = self.external_by_member(code.member_id.as_deref()) {
                     self.close_join_request(&rec, &me, "the code was cancelled")?;
                 }
             }
-            CodeState::Cancelled => return Ok(json!({"id": id, "state": "cancelled"})),
             other => {
                 return Err(Error::invalid(format!(
                     "join code {id} was already {}",
@@ -435,7 +447,6 @@ impl Persistent {
                 )));
             }
         }
-        self.set_code_state(id, CodeState::Cancelled)?;
         Ok(json!({"id": id, "state": "cancelled"}))
     }
 
@@ -619,6 +630,7 @@ impl Persistent {
                 env: Default::default(),
                 created_ms: now,
                 paused: false,
+                pausing: false,
                 space_state: Default::default(),
                 recreate: None,
                 run_id: None,
@@ -656,11 +668,19 @@ impl Persistent {
             all.push(rec.clone());
             rec
         })?;
-        locked_json(&self.codes_path(), |all: &mut Vec<JoinCode>| {
-            if let Some(c) = all.iter_mut().find(|c| c.id == code.id) {
+        // Cancelled while the member was being made: whoever cancelled it
+        // found no member to drop.
+        let cancelled = locked_json(&self.codes_path(), |all: &mut Vec<JoinCode>| {
+            let c = all.iter_mut().find(|c| c.id == code.id);
+            c.is_none_or(|c| {
                 c.member_id = Some(member_id.clone());
-            }
+                c.state == CodeState::Cancelled
+            })
         })?;
+        if cancelled {
+            self.drop_external(&rec)?;
+            return Err(Error::extension("join_code_refused", CODE_REFUSED));
+        }
         let store = self.thread_store(&code.space);
         self.rebuild_once(&store).await;
         let ident = identity::identity_of(&rec, &machine_owner);
@@ -874,6 +894,19 @@ impl Persistent {
             removed.push(r.name);
         }
         Ok(json!({"removed": removed}))
+    }
+
+    /// This machine's owner was `prev` and is `next`. When another account
+    /// signed in (or `prev` signed out), what `prev` let in ends with it: the
+    /// agents it connected are removed and the admins of its teams are admins
+    /// here no longer (the next account's are read on their own). The same
+    /// account under a new name keeps everything. Returns the removed handles.
+    pub async fn owner_changed(&self, prev: &Author, next: &Author) -> Result<Vec<String>> {
+        if prev.id == next.id || prev.id == Author::owner().id {
+            return Ok(vec![]);
+        }
+        self.set_team_admins(Default::default());
+        self.drop_members_of(prev).await
     }
 
     /// Removes every connected member `account` owns (it signed out of

@@ -62,6 +62,24 @@ struct ThreadBridgeTests {
         #expect(answer["note"] == nil)
     }
 
+    @Test func postCarriesWhatThePersonHasOpen() throws {
+        let (_, args) = try WebUIBridge.threadToolCall("thread.post", [
+            "spaceId": "local:dev", "text": "what is this?",
+            "view": ["kind": "window", "app": "Safari", "title": "", "windowId": "w7"],
+        ])
+        #expect(args["view"] as? [String: String] == ["kind": "window", "app": "Safari", "window_id": "w7"])
+        let (_, plain) = try WebUIBridge.threadToolCall("thread.post", ["spaceId": "local:dev", "text": "hi"])
+        #expect(plain["view"] == nil)
+    }
+
+    @Test func agentAddCarriesTheEffort() throws {
+        let add: [String: Any] = ["spaceId": "local:dev", "name": "codex", "harness": "openai-codex"]
+        let (_, set) = try WebUIBridge.threadToolCall("thread.agentAdd", add.merging(["effort": "high"]) { $1 })
+        #expect(set["effort"] as? String == "high")
+        let (_, unset) = try WebUIBridge.threadToolCall("thread.agentAdd", add.merging(["effort": ""]) { $1 })
+        #expect(unset["effort"] == nil)
+    }
+
     @Test func membersIsAgentMembers() throws {
         let (tool, args) = try WebUIBridge.threadToolCall("thread.members", ["spaceId": "relay:mac/dev"])
         #expect(tool == "agent_members")

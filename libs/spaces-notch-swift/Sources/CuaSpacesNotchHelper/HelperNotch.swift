@@ -45,6 +45,16 @@ public final class HelperNotch: NotchSurface {
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     /// Tests and `--selftest` turn this off so nothing goes on screen.
     @ObservationIgnored public var makesPanel = true
+    /// Makes the panel; tests make one that never goes on screen.
+    @ObservationIgnored var newPanel: () -> NotchPanel = { NotchPanel() }
+    /// Watches clicks in other apps, and stops. Observes only: the click
+    /// still reaches the app under it. Tests set their own.
+    @ObservationIgnored var watchClicks: (@escaping @MainActor () -> Void) -> Any? = { clicked in
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in
+            MainActor.assumeIsolated { clicked() }
+        }
+    }
+    @ObservationIgnored var unwatchClicks: (Any) -> Void = { NSEvent.removeMonitor($0) }
     /// The window at a global top-left point under window `below` (any
     /// app's; the system's hit test, as the SwiftUI app's
     /// `SidebarDropTargets.windowUnder`). Tests set their own.
@@ -81,11 +91,13 @@ public final class HelperNotch: NotchSurface {
         case .state(let s):
             icons = s.icons
             if s.view != view { view = s.view }
+            forgetGoneSpaces()
             acceptQuery(s.query)
             highlight = s.highlight.flatMap { NotchHighlight.parse($0, firstTile: s.view.tiles.first(where: \.dropTarget)?.id) }
             dragging = s.dragging
             if let layout = s.layout { apply(layout) }
             if s.shown != shown || s.shown != panelUp { setShown(s.shown) }
+            followPhase()
         case .thumbnail(let id, let image):
             thumbnails[id] = image.flatMap(NSImage.init(data:))
         case .ghost(let image):
@@ -117,9 +129,14 @@ public final class HelperNotch: NotchSurface {
                 withAnimation(.spring(response: motion.openResponse, dampingFraction: motion.closeDamping)) { geometry = g }
             }
         }
-        let s = layout.stageFrame
+        placePanel()
+    }
+
+    /// Puts the panel on the layout's stage frame, when it is not there.
+    private func placePanel() {
+        guard let panel, let s = layout?.stageFrame else { return }
         let frame = NSRect(x: s.x, y: s.y, width: s.width, height: s.height)
-        if let panel, panel.frame != frame { panel.setFrame(frame, display: true) }
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
     }
 
     /// Shows the panel once greeted when the setting allows it, sized to the
@@ -130,21 +147,18 @@ public final class HelperNotch: NotchSurface {
         guard on, greeted else {
             panelUp = false
             panel?.orderOut(nil)
-            stopOutsideClicks()
             return
         }
         panelUp = true
         guard makesPanel else { return }
         if panel == nil {
-            let panel = NotchPanel()
+            let panel = newPanel()
             let host = NotchHostingView(rootView: NotchContentView(surface: self))
             host.sizingOptions = []
             panel.contentView = host
             self.panel = panel
         }
-        if let s = layout?.stageFrame {
-            panel?.setFrame(NSRect(x: s.x, y: s.y, width: s.width, height: s.height), display: true)
-        }
+        placePanel()
         panel?.orderFrontRegardless()
     }
 
@@ -153,17 +167,34 @@ public final class HelperNotch: NotchSurface {
         for name in [NSApplication.didChangeScreenParametersNotification, NSApplication.didFinishLaunchingNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.reportScreens()
+                    self?.screensChanged()
                     // `NSScreen.screens` can lag the notification.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.reportScreens() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.screensChanged() }
                 }
             })
         }
     }
 
-    private func stopOutsideClicks() {
-        if let outsideClick { NSEvent.removeMonitor(outsideClick) }
-        outsideClick = nil
+    /// The system may have moved the panel. Electron answers only when the
+    /// screens differ, so a display that went and came back gets no layout:
+    /// the panel goes back to the one it has.
+    private func screensChanged() {
+        placePanel()
+        reportScreens()
+    }
+
+    /// What goes with the phase, whether the view stepped to it or was made
+    /// on it (a helper restarted while the notch is open): clicks outside
+    /// are watched while open, and closing gives the keyboard back.
+    private func followPhase() {
+        let open = panelUp && view.phase != .closed
+        if open, outsideClick == nil, makesPanel {
+            outsideClick = watchClicks { [weak self] in self?.clickedOutside() }
+        } else if !open, let monitor = outsideClick {
+            unwatchClicks(monitor)
+            outsideClick = nil
+        }
+        if panelUp, !open { panel?.releaseKeyboard() }
     }
 
     private func clickedOutside() {
@@ -186,6 +217,18 @@ public final class HelperNotch: NotchSurface {
         sentQueries.append(query)
         if sentQueries.count > 64 { sentQueries.removeFirst() }
         emit(.event(.search(query: query)))
+    }
+
+    /// A deleted Space's screenshot goes with it: it must not stay in memory
+    /// or show on a later Space with the same id. Only a view that lists
+    /// every Space tells (closed has no tiles; a search narrows them).
+    private func forgetGoneSpaces() {
+        let searching = !(view.header?.query ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+        guard view.phase == .tiles, view.dropMode || !searching else { return }
+        let listed = Set(view.tiles.map(\.id))
+        if thumbnails.keys.contains(where: { !listed.contains($0) }) {
+            thumbnails = thumbnails.filter { listed.contains($0.key) }
+        }
     }
 
     /// Repeated text is not a new acknowledgement. A closed panel always
@@ -226,16 +269,6 @@ public final class HelperNotch: NotchSurface {
     }
 
     public func stageChanged(open: Bool) {
-        if open {
-            if outsideClick == nil, makesPanel {
-                // Observes only: the click still reaches the app under it.
-                outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.clickedOutside() }
-                }
-            }
-        } else {
-            stopOutsideClicks()
-        }
         emit(.stage(open: open))
     }
 

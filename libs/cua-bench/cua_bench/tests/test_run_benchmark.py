@@ -107,6 +107,33 @@ class TestRunBenchmark:
     """Tests for run_benchmark function."""
 
     @pytest.mark.asyncio
+    async def test_a_task_that_exits_does_not_end_the_benchmark(self, tmp_path):
+        for name, evaluation in (("exits", "sys.exit(3)"), ("works", "return 1.0")):
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "main.py").write_text(f"""
+import sys
+
+import cua_bench as cb
+
+@cb.tasks_config(split="train")
+def get_tasks():
+    return [cb.Task(description="x", computer={{"provider": "native"}})]
+
+@cb.setup_task(split="train")
+async def setup(task, session):
+    pass
+
+@cb.evaluate_task(split="train")
+async def evaluate(task, session):
+    {evaluation}
+""")
+        result = await run_benchmark(tmp_path, agent_fn=lambda screenshot, task: DoneAction())
+        rewards = {Path(r["task_path"]).name: r["reward"] for r in result.task_results}
+        errors = {Path(r["task_path"]).name: r["error"] for r in result.task_results}
+        assert rewards == {"exits": 0.0, "works": 1.0}
+        assert errors == {"exits": "SystemExit(3)", "works": None}
+
+    @pytest.mark.asyncio
     async def test_run_benchmark_not_found(self):
         """Test run_benchmark with non-existent dataset."""
         with pytest.raises(FileNotFoundError, match="Dataset not found"):

@@ -115,7 +115,18 @@ jobs:
           SHOULD_PUBLISH="false"
           # Authenticated release reads also find drafts. Only the exact,
           # published component release may feed either SDK publisher.
-          if [ -n "$TAG" ] && RELEASE_METADATA=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft) &&
+          RELEASE_METADATA=""
+          RELEASE_ERROR="$RUNNER_TEMP/cua-driver-release-error.txt"
+          if [ -n "$TAG" ] &&
+            ! RELEASE_METADATA=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft 2>"$RELEASE_ERROR") &&
+            ! grep -qx 'release not found' "$RELEASE_ERROR"; then
+            # Not an answer: a skip here would leave the release without its
+            # wheels and npm packages in a green run.
+            cat "$RELEASE_ERROR" >&2
+            echo "Could not read GitHub Release $TAG." >&2
+            exit 1
+          fi
+          if [ -n "$TAG" ] &&
             jq -e -s --arg tag "$TAG" \
               'length == 1 and (.[0] | type == "object" and .tagName == $tag and .isDraft == false)' \
               <<< "$RELEASE_METADATA" >/dev/null 2>&1; then
@@ -399,8 +410,7 @@ jobs:
               # Releases can publish out of order (0.63.1 before 0.63.0), and
               # npm refuses an implicit `latest` below the current latest.
               # Pick the tag from the registry state instead.
-              LATEST=$(npm view "$NAME" dist-tags.latest 2>/dev/null || true)
-              TAG=$(python3 repo-scripts/.github/scripts/npm_dist_tag.py "$VERSION" "$LATEST")
+              TAG=$(python3 repo-scripts/.github/scripts/npm_dist_tag.py "$NAME" "$VERSION")
               npm publish "./$package" --access public --provenance --tag "$TAG"
             fi
           done
@@ -415,8 +425,7 @@ jobs:
           elif npm view "@trycua/cua-driver@$VERSION" version >/dev/null 2>&1; then
             echo "@trycua/cua-driver@$VERSION already published; skipping"
           else
-            LATEST=$(npm view "@trycua/cua-driver" dist-tags.latest 2>/dev/null || true)
-            TAG=$(python3 repo-scripts/.github/scripts/npm_dist_tag.py "$VERSION" "$LATEST")
+            TAG=$(python3 repo-scripts/.github/scripts/npm_dist_tag.py "@trycua/cua-driver" "$VERSION")
             npm publish "./dist/trycua-cua-driver-$VERSION.tgz" --access public --provenance --tag "$TAG"
           fi
       - name: Attach npm packages to the Cua Driver release

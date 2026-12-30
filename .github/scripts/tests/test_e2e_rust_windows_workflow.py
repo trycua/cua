@@ -152,7 +152,12 @@ def test_cache_saves_never_write_pull_request_scope_but_keep_dispatches() -> Non
     save_guards = [line for line in workflow.splitlines() if 'save-if:' in line]
     assert not any("ref_type == 'branch'" in line for line in save_guards)
     assert len(save_guards) == 7
-    assert save_guards.count('          save-if: "false"') == 6
+    assert save_guards.count('          save-if: "false"') == 5
+    assert (
+        "save-if: ${{ inputs.gate_browsers && github.ref == 'refs/heads/main' && "
+        "needs.source.outputs.sha == github.sha && github.event_name != 'pull_request' && "
+        "github.event_name != 'merge_group' }}" in workflow
+    )
     assert (
         "save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group'"
         " && needs.source.outputs.sha == github.sha && inputs.runner == 'windows-latest' }}"

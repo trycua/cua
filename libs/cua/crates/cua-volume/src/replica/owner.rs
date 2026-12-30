@@ -661,9 +661,12 @@ impl Inner {
             };
         }
         let mut remap: HashMap<String, String> = HashMap::new();
+        let mut stuck = HashSet::new();
         let mut outcomes = Vec::with_capacity(ops.len());
         for op in &ops {
-            let o = self.apply_pending(Some(link), op, &data, &mut remap).await;
+            let o = self
+                .apply_in_order(Some(link), op, &data, &mut remap, &mut stuck)
+                .await;
             outcomes.push(o);
         }
         self.wake.notify_one();
@@ -757,6 +760,30 @@ impl Inner {
                 message: e.to_string(),
             },
         }
+    }
+
+    /// [`Inner::apply_pending`], unless an earlier change to the same key could
+    /// not be applied (`stuck`). The two stay in order: applied alone, a later
+    /// write would become a conflict copy and the earlier one, when it is tried
+    /// again, the file, and a later delete would be undone.
+    async fn apply_in_order(
+        self: &Arc<Self>,
+        link: Option<&Arc<Link>>,
+        op: &Pending,
+        data: &[u8],
+        remap: &mut HashMap<String, String>,
+        stuck: &mut HashSet<String>,
+    ) -> Outcome {
+        if stuck.contains(&op.key) {
+            return Outcome::Failed {
+                message: "an earlier change to this file has to go first".into(),
+            };
+        }
+        let o = self.apply_pending(link, op, data, remap).await;
+        if matches!(o, Outcome::Failed { .. }) {
+            stuck.insert(op.key.clone());
+        }
+        o
     }
 
     async fn apply_pending(
@@ -1586,8 +1613,11 @@ impl Inner {
             return true;
         }
         let mut remap: HashMap<String, String> = HashMap::new();
+        let mut stuck = HashSet::new();
         for op in &ops {
-            let o = self.apply_pending(None, op, &[], &mut remap).await;
+            let o = self
+                .apply_in_order(None, op, &[], &mut remap, &mut stuck)
+                .await;
             tracing::debug!(key = %op.key, detail = ?o, "replica: applied own saved change");
             if let Outcome::Failed { message } = &o {
                 tracing::warn!(key = %op.key, %message, "replica: could not apply a saved change here yet");
@@ -2879,5 +2909,76 @@ mod tests {
             ),
             "expected era 2 put, got {era2:?}"
         );
+    }
+
+    /// Two changes to one file were saved while the owner was away, and the
+    /// first cannot be applied yet: the second waits for it. Alone it would
+    /// end up as a conflict copy, or be a delete that the first one undoes.
+    #[tokio::test]
+    async fn a_later_change_waits_for_an_earlier_one_that_failed() {
+        for deleted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            let base = put(&node, "a", b"base").await;
+            let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+            let data = b"firstsecond";
+            let pending = |key: &str, bytes: &[u8], at: (u64, u64), base: &str| {
+                let version = FsBackend::new_version();
+                Pending {
+                    id: crate::new_id(),
+                    key: key.into(),
+                    meta: Some(ObjectMeta {
+                        key: key.into(),
+                        size: bytes.len() as u64,
+                        etag: crate::sha256_hex(bytes),
+                        version: version.clone(),
+                        modified_ms: 0,
+                    }),
+                    base: Some(base.into()),
+                    cond: Cond::None,
+                    machine: "laptop".into(),
+                    name: "laptop".into(),
+                    ts_ms: crate::now_ms(),
+                    src: Src::Spool {
+                        key: key.into(),
+                        version,
+                    },
+                    body: Some(at),
+                    overwrite: false,
+                }
+            };
+            let first = pending("a", b"first", (0, 5), &base.version);
+            let first_version = first.meta.as_ref().unwrap().version.clone();
+            let mut second = pending("a", b"second", (5, 6), &first_version);
+            if deleted {
+                (second.meta, second.body) = (None, None);
+            }
+            let other = pending("b", b"second", (5, 6), "gone");
+            let submit = async |ops: Vec<Pending>| {
+                let m = node.inner.handle_submit(&link, ops, data.to_vec()).await;
+                let Msg::Submitted { outcomes } = m else {
+                    panic!("{m:?}");
+                };
+                outcomes
+            };
+            // Its content does not arrive.
+            let mut lost = first.clone();
+            lost.body = Some((100, 5));
+            let o = submit(vec![lost, second.clone(), other]).await;
+            assert!(matches!(o[0], Outcome::Failed { .. }), "{o:?}");
+            assert!(matches!(o[1], Outcome::Failed { .. }), "{o:?}");
+            assert!(matches!(o[2], Outcome::Applied { .. }), "{o:?}");
+            let o = submit(vec![first, second]).await;
+            assert!(matches!(o[0], Outcome::Applied { .. }), "{o:?}");
+            let store = &node.inner.store;
+            if deleted {
+                assert!(matches!(o[1], Outcome::Deleted { .. }), "{o:?}");
+                assert_eq!(store.head("a").await.unwrap(), None);
+            } else {
+                assert_eq!(store.get("a", None).await.unwrap().0, b"second");
+            }
+            let keys = store.list("").await.unwrap();
+            assert!(!keys.iter().any(|m| m.key.contains("conflict")), "{keys:?}");
+        }
     }
 }

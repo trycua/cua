@@ -93,21 +93,23 @@ _AIM_TOLERANCE_PX = 14  # ~half the Cacodemon's own bbox width at basic.cfg's ty
 
 # Per-scenario: (cfg filename, turn/move-left button name, turn/move-right
 # button name, attack button name, hostile actor names to treat as "target"
-# (labels buffer `object_name`; DoomPlayer itself is always excluded)).
+# (labels buffer `object_name`)). The names are the monsters the scenario
+# spawns, each spelled out: the buffer also labels the player, bullet puffs,
+# blood and corpses ("DeadDemon"), and none of those is a thing to shoot at.
 SCENARIOS: dict[str, dict] = {
     "basic": {
         "cfg": "basic.cfg",
         "left": "MOVE_LEFT",
         "right": "MOVE_RIGHT",
         "attack": "ATTACK",
-        "hostile_names": None,  # None = "any non-DoomPlayer label"
+        "hostile_names": ("Cacodemon",),
     },
     "defend_the_center": {
         "cfg": "defend_the_center.cfg",
         "left": "TURN_LEFT",
         "right": "TURN_RIGHT",
         "attack": "ATTACK",
-        "hostile_names": None,
+        "hostile_names": ("Demon", "MarineChainsawVzd"),
     },
 }
 
@@ -127,16 +129,16 @@ class DoomFrame:
     game_variables: dict
 
 
-def _pick_target(labels, hostile_names: tuple[str, ...] | None) -> float | None:
+def _pick_target(labels, hostile_names: tuple[str, ...],
+                 screen_center_x: float) -> float | None:
     """Returns the x-center (in screen pixels) of the hostile actor closest
     to horizontal screen-center, or None if no hostile actor is visible.
     Real ground truth from ViZDoom's labels buffer -- never inferred from
     pixels."""
-    candidates = [l for l in labels if l.object_name != "DoomPlayer"
-                  and (hostile_names is None or l.object_name in hostile_names)]
+    candidates = [l for l in labels if l.object_name in hostile_names]
     if not candidates:
         return None
-    return min((l.x + l.width / 2.0) for l in candidates)
+    return min((l.x + l.width / 2.0 for l in candidates), key=lambda x: abs(x - screen_center_x))
 
 
 def gold_button(target_x_center: float | None, screen_center_x: float,
@@ -286,16 +288,22 @@ def run_episodes(
             game.set_seed(seed * 1000 + ep)
             game.new_episode()
             frame_count = 0
-            while not game.is_episode_finished() and frame_count < max_frames_per_episode * 4:
+            sampled = 0
+            # Frames without a target are not sampled, so allow for some of them.
+            while (
+                not game.is_episode_finished()
+                and sampled < max_frames_per_episode
+                and frame_count < max_frames_per_episode * 4
+            ):
                 state = game.get_state()
                 if state is None:
                     break
-                screen_w = game.get_screen_width()
-                target_x = _pick_target(state.labels, cfg["hostile_names"])
+                screen_center_x = game.get_screen_width() / 2.0
+                target_x = _pick_target(state.labels, cfg["hostile_names"], screen_center_x)
                 doom_frame = DoomFrame(
                     screen_rgb=state.screen_buffer,
                     target_x_center=target_x,
-                    screen_center_x=screen_w / 2.0,
+                    screen_center_x=screen_center_x,
                     game_variables={"vars": list(state.game_variables)},
                 )
                 task = convert_frame(
@@ -306,9 +314,8 @@ def run_episodes(
                 gold = None
                 if task is not None:
                     tasks.append(task)
+                    sampled += 1
                     gold = task.provenance["gold_button"]
-                    if len(tasks) >= n_episodes * max_frames_per_episode:
-                        return tasks
                 # Act per the oracle when a target is visible (keeps the episode
                 # progressing sensibly); otherwise take a small random turn/move
                 # to bring a target into view rather than idling forever.

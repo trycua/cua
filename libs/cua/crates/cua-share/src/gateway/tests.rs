@@ -390,6 +390,28 @@ async fn callers_with_non_ascii_names_open_private_and_team_shares() {
     }
 }
 
+/// The link check (`probe_unix`) names the caller itself; the gateway reads
+/// only ASCII there.
+#[tokio::test]
+async fn the_link_check_works_for_callers_with_non_ascii_names() {
+    let r = rig(GatewayConfig::default()).await;
+    let s = mk(Access::Private, Target::Port { port: r.up }, None);
+    r.store.add(s.clone()).unwrap();
+    for name in ["Zo\u{eb}", "\u{7530}\u{4e2d}", "\u{1f980}", "\u{7f}\"\n"] {
+        let caller = Caller {
+            account: "alice".into(),
+            email: Some(format!("{name}@x.io")),
+            name: Some(name.into()),
+            role: "owner".into(),
+            ..Caller::default()
+        };
+        let p = crate::probe::probe_unix(&r.sock, &format!("/share/{}/", s.key), Some(&caller))
+            .await
+            .unwrap();
+        assert_eq!(p.status, 200, "{name:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_malformed_caller_header_fails_closed() {
     let r = rig(GatewayConfig::default()).await;
@@ -428,6 +450,29 @@ async fn the_socket_is_private_and_not_taken_over() {
         GatewayConfig::default(),
     ));
     assert!(gw2.serve_unix(&r.sock).await.is_err());
+}
+
+/// Failing to connect is no proof that nobody serves the socket.
+#[tokio::test]
+async fn a_live_socket_that_refuses_us_is_not_removed() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let r = rig(GatewayConfig::default()).await;
+    let mode = |m| std::fs::set_permissions(&r.sock, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if tokio::net::UnixStream::connect(&r.sock).await.is_ok() {
+        return; // root: permissions do not apply
+    }
+    let before = std::fs::symlink_metadata(&r.sock).unwrap().ino();
+    let gw2 = Arc::new(Gateway::new(
+        r.store.clone(),
+        Arc::new(NoSpaces),
+        r.log.clone(),
+        GatewayConfig::default(),
+    ));
+    assert!(gw2.serve_unix(&r.sock).await.is_err());
+    assert_eq!(std::fs::symlink_metadata(&r.sock).unwrap().ino(), before);
+    mode(0o600);
+    assert!(tokio::net::UnixStream::connect(&r.sock).await.is_ok());
 }
 
 #[tokio::test]

@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agent-setup"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "cua-agents"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "base64 0.22.1",
  "cua-agent-setup",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "cua-chromium-storage"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "base64 0.22.1",
  "crc32c",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "cua-connections"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "serde",
  "serde_json",
@@ -1284,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1306,6 +1306,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "memmap2",
+ "png",
  "regex",
  "rustix",
  "serde",
@@ -1326,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "async-trait",
  "core-foundation",
@@ -1347,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1355,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "cua-hotspot"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "futures-util",
  "tokio",
@@ -1363,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "cua-icon-cache"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "cua-home",
  "hex",
@@ -1375,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "cua-machine-seal"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "cua-home",
@@ -1389,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "cua-mesh"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -1420,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "cua-proto"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "pbjson-build",
  "pbjson-types",
@@ -1434,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "cua-push"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1450,7 +1451,7 @@ dependencies = [
 
 [[package]]
 name = "cua-relay"
-version = "0.27.8"
+version = "0.28.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1488,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "cua-snapshot-sync"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "async-trait",
  "axum",
@@ -1509,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-client"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1546,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-html5"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "axum",
  "http",
@@ -1554,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-server"
-version = "0.27.8"
+version = "0.28.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1612,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-socks"
-version = "0.27.8"
+version = "0.28.2"
 dependencies = [
  "cua-hotspot",
  "futures-util",
@@ -1622,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-teleport"
-version = "0.27.8"
+version = "0.28.2"
 dependencies = [
  "cua-chromium-storage",
  "cua-teleport-bundle",
@@ -1634,13 +1635,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "xattr",
  "zeroize",
 ]
 
 [[package]]
 name = "cua-telemetry"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1653,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "aes",
  "block2 0.6.2",
@@ -1692,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport-bundle"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1726,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
@@ -4229,7 +4231,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -4273,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4306,7 +4308,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "async-trait",

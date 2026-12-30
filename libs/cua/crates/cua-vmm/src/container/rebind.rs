@@ -569,7 +569,7 @@ impl ContainerRuntime {
             Ok(())
         };
         if let Err(e) = self.trade(id.to_string(), new.clone(), swapped).await {
-            self.remove_with_volumes(&new).await;
+            self.remove_force(&new).await;
             return Err(e);
         }
         Ok(new)

@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cua_media_protocol::v2::{encode_client_text, ClientMessage};
+use cua_media_protocol::v2::{close_code::NORMAL, encode_client_text, ClientMessage};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -176,7 +176,11 @@ pub fn client_config_with_alpn(pin: [u8; 32], alpn: &[u8]) -> Result<quinn::Clie
     let mut transport = quinn::TransportConfig::default();
     transport
         .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
-        .keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+        .keep_alive_interval(Some(std::time::Duration::from_secs(5)))
+        // The client opens the one stream there is. What a server sent on
+        // streams of its own would be buffered, and never read.
+        .max_concurrent_bidi_streams(0_u8.into())
+        .max_concurrent_uni_streams(0_u8.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
@@ -320,6 +324,13 @@ impl MediaQuic {
             return Ok(QuicItem::Binary(packet));
         }
         loop {
+            let deadline = self.reassembler.deadline();
+            let expired = async move {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 message = self.reliable.recv() => {
                     return match message.flatten() {
@@ -357,6 +368,15 @@ impl MediaQuic {
                         return Ok(QuicItem::Binary(packet));
                     }
                 }
+                () = expired, if !self.datagrams_ended => {
+                    let update = self.reassembler.expire(Instant::now());
+                    if update.dropped_incomplete > 0 {
+                        return Ok(QuicItem::Loss {
+                            incomplete_frames: update.dropped_incomplete,
+                            lost_keyframe: update.lost_keyframe,
+                        });
+                    }
+                }
             }
         }
     }
@@ -379,6 +399,9 @@ impl MediaQuic {
     fn close_code(&self) -> Option<u16> {
         match self.connection.close_reason() {
             Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+                if close.error_code.into_inner() == 0 {
+                    return Some(NORMAL);
+                }
                 // 0x401 -> 4401: the hex digits read as decimal after "4".
                 let digits = format!("{:x}", close.error_code.into_inner());
                 digits
@@ -534,6 +557,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_cannot_open_streams_to_the_client() {
+        let (connection, _send, _client) = attached().await;
+        let opened = async {
+            tokio::select! {
+                stream = connection.open_uni() => drop(stream.unwrap()),
+                stream = connection.open_bi() => drop(stream.unwrap()),
+            }
+        };
+        tokio::time::timeout(Duration::from_millis(500), opened)
+            .await
+            .expect_err("the client would buffer what nobody reads");
+    }
+
+    #[tokio::test]
     async fn dropping_the_client_ends_the_connection() {
         let (connection, _send, client) = attached().await;
         drop(client);
@@ -562,6 +599,35 @@ mod tests {
             );
         }
         assert_eq!(client.next().await.unwrap(), QuicItem::Closed(Some(4410)));
+    }
+
+    /// The last frame before the screen goes still: nothing follows it.
+    #[tokio::test]
+    async fn a_frame_cut_short_is_reported_without_another_datagram() {
+        let (connection, _send, mut client) = attached().await;
+        let fragments = crate::fragment_video_packet_v2(1, true, &[7; 3_000], 1_000).unwrap();
+        connection
+            .send_datagram(fragments[0].clone().into())
+            .unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("the loss is reported on its own")
+            .unwrap();
+        assert_eq!(
+            item,
+            QuicItem::Loss {
+                incomplete_frames: 1,
+                lost_keyframe: true
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_normal_close_reads_as_one() {
+        use cua_media_protocol::v2::close_code::quic_error;
+        let (connection, _send, mut client) = attached().await;
+        connection.close(quic_error(NORMAL).into(), b"done");
+        assert_eq!(client.next().await.unwrap(), QuicItem::Closed(Some(NORMAL)));
     }
 
     /// `localhost` has an IPv4 and an IPv6 address; the server has only the

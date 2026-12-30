@@ -45,6 +45,8 @@ export class ShareStore {
   private hasTeam: boolean | null = null;
   private view: ShareSession | null = null;
   private listeners = new Set<() => void>();
+  /** Counts what may change the list shown (a sheet opened, a share or unshare answered): a list asked for before one is out of date. */
+  private changes = 0;
 
   constructor(
     readonly adapter: DataAdapter,
@@ -71,6 +73,7 @@ export class ShareStore {
 
   private setShares(spaceId: string, shares: ShareEntry[]): void {
     if (this.session?.input.spaceId !== spaceId) return;
+    this.changes++;
     this.session = { ...this.session, input: { ...this.session.input, shares } };
   }
 
@@ -80,9 +83,11 @@ export class ShareStore {
     const input: ShareInput = { spaceId: space.id, spaceName: space.name, shares: [], signedIn, shareable: shareable(space) };
     this.session = { input, state: shareInitial(this.core) };
     this.publish();
+    const asked = ++this.changes;
     if (!signedIn) return;
     void this.adapter.call("sharing.list", { spaceId: space.id }).then(
       (shares) => {
+        if (asked !== this.changes) return;
         this.setShares(space.id, shares);
         this.publish();
       },

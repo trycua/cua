@@ -104,3 +104,22 @@ test("live output is not forwarded once the fence has seen a newer epoch, and th
   assert.equal(api.docs.get("cua.space.call:100")?.outcome, undefined)
   await t.durable.close()
 })
+
+test("output bytes split inside a character are recorded whole", async () => {
+  const t = await setup(1)
+  const bytes = new TextEncoder().encode("5 € ok\n")
+  const fake = {
+    name: "bash",
+    replay: "unsafe",
+    async execute(_args, api) {
+      api.output(bytes.slice(0, 3))
+      api.output(bytes.slice(3))
+      api.output(bytes.slice(0, 3)) // and one that is never completed
+      return { content: [{ type: "text", text: "ok" }] }
+    },
+  }
+  const api = fakeApi()
+  await wrapped(t.durable, fake).execute({}, api, context)
+  assert.equal(api.docs.get("cua.space.call:100")?.outcome?.output, "5 € ok\n5 \ufffd")
+  await t.durable.close()
+})

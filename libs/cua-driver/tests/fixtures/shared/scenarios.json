@@ -248,6 +248,15 @@
     "expected_text_marker": "HARNESS_TEXT_MARKER_v1"
    },
    {
+    "id": "reopened_menu",
+    "kind": "menu_flyout_click",
+    "description": "MenuFlyout in its own popup window. Tests foreground clicks: one click must run the item in every opening of the menu, not only the first, and the fixture state publishes how often it ran.",
+    "controls": {
+     "open_aid": "btn-open-menu",
+     "item_aid": "menu-item-run"
+    }
+   },
+   {
     "id": "selectable_text",
     "kind": "text_drag_select",
     "description": "TextBlock with IsTextSelectionEnabled. Tests the drag tool: a foreground drag across it must reach the XAML pointer stack with intermediate moves, and the fixture state publishes the resulting SelectedText.",

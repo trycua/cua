@@ -44,6 +44,10 @@ def _get_runs_dir() -> Path:
     return Path(xdg_data) / "cua-bench" / "runs"
 
 
+#: The step limit when neither --max-steps nor the project's config sets one.
+DEFAULT_MAX_STEPS = 100
+
+
 def _get_run_output_dir(run_id: str) -> Path:
     return _get_runs_dir() / run_id
 
@@ -268,7 +272,7 @@ def build_jobs(
             raise FileNotFoundError(f"Task not found (no main.py): {task_path}")
         variants = _task_variants(task_path)
         index = getattr(args, "variant_id", 0) or 0
-        if index >= len(variants):
+        if not 0 <= index < len(variants):
             raise ValueError(f"--variant-id {index} out of range ({len(variants)} variants)")
         selected = [(task_path, index, variants[index])]
     else:
@@ -286,11 +290,11 @@ def build_jobs(
         if not tasks:
             raise FileNotFoundError(f"No tasks found in {dataset_path}")
         max_variants = getattr(args, "max_variants", None)
+        if max_variants is not None and max_variants < 1:
+            raise ValueError("--max-variants must be at least 1")
         selected = []
         for task_path in tasks:
-            variants = _task_variants(task_path)
-            if max_variants:
-                variants = variants[:max_variants]
+            variants = _task_variants(task_path)[:max_variants]
             selected += [(task_path, i, cfg) for i, cfg in enumerate(variants)]
 
     attempts = int(getattr(args, "attempts", 1) or 1)
@@ -386,11 +390,16 @@ def cmd_run_dataset(args) -> int:
 
 
 def _cmd_execute(args, kind: str) -> int:
+    from cua_bench.config import ConfigError
     from cua_bench.sessions import manager, process
     from cua_bench.targets import TargetError
 
     _load_dotenv()
-    args = _apply_config_defaults_for_task(args)
+    try:
+        args = _apply_config_defaults_for_task(args)
+    except ConfigError as error:
+        print(f"{RED}Error: {error}{RESET}")
+        return 1
 
     if getattr(args, "dev_paths", None):
         print(
@@ -414,6 +423,8 @@ def _cmd_execute(args, kind: str) -> int:
 
     agent_display = opts.label
     output_dir.mkdir(parents=True, exist_ok=True)
+    # From an earlier run in the same --output-dir.
+    (output_dir / "summary.json").unlink(missing_ok=True)
     # Before the run is listed anywhere, so `cb prune` never sees it unowned.
     process.record(output_dir)
     for job in jobs:
@@ -439,7 +450,7 @@ def _cmd_execute(args, kind: str) -> int:
     print(f"\n  {BOLD}Run ID:{RESET}  {run_id}")
     print(f"  {BOLD}Output:{RESET}  {output_dir}")
 
-    if getattr(args, "detach", False):
+    if getattr(args, "detach", False) and not getattr(args, "already_detached", False):
         return _spawn_detached(args, run_id, output_dir, jobs)
 
     reporter = ConsoleReporter(log_file=output_dir / "run.log")
@@ -677,10 +688,13 @@ def _print_dry_run(target, jobs) -> int:
 def _spawn_detached(args, run_id: str, output_dir: Path, jobs) -> int:
     from cua_bench.sessions import process
 
-    argv = [a for a in getattr(args, "_argv", sys.argv[1:]) if a not in ("--detach", "-d")]
-    cmd = [sys.executable, "-m", "cua_bench.cli.main", *argv, "--run-id", run_id]
-    if not any(a == "--output-dir" or a.startswith("--output-dir=") for a in argv):
-        cmd += ["--output-dir", str(output_dir)]
+    # The arguments go on as they are: argparse reads --detach in more ways ("--det",
+    # "-dw") than a filter here would find, and a child that detached again would
+    # start the next one without end. Without --output-dir the child derives the same
+    # directory from the run id, and retention still sees a run in the default place.
+    argv = getattr(args, "_argv", sys.argv[1:])  # "run", "task" or "dataset", ...
+    cmd = [sys.executable, "-m", "cua_bench.cli.main", *argv[:2]]
+    cmd += ["--already-detached", "--run-id", run_id, *argv[2:]]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "CUA_BENCH_NO_BANNER": "1"}
     with open(output_dir / "console.log", "w", encoding="utf-8") as log:
         proc = subprocess.Popen(
@@ -719,8 +733,9 @@ def _rows(sessions: list[dict]) -> list[dict]:
     from cua_bench.sessions import session_status
 
     rows = []
+    processes: dict = {}
     for session in sessions:
-        info = session_status(session)
+        info = session_status(session, processes)
         rows.append(
             {
                 "session_id": session.get("session_id", "?"),
@@ -850,6 +865,7 @@ def cmd_watch(args) -> int:
 def cmd_stop(args) -> int:
     from cua_bench.sessions import manager, process
     from cua_bench.sessions.process import State
+    from cua_bench.sessions.status import read_result
 
     run_id = args.run_id
     run_dir = _get_run_output_dir(run_id)
@@ -889,9 +905,17 @@ def cmd_stop(args) -> int:
             return 1
     elif state is State.GONE:
         print(f"{GREY}The process of run {run_id} is already gone; nothing to signal.{RESET}")
-    for session in sessions:
-        if session.get("status") not in FINAL:
-            manager.update_session(session["session_id"], {"status": "cancelled"})
+    # Read again: variants went on finishing until the process was gone.
+    for session in _run_sessions(run_id):
+        if session.get("status") in FINAL:
+            continue
+        result = read_result(session) if session.get("status") != "queued" else None
+        if result is not None and result.get("status") in FINAL:
+            fields = ("status", "reward")
+            update = {k: result[k] for k in fields if result.get(k) is not None}
+        else:
+            update = {"status": "cancelled"}
+        manager.update_session(session["session_id"], update)
     print(f"{GREEN}✓ Run stopped{RESET}")
     return 0
 
@@ -933,9 +957,14 @@ def _apply_config_defaults_for_task(args):
     effective = config_loader.get_effective_config(
         {k: getattr(args, k, None) for k in keys}, env_type
     )
+    if getattr(args, "noop", False):
+        # A project's default agent is not one the user asked for.
+        keys = tuple(key for key in keys if key not in ("agent", "agent_import_path"))
     for key in keys:
-        if not getattr(args, key, None) and effective.get(key):
+        if getattr(args, key, None) in (None, "") and effective.get(key) is not None:
             setattr(args, key, effective[key])
+    if getattr(args, "max_steps", None) is None:
+        args.max_steps = DEFAULT_MAX_STEPS
     args._config_loader = config_loader
     return args
 

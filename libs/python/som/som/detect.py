@@ -26,7 +26,7 @@ from .models import (
     TextElement,
     UIElement,
 )
-from .ocr import OCRProcessor
+from .ocr import OCRProcessor, run_with_timeout
 from .visualization import BoxAnnotator
 
 logger = logging.getLogger(__name__)
@@ -37,8 +37,6 @@ def process_text_box(box, image):
     try:
         from typing import Any, List, Sequence, Tuple
 
-        import easyocr
-
         x1 = int(min(point[0] for point in box))
         y1 = int(min(point[1] for point in box))
         x2 = int(max(point[0] for point in box))
@@ -48,13 +46,15 @@ def process_text_box(box, image):
         pad = 2
         x1 = max(0, x1 - pad)
         y1 = max(0, y1 - pad)
-        x2 = min(image.shape[1], x2 + pad)
-        y2 = min(image.shape[0], y2 + pad)
+        x2 = max(0, min(image.shape[1], x2 + pad))  # a negative end counts from the far edge
+        y2 = max(0, min(image.shape[0], y2 + pad))
 
         region = image[y1:y2, x1:x2]
         if region.size > 0:
-            reader = easyocr.Reader(["en"])
-            results = reader.readtext(region)
+            processor = OCRProcessor()
+            processor._ensure_reader()  # shared: a new one loads the models for every box
+            reader = processor.reader
+            results = run_with_timeout(lambda: reader.readtext(region), 5)
             if results and len(results) > 0:
                 # EasyOCR returns a list of tuples (bbox, text, confidence)
                 first_result = results[0]
@@ -75,15 +75,17 @@ def check_ocr_box(image_path: Union[str, Path]) -> Tuple[List[str], List[List[fl
         image_path = Path(image_path)
 
     # OpenCV decodes images of up to 2**30 pixels; Pillow refuses such a small file
-    # that takes gigabytes of memory when it only reads the header.
+    # that takes gigabytes of memory when it only reads the header. OpenCV also reads
+    # formats that Pillow does not know, so a file without a checked size is refused.
     try:
         with Image.open(image_path):
             pass
     except Image.DecompressionBombError as e:
         logger.error(f"Refusing to decode {image_path}: {e}")
         return [], []
-    except OSError:
-        pass  # Missing, or a format that only OpenCV reads
+    except OSError as e:
+        logger.error(f"Failed to read image: {image_path}: {e}")
+        return [], []
 
     # Read image into memory
     image_cv = cv2.imread(str(image_path))
@@ -94,9 +96,9 @@ def check_ocr_box(image_path: Union[str, Path]) -> Tuple[List[str], List[List[fl
     img_height, img_width = image_cv.shape[:2]
     confidence_threshold = 0.5
 
-    # EasyOCR expects the BGR channel order that OpenCV reads.
     detections = OCRProcessor().detect_text(
-        image=Image.fromarray(image_cv), confidence_threshold=confidence_threshold
+        image=Image.fromarray(cv2.cvtColor(image_cv, cv2.COLOR_BGR2RGB)),
+        confidence_threshold=confidence_threshold,
     )
 
     texts = []
@@ -155,6 +157,8 @@ class OmniParser:
         """
         try:
             logger.info("Starting UI element detection...")
+            # The boxes are drawn in RGB colours, which other modes cannot take.
+            image = image.convert("RGB")
 
             # Detect icons
             icon_detections = self.detector.detect_icons(
@@ -242,6 +246,10 @@ class OmniParser:
                     # Just add text elements to the list if IOU doesn't need to be applied
                     elements.extend(text_elements)
 
+            # The merge drops and reorders elements. An ID is the number drawn on the box.
+            for i, elem in enumerate(elements):
+                elem.id = i + 1
+
             # Calculate drawing parameters based on image size
             box_overlay_ratio = max(image.size) / 3200
             draw_config = {
@@ -279,7 +287,7 @@ class OmniParser:
 
     def parse(
         self,
-        screenshot_data: Union[bytes, str],
+        screenshot_data: Union[bytes, str, Image.Image],
         box_threshold: float = 0.3,
         iou_threshold: float = 0.1,
         use_ocr: bool = True,
@@ -287,7 +295,7 @@ class OmniParser:
         """Parse a UI screenshot to detect interactive elements and text.
 
         Args:
-            screenshot_data: Raw bytes or base64 string of the screenshot
+            screenshot_data: PIL Image, raw bytes or base64 string of the screenshot
             box_threshold: Confidence threshold for detection
             iou_threshold: IOU threshold for NMS
             use_ocr: Whether to enable OCR processing
@@ -301,7 +309,10 @@ class OmniParser:
             # Convert input to PIL Image
             if isinstance(screenshot_data, str):
                 screenshot_data = base64.b64decode(screenshot_data)
-            image = Image.open(io.BytesIO(screenshot_data)).convert("RGB")
+            if isinstance(screenshot_data, Image.Image):
+                image = screenshot_data.convert("RGB")
+            else:
+                image = Image.open(io.BytesIO(screenshot_data)).convert("RGB")
 
             # Process image
             annotated_image, elements = self.process_image(
@@ -320,11 +331,8 @@ class OmniParser:
             screen_info = []
             parsed_content_list = []
 
-            # Set element IDs and generate human-readable descriptions
+            # Generate human-readable descriptions
             for i, elem in enumerate(elements):
-                # Set the ID (1-indexed)
-                elem.id = i + 1
-
                 if isinstance(elem, IconElement):
                     screen_info.append(
                         f"Box #{i+1}: Icon (confidence={elem.confidence:.3f}, bbox={elem.bbox.coordinates})"
@@ -395,7 +403,10 @@ def main():
         "--iou-threshold", type=float, default=0.1, help="IOU threshold (default: 0.1)"
     )
     parser.add_argument(
-        "--ocr", action="store_true", default=True, help="Enable OCR processing (default: True)"
+        "--ocr",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable OCR processing (default: True)",
     )
     parser.add_argument("--output", help="Output path for annotated image")
     args = parser.parse_args()
@@ -433,13 +444,13 @@ def main():
 
         # Print detections
         logger.info("\nDetections:")
-        for i, elem in enumerate(elements):
+        for elem in elements:
             if isinstance(elem, IconElement):
                 logger.info(
-                    f"Interactive element {i}: confidence={elem.confidence:.3f}, bbox={elem.bbox.coordinates}"
+                    f"Interactive element {elem.id}: confidence={elem.confidence:.3f}, bbox={elem.bbox.coordinates}"
                 )
             elif isinstance(elem, TextElement):
-                logger.info(f"Text {i}: '{elem.content}', bbox={elem.bbox.coordinates}")
+                logger.info(f"Text {elem.id}: '{elem.content}', bbox={elem.bbox.coordinates}")
 
     except Exception as e:
         logger.error(f"Error processing image: {str(e)}")

@@ -1,9 +1,12 @@
 import Foundation
 import Testing
+import Virtualization
 
 @testable import lume
 
-private func details(_ name: String, os: String, status: String = "running") -> VMDetails {
+private func details(
+  _ name: String, os: String, status: String = "running", location: String = "home"
+) -> VMDetails {
   VMDetails(
     name: name,
     os: os,
@@ -14,7 +17,7 @@ private func details(_ name: String, os: String, status: String = "running") -> 
     status: status,
     vncUrl: nil,
     ipAddress: nil,
-    locationName: "home"
+    locationName: location
   )
 }
 
@@ -22,7 +25,7 @@ private func details(_ name: String, os: String, status: String = "running") -> 
 @Test("Starting a macOS guest is refused when the host runs the most macOS guests")
 func runVMRefusesMacOSGuestAtLimit() {
   let running = [details("mac-a", os: "macOS"), details("mac-b", os: "macOS")]
-  let count = Server.runningMacOSGuestCount(running, excluding: "mac-c")
+  let count = Server.runningMacOSGuestCount(running, excluding: details("mac-c", os: "macOS"))
   #expect(count == Server.maxRunningMacOSGuests)
   #expect(
     Server.macOSGuestCapacityError(targetOS: "macOS", runningMacOSGuests: count)
@@ -40,14 +43,45 @@ func runVMIgnoresLinuxGuestsForTheLimit() {
     details("mac-a", os: "macOS"),
     details("mac-stopped", os: "macOS", status: "stopped"),
   ]
-  let count = Server.runningMacOSGuestCount(running, excluding: "mac-b")
+  let count = Server.runningMacOSGuestCount(running, excluding: details("mac-b", os: "macOS"))
   #expect(count == 1)
   #expect(Server.macOSGuestCapacityError(targetOS: "macOS", runningMacOSGuests: count) == nil)
   #expect(
     Server.macOSGuestCapacityError(
       targetOS: "linux", runningMacOSGuests: Server.maxRunningMacOSGuests) == nil)
   // A VM is not counted against its own start.
-  #expect(Server.runningMacOSGuestCount(running, excluding: "mac-a") == 0)
+  #expect(
+    Server.runningMacOSGuestCount(running, excluding: details("mac-a", os: "macOS")) == 0)
+}
+
+@MainActor
+@Test("A running macOS guest with the same name in another storage location counts toward the limit")
+func runVMCountsSameNameInAnotherLocation() {
+  let running = [
+    details("mac-a", os: "macOS", location: "external"),
+    details("mac-b", os: "macOS"),
+  ]
+  let count = Server.runningMacOSGuestCount(
+    running, excluding: details("mac-a", os: "macOS", status: "stopped"))
+  #expect(count == Server.maxRunningMacOSGuests)
+}
+
+@MainActor
+@Test("The directory lume_run_vm shares has the tag that macOS guests mount by themselves")
+func mcpSharedDirectoryUsesAutomountTag() throws {
+  let directory = FileManager.default.temporaryDirectory
+    .appendingPathComponent("lume-mcp-share-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: directory) }
+
+  let shared = try LumeMCPServer.sharedDirectories(["shared_dir": .string(directory.path)])
+  #expect(shared.map(\.hostPath) == [directory.path])
+  #expect(shared.map(\.tag) == [VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag])
+  #expect(shared.map(\.readOnly) == [false])
+  #expect(try LumeMCPServer.sharedDirectories([:]).isEmpty)
+  #expect(throws: (any Error).self) {
+    try LumeMCPServer.sharedDirectories(["shared_dir": .string(directory.path + "/missing")])
+  }
 }
 
 @MainActor

@@ -714,11 +714,45 @@ struct Account {
     keys: KeysFile,
 }
 
+/// `None` when there is no such file. One that is there but cannot be read is
+/// an error: a pool opened without it would lose what it holds.
+fn if_present<T>(opened: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match opened {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Cuts `path` back to `len` bytes (a torn or untrusted tail).
 fn truncate(path: &Path, len: u64) -> std::io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
     f.set_len(len)?;
     f.sync_all()
+}
+
+/// A snapshot written but not yet the pool's: `lease.json` says which one is.
+fn staged_snapshot(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("snapshot-{seq}.bin"))
+}
+
+/// Makes the staged snapshot of `seq`, the one `lease.json` names, the pool's
+/// `snapshot.bin`, and removes any other: its lease was never saved.
+fn settle_snapshot(dir: &Path, seq: u64) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let staged = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("snapshot-")?.strip_suffix(".bin"))
+            .and_then(|n| n.parse::<u64>().ok());
+        match staged {
+            Some(n) if n == seq => std::fs::rename(entry.path(), dir.join("snapshot.bin"))?,
+            Some(_) => std::fs::remove_file(entry.path())?,
+            None => {}
+        }
+    }
+    Ok(())
 }
 
 impl Account {
@@ -756,14 +790,14 @@ impl Account {
         };
         std::fs::create_dir_all(&dir)?;
         crate::storage::sweep_temps(&dir, 0)?;
-        if let Ok(raw) = std::fs::read(dir.join("lease.json")) {
+        if let Some(raw) = if_present(std::fs::read(dir.join("lease.json")))? {
             a.lease = serde_json::from_slice(&raw)
                 .map_err(|e| std::io::Error::other(format!("pool lease: {e}")))?;
         }
         a.head = a.lease.snapshot_seq;
         a.head_hash = a.lease.snapshot_hash.clone();
         let terminal_path = dir.join("terminal.txt");
-        if let Ok(raw) = std::fs::read(&terminal_path) {
+        if let Some(raw) = if_present(std::fs::read(&terminal_path))? {
             // A torn last key (a crash mid-write) was never acknowledged.
             let good = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
             if good < raw.len() {
@@ -778,7 +812,7 @@ impl Account {
             a.terminal_file_bytes = good as u64;
         }
         let log_path = dir.join("log.jsonl");
-        if let Ok(file) = std::fs::File::open(&log_path) {
+        if let Some(file) = if_present(std::fs::File::open(&log_path))? {
             let mut reader = std::io::BufReader::new(file);
             let mut line = Vec::new();
             let mut good = 0u64;
@@ -825,10 +859,9 @@ impl Account {
             }
             a.log_file_bytes = good;
         }
-        if let Ok(raw) = std::fs::read(dir.join("snapshot.bin")) {
-            a.snapshot = Some(raw);
-        }
-        if let Ok(raw) = std::fs::read(dir.join("keys.json")) {
+        settle_snapshot(&dir, a.lease.snapshot_seq)?;
+        a.snapshot = if_present(std::fs::read(dir.join("snapshot.bin")))?;
+        if let Some(raw) = if_present(std::fs::read(dir.join("keys.json")))? {
             a.keys = serde_json::from_slice(&raw)
                 .map_err(|e| std::io::Error::other(format!("pool keys: {e}")))?;
         }
@@ -1470,12 +1503,13 @@ async fn release(
     };
     let mut a = pool.lock().await;
     let mine = a.lease.holder.as_ref().is_some_and(|h| h.device == device);
-    if mine && a.lease.epoch == body.epoch {
+    let released = mine && a.lease.epoch == body.epoch;
+    if released {
         a.expires = Instant::now();
         a.contenders.remove(&device);
         a.mailbox.holder_changed();
     }
-    Json(json!({"released": mine})).into_response()
+    Json(json!({"released": released})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1566,6 +1600,14 @@ fn append_now(
             StatusCode::BAD_REQUEST,
             "invalid",
             format!("job key of {} bytes (at most {JOB_MAX})", e.job.len()),
+        );
+    }
+    // `terminal.txt` holds one key per line.
+    if body.entries.iter().any(|e| e.job.contains(['\n', '\r'])) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "job key with a line break",
         );
     }
     let members = a.members(devices);
@@ -1682,8 +1724,7 @@ async fn read_log(
             .into_response();
     }
     let limit = q.limit.unwrap_or(5000).clamp(1, 20_000);
-    let first = a.lease.snapshot_seq + 1;
-    let skip = (q.after + 1).saturating_sub(first) as usize;
+    let skip = (q.after - a.lease.snapshot_seq) as usize;
     let entries: Vec<&Entry> = a.entries.iter().skip(skip).take(limit).collect();
     Json(
         json!({"entries": entries, "head": a.head, "epoch": a.lease.epoch,
@@ -1753,7 +1794,7 @@ async fn put_snapshot(
                 return refused(&r);
             }
             let written = a.record(crate::assertion::write_private(
-                &dir.join("snapshot.bin"),
+                &staged_snapshot(&dir, body.seq),
                 &bytes,
             ));
             if let Err(e) = written {
@@ -1766,6 +1807,11 @@ async fn put_snapshot(
         if let Err(e) = a.save_lease() {
             a.lease = old;
             return error(StatusCode::INTERNAL_SERVER_ERROR, "storage", e.to_string());
+        }
+        if let Some(dir) = &a.dir {
+            // The snapshot is stored: what fails here is done at the next one,
+            // or when the pool is opened.
+            let _ = a.record(settle_snapshot(dir, body.seq));
         }
         a.snapshot = Some(bytes);
         a.entries.drain(..cut);
@@ -2228,6 +2274,43 @@ mod mailbox_tests {
                 relay: Budget::new(account),
             },
         })
+    }
+
+    /// The log follows the snapshot the lease names: read without it, all of
+    /// the log looks broken.
+    #[cfg(unix)]
+    #[test]
+    fn a_pool_file_that_cannot_be_read_loses_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let lease = json!({"epoch": 3, "snapshot_seq": 7, "snapshot_hash": "h7"});
+        std::fs::write(file("lease.json"), lease.to_string()).unwrap();
+        std::fs::write(file("snapshot.bin"), "sealed").unwrap();
+        std::fs::write(file("terminal.txt"), "job-1\n").unwrap();
+        let entry = json!({"seq": 8, "epoch": 3, "kind": "note", "at": 1, "prev": "h7",
+                           "hash": "h8", "data": null, "body": null});
+        std::fs::write(file("log.jsonl"), format!("{entry}\n")).unwrap();
+        let open = || {
+            let mailbox = mailbox(1024, &Budget::new(1024));
+            let dir = Some(dir.path().to_path_buf());
+            Account::open(dir, TTL_DEFAULT, Arc::default(), mailbox)
+        };
+        assert_eq!(open().unwrap().head, 8);
+        for name in ["lease.json", "snapshot.bin", "terminal.txt", "log.jsonl"] {
+            let mode =
+                |mode| std::fs::set_permissions(file(name), std::fs::Permissions::from_mode(mode));
+            mode(0o000).unwrap();
+            // Root reads it all the same.
+            if std::fs::read(file(name)).is_err() {
+                assert!(open().is_err(), "{name}");
+            }
+            mode(0o600).unwrap();
+            let pool = open().unwrap();
+            assert_eq!((pool.head, pool.entries.len()), (8, 1), "{name}");
+            assert_eq!(pool.snapshot.as_deref(), Some(&b"sealed"[..]));
+            assert_eq!(pool.terminal.len(), 1);
+        }
     }
 
     fn used(b: &Arc<Budget>) -> usize {

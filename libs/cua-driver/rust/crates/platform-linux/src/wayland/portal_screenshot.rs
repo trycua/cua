@@ -24,7 +24,7 @@ use ashpd::PortalError;
 
 use super::compositor::WaylandCompositor;
 use crate::routes::Outcome;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 
 /// Deadline for the whole portal Screenshot request, connection included.
 /// Much longer than [`super::portal::PROBE_TIMEOUT`] because a person may
@@ -48,7 +48,7 @@ impl From<ashpd::Error> for RequestError {
 
 /// Capture the current display via `org.freedesktop.portal.Screenshot.Screenshot`.
 ///
-/// - `Ok(Some(bytes))`: the portal captured the display.
+/// - `Ok(Some(frame))`: the portal captured the display.
 /// - `Ok(None)`: the portal is unavailable (no session bus, no portal
 ///   backend, no response, or no answer within [`SCREENSHOT_TIMEOUT`]); the
 ///   reason is logged and the caller may try another capture path.
@@ -59,7 +59,7 @@ impl From<ashpd::Error> for RequestError {
 /// post-shot editor) — the user still consents to the screenshot itself
 /// on the first call per session unless they've pre-approved the
 /// requesting binary in their DE's privacy settings.
-pub fn screenshot_via_portal() -> anyhow::Result<Option<Vec<u8>>> {
+pub fn screenshot_via_portal() -> anyhow::Result<Option<RgbaFrame>> {
     let request = async {
         let connection = super::portal::fresh_session_connection()
             .await
@@ -73,7 +73,9 @@ pub fn screenshot_via_portal() -> anyhow::Result<Option<Vec<u8>>> {
             .response()?;
         Ok(response.uri().to_string())
     };
-    crate::session_bus::run(request_outcome(request, SCREENSHOT_TIMEOUT))
+    crate::session_bus::run(request_outcome(request, SCREENSHOT_TIMEOUT))?
+        .map(|png| RgbaFrame::from_png(&png))
+        .transpose()
 }
 
 /// Apply the portal tier's policy to one Screenshot request: bound it by
@@ -200,8 +202,8 @@ impl WaylandCompositor for Adapter {
         super::is_wayland()
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
-        Outcome::optional(screenshot_via_portal()).map(CapturedImage::Png)
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
+        Outcome::optional(screenshot_via_portal())
     }
 }
 

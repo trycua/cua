@@ -6,7 +6,7 @@ settings:
 
 overrides:
   postcss: 8.5.23
-  tar@<8.0.2: 8.0.5
+  tar@<8.2.3: 8.2.3
 
 importers:
 
@@ -2124,8 +2124,8 @@ packages:
     resolution: {integrity: sha512-Re10+NauLTMCudc7T5WLFLAwDhQ0JWdrMK+9B2M8zR5hRExKmsRDCBA7/aV/pNJFltmBFO5BAMlQFi/vq3nKOg==}
     engines: {node: '>=6'}
 
-  tar@8.0.5:
-    resolution: {integrity: sha512-iYroSHv/iVs5Bfy7uXCZVTye64oecqEETP3jvxksDcJlf8E3hreHYyhT+Qu7b+JgniditLaQbk4ZujNAnPEX9w==}
+  tar@8.2.3:
+    resolution: {integrity: sha512-we+Kl9CewW7UKfWyucbG0RaTM19pAroyV7nb1+/nW39rv04rj3Re08IAdsSACxGDbQLWbwTDuToWT0nWVJHBeQ==}
     engines: {node: '>=22'}
 
   tinyexec@1.0.2:
@@ -3132,7 +3132,7 @@ snapshots:
   '@tailwindcss/oxide@4.1.10':
     dependencies:
       detect-libc: 2.0.4
-      tar: 8.0.5
+      tar: 8.2.3
     optionalDependencies:
       '@tailwindcss/oxide-android-arm64': 4.1.10
       '@tailwindcss/oxide-darwin-arm64': 4.1.10
@@ -4476,7 +4476,7 @@ snapshots:
 
   tapable@2.2.2: {}
 
-  tar@8.0.5: {}
+  tar@8.2.3: {}
 
   tinyexec@1.0.2: {}
 

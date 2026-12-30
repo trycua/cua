@@ -3,9 +3,10 @@
 
 import { Toast } from "@base-ui/react/toast";
 import { CheckIcon, CircleAlertIcon, CircleCheckIcon, CopyIcon, InfoIcon, XIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { type ReactNode } from "react";
 
 import { CuaKey } from "@/components/cua-key";
+import { useCopy } from "@/hooks/use-copy";
 import { useT } from "@/i18n";
 
 export const toastManager = Toast.createToastManager();
@@ -96,17 +97,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 /** Copies an error toast's complete text. */
 function CopyError({ text }: { text: string }) {
   const t = useT();
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   return (
     <button
       type="button"
       data-toast-copy=""
       className="mt-1.5 -ml-1 flex items-center gap-1 rounded-lg px-1 py-0.5 text-xs text-muted-foreground hover:text-foreground"
-      onClick={() => {
-        void navigator.clipboard?.writeText(text).catch(() => undefined);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1200);
-      }}
+      onClick={() => void copy(text)}
     >
       {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />} {copied ? t("shell.toast.copied") : t("shell.toast.copy")}
     </button>

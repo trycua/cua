@@ -14,6 +14,9 @@
 //! <root>/trash/          mirrors on their way out
 //! <root>/home/           an empty home for the daemon's own git runs
 //! <root>/stats.jsonl     what the last week saved
+//! <root>/off             there while the cache is turned off
+//! <root>.lock            held by the process that changes mirrors (beside the
+//!                        root, where no Space can open and hold it)
 //! ```
 //!
 //! Only this machine's user writes here. What a Space reads is readable by
@@ -84,6 +87,62 @@ pub fn home_dir(root: &Path) -> PathBuf {
 
 pub fn trash_dir(root: &Path) -> PathBuf {
     root.join("trash")
+}
+
+fn off_marker(root: &Path) -> PathBuf {
+    root.join("off")
+}
+
+/// Whether the cache was turned off, by whichever process did it. One that is
+/// still at work with the setting it read before finds out here.
+pub fn is_off(root: &Path) -> bool {
+    std::fs::symlink_metadata(off_marker(root)).is_ok()
+}
+
+/// Records that the cache is turned off, or on again.
+pub fn set_off(root: &Path, off: bool) -> std::io::Result<()> {
+    if off == is_off(root) {
+        Ok(())
+    } else if off {
+        write_atomic(&off_marker(root), b"")
+    } else {
+        remove_any(&off_marker(root))
+    }
+}
+
+/// The right to change the mirrors in a root, for one holder on this machine
+/// at a time: the daemon, the app and the `cua` command all write there. The
+/// system takes it back when its process ends, however that ends.
+pub struct RootLock(std::fs::File);
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        // Closing alone would leave it with a git that was being started.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Takes the [`RootLock`] of `root`; `None` while somebody else has it.
+pub fn try_lock(root: &Path) -> std::io::Result<Option<RootLock>> {
+    let mut path = root.as_os_str().to_owned();
+    path.push(".lock");
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open.open(PathBuf::from(path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(RootLock(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        // A disk that knows no locks: its users have only the process's own.
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+            Ok(Some(RootLock(file)))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// Makes the cache's directories, each a real one with no write access for
@@ -242,8 +301,9 @@ pub fn entry(root: &Path, key: &str) -> Option<Entry> {
 }
 
 /// Records `e` and the stamps a Space checks, last the `.ok` stamp (a mirror
-/// without it is not used).
-pub fn publish(root: &Path, e: &Entry, fresh: bool) -> std::io::Result<()> {
+/// without it is not used). `confirmed_ms`: when the remote's refs were read,
+/// if the mirror has them.
+pub fn publish(root: &Path, e: &Entry, confirmed_ms: Option<u64>) -> std::io::Result<()> {
     let key = &e.key;
     write_atomic(&side(root, key, "url"), e.url.as_bytes())?;
     write_atomic(
@@ -258,16 +318,18 @@ pub fn publish(root: &Path, e: &Entry, fresh: bool) -> std::io::Result<()> {
         .map(|p| format!("{} {}\n", p.size, p.name))
         .collect();
     write_atomic(&side(root, key, "ok"), ok.as_bytes())?;
-    if fresh {
-        stamp_fresh(root, key)?;
+    if let Some(ms) = confirmed_ms {
+        stamp_fresh(root, key, ms)?;
     }
     Ok(())
 }
 
-pub fn stamp_fresh(root: &Path, key: &str) -> std::io::Result<()> {
+/// Records that the mirror had what the remote had at `confirmed_ms`. A Space
+/// is served from it without asking the remote for a while after that.
+pub fn stamp_fresh(root: &Path, key: &str, confirmed_ms: u64) -> std::io::Result<()> {
     write_atomic(
         &side(root, key, "fresh"),
-        format!("{}\n", now_ms() / 1000).as_bytes(),
+        format!("{}\n", confirmed_ms / 1000).as_bytes(),
     )
 }
 
@@ -326,29 +388,24 @@ fn empty_work_dirs(root: &Path) {
     }
 }
 
-/// Removes what an interrupted fill or eviction left.
+/// Removes what an interrupted fill or eviction left. Only for the holder of
+/// the [`RootLock`]: a fill at work looks the same.
 pub fn sweep_leftovers(root: &Path) {
     empty_work_dirs(root);
-    // A record or stamp without its mirror, a mirror without a record.
+    // Whatever belongs to no mirror [`entries`] lists: nothing uses it, counts
+    // it against the cap or evicts it.
+    let used: std::collections::HashSet<String> =
+        entries(root).into_iter().map(|e| e.key).collect();
     let Ok(rd) = std::fs::read_dir(m_dir(root)) else {
         return;
     };
-    let names: Vec<String> = rd
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    for n in &names {
-        let Some((key, ext)) = n.split_once('.') else {
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some((key, _)) = n.split_once('.') else {
             continue;
         };
-        let has_mirror = names.iter().any(|m| *m == format!("{key}.git"));
-        let has_record = names.iter().any(|m| *m == format!("{key}.json"));
-        let orphan = match ext {
-            "git" => !has_record,
-            _ => !has_mirror,
-        };
-        if orphan {
-            let _ = remove_any(&m_dir(root).join(n));
+        if !used.contains(key) {
+            let _ = remove_any(&e.path());
         }
     }
 }

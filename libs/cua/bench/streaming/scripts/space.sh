@@ -28,7 +28,16 @@ host_arch() { case "$(uname -m)" in arm64|aarch64) echo arm64 ;; *) echo amd64 ;
 IMAGE="${CUA_BENCH_IMAGE:-cua-e2e-local/linux:docker-local-$(host_arch)}"
 RUNTIME=runc
 NAME="${CUA_BENCH_CONTAINER:-}"
-STATE_DIR="${TMPDIR:-/tmp}"
+# Holds the Space's token and which container is ours to remove: a folder no
+# other user of this machine can read or have made first.
+STATE_DIR="${TMPDIR:-/tmp}/cua-bench-space-$(id -u)"
+umask 077
+mkdir -p "$STATE_DIR"
+if [ -L "$STATE_DIR" ] || [ ! -O "$STATE_DIR" ]; then
+    echo "$STATE_DIR is not this user's own folder; not using it" >&2
+    exit 1
+fi
+chmod 700 "$STATE_DIR"
 LAST_FILE="$STATE_DIR/cua-e2e-bench-space.last"
 BASE="${CUA_BENCH_PORT_BASE:-33200}"
 cmd="${1:-}"; shift || true
@@ -68,12 +77,12 @@ start)
             exit 1
         fi
     fi
-    token="bench-$(date +%s)-$RANDOM$RANDOM"
+    token="bench-$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
     printf '%s' "$token" >"$TOKEN_FILE"
-    cid="$(docker run -d --name "$NAME" --runtime="$RUNTIME" --shm-size=512m \
+    cid="$(CUA_ENV_TOKEN="$token" docker run -d --name "$NAME" --runtime="$RUNTIME" --shm-size=512m \
         --memory=4g --memory-swap=4g \
         --label org.trycua.bench=streaming \
-        -e CUA_ENV_TOKEN="$token" -e CUA_ENV_QUIC_PORT=3212 \
+        -e CUA_ENV_TOKEN -e CUA_ENV_QUIC_PORT=3212 \
         -p "127.0.0.1:$((BASE + 11)):3211" -p "127.0.0.1:$((BASE + 12)):3212/udp" \
         -p "127.0.0.1:$((BASE + 81)):18081" \
         "$IMAGE")"
@@ -131,14 +140,27 @@ env)
     ;;
 fixture)
     MODE="${MODE:-timecode}"
-    docker cp "$HERE/../fixtures/benchfix.py" "$NAME:/tmp/benchfix.py"
+    # `docker exec` stdin, not `docker cp`, as for the driver above.
+    docker exec -i "$NAME" sh -c 'cat > /tmp/benchfix.py && chmod 0644 /tmp/benchfix.py' <"$HERE/../fixtures/benchfix.py"
     docker exec "$NAME" sh -c 'pkill -f "benchfix[.]py"; [ -r /tmp/benchfix.pid ] && kill "$(cat /tmp/benchfix.pid)"; true' 2>/dev/null
+    log=/tmp/cua-fixtures/benchfix.jsonl
+    before="$(docker exec "$NAME" sh -c "cat $log 2>/dev/null | wc -l")"
     docker exec -d -u cua "$NAME" bash -c \
         "set -a; . /run/cua-desktop/desktop.env; set +a; echo \$\$ > /tmp/benchfix.pid; exec python3 /tmp/benchfix.py --mode $MODE >/tmp/benchfix.out 2>&1"
+    ready=""
     for _ in $(seq 1 50); do
-        docker exec "$NAME" sh -c "grep -q '\"mode\": \"$MODE\"' /tmp/cua-fixtures/benchfix.jsonl 2>/dev/null" && break
+        # A line this start wrote, not one an earlier fixture left.
+        if docker exec "$NAME" sh -c "tail -n +$((before + 1)) $log 2>/dev/null | grep -q '\"mode\": \"$MODE\"'"; then
+            ready=1
+            break
+        fi
         sleep 0.2
     done
+    if [ -z "$ready" ]; then
+        echo "fixture $MODE did not start:" >&2
+        docker exec "$NAME" cat /tmp/benchfix.out >&2 || true
+        exit 1
+    fi
     echo "fixture $MODE running in $NAME"
     ;;
 *)

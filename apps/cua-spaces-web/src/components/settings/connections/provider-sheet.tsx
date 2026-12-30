@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
+import { useCopy } from "@/hooks/use-copy";
 import { importSheet, useBridge, type ProviderWay, type WayField } from "@/bridge";
 import { ProviderMark } from "@/components/settings/connections/provider-mark";
 import { Button } from "@/components/ui/button";
@@ -72,7 +73,7 @@ function ImportSheet() {
   const { core } = useBridge();
   const c = useConnectors();
   const importing = useImporting();
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy(null);
   const v = importSheet(core);
   if (!importing || !v) return null;
   const reading = importing.phase === "reading";
@@ -100,14 +101,7 @@ function ImportSheet() {
                             <code data-import-command="" className="font-mono text-xs select-all">
                               {o.command}
                             </code>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => {
-                                void navigator.clipboard?.writeText(o.command ?? "").catch(() => undefined);
-                                setCopied(true);
-                              }}
-                            >
+                            <Button size="sm" variant="ghost" onClick={() => void copy(o.command ?? "")}>
                               {copied ? <CheckIcon /> : <CopyIcon />}
                               {copied ? t("settings.connections.copied") : t("settings.connections.copy")}
                             </Button>
@@ -182,7 +176,7 @@ function DeviceCodeSheet() {
   const t = useT();
   const device = useDeviceSignIn();
   const { openExternal } = useSession();
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy(null);
   if (!device) return null;
   return (
     <Dialog open onOpenChange={(o) => !o && closeDeviceSignIn()}>
@@ -194,14 +188,7 @@ function DeviceCodeSheet() {
             <span data-device-code="" className="font-mono text-[20px] font-semibold tracking-[0.12em] select-all">
               {device.code}
             </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                void navigator.clipboard?.writeText(device.code).catch(() => undefined);
-                setCopied(true);
-              }}
-            >
+            <Button size="sm" variant="ghost" onClick={() => void copy(device.code)}>
               {copied ? <CheckIcon /> : <CopyIcon />}
               {copied ? t("settings.connections.copied") : t("settings.connections.copy")}
             </Button>
@@ -372,8 +359,8 @@ function ProviderSheet() {
     setError(null);
     const ok = await c.runWay(w, typed, choicesOf(w, filled));
     setBusy(false);
-    if (ok) close();
-    else if (w.id === "key" || w.id === "token" || w.id === "endpoint") {
+    // Done: the way closed this sheet itself, and one opened since stays.
+    if (!ok && (w.id === "key" || w.id === "token" || w.id === "endpoint")) {
       setError(
         w.id === "token"
           ? t("settings.connections.sheet.save_token_failed")

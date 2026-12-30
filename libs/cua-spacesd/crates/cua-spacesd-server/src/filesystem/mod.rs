@@ -13,6 +13,8 @@ pub mod watch;
 pub mod write;
 pub mod xattr;
 
+pub(crate) use relocate::rename_new;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -46,7 +48,7 @@ use crate::util::{duration, hex_digest, random_id, timestamp};
 
 use paths::entry_info_with_metadata;
 use relay_write::RelayedWrite;
-use runas::{Acting, RunAs};
+use runas::{Acting, HelperClient, RunAs};
 use write::{AtomicWriter, WriteTarget};
 use xattr::Attributes;
 
@@ -181,7 +183,11 @@ impl FsState {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (id, upload) in uploads {
-            let mut guard = upload.lock().await;
+            // Locked: in use, so not abandoned. Its file system may be stuck,
+            // and nothing else here may wait for that.
+            let Ok(mut guard) = upload.try_lock() else {
+                continue;
+            };
             if guard.expires <= Instant::now() {
                 if let Some(writer) = guard.writer.take() {
                     writer.abort().await;
@@ -254,17 +260,19 @@ impl FilesystemServiceImpl {
         // Opened (and closed) on a blocking thread: the path can be on the
         // Cua Volume, which this runtime serves itself.
         let (offset, length) = (body.offset, body.length);
-        let open_path = path.to_path_buf();
-        let (staged, sha) = tokio::task::spawn_blocking(move || {
+        // Like the streamed read: the file's metadata in the namespace asked for.
+        let namespace = xattr::namespace(&body.xattr_namespace)?;
+        let (open_path, meta) = (path.to_path_buf(), meta.clone());
+        let (staged, sha, entry) = tokio::task::spawn_blocking(move || {
             let file = paths::open_for_read(&open_path)?;
-            disk.stage(&file, offset, length, slot - 1)
-                .map_err(|e| crate::error::internal(format!("bulk lane: {e}")))
+            let (staged, sha) = disk
+                .stage(&file, offset, length, slot - 1)
+                .map_err(|e| crate::error::internal(format!("bulk lane: {e}")))?;
+            let entry = entry_info_with_metadata(&open_path, &meta, &namespace, true);
+            Ok::<_, Status>((staged, sha, entry))
         })
         .await
         .map_err(|e| crate::error::internal(e.to_string()))??;
-        // Like the streamed read: the file's metadata in the namespace asked for.
-        let namespace = xattr::namespace(&body.xattr_namespace)?;
-        let entry = entry_info_with_metadata(path, meta, &namespace, true);
         let messages = vec![
             Ok(ReadFileResponse {
                 message: Some(ReadMessage::Entry(entry)),
@@ -297,7 +305,7 @@ impl FilesystemServiceImpl {
 
     /// Resolves `path` for a caller: a viewer ticket may only touch its
     /// grant's `files_root` (symlinks included).
-    fn resolve_as(
+    async fn resolve_as(
         &self,
         viewer: Option<&crate::auth::ViewerGrant>,
         path: &str,
@@ -305,7 +313,13 @@ impl FilesystemServiceImpl {
         let resolved = self.resolve(path)?;
         match viewer {
             None => Ok(resolved),
-            Some(grant) => confine(grant, resolved),
+            // On a blocking thread: the path can be on the Cua Volume.
+            Some(grant) => {
+                let grant = grant.clone();
+                tokio::task::spawn_blocking(move || confine(&grant, resolved))
+                    .await
+                    .map_err(|e| crate::error::internal(e.to_string()))?
+            }
         }
     }
 
@@ -327,7 +341,7 @@ impl FilesystemServiceImpl {
         }
         let acting = self.state.runas.acting(run_as).await?;
         let path = match &acting {
-            Acting::Own(None) => self.resolve_as(viewer, path)?,
+            Acting::Own(None) => self.resolve_as(viewer, path).await?,
             Acting::Own(Some(user)) | Acting::Other(user, _) => {
                 self.state.resolver.resolve_for(user, path)?
             }
@@ -336,10 +350,37 @@ impl FilesystemServiceImpl {
     }
 }
 
+/// Answers `BeginUpload` for an upload that was already begun.
+async fn resume_upload(
+    existing: &tokio::sync::Mutex<Upload>,
+    upload_id: String,
+    path: &Path,
+) -> Result<Response<BeginUploadResponse>, Status> {
+    let mut upload = existing.lock().await;
+    if upload.path != path {
+        return Err(StatusBuilder::new(
+            Code::FailedPrecondition,
+            ErrorReason::Unspecified,
+            format!("upload id {upload_id:?} is in use for another path"),
+        )
+        .build());
+    }
+    upload.expires = Instant::now() + upload.ttl;
+    let received = upload.writer.as_ref().map(|w| w.written()).unwrap_or(0);
+    Ok(Response::new(BeginUploadResponse {
+        upload_id,
+        received_bytes: received,
+        max_chunk_bytes: MAX_CHUNK_BYTES,
+        expires_at: Some(timestamp(SystemTime::now() + upload.ttl)),
+    }))
+}
+
 /// Keeps a viewer inside its grant's `files_root`: the lexical path must be
 /// under the root, and so must the canonical form of its deepest existing
-/// ancestor (a symlink inside the root cannot lead out of it).
+/// ancestor (a symlink inside the root cannot lead out of it). Blocking.
 pub fn confine(grant: &crate::auth::ViewerGrant, path: PathBuf) -> Result<PathBuf, Status> {
+    #[cfg(test)]
+    offworker::testing::blocks();
     let denied = |why: &str| {
         StatusBuilder::new(
             Code::PermissionDenied,
@@ -414,6 +455,20 @@ fn chunk_too_large(len: usize, max: u32) -> Option<Status> {
         )
         .build()
     })
+}
+
+/// Arms a watch of `path` on a blocking thread: a recursive one walks the
+/// whole tree, which can be large or on the Cua Volume.
+async fn arm_off_worker<T: Send + 'static>(
+    path: &Path,
+    arm: impl FnOnce() -> notify::Result<T> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(arm)
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?
+        .map_err(|e| {
+            crate::error::unsupported("fs_watch", format!("cannot watch {}: {e}", path.display()))
+        })
 }
 
 async fn stat(path: &Path, follow: bool, namespace: &str) -> Result<EntryInfo, Status> {
@@ -499,6 +554,15 @@ fn list_dir_blocking(
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+/// A helper's stream, with the helper in use until it is dropped.
+fn relayed<T: Send + 'static>(client: HelperClient, stream: Streaming<T>) -> BoxStream<T> {
+    use futures_util::StreamExt as _;
+    Box::pin(stream.map(move |message| {
+        let _in_use = &client;
+        message
+    }))
+}
 
 #[tonic::async_trait]
 impl FilesystemService for FilesystemServiceImpl {
@@ -600,12 +664,7 @@ impl FilesystemService for FilesystemServiceImpl {
         match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_dir() => {
                 return Ok(Response::new(MakeDirResponse {
-                    entry: Some(entry_info_with_metadata(
-                        &path,
-                        &meta,
-                        xattr::DEFAULT_NAMESPACE,
-                        true,
-                    )),
+                    entry: Some(stat(&path, true, xattr::DEFAULT_NAMESPACE).await?),
                     created: false,
                 }))
             }
@@ -732,7 +791,7 @@ impl FilesystemService for FilesystemServiceImpl {
             body.path = path.display().to_string();
             body.run_as.clear();
             let stream = client.watch_dir(body).await?.into_inner();
-            return Ok(Response::new(Box::pin(stream)));
+            return Ok(Response::new(relayed(client, stream)));
         }
         let namespace = xattr::namespace(&body.xattr_namespace)?;
         let meta = tokio::fs::metadata(&path)
@@ -759,16 +818,12 @@ impl FilesystemService for FilesystemServiceImpl {
                 }
             })
         };
-        let armed = watch::arm(
-            &path,
-            body.recursive,
-            self.state.ctx.config().force_poll_watcher,
-            &namespace,
-            sink,
-        )
-        .map_err(|e| {
-            crate::error::unsupported("fs_watch", format!("cannot watch {}: {e}", path.display()))
-        })?;
+        let force_poll = self.state.ctx.config().force_poll_watcher;
+        let root = path.clone();
+        let armed = arm_off_worker(&path, move || {
+            watch::arm(&root, body.recursive, force_poll, &namespace, sink)
+        })
+        .await?;
         drop(events_tx);
         let (tx, rx) = mpsc::channel::<Result<WatchDirResponse, Status>>(64);
         tokio::spawn(async move {
@@ -838,15 +893,12 @@ impl FilesystemService for FilesystemServiceImpl {
                 format!("{}: not a directory", path.display()),
             ));
         }
-        let watcher = watch::BufferedWatcher::new(
-            &path,
-            body.recursive,
-            self.state.ctx.config().force_poll_watcher,
-            &namespace,
-        )
-        .map_err(|e| {
-            crate::error::unsupported("fs_watch", format!("cannot watch {}: {e}", path.display()))
-        })?;
+        let force_poll = self.state.ctx.config().force_poll_watcher;
+        let root = path.clone();
+        let watcher = arm_off_worker(&path, move || {
+            watch::BufferedWatcher::new(&root, body.recursive, force_poll, &namespace)
+        })
+        .await?;
         let id = format!("w-{}", random_id(12));
         self.state
             .watchers
@@ -918,7 +970,7 @@ impl FilesystemService for FilesystemServiceImpl {
             body.path = path.display().to_string();
             body.run_as.clear();
             let stream = client.read_file(body).await?.into_inner();
-            return Ok(Response::new(Box::pin(stream)));
+            return Ok(Response::new(relayed(client, stream)));
         }
         let namespace = xattr::namespace(&body.xattr_namespace)?;
         let meta = tokio::fs::metadata(&path)
@@ -1122,23 +1174,7 @@ impl FilesystemService for FilesystemServiceImpl {
                 .get(&body.upload_id)
                 .cloned();
             if let Some(existing) = existing {
-                let mut upload = existing.lock().await;
-                if upload.path != path {
-                    return Err(StatusBuilder::new(
-                        Code::FailedPrecondition,
-                        ErrorReason::Unspecified,
-                        format!("upload id {:?} is in use for another path", body.upload_id),
-                    )
-                    .build());
-                }
-                upload.expires = Instant::now() + upload.ttl;
-                let received = upload.writer.as_ref().map(|w| w.written()).unwrap_or(0);
-                return Ok(Response::new(BeginUploadResponse {
-                    upload_id: body.upload_id,
-                    received_bytes: received,
-                    max_chunk_bytes: MAX_CHUNK_BYTES,
-                    expires_at: Some(timestamp(SystemTime::now() + upload.ttl)),
-                }));
+                return resume_upload(&existing, body.upload_id, &path).await;
             }
         }
         let id = if body.upload_id.is_empty() {
@@ -1148,17 +1184,31 @@ impl FilesystemService for FilesystemServiceImpl {
         };
         let writer = AtomicWriter::create(target_for(path.clone(), &header)?).await?;
         let upload = Upload {
-            path,
+            path: path.clone(),
             header,
             writer: Some(writer),
             ttl,
             expires: Instant::now() + ttl,
         };
-        self.state
-            .uploads
-            .lock()
-            .expect("uploads lock")
-            .insert(id.clone(), Arc::new(tokio::sync::Mutex::new(upload)));
+        let raced = {
+            use std::collections::hash_map::Entry;
+            let mut uploads = self.state.uploads.lock().expect("uploads lock");
+            match uploads.entry(id.clone()) {
+                Entry::Occupied(entry) => Some((entry.get().clone(), upload)),
+                Entry::Vacant(entry) => {
+                    entry.insert(Arc::new(tokio::sync::Mutex::new(upload)));
+                    None
+                }
+            }
+        };
+        // Another request began the same upload meanwhile, and may have sent
+        // some of it already: that one goes on.
+        if let Some((existing, unused)) = raced {
+            if let Some(writer) = unused.writer {
+                writer.abort().await;
+            }
+            return resume_upload(&existing, id, &path).await;
+        }
         Ok(Response::new(BeginUploadResponse {
             upload_id: id,
             received_bytes: 0,

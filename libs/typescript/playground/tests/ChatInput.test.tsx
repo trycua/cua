@@ -87,3 +87,92 @@ describe('ChatInput Open VNC button', () => {
     );
   });
 });
+
+describe('ChatInput sandbox selection in a chat with messages', () => {
+  const custom = (id: string) => ({ id, name: 'Same name', url: `https://${id}.example.com` });
+  const trigger = async (listed: string[], isMobile: boolean) => {
+    await act(async () => {
+      root.render(
+        <ChatInput
+          currentInput=""
+          onInputChange={() => {}}
+          onSendMessage={() => {}}
+          onStopResponse={() => {}}
+          isGenerating={false}
+          computers={listed.map(custom)}
+          selectedComputer={custom('used')}
+          onComputerChange={() => {}}
+          availableModels={[]}
+          onModelChange={() => {}}
+          hasMessages
+          isMobile={isMobile}
+        />
+      );
+    });
+    return container.querySelector<HTMLButtonElement>('button[role="combobox"]')!;
+  };
+
+  it.each([false, true])('is locked while the sandbox exists (mobile: %s)', async (isMobile) => {
+    expect((await trigger(['used', 'other'], isMobile)).disabled).toBe(true);
+  });
+
+  it.each([false, true])(
+    'lets the user replace a sandbox that was removed (mobile: %s)',
+    async (isMobile) => {
+      const select = await trigger(['other'], isMobile);
+      expect(select.disabled).toBe(false);
+      expect(select.textContent).toBe('Sandbox');
+    }
+  );
+});
+
+describe('ChatInput Enter key', () => {
+  const pressEnter = async (vm: VM, init: KeyboardEventInit = {}, isMobile = false) => {
+    const onSendMessage = vi.fn();
+    await act(async () => {
+      root.render(
+        <ChatInput
+          currentInput="delete the file"
+          onInputChange={() => {}}
+          onSendMessage={onSendMessage}
+          onStopResponse={() => {}}
+          isGenerating={false}
+          computers={[vm]}
+          selectedComputer={vm}
+          onComputerChange={() => {}}
+          availableModels={[]}
+          onModelChange={() => {}}
+          isMobile={isMobile}
+        />
+      );
+    });
+    const event = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    // happy-dom does not take isComposing from the options
+    Object.defineProperty(event, 'isComposing', { value: init.isComposing ?? false });
+    await act(async () => {
+      container.querySelector('textarea')!.dispatchEvent(event);
+    });
+    return onSendMessage;
+  };
+
+  it.each([false, true])('sends to a running sandbox (mobile: %s)', async (isMobile) => {
+    expect(await pressEnter(makeVm(null), {}, isMobile)).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    'does not send to a stopped sandbox, like the button (mobile: %s)',
+    async (isMobile) => {
+      const stopped = { ...makeVm(null), status: 'stopped' };
+      expect(await pressEnter(stopped, {}, isMobile)).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not send while an input method is composing text', async () => {
+    expect(await pressEnter(makeVm(null), { isComposing: true })).not.toHaveBeenCalled();
+  });
+});

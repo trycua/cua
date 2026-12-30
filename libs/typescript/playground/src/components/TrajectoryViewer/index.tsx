@@ -40,6 +40,43 @@ class TrajectoryLoad {
   }
 }
 
+/** Wait for a video event. Fails if the video breaks or its trajectory is no longer shown. */
+function videoEvent(
+  video: HTMLVideoElement,
+  event: 'loadedmetadata' | 'seeked',
+  signal: AbortSignal
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const settled = new AbortController();
+    const listen = (target: EventTarget, type: string, settle: () => void) =>
+      target.addEventListener(
+        type,
+        () => {
+          settled.abort();
+          settle();
+        },
+        { signal: settled.signal }
+      );
+    const fail = () => reject(new Error('The video could not be read.'));
+    if (signal.aborted) return reject(signal.reason);
+    if (video.error) return fail();
+    listen(video, event, resolve);
+    listen(video, 'error', fail);
+    listen(signal, 'abort', () => reject(signal.reason));
+  });
+}
+
+/** Copy the frame a video is at. Null if the browser has no 2D canvas. */
+async function captureFrame(video: HTMLVideoElement): Promise<Blob | null> {
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(video, 0, 0);
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+}
+
 interface FileEntry {
   name: string;
   path: string;
@@ -71,6 +108,34 @@ interface TurnFolder {
     thought: string | null;
     model?: string; // Model name that generated the response
   };
+}
+
+/** Drags are recorded with a `path` of points, `[x, y]` or `{ x, y }`, or with both ends. */
+function withDragEnds(action: Action & { path?: unknown[] }): Action {
+  if (action.type !== 'drag' || !action.path || action.start_x !== undefined) return action;
+  const points = action.path.map((point) =>
+    Array.isArray(point) ? point : [(point as Action | null)?.x, (point as Action | null)?.y]
+  );
+  if (points.length < 2 || !points.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) {
+    return action;
+  }
+  const [start_x, start_y] = points[0];
+  const [end_x, end_y] = points[points.length - 1];
+  return { ...action, start_x, start_y, end_x, end_y };
+}
+
+type Point = [number, number];
+
+/** Where the cursor is at a turn: at its first action, or where the turns before it left it. */
+function cursorPositionAt(turns: TurnFolder[], name: string): Point | null {
+  const index = turns.findIndex((turn) => turn.name === name);
+  const own = turns[index]?.agentResponse?.cursorPositions[0];
+  if (own) return own;
+  for (let i = index - 1; i >= 0; i--) {
+    const positions = turns[i].agentResponse?.cursorPositions ?? [];
+    if (positions.length > 0) return positions[positions.length - 1];
+  }
+  return null;
 }
 
 /** Turn names come from the trajectory, so `__proto__` must be a key like any other. */
@@ -120,7 +185,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     height: 1080,
   });
   // Add state for cursor animation
-  const [cursorPosition, setCursorPosition] = useState<[number, number]>([0, 0]);
+  // Null while no turn has given a position: the cursor is then shown in the middle
+  const [cursorPosition, setCursorPosition] = useState<Point | null>(null);
   const [cursorTarget, setCursorTarget] = useState<[number, number]>([0, 0]);
   const [isAnimating, setIsAnimating] = useState<boolean>(false);
   const [isClicking, setIsClicking] = useState<boolean>(false);
@@ -134,12 +200,13 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     !!(mp4Url && jsonUrl) || !!zipUrl || !!(files && files.length > 0)
   );
 
-  // Why the zip archive could not be loaded
+  // Why the trajectory could not be loaded
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const animationRef = useRef<number | null>(null);
   const clickAnimationRef = useRef<number | null>(null);
   const dragAnimationRef = useRef<number | null>(null);
+  const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Control bar dragging state - x is percentage from left, bottom is percentage from bottom
   const [controlBarPosition, setControlBarPosition] = useState<{
@@ -327,23 +394,23 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
             }
           } else if (outputType === 'computer_call') {
             if (Object.keys(output.action || {}).length > 0) {
-              const action = { keys: [], ...toAction(output.action) } as unknown as Action;
+              const action = withDragEnds({
+                keys: [],
+                ...toAction(output.action),
+              } as unknown as Action);
               result.actions.push(action);
               // Extract cursor position if available
-              if (
-                action.type === 'drag' &&
-                action.start_x !== undefined &&
-                action.start_y !== undefined &&
-                action.end_x !== undefined &&
-                action.end_y !== undefined
-              ) {
-                // For drag actions, store both start and end positions
-                const startPosition: [number, number] = [action.start_x, action.start_y];
-                const endPosition: [number, number] = [action.end_x, action.end_y];
-                result.cursorPositions.push(startPosition, endPosition);
-              } else if (action.x !== undefined && action.y !== undefined) {
-                const position: [number, number] = [action.x, action.y];
-                result.cursorPositions.push(position);
+              const points: unknown[][] =
+                action.type === 'drag' && action.start_x !== undefined
+                  ? [
+                      [action.start_x, action.start_y],
+                      [action.end_x, action.end_y],
+                    ]
+                  : [[action.x, action.y]];
+              if (points.flat().every((value) => value != null && Number.isFinite(Number(value)))) {
+                result.cursorPositions.push(
+                  ...points.map(([x, y]): Point => [Number(x), Number(y)])
+                );
               }
 
               // // Determine action type
@@ -377,42 +444,19 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     []
   );
 
-  const getCursorPosition = useCallback(
-    (selectedFolder: string | null): [number, number] | null => {
-      if (!selectedFolder || folders.length === 0) return [50, 50]; // Default to middle
-
-      // Find the index of the current folder
-      const currentIndex = folders.findIndex((folder) => folder.name === selectedFolder);
-      if (currentIndex === -1) return [50, 50]; // Default if folder not found
-
-      // Check current folder first
-      const currentFolder = folders[currentIndex];
-      if ((currentFolder.agentResponse?.cursorPositions?.length ?? 0) > 0) {
-        return currentFolder.agentResponse!.cursorPositions[0];
-      }
-
-      // Search backwards through previous folders
-      for (let i = currentIndex - 1; i >= 0; i--) {
-        const prevFolder = folders[i];
-        if ((prevFolder.agentResponse?.cursorPositions?.length ?? 0) > 0) {
-          // Get the last position from the array
-          return prevFolder.agentResponse!.cursorPositions[
-            prevFolder.agentResponse!.cursorPositions.length - 1
-          ];
-        }
-      }
-
-      // No position found, default to middle
-      return [originalDimensions.width / 2, originalDimensions.height / 2];
-    },
-    [folders, originalDimensions.width, originalDimensions.height]
-  );
+  const showTurn = useCallback((turns: TurnFolder[], name: string) => {
+    setSelectedFolder(name);
+    const position = cursorPositionAt(turns, name);
+    setCursorPosition(position);
+    if (position) setCursorTarget(position);
+  }, []);
 
   const processFiles = useCallback(
     (files: File[], load: TrajectoryLoad) => {
       if (!files || files.length === 0) return;
 
       setIsLoading(true);
+      setLoadError(null);
       const turnFolders = createTurnFolders();
 
       // First identify the trajectory folder structure
@@ -431,7 +475,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       }
 
       if (!trajectoryFolderName) {
-        console.error('Could not find a valid trajectory folder with turn_XXX subfolders');
+        const message = 'Could not find a valid trajectory folder with turn_XXX subfolders';
+        console.error(message);
+        setLoadError(message);
         setIsLoading(false);
         return;
       }
@@ -444,13 +490,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         );
         setFolders(sortedFolders);
         if (sortedFolders.length > 0) {
-          setSelectedFolder(sortedFolders[0].name);
-          // Initialize cursor position with the first folder's cursor position
-          const initialPosition = getCursorPosition(sortedFolders[0].name);
-          if (initialPosition) {
-            setCursorPosition(initialPosition);
-            setCursorTarget(initialPosition);
-          }
+          showTurn(sortedFolders, sortedFolders[0].name);
         }
 
         // Set loading to false once processing is complete
@@ -520,7 +560,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       updateFolders();
       setIsLoading(false);
     },
-    [parseAgentResponse, getCursorPosition]
+    [parseAgentResponse, showTurn]
   );
 
   // Function to animate the click action
@@ -641,6 +681,17 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     }
   }, []);
 
+  // Drop a move to the next turn that is still being animated: it would end by selecting that turn
+  const cancelAdvance = useCallback(() => {
+    clearTimeout(advanceTimerRef.current);
+    if (clickAnimationRef.current !== null) cancelAnimationFrame(clickAnimationRef.current);
+    if (dragAnimationRef.current !== null) cancelAnimationFrame(dragAnimationRef.current);
+    setIsAnimating(false);
+    setIsClicking(false);
+    setIsDragging(false);
+    setCursorScale(1);
+  }, []);
+
   const goToNextFolder = useCallback(() => {
     if (!selectedFolder || folders.length === 0) return;
 
@@ -651,7 +702,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     // If at the last folder and autoLoop is enabled, go back to the first folder
     if (currentIndex >= folders.length - 1) {
       if (autoLoop) {
-        setSelectedFolder(folders[0].name);
+        showTurn(folders, folders[0].name);
       }
       return;
     }
@@ -664,8 +715,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     const hasClickAction = nextFolderData.agentResponse?.actions?.some(
       (action) => action.type === 'click' || action.type === 'double_click'
     );
-    const hasDragAction = nextFolderData.agentResponse?.actions?.some(
-      (action) => action.type === 'drag'
+    const dragAction = nextFolderData.agentResponse?.actions?.find(
+      (action) => action.type === 'drag' && action.start_x !== undefined
     );
 
     if ((nextFolderData.agentResponse?.cursorPositions?.length ?? 0) > 0) {
@@ -675,46 +726,40 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       setIsAnimating(true);
 
       // Check if this is a drag action
-      if (hasDragAction) {
-        // Find the drag action
-        const dragAction = nextFolderData.agentResponse?.actions?.find(
-          (action) => action.type === 'drag'
-        );
-        if (dragAction) {
-          // Set up drag animation
-          const dragStartPos: [number, number] = [dragAction.start_x, dragAction.start_y];
-          const dragEndPos: [number, number] = [dragAction.end_x, dragAction.end_y];
-          // After cursor reaches start position, begin drag animation
-          setTimeout(() => {
-            // Start drag animation
-            setDragStart(dragStartPos);
-            setDragEnd(dragEndPos);
-            setIsDragging(true);
-            setDragProgress(0);
+      if (dragAction) {
+        // Set up drag animation
+        const dragStartPos: [number, number] = [dragAction.start_x, dragAction.start_y];
+        const dragEndPos: [number, number] = [dragAction.end_x, dragAction.end_y];
+        // After cursor reaches start position, begin drag animation
+        advanceTimerRef.current = setTimeout(() => {
+          // Start drag animation
+          setDragStart(dragStartPos);
+          setDragEnd(dragEndPos);
+          setIsDragging(true);
+          setDragProgress(0);
 
-            // Force cursor position to start position
-            setCursorPosition(dragStartPos);
+          // Force cursor position to start position
+          setCursorPosition(dragStartPos);
+          setIsAnimating(false);
+
+          animateDrag(dragStartPos, dragEndPos, () => {
+            // After drag animation completes
+            setIsDragging(false);
             setIsAnimating(false);
+            setSelectedFolder(nextFolder);
 
-            animateDrag(dragStartPos, dragEndPos, () => {
-              // After drag animation completes
-              setIsDragging(false);
-              setIsAnimating(false);
-              setSelectedFolder(nextFolder);
-
-              // Scroll the next folder into view within the sidebar only
-              if (scroll) {
-                scrollFolderIntoView(nextFolder);
-              }
-            });
-          }, 500); // Give time for cursor to move to start position
-        }
+            // Scroll the next folder into view within the sidebar only
+            if (scroll) {
+              scrollFolderIntoView(nextFolder);
+            }
+          });
+        }, 500); // Give time for cursor to move to start position
       }
       // If this is a click action, start with cursor movement, then do click animation
       else if (hasClickAction) {
         // First animate cursor to position
         // After cursor movement completes, do click animation
-        setTimeout(() => {
+        advanceTimerRef.current = setTimeout(() => {
           animateClick(() => {
             // After click animation completes, reveal next frame
             setSelectedFolder(nextFolder);
@@ -728,7 +773,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         }, 500); // Give time for cursor to move to position
       } else {
         // After animation completes (transition is 500ms), update selected folder
-        setTimeout(() => {
+        advanceTimerRef.current = setTimeout(() => {
           setSelectedFolder(nextFolder);
           setIsAnimating(false);
 
@@ -747,7 +792,16 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         scrollFolderIntoView(nextFolder);
       }
     }
-  }, [folders, selectedFolder, scroll, animateClick, animateDrag, scrollFolderIntoView, autoLoop]);
+  }, [
+    folders,
+    selectedFolder,
+    scroll,
+    animateClick,
+    animateDrag,
+    scrollFolderIntoView,
+    autoLoop,
+    showTurn,
+  ]);
 
   const togglePlayback = () => {
     setIsPlaying(!isPlaying);
@@ -827,8 +881,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     // Only animate if not at target already
     if (
       isAnimating &&
-      (cursorPosition[0] !== cursorTarget[0] || cursorPosition[1] !== cursorTarget[1])
+      (cursorPosition?.[0] !== cursorTarget[0] || cursorPosition[1] !== cursorTarget[1])
     ) {
+      const from = cursorPosition ?? [originalDimensions.width / 2, originalDimensions.height / 2];
       // Calculate step sizes for smooth animation
       const startTime = performance.now();
       const duration = 100; // 100ms animation for movement
@@ -841,8 +896,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         const easeProgress = 1 - (1 - progress) ** 3;
 
         // Calculate new position
-        const newX = cursorPosition[0] + (cursorTarget[0] - cursorPosition[0]) * easeProgress;
-        const newY = cursorPosition[1] + (cursorTarget[1] - cursorPosition[1]) * easeProgress;
+        const newX = from[0] + (cursorTarget[0] - from[0]) * easeProgress;
+        const newY = from[1] + (cursorTarget[1] - from[1]) * easeProgress;
 
         setCursorPosition([newX, newY]);
 
@@ -861,7 +916,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         }
       };
     }
-  }, [isAnimating, cursorPosition, cursorTarget]);
+  }, [isAnimating, cursorPosition, cursorTarget, originalDimensions]);
 
   // Get cursor position for the selected folder, checking previous folders if needed
   // Get previous screenshot for the selected folder if current folder has none
@@ -961,30 +1016,14 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       // Seek to the frame time
       video.currentTime = frameIndex;
 
-      await new Promise<void>((resolve) => {
-        video.onseeked = () => resolve();
-      });
+      await videoEvent(video, 'seeked', load.signal);
 
-      // Draw frame to canvas
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
-
-      if (ctx) {
-        ctx.drawImage(video, 0, 0);
-
-        // Convert to blob and create URL
-        const frameBlob = await new Promise<Blob>((resolve) => {
-          canvas.toBlob((blob) => {
-            resolve(blob!);
-          }, 'image/png');
-        });
-
-        return load.signal.aborted ? null : load.createUrl(frameBlob);
-      }
+      const frame = await captureFrame(video);
+      if (frame && !load.signal.aborted) return load.createUrl(frame);
     } catch (error) {
-      console.error('[Trajectory Viewer] Error extracting frame:', error);
+      if (!load.signal.aborted) {
+        console.error('[Trajectory Viewer] Error extracting frame:', error);
+      }
     } finally {
       extractingFrameRef.current = false;
     }
@@ -1040,6 +1079,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       const { signal } = load;
       try {
         setIsLoading(true);
+        setLoadError(null);
 
         // Fetch both files in parallel
         const [mp4, json] = await Promise.all([
@@ -1117,12 +1157,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         video.muted = true;
         video.preload = 'metadata';
 
-        await new Promise((resolve, reject) => {
-          video.onloadedmetadata = resolve;
-          video.onerror = reject;
-        });
+        await videoEvent(video, 'loadedmetadata', signal);
 
-        if (signal.aborted) return;
         // Store video ref for lazy loading
         videoRef.current = video;
         videoLoadRef.current = load;
@@ -1139,23 +1175,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           const firstTurnName = firstScreenshot.turn_name;
 
           video.currentTime = firstScreenshot.frame_index || 0;
-          await new Promise((resolve) => {
-            video.onseeked = () => resolve(undefined);
-          });
+          await videoEvent(video, 'seeked', signal);
 
-          const canvas = document.createElement('canvas');
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          const ctx = canvas.getContext('2d');
-
-          if (ctx) {
-            ctx.drawImage(video, 0, 0);
-            const frameBlob = await new Promise<Blob>((resolve) => {
-              canvas.toBlob((blob) => resolve(blob!), 'image/png');
-            });
-
-            turnFolders[firstTurnName].screenshot = load.createUrl(frameBlob);
-          }
+          const frame = await captureFrame(video);
+          if (frame) turnFolders[firstTurnName].screenshot = load.createUrl(frame);
         }
 
         if (signal.aborted) return;
@@ -1170,24 +1193,17 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           });
 
         setFolders(sortedFolders);
-        setSelectedFolder(sortedFolders[0]?.name || null);
+        if (sortedFolders.length > 0) showTurn(sortedFolders, sortedFolders[0].name);
+        else setSelectedFolder(null);
         setIsLoading(false);
-
-        // Initialize cursor position
-        if (sortedFolders.length > 0) {
-          const initialPosition = getCursorPosition(sortedFolders[0].name);
-          if (initialPosition) {
-            setCursorPosition(initialPosition);
-            setCursorTarget(initialPosition);
-          }
-        }
       } catch (error) {
         if (signal.aborted) return;
         console.error('[Trajectory Viewer] Error processing MP4 and JSON files:', error);
+        setLoadError(getErrorMessage(error));
         setIsLoading(false);
       }
     },
-    [parseAgentResponse, getCursorPosition]
+    [parseAgentResponse, showTurn]
   );
 
   // The processing functions change as folders load, which must not start the same load again
@@ -1201,10 +1217,11 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     processRef.current.processMP4Json(mp4Url, jsonUrl, load);
     return () => {
       load.end();
+      cancelAdvance();
       videoRef.current = null;
       videoLoadRef.current = null;
     };
-  }, [mp4Url, jsonUrl]);
+  }, [mp4Url, jsonUrl, cancelAdvance]);
 
   // Lazy load frame when selected folder changes
   useEffect(() => {
@@ -1221,16 +1238,22 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     if (!files || files.length === 0) return;
     const load = new TrajectoryLoad();
     processRef.current.processFiles(files, load);
-    return () => load.end();
-  }, [files]);
+    return () => {
+      load.end();
+      cancelAdvance();
+    };
+  }, [files, cancelAdvance]);
 
   // Process zip URL when provided
   useEffect(() => {
     if (!zipUrl) return;
     const load = new TrajectoryLoad();
     processRef.current.processZipUrl(zipUrl, load);
-    return () => load.end();
-  }, [zipUrl]);
+    return () => {
+      load.end();
+      cancelAdvance();
+    };
+  }, [zipUrl, cancelAdvance]);
 
   return (
     <div className={'flex aspect-auto h-full flex-col overflow-hidden'}>
@@ -1368,7 +1391,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                       ref={(el) => {
                         folderRefs.current[folder.name] = el;
                       }}
-                      onClick={() => setSelectedFolder(folder.name)}
+                      onClick={() => {
+                        cancelAdvance();
+                        showTurn(folders, folder.name);
+                      }}
                       type="button"
                     >
                       {/* Chat message bubble */}
@@ -1525,8 +1551,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                     <div
                       className="pointer-events-none absolute"
                       style={{
-                        left: `${((cursorPosition[0] || originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
-                        top: `${((cursorPosition[1] || originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
+                        left: `${((cursorPosition?.[0] ?? originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
+                        top: `${((cursorPosition?.[1] ?? originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
                         transform: `translate(-25%, -5%) scale(${cursorScale})`,
                         zIndex: 10,
                       }}
@@ -1611,8 +1637,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                           <div
                             className="pointer-events-none absolute"
                             style={{
-                              left: `${((cursorPosition[0] || originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
-                              top: `${((cursorPosition[1] || originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
+                              left: `${((cursorPosition?.[0] ?? originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
+                              top: `${((cursorPosition?.[1] ?? originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
                               transform: `translate(-50%, -25%) scale(${cursorScale})`,
                               zIndex: 10,
                               transition: isAnimating

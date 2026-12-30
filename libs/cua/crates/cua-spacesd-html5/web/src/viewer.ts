@@ -208,6 +208,7 @@ export class Viewer {
       };
     } else {
       this.uplink = null;
+      this.stopMic();
       if (grant && !grant.granted && grant.deniedReason) this.buttons.get("mic")?.setAttribute("title", `Microphone unavailable: ${grant.deniedReason}`);
     }
     this.updateButtons();
@@ -229,6 +230,8 @@ export class Viewer {
       wireInput: false,
       audio: this.support.audioWorklet,
       onStatus: (status, detail) => {
+        // Nothing hears the microphone any more: do not keep recording.
+        if (status === "ended" || status === "failed") this.stopMic();
         if (status === "streaming") this.status("streaming");
         else if (status === "reconnecting") this.status("reconnecting", "Reconnecting…");
         else if (status === "ended") this.status("failed", detail ? `The stream ended: ${detail}` : "The stream ended.");
@@ -246,7 +249,9 @@ export class Viewer {
       },
       onAudioConfig: (config) => this.onAudioConfig(config),
       onServerError: (payload) => {
-        if (payload.code === "audio_uplink_denied") this.toast("The sandbox refused the microphone.", "warn");
+        if (payload.code !== "audio_uplink_denied") return;
+        this.stopMic();
+        this.toast("The sandbox refused the microphone.", "warn");
       },
     });
     session.setAudioMuted(this.state.muted);
@@ -301,12 +306,16 @@ export class Viewer {
     this.mic?.reconfigure(this.uplink);
   }
 
+  private stopMic(): void {
+    this.mic?.stop();
+    this.mic = null;
+    this.state.mic = false;
+    this.updateButtons();
+  }
+
   private async toggleMic(): Promise<void> {
     if (this.mic) {
-      this.mic.stop();
-      this.mic = null;
-      this.state.mic = false;
-      this.updateButtons();
+      this.stopMic();
       return;
     }
     if (!this.uplink || !this.session) {

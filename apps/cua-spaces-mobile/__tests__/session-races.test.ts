@@ -54,6 +54,21 @@ describe("a session that ends while something of it is still under way", () => {
     expect(mockRevoke.mock.calls.map((c) => (c[0] as { token: string }).token)).toEqual(["r1", "r2"]);
   });
 
+  it("a refresh whose new token is being saved while the person signs out gives that token to nobody", async () => {
+    const { session, keychain, save } = launch();
+    await save({ accessToken: "a", refreshToken: "r1", expiresAt: EXPIRED });
+    mockRefresh.mockResolvedValue({ accessToken: "a2", refreshToken: "r2", expiresIn: 3600 });
+    let write!: () => void;
+    keychain.setItemAsync.mockImplementationOnce(() => new Promise<void>((r) => (write = r)));
+    const token = session.accessToken().catch((e: Error) => e.message);
+    await settle();
+    const out = session.signOut();
+    await settle();
+    write();
+    expect(await token).toBe("Not signed in.");
+    await out;
+  });
+
   it("Keychain writes land in the order they were asked for: signing out during a slow save leaves nothing behind", async () => {
     const { session, keychain, save } = launch();
     const real = keychain.setItemAsync.getMockImplementation()!;

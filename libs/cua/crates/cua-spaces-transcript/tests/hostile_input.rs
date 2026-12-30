@@ -1,7 +1,9 @@
 //! Recordings are untrusted: a few bytes of terminal output, or a header, must
 //! never crash the renderer, exhaust memory or keep it busy forever.
 
-use cua_spaces_transcript::{CastPlayer, TerminalEmulator, render_frame_document};
+use cua_spaces_transcript::{
+    CastPlayer, ClaudeCodeParser, RenderedFrame, TerminalEmulator, render_frame_document,
+};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -99,4 +101,18 @@ fn leaving_the_alternate_screen_restores_the_primary() {
     let left = render(8, 2, "main\x1b[?1049halt\x1b[?1049l!".into());
     assert_eq!(left.screen.lines(), ["main!", ""]);
     assert!(!left.screen.is_alternate_screen);
+}
+
+/// Every working-indicator row is searched for a token count.
+#[test]
+fn a_screen_full_of_digits_parses_in_linear_time() {
+    let row = format!("* {}", "1".repeat(4094));
+    let stream = format!("\x1b[?1049h{}", row.repeat(128));
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let frame = RenderedFrame::render_stream(&stream, 4096, 128, None, None);
+        let _ = sender.send(ClaudeCodeParser::new().parse(&frame).elements.len());
+    });
+    let elements = receiver.recv_timeout(Duration::from_secs(5));
+    assert_eq!(elements, Ok(128), "still busy, or a row was lost");
 }

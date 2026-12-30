@@ -5,10 +5,13 @@ from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, Callable, Dict, List, TypeVar
 
+import cv2
 import easyocr
 import numpy as np
 import torch
 from PIL import Image
+
+from .models import clip_box
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +24,16 @@ _T = TypeVar("_T")
 
 # EasyOCR readers are shared, so only one call runs at a time.
 _ocr_slot = threading.Lock()
+
+# EasyOCR downloads every model through the same "temp.zip", so two readers that load
+# at once corrupt each other's files. Reentrant: _ensure_reader holds it for the cache.
+_load_lock = threading.RLock()
+
+
+def load_reader(**options: Any) -> easyocr.Reader:
+    """Load an English EasyOCR reader, one at a time in this process."""
+    with _load_lock:
+        return easyocr.Reader(["en"], **options)
 
 
 def run_with_timeout(func: Callable[[], _T], seconds: float) -> _T:
@@ -81,34 +94,34 @@ class OCRProcessor:
 
         Uses a class-level cached reader to avoid reinitializing on every instance.
         """
-        # First check if we already have a class-level reader
-        if OCRProcessor._shared_reader is not None:
-            self.reader = OCRProcessor._shared_reader
-            return
+        with _load_lock:
+            # First check if we already have a class-level reader
+            if OCRProcessor._shared_reader is not None:
+                self.reader = OCRProcessor._shared_reader
+                return
 
-        # Otherwise initialize a new one
-        if self.reader is None:
-            try:
-                logger.info("Initializing EasyOCR reader...")
-                import easyocr
+            # Otherwise initialize a new one
+            if self.reader is None:
+                try:
+                    logger.info("Initializing EasyOCR reader...")
 
-                # Use GPU if available
-                use_gpu = self.device in ["cuda", "mps"]
-                self.reader = easyocr.Reader(["en"], gpu=use_gpu)
+                    # Use GPU if available
+                    use_gpu = self.device in ["cuda", "mps"]
+                    self.reader = load_reader(gpu=use_gpu)
 
-                # Verify reader initialization
-                if self.reader is None:
-                    raise ValueError("Failed to initialize EasyOCR reader")
+                    # Verify reader initialization
+                    if self.reader is None:
+                        raise ValueError("Failed to initialize EasyOCR reader")
 
-                # Cache the reader at class level
-                OCRProcessor._shared_reader = self.reader
+                    # Cache the reader at class level
+                    OCRProcessor._shared_reader = self.reader
 
-                logger.info(f"EasyOCR reader initialized successfully with GPU={use_gpu}")
-            except Exception as e:
-                logger.error(f"Failed to initialize EasyOCR reader: {str(e)}")
-                # Set to a placeholder that will be checked
-                self.reader = None
-                raise RuntimeError(f"EasyOCR initialization failed: {str(e)}") from e
+                    logger.info(f"EasyOCR reader initialized successfully with GPU={use_gpu}")
+                except Exception as e:
+                    logger.error(f"Failed to initialize EasyOCR reader: {str(e)}")
+                    # Set to a placeholder that will be checked
+                    self.reader = None
+                    raise RuntimeError(f"EasyOCR initialization failed: {str(e)}") from e
 
     def detect_text(
         self, image: Image.Image, confidence_threshold: float = 0.5, timeout_seconds: int = 5
@@ -136,8 +149,8 @@ class OCRProcessor:
                 logger.error("OCR reader is None after initialization")
                 return []
 
-            # Convert PIL Image to numpy array
-            image_np = np.array(image)
+            # EasyOCR takes arrays in BGR channel order
+            image_np = cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
             try:
                 reader = self.reader
@@ -160,20 +173,23 @@ class OCRProcessor:
             for box, text, conf in results:
                 # Ensure conf is float
                 conf_float = float(conf)
-                if conf_float < confidence_threshold:
+                if not conf_float >= confidence_threshold:  # also NaN
                     continue
 
                 # Convert box format to [x1, y1, x2, y2]
                 # Ensure box points are properly typed as float
-                x1 = min(float(point[0]) for point in box) / img_width
-                y1 = min(float(point[1]) for point in box) / img_height
-                x2 = max(float(point[0]) for point in box) / img_width
-                y2 = max(float(point[1]) for point in box) / img_height
+                xs = [float(point[0]) for point in box]
+                ys = [float(point[1]) for point in box]
+                # The margin around slanted text reaches past the edge of the image
+                clipped = clip_box(min(xs), min(ys), max(xs), max(ys), img_width, img_height)
+                if clipped is None:
+                    continue
+                x1, y1, x2, y2 = clipped
 
                 detections.append(
                     {
                         "type": "text",
-                        "bbox": [x1, y1, x2, y2],
+                        "bbox": [x1 / img_width, y1 / img_height, x2 / img_width, y2 / img_height],
                         "content": text,
                         "confidence": conf,
                         "interactivity": False,  # Text is typically non-interactive

@@ -104,6 +104,61 @@ impl SdkAdapter {
         }))
     }
 
+    fn check_active(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.suspended.load(std::sync::atomic::Ordering::Acquire),
+            "runtime authorization suspended"
+        );
+        Ok(())
+    }
+
+    /// Raw display-only pixels from the SDK. Policy checks and masking happen
+    /// before a frame reaches the live adapter or any preview cache.
+    pub async fn capture_frame(
+        &self,
+        display_id: Option<String>,
+        filter: crate::CaptureFilter,
+    ) -> anyhow::Result<Arc<cua_driver_core::image_utils::RgbaFrame>> {
+        self.check_active()?;
+        let frame = self.driver.capture_frame(display_id, filter).await?;
+        self.check_active()?;
+        Ok(frame)
+    }
+
+    pub async fn default_apps(&self) -> anyhow::Result<crate::DefaultApps> {
+        self.check_active()?;
+        let apps = self.driver.default_apps().await?;
+        self.check_active()?;
+        Ok(apps)
+    }
+
+    pub async fn active_context(&self) -> anyhow::Result<crate::ActiveContext> {
+        self.check_active()?;
+        let context = self.driver.active_context().await?;
+        self.check_active()?;
+        Ok(context)
+    }
+
+    pub async fn screen_lock(&self) -> anyhow::Result<crate::ScreenLockStatus> {
+        self.check_active()?;
+        Ok(self.driver.screen_lock().await?)
+    }
+
+    /// Cancellable long poll. A repeated state indicates a timeout.
+    pub async fn wait_for_screen_lock_change(
+        &self,
+        after: crate::ScreenLockState,
+        timeout_ms: u32,
+    ) -> anyhow::Result<crate::ScreenLockStatus> {
+        self.check_active()?;
+        let status = self
+            .driver
+            .wait_for_screen_lock_change(after, timeout_ms)
+            .await?;
+        self.check_active()?;
+        Ok(status)
+    }
+
     pub fn driver(&self) -> Arc<CuaDriver> {
         self.driver.clone()
     }

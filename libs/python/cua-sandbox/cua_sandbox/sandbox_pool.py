@@ -165,8 +165,12 @@ async def create_pool(
     name), or updates the pool of that name. ``kind``, ``runtime``, ``cpu``,
     ``memory``, ``env`` and ``services`` mean what they mean in
     :meth:`Sandbox.create`. Returns at once; its sandboxes start in the
-    background (see the module docs for ``min``, ``max`` and ``idle``)."""
-    from cua_sandbox._sdk import native
+    background (see the module docs for ``min``, ``max`` and ``idle``).
+
+    The daemon starts the sandboxes from the image itself, so an image with
+    steps to build (``.run()``, ``.copy()`` ...) or a registry secret raises
+    :class:`~cua_sandbox.Unsupported`."""
+    from cua_sandbox._sdk import Unsupported, native
     from cua_sandbox.image import Image, registry_image
     from cua_sandbox.options import parse_memory
 
@@ -179,14 +183,28 @@ async def create_pool(
             raise ValueError("pass memory= or memory_mb=, not both")
         memory_mb = parse_memory(memory)
     os_type = None
+    ports: list[int] = []
+    env = dict(env or {})
     if isinstance(image, Image):
         ref = registry_image(image)
         if not ref:
             raise ValueError(
                 "a pool needs a registry image (Image.from_registry(...), Image.linux())"
             )
+        if image._layers or image._files:
+            raise Unsupported(
+                "a pool cannot run the steps of an image (.run(), .copy(), .apt_install() ...); "
+                "build and push the image, then create the pool from its registry reference"
+            )
+        if image._secret is not None:
+            raise Unsupported(
+                "a pool cannot use the registry secret of an image; log in to the registry on "
+                "this machine instead"
+            )
         kind = kind or image.kind
         os_type = image.os_type
+        ports = [int(p) for p in image._ports]
+        env = {**dict(image._env), **env}
     else:
         ref = str(image)
     options = native().PoolCreateOptions(
@@ -197,7 +215,8 @@ async def create_pool(
         os=os_type,
         cpus=cpu,
         memory_mb=memory_mb,
-        env=dict(env or {}),
+        env=env,
+        ports=ports,
         services={k: int(v) for k, v in (services or {}).items()},
         min=min,
         max=max,

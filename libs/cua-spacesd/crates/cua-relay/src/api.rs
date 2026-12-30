@@ -6,7 +6,8 @@
 //! - `GET  /.well-known/jwks.json`: the assertion signing key.
 //! - `GET  /v1/info`
 //! - `POST /v1/machines` (account): register a machine, get its token.
-//! - `GET  /v1/machines` (account): owned + shared machines.
+//! - `GET  /v1/machines` (account): owned + shared machines. A connected chat
+//!   gets its owner's Cua Live computers, in brief ([`crate::connector`]).
 //! - `GET | PATCH | DELETE /v1/machines/{id}`: removing a computer detaches
 //!   the Spaces it provided (records whose `host` it is): they are kept, not
 //!   listed and refused (403, "its computer was removed from the account")
@@ -400,10 +401,18 @@ pub(crate) async fn account_caller(
     }
 }
 
-fn view(relay: &Relay, headers: &HeaderMap, record: &MachineRecord, role: Role) -> MachineView {
-    let live = relay.machine(&record.id).filter(
+/// The connection of `record`'s computer, while it is online.
+pub(crate) fn live(
+    relay: &Relay,
+    record: &MachineRecord,
+) -> Option<std::sync::Arc<crate::server::Machine>> {
+    relay.machine(&record.id).filter(
         |m| matches!(&m.registrant, Registrant::Account(owner) if owner == &record.owner.id),
-    );
+    )
+}
+
+fn view(relay: &Relay, headers: &HeaderMap, record: &MachineRecord, role: Role) -> MachineView {
+    let live = live(relay, record);
     let clients = live
         .as_ref()
         .map(|m| {
@@ -614,7 +623,6 @@ async fn register(
             .and_then(|g| g.device().map(str::to_owned)),
     };
     let is_new = existing.is_none();
-    let old_allow = existing.map(|r| r.allow).unwrap_or_default();
     // A brand-new machine still needs only the account token (hosting never
     // enrolls the host as a client), but one that arrives with neither an
     // enrolled device's signature (the device session already verified
@@ -657,6 +665,24 @@ async fn register(
     if !crate::valid_machine_id(&body.id) {
         return directory_error(DirectoryError::Invalid("invalid machine id".into()));
     }
+    // Team-only sharing (hosted relay): the people a registration shares with
+    // are checked like the ones a `PATCH` adds.
+    #[cfg(feature = "hosted")]
+    if let Err(r) = crate::team_sharing::check_added_shares(
+        &relay,
+        &body.id,
+        &who.account,
+        existing.as_ref().filter(|r| r.owner.id == who.account),
+        &crate::directory::MachinePatch {
+            allow: body.allow.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        return r;
+    }
+    let old_allow = existing.map(|r| r.allow).unwrap_or_default();
     // Single use: of two registrations racing on one code only one spends it.
     if let Some(p) = &pairing {
         // Re-check after body extraction: the minting device may have been
@@ -780,7 +806,20 @@ async fn register(
     }
 }
 
-async fn list(State(relay): State<Relay>, caller: Caller, headers: HeaderMap) -> Response {
+async fn list(State(relay): State<Relay>, headers: HeaderMap) -> Response {
+    if crate::connector::presents_connector(&headers) {
+        return match crate::connector::caller(&relay, &headers, Route::Machines).await {
+            Ok((who, _)) => {
+                let machines = crate::connector::machines(&relay, &who);
+                Json(serde_json::json!({ "machines": machines })).into_response()
+            }
+            Err((status, message)) => error(status, message),
+        };
+    }
+    let caller = match caller(&relay, &headers).await {
+        Ok(caller) => caller,
+        Err(refused) => return refused,
+    };
     // A signed-in device that is not enrolled (never, waiting for
     // approval, expired) and so sends no device session still sees which
     // machines the account has, so the apps can list them with a
@@ -1035,7 +1074,15 @@ async fn patch_one(
     }
     // Team-only sharing (hosted relay).
     #[cfg(feature = "hosted")]
-    if let Err(r) = crate::team_sharing::check_added_shares(&relay, &id, &before, &patch).await {
+    if let Err(r) = crate::team_sharing::check_added_shares(
+        &relay,
+        &id,
+        &before.owner.id,
+        Some(&before),
+        &patch,
+    )
+    .await
+    {
         return r;
     }
     let actor = caller.actor();

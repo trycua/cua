@@ -205,6 +205,21 @@ private func pointerEvents(in text: String) -> [[String: Any]] {
         if case let .key(key, _, _, _) = enter.first { #expect(key == "enter") } else { Issue.record("\(enter)") }
     }
 
+    /// AppKit's characters for F5 are a private-use code point, which names
+    /// no key on the Space; the HTML5 viewer sends "f5".
+    @Test func functionKeysGoByName() {
+        let window = offscreenWindow(CGSize(width: 100, height: 100))
+        let codes: [UInt16] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,
+                               105, 107, 113, 106, 64, 79, 80, 90]
+        var keys = codes.enumerated().map { (code: $1, scalar: 0xF704 + UInt32($0), name: "f\($0 + 1)") }
+        keys.append((code: 114, scalar: 0xF746, name: "insert"))
+        for (code, scalar, name) in keys {
+            let characters = String(Character(Unicode.Scalar(scalar)!))
+            let event = key(characters, [.function], keyCode: code, in: window)
+            #expect(InputEncoder.keyName(for: event) == name)
+        }
+    }
+
     /// A Linux or Windows guest gets ⌘ chords as Control chords (Command
     /// would arrive as Super); a macOS or unknown guest keeps ⌘.
     @Test func commandGoesAsControlToALinuxGuest() {
@@ -591,6 +606,36 @@ private func pointerEvents(in text: String) -> [[String: Any]] {
                                          charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45)!)
         #expect(keys == ["command+n down", "command+n up"], "the chord reached the Space")
         #expect(!shortcutFired, "the app's ⌘N did not run")
+    }
+
+    /// A press or release of one mouse button at (100, 100) in the window.
+    /// `NSEvent.mouseEvent` cannot say which button it is.
+    private final class ButtonEvent: NSEvent {
+        private let button: Int
+        init(button: Int) {
+            self.button = button
+            super.init()
+        }
+        required init?(coder: NSCoder) { fatalError("not used") }
+        override var buttonNumber: Int { button }
+        override var locationInWindow: NSPoint { NSPoint(x: 100, y: 100) }
+        override var modifierFlags: NSEvent.ModifierFlags { [] }
+    }
+
+    /// The wire has a left, right and middle button. The back and forward
+    /// buttons of a mouse (3 and 4) are none of them.
+    @Test(arguments: [(2, 2), (3, 0), (4, 0)])
+    func onlyTheMiddleButtonIsAMiddleClick(_ button: Int, _ events: Int) {
+        let window = offscreenWindow(CGSize(width: 400, height: 300))
+        let view = LiveStreamInputView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        view.surfaceSize = CGSize(width: 400, height: 300)
+        window.contentView = view
+        var sent: [InteractiveInputEvent] = []
+        view.onInput = { sent += $0 }
+        view.otherMouseDown(with: ButtonEvent(button: button))
+        view.otherMouseUp(with: ButtonEvent(button: button))
+        let clicks = sent.filter { if case .pointer(_, .middle, _, _, _) = $0 { true } else { false } }
+        #expect(clicks.count == events, "\(sent)")
     }
 }
 #endif

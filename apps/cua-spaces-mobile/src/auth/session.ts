@@ -42,8 +42,8 @@ const now = () => Math.floor(Date.now() / 1000);
 export function claimsOf(token: string): Record<string, unknown> {
   try {
     const body = token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/");
-    const json = typeof atob === "function" ? atob(body.padEnd(body.length + ((4 - (body.length % 4)) % 4), "=")) : "";
-    return JSON.parse(json) as Record<string, unknown>;
+    const bytes = Uint8Array.from(atob(body.padEnd(body.length + ((4 - (body.length % 4)) % 4), "=")), (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
   } catch {
     return {};
   }
@@ -228,6 +228,8 @@ class SessionManager {
     }
     const next = { accessToken: r.accessToken, refreshToken: r.refreshToken ?? refreshToken, expiresAt: r.expiresIn ? now() + r.expiresIn : now() + 300 };
     await this.save(next);
+    // Signed out (or in again) while the Keychain was written: the token is the earlier account's.
+    if (turn !== this.turn) throw new SignInError("Not signed in.");
     return next;
   }
 

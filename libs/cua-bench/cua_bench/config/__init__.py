@@ -4,6 +4,7 @@ from .loader import ConfigLoader, detect_env_type
 from .schema import (
     AgentConfig,
     AgentsConfig,
+    ConfigError,
     CuaConfig,
     CustomAgentEntry,
     DefaultsConfig,
@@ -14,6 +15,7 @@ __all__ = [
     "detect_env_type",
     "AgentConfig",
     "AgentsConfig",
+    "ConfigError",
     "CuaConfig",
     "CustomAgentEntry",
     "DefaultsConfig",

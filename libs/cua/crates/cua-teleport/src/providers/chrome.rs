@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use crate::bundle::{BundleWriter, DEFAULT_MAX_TOTAL_BYTES};
@@ -24,7 +25,10 @@ use crate::layout::chrome::{
     APP_IDS as CHROME_APP_IDS, PROFILE_DIRS, PROFILE_FILES, SESSION_FILES, TABS_JSON,
     dest_rel_path, edge_user_data_dir_for, is_edge, user_data_dir_for,
 };
-use crate::providers::util::{add_dir_recursive, add_file_best_effort, dir_len, file_len};
+use crate::providers::util::{
+    add_database_best_effort, add_dir_recursive, add_file_best_effort, count_sqlite_rows, dir_len,
+    file_len,
+};
 use crate::{
     AppRef, ExportProvider, ManifestItem, Platform, Result, TeleportError, TransferManifest,
     TransferScope, WindowRef,
@@ -302,18 +306,20 @@ fn fetch_tabs_applescript(host: &dyn HostEffects, browser: &str) -> Result<Vec<S
     if !running {
         return Ok(Vec::new());
     }
-    // The first output line is the front window's *active* tab URL (empty when
-    // it can't be read); the remaining lines are every tab in window order. The
-    // active tab is reordered to the front below so the guest opens with the
-    // same tab focused (Chrome activates the first URL argument on launch).
+    // One block per window, front to back: `window <mode>`, the URL of its
+    // active tab (empty when it can't be read), then every tab in order. A
+    // mode that cannot be read fails the script: a window is never taken for
+    // an ordinary one without being asked.
     let script = format!(
         r#"tell application "{browser}"
-set activeURL to ""
-try
-  set activeURL to URL of active tab of front window
-end try
-set out to activeURL & linefeed
+set out to ""
 repeat with w in windows
+  set out to out & "window " & (mode of w) & linefeed
+  set activeURL to ""
+  try
+    set activeURL to URL of active tab of w
+  end try
+  set out to out & activeURL & linefeed
   repeat with t in tabs of w
     set out to out & (URL of t) & linefeed
   end repeat
@@ -322,7 +328,7 @@ return out
 end tell"#
     );
     match run_osascript_bounded(host, &script, APPLESCRIPT_BUDGET) {
-        Ok(raw) => Ok(reorder_active_tab_first(&raw)),
+        Ok(raw) => Ok(ordinary_tabs(&raw)),
         Err(why) => Err(TeleportError::Provider(
             crate::privacy::plain_words(&why).unwrap_or_else(|| {
                 format!("{browser} is running but its open tabs could not be read: {why}")
@@ -381,32 +387,37 @@ fn run_osascript_bounded(
     String::from_utf8(output.stdout).map_err(|e| format!("could not read osascript output: {e}"))
 }
 
-/// Parse `fetch_tabs_applescript`'s output — active-tab URL on the first line,
-/// then every tab in window order — into a de-duplicated tab list whose first
-/// entry is the source's active tab. Falls back to the existing order when the
-/// active tab can't be determined. Pure, so it is unit-testable off macOS.
+/// The tabs to reopen, from `fetch_tabs_applescript`'s output: those of the
+/// ordinary windows, front to back, with the frontmost one's active tab
+/// first (the guest then opens on it: Chrome activates the first URL
+/// argument on launch). A private window's tabs are never listed. Pure, so it
+/// is unit-testable without a browser.
 #[cfg(target_os = "macos")]
-fn reorder_active_tab_first(raw: &str) -> Vec<String> {
+fn ordinary_tabs(raw: &str) -> Vec<String> {
     fn is_real(url: &str) -> bool {
         !url.is_empty() && !url.starts_with("chrome://") && !url.starts_with("chrome-extension://")
     }
-    let mut lines = raw.lines();
-    let active = lines.next().map(str::trim).unwrap_or("").to_string();
-    let mut tabs: Vec<String> = lines
-        .map(str::trim)
-        .filter(|url| is_real(url))
-        .map(str::to_string)
-        .collect();
-    // Move the active tab to the front (it also appears in the repeat above, so
-    // remove the duplicate rather than listing the URL twice).
-    if is_real(&active) {
-        match tabs.iter().position(|url| url == &active) {
-            Some(pos) => {
-                let url = tabs.remove(pos);
-                tabs.insert(0, url);
+    let mut tabs: Vec<String> = Vec::new();
+    let mut active: Option<String> = None;
+    let mut lines = raw.lines().map(str::trim);
+    let mut ordinary = false;
+    while let Some(line) = lines.next() {
+        if let Some(mode) = line.strip_prefix("window ") {
+            ordinary = mode == "normal";
+            let url = lines.next().unwrap_or_default();
+            if ordinary && active.is_none() {
+                active = Some(url.to_string());
             }
-            None => tabs.insert(0, active),
+        } else if ordinary && is_real(line) {
+            tabs.push(line.to_string());
         }
+    }
+    // The active tab is also one of its window's: moved, not listed twice.
+    if let Some(active) = active.filter(|url| is_real(url)) {
+        if let Some(pos) = tabs.iter().position(|url| url == &active) {
+            tabs.remove(pos);
+        }
+        tabs.insert(0, active);
     }
     tabs
 }
@@ -459,16 +470,16 @@ fn manifest_item(
         // than being a second, independent list that drifts. Concretely:
         //
         //   moves by default   tabs.json, Session state (*), Preferences,
-        //                      Bookmarks, Web Data, Local Storage/, Sessions/,
+        //                      Bookmarks, Local Storage/, Sessions/,
         //                      Session Storage/
-        //   withheld           Cookies, Login Data, History
+        //   withheld           Cookies, Login Data, History, Web Data
         //
         // `Sessions/` is the load-bearing addition: it is the SNSS store that
         // `--restore-last-session` reads on the destination, so the guest comes
         // up with the real window and tab layout instead of a row of URLs
         // opened as arguments.
         //
-        // The three withheld items are exactly the credential-shaped ones, and
+        // The withheld items are exactly the credential-shaped ones, and
         // they remain reachable — check them explicitly, or allow them ahead of
         // time for unattended use via ~/.cua/spaces-teleport-policy.json
         // (allow_sensitive), which is what that file is for. Withholding
@@ -529,70 +540,6 @@ fn count_bookmark_urls(value: &serde_json::Value) -> u64 {
         serde_json::Value::Array(items) => items.iter().map(count_bookmark_urls).sum(),
         _ => 0,
     }
-}
-
-/// Hard per-database time budget for a count. Chrome's databases open
-/// immutably (no lock wait) so this is only a defensive cap against a
-/// pathological read; one item can never stall the whole manifest.
-const SQLITE_COUNT_BUDGET: Duration = Duration::from_millis(400);
-
-/// `SELECT count(*)` over one table of a Chrome SQLite database. Pure: path +
-/// table in, `Option<count>` out; `None` when the file is missing, unreadable,
-/// corrupt, the table is absent, or the count exceeds the time budget — the
-/// consent UI then falls back to the byte size.
-///
-/// The database is opened as an **immutable** read-only URI, so SQLite reads the
-/// file bytes directly and ignores the WAL and file locks. That means the count
-/// works — quickly — while Chrome is running and holding a write lock (the count
-/// may be slightly stale, which is fine for a consent preview) instead of
-/// blocking on the busy-timeout for seconds and then failing.
-fn count_sqlite_rows(path: &Path, table: &str) -> Option<u64> {
-    if !path.is_file() {
-        return None;
-    }
-    let uri = format!("file:{}?mode=ro&immutable=1", encode_sqlite_uri_path(path));
-    let table = table.to_string();
-
-    // Run the count on a scratch thread with a hard timeout: `immutable=1` means
-    // it shouldn't block, but this guarantees the manifest never stalls on one
-    // database. If the thread outlives the budget its result is simply dropped.
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<Option<u64>>(1);
-    std::thread::spawn(move || {
-        let count = (|| {
-            let conn = rusqlite::Connection::open_with_flags(
-                uri.as_str(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-            )
-            .ok()?;
-            // Never wait on a lock (immutable already avoids it; belt and braces).
-            let _ = conn.busy_timeout(Duration::from_millis(0));
-            // `table` is always a hard-coded constant here; still quote it defensively.
-            let sql = format!("SELECT count(*) FROM \"{table}\"");
-            conn.query_row(&sql, [], |row| row.get::<_, i64>(0))
-                .ok()
-                .map(|count| count as u64)
-        })();
-        let _ = sender.send(count);
-    });
-    receiver.recv_timeout(SQLITE_COUNT_BUDGET).ok().flatten()
-}
-
-/// Percent-encode the characters significant in a SQLite `file:` URI (`%`, `?`,
-/// `#`) so a profile path can't be misread as a URI query/fragment. `%` is
-/// escaped first to avoid double-decoding. Chrome profile paths are normally
-/// plain, so this is usually a no-op.
-fn encode_sqlite_uri_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            '?' => out.push_str("%3F"),
-            '#' => out.push_str("%23"),
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 impl ExportProvider for ChromeProvider {
@@ -809,7 +756,7 @@ impl ExportProvider for ChromeProvider {
                 }
                 let disk = profile_dir.join(name);
                 if disk.is_file() {
-                    add_file_best_effort(&mut writer, &disk, &rel)?;
+                    add_database_best_effort(&mut writer, &disk, &rel)?;
                 }
             }
             for (dir, _sensitive) in PROFILE_DIRS {
@@ -875,6 +822,7 @@ mod tests {
         std::fs::write(profile.join("History"), b"history-bytes").unwrap();
         std::fs::write(profile.join("Preferences"), b"{\"profile\":1}").unwrap();
         std::fs::write(profile.join("Bookmarks"), b"{\"roots\":{}}").unwrap();
+        std::fs::write(profile.join("Web Data"), b"web-data-bytes").unwrap();
         std::fs::write(profile.join("Current Session"), b"snss-bytes").unwrap();
         let local_storage = profile.join("Local Storage");
         std::fs::create_dir_all(&local_storage).unwrap();
@@ -904,9 +852,9 @@ mod tests {
     fn active_tab_is_reordered_first_without_duplication() {
         // Active tab (line 1) also appears among the tabs; it should move to the
         // front exactly once, junk (chrome://, blanks) dropped.
-        let raw = "https://b.example\nhttps://a.example\nchrome://newtab\nhttps://b.example\n\nhttps://c.example\n";
+        let raw = "window normal\nhttps://b.example\nhttps://a.example\nchrome://newtab\nhttps://b.example\n\nhttps://c.example\n";
         assert_eq!(
-            reorder_active_tab_first(raw),
+            ordinary_tabs(raw),
             vec![
                 "https://b.example".to_string(),
                 "https://a.example".to_string(),
@@ -919,14 +867,42 @@ mod tests {
     #[test]
     fn missing_active_tab_keeps_existing_order() {
         // Empty active line -> no reordering, original order preserved.
-        let raw = "\nhttps://a.example\nhttps://b.example\n";
+        let raw = "window normal\n\nhttps://a.example\nhttps://b.example\n";
         assert_eq!(
-            reorder_active_tab_first(raw),
+            ordinary_tabs(raw),
             vec![
                 "https://a.example".to_string(),
                 "https://b.example".to_string()
             ]
         );
+    }
+
+    /// A private window is in front: neither its tabs nor its active tab are
+    /// listed, and the ordinary window behind it says which tab is active.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_private_windows_tabs_are_never_listed() {
+        use crate::host::{EffectKind, FakeHost, HostOutput};
+
+        let host = Arc::new(FakeHost::new().with_responder(|command| {
+            Ok(match command.kind {
+                EffectKind::ProcessLookup => HostOutput::ok(""),
+                EffectKind::AppleScript => HostOutput::ok(
+                    "window incognito\nhttps://private.example/\nhttps://private.example/\n\
+                     https://private.example/2\n\
+                     window normal\nhttps://b.example/\nhttps://a.example/\nhttps://b.example/\n\
+                     window incognito\n\nhttps://private.example/3\n",
+                ),
+                _ => HostOutput::failed(),
+            })
+        }));
+        let tabs = ChromeProvider::new()
+            .with_host(host.clone())
+            .fetch_tabs(false)
+            .unwrap();
+        assert_eq!(tabs, ["https://b.example/", "https://a.example/"]);
+        let script = &host.calls_of(EffectKind::AppleScript)[0].args[1];
+        assert!(script.contains("mode of w"), "{script}");
     }
 
     #[test]
@@ -951,20 +927,6 @@ mod tests {
         ]}}}"#;
         std::fs::write(&path, three).unwrap();
         assert_eq!(count_bookmarks(&path), Some(3));
-    }
-
-    #[test]
-    fn encodes_uri_significant_characters_only() {
-        // A normal profile path is left untouched.
-        assert_eq!(
-            encode_sqlite_uri_path(Path::new("/Users/x/Library/Chrome/Default/Cookies")),
-            "/Users/x/Library/Chrome/Default/Cookies"
-        );
-        // `%` is escaped first, then `?` and `#`.
-        assert_eq!(
-            encode_sqlite_uri_path(Path::new("/tmp/a?b#c%d/Cookies")),
-            "/tmp/a%3Fb%23c%25d/Cookies"
-        );
     }
 
     #[test]
@@ -1236,6 +1198,47 @@ mod tests {
         );
     }
 
+    /// What Chrome has committed but not yet checkpointed is exported too.
+    #[test]
+    fn rows_only_in_the_log_of_a_running_chrome_are_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        let chrome = rusqlite::Connection::open(profile.join("History")).unwrap();
+        chrome
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT);
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 INSERT INTO urls (url) VALUES ('https://a'), ('https://b');",
+            )
+            .unwrap();
+        let include: HashSet<String> = [dest_rel_path("Default", "History")].into();
+        let mut bundle = Vec::new();
+        ChromeProvider::new()
+            .without_devtools()
+            .with_profile_dir(&profile)
+            .capture_selected(
+                &app(),
+                TransferScope::FullProfile,
+                Some(&include),
+                &mut bundle,
+            )
+            .unwrap();
+        let entries = BundleReader::open(std::io::Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let out = dir.path().join("exported");
+        std::fs::write(&out, &entries[0].bytes).unwrap();
+        let n: i64 = rusqlite::Connection::open(&out)
+            .unwrap()
+            .query_row("SELECT count(*) FROM urls", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
     #[test]
     fn export_selected_writes_only_the_checked_items() {
         let dir = fake_profile();
@@ -1410,9 +1413,9 @@ mod tests {
         let host = Arc::new(FakeHost::new().with_responder(|command| {
             Ok(match command.kind {
                 EffectKind::ProcessLookup => HostOutput::ok(""),
-                EffectKind::AppleScript => {
-                    HostOutput::ok("https://b.example/\nhttps://a.example/\nhttps://b.example/\n")
-                }
+                EffectKind::AppleScript => HostOutput::ok(
+                    "window normal\nhttps://b.example/\nhttps://a.example/\nhttps://b.example/\n",
+                ),
                 _ => HostOutput::failed(),
             })
         }));
@@ -1449,8 +1452,12 @@ mod tests {
             let asks_edge = command.args.iter().any(|a| a.contains("Microsoft Edge"));
             Ok(match command.kind {
                 EffectKind::ProcessLookup => HostOutput::ok(""),
-                EffectKind::AppleScript if asks_edge => HostOutput::ok("\nhttps://edge.example/\n"),
-                EffectKind::AppleScript => HostOutput::ok("\nhttps://chrome.example/\n"),
+                EffectKind::AppleScript if asks_edge => {
+                    HostOutput::ok("window normal\n\nhttps://edge.example/\n")
+                }
+                EffectKind::AppleScript => {
+                    HostOutput::ok("window normal\n\nhttps://chrome.example/\n")
+                }
                 _ => HostOutput::failed(),
             })
         }));
@@ -1596,10 +1603,21 @@ mod tests {
             .collect();
 
         // Credentials never move without an explicit choice.
-        for secret in ["Cookies", "Login Data", "History"] {
+        for secret in ["Cookies", "Login Data", "History", "Web Data"] {
             assert!(
                 !checked.iter().any(|p| p.ends_with(secret)),
                 "{secret} must NOT be checked by default, got {checked:?}"
+            );
+            // Choosing one asks the user (Touch ID).
+            let one = manifest
+                .items
+                .iter()
+                .find(|i| i.rel_path.ends_with(secret))
+                .unwrap();
+            let chosen = std::collections::HashSet::from([one.rel_path.clone()]);
+            assert!(
+                crate::biometric::selection_is_sensitive(&manifest.items, Some(&chosen)),
+                "{secret} must be sensitive"
             );
         }
         // …and everything needed for the destination to be the user's browser

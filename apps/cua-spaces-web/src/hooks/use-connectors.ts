@@ -335,6 +335,8 @@ export function useConnectors(): Connectors {
       const open = useConnectState.getState().sheet;
       if (!data || !open?.provider || !sheet) return false;
       const id = `provider:${open.provider}`;
+      // Not a sheet opened since, while this one's was being saved.
+      const done = () => set((s) => (s.sheet === open ? { sheet: null } : s));
       try {
         if (way.id === "app-token" && way.app) {
           // Reads another app's sign-in: ask first (the import sheet), then read.
@@ -347,17 +349,17 @@ export function useConnectors(): Connectors {
           start(id, "connecting");
           await data.call("agentKeys.fromShell", { env: way.env, ...choices });
           await keys.refresh();
-          set({ sheet: null });
+          done();
         } else if (way.id === "token" && value?.trim()) {
           // A token from `claude setup-token`: the daemon saves it as the sign-in it is, not as a key.
           start(id, "connecting");
           await keys.save(open.provider, value.trim(), null);
-          set({ sheet: null });
+          done();
         } else if ((way.id === "key" && value?.trim()) || (way.id === "endpoint" && (value?.trim() || way.secret === "optional"))) {
           // Saving never waits on the provider: the check runs later, in the background.
           start(id, "connecting");
           await keys.save(open.provider, (value ?? "").trim(), null, choices);
-          set({ sheet: null });
+          done();
         } else {
           return false;
         }

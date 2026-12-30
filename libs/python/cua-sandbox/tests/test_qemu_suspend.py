@@ -22,6 +22,7 @@ from cua_sandbox import _qmp, sandbox_state
 from cua_sandbox.builder import overlay
 from cua_sandbox.image import Image
 from cua_sandbox.runtime import qemu
+from cua_sandbox.runtime.android_emulator import AndroidEmulatorRuntime
 from cua_sandbox.runtime.docker import _find_free_port
 from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
 from cua_sandbox.sandbox import Sandbox
@@ -270,6 +271,35 @@ async def test_an_ephemeral_vm_is_not_suspended(vm):
     with pytest.raises(RuntimeError, match="ephemeral"):
         await _suspend()
     assert vm.commands == []
+
+
+async def test_a_listing_does_not_undo_a_suspend_that_finishes_meanwhile(vm, monkeypatch):
+    class Processes:
+        def alive(self, name):
+            sandbox_state.update(name, qmp_port=None, status="suspended")  # and QEMU quit
+            return False
+
+    monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_processes", lambda self: Processes())
+    listed = await QEMUBaremetalRuntime(use_sdk=False).list()
+    assert [s["status"] for s in listed] == ["suspended"]
+    assert _status() == "suspended"  # or resume() refuses it
+
+
+async def test_an_android_listing_keeps_a_record_written_meanwhile(monkeypatch):
+    def save(port):
+        sandbox_state.save(
+            "phone", runtime_type="androidemulator", image={}, host="localhost", api_port=port
+        )
+
+    def pgrep(cmd, **kwargs):
+        save(2)  # started again
+        return subprocess.CompletedProcess(cmd, 1)
+
+    save(1)
+    monkeypatch.setattr(subprocess, "run", pgrep)
+    listed = await AndroidEmulatorRuntime().list()
+    assert [s["status"] for s in listed] == ["running"]
+    assert sandbox_state.load("phone")["status"] == "running"
 
 
 async def test_restart_does_not_resume_when_suspend_failed(vm, monkeypatch):

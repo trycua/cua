@@ -52,6 +52,7 @@ List, launch, quit, front and arrange apps and windows. [Reference](/cua-driver/
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
+| <span id="active_context"></span>[`active_context`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#active_context) | Read the frontmost app and window without a tree walk. | macOS, Linux, Windows |
 | <span id="list_apps"></span>[`list_apps`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_apps) | List macOS apps, both currently running and installed-but-not-running, with per-app state flags: - running: is a process for this app live? | macOS, Linux, Windows |
 | <span id="list_windows"></span>[`list_windows`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#list_windows) | List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. | macOS, Linux, Windows |
 | <span id="launch_app"></span>[`launch_app`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#launch_app) | Launch a macOS app in the background: the target does NOT come to the foreground. | macOS, Linux, Windows |
@@ -77,6 +78,7 @@ Desktop screenshots, display geometry, pointer position and agent displays. [Ref
 | Tool | Description | Platforms |
 | --- | --- | --- |
 | <span id="get_desktop_state"></span>[`get_desktop_state`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#get_desktop_state) | Capture the full display. | macOS, Linux, Windows |
+| <span id="screen_lock"></span>[`screen_lock`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#screen_lock) | Read the session lock state, or wait for a change with after and timeout_ms. | macOS, Linux, Windows |
 | <span id="agent_display"></span>[`agent_display`](/cua-driver/reference/mcp-tools/apps-windows-and-screen#agent_display) | Create, list or remove a virtual display the agent works on, so app windows can be moved off the user's screen with set_window_frame (use the returned x, y, width, height as the target area; screenshots of a virtual display are 1:1, not Retina). | macOS |
 
 ## Click tool
@@ -174,7 +176,7 @@ Record trajectories. [Reference](/cua-driver/reference/mcp-tools/batch-recording
 
 ## Configuration and maintenance tools
 
-Configuration, permissions and health. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#configuration-and-maintenance-tools).
+Configuration, permissions, health and updates. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#configuration-and-maintenance-tools).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
@@ -182,3 +184,4 @@ Configuration, permissions and health. [Reference](/cua-driver/reference/mcp-too
 | <span id="set_config"></span>[`set_config`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#set_config) | Update driver configuration. | macOS, Linux, Windows |
 | <span id="check_permissions"></span>[`check_permissions`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#check_permissions) | Report TCC permission status and Secure Event Input state. | macOS, Linux, Windows |
 | <span id="health_report"></span>[`health_report`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#health_report) | Single-call end-to-end driver diagnostics. | macOS, Linux, Windows |
+| <span id="check_for_update"></span>[`check_for_update`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#check_for_update) | Check the saved stable/nightly Cua Driver channel for a release on GitHub. | macOS, Linux, Windows |

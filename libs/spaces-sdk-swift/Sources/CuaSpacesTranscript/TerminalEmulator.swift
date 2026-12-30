@@ -14,19 +14,22 @@ import Foundation
 /// Scope, stated so callers know the limits rather than discovering them:
 ///
 /// * Implemented: CUP/HVP, CUU/CUD/CUF/CUB, CHA/VPA, CNL/CPL, ED, EL, ICH,
-///   DCH, IL, DL, ECH, SU, SD, DECSTBM scroll regions, DECSC/DECRC, index and
-///   reverse index, SGR (1-9, 21-29, 30-37, 39, 40-47, 49, 90-97, 100-107 and
-///   both 256-colour and truecolour extended forms), DECAWM autowrap with the
-///   deferred-wrap rule, DECTCEM cursor visibility, the 1047/1048/1049
-///   alternate screen, tabs with default 8-column stops, and OSC 0/1/2 window
-///   titles (captured, since Claude Code puts the live turn state in there).
-/// * Parsed and deliberately ignored: DCS strings, mouse and bracketed-paste
-///   mode sets, charset designation, XTVERSION and other query sequences.
-///   They change nothing a reader of the frame can see.
+///   DCH, IL, DL, ECH, SU, SD, DECSTBM scroll regions, DECOM origin mode,
+///   DECSC/DECRC, index and reverse index, SGR (1-9, 21-29, 30-37, 39, 40-47,
+///   49, 90-97, 100-107 and both 256-colour and truecolour extended forms),
+///   DECAWM autowrap with the deferred-wrap rule, DECTCEM cursor visibility,
+///   the 1047/1048/1049 alternate screen, tabs with default 8-column stops,
+///   and OSC 0/1/2 window titles (captured, since the live turn state is in
+///   there).
+/// * Parsed and deliberately ignored: DCS, SOS, PM and APC strings, mouse and
+///   bracketed-paste mode sets, keyboard options, charset designation,
+///   XTVERSION and other query sequences. They change nothing a reader of the
+///   frame can see.
 /// * Not implemented: double-width/double-height line attributes (DECDWL),
-///   sixel, and the soft character set. `unsupportedSequences` counts every
-///   sequence that fell through, so a frame produced from a stream using them
-///   can be recognised as lower-confidence rather than quietly trusted.
+///   sixel, insert mode, soft reset, and the soft character set.
+///   `unsupportedSequences` counts every sequence that fell through, so a
+///   frame produced from a stream using them can be recognised as
+///   lower-confidence rather than quietly trusted.
 public struct TerminalEmulator: Sendable {
     public private(set) var screen: ScreenBuffer
     /// The most recent OSC 0/1/2 window title. Claude Code writes the live
@@ -39,16 +42,28 @@ public struct TerminalEmulator: Sendable {
     public private(set) var unsupportedSequences: Int = 0
 
     private var attributes = CellAttributes()
-    private var savedCursor: (row: Int, column: Int, attributes: CellAttributes)?
+    private var savedCursor = SavedCursor()
     private var scrollTop = 0
     private var scrollBottom: Int
     private var autowrap = true
     private var pendingWrap = false
+    /// Rows are counted from the top of the scroll region, and stay in it.
+    private var originMode = false
     /// Whether each column is a tab stop.
     private var tabStops: [Bool]
 
-    // Alternate screen storage.
-    private var savedPrimary: ScreenBuffer?
+    /// What DECSC saves. The default is what DECRC restores when nothing was
+    /// saved.
+    private struct SavedCursor: Sendable {
+        var row = 0
+        var column = 0
+        var attributes = CellAttributes()
+        var pendingWrap = false
+        var originMode = false
+    }
+
+    /// The primary screen and its saved cursor, while the alternate one shows.
+    private var savedPrimary: (screen: ScreenBuffer, cursor: SavedCursor)?
 
     // Incremental parser state.
     private enum State: Sendable {
@@ -59,12 +74,13 @@ public struct TerminalEmulator: Sendable {
         case oscEscape
         case dcs
         case dcsEscape
-        case charset
+        case escapeIntermediate
     }
     /// Largest value a control sequence parameter takes; anything bigger
     /// means this. It is past every screen edge and safe to add to a position.
     private static let maxParameter = 65535
-    /// Longest OSC string kept. A longer one is read to its end and dropped.
+    /// Longest OSC string or control sequence kept. A longer one is read to
+    /// its end and dropped.
     private static let maxString = 1 << 16
 
     private var state: State = .ground
@@ -117,6 +133,12 @@ public struct TerminalEmulator: Sendable {
                     beginEscape()
                 }
                 return
+            case 0x00...0x1f, 0x7f:
+                // Other control characters act without ending the sequence.
+                if state == .escape || state == .csi || state == .escapeIntermediate {
+                    control(byte)
+                    return
+                }
             default:
                 break
             }
@@ -144,11 +166,9 @@ public struct TerminalEmulator: Sendable {
             // The string never ended: its ESC began this sequence.
             unsupportedSequences += 1
             beginEscape()
-            escape(byte)
-        case .charset:
-            // ESC ( B and friends. Recorded as handled: the only designation a
-            // coding CLI uses in practice is "back to ASCII".
-            state = .ground
+            consume(byte)
+        case .escapeIntermediate:
+            if !(0x20...0x2f).contains(byte) { state = .ground }
         }
     }
 
@@ -163,8 +183,17 @@ public struct TerminalEmulator: Sendable {
         switch byte {
         case 0x1b:
             beginEscape()
-        case 0x07:
-            break // bell
+        case 0x00...0x1f, 0x7f:
+            utf8Decoder.reset()
+            control(byte)
+        default:
+            if let scalar = utf8Decoder.push(byte) { put(scalar) }
+        }
+    }
+
+    /// A control character. Those that move nothing draw nothing either.
+    private mutating func control(_ byte: UInt8) {
+        switch byte {
         case 0x08:
             pendingWrap = false
             screen.cursorColumn = max(0, screen.cursorColumn - 1)
@@ -175,14 +204,8 @@ public struct TerminalEmulator: Sendable {
         case 0x0d:
             pendingWrap = false
             screen.cursorColumn = 0
-        case 0x0e, 0x0f:
-            break // shift out/in; the CLI uses SI to return to ASCII
-        case 0x18, 0x1a:
-            break // CAN and SUB, with no sequence to abandon
         default:
-            if let scalar = utf8Decoder.push(byte) {
-                put(Character(scalar))
-            }
+            break
         }
     }
 
@@ -193,20 +216,16 @@ public struct TerminalEmulator: Sendable {
         case 0x5d: // ]
             stringBuffer.removeAll(keepingCapacity: true)
             state = .osc
-        case 0x50: // P — DCS
+        case 0x50, 0x58, 0x5e, 0x5f: // P X ^ _ — DCS, SOS, PM and APC strings
             state = .dcs
-        case 0x28, 0x29, 0x2a, 0x2b: // ( ) * +
-            state = .charset
+        case 0x20...0x2f:
+            // Designating a character set (`ESC ( B`) shows nothing.
+            if !(0x28...0x2b).contains(byte) { unsupportedSequences += 1 }
+            state = .escapeIntermediate
         case 0x37: // 7 — DECSC
-            savedCursor = (screen.cursorRow, screen.cursorColumn, attributes)
-            state = .ground
+            saveCursor(); state = .ground
         case 0x38: // 8 — DECRC
-            if let saved = savedCursor {
-                screen.cursorRow = saved.row
-                screen.cursorColumn = saved.column
-                attributes = saved.attributes
-            }
-            state = .ground
+            restoreCursor(); state = .ground
         case 0x44: // D — IND
             lineFeed(); state = .ground
         case 0x45: // E — NEL
@@ -225,12 +244,17 @@ public struct TerminalEmulator: Sendable {
 
     private mutating func csi(_ byte: UInt8) {
         switch byte {
+        // One byte over the limit marks the sequence as too long.
         case 0x30...0x3f: // parameter bytes, including ? < > and ;
-            parameterBytes.append(byte)
+            if parameterBytes.count <= Self.maxString { parameterBytes.append(byte) }
         case 0x20...0x2f: // intermediate
-            intermediateBytes.append(byte)
+            if intermediateBytes.count <= Self.maxString { intermediateBytes.append(byte) }
         case 0x40...0x7e: // final
-            dispatchCSI(final: byte)
+            if max(parameterBytes.count, intermediateBytes.count) > Self.maxString {
+                unsupportedSequences += 1
+            } else {
+                dispatchCSI(final: byte)
+            }
             state = .ground
         default:
             unsupportedSequences += 1
@@ -241,8 +265,7 @@ public struct TerminalEmulator: Sendable {
     // MARK: - CSI dispatch
 
     private var parameters: [Int] {
-        let bytes = parameterBytes.filter { $0 != 0x3f && $0 != 0x3c && $0 != 0x3e }
-        return bytes.isEmpty ? [] : Self.parameterGroups(bytes).map { $0[0] }
+        parameterBytes.isEmpty ? [] : Self.parameterGroups(parameterBytes).map { $0[0] }
     }
 
     /// Parameter bytes as `;` separated groups of `:` separated numbers. There
@@ -259,8 +282,6 @@ public struct TerminalEmulator: Sendable {
         return digits.reduce(0) { min($0 * 10 + Int($1 - 0x30), maxParameter) }
     }
 
-    private var isPrivate: Bool { parameterBytes.first == 0x3f }
-
     /// A count or a one-based position.
     private func parameter(_ index: Int, default value: Int) -> Int {
         let list = parameters
@@ -269,26 +290,65 @@ public struct TerminalEmulator: Sendable {
     }
 
     private mutating func dispatchCSI(final: UInt8) {
-        pendingWrap = false
+        // A private marker (`<`, `=`, `>` or `?`) or an intermediate byte makes
+        // another command of the same final byte: `CSI > 4;2 m` sets a
+        // keyboard option, not a style.
+        let markers: ClosedRange<UInt8> = 0x3c...0x3f
+        let marker = parameterBytes.first.flatMap { markers.contains($0) ? $0 : nil }
+        if marker != nil { parameterBytes.removeFirst() }
+        guard !parameterBytes.contains(where: markers.contains) else {
+            unsupportedSequences += 1
+            return
+        }
+        guard intermediateBytes.isEmpty else {
+            // Cursor shapes and mode queries (final q and p) show nothing.
+            let isQuery = final == 0x70 && intermediateBytes != [UInt8(ascii: "!")]
+            if final != 0x71, !isQuery { unsupportedSequences += 1 }
+            return
+        }
+        switch (marker, final) {
+        case (nil, _):
+            break
+        case (0x3f, 0x68): // ? h — DECSET
+            return setModes(true)
+        case (0x3f, 0x6c): // ? l — DECRST
+            return setModes(false)
+        case (0x3f, 0x4a), (0x3f, 0x4b):
+            break // ? J, ? K: erasing all but protected characters; none are
+        case (_, 0x53), (_, 0x54), (_, 0x63), (_, 0x68), (_, 0x6c), (_, 0x6d),
+             (_, 0x6e), (_, 0x70), (_, 0x71), (_, 0x74), (_, 0x75):
+            return // S T c h l m n p q t u: queries, reports, keyboard and title options
+        default:
+            unsupportedSequences += 1
+            return
+        }
+        // Moving, erasing and shifting give up a pending wrap. Styles, modes,
+        // tabs and scrolling keep it.
+        switch final {
+        case 0x40...0x48, 0x4a...0x4d, 0x50, 0x58, 0x5a, 0x60, 0x64, 0x66:
+            pendingWrap = false
+        default:
+            break
+        }
         switch final {
         case 0x41: // A — CUU
-            screen.cursorRow = max(scrollTop, screen.cursorRow - parameter(0, default: 1))
+            cursorUp(parameter(0, default: 1))
         case 0x42: // B — CUD
-            screen.cursorRow = min(screen.rows - 1, screen.cursorRow + parameter(0, default: 1))
+            cursorDown(parameter(0, default: 1))
         case 0x43: // C — CUF
             screen.cursorColumn = min(screen.columns - 1, screen.cursorColumn + parameter(0, default: 1))
         case 0x44: // D — CUB
             screen.cursorColumn = max(0, screen.cursorColumn - parameter(0, default: 1))
         case 0x45: // E — CNL
-            screen.cursorRow = min(screen.rows - 1, screen.cursorRow + parameter(0, default: 1))
+            cursorDown(parameter(0, default: 1))
             screen.cursorColumn = 0
         case 0x46: // F — CPL
-            screen.cursorRow = max(0, screen.cursorRow - parameter(0, default: 1))
+            cursorUp(parameter(0, default: 1))
             screen.cursorColumn = 0
         case 0x47, 0x60: // G, ` — CHA / HPA
             screen.cursorColumn = clampColumn(parameter(0, default: 1) - 1)
         case 0x48, 0x66: // H, f — CUP / HVP
-            screen.cursorRow = clampRow(parameter(0, default: 1) - 1)
+            moveToRow(parameter(0, default: 1) - 1)
             screen.cursorColumn = clampColumn(parameter(1, default: 1) - 1)
         case 0x49: // I — CHT
             tab(parameter(0, default: 1))
@@ -323,39 +383,28 @@ public struct TerminalEmulator: Sendable {
         case 0x40: // @ — ICH
             insertCharacters(parameter(0, default: 1))
         case 0x64: // d — VPA
-            screen.cursorRow = clampRow(parameter(0, default: 1) - 1)
+            moveToRow(parameter(0, default: 1) - 1)
         case 0x67: // g — TBC
-            if (parameters.first ?? 0) == 3 {
-                tabStops = Array(repeating: false, count: screen.columns)
-            } else {
-                tabStops[screen.cursorColumn] = false
+            switch parameters.first ?? 0 {
+            case 0: tabStops[screen.cursorColumn] = false
+            case 3: tabStops = Array(repeating: false, count: screen.columns)
+            default: break
             }
-        case 0x68: // h — SM / DECSET
-            setModes(true)
-        case 0x6c: // l — RM / DECRST
-            setModes(false)
+        case 0x68: // h — SM: insert and new-line modes, which are not implemented
+            unsupportedSequences += 1
+        case 0x6c: // l — RM: they are never on
+            break
         case 0x6d: // m — SGR
             applySGR()
         case 0x72: // r — DECSTBM
             let top = clampRow(parameter(0, default: 1) - 1)
             let bottom = clampRow(parameters.count > 1 && parameters[1] != 0
                                   ? parameters[1] - 1 : screen.rows - 1)
-            if top < bottom { scrollTop = top; scrollBottom = bottom }
-            else { scrollTop = 0; scrollBottom = screen.rows - 1 }
-            screen.cursorRow = scrollTop
-            screen.cursorColumn = 0
+            if top < bottom { scrollTop = top; scrollBottom = bottom; home() }
         case 0x73: // s — save cursor
-            savedCursor = (screen.cursorRow, screen.cursorColumn, attributes)
-        case 0x75: // u — restore cursor, or kitty keyboard push/pop
-            if parameterBytes.first == 0x3c || parameterBytes.first == 0x3e
-                || parameterBytes.first == 0x3f {
-                break // kitty keyboard protocol; nothing visible
-            }
-            if let saved = savedCursor {
-                screen.cursorRow = saved.row
-                screen.cursorColumn = saved.column
-                attributes = saved.attributes
-            }
+            saveCursor()
+        case 0x75: // u — restore cursor
+            restoreCursor()
         case 0x63, 0x6e, 0x70, 0x71, 0x74: // c n p q t — queries and reports
             break
         default:
@@ -363,47 +412,53 @@ public struct TerminalEmulator: Sendable {
         }
     }
 
+    private mutating func saveCursor() {
+        savedCursor = SavedCursor(row: screen.cursorRow, column: screen.cursorColumn,
+                                  attributes: attributes, pendingWrap: pendingWrap,
+                                  originMode: originMode)
+    }
+
+    private mutating func restoreCursor() {
+        screen.cursorRow = savedCursor.row
+        screen.cursorColumn = savedCursor.column
+        attributes = savedCursor.attributes
+        pendingWrap = savedCursor.pendingWrap
+        originMode = savedCursor.originMode
+    }
+
     private mutating func setModes(_ on: Bool) {
-        guard isPrivate else { return }
         for mode in parameters {
             switch mode {
+            case 6: originMode = on; home()
             case 7: autowrap = on
             case 25: screen.cursorVisible = on
-            case 1047, 1049:
-                switchAlternateScreen(on, clearOnEnter: true)
-            case 1048:
-                if on { savedCursor = (screen.cursorRow, screen.cursorColumn, attributes) }
-                else if let saved = savedCursor {
-                    screen.cursorRow = saved.row
-                    screen.cursorColumn = saved.column
-                    attributes = saved.attributes
-                }
+            case 1047, 1049: switchAlternateScreen(on)
+            case 1048: if on { saveCursor() } else { restoreCursor() }
             default:
                 break // mouse reporting, bracketed paste, focus events: invisible
             }
         }
     }
 
-    private mutating func switchAlternateScreen(_ on: Bool, clearOnEnter: Bool) {
+    /// Each screen has a saved cursor of its own.
+    private mutating func switchAlternateScreen(_ on: Bool) {
         if on {
             guard savedPrimary == nil else { return }
-            savedPrimary = screen
-            savedCursor = (screen.cursorRow, screen.cursorColumn, attributes)
-            if clearOnEnter { screen.fillAll(blankCell) }
+            saveCursor()
+            savedPrimary = (screen, savedCursor)
+            savedCursor = SavedCursor()
+            screen.fillAll(blankCell)
             screen.cursorRow = 0
             screen.cursorColumn = 0
             screen.isAlternateScreen = true
+            pendingWrap = false
         } else {
             guard var primary = savedPrimary else { return }
-            primary.cursorVisible = screen.cursorVisible
-            screen = primary
-            screen.isAlternateScreen = false
+            primary.screen.cursorVisible = screen.cursorVisible
+            screen = primary.screen
+            savedCursor = primary.cursor
             savedPrimary = nil
-            if let saved = savedCursor {
-                screen.cursorRow = saved.row
-                screen.cursorColumn = saved.column
-                attributes = saved.attributes
-            }
+            restoreCursor()
         }
     }
 
@@ -426,7 +481,8 @@ public struct TerminalEmulator: Sendable {
             case 4: attributes.underline = group.count < 2 || group[1] != 0
             case 7: attributes.inverse = true
             case 9: attributes.strikethrough = true
-            case 21, 22: attributes.bold = false; attributes.dim = false
+            case 21: attributes.underline = true // a double underline
+            case 22: attributes.bold = false; attributes.dim = false
             case 23: attributes.italic = false
             case 24: attributes.underline = false
             case 27: attributes.inverse = false
@@ -498,19 +554,61 @@ public struct TerminalEmulator: Sendable {
     private func clampRow(_ row: Int) -> Int { min(max(0, row), screen.rows - 1) }
     private func clampColumn(_ column: Int) -> Int { min(max(0, column), screen.columns - 1) }
 
-    private mutating func put(_ character: Character) {
-        let width = character.terminalWidth
-        if width == 0 {
-            // A combining mark belongs to the cell that was just written. That
-            // is the one under the cursor while a wrap is pending.
-            screen.append(character, row: screen.cursorRow,
-                          column: max(0, screen.cursorColumn - (pendingWrap ? 0 : 1)))
-            return
+    /// The top-left corner, or that of the scroll region in origin mode.
+    private mutating func home() {
+        moveToRow(0)
+        screen.cursorColumn = 0
+        pendingWrap = false
+    }
+
+    private mutating func moveToRow(_ row: Int) {
+        screen.cursorRow = originMode ? min(clampRow(row + scrollTop), scrollBottom) : clampRow(row)
+    }
+
+    /// Stops at the top of the scroll region, unless it starts above it.
+    private mutating func cursorUp(_ count: Int) {
+        let first = screen.cursorRow >= scrollTop ? scrollTop : 0
+        screen.cursorRow = max(first, screen.cursorRow - count)
+    }
+
+    /// Stops at the bottom of the scroll region, unless it starts below it.
+    private mutating func cursorDown(_ count: Int) {
+        let last = screen.cursorRow <= scrollBottom ? scrollBottom : screen.rows - 1
+        screen.cursorRow = min(last, screen.cursorRow + count)
+    }
+
+    private mutating func put(_ scalar: Unicode.Scalar) {
+        // C1 controls draw nothing.
+        if (0x80...0x9f).contains(scalar.value) { return }
+        let width = scalar.cellWidth
+        // The character that was just written. It is under the cursor while a
+        // wrap is pending.
+        let back = pendingWrap ? 0 : 1
+        let row = screen.cursorRow
+        let column = screen.characterColumn(row, max(0, screen.cursorColumn - back))
+        if screen.cursorColumn >= back, scalar.continuesEmoji(in: screen[row, column].text) {
+            let hasRoom = screen.columns > 1 && (column + 1 < screen.columns || autowrap)
+            if screen.isWide(row, column) || !hasRoom {
+                screen.append(Character(scalar), row: row, column: column)
+            } else {
+                // Drawn narrow so far: draw it again, wide.
+                var cell = screen.take(row, column)
+                cell.append(Character(scalar))
+                screen.cursorColumn = column
+                pendingWrap = false
+                draw(cell, width: 2)
+            }
+        } else if width == 0 {
+            screen.append(Character(scalar), row: row, column: column)
+        } else {
+            draw(ScreenCell(character: Character(scalar), attributes: attributes), width: width)
         }
+    }
+
+    private mutating func draw(_ cell: ScreenCell, width: Int) {
         if pendingWrap && autowrap {
             screen.cursorColumn = 0
             lineFeed()
-            pendingWrap = false
         }
         if screen.cursorColumn + width > screen.columns {
             if autowrap {
@@ -521,11 +619,13 @@ public struct TerminalEmulator: Sendable {
                 screen.cursorColumn = max(0, screen.columns - width)
             }
         }
-        screen[screen.cursorRow, screen.cursorColumn] =
-            ScreenCell(character: character, attributes: attributes)
+        let row = screen.cursorRow, column = screen.cursorColumn
+        screen.splitWide(row, column)
+        screen.splitWide(row, column + width)
+        screen[row, column] = cell
         if width == 2 {
-            screen[screen.cursorRow, screen.cursorColumn + 1] =
-                ScreenCell(character: " ", attributes: attributes, isWideContinuation: true)
+            screen[row, column + 1] =
+                ScreenCell(character: " ", attributes: cell.attributes, isWideContinuation: true)
         }
         screen.cursorColumn += width
         if screen.cursorColumn >= screen.columns {
@@ -539,6 +639,7 @@ public struct TerminalEmulator: Sendable {
     }
 
     private mutating func lineFeed() {
+        pendingWrap = false
         if screen.cursorRow == scrollBottom {
             screen.scrollUp(top: scrollTop, bottom: scrollBottom, count: 1, blank: blankCell)
         } else if screen.cursorRow < screen.rows - 1 {
@@ -547,6 +648,7 @@ public struct TerminalEmulator: Sendable {
     }
 
     private mutating func reverseIndex() {
+        pendingWrap = false
         if screen.cursorRow == scrollTop {
             screen.scrollDown(top: scrollTop, bottom: scrollBottom, count: 1, blank: blankCell)
         } else if screen.cursorRow > 0 {
@@ -589,8 +691,12 @@ public struct TerminalEmulator: Sendable {
                     screen.clearRow(row, from: 0, through: screen.columns - 1, blank: blankCell)
                 }
             }
-        default:
+        case 2:
             screen.fillAll(blankCell)
+        case 3:
+            break // the scrollback, which is not kept
+        default:
+            unsupportedSequences += 1
         }
     }
 
@@ -601,33 +707,21 @@ public struct TerminalEmulator: Sendable {
                             through: screen.columns - 1, blank: blankCell)
         case 1:
             screen.clearRow(screen.cursorRow, from: 0, through: screen.cursorColumn, blank: blankCell)
-        default:
+        case 2:
             screen.clearRow(screen.cursorRow, from: 0, through: screen.columns - 1, blank: blankCell)
+        default:
+            unsupportedSequences += 1
         }
     }
 
     private mutating func insertCharacters(_ count: Int) {
-        let row = screen.cursorRow
-        let start = screen.cursorColumn
-        let n = min(count, screen.columns - start)
-        guard n > 0 else { return }
-        var column = screen.columns - 1
-        while column >= start + n {
-            screen[row, column] = screen[row, column - n]
-            column -= 1
-        }
-        screen.clearRow(row, from: start, through: start + n - 1, blank: blankCell)
+        screen.insertCells(row: screen.cursorRow, column: screen.cursorColumn,
+                           count: min(count, screen.columns - screen.cursorColumn), blank: blankCell)
     }
 
     private mutating func deleteCharacters(_ count: Int) {
-        let row = screen.cursorRow
-        let start = screen.cursorColumn
-        let n = min(count, screen.columns - start)
-        guard n > 0 else { return }
-        for column in start..<(screen.columns - n) {
-            screen[row, column] = screen[row, column + n]
-        }
-        screen.clearRow(row, from: screen.columns - n, through: screen.columns - 1, blank: blankCell)
+        screen.deleteCells(row: screen.cursorRow, column: screen.cursorColumn,
+                           count: min(count, screen.columns - screen.cursorColumn), blank: blankCell)
     }
 
     private mutating func reset() {
@@ -673,33 +767,5 @@ struct UTF8Accumulator: Sendable {
         let decoded = String(decoding: buffer, as: UTF8.self)
         buffer.removeAll(keepingCapacity: true)
         return decoded.unicodeScalars.first
-    }
-}
-
-extension Character {
-    /// Terminal cell width: 0 for combining marks and variation selectors,
-    /// 2 for East Asian wide and the emoji ranges, 1 otherwise.
-    ///
-    /// This is a working approximation of `wcwidth`, not a full Unicode
-    /// database. It covers what a coding CLI draws — box drawing (width 1),
-    /// the spinner glyphs (width 1), and the occasional emoji (width 2).
-    var terminalWidth: Int {
-        guard let scalar = unicodeScalars.first else { return 1 }
-        if unicodeScalars.count > 1 && unicodeScalars.contains(where: { $0.value == 0xFE0F }) {
-            return 2
-        }
-        switch scalar.value {
-        case 0x0300...0x036F, 0x200B...0x200F, 0xFE00...0xFE0F, 0x20D0...0x20FF:
-            return 0
-        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF,
-             0x3400...0x4DBF, 0x4E00...0x9FFF, 0xA000...0xA4CF,
-             0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE6F,
-             0xFF00...0xFF60, 0xFFE0...0xFFE6,
-             0x1F300...0x1F64F, 0x1F900...0x1F9FF, 0x1FA70...0x1FAFF,
-             0x20000...0x3FFFD:
-            return 2
-        default:
-            return 1
-        }
     }
 }

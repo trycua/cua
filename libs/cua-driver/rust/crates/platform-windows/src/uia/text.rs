@@ -3,10 +3,18 @@
 
 //! Reading and writing text through UI Automation, off the input queue.
 
-use super::{fg_bypass::run_with_uwp_bypass, snapshot::RetainedElement};
-use cua_driver_core::os::{Refusal, RefusalCode};
+use super::{
+    fg_bypass::run_with_uwp_bypass,
+    snapshot::{nearest_native_window, RetainedElement},
+};
+use crate::input::mouse::root_of;
+use cua_driver_core::{
+    desktop_state::Dispatch,
+    os::{Refusal, RefusalCode},
+};
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, BOOL, BSTR};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationRangeValuePattern, IUIAutomationTextPattern,
     IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
@@ -124,6 +132,14 @@ pub(crate) enum ValueRefused {
     Failed(Refusal),
 }
 
+/// Hand a write to the provider, unless the request was cancelled while the
+/// element was being read.
+fn send<T>(shield_hwnd: isize, write: impl FnOnce() -> T) -> Result<T, ValueRefused> {
+    let admitted = Dispatch::current().check();
+    admitted.map_err(|error| ValueRefused::Failed(error.into()))?;
+    Ok(run_with_uwp_bypass(shield_hwnd, write))
+}
+
 /// Replace the element's value through ValuePattern, or RangeValuePattern.
 ///
 /// When `shield` is true, wraps the call in the `EnableWindow` foreground-steal
@@ -148,8 +164,8 @@ pub(crate) fn set(
     let mut refused = None;
     if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
         if let Ok(vp) = pattern.cast::<IUIAutomationValuePattern>() {
-            let set =
-                run_with_uwp_bypass(shield_hwnd, || unsafe { vp.SetValue(&BSTR::from(value)) });
+            let value = BSTR::from(value);
+            let set = send(shield_hwnd, || unsafe { vp.SetValue(&value) })?;
             match set {
                 Ok(()) if is_combo => return Ok(ValueSet::ComboBox),
                 Ok(()) => return Ok(ValueSet::ValuePattern),
@@ -166,7 +182,7 @@ pub(crate) fn set(
                 let detail = format!("the element is a numeric range, and {value:?} is no number");
                 ValueRefused::Failed(Refusal::new(RefusalCode::InvalidArguments, detail))
             })?;
-            run_with_uwp_bypass(shield_hwnd, || unsafe { rv.SetValue(parsed) })
+            send(shield_hwnd, || unsafe { rv.SetValue(parsed) })?
                 .map_err(|error| ValueRefused::Failed(Refusal::failed(error.to_string())))?;
             return Ok(ValueSet::RangeValuePattern);
         }
@@ -355,17 +371,22 @@ pub(crate) fn read_element_value(element: &RetainedElement) -> Option<String> {
 }
 
 /// Read the currently-focused UIA element's `ValuePattern` value **iff it
-/// belongs to `expect_pid`**, for type_text read-back verification.
+/// is in `window`** of `expect_pid`, for type_text read-back verification.
 /// Returns `None` if UIA is unreachable, nothing is
-/// focused, the focused element is owned by a different process (e.g. the
+/// focused, the focused element is in another process or window (e.g. the
 /// target is backgrounded and system focus is on the user's foreground app —
-/// we must NOT read that element's value), or the focused element exposes no
+/// we must NOT read that element's value) or its window cannot be told, or the
+/// focused element exposes no
 /// `ValuePattern` (most rich-text/document surfaces). Callers treat `None` as
 /// "could not confirm" rather than failure.
-pub(crate) fn read_focused_value(expect_pid: u32) -> Option<String> {
+pub(crate) fn read_focused_value(expect_pid: u32, window: u64) -> Option<String> {
     let read = crate::uia::nav::with_client(|client| unsafe {
         let focused = client.automation.GetFocusedElement().ok()?;
         if focused.CurrentProcessId().ok()? as u32 != expect_pid {
+            return None;
+        }
+        let root = |hwnd: u64| root_of(HWND(hwnd as *mut _));
+        if root(nearest_native_window(&focused)?) != root(window) {
             return None;
         }
         let pattern = focused.GetCurrentPattern(UIA_ValuePatternId).ok()?;
@@ -528,5 +549,20 @@ mod value_write_readback_tests {
             readback(Some("unchanged"), "unchanged", "unchanged", true),
             ValueReadback::Pending
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_request_sends_no_value() {
+        let live = async { (Dispatch::current(), send(0, || ()).is_ok()) };
+        let (request, sent) = cua_driver_core::desktop_state::request(live).await.unwrap();
+        assert!(sent);
+        // The request is over, so its worker may no longer write.
+        let late = request.run(|| send(0, || panic!("a cancelled request wrote")));
+        assert!(matches!(late, Err(ValueRefused::Failed(_))));
     }
 }

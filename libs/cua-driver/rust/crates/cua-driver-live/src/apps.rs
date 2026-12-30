@@ -6,7 +6,7 @@
 //! session's own delivery and policy, and discards the old app's view,
 //! watch and preview (`models/live_select.tla`, `Select`).
 
-use super::{browser, call, invoke, os, structured, transport::Desktop, Driver, Live};
+use super::{call, invoke, os, structured, transport::Desktop, Driver, Live};
 use anyhow::{ensure, Context, Result};
 use cua_driver_core::os::launched_process_running;
 use serde::Deserialize;
@@ -32,9 +32,9 @@ pub fn tool(launch: bool, browser: bool) -> Value {
             "description":"Launch and select by name."});
     }
     let description = if browser {
-        "{} lists apps, windows and browser.cdp status. Select a PID for computer. Selection resets the view."
+        "{} lists apps, windows, available defaults and browser.cdp status. Select a PID for computer. Selection resets the view."
     } else {
-        "{} lists apps and windows. Selection resets the view."
+        "{} lists apps, windows and available defaults. Selection resets the view."
     };
     json!({
         "name":"apps",
@@ -202,7 +202,7 @@ impl Live {
         Ok(apps)
     }
 
-    async fn list(&self, browser: Option<&browser::Access>) -> Result<String> {
+    async fn list(&self, desktop: &Desktop) -> Result<String> {
         let apps = self.listed().await?;
         let mut rows: Vec<_> = apps.iter().collect();
         rows.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
@@ -227,7 +227,7 @@ impl Live {
                 row["other_space"] = json!(true);
                 spaces = " other_space apps have windows only on another Space. Select one to use it there; its picture can be out of date.";
             }
-            if let Some(access) = browser {
+            if let Some(access) = &desktop.browser {
                 if let Some((class, profile)) = os::browser_info(pid).await {
                     row["browser"] = self
                         .browser_hint(access, &class, profile.as_deref(), pid, front, &app.front.1)
@@ -241,11 +241,33 @@ impl Live {
             }
             visible.push(row);
         }
-        Ok(format!(
+        let mut message = format!(
             "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.{hint}{spaces}",
             json!(visible),
             self.selected().map_or("none".to_owned(), |pid| pid.to_string())
-        ))
+        );
+        // Window access does not grant inventory access. Use this transport's
+        // own session, and leave the window list usable if discovery is denied.
+        if let Some(defaults) = self.defaults(desktop).await {
+            append_defaults(&mut message, &defaults);
+        }
+        Ok(message)
+    }
+
+    async fn defaults(&self, desktop: &Desktop) -> Option<Value> {
+        if !desktop.lists("list_apps") {
+            return None;
+        }
+        let reply = invoke(&self.driver, "list_apps", json!({"defaults_only":true}))
+            .await
+            .ok()?;
+        if reply.is_error {
+            return None;
+        }
+        structured(&reply)
+            .ok()?
+            .get_mut("default_apps")
+            .map(Value::take)
     }
 
     async fn select(&mut self, pid: u32, focus: bool) -> Result<String> {
@@ -311,7 +333,7 @@ impl Live {
         }
         match (request.select, request.launch) {
             (None, None) if focus => anyhow::bail!("focus requires select or launch"),
-            (None, None) => self.list(desktop.browser.as_ref()).await,
+            (None, None) => self.list(desktop).await,
             (Some(pid), None) => self.select(pid, focus).await,
             (None, Some(name)) => self.launch(&name, focus).await,
             (Some(_), Some(_)) => anyhow::bail!("use either select or launch"),
@@ -319,9 +341,40 @@ impl Live {
     }
 }
 
+// The packed surface keeps only the names needed for launch. Full identities
+// and provenance are available through list_apps.
+fn append_defaults(message: &mut String, defaults: &Value) {
+    let Some(apps) = defaults.as_object() else {
+        return;
+    };
+    let names: serde_json::Map<_, _> = apps
+        .iter()
+        .filter_map(|(kind, app)| Some((kind.clone(), json!(app["name"].as_str()?))))
+        .collect();
+    if !names.is_empty() {
+        message.push_str(&format!("\ndefault_apps: {}", Value::Object(names)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_defaults_are_optional_and_contain_only_launch_names() {
+        let mut message = String::from("Windows");
+        for empty in [Value::Null, json!({})] {
+            append_defaults(&mut message, &empty);
+            assert_eq!(message, "Windows");
+        }
+        append_defaults(
+            &mut message,
+            &json!({
+                "terminal":{"name":"Ghostty","identifier":"com.mitchellh.ghostty","source":"installed"}
+            }),
+        );
+        assert_eq!(message, "Windows\ndefault_apps: {\"terminal\":\"Ghostty\"}");
+    }
 
     #[test]
     fn only_visible_ordinary_windows_of_other_processes_are_listed() {

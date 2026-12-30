@@ -15,6 +15,32 @@ from datasets import Sequence, Value
 from PIL import Image
 
 
+def _jsonable(value: Any) -> Any:
+    """A value JSON has no type for: a numpy scalar as its number, else its repr.
+
+    Task code decides what an evaluation returns, and an event that cannot be
+    recorded must not fail a task that has been graded.
+    """
+    return value.item() if getattr(value, "ndim", None) == 0 else repr(value)
+
+
+def _dump(payload: Dict[str, Any]) -> str:
+    """``payload`` as JSON; an entry JSON cannot hold (a dict with tuple keys, a
+    structure that contains itself) as its repr."""
+    # ASCII escapes: Arrow cannot store half a surrogate pair, which model
+    # output can contain, and one such string would lose the whole trace.
+    try:
+        return json.dumps(payload, default=_jsonable)
+    except (TypeError, ValueError):
+        entries: Dict[str, Any] = {}
+        for key, value in payload.items():
+            try:
+                entries[str(key)] = json.loads(json.dumps(value, default=_jsonable))
+            except (TypeError, ValueError):
+                entries[str(key)] = repr(value)
+        return json.dumps(entries)
+
+
 class Tracing:
     """Lightweight trajectory tracing using Hugging Face Datasets.
 
@@ -62,7 +88,7 @@ class Tracing:
         # Serialize JSON as string; leave images as PIL for HF to ingest
         row = {
             "event_name": str(event_name),
-            "data_json": json.dumps(payload, ensure_ascii=False),
+            "data_json": _dump(payload),
             "data_images": list(data_images or []),
             "trajectory_id": str(self._trajectory_id),
             "timestamp": datetime.utcnow().isoformat(timespec="milliseconds") + "Z",

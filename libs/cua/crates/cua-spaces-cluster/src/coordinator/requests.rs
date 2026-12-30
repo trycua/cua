@@ -88,6 +88,18 @@ fn whoami() -> String {
 /// Most jobs one submit makes.
 pub const MAX_SUBMIT: usize = 100_000;
 
+/// Most bytes the copies of one command's job (its files, environment and
+/// words) come to: every job keeps its own.
+const MAX_SUBMIT_BYTES: usize = 256 << 20;
+
+/// The bytes of `s` that grow with what was submitted.
+fn spec_bytes(s: &JobSpec) -> usize {
+    s.bundle.len()
+        + s.argv.iter().map(String::len).sum::<usize>()
+        + s.env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+        + s.services.iter().map(String::len).sum::<usize>()
+}
+
 #[derive(Deserialize)]
 struct SubmitJob {
     #[serde(default)]
@@ -261,6 +273,11 @@ struct Submit {
     services: Vec<String>,
 }
 
+/// A run id for a submit that names none.
+pub(crate) fn new_run_id() -> String {
+    format!("r-{:08x}", rand::random::<u32>())
+}
+
 fn invalid(m: impl Into<String>) -> CoordError {
     CoordError::Invalid(m.into())
 }
@@ -399,6 +416,15 @@ fn jobs_of(s: &mut Submit, run: &str, max_attempts: u32) -> Result<Vec<NewJob>, 
         return Err(invalid(format!("at most {MAX_SUBMIT} jobs per run")));
     }
     let spec = place(template_of(s)?)?;
+    let bytes = spec_bytes(&spec).saturating_mul(count);
+    if bytes > MAX_SUBMIT_BYTES {
+        return Err(invalid(format!(
+            "{count} copies of this job are {} MiB, at most {} MiB per run: submit fewer, or leave \
+             data out of its bundle and environment",
+            bytes.div_ceil(1 << 20),
+            MAX_SUBMIT_BYTES >> 20
+        )));
+    }
     let max_attempts = max_attempts.max(spec.retries + 1);
     Ok((0..count)
         .map(|i| NewJob {
@@ -629,7 +655,7 @@ pub async fn handle(
                 .run
                 .clone()
                 .filter(|r| !r.trim().is_empty())
-                .unwrap_or_else(|| format!("r-{:08x}", rand::random::<u32>()));
+                .unwrap_or_else(new_run_id);
             if run.len() > 100 || run.contains(char::is_whitespace) {
                 return Err(invalid("a run id is up to 100 characters, no spaces"));
             }
@@ -1208,6 +1234,32 @@ mod tests {
             serde_json::from_value::<Nodes>(json!([1, 2])).unwrap(),
             Nodes { min: 1, max: 2 }
         );
+    }
+
+    /// A small request does not become gigabytes of copies of its files.
+    #[test]
+    fn copies_of_a_large_job_are_bounded() {
+        use base64::Engine as _;
+        let bundle = vec![0u8; cua_cluster::model::MAX_BUNDLE];
+        let submit = |count: u32| Submit {
+            command: vec!["true".into()],
+            count,
+            bundle: base64::engine::general_purpose::STANDARD.encode(&bundle),
+            ..Default::default()
+        };
+        let e = jobs_of(&mut submit(300), "r", 1).map(|j| j.len());
+        assert!(
+            matches!(&e, Err(CoordError::Invalid(m)) if m.contains("256 MiB")),
+            "{e:?}"
+        );
+        assert_eq!(jobs_of(&mut submit(2), "r", 1).unwrap().len(), 2);
+        // Small ones go up to the count.
+        let mut many = Submit {
+            command: vec!["true".into()],
+            count: MAX_SUBMIT as u32,
+            ..Default::default()
+        };
+        assert_eq!(jobs_of(&mut many, "r", 1).unwrap().len(), MAX_SUBMIT);
     }
 
     /// The most retries a job may name do not overflow its attempts.

@@ -6,8 +6,25 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-#[derive(Debug)]
-pub struct Resources {
+/// The existing manifest rule carries compiled resource guards. Keeping its
+/// public shape preserves exhaustive matches on Rule in downstream clients.
+#[derive(Clone, Debug)]
+pub enum Resources {
+    Capabilities(CapabilityManifest),
+    ExcludedApps(excluded_apps::ExclusionRule),
+}
+
+impl Resources {
+    pub(super) fn capabilities(&self) -> Option<&CapabilityManifest> {
+        match self {
+            Self::Capabilities(manifest) => Some(manifest),
+            Self::ExcludedApps(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CapabilityManifest {
     pub(super) version: u64,
     pub(super) expires: Option<u128>,
     pub(super) idle: Option<Duration>,
@@ -126,17 +143,21 @@ impl Restrictions {
                 .chain_update(bytes)
                 .finalize()
         );
-        policy.rules.push(Rule::Manifest(Arc::new(Resources {
-            version,
-            expires: ttl.map(|d| now_unix_ms() + d.as_millis()),
-            idle,
-            digest,
-            data,
-        })));
+        policy
+            .rules
+            .push(Rule::Manifest(Arc::new(Resources::Capabilities(
+                CapabilityManifest {
+                    version,
+                    expires: ttl.map(|d| now_unix_ms() + d.as_millis()),
+                    idle,
+                    digest,
+                    data,
+                },
+            ))));
         Ok(policy)
     }
 }
-impl Resources {
+impl CapabilityManifest {
     pub(super) fn status(&self, policy: &Restrictions) -> Value {
         let count = |kind| {
             policy

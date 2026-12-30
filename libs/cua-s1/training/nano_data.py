@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +41,7 @@ try:
 except ImportError:  # pragma: no cover - only needed for the multimodal path
     Image = None  # type: ignore[assignment]
 
-from cua_bench_s1.task import CuaTask, load_jsonl
+from cua_bench_s1.task import CuaTask, load_jsonl, resolve_screenshot
 
 
 @dataclass(frozen=True)
@@ -133,15 +133,16 @@ def explode_task(task: CuaTask, modality: str) -> list[PreparedExample]:
 
 def crop_element_image(screenshot_path: str, frame: tuple[float, float, float, float] | None):
     """Crop one element out of its task's screenshot, falling back to the
-    whole image if the frame is missing or degenerate."""
+    whole image if the frame is missing or degenerate. `frame` is
+    `[x0, y0, x1, y1]`, like every `CuaTask` element frame."""
     if Image is None:
         raise RuntimeError("cropping screenshots requires the 'pillow' package")
     image = Image.open(screenshot_path).convert("RGB")
     if frame is None:
         return image
-    x, y, w, h = frame
-    x0, y0 = max(0, int(x)), max(0, int(y))
-    x1, y1 = min(image.width, int(x + w)), min(image.height, int(y + h))
+    left, top, right, bottom = frame
+    x0, y0 = max(0, int(left)), max(0, int(top))
+    x1, y1 = min(image.width, int(right)), min(image.height, int(bottom))
     if x1 <= x0 or y1 <= y0:
         return image
     return image.crop((x0, y0, x1, y1))
@@ -163,7 +164,11 @@ def build_split(
     tasks = load_jsonl(tasks_path)
     examples: list[PreparedExample] = []
     for task in tasks:
-        examples.extend(explode_task(task, modality))
+        screenshot = resolve_screenshot(task, Path(tasks_path).parent)
+        examples.extend(
+            replace(example, screenshot=str(screenshot)) if example.screenshot else example
+            for example in explode_task(task, modality)
+        )
     if not examples:
         raise ValueError(f"no {modality} examples found in {tasks_path}")
 
@@ -217,17 +222,16 @@ class NanoPreparedDataset(Dataset):
         if modality not in ("text", "multimodal"):
             raise ValueError(f"unknown modality: {modality!r}")
         self.modality = modality
-        self.rows = [
-            json.loads(line)
-            for line in Path(jsonl_path).read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        # Not str.splitlines(): it also splits on U+2028 and friends, which
+        # `build_split` writes unescaped inside JSON strings.
+        with Path(jsonl_path).open(encoding="utf-8") as handle:
+            self.rows = [json.loads(line) for line in handle if line.strip()]
         if not self.rows:
             raise ValueError(f"no rows in {jsonl_path}")
         self.features = None
         if modality == "multimodal":
             if features_path is None:
-                features_path = Path(jsonl_path).with_suffix("").with_suffix(".features.pt")
+                features_path = Path(jsonl_path).with_suffix(".features.pt")
             self.features = torch.load(features_path, map_location="cpu", weights_only=True)
 
     def __len__(self) -> int:

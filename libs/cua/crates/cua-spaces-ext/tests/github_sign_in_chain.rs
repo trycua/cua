@@ -87,6 +87,7 @@ fn binding_of(work: &Path) -> Binding {
         deletions: n("deletion"),
         head,
         base,
+        shown: None,
     }
 }
 

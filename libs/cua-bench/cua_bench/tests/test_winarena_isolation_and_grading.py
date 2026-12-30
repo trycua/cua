@@ -127,7 +127,7 @@ def test_run_files_are_removed_when_grading_fails(waa):
 
 def test_setup_and_evaluation_share_the_run_directory(waa):
     session = Session()
-    session.run_command = lambda command: _done(types.SimpleNamespace(stdout="out", exit_code=0))
+    session.run_command = lambda command, **_: _done(types.SimpleNamespace(stdout="out", exit_code=0))
     controller = waa.load("setup_controller").WAASetupController(session)
     asyncio.run(
         controller.setup([{"type": "execute", "parameters": {"command": "x", "stdout": "o.txt"}}])
@@ -145,7 +145,7 @@ def test_command_output_stays_in_the_run_directory(waa, prefix):
     prefix = prefix.format(tmp=waa.tmp)
     result = types.SimpleNamespace(stdout="out", stderr="err", exit_code=0)
     session = Session()
-    session.run_command = lambda command: _done(result)
+    session.run_command = lambda command, **_: _done(result)
     parameters = {"command": "x", "stdout": f"{prefix}o.txt", "stderr": f"{prefix}e.txt"}
     controller = waa.load("setup_controller").WAASetupController(session)
     asyncio.run(controller.setup([{"type": "execute", "parameters": parameters}]))
@@ -372,3 +372,10 @@ def test_several_metrics_are_combined(waa, conj, score):
     waa.metrics.most = lambda result, rules: 0.75
     config = {"func": ["quarter", "most"], "result": SETTINGS, "expected": RULE, "conj": conj}
     assert evaluate(waa, Session({SETTINGS["path"]: b"{}"}), config) == score
+
+
+def test_an_unknown_difficulty_is_an_error_not_the_normal_tasks(waa):
+    load = waa.load("task_loader").load_waa_tasks
+    assert len(load(difficulty="hard")) == len(load(difficulty="normal")) > 0
+    with pytest.raises(ValueError, match="'Hard'.*normal, hard"):
+        load(difficulty="Hard")

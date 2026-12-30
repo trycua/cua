@@ -66,6 +66,46 @@ pub(crate) mod imp {
         }
     }
 
+    /// Why a Space another machine runs cannot have children here.
+    fn children_elsewhere() -> tonic::Status {
+        tonic::Status::failed_precondition(
+            "child Spaces are available for Spaces this computer runs; turn them on \
+             on the machine that runs this Space",
+        )
+    }
+
+    /// Refuses a create that asks for children where they can never be
+    /// turned on, before anything is made (and paid for).
+    fn check_children_location(on: Option<&On>) -> Result<(), tonic::Status> {
+        match on {
+            Some(On::Cloud | On::Provider(_) | On::Direct(_) | On::Relay(_)) => {
+                Err(children_elsewhere())
+            }
+            // One of your machines may be this one: known once it is made.
+            None | Some(On::Local | On::Host(_) | On::Auto) => Ok(()),
+        }
+    }
+
+    /// [`turn_on_children`] for a Space this call just made: a failure says
+    /// that the Space exists, or nobody would know to use or delete it.
+    fn turn_on_children_of_new(
+        spaces: &cua_spaces::Spaces,
+        space: &mut pb::Space,
+    ) -> Result<(), tonic::Status> {
+        turn_on_children(spaces, space).map_err(|e| made_without_children(&space.id, &e))
+    }
+
+    fn made_without_children(id: &str, e: &tonic::Status) -> tonic::Status {
+        tonic::Status::new(
+            e.code(),
+            format!(
+                "{id} was created and is still there, but its child Spaces could not be turned \
+                 on: {}",
+                e.message()
+            ),
+        )
+    }
+
     /// Turns children on for `space`: only a Space this computer runs can
     /// hold a channel to it.
     fn turn_on_children(
@@ -73,10 +113,7 @@ pub(crate) mod imp {
         space: &mut pb::Space,
     ) -> Result<(), tonic::Status> {
         if !space.id.starts_with("local:") {
-            return Err(tonic::Status::failed_precondition(
-                "child Spaces are available for Spaces this computer runs; turn them on \
-                 on the machine that runs this Space",
-            ));
+            return Err(children_elsewhere());
         }
         spaces
             .set_children(&space.id, true)
@@ -410,6 +447,13 @@ pub(crate) mod imp {
             .collect()
     }
 
+    #[test]
+    fn a_new_space_without_its_children_is_named() {
+        let e = made_without_children("host:mini/dev", &children_elsewhere());
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().starts_with("host:mini/dev was created"), "{e}");
+    }
+
     impl Svc {
         fn spaces(&self) -> &cua_spaces::Spaces {
             self.rt().spaces()
@@ -422,6 +466,26 @@ pub(crate) mod imp {
             match self.rt().session_broker() {
                 Some(broker) => server.with_session_broker(broker),
                 None => server,
+            }
+        }
+
+        /// The id of `space`, asked before it is deleted: nothing knows its
+        /// name afterwards. A sandbox no record names keeps its own.
+        fn id_of(&self, space: &str) -> String {
+            match self.spaces().resolve(space) {
+                Ok(id) => id.to_string(),
+                Err(_) => space.to_owned(),
+            }
+        }
+
+        /// Ends what this daemon holds for a Space that was deleted: the
+        /// connection an exec or a call cached (a new Space of the same name
+        /// must not reach the deleted one), its port forwards and its spawn
+        /// capability.
+        async fn ended(&self, id: &str) {
+            self.rt().detach(id).await;
+            if let Some(a) = self.0.spawn_authority() {
+                a.revoke(id);
             }
         }
     }
@@ -737,11 +801,14 @@ pub(crate) mod imp {
             &self,
             req: tonic::Request<pb::ReleaseSpaceRequest>,
         ) -> R<pb::ReleaseSpaceResponse> {
+            let space = req.into_inner().space;
+            let id = self.id_of(&space);
             let message = self
                 .spaces()
-                .delete(&req.into_inner().space)
+                .delete(&space)
                 .await
                 .map_err(|e| st(e.into()))?;
+            self.ended(&id).await;
             ok(pb::ReleaseSpaceResponse { message })
         }
 
@@ -752,6 +819,9 @@ pub(crate) mod imp {
             let r = req.into_inner();
             let children = r.children.unwrap_or(false);
             let create = create_args(r)?;
+            if children {
+                check_children_location(create.on.as_ref())?;
+            }
             let network = create.network;
             let created = self
                 .spaces()
@@ -760,7 +830,7 @@ pub(crate) mod imp {
                 .map_err(|e| st(e.into()))?;
             let mut resp = create_response(self.spaces(), created, network).await?;
             if children && let Some(s) = resp.space.as_mut() {
-                turn_on_children(self.spaces(), s)?;
+                turn_on_children_of_new(self.spaces(), s)?;
             }
             ok(resp)
         }
@@ -783,6 +853,9 @@ pub(crate) mod imp {
             r.wait = Some(true);
             let children = r.children.unwrap_or(false);
             let mut create = create_args(r)?;
+            if children {
+                check_children_location(create.on.as_ref())?;
+            }
             // Bounded: a slow reader drops progress, never the result (which
             // goes out on the same channel after every report).
             let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -799,7 +872,7 @@ pub(crate) mod imp {
                     Ok(created) => match create_response(&spaces, created, network).await {
                         Ok(mut r) => {
                             let on = match r.space.as_mut() {
-                                Some(s) if children => turn_on_children(&spaces, s),
+                                Some(s) if children => turn_on_children_of_new(&spaces, s),
                                 _ => Ok(()),
                             };
                             on.map(|()| pb::CreateSpaceStreamResponse {
@@ -1175,6 +1248,7 @@ pub(crate) mod imp {
         ) -> R<pb::DeleteSpaceResponse> {
             let req = req.into_inner();
             let space = req.space;
+            let id = self.id_of(&space);
             // Its child Spaces go first, unless it keeps them.
             let gone = if req.keep_children {
                 vec![]
@@ -1186,17 +1260,8 @@ pub(crate) mod imp {
                 .delete_tree(&space, req.keep_children)
                 .await
                 .map_err(|e| st(e.into()))?;
-            for child in &gone {
-                self.rt().detach(child).await;
-            }
-            // Drop the connection an exec or a call cached for it: a new
-            // Space of the same name must not reach the deleted one.
-            self.rt().detach(&space).await;
-            // Its capability ends with it (the channel loop also notices).
-            if let Ok(id) = self.spaces().resolve(&space)
-                && let Some(a) = self.0.spawn_authority()
-            {
-                a.revoke(&id.to_string());
+            for id in gone.iter().chain([&id]) {
+                self.ended(id).await;
             }
             ok(pb::DeleteSpaceResponse { message })
         }
@@ -1206,10 +1271,12 @@ pub(crate) mod imp {
             req: tonic::Request<pb::DeleteSpacesRequest>,
         ) -> R<pb::DeleteSpacesResponse> {
             let spaces = req.into_inner().spaces;
+            let ids: Vec<_> = spaces.iter().map(|s| self.id_of(s)).collect();
             let results = self.spaces().delete_many(&spaces).await;
-            // As one delete does: no cached connection reaches a deleted one.
-            for r in results.iter().filter(|r| r.ok) {
-                self.rt().detach(&r.id).await;
+            for (r, id) in results.iter().zip(ids) {
+                if r.ok {
+                    self.ended(&id).await;
+                }
             }
             ok(pb::DeleteSpacesResponse {
                 results: results.iter().map(Into::into).collect(),

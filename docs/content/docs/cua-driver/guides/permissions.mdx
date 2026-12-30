@@ -7,8 +7,12 @@ import { Callout } from 'fumadocs-ui/components/callout';
 
 Every call, from the CLI, MCP, the SDK, or a daemon, passes the same
 authorization check inside the runtime before it touches the desktop. The
-trusted launcher configures it at startup; an agent cannot change it from a
-tool call, and a running daemon cannot be reconfigured (restart it).
+trusted launcher configures it at startup, and changing the mode, policies or
+manifest means restarting the daemon. An agent cannot change any of it from a
+tool call. Only
+[browser grants](/cua-driver/guides/browsers#attach-to-a-logged-in-profile) can
+change while it runs: a local operator can confirm one on a standard-mode daemon
+or revoke it.
 
 Every call must pass all of these layers, and each can only narrow:
 
@@ -18,7 +22,7 @@ Every call must pass all of these layers, and each can only narrow:
 4. User policy, `CUA_DRIVER_POLICY_FILE`.
 5. The permission mode.
 6. The capability manifest, when configured.
-7. A launch grant or host decision for a residual boundary.
+7. A launch grant, live grant or host decision for a residual boundary.
 
 ## Choose a mode
 
@@ -53,7 +57,7 @@ What `standard` allows:
 | Driver-owned isolated browser; read page content | Allow |
 | Upload, download, screenshot, record to validated paths | Allow |
 | Terminate a process this runtime launched | Allow (fingerprint rechecked) |
-| Attach to a logged-in Chromium profile | Needs `--grant existing-profile` or host approval |
+| Attach to a logged-in Chromium profile | Needs `--grant existing-profile` at startup, a live `cua-driver grant existing-profile`, or host approval |
 | Terminate a foreign process; raise an OS permission prompt from a tool; unknown risky operations | Deny |
 
 Input that would land on a macOS security or consent prompt (an administrator
@@ -227,8 +231,8 @@ restart it.
 ## Restrict tools with a policy
 
 A policy file limits which tools an agent may call and with which arguments.
-It is deny by default once set, loaded once at startup, and a missing or
-invalid file stops the daemon from starting.
+An allowlist denies unlisted tools. The daemon loads rules at startup and
+refuses to start if a configured file is missing or invalid.
 
 ```yaml test="config" id="yaml-config-policy"
 allow:
@@ -326,11 +330,77 @@ allow if {
 }
 ```
 
-A managed policy (`CUA_DRIVER_MANAGED_POLICY_FILE`) uses the same formats; a
-call must pass both. `cua-driver status` shows a hash of each loaded policy.
-Policies decide which calls run. They do not filter responses, rate-limit, or
-authenticate callers, and code running inside the runtime's process can bypass
+Calls must pass both the managed policy (`CUA_DRIVER_MANAGED_POLICY_FILE`)
+and the user policy. Tool rules check arguments. They do not rate-limit or
+authenticate callers. Code running inside the runtime's process can bypass
 them. An allowlist for `Page.navigate` destinations cannot prevent a later redirect.
+
+### Keep private apps out of observations and input
+
+Add `excluded_apps` to a YAML or JSON policy on the process that owns the
+desktop. The following document enables the sensitive-app preset, adds an
+app identifier and allows only five read operations.
+
+```yaml test="config" id="yaml-config-excluded-apps"
+excluded_apps:
+  password_managers: true
+  exclude_bundle_ids: ["org.example.PrivateNotes"]
+allow:
+  tools: [active_context, screen_lock, list_windows, get_window_state, get_desktop_state]
+```
+
+The preset covers password managers such as 1Password, Bitwarden, KeePassXC,
+Apple Passwords, Keychain Access, LastPass, Dashlane, Proton Pass, Enpass and
+Secrets, along with system credential prompts. Identifiers match bundle IDs,
+process names and X11 window classes case-insensitively, including dotted
+helpers. You can also set `exclude_pids` to a list of positive process IDs.
+PIDs can be reused, so prefer a persistent app identifier for long sessions.
+
+With only `excluded_apps`, existing tool permissions remain in effect. The
+driver omits protected windows from inventories, refuses reads and input
+targeting them, and hides their pixels in desktop screenshots. Use an
+explicit window target for input. Unbound desktop input and recording cannot
+guarantee an allowed recipient or a filtered image, so the driver refuses them
+while exclusions are active. The protection follows application identity.
+Content copied into another app, such as a browser tab, can still be visible.
+
+If the exclusion file changes or disappears during a session, capture and
+input return `permission_denied` with reason `exclusion_policy_unavailable`.
+Restore the original document or restart the daemon with the updated policy.
+Use the same file on any local proxy. It checks that the daemon loaded the
+corresponding document before it sends a tool call.
+
+### Check the foreground and narrow a capture
+
+The full MCP registry and `cua-driver call` accept the same JSON arguments.
+
+```bash test="cli-shape" id="cua-driver-call-ambient-visibility"
+cua-driver call active_context '{}'
+cua-driver call screen_lock '{"after":"unlocked","timeout_ms":1000}'
+cua-driver call get_desktop_state '{"capture_filter":{"include_window_ids":[42],"exclude_pids":[1234]}}'
+```
+
+Replace the example IDs with values from the current session.
+`active_context` reports the foreground PID, window ID, app name, bundle ID,
+title, optional URL or document, display ID, `excluded` and `screen_locked`.
+Unavailable attributes are null. An excluded window has no title or document.
+A locked screen returns no private metadata and blocks capture and input.
+
+`screen_lock` with `{}` reads the state immediately. Pass `after` to wait for a
+different state. On timeout it returns the current state. The maximum wait is
+30 seconds. Check `state` for `locked`, `unlocked`, `unknown` (probe failure)
+or `unavailable` (no applicable source, common on headless X11).
+
+Both state capture tools accept `capture_filter`. Omit it for ordinary
+capture. Supply `exclude_bundle_ids` or `exclude_pids` to add exclusions, or
+a nonempty `include_window_ids` list to isolate specific windows. Exclusions
+always win. On macOS, ScreenCaptureKit can remove a surface before composition.
+When masking a composited frame, the driver keeps the visible parts of selected
+windows and blacks out areas covered by unselected windows in front. Background
+content can show through a translucent selection. The driver blacks out the
+entire rectangle of each excluded window, even behind a selection. A backend
+that cannot establish safe geometry or stacking order, including an unsupported
+Wayland desktop capture, refuses the filtered request.
 
 ## Host authorization
 

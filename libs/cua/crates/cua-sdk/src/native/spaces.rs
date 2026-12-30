@@ -1040,7 +1040,7 @@ impl From<cua_spaces::SpaceInfo> for SpaceInfo {
 
 /// Options for [`Spaces::create`]: the same location / kind / runtime model
 /// as sandboxes.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct SpaceCreateOptions {
     /// Image (default: the canonical Linux image). `checkpoint:<name>`
     /// starts a fork of that checkpoint, on whichever of your machines
@@ -1201,6 +1201,84 @@ pub struct SpaceCreateOptions {
     /// `None`: off. Only a Space the machine of the runtime runs itself.
     #[uniffi(default = None)]
     pub children: Option<bool>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceCreateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            image,
+            on,
+            kind,
+            runtime,
+            name,
+            cpus,
+            memory_mb,
+            disk_gb,
+            timeout_ms,
+            wait,
+            reuse,
+            command,
+            env,
+            services,
+            spacesd,
+            gpu,
+            create_id,
+            durable,
+            profile,
+            headless,
+            forkable,
+            files,
+            build,
+            volumes,
+            network,
+            labels,
+            egress,
+            network_settings,
+            parent,
+            widen,
+            instance_type,
+            region,
+            children,
+        } = self;
+        f.debug_struct("SpaceCreateOptions")
+            .field("image", image)
+            .field("on", on)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("name", name)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("disk_gb", disk_gb)
+            .field("timeout_ms", timeout_ms)
+            .field("wait", wait)
+            .field("reuse", reuse)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("services", services)
+            .field("spacesd", spacesd)
+            .field("gpu", gpu)
+            .field("create_id", create_id)
+            .field("durable", durable)
+            .field("profile", profile)
+            .field("headless", headless)
+            .field("forkable", forkable)
+            .field("files", files)
+            .field("build", build)
+            .field("volumes", volumes)
+            .field("network", network)
+            .field("labels", labels)
+            .field("egress", egress)
+            .field("network_settings", network_settings)
+            .field("parent", parent)
+            .field("widen", widen)
+            .field("instance_type", instance_type)
+            .field("region", region)
+            .field("children", children)
+            .finish()
+    }
 }
 
 impl SpaceCreateOptions {
@@ -1606,7 +1684,7 @@ pub struct SpaceOrphan {
 }
 
 /// A command a Space keeps running ([`Space::put_service`]).
-#[derive(Debug, Clone, Default, PartialEq, uniffi::Record, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, uniffi::Record, Serialize, Deserialize)]
 pub struct SpaceServiceDef {
     /// Name: lowercase letters, digits, `-`, `_`, `.` (1 to 63).
     pub name: String,
@@ -1633,6 +1711,32 @@ pub struct SpaceServiceDef {
     #[uniffi(default = None)]
     #[serde(default)]
     pub start_on_boot: Option<bool>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceServiceDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            command,
+            env,
+            cwd,
+            restart,
+            probe,
+            start_on_boot,
+        } = self;
+        f.debug_struct("SpaceServiceDef")
+            .field("name", name)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("cwd", cwd)
+            .field("restart", restart)
+            .field("probe", probe)
+            .field("start_on_boot", start_on_boot)
+            .finish()
+    }
 }
 
 /// A health check: exactly one of `http`, `tcp`, `command`.
@@ -2997,7 +3101,7 @@ pub struct SiteLoginReport {
 }
 
 /// Options for [`Space::agent_start`] beyond the harness and prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct SpaceAgentOptions {
     /// Provider key variables forwarded from the Spaces host's environment.
     #[uniffi(default)]
@@ -3024,6 +3128,36 @@ pub struct SpaceAgentOptions {
     /// first and saved after every turn (see `Spaces.persistent_agent_send`).
     #[uniffi(default = None)]
     pub home: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for SpaceAgentOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            env_from_host,
+            env,
+            repo,
+            branch,
+            cwd,
+            model,
+            base_url,
+            exit_when_idle,
+            home,
+        } = self;
+        f.debug_struct("SpaceAgentOptions")
+            .field("env_from_host", env_from_host)
+            .field("env", &crate::types::sorted_names(env))
+            .field("repo", repo)
+            .field("branch", branch)
+            .field("cwd", cwd)
+            .field("model", model)
+            .field("base_url", base_url)
+            .field("exit_when_idle", exit_when_idle)
+            .field("home", home)
+            .finish()
+    }
 }
 
 /// Result of [`Space::agent_message`] / [`Space::agent_stop`].
@@ -3935,6 +4069,12 @@ mod require_fields_tests {
             "role_arn",
             "check",
             "agent",
+            "project_number",
+            "service_account",
+            "subscription_id",
+            "tenant_id",
+            "client_id",
+            "resource_group",
         ];
         assert!(missing_fields(&ours, "cloud_connect", &all).is_empty());
     }
@@ -4558,6 +4698,19 @@ impl Spaces {
                     })
                 }
                 Host::Daemon(d) => {
+                    // A create that does not wait answers before the Space
+                    // has a record to carry its settings, so the daemon is
+                    // asked first whether it knows them at all.
+                    if network_settings.is_some()
+                        && options.wait == Some(false)
+                        && let Err(e) = d
+                            .spaces()
+                            .get_space_network(dpb::GetSpaceNetworkRequest::default())
+                            .await
+                        && e.code() == tonic::Code::Unimplemented
+                    {
+                        return Err(too_old_for_network(e));
+                    }
                     let request = dpb::CreateSpaceRequest {
                         image: options.image.unwrap_or_default(),
                         location: on.map(|o| o.to_string()).unwrap_or_default(),
@@ -4588,7 +4741,13 @@ impl Spaces {
                         forkable: options.forkable.unwrap_or(false),
                         files: cua_sandbox_core::files_word(keep_files).to_string(),
                         volumes: options.volumes.into_iter().map(Into::into).collect(),
-                        network: options.network.clone().unwrap_or_default(),
+                        // A preset word travels as the settings it means: the
+                        // daemon takes only these words here.
+                        network: options
+                            .network
+                            .clone()
+                            .filter(|_| legacy_word)
+                            .unwrap_or_default(),
                         labels: options.labels,
                         egress: options.egress.map(Into::into),
                         network_settings: network_settings.as_ref().map(cua_spaces::network::to_pb),
@@ -4611,7 +4770,11 @@ impl Spaces {
                         // A daemon from before network settings never reads
                         // them: only its answer proves they hold.
                         match (&network_settings, r.space.as_ref()) {
-                            (Some(_), Some(s)) if !r.reused && s.network_settings.is_none() => {
+                            (Some(_), Some(s))
+                                if !r.reused
+                                    && r.phase != "starting"
+                                    && s.network_settings.is_none() =>
+                            {
                                 Err("network settings")
                             }
                             _ => Ok(()),
@@ -4676,7 +4839,8 @@ fn daemon_applied(
 }
 
 /// Deletes the Space a daemon made without `what` (never a reused one) and
-/// says the daemon is too old to enforce it.
+/// says the daemon is too old to enforce it. A Space it could not delete is
+/// still there with outbound network: the error says so, and why.
 async fn refuse_daemon_create(
     d: &DaemonClient,
     r: &dpb::CreateSpaceResponse,
@@ -4694,14 +4858,21 @@ async fn refuse_daemon_create(
                 .cancel_create_space(dpb::CancelCreateSpaceRequest { space: id.clone() })
                 .await;
         }
-        let _ = d
+        let r = d
             .spaces()
             .delete_space(dpb::DeleteSpaceRequest {
                 space: id.clone(),
                 keep_children: false,
             })
             .await;
-        format!(", so the Space it made ({id}) was deleted")
+        match r {
+            Err(e) if e.code() != tonic::Code::NotFound => format!(
+                ", and the Space it made ({id}) could not be deleted ({}): it may still be \
+                 running with outbound network, so delete it",
+                e.message()
+            ),
+            _ => format!(", so the Space it made ({id}) was deleted"),
+        }
     };
     let version = d
         .info()

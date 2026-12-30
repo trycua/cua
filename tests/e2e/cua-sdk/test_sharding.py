@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -219,6 +221,57 @@ class RunnerChecks(unittest.TestCase):
             self.assertEqual(run.rust_binaries(Path(tmp)), {"core": "core"})
             with self.assertRaises(SystemExit):
                 run.rust_binaries(Path(tmp, "missing"))
+
+
+class FalseGreen(unittest.TestCase):
+    """Runs that tested nothing, or lost a result, must not end green."""
+
+    SKIPPED = {
+        "scenario": "docs-blocks",
+        "lane": "docs",
+        "lang": "py",
+        "test": "test_docs_block[p#a]",
+        "status": "skip",
+        "reason": "cannot install cua-sandbox: no matching distribution",
+    }
+
+    def cli(self, *args: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            return subprocess.run(
+                [sys.executable, str(HERE / "run.py"), "--matrix-only", "--out", tmp, *args],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+    def test_a_skipped_docs_block_is_a_problem_when_hermetic_is_requested(self) -> None:
+        problems = run.skip_problems([self.SKIPPED], ["hermetic", "container"])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("docs-blocks/docs/py", problems[0])
+        self.assertEqual(run.skip_problems([self.SKIPPED], ["container"]), [])
+
+    def test_a_missing_docs_cell_is_a_problem_when_hermetic_is_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            problems = run.strict_problems(Path(tmp), ["hermetic"], ["py"])
+        self.assertIn("missing cell: docs-blocks/docs/py", problems)
+
+    def test_an_unreadable_result_line_is_a_problem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "ts.jsonl").write_text('{"scenario": "core", "status": "fa\n')
+            _, problems = run.render(Path(tmp), ["hermetic"])
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("ts.jsonl", problems[0])
+
+    def test_unknown_or_empty_lanes_and_langs_are_rejected(self) -> None:
+        for args in (
+            ("--lanes", "contaner", "--langs", "rust"),
+            ("--lanes", ",", "--langs", "rust"),
+            ("--lanes", "qemu", "--langs", "rsut"),
+            ("--lanes", "qemu", "--langs", ","),
+        ):
+            out = self.cli(*args)
+            self.assertEqual(out.returncode, 2, (args, out.stdout, out.stderr))
+        self.assertEqual(self.cli("--lanes", "qemu", "--langs", "rust").returncode, 0)
 
 
 if __name__ == "__main__":

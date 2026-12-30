@@ -50,6 +50,27 @@ private func makeTempDirectory() throws -> URL {
     return url
 }
 
+@Test("The host's free bytes count, whether or not a user is logged in at its screen")
+func freeSpaceWithoutLogin() throws {
+    let directory = FileManager.default.temporaryDirectory
+    var info = statfs()
+    try #require(statfs(directory.path, &info) == 0)
+    let free = UInt64(info.f_bavail) * UInt64(info.f_bsize)
+    let found = try #require(FoundationHostVolumeSpaceProbe().volume(of: directory))
+    // Other processes use the volume meanwhile.
+    #expect(found.availableBytes >= free / 2)
+}
+
+@Test("The larger of the free and the free or purgeable bytes is available")
+func availableBytes() {
+    typealias Probe = FoundationHostVolumeSpaceProbe
+    #expect(Probe.availableBytes(free: 800, freeOrPurgeable: 0) == 800)
+    #expect(Probe.availableBytes(free: 70, freeOrPurgeable: 130) == 130)
+    #expect(Probe.availableBytes(free: nil, freeOrPurgeable: 5) == 5)
+    #expect(Probe.availableBytes(free: 0, freeOrPurgeable: 0) == 0)
+    #expect(Probe.availableBytes(free: nil, freeOrPurgeable: nil) == nil)
+}
+
 @Test("A sparse disk needs the reserve free on its volume, not its allocated size")
 func sparseDiskNeedsReserve() throws {
     let dir = try makeTempDirectory()

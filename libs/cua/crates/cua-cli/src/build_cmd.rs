@@ -6,7 +6,7 @@
 //! not the repository); layers already built are reused, so a rebuild runs
 //! only what changed.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,13 +114,7 @@ fn parse_args(pairs: &[String]) -> Result<std::collections::HashMap<String, Stri
 /// The Dockerfile's text.
 fn read_dockerfile(args: &BuildArgs) -> Result<String, CuaError> {
     match args.file.as_deref() {
-        Some("-") => {
-            let mut s = String::new();
-            std::io::stdin()
-                .read_to_string(&mut s)
-                .map_err(|e| CuaError::InvalidArgument(format!("reading the Dockerfile: {e}")))?;
-            Ok(s)
-        }
+        Some("-") => crate::util::read_text(std::io::stdin(), 16 << 20),
         other => {
             let path = match other {
                 Some(f) => PathBuf::from(f),

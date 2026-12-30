@@ -123,9 +123,36 @@ enum Action {
     Fail(Failure),
 }
 
+/// A directive's actions as written, one per `;`. The JSON arguments of a
+/// `tool` may hold a `;` of their own.
+fn split_actions(directive: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut rest = directive;
+    loop {
+        let end = rest.find(';').unwrap_or(rest.len());
+        let args = rest[..end]
+            .find('{')
+            .filter(|_| rest.trim_start().starts_with("tool "));
+        // Where the arguments end, when they are JSON.
+        let after = args.and_then(|i| {
+            let mut json = serde_json::Deserializer::from_str(&rest[i..]).into_iter::<Value>();
+            matches!(json.next(), Some(Ok(_))).then(|| i + json.byte_offset())
+        });
+        let end = match after {
+            Some(i) => rest[i..].find(';').map_or(rest.len(), |n| i + n),
+            None => end,
+        };
+        out.push(&rest[..end]);
+        match rest.get(end + 1..) {
+            Some(r) => rest = r,
+            None => return out,
+        }
+    }
+}
+
 fn parse_actions(directive: &str) -> Vec<Action> {
-    directive
-        .split(';')
+    split_actions(directive)
+        .into_iter()
         .filter_map(|raw| {
             let raw = raw.trim();
             let (verb, rest) = raw.split_once(' ').unwrap_or((raw, ""));
@@ -532,7 +559,8 @@ pub fn fill(schema: &Value, hint: &str, depth: usize) -> Value {
                             sub.get("type").and_then(Value::as_str),
                             Some("integer" | "number")
                         );
-                        let v = if is_int {
+                        let listed = sub.get("enum").is_some() || sub.get("const").is_some();
+                        let v = if is_int && !listed {
                             int_for(name)
                         } else {
                             fill(sub, &field_hint(name, hint), depth + 1)
@@ -635,6 +663,18 @@ mod tests {
     }
 
     #[test]
+    fn a_required_number_is_one_its_schema_allows() {
+        let schema = json!({"type": "object", "properties": {
+            "version": {"type": "integer", "const": 2},
+            "size": {"type": "integer", "enum": [5, 10]},
+            "count": {"type": "integer"}}, "required": ["version", "size", "count"]});
+        assert_eq!(
+            fill(&schema, "", 0),
+            json!({"version": 2, "size": 5, "count": 1})
+        );
+    }
+
+    #[test]
     fn tool_arguments_override_the_schema_defaults() {
         let c = Convo {
             messages: vec![user(r#"go mock: tool click {"x": 120, "y": 48}"#)],
@@ -647,6 +687,26 @@ mod tests {
         assert_eq!(name, "mcp__cua-driver__click");
         assert_eq!(input["x"], json!(120));
         assert_eq!(input["y"], json!(48));
+    }
+
+    #[test]
+    fn a_semicolon_in_tool_arguments_does_not_end_the_action() {
+        assert_eq!(
+            parse_actions(r#"say hi; tool run {"cmd": "cd /x; ls", "n": {"a": ";"}} ; shell pwd"#),
+            vec![
+                Action::Say("hi".into()),
+                Action::Tool(
+                    "run".into(),
+                    Some(json!({"cmd": "cd /x; ls", "n": {"a": ";"}}))
+                ),
+                Action::Shell("pwd".into()),
+            ]
+        );
+        // Arguments that are not JSON end at the next `;`, as ever.
+        assert_eq!(
+            parse_actions("tool run {oops; say b;"),
+            vec![Action::Tool("run".into(), None), Action::Say("b".into())]
+        );
     }
 
     #[test]

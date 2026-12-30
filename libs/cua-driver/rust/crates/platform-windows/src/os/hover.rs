@@ -24,8 +24,10 @@ impl Native {
     }
 
     async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
-        let (x, y) = input.point.unwrap_or_default();
-        crate::input::mouse::move_cursor_desktop(x as i32, y as i32)?;
+        let (x, y) = input
+            .call
+            .desktop_pixel(input.point.unwrap_or_default(), f64::trunc);
+        crate::input::mouse::move_cursor_desktop(x, y)?;
         let route = ActionTransport::WindowsSetCursorPos;
         Ok(DeliveryOutcome::untargeted(route))
     }

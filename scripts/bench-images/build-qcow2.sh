@@ -47,6 +47,9 @@ SPACESD="$REPO/libs/images/linux/dist/$ARCH/cua-spacesd"
 [ -x "$SPACESD" ] || { echo "missing $SPACESD; run libs/images/linux/build-spacesd-linux.sh $ARCH" >&2; exit 1; }
 BUILD="$WORK/build"
 mkdir -p "$BUILD/spacesd"
+# build-info.json describes this binary: a rebuilt one invalidates it, or the
+# image manifest would name the version of the binary it replaced.
+cmp -s "$SPACESD" "$BUILD/spacesd/cua-spacesd" || rm -f "$BUILD/spacesd/build-info.json"
 cp "$SPACESD" "$BUILD/spacesd/cua-spacesd"
 HELPER="cua-e2e-local/bench-guestfs:1"
 KVM=()
@@ -91,9 +94,12 @@ fi
 if want vm && [ ! -f "$BUILD/vm/disk.img" ]; then
     log "vm variant"
     [ -f "$REPO/libs/images/bench/$ID/vm/customize.sh" ] || { echo "no vm/customize.sh" >&2; exit 1; }
-    mkdir -p "$BUILD/vm"
-    manifest_for containerdisk "$BUILD/vm/manifest.json"
-    guestfs bash "/repo/libs/images/bench/$ID/vm/customize.sh" /work/base-fixed.qcow2 /work/spacesd/cua-spacesd /work/vm
+    # customize.sh writes disk.img in place: built aside, an interrupted run
+    # does not leave a partial disk that the next one takes for finished.
+    mkdir -p "$BUILD/vm" "$BUILD/vm.partial"
+    manifest_for containerdisk "$BUILD/vm.partial/manifest.json"
+    guestfs bash "/repo/libs/images/bench/$ID/vm/customize.sh" /work/base-fixed.qcow2 /work/spacesd/cua-spacesd /work/vm.partial
+    mv "$BUILD/vm.partial/disk.img" "$BUILD/vm/disk.img"
 fi
 if [ -f "$BUILD/vm/disk.img" ]; then
     mkdir -p "$WORK/out/$ARCH"
@@ -104,19 +110,24 @@ if want rootfs && [ ! -f "$BUILD/rootfs/layout/index.json" ]; then
     log "rootfs: tar-out | split into layers"
     rm -rf "$BUILD/rootfs"; mkdir -p "$BUILD/rootfs"
     groups=() excludes=()
-    while IFS= read -r g; do groups+=(--group "$g"); done < <(bench get "$ID" build.rootfs_layers \
-        | python3 -c 'import json,sys; [print(k+"="+",".join(v)) for k,v in json.load(sys.stdin).items()]')
-    while IFS= read -r e; do excludes+=(--exclude "$e"); done < <(bench get "$ID" build.rootfs_excludes \
-        | python3 -c 'import json,sys; [print(e) for e in json.load(sys.stdin)]')
+    # Captured first: a failure inside `< <(...)` would publish the tree
+    # without its excludes.
+    layer_groups="$(bench get "$ID" build \
+        | python3 -c 'import json,sys; [print(k+"="+",".join(v)) for k,v in json.load(sys.stdin).get("rootfs_layers",{}).items()]')"
+    layer_excludes="$(bench get "$ID" build \
+        | python3 -c 'import json,sys; [print(e) for e in json.load(sys.stdin).get("rootfs_excludes",[])]')"
+    while IFS= read -r g; do [ -z "$g" ] || groups+=(--group "$g"); done <<<"$layer_groups"
+    while IFS= read -r e; do [ -z "$e" ] || excludes+=(--exclude "$e"); done <<<"$layer_excludes"
     # tar-out streams into a fifo that split-tar reads, so the whole tree
     # never lands on disk uncompressed.
-    guestfs bash -euo pipefail -c "
+    # shellcheck disable=SC2016  # expanded by the container's shell
+    guestfs bash -euo pipefail -c '
         mkfifo /tmp/rootfs.tar
-        python3 /repo/scripts/bench-images/bench.py split-tar /tmp/rootfs.tar /work/rootfs/layers ${groups[*]} ${excludes[*]} >/work/rootfs/layers.json &
-        split=\$!
+        python3 /repo/scripts/bench-images/bench.py split-tar /tmp/rootfs.tar /work/rootfs/layers "$@" >/work/rootfs/layers.json &
+        split=$!
         guestfish --ro -a /work/base-fixed.qcow2 -i tar-out / /tmp/rootfs.tar numericowner:true xattrs:true
-        wait \$split
-    "
+        wait "$split"
+    ' split-rootfs ${groups[@]+"${groups[@]}"} ${excludes[@]+"${excludes[@]}"}
     # The base image: the upstream tree only (no config beyond the arch);
     # container/Dockerfile adds the init, users' env and labels.
     printf '{"config":{"Env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]}}' >"$BUILD/rootfs/config.json"

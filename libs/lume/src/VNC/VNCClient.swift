@@ -476,8 +476,8 @@ actor VNCClient {
             if bigEndianFlag != 0 {
                 bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
             } else {
-                // Little endian: bytes are [B][G][R][X] which CGImage interprets as BGRX
-                bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+                // Little endian: bytes are [B][G][R][X], an XRGB word
+                bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             }
         } else if redShift == 0 && greenShift == 8 && blueShift == 16 {
             // RGBA/RGBX format

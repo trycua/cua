@@ -163,7 +163,13 @@ struct LumeControllerStorageTests {
         #expect(factory.directories.isEmpty)
 
         let ssd = try makeVM("vm", in: "ssd", disk: false)
-        await #expect(throws: (any Error).self) { try await run() }
+        // The run gets as far as the factory's virtualization service.
+        do {
+            try await run()
+            Issue.record("Expected the factory's error")
+        } catch {
+            #expect(error.localizedDescription.contains("not started"), "\(error)")
+        }
         #expect(factory.directories.map(\.canonicalPath) == [ssd.canonicalPath])
     }
 

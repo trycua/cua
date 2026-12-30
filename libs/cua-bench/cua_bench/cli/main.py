@@ -150,8 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--max-steps",
             dest="max_steps",
             type=int,
-            default=100,
-            help="Maximum number of steps for agent execution (default: 100)",
+            help="Maximum number of steps for agent execution (default: the project's "
+            f".cua/ config, else {run.DEFAULT_MAX_STEPS})",
         )
         run.add_target_args(parser)
         parser.add_argument(
@@ -195,6 +195,13 @@ def build_parser() -> argparse.ArgumentParser:
             help=argparse.SUPPRESS,
         )  # obsolete: agents run in this Python environment
         parser.add_argument("--run-id", dest="run_id", help=argparse.SUPPRESS)  # used by --detach
+        # The background process that --detach starts: it runs the batch itself.
+        parser.add_argument(
+            "--already-detached",
+            dest="already_detached",
+            action="store_true",
+            help=argparse.SUPPRESS,
+        )
         parser.add_argument(
             "--keep-runs",
             dest="keep_runs",
@@ -477,32 +484,21 @@ def main(argv: list[str] | None = None):
 
         track_command_invoked(args.command, subcommand, cmd_args)
 
-    # Execute command
-    if args.command == "run":
-        sys.exit(run.execute(args) or 0)
-    elif args.command == "interact":
-        interact.execute(args)
-    elif args.command == "agent":
-        agent.execute(args)
-    elif args.command == "platform":
-        platform.execute(args)
-    elif args.command == "image":
-        image.execute(args)
-    elif args.command == "status":
-        status.execute(args)
-    elif args.command == "task":
-        task.execute(args)
-    elif args.command == "trace":
-        trace.execute(args)
-    elif args.command == "dataset":
-        dataset.execute(args)
-    elif args.command == "prune":
-        prune.execute(args)
-    elif args.command == "env":
-        sys.exit(env.execute(args) or 0)
-    else:
-        parser.print_help()
-        sys.exit(1)
+    commands = {
+        "run": run,
+        "interact": interact,
+        "agent": agent,
+        "platform": platform,
+        "image": image,
+        "status": status,
+        "task": task,
+        "trace": trace,
+        "dataset": dataset,
+        "prune": prune,
+        "env": env,
+    }
+    # A command returns its exit code (None is 0), so that scripts and CI see a failure.
+    sys.exit(commands[args.command].execute(args) or 0)
 
 
 if __name__ == "__main__":

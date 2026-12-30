@@ -210,7 +210,8 @@ impl RawFrame {
         Ok(RgbaFrame {
             width,
             height,
-            rgba: data,
+            format: Default::default(),
+            pixels: data,
         })
     }
 }
@@ -249,7 +250,7 @@ mod tests {
             data: vec![0x10, 0x20, 0x30, 0x00], // B,G,R,X
         };
         assert_eq!(
-            frame.into_rgba().unwrap().rgba,
+            frame.into_rgba().unwrap().pixels,
             vec![0x30, 0x20, 0x10, 0xFF]
         );
 
@@ -260,7 +261,7 @@ mod tests {
             data: vec![0x10, 0x20, 0x30, 0x77], // already R,G,B,A
         };
         assert_eq!(
-            frame.into_rgba().unwrap().rgba,
+            frame.into_rgba().unwrap().pixels,
             vec![0x10, 0x20, 0x30, 0x77]
         );
     }

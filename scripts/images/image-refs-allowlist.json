@@ -53,7 +53,9 @@
     "registry.example.com/*": "placeholder registry in tests",
     "123456789012.dkr.ecr.*": "placeholder AWS account in docs and tests (private ECR)",
     "ghcr.io/acme-corp/*": "fictional private registry ref in the cua-telemetry privacy test (proves image refs are redacted)",
-    "*-docker.pkg.dev/p/*": "placeholder GCP Artifact Registry project in tests (private registry refused without credentials)"
+    "*-docker.pkg.dev/p/*": "placeholder GCP Artifact Registry project in tests (private registry refused without credentials)",
+    "docker.io/etc/hosts:latest": "fictional ref in cua-daemon children image-confinement tests (proves short path-like refs canonicalize to docker.io)",
+    "docker.io/cua-vmm/*": "local-only cua-vmm checkpoint/build namespace in cua-daemon children refusal tests (proves local build refs are refused)"
   },
   "refs": {
     "docker.io/trycua/cua-qemu-linux:latest": {

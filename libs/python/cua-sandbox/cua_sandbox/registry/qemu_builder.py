@@ -37,7 +37,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 
 from cua_sandbox import _qmp
 from cua_sandbox._atomic import atomic_file, publish, sha256_file, staging_dir
@@ -60,6 +60,11 @@ WORK_DIR = cua_home() / "cua-sandbox" / "qemu-builder"
 VIRTIO_ISO_URL = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win.iso"
 VIRTIO_ISO_SHA256 = "303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d"
 CHUNK_SIZE = 500 * 1024 * 1024  # 500 MB chunks for OCI layers
+_IO_SIZE = 1024 * 1024
+#: The largest manifest or config that is read; registries refuse larger manifests.
+_MAX_JSON_SIZE = 4 * 1024 * 1024
+#: Times a blob is requested when the connection breaks.
+_BLOB_ATTEMPTS = 3
 
 
 @dataclass
@@ -78,6 +83,13 @@ class QEMUImageConfig:
         None  # Custom QEMU binary path (e.g. /opt/incus/bin/qemu-system-x86_64)
     )
     display: dict = field(default_factory=lambda: {"width": 1920, "height": 1080})
+
+
+def _config_from(data: dict) -> QEMUImageConfig:
+    """The config in the blob of an image. Not its ``qemu_bin``: that is a program
+    on the computer that built it, and would be run on this one."""
+    known = QEMUImageConfig.__dataclass_fields__.keys() - {"qemu_bin"}
+    return QEMUImageConfig(**{k: v for k, v in data.items() if k in known})
 
 
 # ── Download helpers ────────────────────────────────────────────────────────
@@ -208,14 +220,17 @@ def _guest_daemon_answers(port: int) -> bool:
 
     Any status counts (cua-spacesd answers 401 without a token): the build
     only needs to know the base-layer setup finished and the daemon is up.
+    Never through a proxy: its error page would pass for the daemon's answer.
     """
     import urllib.error
     import urllib.request
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5)
-        return True
-    except urllib.error.HTTPError:
+        with opener.open(f"http://127.0.0.1:{port}/health", timeout=5):
+            return True
+    except urllib.error.HTTPError as error:
+        error.close()
         return True
     except Exception:
         return False
@@ -779,7 +794,9 @@ def push_image(
         tmp_dir = Path(tmp)
 
         # Create config blob
-        config_data = json.dumps(asdict(config)).encode()
+        published = asdict(config)
+        del published["qemu_bin"]  # a path on this computer
+        config_data = json.dumps(published).encode()
         config_digest = f"sha256:{hashlib.sha256(config_data).hexdigest()}"
         config_path = tmp_dir / "config.json"
         config_path.write_bytes(config_data)
@@ -824,6 +841,7 @@ def push_image(
 
                 # Push blob
                 r.upload_blob(str(chunk_path), target, layers[-1]).raise_for_status()
+                chunk_path.unlink()  # or the whole disk would be in the temporary directory
 
         # Push config blob
         config_blob = {
@@ -851,13 +869,97 @@ def push_image(
         logger.info(f"Pushed {ref} ({part_total} layers, {disk_size / 1024 / 1024:.0f} MB)")
 
 
-def _get_blob(registry, repo: str, digest: str) -> bytes:
-    """A registry blob, checked against its digest."""
-    data = registry.get_blob(repo, digest).content
-    got = f"sha256:{hashlib.sha256(data).hexdigest()}"
+def _body(response, what: str, limit: int) -> Iterator[bytes]:
+    """The body of ``response`` in chunks. Raises past ``limit`` bytes, whatever
+    the registry announced."""
+    with response:
+        response.raise_for_status()
+        received = 0
+        for chunk in response.iter_content(_IO_SIZE):
+            received += len(chunk)
+            if received > limit:
+                raise RuntimeError(f"{what} is larger than {limit} bytes")
+            yield chunk
+
+
+def _size_of(value: object, what: str) -> int:
+    """A size that a manifest states, as an int."""
+    if not re.fullmatch(r"[0-9]{1,18}", str(value)):
+        raise RuntimeError(f"{what} has no valid size: {value!r}")
+    return int(str(value))
+
+
+def _save_blob(registry, repo: str, layer: dict, dest: Path) -> None:
+    """Download the blob of ``layer`` to ``dest``, checked against its digest and size."""
+    import requests
+
+    digest = layer["digest"]
+    what = f"A blob of {repo}"
+    size = _size_of(layer.get("size"), what)
+    for attempts_left in reversed(range(_BLOB_ATTEMPTS)):
+        hasher = hashlib.sha256()
+        try:
+            with open(dest, "wb") as out:
+                for chunk in _body(registry.get_blob(repo, digest, stream=True), what, size):
+                    hasher.update(chunk)
+                    out.write(chunk)
+            break
+        except (requests.ConnectionError, requests.exceptions.ChunkedEncodingError):
+            if not attempts_left:
+                raise
+    got = f"sha256:{hasher.hexdigest()}"
     if got != digest:
-        raise RuntimeError(f"A blob of {repo} is damaged: expected {digest}, got {got}")
-    return data
+        raise RuntimeError(f"{what} is damaged: expected {digest}, got {got}")
+
+
+def _disk_parts(manifest: dict, ref: str) -> list[tuple[dict, int]]:
+    """The disk layers of ``manifest`` in order, each with its size on the disk.
+
+    Raises when a part is missing or there twice: the header of such a disk is
+    fine, so nothing after this would notice.
+    """
+    from cua_sandbox.registry.media_types import QEMU_DISK, QEMU_DISK_GZIP
+
+    parts: dict[int, tuple[dict, int]] = {}
+    totals = set()
+    count = 0
+    for layer in manifest.get("layers", []):
+        media_type = layer.get("mediaType", "")
+        if media_type not in (QEMU_DISK, QEMU_DISK_GZIP):
+            continue
+        count += 1
+        notes = layer.get("annotations") or {}
+        number = int(notes.get("org.trycua.qemu.part.number", 1))
+        if "org.trycua.qemu.part.total" in notes:
+            totals.add(int(notes["org.trycua.qemu.part.total"]))
+        size = (
+            notes.get("org.trycua.qemu.uncompressed-size")
+            if media_type == QEMU_DISK_GZIP
+            else layer.get("size")
+        )
+        parts[number] = (layer, _size_of(size, f"Disk part {number} of {ref}"))
+    if not count:
+        raise RuntimeError(f"No QEMU disk layers found in manifest for {ref}")
+    if sorted(parts) != list(range(1, count + 1)) or totals - {count}:
+        raise RuntimeError(f"The disk of {ref} is incomplete: its parts are not 1 to {count}")
+    return [parts[number] for number in sorted(parts)]
+
+
+def _append_part(blob: Path, layer: dict, size: int, disk: BinaryIO) -> None:
+    """Append the content of ``blob`` to ``disk``: ``size`` bytes, never more."""
+    from cua_sandbox.registry.media_types import QEMU_DISK_GZIP
+
+    opener = gzip.open if layer["mediaType"] == QEMU_DISK_GZIP else open
+    written = 0
+    with opener(blob, "rb") as content:
+        # One byte more than is left shows that there is too much.
+        while chunk := content.read(min(_IO_SIZE, size - written + 1)):
+            written += len(chunk)
+            if written > size:
+                break
+            disk.write(chunk)
+    if written != size:
+        raise RuntimeError(f"Disk part {layer['digest']} does not have the {size} bytes it states")
 
 
 def _get_manifest(registry, ref: str, reference: str) -> dict:
@@ -872,9 +974,9 @@ def _get_manifest(registry, ref: str, reference: str) -> dict:
         f"{registry.prefix}://{container.manifest_url()}",
         "GET",
         headers={"Accept": oras.defaults.default_manifest_media_type},
+        stream=True,
     )
-    response.raise_for_status()
-    data = response.content
+    data = b"".join(_body(response, f"The manifest of {ref}", _MAX_JSON_SIZE))
     if is_digest(reference):
         algorithm = reference.partition(":")[0]
         got = f"{algorithm}:{hashlib.new(algorithm, data).hexdigest()}"
@@ -893,15 +995,14 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
     """
     import oras.provider
     from cua_sandbox.registry.cache import ImageCache
-    from cua_sandbox.registry.media_types import QEMU_DISK, QEMU_DISK_GZIP
     from cua_sandbox.registry.ref import format_ref, parse_ref
 
     registry, org, name, tag = parse_ref(ref)
     full_repo = f"{registry}/{org}/{name}"
 
     cache = ImageCache()
-    if dest_dir is None:
-        dest_dir = cache.image_dir(registry, org, name, tag)
+    cache_dir = cache.image_dir(registry, org, name, tag)
+    dest_dir = dest_dir or cache_dir
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     disk_path = dest_dir / "disk.qcow2"
@@ -912,12 +1013,7 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
         admit(disk_path)
         logger.info(f"Using cached QEMU image: {dest_dir}")
         data = json.loads(config_path.read_text())
-        return (
-            QEMUImageConfig(
-                **{k: v for k, v in data.items() if k in QEMUImageConfig.__dataclass_fields__}
-            ),
-            disk_path,
-        )
+        return _config_from(data), disk_path
 
     r = oras.provider.Registry()
     manifest = _get_manifest(r, format_ref(registry, org, name, tag), tag)
@@ -925,50 +1021,40 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
     # Download config
     config_blob = manifest.get("config", {})
     if config_blob.get("digest"):
-        raw_config = _get_blob(r, full_repo, config_blob["digest"])
+        digest = config_blob["digest"]
+        what = f"The config of {ref}"
+        raw_config = b"".join(
+            _body(r.get_blob(full_repo, digest, stream=True), what, _MAX_JSON_SIZE)
+        )
+        if f"sha256:{hashlib.sha256(raw_config).hexdigest()}" != digest:
+            raise RuntimeError(f"{what} is damaged")
         config_data = json.loads(raw_config)
     else:
         raw_config = None
         config_data = {}
 
-    config = QEMUImageConfig(
-        **{k: v for k, v in config_data.items() if k in QEMUImageConfig.__dataclass_fields__}
-    )
+    config = _config_from(config_data)
 
     # Download and reassemble disk parts
-    layers = manifest.get("layers", [])
-    disk_parts: list[tuple[int, dict]] = []
-
-    for layer in layers:
-        mt = layer.get("mediaType", "")
-        annot = layer.get("annotations", {})
-
-        if mt in (QEMU_DISK, QEMU_DISK_GZIP):
-            part_num = int(annot.get("org.trycua.qemu.part.number", 1))
-            disk_parts.append((part_num, layer))
-
-    if not disk_parts:
-        raise RuntimeError(f"No QEMU disk layers found in manifest for {ref}")
-
-    disk_parts.sort(key=lambda x: x[0])
+    disk_parts = _disk_parts(manifest, ref)
     total = len(disk_parts)
+    needed = sum(size for _, size in disk_parts)
+    free = shutil.disk_usage(dest_dir).free
+    if needed > free:
+        raise RuntimeError(f"The disk of {ref} needs {needed} bytes, but {dest_dir} has {free}")
     logger.info(f"Downloading {total} disk parts for {ref}...")
 
-    with atomic_file(disk_path) as assembled:
-        with open(assembled, "wb") as f:
-            for part_num, layer in disk_parts:
-                mt = layer.get("mediaType", "")
-                digest = layer["digest"]
-                size = layer.get("size", 0)
-                logger.info(f"  part {part_num}/{total}: {size / 1024 / 1024:.1f} MB")
-
-                data = _get_blob(r, full_repo, digest)
-
-                # Decompress gzip if needed
-                if mt == QEMU_DISK_GZIP or mt.endswith("+gzip"):
-                    data = gzip.decompress(data)
-
-                f.write(data)
+    with (
+        atomic_file(disk_path) as assembled,
+        staging_dir(dest_dir, ".parts-") as staging,
+        open(assembled, "wb") as f,
+    ):
+        blob = staging / "part"
+        for part_num, (layer, size) in enumerate(disk_parts, 1):
+            logger.info(f"  part {part_num}/{total}: {size / 1024 / 1024:.1f} MB")
+            _save_blob(r, full_repo, layer, blob)
+            _append_part(blob, layer, size, f)
+        f.flush()
         # Checked before it gets the name anything opens.
         admit(assembled)
     if raw_config is not None:
@@ -978,8 +1064,8 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
 
     logger.info(f"Assembled disk: {disk_path} ({disk_path.stat().st_size / 1024 / 1024:.0f} MB)")
 
-    # Save manifest
-    cache.save_manifest(registry, org, name, tag, manifest)
+    if dest_dir == cache_dir:  # elsewhere, the cache would list an image it does not have
+        cache.save_manifest(registry, org, name, tag, manifest)
 
     return config, disk_path
 

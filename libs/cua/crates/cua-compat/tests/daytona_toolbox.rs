@@ -266,3 +266,80 @@ async fn file_calls_name_the_sandbox_user_to_an_agent_that_switches_users() {
     assert_eq!(o.run_as_of("Move", "/tmp/m1"), ["alice"]);
     assert_eq!(o.run_as_of("Remove", "/tmp/m2"), ["alice"]);
 }
+
+/// Deleting a session ends what waits in it too: a queued command does not
+/// start once the one before it is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_session_starts_nothing_more() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::time::Duration;
+    let g = start().await;
+    let name = g.mock.names().await[0].clone();
+    let state = g.mock.state(&name).await.unwrap();
+    let commands = |s: &cua_spacesd_client::testing::MockState| -> Vec<String> {
+        let all = s.started_processes().into_iter();
+        all.filter_map(|p| p.config?.env.get("CUA_SESSION_CMD").cloned())
+            .collect()
+    };
+    // The first command takes until it is let go.
+    let go = Arc::new(AtomicBool::new(false));
+    let wait = go.clone();
+    *state.script_handler.lock().unwrap() = Some(Arc::new(move |_, line| {
+        if !line.contains(".cua-sessions/") || !line.contains("eval") {
+            return None;
+        }
+        while !wait.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Some((0, vec![], vec![]))
+    }));
+    let post = |path: &str, body: Value| g.tb(reqwest::Method::POST, path).json(&body).send();
+    post("/process/session", json!({"sessionId": "s"}))
+        .await
+        .unwrap();
+    for c in ["first", "second"] {
+        let body = json!({"command": c, "runAsync": true});
+        let r = post("/process/session/s/exec", body).await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    while commands(&state).is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let r = g
+        .tb(reqwest::Method::DELETE, "/process/session/s")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    go.store(true, SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(commands(&state), ["first"]);
+}
+
+/// A language server sees the sandbox's environment, as its other processes do.
+#[tokio::test]
+async fn a_language_server_has_the_sandboxs_environment() {
+    let g = start().await;
+    let r = g
+        .tb(reqwest::Method::POST, "/env")
+        .json(&json!({"set": {"MY_SETTING": "x"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let name = g.mock.names().await[0].clone();
+    let state = g.mock.state(&name).await.unwrap();
+    // It is installed, and ends at once: only its start matters here.
+    *state.script_handler.lock().unwrap() = Some(Arc::new(|_, _| Some((0, vec![], vec![]))));
+    g.tb(reqwest::Method::POST, "/lsp/start")
+        .json(&json!({"languageId": "python", "pathToProject": "/tmp"}))
+        .send()
+        .await
+        .unwrap();
+    let started = state.started_processes();
+    let mut configs = started.iter().filter_map(|p| p.config.as_ref());
+    let server = configs
+        .find(|c| c.args.iter().any(|a| a.contains("exec pylsp")))
+        .expect("the server was started");
+    assert_eq!(server.env.get("MY_SETTING").map(String::as_str), Some("x"));
+}

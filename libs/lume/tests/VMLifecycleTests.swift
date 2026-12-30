@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
+import enum MCP.CallTool
 import Testing
+import os
 
 @testable import lume
 
@@ -41,6 +43,7 @@ private final class LifecycleFixture: Sendable {
 private final class LifecycleVMFactory: VMFactory {
     private(set) var services: [String: MockVMVirtualizationService] = [:]
     private(set) var sharedDirectories: [String: [SharedDirectory]] = [:]
+    var vsockConnect: VsockForwarder.Connect?
 
     func createVM(vmDirContext: VMDirContext, imageLoader: ImageLoader?) throws -> VM {
         let path = vmDirContext.dir.canonicalPath
@@ -48,6 +51,7 @@ private final class LifecycleVMFactory: VMFactory {
             vmDirContext: vmDirContext,
             virtualizationServiceFactory: { [unowned self] context in
                 let service = MockVMVirtualizationService()
+                service.vsockConnect = self.vsockConnect
                 self.services[path] = service
                 self.sharedDirectories[path] = context.sharedDirectories
                 return service
@@ -110,11 +114,13 @@ struct VMLifecycleTests {
     }
 
     private func start(
-        _ vm: VMDirectory, in storage: String, vncPolicy: VNCPolicy = .disabled
+        _ vm: VMDirectory, in storage: String, vncPolicy: VNCPolicy = .disabled,
+        diskPath: Path? = nil, nvramPath: Path? = nil, forwards: [UInt16] = []
     ) async throws -> Task<Void, Error> {
         let run = Task { @MainActor in
             try await controller.runVM(
-                name: vm.name, noDisplay: true, storage: storage, vncPolicy: vncPolicy)
+                name: vm.name, noDisplay: true, storage: storage, diskPath: diskPath,
+                nvramPath: nvramPath, vncPolicy: vncPolicy, forwards: forwards)
         }
         let deadline = Date().addingTimeInterval(5)
         while factory.service(of: vm)?.state != .running, Date() < deadline {
@@ -122,6 +128,22 @@ struct VMLifecycleTests {
         }
         try #require(factory.service(of: vm)?.state == .running)
         return run
+    }
+
+    @Test("a VM whose disk and NVRAM are kept elsewhere runs, is listed and can be stopped")
+    func filesOutsideDirectory() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        let disk = fixture.base.appendingPathComponent("own.img")
+        let nvram = fixture.base.appendingPathComponent("own.nvram")
+        try FileManager.default.moveItem(at: vm.diskPath.url, to: disk)
+        try FileManager.default.moveItem(at: vm.nvramPath.url, to: nvram)
+
+        let run = try await start(
+            vm, in: fixture.first, diskPath: Path(disk.path), nvramPath: Path(nvram.path))
+        #expect(try controller.list(storage: fixture.first).map(\.name) == [name])
+        try await controller.stopVM(name: name, storage: fixture.first)
+        try await finish(run)
+        #expect(!vm.initialized())
     }
 
     private func requireAlreadyRunning(_ body: () async throws -> Void) async {
@@ -205,6 +227,60 @@ struct VMLifecycleTests {
         #expect(await text(storage: fixture.second).contains("did not start"))
         try await controller.stopVM(name: name, storage: fixture.first)
         try await finish(run)
+    }
+
+    @Test("a suspend over HTTP acts on the VM in the storage it names")
+    func httpSuspendNamesStorage() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        try fixture.makeVM(name, in: fixture.second, mac: "02:00:00:00:10:02")
+        let run = try await start(vm, in: fixture.first)
+        let service = try #require(factory.service(of: vm))
+        let server = Server(port: 0, apiToken: testAPIToken)
+        func suspend(_ body: Data) async throws -> HTTPResponse {
+            try await server.handleRequest(
+                HTTPRequest(
+                    method: "POST", path: "/lume/vms/\(name)/suspend", headers: testAPIHeaders,
+                    body: body))
+        }
+
+        // The VM of that name in the second storage does not run.
+        let other = try await suspend(JSONEncoder().encode(["storage": fixture.second]))
+        #expect(other.statusCode == .badRequest)
+        #expect(try await suspend(Data(#"{"storage":1}"#.utf8)).statusCode == .badRequest)
+        #expect(service.state == .running)
+        #expect(!vm.hasSavedState())
+
+        let named = try await suspend(JSONEncoder().encode(["storage": fixture.first]))
+        #expect(named.statusCode == .ok)
+        try await finish(run)
+        #expect(service.state == .stopped)
+        #expect(vm.hasSavedState())
+    }
+
+    @Test("a dry-run disk resize over MCP does not claim that the disk grew")
+    func mcpDryRunResize() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        try FileHandle(forWritingTo: vm.diskPath.url).truncate(atOffset: 4096)
+        let server = LumeMCPServer(controller: controller)
+        func resize(to size: String) async -> CallTool.Result {
+            await server.handleToolCall(
+                .init(
+                    name: "lume_resize_disk",
+                    arguments: [
+                        "name": .string(name), "storage": .string(fixture.first),
+                        "disk_size": .string(size), "dry_run": .bool(true),
+                    ]))
+        }
+
+        let grown = await resize(to: "1GB")
+        #expect(grown.isError != true)
+        #expect("\(grown.content)".contains("Nothing was changed"))
+        #expect(!"\(grown.content)".contains("resized to 1GB successfully"))
+        // A resize that would be refused is refused in a dry run too.
+        try FileHandle(forWritingTo: vm.diskPath.url).truncate(atOffset: 2 << 30)
+        #expect(await resize(to: "1GB").isError == true)
+        let size = try FileManager.default.attributesOfItem(atPath: vm.diskPath.path)[.size]
+        #expect((size as? NSNumber)?.uint64Value == 2 << 30)
     }
 
     @Test("VMs that share a name in two storage locations are run and stopped apart")
@@ -455,6 +531,45 @@ struct VMLifecycleTests {
         try await controller.stopVM(name: newName, storage: fixture.first)
         try await finish(run)
         try controller.updateSettings(name: newName, cpu: 2, storage: fixture.first)
+    }
+
+    @Test("a VM renamed before its guest agent answers still reports its forwards")
+    func renameBeforeAgentAnswers() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        let agentUp = OSAllocatedUnfairLock(initialState: false)
+        factory.vsockConnect = { _ in
+            guard agentUp.withLock({ $0 }) else { return nil }
+            var fds: [Int32] = [0, 0]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return nil }
+            let (host, guest) = (fds[0], fds[1])
+            VsockForwarder.writeAll(guest, Data("{\"ok\":true}\n".utf8))
+            return VsockForwarder.Stream(
+                fd: host,
+                close: {
+                    Darwin.close(host)
+                    Darwin.close(guest)
+                })
+        }
+        let run = try await start(vm, in: fixture.first, forwards: [3211])
+        while vm.loadVsockSession() == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let before = try #require(vm.loadVsockSession())
+        #expect(!before.agent)
+
+        let newName = "\(name)-renamed"
+        try controller.renameVM(name: name, newName: newName, storage: fixture.first)
+        agentUp.withLock { $0 = true }
+        let renamed = VMDirectory(Path(fixture.first).directory(newName))
+        let deadline = Date().addingTimeInterval(30)
+        while renamed.loadVsockSession()?.agent != true, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let after = try #require(renamed.loadVsockSession())
+        #expect(after.agent)
+        #expect(after.forwards == before.forwards)
+
+        try await controller.stopVM(name: newName, storage: fixture.first)
+        try await finish(run)
+        #expect(renamed.loadVsockSession() == nil)
     }
 
     // MARK: - Pulls

@@ -4,11 +4,17 @@ errors of `sandbox.files` (over the in-memory backend)."""
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
+import os
 import posixpath
+import subprocess
 import sys
+import tempfile
+import threading
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -16,6 +22,7 @@ import pytest
 from e2b import (
     AsyncSandbox,
     FileNotFoundException,
+    FileType,
     InvalidArgumentException,
     SandboxException,
 )
@@ -180,6 +187,31 @@ class Guest:
             return json.dumps({"entry": self._entry(r["destination"])})
         raise AssertionError(method)
 
+    def _mv(self, script, args):
+        """Runs the script on real files standing for its two paths."""
+        with tempfile.TemporaryDirectory() as tmp:
+            real = [os.path.join(tmp, str(i), "x") for i in range(2)]
+            for path, file in zip(args, real):
+                kind = self.nodes.get(self._follow(path), {}).get("type")
+                if kind:
+                    os.mkdir(os.path.dirname(file))
+                if kind == "dir":
+                    os.mkdir(file)
+                elif kind:
+                    open(file, "w").close()
+            done = subprocess.run(["sh", "-c", script, "_", *real], capture_output=True)
+            if done.returncode:
+                return _Out(code=done.returncode, stderr=done.stderr)
+            # The path that is gone was moved, to the other one or into it.
+            old, new = args if not os.path.exists(real[0]) else args[::-1]
+            if self.nodes.get(self._follow(new), {}).get("type") == "dir":
+                new = posixpath.join(new, posixpath.basename(old))
+        self._mkparents(new, "root")
+        self.nodes[new] = self.nodes.pop(old)
+        if ".cua-e2b-" in old:
+            self.nodes[new]["owner"] = "root"
+        return _Out()
+
     async def run(self, cmd):
         self.ran.append(cmd)
         a = cmd.args
@@ -202,17 +234,11 @@ class Guest:
             return _Out()
         if cmd.program == "sh":
             script, args = a[1], a[3:]
-            if 'mv -f -- "$2" "$1"' in script:  # staged upload
-                path, stage = args
-                self._mkparents(path, "root")
-                self.nodes[path] = self.nodes.pop(stage) | {"owner": "root"}
-            elif "cp --" in script:  # staged download
+            if "mv " in script:  # staged upload, rename
+                return self._mv(script, args)
+            if "cp --" in script:  # staged download
                 path, stage, me = args
                 self.nodes[stage] = dict(self.nodes[path], owner=me)
-            elif 'mv -f -- "$1" "$2"' in script:
-                old, new = args
-                self._mkparents(new, "root")
-                self.nodes[new] = self.nodes.pop(old)
             else:
                 raise AssertionError(script)
             return _Out()
@@ -416,6 +442,23 @@ async def test_a_refused_move_leaves_no_staged_file(guest, monkeypatch):
     assert not [p for p in guest.nodes if ".cua-e2b-" in p]
 
 
+@pytest.mark.parametrize("call", ["upload", "rename"])
+async def test_a_file_never_replaces_or_enters_a_directory(guest, call):
+    if isinstance(guest, NativeGuest):
+        pytest.skip("the native guest moves files itself")
+    guest.add("/locked", "dir", owner="root")
+    guest.add("/locked/conf", "dir", owner="root")
+    guest.add("/locked/f", data=b"x")
+    guest.locked.add("/locked")
+    before = {path: dict(node) for path, node in guest.nodes.items()}
+    with pytest.raises(PermissionError, match="is a directory"):
+        if call == "upload":
+            await machine(guest).upload("/locked/conf", b"x", None)
+        else:
+            await machine(guest).rename("/locked/f", "/locked/conf")
+    assert guest.nodes == before  # nothing inside it, and it is still root's
+
+
 async def test_reads_removes_and_stats_run_as_root_when_refused(guest):
     guest.add("/secret", data=b"s", owner="root")
     guest.locked.add("/secret")
@@ -426,6 +469,25 @@ async def test_reads_removes_and_stats_run_as_root_when_refused(guest):
     assert (await m.stat("/secret")).owner == "root"
     await m.remove("/secret", None)
     assert "/secret" not in guest.nodes
+
+
+async def test_a_read_that_fails_after_staging_leaves_no_copy(guest, monkeypatch):
+    if isinstance(guest, NativeGuest):
+        pytest.skip("the native guest reads as root and stages nothing")
+    guest.add("/secret", data=b"s", owner="root")
+    guest.locked.add("/secret")
+    real = guest.open_download
+
+    async def fail_on_the_copy(path, *args):
+        if ".cua-e2b-" in path:
+            assert path in guest.nodes
+            raise ConnectionError("the agent went away")
+        return await real(path, *args)
+
+    monkeypatch.setattr(guest, "open_download", fail_on_the_copy)
+    with pytest.raises(ConnectionError):
+        await machine(guest).open_download("/secret", None)
+    assert not [p for p in guest.nodes if ".cua-e2b-" in p]
 
 
 async def test_make_dir_as_root_after_a_refusal_is_given_to_the_user(guest):
@@ -800,3 +862,47 @@ async def test_watchers_open_as_the_user_on_a_native_agent(native, monkeypatch):
     assert native.calls[-1][3] == "nobody" and native.calls[-1][2]["recursive"] is True
     await m.watch("/tmp", False, None)
     assert native.calls[-1][3] is None
+
+
+async def test_a_cancelled_upload_leaves_no_local_copy(backend, monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    reading, go_on = threading.Event(), threading.Event()
+
+    class Slow(io.BytesIO):
+        def read(self, *args):
+            reading.set()
+            go_on.wait(10)
+            return super().read(*args)
+
+    sb = await _sb(backend)
+    upload = asyncio.create_task(sb.files.write("/d/a", Slow(b"private")))
+    await asyncio.to_thread(reading.wait, 10)
+    assert len(list(tmp_path.iterdir())) == 1
+    upload.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await upload
+    go_on.set()
+    for _ in range(200):  # the thread still finishes its copy
+        if not list(tmp_path.iterdir()):
+            break
+        await asyncio.sleep(0.01)
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_link_to_nothing_has_info_and_can_be_renamed(backend):
+    """`stat` of what it names fails: the link itself is there."""
+    backend.features = frozenset({"fs.run_as", "fs.xattr", "process.run_as"})
+    sb = await AsyncSandbox.create("w")
+    m = backend.machines[sb.sandbox_id]
+    m.files["/tmp/ln"] = b""
+    real = m.stat
+
+    async def stat(path, user=None, *, follow=False):
+        if follow:
+            raise NotFound(f"{path}: no such file")
+        return replace(await real(path, user), type="symlink", symlink_target="gone")
+
+    m.stat = stat
+    assert (await sb.files.get_info("/tmp/ln")).type == FileType.SYMLINK
+    assert (await sb.files.rename("/tmp/ln", "/tmp/moved")).path == "/tmp/moved"
+    assert list(m.files) == ["/tmp/moved"]

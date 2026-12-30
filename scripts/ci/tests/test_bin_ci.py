@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -302,6 +303,80 @@ git -C "$FIXTURE" add only-in-fixture
         zero = "0" * 40
         self.assertTrue(ci.hook_refs_are_deletions(f"(delete) {zero} refs/heads/x abc\n"))
         self.assertFalse(ci.hook_refs_are_deletions(f"refs/heads/x abc refs/heads/x {zero}\n"))
+
+
+class ChangeSet(unittest.TestCase):
+    """What a run reads from git, in a scratch repository with one commit after its base."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve()
+        for name, value in (("ROOT", self.repo), ("build_plan", ci.build_plan)):
+            self.addCleanup(setattr, ci, name, getattr(ci, name))
+            setattr(ci, name, value)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.git("init", "-q")
+        (self.repo / "moved.rs").write_text("fn main() {}\n" * 20)
+        self.commit("base")
+        self.base = self.git("rev-parse", "HEAD")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgSign=false",
+                               "-c", "core.hooksPath=/dev/null", *args], cwd=self.repo, capture_output=True, text=True, check=True).stdout.strip()
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def test_names_come_back_whole_and_a_move_reports_both_places(self):
+        (self.repo / "crate").mkdir()
+        (self.repo / "moved.rs").rename(self.repo / "crate/moved.rs")
+        (self.repo / "caf\u00e9.py").write_text("x = 1\n")
+        self.commit("change")
+        (self.repo / "new \u00fc.sh").write_text("true\n")
+        self.assertEqual(ci.changed_files(self.base), sorted(["caf\u00e9.py", "crate/moved.rs", "moved.rs", "new \u00fc.sh"]))
+
+    def test_a_failing_git_stops_the_run(self):
+        # Unrelated histories have no merge base: the diff fails, which is not "nothing changed".
+        self.git("checkout", "-q", "--orphan", "other")
+        self.commit("unrelated")
+        with self.assertRaises(SystemExit) as stop:
+            ci.changed_files(self.base)
+        self.assertNotIn(stop.exception.code, (0, None))
+
+    def run_with_check(self, cmd):
+        (self.repo / "x.txt").write_text("x\n")
+        self.commit("change")
+        tested = self.git("rev-parse", "HEAD")
+        ci.build_plan = lambda changes, ctx: [ci.Check("t", "t", cmd)]
+        self.assertEqual(ci.main(["--quick", "--base", self.base]), 0)
+        return tested, json.loads((self.repo / ".git/bin-ci/last-run.json").read_text())
+
+    def test_a_commit_made_during_the_run_cannot_be_signed_off(self):
+        tested, state = self.run_with_check("git -c user.name=t -c user.email=t@example.org -c commit.gpgSign=false "
+                                            "-c core.hooksPath=/dev/null commit -q --allow-empty -m later")
+        self.assertEqual((state["head"], state["clean"]), (tested, False))
+
+    def test_an_undisturbed_run_can_be_signed_off(self):
+        tested, state = self.run_with_check("true")
+        self.assertEqual((state["head"], state["clean"]), (tested, True))
+
+    def test_save_state_defaults_to_current_tree_and_rejects_drift_from_start(self):
+        results = [ci.Result(ci.Check("t", "t", "true"), "pass")]
+        default_clean = ci.save_state(results, "quick", 1.0, base=self.base)
+        self.assertEqual((default_clean["head"], default_clean["clean"]), (self.base, True))
+
+        start_clean = ci.tree_state()
+        (self.repo / "dirty.txt").write_text("x\n")
+        self.assertFalse(ci.save_state(results, "quick", 1.0)["clean"])
+        self.assertFalse(ci.save_state(results, "quick", 1.0, start=start_clean)["clean"])
+
+        start_dirty = ci.tree_state()
+        self.commit("later")
+        for start in (start_clean, start_dirty):
+            state = ci.save_state(results, "quick", 1.0, start=start, base=self.base)
+            self.assertEqual((state["head"], state["clean"]), (self.base, False))
 
 
 class Sync(unittest.TestCase):

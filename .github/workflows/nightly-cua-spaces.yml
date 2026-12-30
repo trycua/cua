@@ -128,7 +128,8 @@ jobs:
         run: |
           set -euo pipefail
           tree="$(.github/scripts/spaces_inputs_tree.sh HEAD)"
-          last="$(gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern nightly.json --output - 2>/dev/null || echo '{}')"
+          .github/scripts/download_published_assets.sh "$TAG" "$RUNNER_TEMP/last" nightly.json
+          last='{}'; [ ! -f "$RUNNER_TEMP/last/nightly.json" ] || last="$(cat "$RUNNER_TEMP/last/nightly.json")"
           last_tree="$(jq -r '.tree // ""' <<<"$last")"
           previous_sha="$(jq -r '.sha // ""' <<<"$last")"
           skip=false; why=""
@@ -307,9 +308,7 @@ jobs:
               apps/cua-spaces-macos apps/cua-spaces apps/cua-spaces-desktop apps/cua-spaces-web libs/cua libs/cua-spacesd/VERSION
           } > "$notes"
 
-          mkdir -p "$RUNNER_TEMP/previous"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$APPCAST" \
-            --dir "$RUNNER_TEMP/previous" 2>/dev/null || true
+          .github/scripts/download_published_assets.sh "$TAG" "$RUNNER_TEMP/previous" "$APPCAST"
           apps/cua-spaces-macos/scripts/make-appcast.sh \
             --dmg "out/installers/$asset" --version "$VERSION" \
             --download-base "$BASE_URL/" \
@@ -341,7 +340,8 @@ jobs:
 
           # nightly.json: what each platform has now. The input tree moves only
           # when every platform published, so a failed one is built again tomorrow.
-          last="$(gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern nightly.json --output - 2>/dev/null || echo '{}')"
+          .github/scripts/download_published_assets.sh "$TAG" "$RUNNER_TEMP/last" nightly.json
+          last='{}'; [ ! -f "$RUNNER_TEMP/last/nightly.json" ] || last="$(cat "$RUNNER_TEMP/last/nightly.json")"
           tree="$TREE"
           [ "$BUILD_RESULT" = success ] || tree="$PREVIOUS_TREE"
           at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -422,8 +422,8 @@ jobs:
             if [ "$code" = 200 ] || [ "$code" = 206 ]; then echo "ok $url"; else echo "::error::$url answers $code"; bad=1; fi
           done <<<"$urls"
           # The stable feeds are not this workflow's: they hold no nightly.
-          stable="$RUNNER_TEMP/stable"; mkdir -p "$stable"
-          gh release download cua-spaces-latest --repo "$GITHUB_REPOSITORY" --pattern "latest*.yml" --pattern cua-spaces-appcast.xml --dir "$stable" 2>/dev/null || true
+          stable="$RUNNER_TEMP/stable"
+          .github/scripts/download_published_assets.sh cua-spaces-latest "$stable" 'latest*.yml' cua-spaces-appcast.xml
           if grep -l -- '-nightly' "$stable"/latest*.yml 2>/dev/null; then echo "::error::a stable feed names a nightly"; bad=1; fi
           [ ! -f "$stable/cua-spaces-appcast.xml" ] || python3 -I .github/scripts/sparkle_feed.py check "$stable/cua-spaces-appcast.xml" || bad=1
           exit "$bad"

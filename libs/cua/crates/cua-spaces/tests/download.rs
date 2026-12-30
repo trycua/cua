@@ -153,3 +153,15 @@ async fn a_windows_guests_separators_become_host_folders() {
     let e = w.space.download("C:/w/proj", &w.out()).await.unwrap_err();
     assert_eq!(e.tag(), "invalid_argument", "{e}");
 }
+
+#[tokio::test]
+async fn the_root_folder_arrives_with_its_files() {
+    let w = World::new(pb::OsFamily::Linux).await;
+    w.srv.state.put_file("/a.txt", b"a".to_vec());
+    w.srv.state.put_file("/sub/b.txt", b"b".to_vec());
+    let r = w.space.download("/", &w.out()).await.unwrap();
+    let root = Path::new(&r.dest);
+    assert_eq!(root, w.out().join("root"));
+    assert_eq!(files(root), [root.join("a.txt"), root.join("sub/b.txt")]);
+    assert_eq!((r.files, r.bytes), (2, 2));
+}

@@ -94,6 +94,16 @@ pub(crate) async fn run_holder(
     Ok(super::runs::holder_of(answer.status, &body, submitter).ok_or(answer))
 }
 
+/// The records of this computer's Spaces can't be read: what this Space may
+/// do is not known, which is not "no limits".
+pub(crate) fn records_unread(e: cua_spaces::Error) -> Status {
+    tracing::warn!(error = %e, "a request from a Space was refused: the Spaces' records could not be read");
+    Status::unavailable(
+        "the records of this computer's Spaces could not be read, so what this Space may do is \
+         not known; try again, and tell the owner if it stays",
+    )
+}
+
 fn refused(what: &str) -> Status {
     Status::permission_denied(format!(
         "a Space can only {what}; ask the owner to do this outside the Space"
@@ -194,13 +204,13 @@ impl Scoped {
     }
 
     /// Parent links of every registered Space.
-    pub(crate) fn links(&self) -> tree::Links {
-        links_of(self.spaces())
+    pub(crate) fn links(&self) -> Result<tree::Links, Status> {
+        links_of(self.spaces()).map_err(records_unread)
     }
 
     /// The registered records below the caller.
     fn subtree_records(&self) -> Result<Vec<pb::Space>, Status> {
-        let links = self.links();
+        let links = self.links()?;
         let below: std::collections::BTreeSet<String> =
             tree::subtree(&links, &self.space).into_iter().collect();
         let mut records: Vec<pb::Space> = self
@@ -226,15 +236,16 @@ impl Scoped {
     }
 
     /// What an agent home reaches beyond its tree (none for any other Space).
-    fn home_scope(&self) -> super::home::HomeScope {
+    fn home_scope(&self) -> Result<super::home::HomeScope, Status> {
         // What the home was made with, plus what the person approved since.
-        self.own_meta()
+        Ok(self
+            .own_meta()?
             .map(|m| super::home::HomeScope::from_labels(&m.labels))
             .unwrap_or_default()
             .with_grants(super::home::read_grants(
                 self.spaces().home_dir(),
                 &self.space,
-            ))
+            )))
     }
 
     /// The Spaces outside the caller's subtree that an agent home may see:
@@ -242,7 +253,7 @@ impl Scoped {
     /// listing all. Read only: they are never resolved by the calls that
     /// change or connect to a Space.
     fn granted_records(&self, seen: &[pb::Space]) -> Result<Vec<pb::Space>, Status> {
-        let scope = self.home_scope();
+        let scope = self.home_scope()?;
         if !scope.is_home {
             return Ok(Vec::new());
         }
@@ -338,7 +349,8 @@ impl Scoped {
                 }
                 // The job's Space is a child of this one wherever it runs
                 // ([`cua_cluster::model::ENV_PARENT_SPACE`]).
-                let (_, depth) = position(self.spaces(), &self.space);
+                let (_, depth) =
+                    try_position(self.spaces(), &self.space).map_err(records_unread)?;
                 if depth.saturating_add(1) > max_depth {
                     return Err(Status::resource_exhausted(format!(
                         "this Space is {depth} level(s) below its tree's root and the tree allows \
@@ -353,7 +365,7 @@ impl Scoped {
                         space: &self.space,
                         root,
                         depth,
-                        network: &self.own_network(),
+                        network: &self.own_network()?,
                         submitter: &submitter,
                     },
                 ) {
@@ -560,8 +572,11 @@ impl Scoped {
     }
 
     /// The caller's own record (its egress, lifetime).
-    fn own_meta(&self) -> Option<cua_spaces::registry::SpaceMeta> {
-        self.spaces().registry().meta(&self.space)
+    fn own_meta(&self) -> Result<Option<cua_spaces::registry::SpaceMeta>, Status> {
+        self.spaces()
+            .registry()
+            .try_meta(&self.space)
+            .map_err(records_unread)
     }
 
     /// The request a create of a child becomes: refused when it asks for
@@ -617,7 +632,7 @@ impl Scoped {
         // An agent home puts children on the person's computers only where
         // the person said so (an approval, or an @mention).
         if let On::Host(machine) = &on {
-            let scope = self.home_scope();
+            let scope = self.home_scope()?;
             if scope.is_home && !scope.may_use_machine(machine) {
                 return Err(refused(&format!(
                     "use the computer {machine:?} once the person lets this agent use it \
@@ -627,6 +642,7 @@ impl Scoped {
         }
         r.location = on.to_string();
         let local = matches!(on, On::Local);
+        r.image = super::image::published(&r.image).map_err(|why| refused(&why))?;
         if r.reuse {
             return Err(Status::invalid_argument(
                 "a child is always a new Space (reuse is not available here)",
@@ -653,7 +669,7 @@ impl Scoped {
             )));
         }
         // Egress: the parent's rules, never wider.
-        let own = self.own_meta().map(|m| m.egress).unwrap_or_default();
+        let own = self.own_meta()?.map(|m| m.egress).unwrap_or_default();
         let asked = r.egress.take().map(|e| cua_spaces::egress::EgressPolicy {
             allow: e.allow,
             deny: e.deny,
@@ -692,7 +708,7 @@ impl Scoped {
                     .map_err(|e| Status::invalid_argument(e.to_string()))?,
                 None => cua_spaces::network::NetworkSettings::internet(),
             };
-            let own = self.own_network();
+            let own = self.own_network()?;
             r.network_settings = Some(cua_spaces::network::to_pb(&asked.intersect(&own)));
             r.labels.insert(LABEL_PARENT.into(), self.space.clone());
             r.labels.insert(LABEL_ROOT.into(), claims.root.clone());
@@ -701,15 +717,54 @@ impl Scoped {
         Ok(r)
     }
 
+    /// A create that answers before its child is ready (`wait = false`): the
+    /// stream's create, left to run once it says it began. The owner's own
+    /// answers at once and goes on where nothing here sees it end: the
+    /// child would hold no room in the tree's budget while it is made, and
+    /// get no lifetime and no cost once it is.
+    async fn start_child(
+        &self,
+        req: Request<pb::CreateSpaceRequest>,
+    ) -> R<pb::CreateSpaceResponse> {
+        use pb::create_space_stream_response::Event;
+        use tokio_stream::StreamExt as _;
+        let network = cua_sandbox_core::NetworkMode::parse(&req.get_ref().network)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut events = self
+            .create_space_stream(req.map(|create| pb::CreateSpaceStreamRequest {
+                create: Some(create),
+            }))
+            .await?
+            .into_inner();
+        while let Some(item) = events.next().await {
+            match item?.event {
+                Some(Event::Progress(p)) => {
+                    return Ok(Response::new(pb::CreateSpaceResponse {
+                        space: Some(pb::Space {
+                            id: p.space,
+                            ..Default::default()
+                        }),
+                        phase: "starting".into(),
+                        reused: false,
+                        network: crate::spaces_svc::network_word(network).into(),
+                    }));
+                }
+                Some(Event::Result(r)) => return Ok(Response::new(r)),
+                None => {}
+            }
+        }
+        Err(Status::internal("the create ended early"))
+    }
+
     /// The caller's network settings (or what it would move to).
-    fn own_network(&self) -> cua_spaces::network::NetworkSettings {
-        match self.own_meta() {
+    fn own_network(&self) -> Result<cua_spaces::network::NetworkSettings, Status> {
+        Ok(match self.own_meta()? {
             Some(m) => m
                 .network
                 .clone()
                 .unwrap_or_else(|| cua_spaces::network::migrate_meta(&m, false)),
             None => cua_spaces::network::NetworkSettings::internet(),
-        }
+        })
     }
 
     /// The tree's depth limit is at least what the owner granted the
@@ -776,7 +831,7 @@ impl Scoped {
 
     /// Deletes `id` and everything below it, deepest first.
     async fn delete_tree(&self, id: &str) -> Result<String, Status> {
-        let links = self.links();
+        let links = self.links()?;
         let mut order = tree::subtree(&links, id);
         order.push(id.to_owned());
         let mut last = String::new();
@@ -1028,6 +1083,7 @@ fn agent_words(msg: &str) -> Option<String> {
 
 fn ask_of(r: &pb::CreateSpaceRequest) -> super::budget::Ask {
     super::budget::Ask {
+        spaces: 1,
         vcpus: if r.cpus == 0 { 2 } else { r.cpus },
         memory_mb: if r.memory_mb == 0 { 4096 } else { r.memory_mb },
         usd_per_hour: 0.0,
@@ -1127,7 +1183,7 @@ async fn to_the_end<T: Send + 'static>(
 ) -> Result<T, Status> {
     tokio::spawn(work)
         .await
-        .unwrap_or_else(|e| Err(Status::internal(format!("the create ended early: {e}"))))
+        .unwrap_or_else(|e| Err(Status::internal(format!("the work ended early: {e}"))))
 }
 
 /// A tree's budget and use, as the API reports it.
@@ -1140,7 +1196,10 @@ pub(crate) fn tree_budget(shared: &Shared, root: &str) -> pb::TreeBudget {
     };
     let set = c.budget.budget(root);
     let l = set.effective();
-    let used = super::tree_usage(shared, root);
+    let used = super::tree_usage(shared, root).unwrap_or_else(|e| {
+        tracing::warn!(%root, error = %e, "what a tree uses could not be read");
+        Default::default()
+    });
     let reserved = c.budget.reserved(root);
     pb::TreeBudget {
         root: root.to_owned(),
@@ -1165,23 +1224,22 @@ pub(crate) fn tree_budget(shared: &Shared, root: &str) -> pb::TreeBudget {
 }
 
 /// Parent links from the registry's records.
-pub(crate) fn links_of(spaces: &cua_spaces::Spaces) -> tree::Links {
-    let meta = spaces.registry().all_meta();
+pub(crate) fn links_of(spaces: &cua_spaces::Spaces) -> cua_spaces::Result<tree::Links> {
+    let meta = spaces.registry().try_all_meta()?;
     let ids: Vec<String> = spaces
         .registry()
-        .list()
-        .unwrap_or_default()
+        .list()?
         .into_iter()
         .map(|r| r.id)
         .collect();
-    tree::Links(
+    Ok(tree::Links(
         ids.into_iter()
             .map(|id| {
                 let parent = meta.get(&id).and_then(parent_of);
                 (id, parent)
             })
             .collect(),
-    )
+    ))
 }
 
 /// A record's parent: its tree field, else the label a child placed from
@@ -1193,25 +1251,36 @@ pub(crate) fn parent_of(m: &cua_spaces::registry::SpaceMeta) -> Option<String> {
 }
 
 /// The tree position of `id`: (root, depth). A Space a person made is its
-/// own root at depth 0.
+/// own root at depth 0, as is one whose record can't be read: only to show
+/// something, never to decide what the Space may do ([`try_position`]).
 pub(crate) fn position(spaces: &cua_spaces::Spaces, id: &str) -> (String, u32) {
-    let meta = spaces.registry().meta(id);
+    try_position(spaces, id).unwrap_or_else(|_| (id.to_owned(), 0))
+}
+
+/// [`position`], or why the records can't be read.
+pub(crate) fn try_position(
+    spaces: &cua_spaces::Spaces,
+    id: &str,
+) -> cua_spaces::Result<(String, u32)> {
+    let meta = spaces.registry().try_meta(id)?;
     if let Some(m) = meta.as_ref().filter(|m| m.parent.is_some()) {
         let root = m
             .root
             .clone()
             .or_else(|| m.parent.clone())
             .unwrap_or_default();
-        return (root, m.depth);
+        return Ok((root, m.depth));
     }
     let label = |k: &str| meta.as_ref().and_then(|m| m.labels.get(k).cloned());
-    match (
-        label(LABEL_ROOT),
-        label(LABEL_DEPTH).and_then(|d| d.parse().ok()),
-    ) {
-        (Some(root), Some(depth)) if label(LABEL_PARENT).is_some() => (root, depth),
-        _ => (id.to_owned(), 0),
-    }
+    Ok(
+        match (
+            label(LABEL_ROOT),
+            label(LABEL_DEPTH).and_then(|d| d.parse().ok()),
+        ) {
+            (Some(root), Some(depth)) if label(LABEL_PARENT).is_some() => (root, depth),
+            _ => (id.to_owned(), 0),
+        },
+    )
 }
 
 #[tonic::async_trait]
@@ -1280,6 +1349,9 @@ impl SpaceService for Scoped {
         &self,
         req: Request<pb::CreateSpaceRequest>,
     ) -> R<pb::CreateSpaceResponse> {
+        if req.get_ref().wait == Some(false) {
+            return self.start_child(req).await;
+        }
         let claims = claims(&req)?;
         let child = self.child_request(&claims, req.into_inner())?;
         let ask = priced(self.spaces(), &child, ask_of(&child)).await?;
@@ -1487,6 +1559,7 @@ impl SpaceService for Scoped {
             &self.shared,
             &claims.root,
             super::budget::Ask {
+                spaces: 1,
                 vcpus,
                 memory_mb,
                 usd_per_hour: 0.0,
@@ -1752,6 +1825,7 @@ impl SpaceService for Scoped {
         &self,
         req: Request<pb::CallSpaceToolRequest>,
     ) -> R<pb::CallSpaceToolResponse> {
+        let claims = claims(&req)?;
         let r = req.into_inner();
         let mut args: Value = if r.arguments_json.trim().is_empty() {
             Value::Object(Default::default())
@@ -1760,12 +1834,23 @@ impl SpaceService for Scoped {
                 .map_err(|e| Status::invalid_argument(format!("arguments_json: {e}")))?
         };
         self.scoped_tool_args(&r.name, &mut args)?;
-        self.owner()
-            .call_space_tool(Request::new(pb::CallSpaceToolRequest {
-                name: r.name,
-                arguments_json: args.to_string(),
-            }))
-            .await
+        let call = pb::CallSpaceToolRequest {
+            name: r.name,
+            arguments_json: args.to_string(),
+        };
+        // A stopped child gave its room back: it takes it again to start.
+        if call.name == "start_space" {
+            let child = args["space"].as_str().unwrap_or_default();
+            let held = super::admit_start(&self.shared, &claims.root, child)
+                .inspect_err(|e| self.audit("refuse", child, e.message()))?;
+            let owner = self.owner();
+            return to_the_end(async move {
+                let _held = held;
+                owner.call_space_tool(Request::new(call)).await
+            })
+            .await;
+        }
+        self.owner().call_space_tool(Request::new(call)).await
     }
 
     async fn list_hosts(&self, _: Request<pb::ListHostsRequest>) -> R<pb::ListHostsResponse> {

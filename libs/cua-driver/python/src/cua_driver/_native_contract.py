@@ -1711,6 +1711,44 @@ class _UniffiFfiConverterTypeActionResult(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.hint, buf)
         _UniffiFfiConverterOptionalTypeActionNextCall.write(value.next_call, buf)
 
+class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
+    CLASS_NAME = "u64"
+    VALUE_MIN = 0
+    VALUE_MAX = 2**64
+
+    @staticmethod
+    def read(buf):
+        return buf.read_u64()
+
+    @staticmethod
+    def write(value, buf):
+        buf.write_u64(value)
+
+class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterUInt64.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterUInt64.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterUInt64.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
 class _UniffiFfiConverterBoolean:
     @classmethod
     def check_lower(cls, value):
@@ -1731,6 +1769,110 @@ class _UniffiFfiConverterBoolean:
     @classmethod
     def write(cls, value, buf):
         buf.write_u8(value)
+
+@dataclass
+class ActiveContext:
+    def __init__(self, *, frontmost_pid:typing.Optional[int], frontmost_window_id:typing.Optional[int], app_name:typing.Optional[str], bundle_id:typing.Optional[str], window_title:typing.Optional[str], url_or_document:typing.Optional[str], display_id:typing.Optional[str], excluded:bool, screen_locked:bool):
+        self.frontmost_pid = frontmost_pid
+        self.frontmost_window_id = frontmost_window_id
+        self.app_name = app_name
+        self.bundle_id = bundle_id
+        self.window_title = window_title
+        self.url_or_document = url_or_document
+        self.display_id = display_id
+        self.excluded = excluded
+        self.screen_locked = screen_locked
+
+
+
+
+    def __str__(self):
+        return "ActiveContext(frontmost_pid={}, frontmost_window_id={}, app_name={}, bundle_id={}, window_title={}, url_or_document={}, display_id={}, excluded={}, screen_locked={})".format(self.frontmost_pid, self.frontmost_window_id, self.app_name, self.bundle_id, self.window_title, self.url_or_document, self.display_id, self.excluded, self.screen_locked)
+    def __eq__(self, other):
+        if self.frontmost_pid != other.frontmost_pid:
+            return False
+        if self.frontmost_window_id != other.frontmost_window_id:
+            return False
+        if self.app_name != other.app_name:
+            return False
+        if self.bundle_id != other.bundle_id:
+            return False
+        if self.window_title != other.window_title:
+            return False
+        if self.url_or_document != other.url_or_document:
+            return False
+        if self.display_id != other.display_id:
+            return False
+        if self.excluded != other.excluded:
+            return False
+        if self.screen_locked != other.screen_locked:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeActiveContext(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ActiveContext(
+            frontmost_pid=_UniffiFfiConverterOptionalUInt32.read(buf),
+            frontmost_window_id=_UniffiFfiConverterOptionalUInt64.read(buf),
+            app_name=_UniffiFfiConverterOptionalString.read(buf),
+            bundle_id=_UniffiFfiConverterOptionalString.read(buf),
+            window_title=_UniffiFfiConverterOptionalString.read(buf),
+            url_or_document=_UniffiFfiConverterOptionalString.read(buf),
+            display_id=_UniffiFfiConverterOptionalString.read(buf),
+            excluded=_UniffiFfiConverterBoolean.read(buf),
+            screen_locked=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.frontmost_pid)
+        _UniffiFfiConverterOptionalUInt64.check_lower(value.frontmost_window_id)
+        _UniffiFfiConverterOptionalString.check_lower(value.app_name)
+        _UniffiFfiConverterOptionalString.check_lower(value.bundle_id)
+        _UniffiFfiConverterOptionalString.check_lower(value.window_title)
+        _UniffiFfiConverterOptionalString.check_lower(value.url_or_document)
+        _UniffiFfiConverterOptionalString.check_lower(value.display_id)
+        _UniffiFfiConverterBoolean.check_lower(value.excluded)
+        _UniffiFfiConverterBoolean.check_lower(value.screen_locked)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalUInt32.write(value.frontmost_pid, buf)
+        _UniffiFfiConverterOptionalUInt64.write(value.frontmost_window_id, buf)
+        _UniffiFfiConverterOptionalString.write(value.app_name, buf)
+        _UniffiFfiConverterOptionalString.write(value.bundle_id, buf)
+        _UniffiFfiConverterOptionalString.write(value.window_title, buf)
+        _UniffiFfiConverterOptionalString.write(value.url_or_document, buf)
+        _UniffiFfiConverterOptionalString.write(value.display_id, buf)
+        _UniffiFfiConverterBoolean.write(value.excluded, buf)
+        _UniffiFfiConverterBoolean.write(value.screen_locked, buf)
+
+@dataclass
+class ActiveContextInput:
+
+
+
+
+
+    def __str__(self):
+        return "ActiveContextInput()".format()
+    def __eq__(self, other):
+        return True
+
+class _UniffiFfiConverterTypeActiveContextInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ActiveContextInput(
+        )
+
+    @staticmethod
+    def check_lower(value):
+        pass
+
+    @staticmethod
+    def write(value, buf):
+        pass
 
 @dataclass
 class AppInfo:
@@ -1804,19 +1946,6 @@ class _UniffiFfiConverterTypeAppInfo(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.kind, buf)
         _UniffiFfiConverterOptionalString.write(value.last_used, buf)
 
-class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
-    CLASS_NAME = "u64"
-    VALUE_MIN = 0
-    VALUE_MAX = 2**64
-
-    @staticmethod
-    def read(buf):
-        return buf.read_u64()
-
-    @staticmethod
-    def write(value, buf):
-        buf.write_u64(value)
-
 
 
 
@@ -1826,9 +1955,8 @@ class ActionTarget:
     """
     Exact capture/input target selected independently for each action.
 
-    `display_id="primary"` is the portable desktop target in this release.
-    Platforms that cannot address another display reject it explicitly rather
-    than silently changing coordinate spaces.
+    Use `primary` for the default desktop or a monitor name returned by
+    `get_desktop_state(metadata_only="display")`.
 """
     def __init__(self):
         raise RuntimeError("ActionTarget cannot be instantiated directly")
@@ -2648,6 +2776,199 @@ class _UniffiFfiConverterTypeCursorPointOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterFloat64.write(value.x, buf)
         _UniffiFfiConverterFloat64.write(value.y, buf)
 
+
+
+
+
+
+class PreferredAppSource(enum.Enum):
+
+    OS_DEFAULT = 0
+
+    RUNNING = 1
+
+    INSTALLED = 2
+
+
+
+class _UniffiFfiConverterTypePreferredAppSource(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return PreferredAppSource.OS_DEFAULT
+        if variant == 2:
+            return PreferredAppSource.RUNNING
+        if variant == 3:
+            return PreferredAppSource.INSTALLED
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == PreferredAppSource.OS_DEFAULT:
+            return
+        if value == PreferredAppSource.RUNNING:
+            return
+        if value == PreferredAppSource.INSTALLED:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == PreferredAppSource.OS_DEFAULT:
+            buf.write_i32(1)
+        if value == PreferredAppSource.RUNNING:
+            buf.write_i32(2)
+        if value == PreferredAppSource.INSTALLED:
+            buf.write_i32(3)
+
+
+
+@dataclass
+class PreferredApp:
+    """
+    An application identity, without command lines, file paths or window titles.
+"""
+    def __init__(self, *, name:str, identifier:str, source:PreferredAppSource):
+        self.name = name
+        self.identifier = identifier
+        self.source = source
+
+
+
+
+    def __str__(self):
+        return "PreferredApp(name={}, identifier={}, source={})".format(self.name, self.identifier, self.source)
+    def __eq__(self, other):
+        if self.name != other.name:
+            return False
+        if self.identifier != other.identifier:
+            return False
+        if self.source != other.source:
+            return False
+        return True
+
+class _UniffiFfiConverterTypePreferredApp(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return PreferredApp(
+            name=_UniffiFfiConverterString.read(buf),
+            identifier=_UniffiFfiConverterString.read(buf),
+            source=_UniffiFfiConverterTypePreferredAppSource.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.name)
+        _UniffiFfiConverterString.check_lower(value.identifier)
+        _UniffiFfiConverterTypePreferredAppSource.check_lower(value.source)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.name, buf)
+        _UniffiFfiConverterString.write(value.identifier, buf)
+        _UniffiFfiConverterTypePreferredAppSource.write(value.source, buf)
+
+class _UniffiFfiConverterOptionalTypePreferredApp(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypePreferredApp.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypePreferredApp.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypePreferredApp.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class DefaultApps:
+    """
+    Each category is omitted when no permitted candidate is known.
+"""
+    def __init__(self, *, browser:typing.Optional[PreferredApp], mail:typing.Optional[PreferredApp], editor:typing.Optional[PreferredApp], pdf:typing.Optional[PreferredApp], terminal:typing.Optional[PreferredApp], music:typing.Optional[PreferredApp], chat:typing.Optional[PreferredApp], notes:typing.Optional[PreferredApp]):
+        self.browser = browser
+        self.mail = mail
+        self.editor = editor
+        self.pdf = pdf
+        self.terminal = terminal
+        self.music = music
+        self.chat = chat
+        self.notes = notes
+
+
+
+
+    def __str__(self):
+        return "DefaultApps(browser={}, mail={}, editor={}, pdf={}, terminal={}, music={}, chat={}, notes={})".format(self.browser, self.mail, self.editor, self.pdf, self.terminal, self.music, self.chat, self.notes)
+    def __eq__(self, other):
+        if self.browser != other.browser:
+            return False
+        if self.mail != other.mail:
+            return False
+        if self.editor != other.editor:
+            return False
+        if self.pdf != other.pdf:
+            return False
+        if self.terminal != other.terminal:
+            return False
+        if self.music != other.music:
+            return False
+        if self.chat != other.chat:
+            return False
+        if self.notes != other.notes:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDefaultApps(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DefaultApps(
+            browser=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            mail=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            editor=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            pdf=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            terminal=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            music=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            chat=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            notes=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.browser)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.mail)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.editor)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.pdf)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.terminal)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.music)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.chat)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.notes)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.browser, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.mail, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.editor, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.pdf, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.terminal, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.music, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.chat, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.notes, buf)
+
 class _UniffiFfiConverterOptionalTypeActionTarget(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -2670,31 +2991,6 @@ class _UniffiFfiConverterOptionalTypeActionTarget(_UniffiConverterRustBuffer):
             return None
         elif flag == 1:
             return _UniffiFfiConverterTypeActionTarget.read(buf)
-        else:
-            raise InternalError("Unexpected flag byte for optional type")
-
-class _UniffiFfiConverterOptionalUInt64(_UniffiConverterRustBuffer):
-    @classmethod
-    def check_lower(cls, value):
-        if value is not None:
-            _UniffiFfiConverterUInt64.check_lower(value)
-
-    @classmethod
-    def write(cls, value, buf):
-        if value is None:
-            buf.write_u8(0)
-            return
-
-        buf.write_u8(1)
-        _UniffiFfiConverterUInt64.write(value, buf)
-
-    @classmethod
-    def read(cls, buf):
-        flag = buf.read_u8()
-        if flag == 0:
-            return None
-        elif flag == 1:
-            return _UniffiFfiConverterUInt64.read(buf)
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
@@ -3155,7 +3451,7 @@ class _UniffiFfiConverterOptionalTypeDesktopMetadata(_UniffiConverterRustBuffer)
 
 @dataclass
 class GetDesktopStateInput:
-    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT, screenshot_format:typing.Optional[str] = _DEFAULT, screenshot_quality:typing.Optional[int] = _DEFAULT, display_only:typing.Optional[bool] = _DEFAULT):
+    def __init__(self, *, session:typing.Optional[str], screenshot_out_file:typing.Optional[str], max_image_dimension:typing.Optional[int] = _DEFAULT, metadata_only:typing.Optional[DesktopMetadata] = _DEFAULT, screenshot_format:typing.Optional[str] = _DEFAULT, screenshot_quality:typing.Optional[int] = _DEFAULT, display_only:typing.Optional[bool] = _DEFAULT, display_id:typing.Optional[str] = _DEFAULT):
         self.session = session
         self.screenshot_out_file = screenshot_out_file
         if max_image_dimension is _DEFAULT:
@@ -3178,12 +3474,16 @@ class GetDesktopStateInput:
             self.display_only = None
         else:
             self.display_only = display_only
+        if display_id is _DEFAULT:
+            self.display_id = None
+        else:
+            self.display_id = display_id
 
 
 
 
     def __str__(self):
-        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={}, screenshot_format={}, screenshot_quality={}, display_only={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only, self.screenshot_format, self.screenshot_quality, self.display_only)
+        return "GetDesktopStateInput(session={}, screenshot_out_file={}, max_image_dimension={}, metadata_only={}, screenshot_format={}, screenshot_quality={}, display_only={}, display_id={})".format(self.session, self.screenshot_out_file, self.max_image_dimension, self.metadata_only, self.screenshot_format, self.screenshot_quality, self.display_only, self.display_id)
     def __eq__(self, other):
         if self.session != other.session:
             return False
@@ -3199,6 +3499,8 @@ class GetDesktopStateInput:
             return False
         if self.display_only != other.display_only:
             return False
+        if self.display_id != other.display_id:
+            return False
         return True
 
 class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
@@ -3212,6 +3514,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
             screenshot_format=_UniffiFfiConverterOptionalString.read(buf),
             screenshot_quality=_UniffiFfiConverterOptionalUInt32.read(buf),
             display_only=_UniffiFfiConverterOptionalBoolean.read(buf),
+            display_id=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -3223,6 +3526,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.check_lower(value.screenshot_format)
         _UniffiFfiConverterOptionalUInt32.check_lower(value.screenshot_quality)
         _UniffiFfiConverterOptionalBoolean.check_lower(value.display_only)
+        _UniffiFfiConverterOptionalString.check_lower(value.display_id)
 
     @staticmethod
     def write(value, buf):
@@ -3233,6 +3537,7 @@ class _UniffiFfiConverterTypeGetDesktopStateInput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterOptionalString.write(value.screenshot_format, buf)
         _UniffiFfiConverterOptionalUInt32.write(value.screenshot_quality, buf)
         _UniffiFfiConverterOptionalBoolean.write(value.display_only, buf)
+        _UniffiFfiConverterOptionalString.write(value.display_id, buf)
 
 @dataclass
 class GetSessionInput:
@@ -5462,6 +5767,165 @@ class _UniffiFfiConverterTypePressKeyInput(_UniffiConverterRustBuffer):
 
 
 
+class ScreenLockState(enum.Enum):
+
+    LOCKED = 0
+
+    UNLOCKED = 1
+
+    UNAVAILABLE = 2
+
+    UNKNOWN = 3
+
+
+
+class _UniffiFfiConverterTypeScreenLockState(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return ScreenLockState.LOCKED
+        if variant == 2:
+            return ScreenLockState.UNLOCKED
+        if variant == 3:
+            return ScreenLockState.UNAVAILABLE
+        if variant == 4:
+            return ScreenLockState.UNKNOWN
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == ScreenLockState.LOCKED:
+            return
+        if value == ScreenLockState.UNLOCKED:
+            return
+        if value == ScreenLockState.UNAVAILABLE:
+            return
+        if value == ScreenLockState.UNKNOWN:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == ScreenLockState.LOCKED:
+            buf.write_i32(1)
+        if value == ScreenLockState.UNLOCKED:
+            buf.write_i32(2)
+        if value == ScreenLockState.UNAVAILABLE:
+            buf.write_i32(3)
+        if value == ScreenLockState.UNKNOWN:
+            buf.write_i32(4)
+
+
+
+class _UniffiFfiConverterOptionalTypeScreenLockState(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypeScreenLockState.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypeScreenLockState.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypeScreenLockState.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class ScreenLockInput:
+    def __init__(self, *, after:typing.Optional[ScreenLockState] = _DEFAULT, timeout_ms:typing.Optional[int] = _DEFAULT):
+        if after is _DEFAULT:
+            self.after = None
+        else:
+            self.after = after
+        if timeout_ms is _DEFAULT:
+            self.timeout_ms = None
+        else:
+            self.timeout_ms = timeout_ms
+
+
+
+
+    def __str__(self):
+        return "ScreenLockInput(after={}, timeout_ms={})".format(self.after, self.timeout_ms)
+    def __eq__(self, other):
+        if self.after != other.after:
+            return False
+        if self.timeout_ms != other.timeout_ms:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeScreenLockInput(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ScreenLockInput(
+            after=_UniffiFfiConverterOptionalTypeScreenLockState.read(buf),
+            timeout_ms=_UniffiFfiConverterOptionalUInt32.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalTypeScreenLockState.check_lower(value.after)
+        _UniffiFfiConverterOptionalUInt32.check_lower(value.timeout_ms)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalTypeScreenLockState.write(value.after, buf)
+        _UniffiFfiConverterOptionalUInt32.write(value.timeout_ms, buf)
+
+@dataclass
+class ScreenLockStatus:
+    def __init__(self, *, state:ScreenLockState, screen_locked:bool):
+        self.state = state
+        self.screen_locked = screen_locked
+
+
+
+
+    def __str__(self):
+        return "ScreenLockStatus(state={}, screen_locked={})".format(self.state, self.screen_locked)
+    def __eq__(self, other):
+        if self.state != other.state:
+            return False
+        if self.screen_locked != other.screen_locked:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeScreenLockStatus(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return ScreenLockStatus(
+            state=_UniffiFfiConverterTypeScreenLockState.read(buf),
+            screen_locked=_UniffiFfiConverterBoolean.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterTypeScreenLockState.check_lower(value.state)
+        _UniffiFfiConverterBoolean.check_lower(value.screen_locked)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterTypeScreenLockState.write(value.state, buf)
+        _UniffiFfiConverterBoolean.write(value.screen_locked, buf)
+
+
+
+
+
+
 class ScrollDirection(enum.Enum):
 
     UP = 0
@@ -7167,6 +7631,7 @@ __all__ = [
     "ClickPosition",
     "InputDeliveryMode",
     "ClickButton",
+    "PreferredAppSource",
     "DesktopMetadata",
     "SessionLifecycleState",
     "SessionClientKindOutput",
@@ -7174,6 +7639,7 @@ __all__ = [
     "VisualRegionKind",
     "VisualCaptureSource",
     "VisualActionCoordinateSpace",
+    "ScreenLockState",
     "ScrollDirection",
     "ScrollBy",
     "VisualParseErrorCode",
@@ -7186,6 +7652,8 @@ __all__ = [
     "ActionEvidence",
     "ActionNextCall",
     "ActionResult",
+    "ActiveContext",
+    "ActiveContextInput",
     "AppInfo",
     "ClickInput",
     "ClipboardReadInput",
@@ -7195,6 +7663,8 @@ __all__ = [
     "CursorBadgeOutput",
     "CursorBadgeSelection",
     "CursorPointOutput",
+    "PreferredApp",
+    "DefaultApps",
     "DragInput",
     "ElementCustomAction",
     "ElementFrame",
@@ -7227,6 +7697,8 @@ __all__ = [
     "VisualParseTiming",
     "ParseVisualRegionsOutput",
     "PressKeyInput",
+    "ScreenLockInput",
+    "ScreenLockStatus",
     "ScrollInput",
     "SessionStateOutput",
     "SetAgentCursorInput",

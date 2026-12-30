@@ -6,9 +6,8 @@
 //!
 //! Callers requesting the same `window_id` at an equal or lower `max_dim`
 //! (`0` = native) with matching preflight identity attach to the active
-//! ScreenCaptureKit worker instead of queuing a duplicate capture. Followers
-//! that join a higher-resolution flight downscale the shared frame on their own
-//! thread via [`CapturedImage::downscaled_to`] while preserving `native_size`.
+//! ScreenCaptureKit worker instead of queuing a duplicate capture. All waiters
+//! receive the flight's pixels. Core applies each caller's size cap.
 //!
 //! Lock order is strictly `state -> gate` everywhere:
 //! - `WindowCaptureCoordinator::start_or_join_with_ticket` locks `state` before
@@ -19,7 +18,7 @@
 //!   `state`.
 //! - `WINDOW_NATIVE_SIZES` is never nested with `state` or `gate`.
 
-use super::{sck, CapturedImage, Miss, SCREENCAPTUREKIT};
+use super::{sck, Miss, RgbaFrame, SCREENCAPTUREKIT};
 use crate::windows::WindowDescription;
 use cua_driver_core::{
     os::AttemptOutcome,
@@ -215,28 +214,9 @@ fn record_window_native_size(
 
 #[derive(Clone, Debug)]
 pub(super) struct CapturedWindow {
-    pub(super) image: CapturedImage,
+    pub(super) image: RgbaFrame,
     pub(super) native_size: (u32, u32),
     pub(super) verified_window: WindowDescription,
-}
-
-/// Materialize a caller's [`CapturedWindow`] from a shared flight result,
-/// downscaling directly from the shared frame when the caller joined a
-/// higher-resolution flight and preserving the original native pixel size.
-pub(super) fn unpack_captured_window(
-    shared: Arc<CapturedWindow>,
-    downscale_to: Option<u32>,
-) -> anyhow::Result<CapturedWindow> {
-    if let Some(max_dim) = downscale_to {
-        if let Some((image, _prev_size)) = shared.image.downscaled_to(max_dim)? {
-            return Ok(CapturedWindow {
-                image,
-                native_size: shared.native_size,
-                verified_window: shared.verified_window.clone(),
-            });
-        }
-    }
-    Ok(Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone()))
 }
 
 #[derive(Debug, Clone)]
@@ -399,23 +379,10 @@ pub(super) struct WindowCaptureWaiter<T> {
     state: Arc<Mutex<WindowCaptureCoordinatorState<T>>>,
     flight_id: u64,
     waiter_id: u64,
-    flight_max_dim: u32,
-    requested_max_dim: u32,
     active: bool,
 }
 
 impl<T> WindowCaptureWaiter<T> {
-    /// Non-zero cap to downscale to when this caller's request is narrower than
-    /// the flight it joined or started (including after normalizing against a
-    /// cached size).
-    pub(super) const fn downscale_target(&self) -> Option<u32> {
-        if self.requested_max_dim != 0 && self.requested_max_dim != self.flight_max_dim {
-            Some(self.requested_max_dim)
-        } else {
-            None
-        }
-    }
-
     pub(super) fn complete(&mut self) {
         self.active = false;
     }
@@ -537,7 +504,6 @@ impl<T: Send + Sync + 'static> WindowCaptureCoordinator<T> {
             }) {
                 let waiter_id = state.alloc_waiter_id();
                 let flight = &mut state.flights[index];
-                let flight_max_dim = flight.key.max_dim;
                 flight.waiters.push(WindowCaptureWaiterEntry {
                     id: waiter_id,
                     deadline,
@@ -548,8 +514,6 @@ impl<T: Send + Sync + 'static> WindowCaptureCoordinator<T> {
                     state: Arc::clone(&self.state),
                     flight_id: current_id,
                     waiter_id,
-                    flight_max_dim,
-                    requested_max_dim: key.max_dim,
                     active: true,
                 });
             }
@@ -640,8 +604,6 @@ impl<T: Send + Sync + 'static> WindowCaptureCoordinator<T> {
             state: Arc::clone(&self.state),
             flight_id,
             waiter_id,
-            flight_max_dim: key.max_dim,
-            requested_max_dim: key.max_dim,
             active: true,
         })
     }
@@ -684,7 +646,7 @@ impl WindowCaptureCoordinator<CapturedWindow> {
             window_id,
             max_dim: effective_max_dim,
         };
-        let mut waiter = self.start_or_join_with_ticket(
+        self.start_or_join_with_ticket(
             "cua-sck-window-capture",
             key,
             identity,
@@ -702,17 +664,13 @@ impl WindowCaptureCoordinator<CapturedWindow> {
                         Instant::now(),
                     );
                     Ok(CapturedWindow {
-                        image: CapturedImage::Rgba(shot.frame),
+                        image: shot.frame,
                         native_size,
                         verified_window,
                     })
                 })
             },
-        )?;
-        // Preserve the caller's original cap so a frame larger than the cached
-        // size (for example after a backing-scale change) is still downscaled.
-        waiter.requested_max_dim = max_dim;
-        Ok(waiter)
+        )
     }
 }
 
@@ -729,14 +687,6 @@ pub(super) enum SckWaiter {
 }
 
 impl SckWaiter {
-    const fn downscale_target(&self) -> Option<u32> {
-        match self {
-            Self::Coalesced(waiter) => waiter.downscale_target(),
-            #[cfg(test)]
-            Self::Fake => None,
-        }
-    }
-
     fn complete(&mut self) {
         match self {
             Self::Coalesced(waiter) => waiter.complete(),
@@ -754,13 +704,16 @@ impl SckWaiter {
     }
 }
 
-/// Start or join a coalesced ScreenCaptureKit capture. On a healthy `Busy`
-/// refusal, waits boundedly up to `deadline - busy_wait_reserve` and retries
-/// ScreenCaptureKit when the gate changes before the reserve or immediately
-/// when the active holder stalls.
+/// Start or join a coalesced ScreenCaptureKit capture. When `fallback_reserve`
+/// is non-zero and strictly less than the remaining budget at entry, execution
+/// (including any retry after a synthetic cancellation abort) is bounded to
+/// `deadline - fallback_reserve` so a fallback backend keeps its reserve. On a
+/// healthy `Busy` refusal, waits boundedly up to `deadline - fallback_reserve`
+/// and retries ScreenCaptureKit when the gate changes before the reserve or
+/// immediately when the active holder stalls.
 pub(super) fn run_with_busy_wait<C, S, R, B>(
     deadline: Instant,
-    busy_wait_reserve: Duration,
+    fallback_reserve: Duration,
     mut clock: C,
     mut start: S,
     mut recv: R,
@@ -779,52 +732,55 @@ where
     B: FnMut(Option<u64>, Instant) -> BusyWait,
 {
     let started = clock();
+    let exec_deadline = if !fallback_reserve.is_zero()
+        && deadline.saturating_duration_since(started) > fallback_reserve
+    {
+        deadline.checked_sub(fallback_reserve).unwrap_or(deadline)
+    } else {
+        deadline
+    };
     let mut retried_after_abort = false;
     loop {
         let (tx, rx) = mpsc::sync_channel(1);
-        match start(deadline, tx) {
-            Ok(mut waiter) => {
-                let downscale_to = waiter.downscale_target();
-                match recv(rx, deadline) {
-                    Some(Ok(shared)) => {
-                        waiter.complete();
-                        if shared.image.is_empty() {
-                            return Err(Miss::new(
-                                AttemptOutcome::Empty,
-                                "ScreenCaptureKit returned an empty image",
-                            ));
-                        }
-                        return unpack_captured_window(shared, downscale_to)
-                            .map_err(|err| Miss::error(format!("{err:#}")));
-                    }
-                    Some(Err(err))
-                        if err.retry_after_abort
-                            && !retried_after_abort
-                            && remaining_budget_at(deadline, clock()).is_some() =>
-                    {
-                        waiter.complete();
-                        retried_after_abort = true;
-                    }
-                    Some(Err(err)) => {
-                        waiter.complete();
-                        return Err(err.into_miss());
-                    }
-                    None => {
-                        waiter.expire();
-                        let waited = clock().saturating_duration_since(started);
-                        return Err(Miss::unanswered(
-                            "ScreenCaptureKit",
-                            Unanswered::TimedOut,
-                            waited,
+        match start(exec_deadline, tx) {
+            Ok(mut waiter) => match recv(rx, exec_deadline) {
+                Some(Ok(shared)) => {
+                    waiter.complete();
+                    if shared.image.is_empty() {
+                        return Err(Miss::new(
+                            AttemptOutcome::Empty,
+                            "ScreenCaptureKit returned an empty image",
                         ));
                     }
+                    return Ok(Arc::unwrap_or_clone(shared));
                 }
-            }
+                Some(Err(err))
+                    if err.retry_after_abort
+                        && !retried_after_abort
+                        && remaining_budget_at(exec_deadline, clock()).is_some() =>
+                {
+                    waiter.complete();
+                    retried_after_abort = true;
+                }
+                Some(Err(err)) => {
+                    waiter.complete();
+                    return Err(err.into_miss());
+                }
+                None => {
+                    waiter.expire();
+                    let waited = clock().saturating_duration_since(started);
+                    return Err(Miss::unanswered(
+                        "ScreenCaptureKit",
+                        Unanswered::TimedOut,
+                        waited,
+                    ));
+                }
+            },
             Err((miss, ticket)) => {
                 let now = clock();
                 if miss.outcome == AttemptOutcome::Busy && ticket.is_some() {
                     let wait_limit = deadline
-                        .checked_sub(busy_wait_reserve)
+                        .checked_sub(fallback_reserve)
                         .filter(|&limit| remaining_budget_at(limit, now).is_some());
                     if let Some(wait_limit) = wait_limit {
                         match wait_busy(ticket, wait_limit) {
@@ -856,12 +812,12 @@ pub(super) fn capture_window(
     seen: &WindowDescription,
     cap: u32,
     deadline: Instant,
-    busy_wait_reserve: Duration,
+    fallback_reserve: Duration,
 ) -> Result<CapturedWindow, Miss> {
     let coordinator = coordinator();
     run_with_busy_wait(
         deadline,
-        busy_wait_reserve,
+        fallback_reserve,
         Instant::now,
         |full_deadline, tx| {
             coordinator

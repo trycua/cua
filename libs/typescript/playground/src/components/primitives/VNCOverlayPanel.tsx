@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { cn } from '../../utils/cn';
 import VNCIframe from './VNCIframe';
 
 // Inline useIsMobile hook since the playground package doesn't have this hook
@@ -121,6 +122,7 @@ export function VNCOverlayPanel({
     resizeRef.current = null;
     document.removeEventListener('pointermove', handleResizeMove);
     document.removeEventListener('pointerup', handleResizeEnd);
+    document.removeEventListener('pointercancel', handleResizeEnd);
   }, [handleResizeMove]);
 
   // Cleanup listeners on unmount
@@ -128,6 +130,7 @@ export function VNCOverlayPanel({
     return () => {
       document.removeEventListener('pointermove', handleResizeMove);
       document.removeEventListener('pointerup', handleResizeEnd);
+      document.removeEventListener('pointercancel', handleResizeEnd);
     };
   }, [handleResizeMove, handleResizeEnd]);
 
@@ -157,6 +160,7 @@ export function VNCOverlayPanel({
     // Add global listeners
     document.addEventListener('pointermove', handleResizeMove);
     document.addEventListener('pointerup', handleResizeEnd);
+    document.addEventListener('pointercancel', handleResizeEnd);
   };
 
   // Cycle through preset sizes
@@ -294,7 +298,10 @@ export function VNCOverlayPanel({
 
             {/* VNC iframe container */}
             <div className="relative flex-1 bg-black" style={{ height: size.height }}>
-              <VNCIframe src={vncUrl} width={propWidth} height={propHeight} />
+              {/* A frame keeps the pointer events over it, so the resize would never see its end */}
+              <div className={cn('h-full', isResizing && 'pointer-events-none')}>
+                <VNCIframe src={vncUrl} width={propWidth} height={propHeight} />
+              </div>
 
               {/* Resize handles - edges first, then corners on top */}
               {/* Right edge */}

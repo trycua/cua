@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -211,3 +212,77 @@ def test_orchestrator_deletes_the_sandboxes_that_are_left(creator, monkeypatch, 
     catalog.write_text('{"id": "app", "name": "App", "os_support": ["linux"]}', encoding="utf-8")
     asyncio.run(orchestrator.run_orchestrator(catalog, tmp_path / "apps", os_filter=["linux"]))
     assert left.deleted
+
+
+def test_an_entry_without_an_os_does_not_stop_the_others(creator, monkeypatch, tmp_path):
+    from cua_sandbox_apps.pipeline import orchestrator
+
+    created = []
+
+    async def create(entry, *args, **kwargs):
+        created.append(entry["id"])
+        return {}
+
+    monkeypatch.setattr(creator, "create_installer_from_entry", create)
+    catalog = tmp_path / "catalog.jsonl"
+    entries = [
+        {"id": "a", "name": "A", "os_support": None},
+        {"id": "b", "name": "B", "os_support": ["linux"]},
+    ]
+    catalog.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+    asyncio.run(orchestrator.run_orchestrator(catalog, tmp_path / "apps", os_filter=["linux"]))
+    assert created == ["b"]
+
+
+def _orchestrate(creator, monkeypatch, tmp_path, entries, create):
+    from cua_sandbox_apps.pipeline import orchestrator
+
+    monkeypatch.setattr(creator, "create_installer_from_entry", create)
+    catalog = tmp_path / "catalog.jsonl"
+    catalog.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+    asyncio.run(orchestrator.run_orchestrator(catalog, tmp_path / "apps", os_filter=["linux"]))
+
+
+def test_no_installer_is_made_for_software_that_was_not_found(creator, monkeypatch, tmp_path):
+    created = []
+
+    async def create(entry, *args, **kwargs):
+        created.append(entry["id"])
+        return {}
+
+    entries = [
+        {"id": "ghost", "name": "Ghost", "os_support": ["linux"], "hallucinated": True},
+        {"id": "real", "name": "Real", "os_support": ["linux"], "hallucinated": False},
+    ]
+    _orchestrate(creator, monkeypatch, tmp_path, entries, create)
+    assert created == ["real"]
+
+
+def test_the_orchestrator_counts_what_was_created(creator, monkeypatch, tmp_path, caplog):
+    async def create(entry, *args, **kwargs):
+        if entry["id"] == "raises":
+            raise RuntimeError("boom")
+        return {
+            "good": {"verification_passed": True},
+            "gave-up": {"verification_passed": False},
+            "unfinished": None,
+        }[entry["id"]]
+
+    entries = [
+        {"id": app_id, "name": app_id, "os_support": ["linux"]}
+        for app_id in ("good", "gave-up", "unfinished", "raises")
+    ]
+    caplog.set_level(logging.INFO)
+    _orchestrate(creator, monkeypatch, tmp_path, entries, create)
+    assert "1 success, 3 failed out of 4" in caplog.text
+
+
+def test_a_cancelled_creator_closes_its_log(creator, tmp_path, monkeypatch):
+    async def query(**kwargs):
+        raise asyncio.CancelledError
+        yield
+
+    monkeypatch.setattr(creator, "query", query)
+    with pytest.raises(asyncio.CancelledError):
+        _create(creator, "cancelled-app", tmp_path / "apps")
+    assert logging.getLogger("creator.cancelled-app.linux").handlers == []

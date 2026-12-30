@@ -998,6 +998,22 @@ impl ThreadStore {
     /// counted, and a torn last line dropped. Call with the lock held.
     fn recovered_head(&self) -> Result<Head> {
         let mut head = self.head()?;
+        loop {
+            head = self.recovered_segment(head)?;
+            // The crash may have come after an entry that began a segment of
+            // its own: its number is taken.
+            let next = head.next_seq;
+            if next == head.segment || !self.log_dir().join(segment_name(next)).exists() {
+                return Ok(head);
+            }
+            head.segment = next;
+            head.segment_entries = 0;
+            head.segment_bytes = 0;
+        }
+    }
+
+    /// [`Self::recovered_head`] within the head's own segment.
+    fn recovered_segment(&self, mut head: Head) -> Result<Head> {
         let path = self.log_dir().join(segment_name(head.segment));
         let Ok(mut f) = cua_home::open_no_follow(&path, OpenOptions::new().read(true).write(true))
         else {
@@ -1202,19 +1218,21 @@ impl ThreadStore {
         limit: usize,
     ) -> Result<(Vec<ThreadEntry>, bool)> {
         let bound = before.unwrap_or(self.last_seq()? + 1);
-        let lo = bound.saturating_sub((limit as u64).saturating_add(1));
-        let mut page: Vec<ThreadEntry> = self
-            .read(lo, usize::MAX)?
-            .into_iter()
-            .take_while(|e| e.seq < bound)
-            .collect();
-        let extra = page.len().saturating_sub(limit);
-        page.drain(..extra);
-        let more = match page.first() {
-            Some(first) => self.read(0, 1)?.first().is_some_and(|e| e.seq < first.seq),
-            None => false,
-        };
-        Ok((page, more))
+        // Back from the newest segment, counting the entries there are: a
+        // replayed log has gaps in its numbers. One more than the page says
+        // whether older ones exist.
+        let mut newest_first = vec![];
+        for first in self.segments().into_iter().rev().filter(|s| *s < bound) {
+            let entries = self.read_segment(first)?;
+            newest_first.extend(entries.into_iter().rev().filter(|e| e.seq < bound));
+            if newest_first.len() > limit {
+                break;
+            }
+        }
+        let more = newest_first.len() > limit;
+        newest_first.truncate(limit);
+        newest_first.reverse();
+        Ok((newest_first, more))
     }
 
     /// One entry.
@@ -1760,6 +1778,34 @@ mod tests {
         assert_eq!(s.read_before(None, usize::MAX).unwrap().0.len(), 1);
     }
 
+    /// A log replayed from the Volume can miss entries; a gap wider than the
+    /// page does not hide what is before it.
+    #[test]
+    fn a_page_reaches_across_a_gap_in_the_numbers() {
+        let (_d, s) = store();
+        let e = msg_entry(&s);
+        let (_d2, r) = store();
+        let at = |seq| ThreadEntry { seq, ..e.clone() };
+        r.replay([1, 2, 3, 200].map(at).to_vec()).unwrap();
+        let seqs = |before, limit| {
+            let (page, more) = r.read_before(before, limit).unwrap();
+            (page.iter().map(|e| e.seq).collect::<Vec<_>>(), more)
+        };
+        assert_eq!(seqs(Some(200), 100), (vec![1, 2, 3], false));
+        assert_eq!(seqs(None, 2), (vec![3, 200], true));
+        assert_eq!(seqs(Some(3), 1), (vec![2], true));
+        assert_eq!(seqs(Some(1), 5), (vec![], false));
+        // Over segments of one entry each.
+        r.update_head(|h| h.segment_entries = SEGMENT_ENTRIES)
+            .unwrap();
+        r.append(msg("next")).unwrap();
+        assert_eq!(seqs(None, 3), (vec![3, 200, 201], true));
+    }
+
+    fn msg_entry(s: &ThreadStore) -> ThreadEntry {
+        s.append(msg("m")).unwrap()
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_log_is_its_owners_only_and_never_a_symlink() {
@@ -1799,6 +1845,29 @@ mod tests {
         assert_eq!(c.seq, 3);
         let texts: Vec<String> = s.read(0, 10).unwrap().into_iter().map(|e| e.text).collect();
         assert_eq!(texts, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_entry_that_began_a_segment_before_a_crash_keeps_its_number() {
+        let (_d, s) = store();
+        s.append(msg("a")).unwrap();
+        s.update_head(|h| h.segment_entries = SEGMENT_ENTRIES)
+            .unwrap();
+        let head = std::fs::read(s.dir().join("head.json")).unwrap();
+        s.append(msg("b")).unwrap();
+        // The crash lost the head write that followed "b".
+        cua_home::write_private(&s.dir().join("head.json"), &head).unwrap();
+        assert_eq!(s.append(msg("c")).unwrap().seq, 3);
+        assert_eq!(s.append(msg("d")).unwrap().seq, 4);
+        let all: Vec<(u64, String)> = s
+            .read(0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.seq, e.text))
+            .collect();
+        let want = [(1, "a"), (2, "b"), (3, "c"), (4, "d")];
+        assert_eq!(all, want.map(|(n, t)| (n, t.to_string())));
+        assert_eq!(s.segments(), vec![1, 2]);
     }
 
     #[test]

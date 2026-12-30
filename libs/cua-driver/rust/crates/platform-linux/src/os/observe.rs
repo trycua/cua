@@ -270,16 +270,43 @@ pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
         .into()
 }
 
+/// A filtered read cannot fall back to a crop of the unfiltered desktop.
+pub(crate) fn isolated(window: &Window, request: ShotRequest) -> Result<WindowShot, Refusal> {
+    use cua_driver_core::CaptureFilter;
+    let (pid, id) = (window.target.pid.0, window.target.window.0);
+    let (pixels, extent) = if desktop() == crate::desktop::Desktop::X11 {
+        let filter = CaptureFilter {
+            include_window_ids: vec![id],
+            ..Default::default()
+        };
+        let (frame, extent) =
+            crate::capture::filtered_x11(&filter, Some((pid, id))).map_err(|error| {
+                CaptureFilter::unavailable(format!("Cannot isolate X11 window: {error}"))
+            })?;
+        (RawCapture::whole(frame)?, Extent::At(extent))
+    } else {
+        // Only the verified compositor preview binds pixels to a window
+        // without an output-crop fallback.
+        let capture = wayland::preview_window(id, pid, request.cap).ok_or_else(|| {
+            CaptureFilter::unavailable("No isolated Wayland window capture is available")
+        })?;
+        (capture, Extent::Unplaced)
+    };
+    Ok(WindowShot {
+        pixels,
+        extent,
+        composited: false,
+        overlay: None,
+    })
+}
+
 fn take(window: &Window, request: ShotRequest) -> anyhow::Result<WindowShot> {
     let (pid, id) = (window.target.pid.0, window.target.window.0);
     // A preview asks the compositor to scale the image down where it can.
     if request.image_only && request.cap > 0 && window.x11.is_none() {
-        if let Some((png, width, height)) = wayland::preview_window(id, pid, request.cap) {
+        if let Some(pixels) = wayland::preview_window(id, pid, request.cap) {
             return Ok(WindowShot {
-                pixels: RawCapture {
-                    image: cua_driver_core::image_utils::CapturedImage::Png(png),
-                    native: (width, height),
-                },
+                pixels,
                 extent: Extent::Unplaced,
                 composited: false,
                 overlay: None,
@@ -353,7 +380,7 @@ pub(crate) fn facts(window: &Window) -> WindowFacts {
         frame: info.map(|w| Frame::Pixels(w.x, w.y, w.width, w.height)),
         scale: match window.x11 {
             Some(_) => Some(1.0),
-            None => wayland::desktop_layout()
+            None => wayland::desktop_layout(false)
                 .ok()
                 .flatten()
                 .map(|layout| layout.frame.scale),

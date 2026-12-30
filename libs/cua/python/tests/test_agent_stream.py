@@ -93,3 +93,15 @@ def test_a_page_without_progress_waits_before_the_next_poll(monkeypatch):
     monkeypatch.setattr(asyncio, "sleep", record)
     assert collect(run, max_polls=4) == []
     assert len(waits) == 4
+
+
+def test_a_sandbox_that_could_not_be_read_does_not_end_the_stream():
+    run = ScriptedRun(["turn_started"], status="unknown")
+
+    def recovers():
+        run.on_status = lambda: None
+        run.log += ["message", "turn_ended"]
+
+    # Two failed reads in a row, then the run is readable again.
+    run.on_status = lambda: setattr(run, "on_status", recovers)
+    assert collect(run) == ["turn_started", "message", "turn_ended"]

@@ -44,7 +44,7 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// How to re-resolve the daemon after a disconnect or restart.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum DaemonSource {
     /// Default discovery (`~/.cua/daemon.json`, falling back to the default socket).
     Auto,
@@ -55,6 +55,20 @@ pub(crate) enum DaemonSource {
     },
     /// Spawn channel inside a Space (`CUA_SPAWN` / `spawn_dirs`).
     SpawnChannel,
+}
+
+impl std::fmt::Debug for DaemonSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("Auto"),
+            Self::Explicit { address, token } => f
+                .debug_struct("Explicit")
+                .field("address", address)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::SpawnChannel => f.write_str("SpawnChannel"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -897,6 +911,19 @@ async fn open_forward(cua: &Arc<Cua>, name: &str, port: u16) -> Result<Arc<PortF
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_daemon_source_does_not_print_its_token() {
+        let shown = format!(
+            "{:?}",
+            DaemonSource::Explicit {
+                address: "http://127.0.0.1:1".into(),
+                token: Some("hunter2".into()),
+            }
+        );
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("127.0.0.1:1"), "{shown}");
+    }
 
     async fn reply_server(reply: &'static [u8]) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

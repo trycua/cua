@@ -121,18 +121,7 @@ public struct TeleportDropZone: View {
 
         var body: some View {
             Well(zone: zone, windowOver: watcher.state.active && watcher.state.overId == zone.spaceID)
-                .background(ZoneFrame { view in
-                    watcher.registerZone(zone.spaceID) { [weak view] in view.flatMap(Self.screenRect) }
-                })
-                .onDisappear { watcher.unregisterZone(zone.spaceID) }
-        }
-
-        /// The view's frame in global top-left points (the monitor's space).
-        static func screenRect(_ view: NSView) -> CGRect? {
-            guard let window = view.window else { return nil }
-            let r = window.convertToScreen(view.convert(view.bounds, to: nil))
-            let top = NSScreen.screens.first?.frame.maxY ?? r.maxY
-            return CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height)
+                .background(ZoneFrame(spaceID: zone.spaceID, watcher: watcher))
         }
     }
 
@@ -212,16 +201,47 @@ extension EnvironmentValues {
     }
 }
 
-/// Hands the hosting `NSView` to `onView` once it is in a window.
+/// Keeps the hosting view's frame registered as `spaceID`'s drop area, for as
+/// long as the view lives and for the Space it shows now: SwiftUI reuses the
+/// view when only the Space changes, and a window dropped on it must not go to
+/// the Space it showed before.
 private struct ZoneFrame: NSViewRepresentable {
-    let onView: (NSView) -> Void
+    let spaceID: String
+    let watcher: WindowDragWatcher
 
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        DispatchQueue.main.async { onView(v) }
-        return v
+    func makeCoordinator() -> Registration { Registration() }
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        context.coordinator.register(view, as: spaceID, with: watcher)
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    static func dismantleNSView(_ view: NSView, coordinator: Registration) {
+        coordinator.remove()
+    }
+
+    @MainActor final class Registration {
+        private var current: (watcher: WindowDragWatcher, spaceID: String)?
+
+        func register(_ view: NSView, as spaceID: String, with watcher: WindowDragWatcher) {
+            if let current, current.watcher === watcher, current.spaceID == spaceID { return }
+            remove()
+            current = (watcher, spaceID)
+            watcher.registerZone(spaceID, owner: self) { [weak view] in view.flatMap(Self.screenRect) }
+        }
+
+        func remove() {
+            if let current { current.watcher.unregisterZone(current.spaceID, owner: self) }
+            current = nil
+        }
+
+        /// The view's frame in global top-left points (the monitor's space).
+        private static func screenRect(_ view: NSView) -> CGRect? {
+            guard let window = view.window else { return nil }
+            let r = window.convertToScreen(view.convert(view.bounds, to: nil))
+            let top = NSScreen.screens.first?.frame.maxY ?? r.maxY
+            return CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height)
+        }
+    }
 }
 #endif

@@ -512,8 +512,7 @@ impl VideoEncoder for VtEncoder {
             self.restart(&next)?;
         }
         let pixel_buffer = self.pixel_buffer_for(frame)?;
-        let force = std::mem::take(&mut self.epoch.force_keyframe);
-        let props = force.then(|| unsafe {
+        let props = self.epoch.force_keyframe.then(|| unsafe {
             cf_dict(&[(kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue)])
         });
         let pending = Box::into_raw(Box::new(PendingFrame {
@@ -536,7 +535,6 @@ impl VideoEncoder for VtEncoder {
         };
         if status != 0 {
             unsafe { drop(Box::from_raw(pending)) };
-            self.epoch.force_keyframe |= force;
             return Err(CodecError::backend(
                 BACKEND,
                 format!("VTCompressionSessionEncodeFrame returned {status}"),
@@ -559,7 +557,7 @@ impl VideoEncoder for VtEncoder {
         }
         let units = std::mem::take(&mut out.units);
         drop(out);
-        Ok(units
+        let units: Vec<AccessUnit> = units
             .into_iter()
             .map(|(pts_us, started, data, keyframe)| AccessUnit {
                 data,
@@ -573,7 +571,9 @@ impl VideoEncoder for VtEncoder {
                     .unwrap_or(u32::MAX),
                 backend: BACKEND,
             })
-            .collect())
+            .collect();
+        self.epoch.emitted(&units);
+        Ok(units)
     }
 }
 
@@ -907,6 +907,11 @@ impl VideoDecoder for VtDecoder {
             ));
         }
         let sample = CfOwned(sample);
+        // What an earlier call that failed left behind is not this frame's.
+        *self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = DecodeOutput::default();
         let mut info = 0u32;
         let status = unsafe {
             VTDecompressionSessionDecodeFrame(
@@ -1028,4 +1033,24 @@ pub fn hardware_decode_supported(codec: VideoCodec) -> bool {
         VideoCodec::Av1 => u32::from_be_bytes(*b"av01"),
     };
     unsafe { VTIsHardwareDecodeSupported(ty) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_does_not_answer_for_an_earlier_failure() {
+        let cfg = EncoderConfig::new(VideoCodec::H264, 320, 240, 30).with_bitrate_kbps(500);
+        let Ok(mut enc) = VtEncoder::new(&cfg) else {
+            eprintln!("skipped: no VideoToolbox encoder here");
+            return;
+        };
+        let pixels = vec![0x80u8; 320 * 240 * 4];
+        let units = enc.encode(&VideoFrame::bgra(320, 240, 0, &pixels)).unwrap();
+        let mut dec = VtDecoder::new(VideoCodec::H264).unwrap();
+        dec.output.lock().unwrap().error = Some(-12909);
+        let frame = dec.decode(&units[0].data, 7).unwrap().expect("a picture");
+        assert_eq!((frame.width, frame.height, frame.pts_us), (320, 240, 7));
+    }
 }

@@ -174,7 +174,7 @@ async def test_settings_from_the_environment(monkeypatch):
 async def test_a_direct_spacesd(fake_cua):
     fake_cua.direct_agents = FakeAgents(FakeRun())
     agent = HarnessAgent(spacesd_url="http://10.0.0.5:3211", spacesd_token="t")
-    r = await agent.perform_task("t", session=object())
+    r = await agent.perform_task("t", session=types.SimpleNamespace())
     assert r.failure_mode == FailureMode.NONE
     assert fake_cua.guests == [("http://10.0.0.5:3211", "t")]
 

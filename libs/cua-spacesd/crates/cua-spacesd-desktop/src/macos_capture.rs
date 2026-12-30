@@ -42,6 +42,8 @@ struct CaptureGeometry {
 struct StreamDelegate {
     sink: Arc<dyn CaptureSink>,
     retired: Arc<AtomicBool>,
+    /// Set when the system ends the stream: no frame comes after that.
+    ended: Arc<AtomicBool>,
 }
 
 impl SCStreamDelegateTrait for StreamDelegate {
@@ -53,6 +55,7 @@ impl SCStreamDelegateTrait for StreamDelegate {
     }
 
     fn did_stop_with_error(&self, error: SCError) {
+        self.ended.store(true, Ordering::Release);
         if !self.retired.load(Ordering::Acquire) {
             self.sink.on_event(CaptureEvent::Suspended(
                 screen_capture_error_reason(&error).into(),
@@ -229,11 +232,13 @@ fn start_inner(
     let frame_interval = screencapturekit::cm::CMTime::new(1, i32::from(config.max_fps));
     let configuration = stream_configuration(initial_geometry, frame_interval);
     let retired = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
     let expected_geometry = Arc::new(Mutex::new(initial_geometry));
     let last_timestamp_us = Arc::new(AtomicU64::new(0));
     let delegate = StreamDelegate {
         sink: sink.clone(),
         retired: retired.clone(),
+        ended: ended.clone(),
     };
     let mut stream = SCStream::new_with_delegate(filter, &configuration, delegate);
     let frame_sink = sink.clone();
@@ -336,6 +341,7 @@ fn start_inner(
         stream.clone(),
         sink,
         retired.clone(),
+        ended,
         expected_geometry,
         native_geometry,
         located.title,
@@ -351,6 +357,57 @@ fn start_inner(
     }))
 }
 
+/// What the monitor last told viewers about the window.
+struct Visibility {
+    on_screen: bool,
+    /// Why the last poll failed, until one succeeds.
+    failure: Option<&'static str>,
+}
+
+impl Visibility {
+    /// The event a poll calls for: a failure is reported once, and its end as
+    /// well, or a window that never left the screen would stay suspended.
+    fn poll(&mut self, polled: Result<bool, &'static str>) -> Option<CaptureEvent> {
+        match polled {
+            Err(reason) => (self.failure.replace(reason) != Some(reason))
+                .then(|| CaptureEvent::Suspended(reason.into())),
+            Ok(on_screen) => {
+                let recovered = self.failure.take().is_some();
+                let changed = std::mem::replace(&mut self.on_screen, on_screen) != on_screen;
+                (recovered || changed).then(|| {
+                    if on_screen {
+                        CaptureEvent::Resumed
+                    } else {
+                        CaptureEvent::Suspended("window became inactive".into())
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// Reconfigures the stream with `update` for frames of `next`'s size. The
+/// frame handler accepts the new size before the stream can deliver it: a
+/// static window sends a single frame after a resize.
+fn apply_geometry<E>(
+    expected: &Mutex<CaptureGeometry>,
+    next: CaptureGeometry,
+    update: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let set = |geometry| {
+        std::mem::replace(
+            &mut *expected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            geometry,
+        )
+    };
+    let previous = set(next);
+    update().inspect_err(|_| {
+        set(previous);
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_monitor(
     source: CaptureSource,
@@ -360,6 +417,7 @@ fn spawn_monitor(
     stream: Arc<SCStream>,
     sink: Arc<dyn CaptureSink>,
     retired: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
     expected_geometry: Arc<Mutex<CaptureGeometry>>,
     native_geometry: Arc<dyn Fn(u32, u32) + Send + Sync>,
     initial_title: String,
@@ -370,7 +428,20 @@ fn spawn_monitor(
         .spawn(move || {
             let mut missing_polls = 0u8;
             let mut last_title = initial_title;
-            let mut last_on_screen = initial_on_screen;
+            let mut visibility = Visibility {
+                on_screen: initial_on_screen,
+                failure: None,
+            };
+            let mut report = |polled| {
+                let event = visibility.poll(polled);
+                // An ended stream does not come back with its window.
+                let ended = ended.load(Ordering::Acquire);
+                if let Some(event) =
+                    event.filter(|event| !(ended && matches!(event, CaptureEvent::Resumed)))
+                {
+                    sink.on_event(event);
+                }
+            };
             while !retired.load(Ordering::Acquire) {
                 std::thread::sleep(WINDOW_POLL_INTERVAL);
                 if retired.load(Ordering::Acquire) {
@@ -379,9 +450,7 @@ fn spawn_monitor(
                 let content = match SCShareableContent::get() {
                     Ok(content) => content,
                     Err(error) => {
-                        sink.on_event(CaptureEvent::Suspended(
-                            screen_capture_error_reason(&error).into(),
-                        ));
+                        report(Err(screen_capture_error_reason(&error)));
                         continue;
                     }
                 };
@@ -397,14 +466,6 @@ fn spawn_monitor(
                 };
                 missing_polls = 0;
                 let on_screen = located.on_screen;
-                if on_screen != last_on_screen {
-                    sink.on_event(if on_screen {
-                        CaptureEvent::Resumed
-                    } else {
-                        CaptureEvent::Suspended("window became inactive".into())
-                    });
-                    last_on_screen = on_screen;
-                }
                 if located.title != last_title {
                     sink.on_event(CaptureEvent::TitleChanged(located.title.clone()));
                     last_title = located.title;
@@ -420,27 +481,27 @@ fn spawn_monitor(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if next == current {
+                    report(Ok(on_screen));
                     continue;
                 }
                 if retired.load(Ordering::Acquire) {
                     break;
                 }
-                match stream.update_configuration(&stream_configuration(next, frame_interval)) {
-                    Ok(()) => {
-                        *expected_geometry
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
-                        native_geometry(next.native_width_px, next.native_height_px);
-                        sink.on_event(CaptureEvent::GeometryChanged(SurfaceGeometry {
-                            width_px: next.width_px,
-                            height_px: next.height_px,
-                            scale_factor: next.scale_factor,
-                        }));
-                    }
-                    Err(error) => sink.on_event(CaptureEvent::Suspended(
-                        screen_capture_error_reason(&error).into(),
-                    )),
+                let updated = apply_geometry(&expected_geometry, next, || {
+                    stream.update_configuration(&stream_configuration(next, frame_interval))
+                });
+                if updated.is_ok() {
+                    native_geometry(next.native_width_px, next.native_height_px);
+                    sink.on_event(CaptureEvent::GeometryChanged(SurfaceGeometry {
+                        width_px: next.width_px,
+                        height_px: next.height_px,
+                        scale_factor: next.scale_factor,
+                    }));
                 }
+                report(match updated {
+                    Ok(()) => Ok(on_screen),
+                    Err(error) => Err(screen_capture_error_reason(&error)),
+                });
             }
         })
         .map_err(|error| {
@@ -619,6 +680,48 @@ mod tests {
         assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(true));
         assert!(retirement.retired.load(Ordering::Acquire));
         assert!(!retirement.retire(), "a lease stops once");
+    }
+
+    /// The one frame a static window sends after a resize may come before the
+    /// reconfiguration returns; a refused one keeps the old size.
+    #[test]
+    fn a_resized_frame_is_accepted_while_the_stream_reconfigures() {
+        let old = capture_geometry(100.0, 100.0, 1.0, 0, false);
+        let new = capture_geometry(200.0, 100.0, 1.0, 0, false);
+        let expected = Mutex::new(old);
+        apply_geometry(&expected, new, || {
+            assert_eq!(*expected.lock().unwrap(), new);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        assert_eq!(*expected.lock().unwrap(), new);
+        apply_geometry(&expected, old, || Err(())).unwrap_err();
+        assert_eq!(*expected.lock().unwrap(), new);
+    }
+
+    #[test]
+    fn a_failed_poll_is_reported_once_and_its_end_too() {
+        let mut visibility = Visibility {
+            on_screen: true,
+            failure: None,
+        };
+        let mut poll = |polled| match visibility.poll(polled) {
+            Some(CaptureEvent::Suspended(reason)) => reason,
+            Some(CaptureEvent::Resumed) => "resumed".into(),
+            Some(other) => panic!("{other:?}"),
+            None => String::new(),
+        };
+        assert_eq!(poll(Ok(true)), "");
+        assert_eq!(poll(Err("capture_failed")), "capture_failed");
+        assert_eq!(poll(Err("capture_failed")), "");
+        assert_eq!(poll(Err("consent_revoked")), "consent_revoked");
+        assert_eq!(poll(Ok(true)), "resumed");
+        assert_eq!(poll(Ok(true)), "");
+        assert_eq!(poll(Ok(false)), "window became inactive");
+        // A window that is still off screen after a failure is not resumed.
+        assert_eq!(poll(Err("capture_failed")), "capture_failed");
+        assert_eq!(poll(Ok(false)), "window became inactive");
+        assert_eq!(poll(Ok(true)), "resumed");
     }
 
     #[test]

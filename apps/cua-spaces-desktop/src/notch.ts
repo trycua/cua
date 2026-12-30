@@ -47,6 +47,8 @@ export interface Notch {
   setKeyvault(label: string | null | undefined, signedIn?: string[]): void;
   /** The Spaces and desktops pinned to the notch, in pin order (`AppSettings.notchPinned`). */
   setPinned(ids: readonly string[]): void;
+  /** The Space's image is gone: its tile stops showing it, and a restarted helper does not get it back. */
+  dropThumbnail(id: string): void;
   /** The hotspot, or a transfer (bytes; both unknown while one starts). */
   setActivity(hotspot: boolean, transfer?: { sent?: number | bigint; total?: number | bigint } | null): void;
   /** The "Spaces tab in the notch" setting (`!settings.menuBar`). */
@@ -170,6 +172,9 @@ export function startNotch(host: NotchHost, options: StartNotchOptions): Notch {
     setSpaces: (spaces) => model.setSpaces(spaces),
     setKeyvault: (label, signedIn) => model.setKeyvault(label, signedIn),
     setPinned: (ids) => model.setPinned(ids),
+    dropThumbnail: (id) => {
+      if (thumbnails.delete(id)) send({ type: "thumbnail", id });
+    },
     setActivity: (hotspot, transfer) => model.setActivity(hotspot, transfer),
     setShown: (shown) => model.setShown(shown),
     recheckPermission: () => model.recheckPermission(),

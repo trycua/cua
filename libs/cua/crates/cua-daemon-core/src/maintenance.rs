@@ -76,6 +76,11 @@ pub async fn reap_leases(
         let error = if dry_run {
             None
         } else {
+            // Deleting the ones before it took time, in which its lease may
+            // have been dropped or taken by another process.
+            if state.load_lease(&l.name).as_ref() != Some(&l) {
+                continue;
+            }
             let e = delete(local, &l.name).await;
             if e.is_none() {
                 let _ = state.remove_lease(&l.name);
@@ -202,6 +207,8 @@ mod tests {
     struct Fake {
         deleted: Mutex<Vec<String>>,
         fail: Vec<String>,
+        /// Runs once, while the first delete does.
+        during_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     #[async_trait]
@@ -227,6 +234,10 @@ mod tests {
         async fn delete(&self, name: &str) -> RuntimeResult<()> {
             if self.fail.iter().any(|f| f == name) {
                 return Err(RuntimeError::Other("engine busy".into()));
+            }
+            let during = self.during_delete.lock().unwrap().take();
+            if let Some(during) = during {
+                during();
             }
             self.deleted.lock().unwrap().push(name.into());
             Ok(())
@@ -286,6 +297,27 @@ mod tests {
         let r = reap_leases(&fake, &state, Duration::from_secs(600), later, true, &alive).await;
         assert_eq!(r.len(), 2);
         assert!(fake.deleted.lock().unwrap().is_empty());
+    }
+
+    /// Deleting one instance takes a while: a name that a live process leases
+    /// by the time its turn comes is that process's.
+    #[tokio::test]
+    async fn a_name_leased_again_during_the_pass_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let state = StateStore::new(d.path());
+        let now = UNIX_EPOCH + Duration::from_secs(NOW);
+        lease(&state, "cua-eph-a", 111, NOW - 3600);
+        lease(&state, "cua-eph-b", 111, NOW - 3600);
+        let again = state.clone();
+        let fake = Fake {
+            during_delete: Mutex::new(Some(Box::new(move || lease(&again, "cua-eph-b", 222, NOW)))),
+            ..Default::default()
+        };
+        let alive = |pid: u32| pid == 222;
+        let r = reap_leases(&fake, &state, Duration::from_secs(600), now, false, &alive).await;
+        assert_eq!(*fake.deleted.lock().unwrap(), ["cua-eph-a"]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(state.load_lease("cua-eph-b").map(|l| l.pid), Some(222));
     }
 
     #[tokio::test]

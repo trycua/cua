@@ -35,7 +35,19 @@ public struct StreamGeometry: Equatable {
     }
 
     public var isUsable: Bool {
-        surfaceSize.width > 0 && surfaceSize.height > 0 && viewSize.width > 0 && viewSize.height > 0
+        Self.surface(surfaceSize) != nil && viewSize.width > 0 && viewSize.height > 0
+            && viewSize.width.isFinite && viewSize.height.isFinite
+    }
+
+    /// The longest side a surface can have, in pixels: past any display or
+    /// encoder.
+    static let maxSide: CGFloat = 65_536
+
+    /// `size` when it can be a surface, else nil. Sizes come from the Space,
+    /// and one like 1e-310 makes a scale that is infinite, which Core Animation
+    /// answers with an exception (`CALayerInvalidGeometry`).
+    static func surface(_ size: CGSize) -> CGSize? {
+        (1 ... maxSide).contains(size.width) && (1 ... maxSide).contains(size.height) ? size : nil
     }
 
     /// Uniform scale applied to the surface to fit the view, preserving aspect.

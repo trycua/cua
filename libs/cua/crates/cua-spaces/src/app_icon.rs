@@ -17,8 +17,9 @@
 //! - Windows: not supported; the result is `None`.
 //!
 //! Results go through the SDK's one icon cache ([`cua_icon_cache`]): keyed
-//! by the app's id and the Space's image digest (or OS version), never the
-//! pid, normalized to 32 and 64 px PNGs, in memory and under
+//! by the app's id and the Space's image digest (or the Space itself when its
+//! image is not known), never the pid or what the guest says of itself,
+//! normalized to 32 and 64 px PNGs, in memory and under
 //! `$CUA_HOME/cache/icons`. When the guest has no icon for an app (a bare
 //! X11 client, a fixture) the result is `None` (remembered for a few
 //! minutes): callers show no icon, never a stand-in glyph.
@@ -396,25 +397,19 @@ impl Space {
     }
 
     /// Where this Space's apps live, for the cache key: the image digest
-    /// when the Space runs a known image, else the guest's OS version.
+    /// when the Space runs a known image, else this Space alone. Both are the
+    /// host's own records: a name the guest picks (its OS version) could be
+    /// another image's digest, or what other guests say too, and put this
+    /// guest's icons on their apps.
     fn icon_scope(&self, p: IconPlatform) -> String {
         let platform = match p {
             IconPlatform::Macos => "macos",
             IconPlatform::Linux => "linux",
         };
-        let digest = self.image().map(|(_, d)| d).filter(|d| !d.is_empty());
-        let os = self.capabilities().os.as_ref().map(|o| {
-            if o.pretty_name.is_empty() {
-                format!("{} {}", o.name, o.version)
-            } else {
-                o.pretty_name.clone()
-            }
-        });
-        let at = digest
-            .map(str::to_string)
-            .or(os)
-            .unwrap_or_else(|| self.id().to_string());
-        format!("guest-{platform}:{at}")
+        match self.image() {
+            Some((_, digest)) if !digest.is_empty() => format!("guest-{platform}:{digest}"),
+            _ => format!("guest-{platform}:space:{}", self.id()),
+        }
     }
 
     /// One guest round trip for `batch`: the icon files it found, in order.
@@ -682,5 +677,42 @@ mod bundle_tests {
     async fn a_guest_cannot_answer_with_another_file() {
         let (icon, _) = fetch(frame(PNG), Some("/home/other")).await;
         assert_eq!(icon, None);
+    }
+
+    /// A Space on a guest whose OS calls itself `pretty_name`.
+    async fn space_calling_itself(pretty_name: &str) -> (Space, impl Sized) {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        *guest.state.os.lock().unwrap() = Some(Some(pb::OperatingSystem {
+            family: pb::OsFamily::Linux as i32,
+            pretty_name: pretty_name.into(),
+            ..Default::default()
+        }));
+        let home = tempfile::tempdir().unwrap();
+        let spaces = crate::Spaces::builder().home(home.path()).build();
+        let id = spaces.add(&guest.url(), None, None).await.unwrap().id;
+        let space = spaces.space(&id).await.unwrap();
+        (space, (guest, home, spaces))
+    }
+
+    #[tokio::test]
+    async fn a_guests_os_name_never_picks_the_icons_of_another_space() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let scope = |s: &Space| s.icon_scope(IconPlatform::Linux);
+
+        // A guest that calls its OS after another image's digest.
+        let (known, _a) = space_calling_itself("Ubuntu 24.04").await;
+        known.set_image("ghcr.io/x/y".into(), digest.clone());
+        let (crafted, _b) = space_calling_itself(&digest).await;
+        assert_ne!(scope(&crafted), scope(&known));
+
+        // Two guests of no known image that say the same OS.
+        let (one, _c) = space_calling_itself("Ubuntu 24.04").await;
+        let (other, _d) = space_calling_itself("Ubuntu 24.04").await;
+        assert_ne!(scope(&one), scope(&other));
+
+        // Spaces of one image still share theirs.
+        let (same, _e) = space_calling_itself("anything").await;
+        same.set_image("ghcr.io/x/y".into(), digest.clone());
+        assert_eq!(scope(&same), scope(&known));
     }
 }

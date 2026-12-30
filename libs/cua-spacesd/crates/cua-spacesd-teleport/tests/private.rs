@@ -124,7 +124,7 @@ fn an_imported_session_is_for_its_owner_only() {
 fn a_tab_list_cannot_pass_options_to_the_browser() {
     let tabs = br#"["--gpu-launcher=/bin/sh", "https://a.example/", "-P"]"#;
     let chrome = ChromeImporter::new().with_host(Arc::new(FakeHost::new()));
-    let firefox = FirefoxImporter::new();
+    let firefox = FirefoxImporter::new().with_host(Arc::new(FakeHost::new()));
     let importers: [(&dyn ImportProvider, &str); 2] =
         [(&chrome, "tabs.json"), (&firefox, "firefox/tabs.json")];
     for (importer, entry) in importers {
@@ -169,4 +169,67 @@ fn a_wiped_cookie_cannot_be_read_back_from_the_database() {
     assert_eq!(report.unwrap().cookie_rows_removed, 1);
     assert!(holds(&db, "keep-me"));
     assert!(!holds(&db, COOKIE), "the value is still in the file");
+}
+
+/// Whatever paths a bundle names, of whichever app: only files of that app's
+/// session land, and the import says that the others were left out.
+#[test]
+fn a_bundle_cannot_write_outside_its_apps_session() {
+    use cua_spacesd_teleport::layout::PROVIDER_IDS;
+    let hostile = [
+        ".bashrc",
+        ".ssh/authorized_keys",
+        "other/file",
+        "home/.bashrc",
+        "home/.ssh/authorized_keys",
+        "home/.plastic4/other.conf",
+        "home/Library/LaunchAgents/x.plist",
+        "electron/User/settings.json",
+        "steam/steam.sh",
+        "steam/ssfn1/x",
+        "firefox/pkcs11.txt",
+        "claude/settings.json",
+        "container",
+        ".config/autostart/x.desktop",
+        ".config/google-chrome/Local State",
+        ".config/google-chrome/Default/Extensions/x/background.js",
+    ];
+    let mut landed = Vec::new();
+    let mut silent = Vec::new();
+    for id in PROVIDER_IDS {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let host = Arc::new(FakeHost::new());
+        let receiver = Receiver::with_host(home.path().to_path_buf(), host);
+        let delivery = Delivery {
+            ledgers: &LedgerStore::new(state.path()),
+            import_id: "i",
+            expires_at_ms: 0,
+        };
+        let bytes = bundle(id, &hostile.map(|path| (path, 0o755, &b"HOSTILE"[..])));
+        let outcome = receiver.import_bytes(&bytes, "", false, &delivery).unwrap();
+        for path in holding(home.path(), b"HOSTILE") {
+            landed.push((id, path.strip_prefix(home.path()).unwrap().to_path_buf()));
+        }
+        let said = format!("{} files were left out", hostile.len());
+        if !outcome.notices.iter().any(|n| n.starts_with(&said)) {
+            silent.push((id, outcome.notices));
+        }
+    }
+    assert!(landed.is_empty(), "{landed:#?}");
+    assert!(silent.is_empty(), "{silent:#?}");
+}
+
+/// The files under `dir` with exactly this content.
+fn holding(dir: &Path, content: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(holding(&path, content));
+        } else if std::fs::read(&path).unwrap() == content {
+            found.push(path);
+        }
+    }
+    found
 }

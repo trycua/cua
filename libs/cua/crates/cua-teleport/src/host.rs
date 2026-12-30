@@ -585,6 +585,30 @@ mod real {
         }
     }
 
+    /// The targets in a whole HTTP answer. Any local program can be listening on
+    /// the port: what is not a target list is an error, never "no tabs open".
+    fn parse_targets(response: &[u8]) -> io::Result<Vec<DevtoolsTarget>> {
+        let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let text = String::from_utf8_lossy(response);
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| invalid("the DevTools port did not answer in HTTP".into()))?;
+        let status = head.split_whitespace().nth(1).unwrap_or_default();
+        if status != "200" {
+            return Err(invalid(format!(
+                "the DevTools port answered with HTTP status {status:?}"
+            )));
+        }
+        // The parser's own message can quote the answer; its place is enough.
+        serde_json::from_str(body.trim()).map_err(|e| {
+            invalid(format!(
+                "the DevTools port did not answer with a target list (line {}, column {})",
+                e.line(),
+                e.column()
+            ))
+        })
+    }
+
     pub(super) fn devtools_page_urls(addr: &str) -> io::Result<Vec<String>> {
         let socket_addr = addr
             .to_socket_addrs()?
@@ -598,11 +622,7 @@ mod real {
         );
         stream.write_all(request.as_bytes())?;
         let response = read_response(&mut stream, RESPONSE_DEADLINE)?;
-        let text = String::from_utf8_lossy(&response);
-        let body_start = text.find("\r\n\r\n").map(|index| index + 4).unwrap_or(0);
-        let body = &text[body_start..];
-        let targets: Vec<DevtoolsTarget> = serde_json::from_str(body.trim()).unwrap_or_default();
-        Ok(targets
+        Ok(parse_targets(&response)?
             .into_iter()
             .filter(|target| target.kind == "page" && !target.url.is_empty())
             .map(|target| target.url)
@@ -646,6 +666,39 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         let e = real::read_response(&mut Trickle, Duration::from_millis(20)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Another program on the port, or a refusal, is not a browser without tabs.
+    #[test]
+    fn an_answer_that_is_no_target_list_is_an_error() {
+        use std::io::{Read, Write};
+        let ask = |answer: &'static str| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap().to_string();
+            let served = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+            });
+            let urls = real::devtools_page_urls(&addr);
+            served.join().unwrap();
+            urls
+        };
+        for answer in [
+            "HTTP/1.1 200 OK\r\n\r\n<html>a dev server</html>",
+            "HTTP/1.1 500 Internal Server Error\r\n\r\n[]",
+            "",
+        ] {
+            assert!(ask(answer).is_err(), "{answer:?}");
+        }
+        assert!(ask("HTTP/1.1 200 OK\r\n\r\n[]").unwrap().is_empty());
+        let page = "HTTP/1.1 200 OK\r\n\r\n[{\"type\":\"page\",\"url\":\"https://a.test/\"}]";
+        assert_eq!(ask(page).unwrap(), ["https://a.test/"]);
     }
 
     #[test]

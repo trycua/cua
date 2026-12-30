@@ -256,13 +256,13 @@ impl RecoveryKey {
         Self(Zeroizing::new(out))
     }
 
-    /// Parses user input (case-insensitive, dashes and spaces ignored,
+    /// Parses user input (case-insensitive, dashes and white space ignored,
     /// O/I/L read as 0/1/1). Rejects typos via the checksum.
     pub fn parse(input: &str) -> Result<Self> {
         let mut acc: u64 = 0;
         let mut bits = 0;
         let mut bytes = Zeroizing::new(Vec::with_capacity(25));
-        for c in input.chars().filter(|c| !matches!(c, '-' | ' ')) {
+        for c in input.chars().filter(|c| *c != '-' && !c.is_whitespace()) {
             let c = match c.to_ascii_uppercase() {
                 'O' => '0',
                 'I' | 'L' => '1',
@@ -752,6 +752,9 @@ mod tests {
         assert_eq!(s.matches('-').count(), 7);
         let back = RecoveryKey::parse(&s.to_lowercase().replace('-', " ")).unwrap();
         assert_eq!(back.reveal(), s);
+        // Pasted from a file, or wrapped onto two lines.
+        let pasted = format!("{}\r\n{}\t\n", &s[..24], &s[24..]);
+        assert_eq!(RecoveryKey::parse(&pasted).unwrap().reveal(), s);
         let mut typo: Vec<char> = s.chars().collect();
         typo[3] = if typo[3] == 'A' { 'B' } else { 'A' };
         assert!(RecoveryKey::parse(&typo.into_iter().collect::<String>()).is_err());

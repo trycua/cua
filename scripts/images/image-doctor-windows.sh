@@ -41,9 +41,19 @@ done
 [ -w /dev/kvm ] || { echo "the Windows lane needs a writable /dev/kvm" >&2; exit 2; }
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
+# An earlier run's report must never stand in for this run's.
+rm -f "$OUT/report.json" "$OUT/report.xml" "$OUT/report.txt" "$OUT/lane.json"
 WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/cua-e2e-windoctor.XXXXXX")"
 QEMU_PID=""
-cleanup() { [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"; }
+# `|| true`: under set -e a QEMU that already exited would end the trap here,
+# leave the extracted disk behind and replace the lane's exit code.
+cleanup() {
+    if [ -n "$QEMU_PID" ]; then
+        kill "$QEMU_PID" 2>/dev/null || true
+        wait "$QEMU_PID" 2>/dev/null || true
+    fi
+    rm -rf "$WORK"
+}
 trap cleanup EXIT
 lane_json() { printf '{"lane": "windows", "arch": "amd64", "variant": "containerdisk", "claim_secrets": false, "mode": "%s", "exit": %s}\n' "$1" "$2" >"$OUT/lane.json"; }
 

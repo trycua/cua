@@ -83,12 +83,24 @@ impl PushProvider for LogProvider {
             "platform": reg.platform,
             "payload": payload.apns_json(),
         });
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| ProviderError::Transient(e.to_string()))?;
-        writeln!(f, "{line}").map_err(|e| ProviderError::Transient(e.to_string()))
+        // An alert names the person's agents and Spaces: only they read it,
+        // whatever the umask is and whatever mode the file had.
+        let mut open = std::fs::OpenOptions::new();
+        open.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let write = || {
+            let mut f = open.open(&self.path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if f.metadata()?.permissions().mode() & 0o077 != 0 {
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            writeln!(f, "{line}")
+        };
+        write().map_err(|e: std::io::Error| ProviderError::Transient(e.to_string()))
     }
 }
 
@@ -142,5 +154,52 @@ impl PushProvider for MockProvider {
             .expect("mock")
             .push((reg.clone(), payload.clone()));
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::event::{EventKind, PushEvent};
+    use crate::registry::{Platform, Registry};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[tokio::test]
+    async fn the_alert_log_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::in_memory()
+            .register(
+                "a",
+                "dev_00000001",
+                Platform::Ios,
+                &"ab".repeat(32),
+                "",
+                false,
+                "",
+                None,
+                "",
+                true,
+            )
+            .unwrap();
+        let payload = PushEvent {
+            id: "n1".into(),
+            kind: EventKind::TaskFinished,
+            space: None,
+            entry: None,
+            agent: Some("Claude Code".into()),
+            scope_choices: vec![],
+            at_ms: 1,
+        }
+        .payload();
+        let (new, old) = (dir.path().join("new"), dir.path().join("old"));
+        std::fs::write(&old, "{}\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for path in [new, old] {
+            LogProvider::new(&path).send(&reg, &payload).await.unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("Claude Code finished"), "{text}");
+        }
     }
 }

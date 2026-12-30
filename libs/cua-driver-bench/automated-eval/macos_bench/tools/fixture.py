@@ -29,6 +29,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import bench_v2 as v2
 import desktop_runtime as desktop
 
 PROBES = ROOT / "probes"
@@ -58,6 +59,14 @@ def paths(d: Path) -> dict[str, Path]:
 
 def sweep(pattern: str) -> None:
     subprocess.run(["pkill", "-9", "-f", pattern], capture_output=True)
+
+
+def is_lab(pid: int, state: Path) -> bool:
+    """True when ``pid`` is still the BenchLab that writes ``state``, not a process that got its number since."""
+    done = subprocess.run(
+        ["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True
+    )
+    return pid > 1 and f"--state {state} " in done.stdout
 
 
 def setup(task: str, seed: int, d: Path, build: Path = DEFAULT_BUILD) -> dict[str, Any]:
@@ -105,22 +114,12 @@ def setup(task: str, seed: int, d: Path, build: Path = DEFAULT_BUILD) -> dict[st
 def check(task: str, seed: int, d: Path, sentinel: str | None = None) -> dict[str, Any]:
     t0 = time.monotonic()
     p = paths(d)
-    cmd = [
-        sys.executable,
-        str(PROBES / task / "evaluate.py"),
-        "--seed",
-        str(seed),
-        "--state",
-        str(p["state"]),
-        "--events",
-        str(p["events"]),
-        "--result",
-        str(p["result"]),
-    ]
+    cmd = v2.probe_command(PROBES / task, seed, p["state"], p["events"], p["result"])
     if sentinel:
         cmd += ["--sentinel", sentinel]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    res = json.loads(p["result"].read_text("utf-8"))
+    res = v2.run_evaluator(cmd, p["result"], timeout=60, logs=d)
+    if res.get("harness_error"):
+        raise RuntimeError(f"{task}: {res['error']}; see {d / 'evaluator.stderr'}")
     res["check_seconds"] = round(time.monotonic() - t0, 3)
     return res
 
@@ -130,7 +129,9 @@ def reset(task: str, d: Path) -> dict[str, Any]:
     p = paths(d)
     if p["pid"].exists():
         try:
-            os.kill(int(p["pid"].read_text()), signal.SIGKILL)
+            pid = int(p["pid"].read_text())
+            if is_lab(pid, p["state"]):
+                os.kill(pid, signal.SIGKILL)
         except (OSError, ValueError):
             pass
     if desktop.detect_platform() == "linux":

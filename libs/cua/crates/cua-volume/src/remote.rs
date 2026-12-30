@@ -20,6 +20,11 @@
 //! A request's json is a [`Request`]; a reply's is a [`Reply`] with the
 //! same `id`. `data` carries the bytes of a `write` request and of a `read`
 //! reply. Requests are answered concurrently and may complete out of order.
+//!
+//! A `readdir` is answered in pages, for a folder of any size: `len` is the
+//! most bytes of entries the caller takes, `name` the last entry it has, and
+//! `more` in the reply says that others follow. A host that does not page
+//! ignores both and answers with the whole folder.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,6 +43,8 @@ use crate::{Error, Result};
 /// Largest frame accepted (a read or write carries at most 1 MiB of data
 /// from the kernel; the rest is headroom).
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+/// Most bytes of entries (as json) in one page of a `readdir`.
+const READDIR_PAGE: u64 = 4 * 1024 * 1024;
 /// Requests a server works on at once per connection.
 const CONCURRENCY: usize = 64;
 
@@ -84,8 +91,32 @@ pub struct Reply {
     pub attr: Option<Attr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<(String, Attr)>>,
+    /// Entries follow the ones in `entries`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
     #[serde(default)]
     pub eof: bool,
+}
+
+/// The entries after the name `after` that fit in `max` bytes (at least one),
+/// and whether there are more.
+fn page(
+    mut entries: Vec<(String, Attr)>,
+    after: &str,
+    max: u64,
+) -> Result<(Vec<(String, Attr)>, bool)> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let seen = entries.partition_point(|(name, _)| !after.is_empty() && name.as_str() <= after);
+    entries.drain(..seen);
+    let mut size = 0;
+    for i in 0..entries.len() {
+        size += serde_json::to_vec(&entries[i])?.len() as u64 + 1;
+        if i > 0 && size > max {
+            entries.truncate(i);
+            return Ok((entries, true));
+        }
+    }
+    Ok((entries, false))
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(
@@ -144,7 +175,14 @@ async fn answer(fs: &dyn FsOps, q: &Request, data: Vec<u8>) -> (Reply, Vec<u8>) 
         match q.op.as_str() {
             "getattr" => r.attr = Some(fs.getattr(q.ino).await?),
             "lookup" => r.attr = Some(fs.lookup(q.parent, &q.name).await?),
-            "readdir" => r.entries = Some(fs.readdir(q.ino).await?),
+            "readdir" => {
+                let mut entries = fs.readdir(q.ino).await?;
+                // 0: a guest that does not page.
+                if q.len > 0 {
+                    (entries, r.more) = page(entries, &q.name, q.len.min(READDIR_PAGE))?;
+                }
+                r.entries = Some(entries);
+            }
             "read" => {
                 let (bytes, eof) = fs.read(q.ino, q.offset, q.len.min(4 << 20)).await?;
                 r.eof = eof;
@@ -239,8 +277,22 @@ where
         let (fs, tx) = (fs.clone(), tx.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            let (id, op) = (q.id, q.op.clone());
             let (reply, bytes) = answer_in_time(fs, q, data).await;
-            if let Ok(json) = serde_json::to_vec(&reply) {
+            if let Ok(mut json) = serde_json::to_vec(&reply) {
+                // The other end closes the stream on a larger frame, and the
+                // whole mount with it: only this request fails.
+                if 4 + json.len() + bytes.len() > MAX_FRAME {
+                    let refused = Reply {
+                        id,
+                        errno: libc_errno::EIO,
+                        message: format!("{op}: the answer is too large"),
+                        ..Default::default()
+                    };
+                    json = serde_json::to_vec(&refused).unwrap_or_default();
+                    let _ = tx.send((json, vec![])).await;
+                    return;
+                }
                 let _ = tx.send((json, bytes)).await;
             }
         });
@@ -375,18 +427,30 @@ impl FsOps for RemoteFs {
         .await
     }
     async fn readdir(&self, ino: u64) -> Result<Vec<(String, Attr)>> {
-        Ok(self
-            .call(
-                Request {
-                    ino,
-                    ..req("readdir")
-                },
-                &[],
-            )
-            .await?
-            .0
-            .entries
-            .unwrap_or_default())
+        let mut all: Vec<(String, Attr)> = vec![];
+        loop {
+            let after = all.last().map(|(name, _)| name.clone()).unwrap_or_default();
+            let (reply, _) = self
+                .call(
+                    Request {
+                        ino,
+                        len: READDIR_PAGE,
+                        name: after.clone(),
+                        ..req("readdir")
+                    },
+                    &[],
+                )
+                .await?;
+            let entries = reply.entries.unwrap_or_default();
+            let onward = entries.last().is_some_and(|(name, _)| *name > after);
+            all.extend(entries);
+            if !reply.more {
+                return Ok(all);
+            }
+            if !onward {
+                return Err(Error::Backend("the folder's listing does not go on".into()));
+            }
+        }
     }
     async fn read(&self, ino: u64, offset: u64, len: u64) -> Result<(Vec<u8>, bool)> {
         let (r, bytes) = self
@@ -581,17 +645,14 @@ impl WriteBack {
         sent
     }
 
-    async fn drain_all(&self) -> Result<()> {
+    /// Sends everything held, before an operation on names. A write that fails
+    /// is its own file's to report ([`WriteBack::take_failed`]), not this
+    /// operation's, which may be another program's on another file.
+    async fn drain_all(&self) {
         let all: Vec<u64> = self.held.lock().unwrap().keys().copied().collect();
-        let mut first = Ok(());
         for ino in all {
-            if let Err(e) = self.drain(ino).await
-                && first.is_ok()
-            {
-                first = Err(e);
-            }
+            let _ = self.drain(ino).await;
         }
-        first
     }
 
     /// A write to `ino` that failed after it was acknowledged, once.
@@ -610,11 +671,11 @@ impl FsOps for WriteBack {
         self.inner.getattr(ino).await
     }
     async fn lookup(&self, parent: u64, name: &str) -> Result<Attr> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.lookup(parent, name).await
     }
     async fn readdir(&self, ino: u64) -> Result<Vec<(String, Attr)>> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.readdir(ino).await
     }
     async fn read(&self, ino: u64, offset: u64, len: u64) -> Result<(Vec<u8>, bool)> {
@@ -654,7 +715,7 @@ impl FsOps for WriteBack {
         Ok(acknowledged)
     }
     async fn create(&self, parent: u64, name: &str) -> Result<Attr> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.create(parent, name).await
     }
     async fn truncate(&self, ino: u64, size: u64) -> Result<Attr> {
@@ -662,15 +723,15 @@ impl FsOps for WriteBack {
         self.inner.truncate(ino, size).await
     }
     async fn mkdir(&self, parent: u64, name: &str) -> Result<Attr> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.mkdir(parent, name).await
     }
     async fn unlink(&self, parent: u64, name: &str) -> Result<()> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.unlink(parent, name).await
     }
     async fn rmdir(&self, parent: u64, name: &str) -> Result<()> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.rmdir(parent, name).await
     }
     async fn rename(
@@ -681,21 +742,26 @@ impl FsOps for WriteBack {
         to: &str,
         mode: RenameMode,
     ) -> Result<()> {
-        self.drain_all().await?;
+        self.drain_all().await;
         self.inner.rename(from_dir, from, to_dir, to, mode).await
     }
     async fn flush_ino(&self, ino: u64) -> Result<()> {
-        self.drain(ino).await?;
+        // What fails is noted, and taken from there: said once.
+        let _ = self.drain(ino).await;
         self.take_failed(ino)?;
         self.inner.flush_ino(ino).await
     }
     async fn flush_all(&self) -> Result<()> {
-        let drained = self.drain_all().await;
+        self.drain_all().await;
+        let failed = std::mem::take(&mut *self.failed.lock().unwrap());
         let flushed = self.inner.flush_all().await;
-        drained.and(flushed)
+        match failed.into_values().next() {
+            Some((code, msg)) => Err(error_from_errno(code, msg)),
+            None => flushed,
+        }
     }
     async fn sync_writes(&self, ino: u64) -> Result<()> {
-        self.drain(ino).await?;
+        let _ = self.drain(ino).await;
         self.take_failed(ino)
     }
 }
@@ -943,6 +1009,93 @@ mod tests {
         assert!(fs.is_closed());
     }
 
+    /// A folder whose listing is larger than a frame.
+    struct Crowded(Vec<(String, Attr)>);
+
+    impl Crowded {
+        fn new() -> Arc<Crowded> {
+            let attr = Attr {
+                ino: 7,
+                is_dir: false,
+                size: 1,
+                mtime_ms: 1,
+                writable: true,
+            };
+            let name = |i: u32| format!("{i:06}-{}", "n".repeat(200));
+            Arc::new(Crowded(
+                (0..50_000).map(|i| (name(i), attr.clone())).collect(),
+            ))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FsOps for Crowded {
+        async fn getattr(&self, _: u64) -> Result<Attr> {
+            Ok(self.0[0].1.clone())
+        }
+        async fn lookup(&self, _: u64, name: &str) -> Result<Attr> {
+            Err(Error::NotFound(name.into()))
+        }
+        async fn readdir(&self, _: u64) -> Result<Vec<(String, Attr)>> {
+            Ok(self.0.clone())
+        }
+        async fn read(&self, _: u64, _: u64, _: u64) -> Result<(Vec<u8>, bool)> {
+            Ok((vec![], true))
+        }
+        async fn write(&self, ino: u64, _: u64, _: &[u8]) -> Result<Attr> {
+            self.getattr(ino).await
+        }
+        async fn create(&self, ino: u64, _: &str) -> Result<Attr> {
+            self.getattr(ino).await
+        }
+        async fn truncate(&self, ino: u64, _: u64) -> Result<Attr> {
+            self.getattr(ino).await
+        }
+        async fn mkdir(&self, ino: u64, _: &str) -> Result<Attr> {
+            self.getattr(ino).await
+        }
+        async fn unlink(&self, _: u64, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn rmdir(&self, _: u64, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn rename(&self, _: u64, _: &str, _: u64, _: &str, _: RenameMode) -> Result<()> {
+            Ok(())
+        }
+        async fn flush_ino(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        async fn flush_all(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Listing a folder of any size works, and never ends the mount.
+    #[tokio::test]
+    async fn a_folder_larger_than_a_frame_is_listed_in_pages() {
+        let big = Crowded::new();
+        assert!(serde_json::to_vec(&big.0).unwrap().len() > MAX_FRAME);
+        let (host, guest) = tokio::io::duplex(1 << 20);
+        tokio::spawn(serve(host, big.clone() as Arc<dyn FsOps>));
+        let fs = RemoteFs::new(guest);
+        let listed = fs.readdir(ROOT).await.expect("the listing");
+        assert!(listed == big.0, "{} entries", listed.len());
+        assert!(!fs.is_closed());
+    }
+
+    /// A guest that does not page gets an error for that folder, and its
+    /// other requests are still answered.
+    #[tokio::test]
+    async fn an_answer_larger_than_a_frame_fails_only_its_request() {
+        let (host, guest) = tokio::io::duplex(1 << 20);
+        tokio::spawn(serve(host, Crowded::new() as Arc<dyn FsOps>));
+        let fs = RemoteFs::new(guest);
+        let e = fs.call(req("readdir"), &[]).await.unwrap_err();
+        assert_eq!(errno(&e), libc_errno::EIO);
+        fs.getattr(ROOT).await.expect("the mount is still there");
+    }
+
     /// Answers the root at once; everything else waits forever (a store
     /// whose sync with the other computer has stalled).
     struct Stalled;
@@ -1086,5 +1239,43 @@ mod tests {
         );
         stat.await.unwrap().unwrap();
         assert!(wb.held.lock().unwrap().is_empty(), "nothing kept for later");
+    }
+
+    /// A write that fails after it was acknowledged is reported once, by its
+    /// own file: what other programs do meanwhile goes on.
+    #[tokio::test]
+    async fn a_failed_write_is_reported_once_and_only_by_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::open_local(dir.path());
+        drive
+            .grant_migrated("space:local-lab", "public/", crate::acl::Mode::Read, "test")
+            .unwrap();
+        let user = drive.session(Context::user());
+        for k in ["public/ro.md", "spaces/local-lab/mine.md"] {
+            user.write(k, b"x".to_vec(), Condition::None).await.unwrap();
+        }
+        let ctx = Context::space("local:lab");
+        let vfs = Vfs::new(&drive, ctx, None, None, &dir.path().join("m")).unwrap();
+        let wb = WriteBack::new(vfs);
+        let public = wb.lookup(ROOT, "public").await.unwrap().ino;
+        let ro = wb.lookup(public, "ro.md").await.unwrap().ino;
+        let spaces = wb.lookup(ROOT, "spaces").await.unwrap().ino;
+        let own = wb.lookup(spaces, "local-lab").await.unwrap().ino;
+
+        wb.write(ro, 0, b"y").await.unwrap();
+        wb.lookup(own, "mine.md").await.unwrap();
+        wb.write(ro, 0, b"y").await.unwrap();
+        wb.create(own, "new.md").await.unwrap();
+        assert!(wb.sync_writes(ro).await.is_err());
+        wb.sync_writes(ro).await.unwrap();
+
+        wb.write(ro, 0, b"y").await.unwrap();
+        assert!(wb.sync_writes(ro).await.is_err());
+        wb.sync_writes(ro).await.unwrap();
+
+        // An unmount says so too.
+        wb.write(ro, 0, b"y").await.unwrap();
+        wb.readdir(own).await.unwrap();
+        assert!(wb.flush_all().await.is_err());
     }
 }

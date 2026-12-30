@@ -307,6 +307,8 @@ struct Inner {
     awake: Option<Awake>,
     loop_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     live: tokio::sync::Mutex<HashMap<String, Live>>,
+    /// Fenced drivers on their way out, by agent.
+    winding: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     seen: tokio::sync::Mutex<HashMap<String, Seen>>,
     notes: std::sync::Mutex<HashMap<String, Note>>,
     progress: std::sync::Mutex<HashMap<String, Arc<AtomicU64>>>,
@@ -354,6 +356,7 @@ impl Supervision {
                 awake,
                 loop_task: Default::default(),
                 live: Default::default(),
+                winding: Default::default(),
                 seen: Default::default(),
                 notes: Default::default(),
                 progress: Default::default(),
@@ -402,6 +405,10 @@ impl Supervision {
             .collect();
         for l in all {
             l.task.abort();
+        }
+        let winding = std::mem::take(&mut *self.inner.winding.lock().expect("winding"));
+        for t in winding.into_values() {
+            t.abort();
         }
     }
 
@@ -529,7 +536,12 @@ impl Inner {
                 }
             };
             if rec.state == "done" {
-                self.drop_live(&rec.agent, true).await;
+                self.fence_here(&rec.agent).await;
+                continue;
+            }
+            // The driver this machine was told to stop must be gone before
+            // the run can start here again.
+            if self.winding_down(&rec.agent) {
                 continue;
             }
             self.look(&rec, &machines, &me, pref.as_deref()).await;
@@ -537,17 +549,11 @@ impl Inner {
         Ok(())
     }
 
-    async fn drop_live(&self, agent: &str, fence: bool) {
-        let live = self.live.lock().await.remove(agent);
-        if let Some(l) = live {
-            if fence {
-                l.fenced.store(true, Ordering::SeqCst);
-            }
-            // Give the driver a moment to stop at a step boundary; abort it if
-            // the grace window expires or if this future is cancelled.
-            let _abort = AbortOnDrop(l.task.abort_handle());
-            let _ = tokio::time::timeout(self.cfg.ttl, l.task).await;
-        }
+    /// Whether `agent`'s fenced driver is still on its way out here.
+    fn winding_down(&self, agent: &str) -> bool {
+        let mut winding = self.winding.lock().expect("winding");
+        winding.retain(|_, t| !t.is_finished());
+        winding.contains_key(agent)
     }
 
     async fn look(
@@ -814,8 +820,28 @@ impl Inner {
         }
     }
 
+    /// Fences the driver of `agent` here and lets it wind down on a task of
+    /// its own: the tick that found it goes on to renew the other leases,
+    /// which would run out behind a slow driver.
     async fn fence_here(&self, agent: &str) {
-        self.drop_live(agent, true).await;
+        let Some(l) = self.live.lock().await.remove(agent) else {
+            return;
+        };
+        l.fenced.store(true, Ordering::SeqCst);
+        // Give the driver a moment to stop at a step boundary; abort it if
+        // the grace window expires or if this wait is cancelled.
+        let abort = AbortOnDrop(l.task.abort_handle());
+        let grace = self.cfg.ttl;
+        let wait = tokio::spawn(async move {
+            let _abort = abort;
+            // The computer stays awake until the driver is done.
+            let Live { task, _awake, .. } = l;
+            let _ = tokio::time::timeout(grace, task).await;
+        });
+        self.winding
+            .lock()
+            .expect("winding")
+            .insert(agent.to_string(), wait);
     }
 
     /// The holder's tick: renew by compare-and-swap, and hand the run to a
@@ -1092,6 +1118,17 @@ mod tests {
         }
     }
 
+    impl Inner {
+        /// Fences the driver of `agent` and waits until it is gone.
+        async fn drop_live(&self, agent: &str) {
+            self.fence_here(agent).await;
+            let wait = self.winding.lock().unwrap().remove(agent);
+            if let Some(wait) = wait {
+                wait.await.unwrap();
+            }
+        }
+    }
+
     fn sample_rec(agent: &str, spec: serde_json::Value) -> RunRecord {
         RunRecord {
             agent: agent.into(),
@@ -1316,7 +1353,7 @@ mod tests {
         let wait_drop = dropped.notified();
         tokio::pin!(wait_drop);
         wait_drop.as_mut().enable();
-        sup.inner.drop_live("ada", true).await;
+        sup.inner.drop_live("ada").await;
         if active.load(Ordering::SeqCst) > 0 {
             tokio::time::timeout(Duration::from_secs(2), wait_drop)
                 .await
@@ -1370,7 +1407,7 @@ mod tests {
             .clone();
         let inner = sup.inner.clone();
         let drop_task = tokio::spawn(async move {
-            inner.drop_live("ada", true).await;
+            inner.drop_live("ada").await;
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !fenced.load(Ordering::SeqCst) {
@@ -1446,7 +1483,7 @@ mod tests {
             .clone();
         let inner = sup.inner.clone();
         let drop_task = tokio::spawn(async move {
-            inner.drop_live("ada", true).await;
+            inner.drop_live("ada").await;
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !fenced.load(Ordering::SeqCst) {
@@ -1723,5 +1760,75 @@ mod tests {
             .unwrap();
         let err = sup.runs().await.unwrap_err();
         assert_eq!(err.tag(), "backend", "{err}");
+    }
+
+    /// One driver that takes its time to stop must not cost the other runs
+    /// here their leases: the tick goes on while it winds down.
+    #[tokio::test]
+    async fn a_slow_driver_winding_down_does_not_stall_the_tick() {
+        let (_dir, node, store) = test_node("studio", "amd64").await;
+        let active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        let mut cfg = SupervisionConfig::fast();
+        cfg.ttl = Duration::from_secs(60);
+        let sup = Supervision::new(
+            node,
+            Arc::new(store.clone()),
+            cfg,
+            Arc::new(HangDriver {
+                active: active.clone(),
+                started: started.clone(),
+                dropped: dropped.clone(),
+            }),
+            None,
+        );
+        let save = async |agent: &str, state: &str| {
+            let mut rec = sample_rec(agent, serde_json::json!({}));
+            rec.state = state.into();
+            let b = serde_json::to_vec(&rec).unwrap();
+            store
+                .put(&run_key(agent), b, Condition::None)
+                .await
+                .unwrap();
+        };
+        let tick = async || {
+            tokio::time::timeout(Duration::from_secs(5), sup.inner.tick())
+                .await
+                .expect("the tick does not wait for a driver")
+                .unwrap();
+        };
+        let wait_start = started.notified();
+        tokio::pin!(wait_start);
+        wait_start.as_mut().enable();
+        save("ada", "running").await;
+        tick().await;
+        tokio::time::timeout(Duration::from_secs(2), wait_start)
+            .await
+            .unwrap();
+
+        // Ada's run ended elsewhere; bob's comes after it in the same tick.
+        save("ada", "done").await;
+        save("bob", "running").await;
+        tick().await;
+        {
+            let live = sup.inner.live.lock().await;
+            assert!(!live.contains_key("ada"));
+            assert!(live.contains_key("bob"));
+        }
+
+        // A run that comes back waits for its old driver to be gone.
+        save("ada", "running").await;
+        tick().await;
+        assert!(!sup.inner.live.lock().await.contains_key("ada"));
+
+        sup.stop().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stopping ends the driver that was winding down too");
     }
 }

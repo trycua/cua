@@ -90,6 +90,9 @@ pub const DEFAULT_MAX_SERVERS: u32 = 5;
 /// 0.0104 plus the IPv4 address 0.001).
 const ESTIMATE: (&str, f64) = ("cx23", 0.0104 + 0.001);
 
+/// How many polls a stop or delete may take to show (a minute).
+const WAIT_POLLS: u32 = 30;
+
 /// Where the Cua credential store keeps the token (and a fake in tests).
 pub trait TokenStore: Send + Sync + 'static {
     /// The saved token, if any.
@@ -154,8 +157,11 @@ pub struct Hetzner {
     http: reqwest::Client,
     api: String,
     store: Arc<dyn TokenStore>,
-    /// A token from a connect or test in flight (not saved yet).
+    /// The token of the connect or test in flight (not saved yet): only its
+    /// checks use it ([`Hetzner::signed_in_with`]).
     staged: Mutex<Option<Secret>>,
+    /// The token every call of this value uses, whatever is saved.
+    given: Option<Secret>,
     hcloud_config: Option<std::path::PathBuf>,
     poll: Duration,
     /// Held while the shared firewall is found or created.
@@ -191,6 +197,7 @@ impl Hetzner {
             api: api.trim_end_matches('/').into(),
             store,
             staged: Mutex::new(None),
+            given: None,
             hcloud_config,
             poll: Duration::from_secs(2),
             firewall_lock: tokio::sync::Mutex::new(()),
@@ -204,15 +211,26 @@ impl Hetzner {
         self
     }
 
-    /// The token on this device: the one given now, the saved one, the
-    /// environment's or the hcloud CLI's (not a sealed one).
-    fn token_and_source(&self) -> Option<(String, Source)> {
-        if let Some(t) = self.staged.lock().unwrap().clone() {
-            return Some((t.expose().to_string(), Source::Given));
+    /// The same API with every call signed in with `token`. A connect's
+    /// checks run on it, so calls for the existing link meanwhile never use
+    /// a token that may be of another project, where every machine of that
+    /// link reads as gone.
+    fn signed_in_with(&self, token: Secret) -> Hetzner {
+        Hetzner {
+            http: self.http.clone(),
+            api: self.api.clone(),
+            store: self.store.clone(),
+            staged: Mutex::new(None),
+            given: Some(token),
+            hcloud_config: self.hcloud_config.clone(),
+            poll: self.poll,
+            firewall_lock: tokio::sync::Mutex::new(()),
+            secrets: Mutex::new(None),
         }
-        self.saved_token()
     }
 
+    /// The token on this device: the saved one, the environment's or the
+    /// hcloud CLI's (not a sealed one).
     fn saved_token(&self) -> Option<(String, Source)> {
         if let Some(t) = self.store.load() {
             return Some((t, Source::Saved));
@@ -238,14 +256,19 @@ impl Hetzner {
     /// sealed one when the connection is sealed (and nothing else then),
     /// else this device's.
     async fn token_with_source(&self, conn: &Connection) -> Result<Option<(Secret, Source)>> {
-        if let Some(t) = self.staged.lock().unwrap().clone() {
-            return Ok(Some((t, Source::Given)));
+        if let Some(t) = &self.given {
+            return Ok(Some((t.clone(), Source::Given)));
         }
-        if matches!(conn.auth, Auth::Sealed { .. })
-            && let Some(src) = self.sealed_source()
-            && let Some(t) = src.secret("hetzner").await
-        {
-            return t.map(|t| Some((t, Source::Sealed)));
+        if matches!(conn.auth, Auth::Sealed { .. }) {
+            // This device's own token may be of another project, where every
+            // machine of this link reads as gone.
+            let sealed = match self.sealed_source() {
+                Some(src) => src.secret("hetzner").await,
+                None => None,
+            };
+            return sealed
+                .unwrap_or_else(|| Err(crate::api::cannot_unseal("hetzner")))
+                .map(|t| Some((t, Source::Sealed)));
         }
         Ok(self.saved_token().map(|(t, s)| (Secret::new(t), s)))
     }
@@ -324,7 +347,7 @@ impl Hetzner {
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 continue;
             }
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            let v = crate::api::json_body(resp, "hetzner", what).await?;
             return Ok((status, v));
         }
     }
@@ -471,15 +494,10 @@ impl Hetzner {
         }
     }
 
-    /// Waits until the server is in `want` (or gone, for `None`).
-    async fn wait_state(
-        &self,
-        conn: &Connection,
-        id: &str,
-        want: Option<&str>,
-        secs: u64,
-    ) -> Result<bool> {
-        let deadline = Instant::now() + Duration::from_secs(secs);
+    /// Waits until the server is in `want` (or gone, for `None`); `false`
+    /// when it still is not after [`WAIT_POLLS`].
+    async fn wait_state(&self, conn: &Connection, id: &str, want: Option<&str>) -> Result<bool> {
+        let deadline = Instant::now() + self.poll * WAIT_POLLS;
         loop {
             let now = self
                 .get(conn, &format!("/servers/{id}"), "read the server")
@@ -493,6 +511,16 @@ impl Hetzner {
             }
             tokio::time::sleep(self.poll).await;
         }
+    }
+
+    /// The error of a stop or delete Hetzner accepted and did not finish: the
+    /// server keeps its record, so it can be tried again.
+    fn still(&self, state: &str, what: &str, r: &Resource) -> Error {
+        Error::Timeout(format!(
+            "hetzner: {what}: server {} is still {state} after {}s; try again",
+            r.id,
+            (self.poll * WAIT_POLLS).as_secs()
+        ))
     }
 
     /// Every server type Hetzner offers now with its live price and where it
@@ -700,175 +728,9 @@ fn hcloud_active_token(path: &std::path::Path) -> Option<String> {
         .map(|(_, t)| t)
 }
 
-#[async_trait]
-impl CloudApi for Hetzner {
-    fn name(&self) -> &'static str {
-        "hetzner"
-    }
-
-    fn title(&self) -> &'static str {
-        "Hetzner"
-    }
-
-    fn tier(&self) -> Tier {
-        Tier::Vm
-    }
-
-    fn arches(&self) -> Vec<&'static str> {
-        // x86 cost-optimized (cx) is cheaper than Arm (cax) at the same size.
-        vec!["amd64", "arm64"]
-    }
-
-    fn capabilities(&self, conn: &Connection) -> Capabilities {
-        // The connection's location first, then the rest.
-        let mut regions = vec![conn.region.clone()];
-        regions.extend(
-            LOCATIONS
-                .iter()
-                .filter(|l| **l != conn.region)
-                .map(|l| l.to_string()),
-        );
-        Capabilities {
-            supplies: Supplies::Hosts,
-            // Hetzner bills each started hour, and a powered-off server still.
-            billing: Billing {
-                granularity_secs: 3600,
-                minimum_secs: 3600,
-                stopped_bills: true,
-            },
-            regions,
-            max_machines: DEFAULT_MAX_SERVERS,
-            // Learned from a refused create (`shared core limit exceeded`).
-            vcpu_quotas: Default::default(),
-            // It cannot delete itself: the scaler or the sweeper does.
-            self_deletes: false,
-        }
-    }
-
-    async fn host_types(&self, conn: &Connection) -> Result<Vec<HostType>> {
-        self.list_types(conn).await
-    }
-
-    fn detect(&self) -> CloudCredentials {
-        if self.staged.lock().unwrap().is_none()
-            && self.sealed_source().is_some_and(|s| s.sealed("hetzner"))
-        {
-            return CloudCredentials {
-                found: true,
-                source: Source::Sealed.describe().into(),
-            };
-        }
-        match self.token_and_source() {
-            Some((_, s)) => CloudCredentials {
-                found: true,
-                source: s.describe().into(),
-            },
-            None => CloudCredentials::default(),
-        }
-    }
-
-    fn resolve(&self, t: &Target) -> Result<Connection> {
-        let region = t
-            .region
-            .clone()
-            .unwrap_or_else(|| DEFAULT_LOCATION.into())
-            .to_ascii_lowercase();
-        if !LOCATIONS.contains(&region.as_str()) {
-            return Err(Error::InvalidArgument(format!(
-                "hetzner: unknown location {region:?} (one of: {})",
-                LOCATIONS.join(", ")
-            )));
-        }
-        Ok(Connection {
-            provider: "hetzner".into(),
-            region,
-            ttl_hours: model::DEFAULT_TTL_HOURS,
-            ..Default::default()
-        })
-    }
-
-    fn stage_secret(&self, t: &Target) {
-        // Held for the checks; saved only when they pass.
-        if let Some(tok) = t.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            *self.staged.lock().unwrap() = Some(Secret::new(tok));
-        }
-    }
-
-    fn persist_secret(&self) -> Result<()> {
-        // A token given now, or one that only the environment has, is
-        // saved so the daemon (another process) finds it later.
-        let staged = self.staged.lock().unwrap().take();
-        let token = match (staged, self.token_and_source()) {
-            (Some(t), _) => Some(t),
-            (None, Some((t, Source::Env))) => Some(Secret::new(t)),
-            _ => None,
-        };
-        if let Some(t) = token {
-            self.store.save(t.expose()).map_err(Error::Io)?;
-        }
-        Ok(())
-    }
-
-    fn forget_secret(&self) {
-        *self.staged.lock().unwrap() = None;
-        self.store.clear();
-    }
-
-    fn seals(&self) -> bool {
-        true
-    }
-
-    fn unstage_secret(&self) {
-        *self.staged.lock().unwrap() = None;
-    }
-
-    fn local_secret(&self, t: &Target) -> Option<Secret> {
-        t.token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(Secret::new)
-            .or_else(|| self.token_and_source().map(|(t, _)| Secret::new(t)))
-    }
-
-    fn attach_secrets(&self, source: Arc<dyn SecretSource>) {
-        *self.secrets.lock().unwrap() = Some(source);
-    }
-
-    fn kinds(&self, _: &Connection) -> Vec<CloudKind> {
-        let mut v: Vec<CloudKind> = ["linux", "linux-slim"]
-            .iter()
-            .map(|image| CloudKind {
-                image: (*image).into(),
-                kind: "container".into(),
-                supported: true,
-                reason: "a server runs the image with Docker".into(),
-                machine_type: ESTIMATE.0.into(),
-                usd_per_hour: ESTIMATE.1,
-            })
-            .collect();
-        for image in ["windows", "omarchy"] {
-            v.push(CloudKind {
-                image: image.into(),
-                kind: "vm".into(),
-                supported: false,
-                reason: "Hetzner Cloud servers have no nested virtualization (/dev/kvm), so VM \
-                         images cannot run there"
-                    .into(),
-                ..Default::default()
-            });
-        }
-        v.push(CloudKind {
-            image: "macos".into(),
-            kind: "vm".into(),
-            supported: false,
-            reason: "macOS runs only on Apple hardware; Hetzner Cloud has none".into(),
-            ..Default::default()
-        });
-        v
-    }
-
-    async fn test(&self, conn: &Connection) -> Tested {
+impl Hetzner {
+    /// What [`CloudApi::test`] checks, with the token this value uses.
+    async fn checks(&self, conn: &Connection) -> Tested {
         let mut t = Tested::default();
         let source = match self.token_with_source(conn).await {
             Ok(s) => s.map(|(_, s)| s),
@@ -1015,6 +877,180 @@ impl CloudApi for Hetzner {
             Err(e) => t.check("image", false, e.to_string()),
         }
         t
+    }
+}
+
+#[async_trait]
+impl CloudApi for Hetzner {
+    fn name(&self) -> &'static str {
+        "hetzner"
+    }
+
+    fn title(&self) -> &'static str {
+        "Hetzner"
+    }
+
+    fn tier(&self) -> Tier {
+        Tier::Vm
+    }
+
+    fn arches(&self) -> Vec<&'static str> {
+        // x86 cost-optimized (cx) is cheaper than Arm (cax) at the same size.
+        vec!["amd64", "arm64"]
+    }
+
+    fn capabilities(&self, conn: &Connection) -> Capabilities {
+        // The connection's location first, then the rest.
+        let mut regions = vec![conn.region.clone()];
+        regions.extend(
+            LOCATIONS
+                .iter()
+                .filter(|l| **l != conn.region)
+                .map(|l| l.to_string()),
+        );
+        Capabilities {
+            supplies: Supplies::Hosts,
+            // Hetzner bills each started hour, and a powered-off server still.
+            billing: Billing {
+                granularity_secs: 3600,
+                minimum_secs: 3600,
+                stopped_bills: true,
+            },
+            regions,
+            max_machines: DEFAULT_MAX_SERVERS,
+            // Learned from a refused create (`shared core limit exceeded`).
+            vcpu_quotas: Default::default(),
+            // It cannot delete itself: the scaler or the sweeper does.
+            self_deletes: false,
+        }
+    }
+
+    async fn host_types(&self, conn: &Connection) -> Result<Vec<HostType>> {
+        self.list_types(conn).await
+    }
+
+    fn detect(&self) -> CloudCredentials {
+        if self.sealed_source().is_some_and(|s| s.sealed("hetzner")) {
+            return CloudCredentials {
+                found: true,
+                source: Source::Sealed.describe().into(),
+            };
+        }
+        match self.saved_token() {
+            Some((_, s)) => CloudCredentials {
+                found: true,
+                source: s.describe().into(),
+            },
+            None => CloudCredentials::default(),
+        }
+    }
+
+    fn resolve(&self, t: &Target) -> Result<Connection> {
+        let region = t
+            .region
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LOCATION.into())
+            .to_ascii_lowercase();
+        if !LOCATIONS.contains(&region.as_str()) {
+            return Err(Error::InvalidArgument(format!(
+                "hetzner: unknown location {region:?} (one of: {})",
+                LOCATIONS.join(", ")
+            )));
+        }
+        Ok(Connection {
+            provider: "hetzner".into(),
+            region,
+            ttl_hours: model::DEFAULT_TTL_HOURS,
+            ..Default::default()
+        })
+    }
+
+    fn stage_secret(&self, t: &Target) {
+        // Held for the checks; saved only when they pass.
+        if let Some(tok) = t.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            *self.staged.lock().unwrap() = Some(Secret::new(tok));
+        }
+    }
+
+    fn persist_secret(&self) -> Result<()> {
+        // A token given now, or one that only the environment has, is
+        // saved so the daemon (another process) finds it later.
+        let staged = self.staged.lock().unwrap().take();
+        let token = match (staged, self.saved_token()) {
+            (Some(t), _) => Some(t),
+            (None, Some((t, Source::Env))) => Some(Secret::new(t)),
+            _ => None,
+        };
+        if let Some(t) = token {
+            self.store.save(t.expose()).map_err(Error::Io)?;
+        }
+        Ok(())
+    }
+
+    fn forget_secret(&self) {
+        self.store.clear();
+    }
+
+    fn seals(&self) -> bool {
+        true
+    }
+
+    fn unstage_secret(&self) {
+        *self.staged.lock().unwrap() = None;
+    }
+
+    fn local_secret(&self, t: &Target) -> Option<Secret> {
+        t.token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Secret::new)
+            .or_else(|| self.saved_token().map(|(t, _)| Secret::new(t)))
+    }
+
+    fn attach_secrets(&self, source: Arc<dyn SecretSource>) {
+        *self.secrets.lock().unwrap() = Some(source);
+    }
+
+    fn kinds(&self, _: &Connection) -> Vec<CloudKind> {
+        let mut v: Vec<CloudKind> = ["linux", "linux-slim"]
+            .iter()
+            .map(|image| CloudKind {
+                image: (*image).into(),
+                kind: "container".into(),
+                supported: true,
+                reason: "a server runs the image with Docker".into(),
+                machine_type: ESTIMATE.0.into(),
+                usd_per_hour: ESTIMATE.1,
+            })
+            .collect();
+        for image in ["windows", "omarchy"] {
+            v.push(CloudKind {
+                image: image.into(),
+                kind: "vm".into(),
+                supported: false,
+                reason: "Hetzner Cloud servers have no nested virtualization (/dev/kvm), so VM \
+                         images cannot run there"
+                    .into(),
+                ..Default::default()
+            });
+        }
+        v.push(CloudKind {
+            image: "macos".into(),
+            kind: "vm".into(),
+            supported: false,
+            reason: "macOS runs only on Apple hardware; Hetzner Cloud has none".into(),
+            ..Default::default()
+        });
+        v
+    }
+
+    async fn test(&self, conn: &Connection) -> Tested {
+        let staged = self.staged.lock().unwrap().clone();
+        match staged {
+            Some(t) => self.signed_in_with(t).checks(conn).await,
+            None => self.checks(conn).await,
+        }
     }
 
     async fn provision(&self, conn: &Connection, spec: &ProvisionSpec) -> Result<Vec<Resource>> {
@@ -1172,7 +1208,7 @@ impl CloudApi for Hetzner {
             "shut the server down",
         )
         .await?;
-        if !self.wait_state(conn, &r.id, Some("off"), 60).await? {
+        if !self.wait_state(conn, &r.id, Some("off")).await? {
             self.call(
                 conn,
                 reqwest::Method::POST,
@@ -1181,7 +1217,9 @@ impl CloudApi for Hetzner {
                 "power the server off",
             )
             .await?;
-            self.wait_state(conn, &r.id, Some("off"), 60).await?;
+            if !self.wait_state(conn, &r.id, Some("off")).await? {
+                return Err(self.still("running", "power the server off", r));
+            }
         }
         Ok(())
     }
@@ -1242,7 +1280,9 @@ impl CloudApi for Hetzner {
                 )
                 .await?;
                 // Deleting is asynchronous; a firewall can go only after.
-                self.wait_state(conn, &r.id, None, 60).await?;
+                if !self.wait_state(conn, &r.id, None).await? {
+                    return Err(self.still("there", &what, r));
+                }
             }
         }
         Ok(())

@@ -58,7 +58,7 @@ if [ "\${1:-} \${2:-} \${3:-}" = "host setup --help" ]; then
     echo "Usage: cua host setup [OPTIONS]"
     [ -n "\${CUA_FAKE_NO_PAIR:-}" ] || echo "      --pair <CODE>  add this machine with a code"
     [ -z "\${CUA_FAKE_HAS_NO_DESKTOP:-}" ] || echo "      --no-desktop  do not share this desktop"
-    exit 0
+    exit "\${CUA_FAKE_HELP_STATUS:-0}"
 fi
 echo "\$*" >>"\${CUA_FAKE_LOG:-/dev/null}"
 if [ "\$*" = "host status --json" ] && [ -n "\${CUA_FAKE_CONFIGURED:-}" ]; then echo '{"configured":true}'; exit 0; fi
@@ -313,6 +313,9 @@ check "--pair: runs 'cua host setup --pair', no sign-in, no checklist" sh -c "[ 
 
 inst CUA_FAKE_NO_PAIR=1 -- --pair K7QM-4XPB-2RHD --prefix "$work/pr0"
 check "--pair: a CLI without 'host setup --pair' fails early with a clear message" sh -c "[ $status != 0 ] && grep -q \"no 'cua host setup --pair'\" '$work/out' && ! grep -q 'host setup --pair' '$home/cua.log' 2>/dev/null"
+
+inst CUA_FAKE_NO_PAIR=1 CUA_FAKE_HELP_STATUS=2 -- --pair K7QM-4XPB-2RHD --prefix "$work/pr0b"
+check "--pair: a CLI that fails on 'host setup --help' gets the same message, not a silent stop" sh -c "[ $status != 0 ] && grep -q \"no 'cua host setup --pair'\" '$work/out'"
 
 inst -- --pair K7QM-4XPB-2RHD --relay https://relay.example.com --cli-only --prefix "$work/pr2"
 check "--pair --relay --cli-only: passes the relay on" sh -c "[ $status = 0 ] && grep -qx 'host setup --pair K7QM-4XPB-2RHD --relay https://relay.example.com' '$home/cua.log'"
@@ -591,6 +594,20 @@ first_home="$home"
 env -i PATH="$PATH" HOME="$first_home" SHELL=/bin/sh CUA_INSTALL_BASE_URL="$base" CUA_INSTALL_OS=linux \
     CUA_INSTALL_ARCH=x86_64 "$sh_bin" "$installer" --yes --cli-only --modify-path --prefix "$work/p12" </dev/null >"$work/out" 2>&1
 check "--modify-path is idempotent" [ "$(grep -c "$work/p12/bin" "$first_home/.profile")" = 1 ]
+
+# A folder name is text, never shell code that every new terminal runs.
+# shellcheck disable=SC2016 # nothing here may be expanded.
+odd="$work/p12"'x $(touch ran) `touch ran` "q" $HOME \d'
+inst -- --yes --cli-only --modify-path --prefix "$odd"
+# shellcheck disable=SC2016 # the inner sh expands these.
+check "--modify-path: shell characters in --prefix stay text in the profile" sh -c '
+    [ "$1" = 0 ] && cd "$2" && PATH=/usr/bin:/bin && . "$3" && [ ! -e ran ] && [ "$PATH" = "$4/bin:/usr/bin:/bin" ]' \
+    sh "$status" "$work" "$home/.profile" "$odd"
+
+# A profile that cannot be written does not stop an install half way.
+: >"$work/not-a-folder"
+inst SHELL=/bin/zsh ZDOTDIR="$work/not-a-folder/zsh" -- --yes --cli-only --modify-path --prefix "$work/p12u"
+check "--modify-path: a profile that cannot be written is a warning and a hint" sh -c "[ $status = 0 ] && grep -q 'could not add .* to PATH in' '$work/out' && grep -q 'is not on your PATH' '$work/out' && grep -q '^Installed ' '$work/out'"
 
 inst SHELL=/bin/zsh -- --yes --cli-only --modify-path --prefix "$work/p13"
 check "--modify-path picks .zshrc for zsh" sh -c "grep -q '$work/p13/bin' '$home/.zshrc'"

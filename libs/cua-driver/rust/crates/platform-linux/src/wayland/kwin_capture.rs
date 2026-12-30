@@ -951,7 +951,8 @@ fn decode(
     Ok(RgbaFrame {
         width,
         height,
-        rgba,
+        format: Default::default(),
+        pixels: rgba,
     })
 }
 
@@ -982,17 +983,18 @@ mod tests {
         let frame = RgbaFrame {
             width: 1000,
             height: 900,
-            rgba: vec![127; 1000 * 900 * 4],
+            format: Default::default(),
+            pixels: vec![127; 1000 * 900 * 4],
         };
         let fit = |frame, size| {
             super::super::geometry::fit_window(frame, size, image::imageops::FilterType::Lanczos3)
         };
         let scaled = fit(frame.clone(), (800, 720)).unwrap();
         assert_eq!((scaled.width, scaled.height), (800, 720));
-        assert_eq!(scaled.rgba.len(), 800 * 720 * 4);
+        assert_eq!(scaled.pixels.len(), 800 * 720 * 4);
         assert!(fit(frame.clone(), (0, 0)).is_err());
-        let buffer = frame.rgba.as_ptr();
-        assert_eq!(fit(frame, (1000, 900)).unwrap().rgba.as_ptr(), buffer);
+        let buffer = frame.pixels.as_ptr();
+        assert_eq!(fit(frame, (1000, 900)).unwrap().pixels.as_ptr(), buffer);
     }
 
     #[test]
@@ -1294,7 +1296,7 @@ mod tests {
         assert_eq!(flag("hide-caller-windows"), Some(true));
         let (frame, hides_caller_windows) = captured.unwrap();
         assert!(hides_caller_windows);
-        let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba).unwrap();
+        let image = image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels).unwrap();
         assert_eq!(image.dimensions(), (3, 2));
         let pixels: Vec<[u8; 4]> = image.pixels().map(|pixel| pixel.0).collect();
         assert_eq!(
@@ -1614,10 +1616,10 @@ mod tests {
             let data = [pixel.as_slice(), &[99; 4], pixel.as_slice(), &[99; 4]].concat();
             let frame = decode(1, 2, 8, format, data).unwrap();
             assert_eq!((frame.width, frame.height), (1, 2));
-            assert_eq!(frame.rgba, expected.repeat(2));
+            assert_eq!(frame.pixels, expected.repeat(2));
         }
         let transparent = decode(1, 1, 4, 6, vec![0; 4]).unwrap();
-        assert_eq!(transparent.rgba, [0; 4]);
+        assert_eq!(transparent.pixels, [0; 4]);
         for (args, error) in [
             ((0, 1, 4, 6), "KWin screenshot dimensions out of range"),
             ((1, 0, 4, 6), "KWin screenshot dimensions out of range"),

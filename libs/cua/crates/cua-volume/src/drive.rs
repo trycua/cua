@@ -536,7 +536,8 @@ impl Drive {
         Ok(())
     }
 
-    fn live_grants(&self) -> Vec<Grant> {
+    /// The grants that count now.
+    pub(crate) fn live_grants(&self) -> Vec<Grant> {
         let now = now_ms();
         self.grants()
             .unwrap_or_default()
@@ -712,6 +713,13 @@ pub fn is_internal_name(name: &str) -> bool {
 /// [`Session::mkdir`]) in a store that has no folders.
 pub const FOLDER_MARKER: &str = ".cua-keep";
 
+/// Whether `key` is an object that other tools (a cloud provider's console)
+/// keep in a bucket to show an empty folder: the folder's own key. It is no
+/// file, and has no name to list.
+pub(crate) fn is_placeholder(key: &str) -> bool {
+    key.is_empty() || key.ends_with('/')
+}
+
 impl Session {
     pub fn context(&self) -> &Context {
         &self.ctx
@@ -738,6 +746,12 @@ impl Session {
             &self.drive.live_grants(),
             now_ms(),
         ))
+    }
+
+    /// Whether this session can see into `folder` (a folder key), as
+    /// [`Session::ls`] judges it.
+    pub(crate) fn sees_folder(&self, folder: &str) -> bool {
+        acl::can_traverse(&self.ctx, folder, &self.drive.live_grants(), now_ms())
     }
 
     fn require(&self, key: &str, want: Mode, what: &str) -> Result<()> {
@@ -798,7 +812,10 @@ impl Session {
             if is_internal(&m.key) {
                 continue;
             }
-            let rest = &m.key[folder.len()..];
+            let rest = path::below(&m.key, &folder);
+            if rest.is_empty() {
+                continue; // The folder's own placeholder.
+            }
             if let Some(mode) = acl::effective_mode(&self.ctx, &m.key, &grants, now) {
                 files.push(Entry {
                     name: rest.to_string(),
@@ -880,7 +897,7 @@ impl Session {
             .list(&folder)
             .await?
             .into_iter()
-            .filter(|m| !is_internal(&m.key))
+            .filter(|m| !is_internal(&m.key) && !is_placeholder(&m.key))
             .filter(|m| acl::effective_mode(&self.ctx, &m.key, &grants, now).is_some())
             .collect())
     }
@@ -1026,6 +1043,30 @@ impl Session {
         Ok((written, blocked))
     }
 
+    /// Deletes a file that was renamed, if it still is what was copied
+    /// (`etag`). One that another writer has put there since is a new file of
+    /// that name, as if it was written after the rename, and stays.
+    pub(crate) async fn delete_moved(&self, key: &str, etag: &str) -> Result<()> {
+        let backend = self.drive.backend();
+        let cond = if !backend.keeps_both() {
+            Condition::IfMatch(etag.to_string())
+        } else if backend.head(key).await?.is_some_and(|m| m.etag != etag) {
+            tracing::info!(key, "drive: written again during its rename: kept");
+            return Ok(());
+        } else {
+            // Such a store takes no conditions while it is cut off.
+            Condition::None
+        };
+        match self.delete(key, cond).await {
+            Err(Error::Precondition(_)) => {
+                tracing::info!(key, "drive: written again during its rename: kept");
+                Ok(())
+            }
+            Err(Error::NotFound(_)) => Ok(()),
+            r => r,
+        }
+    }
+
     /// Deletes a file (a delete marker: its history stays).
     pub async fn delete(&self, path: &str, cond: Condition) -> Result<()> {
         let key = Self::file_key(path)?;
@@ -1148,6 +1189,19 @@ impl Session {
         Ok(folder)
     }
 
+    /// [`Session::mkdir`] for a folder that is not there: of several callers
+    /// one makes it, where the store can tell (one that is cut off from the
+    /// others takes no conditions).
+    pub(crate) async fn mkdir_new(&self, path: &str) -> Result<()> {
+        let cond = if self.drive.backend().keeps_both() {
+            Condition::None
+        } else {
+            Condition::IfNoneMatch
+        };
+        self.put_marker(&path::folder(path)?, vec![], cond).await?;
+        Ok(())
+    }
+
     /// [`Session::mkdir`] only if the folder has no marker yet: of several
     /// callers one gets it. The marker's content is this claim's own, so its
     /// etag tells it from one another [`Session::mkdir`] put there since
@@ -1196,17 +1250,21 @@ impl Session {
                 "names starting with {INTERNAL_PREFIX} are reserved"
             )));
         }
+        // First: whether a folder is empty is not for everyone to know.
+        let marker = format!("{folder}{FOLDER_MARKER}");
+        self.require(&marker, Mode::ReadWrite, "delete")?;
         let (files, folders) = self.drive.backend().list_dir(&folder).await?;
+        let (own, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|m| m.key == folder);
         let visible = files.iter().filter(|m| !is_internal(&m.key)).count()
             + folders.iter().filter(|f| !is_internal(f)).count();
         if visible > 0 {
             return Err(Error::Precondition(format!("{folder} is not empty")));
         }
-        let marker = format!("{folder}{FOLDER_MARKER}");
-        self.require(&marker, Mode::ReadWrite, "delete")?;
-        match self.drive.backend().delete(&marker, Condition::None).await {
-            Ok(()) | Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        for key in own.iter().map(|m| &m.key).chain([&marker]) {
+            match self.drive.backend().delete(key, Condition::None).await {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.drive.notify(Change::Delete(marker));
         Ok(())
@@ -1223,7 +1281,10 @@ impl Session {
                 "names starting with {INTERNAL_PREFIX} are reserved"
             )));
         }
-        if matches!(path::area(&folder), Area::Root) {
+        // In any spelling: on a disk that ignores case `Public/` is `public/`.
+        let areas = [path::PUBLIC, path::VOLUMES, path::AGENTS, path::SPACES];
+        let fold = format!("{}/", path::fold_component(folder.trim_end_matches('/')));
+        if folder.is_empty() || areas.contains(&fold.as_str()) {
             return Err(Error::Invalid(format!(
                 "{folder:?} is not a folder to remove"
             )));
@@ -1968,8 +2029,9 @@ mod tests {
         // The deleted file is restorable.
         assert!(!user.history("volumes/gone/a.txt").await.unwrap().is_empty());
         // The root and the areas are not a volume.
-        assert!(user.remove_tree("").await.is_err());
-        assert!(user.remove_tree("spaces/").await.is_err());
+        for area in ["", "spaces/", "agents/", "volumes/", "public", "Public/"] {
+            assert!(user.remove_tree(area).await.is_err(), "{area:?}");
+        }
         // A Space cannot remove a tree it only reads.
         let s = d.session(
             Context::space("local:w").with_mounts(vec![mount("volumes/kept/", Mode::Read)]),
@@ -2069,6 +2131,21 @@ mod tests {
                 .unwrap_err();
             assert_eq!(e.tag(), "invalid_argument", "{marker}");
             assert!(b.head(&marker).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_anothers_folder_does_not_say_whether_it_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = drive(dir.path());
+        d.session(Context::agent("ada", None))
+            .write("agents/ada/full/a.md", b"a".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let bob = d.session(Context::agent("bob", None));
+        for folder in ["agents/ada/full", "agents/ada/none"] {
+            let e = bob.rmdir(folder).await.unwrap_err();
+            assert_eq!(e.tag(), "forbidden", "{folder}");
         }
     }
 
@@ -2400,5 +2477,33 @@ mod tests {
         );
         // Moving again is a no-op.
         assert_eq!(d.migrate_space_folder("local:work", vid).await.unwrap(), 0);
+    }
+
+    /// The disk finds a folder by either way to write its accents, of
+    /// different lengths, and lists its files under the one they were stored
+    /// with.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_folder_lists_the_same_however_its_accents_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, _) = drive(dir.path());
+        let user = d.session(Context::user());
+        let (stored, asked) = ("public/\u{e9}/", "public/e\u{301}/");
+        for name in ["\u{65e5}\u{672c}", "sub/x.md"] {
+            let key = format!("{stored}{name}");
+            user.write(&key, b"x".to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        let names = async |folder| {
+            let all = user.ls(folder).await.unwrap();
+            all.into_iter().map(|e| e.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(stored).await, ["sub", "\u{65e5}\u{672c}"]);
+        assert_eq!(names(asked).await, ["sub", "\u{65e5}\u{672c}"]);
+        let none = std::collections::BTreeMap::new();
+        let p = crate::sync::pull(&user, asked, &none).await.unwrap();
+        let held: Vec<_> = p.held.into_iter().collect();
+        assert_eq!(held, ["sub/x.md", "\u{65e5}\u{672c}"]);
     }
 }

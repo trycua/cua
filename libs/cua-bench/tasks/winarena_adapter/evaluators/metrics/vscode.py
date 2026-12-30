@@ -1,9 +1,23 @@
 import copy
 import importlib.util
 import json
+import logging
 import re
 import sys
-from typing import Dict
+from pathlib import Path
+from typing import Any, Dict
+
+from ..text import decode_text
+
+logger = logging.getLogger("desktopenv.metric.vscode")
+
+
+def _load_jsonc(path: str) -> Any:
+    """A VS Code configuration file: JSON with comments and trailing commas."""
+    text = Path(path).read_text(encoding="utf-8-sig")
+    string = r'("(?:\\.|[^"\\])*")'
+    text = re.sub(string + r"|//[^\n]*|/\*.*?\*/", lambda m: m[1] or " ", text, flags=re.DOTALL)
+    return json.loads(re.sub(string + r"|,(?=\s*[\]}])", lambda m: m[1] or "", text))
 
 
 def check_json_keybindings(actual: str, expected: str, **options) -> float:
@@ -16,28 +30,15 @@ def check_json_keybindings(actual: str, expected: str, **options) -> float:
         float: the score
     """
 
-    def direct_load_json(fp):
-        try:
-            with open(fp, "r") as f:
-                data = json.load(f)
-            return data
-        except Exception:
-            return None
+    if not actual:
+        return 0.0
 
-    def skip_first_line_load_json(fp):
-        try:
-            with open(fp, "r") as f:
-                f.readline()
-                data = json.load(f)
-            return data
-        except Exception:
-            return None
-
-    for func in [direct_load_json, skip_first_line_load_json]:
-        data = func(actual)
-        if data is not None and isinstance(data, list):
-            break
-    else:
+    try:
+        data = _load_jsonc(actual)
+    except ValueError as e:
+        logger.info("The keybindings file is not JSON: %s", e)
+        return 0.0
+    if not isinstance(data, list):
         return 0.0
     expected = expected["expected"]
     if expected in data:
@@ -58,8 +59,13 @@ def check_json_settings(actual: str, expected: str, **options) -> float:
     if not actual:
         return 0.0
 
-    with open(actual, "r") as f:
-        data = json.load(f)
+    try:
+        data = _load_jsonc(actual)
+    except ValueError as e:
+        logger.info("The settings file is not JSON: %s", e)
+        return 0.0
+    if not isinstance(data, dict):
+        return 0.0
 
     expect = expected["expected"]
     data_copy = copy.deepcopy(data)
@@ -68,6 +74,11 @@ def check_json_settings(actual: str, expected: str, **options) -> float:
         return 1.0
     else:
         return 0.0
+
+
+def _read_text(path: str) -> str:
+    text = decode_text(Path(path).read_bytes())
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def compare_text_file(actual: str, expected: str, **options) -> float:
@@ -79,13 +90,12 @@ def compare_text_file(actual: str, expected: str, **options) -> float:
     Return:
         float: the score
     """
-    if not actual:
+    # The expected file can be one of the VM, which the agent can have removed.
+    if not actual or not expected:
         return 0.0
 
-    with open(actual) as f1:
-        actual_text = f1.read()
-    with open(expected) as f2:
-        expected_text = f2.read()
+    actual_text = _read_text(actual)
+    expected_text = _read_text(expected)
 
     ignore_blanks = options.get("ignore_blanks", False)
     if ignore_blanks:
@@ -104,7 +114,10 @@ def compare_text_file(actual: str, expected: str, **options) -> float:
     return 0.0
 
 
+import io  # noqa: E402
+import lzma  # noqa: E402
 import zipfile  # noqa: E402
+import zlib  # noqa: E402
 from difflib import SequenceMatcher  # noqa: E402
 
 import pypdf  # noqa: E402
@@ -112,18 +125,16 @@ import pypdf  # noqa: E402
 
 def compare_pdf_content(content1, content2, text_similarity_threshold):
     def extract_text_from_pdf(content):
-        with open("temp.pdf", "wb") as temp_pdf:
-            temp_pdf.write(content)
-        with open("temp.pdf", "rb") as temp_pdf:
-            pdf_reader = pypdf.PdfReader(temp_pdf)
-            text = ""
-            for page_num in range(len(pdf_reader.pages)):
-                page = pdf_reader.pages[page_num]
-                text += page.extract_text()
-        return text
+        # In memory: parallel runs share the working directory.
+        pdf_reader = pypdf.PdfReader(io.BytesIO(content))
+        return "".join(page.extract_text() for page in pdf_reader.pages)
 
-    text1 = extract_text_from_pdf(content1)
     text2 = extract_text_from_pdf(content2)
+    try:
+        text1 = extract_text_from_pdf(content1)
+    except Exception as e:  # pypdf lets many types through on a damaged file
+        logger.info("The file is not a PDF: %s", e)
+        return False
 
     similarity_ratio = SequenceMatcher(None, text1, text2).ratio()
 
@@ -142,24 +153,25 @@ def compare_zip_files(actual: str, expected: str, **options) -> float:
     if not actual:
         return 0.0
 
-    with zipfile.ZipFile(actual, "r") as zip_file1, zipfile.ZipFile(expected, "r") as zip_file2:
-        file_list1 = set(zip_file1.namelist())
-        file_list2 = set(zip_file2.namelist())
-
-        if file_list1 != file_list2:
-            return 0.0
-
-        for file_name in file_list1:
-            content1 = zip_file1.read(file_name)
-            content2 = zip_file2.read(file_name)
-
-            if file_name.lower().endswith(".pdf"):
-                if compare_pdf_content(content1, content2, 0.95):
-                    continue
-                else:
-                    return 0.0
-            elif content1 != content2:
+    with zipfile.ZipFile(expected, "r") as zip_file2:
+        contents2 = {name: zip_file2.read(name) for name in zip_file2.namelist()}
+    try:
+        with zipfile.ZipFile(actual, "r") as zip_file1:
+            if set(zip_file1.namelist()) != set(contents2):
                 return 0.0
+            contents1 = {name: zip_file1.read(name) for name in contents2}
+    # RuntimeError: a password or an unsupported compression
+    except (zipfile.BadZipFile, RuntimeError, EOFError, zlib.error, lzma.LZMAError) as e:
+        logger.info("The archive cannot be read: %s", e)
+        return 0.0
+
+    for file_name, content2 in contents2.items():
+        content1 = contents1[file_name]
+        if file_name.lower().endswith(".pdf"):
+            if not compare_pdf_content(content1, content2, 0.95):
+                return 0.0
+        elif content1 != content2:
+            return 0.0
     return 1.0
 
 

@@ -102,6 +102,7 @@ impl Harness {
                             "x": {"type": "number"},
                             "y": {"type": "number"},
                             "button": crate::tool_schema::button_schema(),
+                            "scope": crate::tool_schema::scope_schema(),
                             "target": {"type": "object"},
                             "full_output": {"type": "boolean"},
                             "max_elements": {"type": "integer", "minimum": 1}
@@ -752,6 +753,28 @@ async fn click_step_refuses_null_target_and_button_five() {
         .await;
     assert_eq!(refused.is_error, Some(true));
     assert!(text(&refused).contains("/button"), "{}", text(&refused));
+}
+
+#[tokio::test]
+async fn a_desktop_click_skips_inheritance_without_forgetting_the_tokens_window() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"element_token": "s00000001:3", "button": "right"}},
+            {"click": {"scope": "desktop", "x": 1150, "y": 242}},
+            {"press_key": {"key": "return"}},
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    let click = harness.last("click");
+    assert_eq!(click["scope"], "desktop");
+    assert_eq!(click["x"], 1150);
+    assert_eq!(click["y"], 242);
+    assert!(click.get("pid").is_none());
+    assert!(click.get("window_id").is_none());
+    let key = harness.last("press_key");
+    assert_eq!(key["pid"], 42);
+    assert_eq!(key["window_id"], 9);
 }
 
 // #8090: a step's own typed window target names its window; the batch's

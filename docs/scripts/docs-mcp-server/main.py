@@ -1407,7 +1407,16 @@ def query_code_vectors(
         record_request("query_code_vectors", time.perf_counter() - start_time, status)
 
 
-def create_app(allowed_origins: Optional[list[str] | tuple[str, ...]] = None):
+@mcp.custom_route("/health", methods=["GET"])
+async def health(_request) -> PlainTextResponse:
+    """Liveness probe used by the container health check."""
+    return PlainTextResponse("ok")
+
+
+def create_app(
+    allowed_origins: Optional[list[str] | tuple[str, ...]] = None,
+    transport: str = "streamable-http",
+):
     """Create the ASGI app with explicit non-credentialed CORS and Origin validation."""
     if allowed_origins is None:
         origins = tuple(CORS_ALLOWED_ORIGINS)
@@ -1422,7 +1431,7 @@ def create_app(allowed_origins: Optional[list[str] | tuple[str, ...]] = None):
         origins = tuple(normalized)
 
     return mcp.http_app(
-        transport="streamable-http",
+        transport=transport,
         middleware=[
             Middleware(_OriginValidationMiddleware, allowed_origins=origins),
             Middleware(

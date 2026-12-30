@@ -7,13 +7,14 @@
 
 import { ChevronRightIcon, ShieldIcon, ShieldAlertIcon, XIcon } from "lucide-react";
 
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
 import type { ClipboardMode, VolumeScope } from "@/bridge/contracts/network";
 import { FactRow } from "@/components/space-detail/facts";
 import { GroupedSection } from "@/components/ui/grouped";
 import { Select } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
+import { toastError } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 
 import { CLIPBOARD_TEXT, VOLUME_TEXT, exitLabel, networkSummary } from "./presets";
@@ -87,14 +88,33 @@ function NetworkButton({ spaceId, summary }: { spaceId: string; summary: string 
   );
 }
 
+/**
+ * A setting changed here: the pick shows at once and until the host has
+ * answered, then what the host says holds. A refused change says so and the
+ * row goes back. A host without the setting (`save` gives nothing to wait
+ * for) keeps the pick here only.
+ */
+function usePick<T>(save: (v: T) => Promise<void> | undefined, failed: string) {
+  const [pick, setPick] = useState<T | null>(null);
+  const latest = useRef(0);
+  const choose = (v: T) => {
+    const mine = ++latest.current;
+    setPick(v);
+    void save(v)
+      ?.catch(toastError(failed))
+      .then(() => {
+        if (latest.current === mine) setPick(null);
+      });
+  };
+  return [pick, choose] as const;
+}
+
 /** More's "Access" group: Network (opens its sheet), then Volume and Clipboard, each changeable here. */
 export function SecurityRows({ spaceId, className }: { spaceId: string; className?: string }) {
   const store = useNetworkPreview();
   const s = store?.get(spaceId);
-  // Shown at once; the host's answer follows (a host without the setting
-  // keeps the pick here only).
-  const [volume, setVolume] = useState<VolumeScope | null>(null);
-  const [clipboard, setClipboard] = useState<ClipboardMode | null>(null);
+  const [volume, setVolume] = usePick<VolumeScope>((v) => store?.setAccess?.(spaceId, { volume: v }), "Couldn't change Volume access");
+  const [clipboard, setClipboard] = usePick<ClipboardMode>((c) => store?.setAccess?.(spaceId, { clipboard: c }), "Couldn't change Clipboard access");
   if (!s) return null;
   const volumeOptions = (["own-folder", "off"] as const).map((v) => ({ value: v, label: VOLUME_TEXT[v] }));
   const clipboardOptions = (["viewing", "ask", "off"] as const).map((v) => ({ value: v, label: CLIPBOARD_TEXT[v] }));
@@ -135,24 +155,12 @@ export function SecurityRows({ spaceId, className }: { spaceId: string; classNam
           className="h-7 min-w-44"
           value={volume ?? (s.volume === "off" ? "off" : "own-folder")}
           options={volumeOptions}
-          onValueChange={(v) => {
-            setVolume(v);
-            store?.setAccess?.(spaceId, { volume: v });
-          }}
+          onValueChange={setVolume}
         />
       </div>
       <div data-security-fact="Clipboard" className="flex min-h-10 items-center justify-between gap-6 px-4 py-1.5 text-[13px]">
         <span className="shrink-0 text-muted-foreground">Clipboard</span>
-        <Select
-          aria-label="Clipboard"
-          className="h-7 min-w-44"
-          value={clipboard ?? s.clipboard}
-          options={clipboardOptions}
-          onValueChange={(c) => {
-            setClipboard(c);
-            store?.setAccess?.(spaceId, { clipboard: c });
-          }}
-        />
+        <Select aria-label="Clipboard" className="h-7 min-w-44" value={clipboard ?? s.clipboard} options={clipboardOptions} onValueChange={setClipboard} />
       </div>
     </GroupedSection>
   );

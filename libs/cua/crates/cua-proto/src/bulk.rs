@@ -59,7 +59,9 @@ impl Header {
     }
 
     /// Parses a header block; `None` when it is not one (a fresh disk is
-    /// all zeros) or its geometry is nonsense.
+    /// all zeros) or its geometry is nonsense. The guest writes the block, so
+    /// for a header that decodes [`Self::disk_bytes`] and the
+    /// [`Self::slot_offset`] of its slots never overflow.
     pub fn decode(b: &[u8]) -> Option<Self> {
         if b.len() < 44 || b[..8] != MAGIC {
             return None;
@@ -70,6 +72,10 @@ impl Header {
             slot_bytes: u64::from_le_bytes(b[28..36].try_into().ok()?),
             data_offset: u64::from_le_bytes(b[36..44].try_into().ok()?),
         };
+        // The end of the last slot has to be an offset at all.
+        h.slot_bytes
+            .checked_mul(u64::from(h.slots))?
+            .checked_add(h.data_offset)?;
         let aligned = |v: u64| v.is_multiple_of(HEADER_BYTES as u64);
         (h.slots > 0
             && h.slots <= 64
@@ -112,5 +118,32 @@ mod tests {
         let mut h = Header::new([1; 16]);
         h.slots = 0;
         assert_eq!(Header::decode(&h.encode()), None);
+    }
+
+    #[test]
+    fn geometry_past_the_largest_offset_is_refused() {
+        let block = HEADER_BYTES as u64;
+        let last = u64::MAX - (block - 1);
+        for (slots, slot_bytes, data_offset) in [
+            (64, 1 << 60, DATA_OFFSET),
+            (1, last, block),
+            (4, SLOT_BYTES, last),
+        ] {
+            let h = Header {
+                id: [1; 16],
+                slots,
+                slot_bytes,
+                data_offset,
+            };
+            assert_eq!(Header::decode(&h.encode()), None, "{h:?}");
+        }
+        // The largest that fits still decodes, and its arithmetic holds.
+        let h = Header {
+            id: [1; 16],
+            slots: 1,
+            slot_bytes: last - block,
+            data_offset: block,
+        };
+        assert_eq!(Header::decode(&h.encode()).unwrap().disk_bytes(), last);
     }
 }

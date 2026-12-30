@@ -91,6 +91,9 @@ from the real session tests the scrubber rather than the CLI.
 `scrub.py <casts>` re-applies the rules to casts already on disk, for when a
 rule is added after a recording was taken.
 
+The rules also cover Slack, GitLab and Hugging Face tokens and Google API keys.
+`_SCRUB_RULES` in `record.py` is the full list.
+
 ## Inspecting a cast
 
 ```

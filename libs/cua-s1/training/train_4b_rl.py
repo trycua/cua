@@ -119,6 +119,10 @@ TRAIN_ENVS = (
 MAX_OPTIONS = 26
 MAX_ELEMENTS = 11
 
+# PEFT saves the adapter named "default" into the output directory itself and any other
+# one into a subdirectory, where `FourBModel` and the next `--sft-adapter` do not look.
+POLICY_ADAPTER = "default"
+
 _TEXT_TAGS = ("INPUT", "TEXTAREA")
 _STOPWORDS = {
     "the",
@@ -251,9 +255,9 @@ async def live_values(env) -> dict[str, dict]:
     if session is None:
         return {}
     try:
-        from cua_bench_s1.agentic.cua_bench_basic_env import _first_window_pid
+        from cua_bench_s1.datagen.cua_bench_basic import first_window_pid
 
-        pid = _first_window_pid(session)
+        pid = await first_window_pid(session)
         if pid is None:
             return {}
         raw = await session.execute_javascript(pid, LIVE_VALUES_JS)
@@ -558,8 +562,8 @@ def task_options(task: CuaTask) -> list[Option]:
 
 
 class Policy:
-    """The frozen base model plus two LoRA adapters: a trainable `policy` and
-    a frozen `ref` used only as the KL anchor. Both are loaded from the same
+    """The frozen base model plus two LoRA adapters: the trainable policy
+    and a frozen `ref` used only as the KL anchor. Both are loaded from the same
     supervised adapter, so the run starts anchored to where it started."""
 
     def __init__(
@@ -589,10 +593,10 @@ class Policy:
         )
         base = model_cls.from_pretrained(base_model, torch_dtype=torch.bfloat16, device_map=device)
         self.model = PeftModel.from_pretrained(
-            base, sft_adapter, adapter_name="policy", is_trainable=True
+            base, sft_adapter, adapter_name=POLICY_ADAPTER, is_trainable=True
         )
         self.model.load_adapter(sft_adapter, adapter_name="ref", is_trainable=False)
-        self.model.set_adapter("policy")
+        self.model.set_adapter(POLICY_ADAPTER)
         self.torch = torch
 
     def letter_ids(self, assignment) -> list[int]:
@@ -635,7 +639,12 @@ class Policy:
         return assignment, inputs, self.letter_ids(assignment)
 
     def log_probs(
-        self, inputs: dict, letter_ids: list[int], *, adapter: str = "policy", grad: bool = False
+        self,
+        inputs: dict,
+        letter_ids: list[int],
+        *,
+        adapter: str = POLICY_ADAPTER,
+        grad: bool = False,
     ):
         torch = self.torch
         from torch.nn import functional as F
@@ -655,16 +664,18 @@ class Policy:
             return F.log_softmax(selected, dim=-1)
 
 
-async def rollout_once(policy: Policy, env_name: str, task_index: int, args, *, sample: bool):
+async def rollout_once(
+    policy: Policy, env_name: str, task_index: int, args, *, sample: bool, shot_dir: str
+):
     """One real episode. Returns `(reward, steps)`, where each step is
     `(task, letter_ids, chosen_index)` -- the task, not its tensors, so the
-    buffer stays small and multimodal states stay on disk."""
+    buffer stays small and multimodal states stay on disk. Those states live
+    in `shot_dir`, which the caller keeps until it is done with `steps`."""
     from cua_bench.types import WaitAction
     from cua_bench_s1.agentic import CuaBenchBasicEnv
 
     torch = policy.torch
     steps: list[tuple] = []
-    tmpdir = tempfile.mkdtemp(prefix="cua_s1_rl_")
     async with CuaBenchBasicEnv(
         env_name,
         dataset_dir=args.dataset_dir,
@@ -678,7 +689,7 @@ async def rollout_once(policy: Policy, env_name: str, task_index: int, args, *, 
             values_state = await live_values(env)
             kept = prune_elements(elements, obs.instruction or "")
             if args.modality == "multimodal":
-                shot = f"{tmpdir}/{env_name}_{task_index}_{len(steps)}.png"
+                shot = f"{shot_dir}/{env_name}_{task_index}_{len(steps)}.png"
                 marks = render_marked_screenshot(obs.screenshot, kept, shot)
                 if not marks:
                     break
@@ -699,7 +710,7 @@ async def rollout_once(policy: Policy, env_name: str, task_index: int, args, *, 
                     values_state=values_state,
                 )
             assignment, inputs, letter_ids = policy.encode(task)
-            log_probs = policy.log_probs(inputs, letter_ids, adapter="policy", grad=False)
+            log_probs = policy.log_probs(inputs, letter_ids, adapter=POLICY_ADAPTER, grad=False)
             if sample:
                 probs = (log_probs / args.sample_temperature).exp()
                 probs = probs / probs.sum()
@@ -774,7 +785,7 @@ def accumulate_batch_grads(policy: Policy, group: list[tuple], args) -> tuple[bo
         total_log_prob = 0.0
         for task, letter_ids, choice in steps:
             _, inputs, _ = policy.encode(task)
-            log_probs = policy.log_probs(inputs, letter_ids, adapter="policy", grad=False)
+            log_probs = policy.log_probs(inputs, letter_ids, adapter=POLICY_ADAPTER, grad=False)
             total_log_prob += float(log_probs[choice].item())
             del inputs
         confidence = float(math.exp(total_log_prob / n_steps))
@@ -785,7 +796,7 @@ def accumulate_batch_grads(policy: Policy, group: list[tuple], args) -> tuple[bo
         for task, letter_ids, choice in steps:
             _, inputs, _ = policy.encode(task)
             ref = policy.log_probs(inputs, letter_ids, adapter="ref", grad=False).detach()
-            log_probs = policy.log_probs(inputs, letter_ids, adapter="policy", grad=True)
+            log_probs = policy.log_probs(inputs, letter_ids, adapter=POLICY_ADAPTER, grad=True)
             kl_t = (log_probs.exp() * (log_probs - ref.to(log_probs.device))).sum()
             step_loss = ((-advantage / n_steps) + args.cal_weight * cal_coefficient) * log_probs[
                 choice
@@ -839,11 +850,17 @@ async def train_async(args: argparse.Namespace) -> None:
         n_batches = 0
         for env_name, task_index in instances:
             group = []
-            for _ in range(args.samples):
-                reward, steps = await rollout_once(policy, env_name, task_index, args, sample=True)
-                group.append((reward, steps))
-            optim.zero_grad()
-            ok, stats = accumulate_batch_grads(policy, group, args)
+            with tempfile.TemporaryDirectory(prefix="cua_s1_rl_") as group_dir:
+                for episode in range(args.samples):
+                    shot_dir = Path(group_dir) / str(episode)
+                    shot_dir.mkdir()
+                    reward, steps = await rollout_once(
+                        policy, env_name, task_index, args, sample=True, shot_dir=str(shot_dir)
+                    )
+                    group.append((reward, steps))
+                optim.zero_grad()
+                # Re-reads the screenshots, so it runs before they are removed.
+                ok, stats = accumulate_batch_grads(policy, group, args)
             if not ok:
                 continue
             torch.nn.utils.clip_grad_norm_(trainable, args.max_grad_norm)
@@ -879,8 +896,8 @@ async def train_async(args: argparse.Namespace) -> None:
         )
         # Only the trainable adapter is written; `ref` stays the frozen
         # supervised anchor and is not part of the artifact.
-        policy.model.set_adapter("policy")
-        policy.model.save_pretrained(str(out_dir), selected_adapters=["policy"])
+        policy.model.set_adapter(POLICY_ADAPTER)
+        policy.model.save_pretrained(str(out_dir), selected_adapters=[POLICY_ADAPTER])
         policy.tokenizer.save_pretrained(str(out_dir))
 
     (out_dir / "train_config.json").write_text(

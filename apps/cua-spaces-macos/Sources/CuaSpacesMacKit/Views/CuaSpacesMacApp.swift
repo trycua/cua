@@ -441,7 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // open, every tile asks for one no older than the open interval.
         let thumbnails = model.thumbnails
         let openAge = TimeInterval(SpaceThumbnails.policy.openIntervalMs) / 1000
-        controller.thumbnail = { id in await thumbnails.refresh(id, maxAge: openAge) }
+        controller.refreshThumbnail = { id in await thumbnails.refresh(id, maxAge: openAge) }
         // Closed too: running Spaces' thumbnails stay a minute or two old
         // (paused while the app is hidden or in Low Power Mode).
         thumbnails.keepFresh(running: { model.streamableSpaceIds })

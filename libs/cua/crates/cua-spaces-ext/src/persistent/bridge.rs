@@ -922,7 +922,7 @@ impl AgentTools {
         // What the card is about, bound to the content: the full commit and
         // the numbers git can recompute from it. After the answer the host
         // checks the bundle against exactly this before pushing.
-        let binding = ht::Binding::from(&m);
+        let mut binding = ht::Binding::from(&m);
         let limits = ht::PushLimits::from_env();
         if !conn.ready(m.ssh_remote) {
             let _ = space
@@ -961,7 +961,11 @@ impl AgentTools {
             Some(account.as_str()),
             from,
         )
-        .await;
+        .await
+        .map(|(card, detail)| {
+            binding.shown = Some(detail);
+            card
+        });
         let (seq, decision) = match ht::ask_owner_card(
             &store,
             ht::REPO_PUSH,

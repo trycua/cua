@@ -664,6 +664,24 @@ async fn never_more_spaces_than_max_runners() {
 }
 
 #[tokio::test]
+async fn a_space_that_cannot_be_deleted_counts_towards_max_runners() {
+    let h = H::new("image = \"ghcr.io/trycua/linux:24.04\"\nmax_runners = 1");
+    h.pool.tick_and_provision().await;
+    let (_, space) = h.slot_space(0);
+    h.spaces.edit(&space, |g| g.runner = FakeRunner::Gone);
+    *h.spaces.delete_failures.lock().unwrap() = 3;
+    for _ in 0..3 {
+        h.advance(11);
+        h.pool.tick_and_provision().await;
+        assert_eq!(h.spaces.ids(), [space.as_str()], "its VM still runs");
+    }
+    h.advance(11);
+    h.pool.tick_and_provision().await;
+    let ids = h.spaces.ids();
+    assert!(ids.len() == 1 && ids[0] != space, "replaced: {ids:?}");
+}
+
+#[tokio::test]
 async fn failures_back_off_exponentially_up_to_five_minutes() {
     let h = H::new("max_runners = 1");
     for _ in 0..10 {

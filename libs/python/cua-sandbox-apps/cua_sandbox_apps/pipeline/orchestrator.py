@@ -142,6 +142,7 @@ async def run_orchestrator(
 
     # Build work queue: (entry, os) pairs not yet done
     skipped_webapp = 0
+    skipped_hallucinated = 0
     skipped_os = 0
     work = []
     for entry in entries:
@@ -154,15 +155,28 @@ async def run_orchestrator(
         if entry.get("app_type") in ("webapp", "library"):
             skipped_webapp += 1
             continue
-        entry_os = entry.get("os_support", [])
+        # Software nobody could find: an installer for it could only fetch what
+        # somebody else publishes under that name.
+        if entry.get("hallucinated"):
+            skipped_hallucinated += 1
+            continue
+        entry_os = entry.get("os_support") or []
         for os_type in supported_os:
             if os_type not in entry_os:
                 skipped_os += 1
                 continue
+            # Once per app: the catalog can hold two entries of one app, and
+            # their agents would write the same files at the same time.
             if f"{app_id}/{os_type}" not in already_done:
+                already_done.add(f"{app_id}/{os_type}")
                 work.append((entry, os_type))
 
-    logger.info("Skipped: %d webapps, %d OS mismatches", skipped_webapp, skipped_os)
+    logger.info(
+        "Skipped: %d webapps, %d not found to exist, %d OS mismatches",
+        skipped_webapp,
+        skipped_hallucinated,
+        skipped_os,
+    )
 
     if limit:
         work = work[:limit]
@@ -182,12 +196,14 @@ async def run_orchestrator(
         async with sem:
             app_name = entry.get("name", "unknown")
             logger.info("Creating: %s / %s", app_name, os_type)
-            ok = await create_installer_from_entry(
+            result = await create_installer_from_entry(
                 entry,
                 os_type,
                 apps_dir,
                 strict_install_verify=strict_install_verify,
             )
+            # None: it did not finish. False: recorded as not installable.
+            ok = result is not None and result.get("verification_passed") is not False
             if ok:
                 logger.info("SUCCESS: %s / %s", app_name, os_type)
             else:

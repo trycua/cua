@@ -94,7 +94,7 @@ cua-driver run_steps '{"session":"run-1","steps":[
 ```
 
 - `tool` is one of `click`, `hover`, `set_value`, `type_text`, `press_key`, `scroll`, `drag`; `args` are exactly that tool's arguments. A step only acts: it finds no target, waits for nothing and checks nothing. Observation tools do not run inside a batch, except that a `get_window_state` as the last step is the observation (merged with `observe`). Run `describe run_steps` and `describe <tool>` for schemas. Up to 64 steps. `delivery_mode` on `run_steps` is the default for steps that set none.
-- Name the window once: `pid` and `window_id` on `run_steps` itself are the default for every step that names none.
+- Name the window once: `pid` and `window_id` on `run_steps` itself are the default for every step that names none. A step with `scope:"desktop"` and no window of its own acts on the desktop, like the same direct call. On Linux, use `coordinate_frame:"desktop"` without `scope` to send `get_desktop_state` pixels to the default window.
 - A step whose `element_token` went stale because an earlier step re-rendered the window fails and ends the batch. Read the window again and continue with fresh tokens.
 - Every step is validated before the first runs, so a malformed step changes nothing. Each step then passes the same session, permission, capability-manifest and approval checks as a direct call; a batch grants nothing a single call lacks, and a refused step ends the batch like any other failure.
 - A batch has one session. Set `session` on `run_steps`; a step may repeat it but not name another.
@@ -123,7 +123,9 @@ cua-driver get_desktop_state '{"session":"run-1","screenshot_out_file":"/absolut
 # Read after.png and verify the intended outcome.
 ```
 
-Desktop calls use the portable `display_id:"primary"` target. Do not assume arbitrary display IDs work. A desktop action does not change the modality or authority of later calls; the next action can target a window again.
+Omit `display_id` or use `"primary"` for the default desktop. To select a single monitor, run `cua-driver get_desktop_state '{"metadata_only":"display"}'` and choose a powered entry in `monitors`. Pass its exact `display_id` at the top level of each screenshot request and inside the action's `target`. Use the image's own pixels, even when the display has a negative origin or a different scale.
+
+Each session keeps a separate current screenshot for each display ID. A `capture_id` must match the selected display. After a display moves or disconnects, refresh the monitor list and capture again. The next action can target a window as usual.
 
 ## Verify and stop
 

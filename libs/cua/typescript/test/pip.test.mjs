@@ -255,3 +255,29 @@ test("a canvas that cannot be captured leaves no empty PiP window", async () => 
   assert.equal(windows[0].closed, true)
   assert.equal(pip.current, null)
 })
+
+test("a refused PiP does not bring back one closed meanwhile", async () => {
+  const { host, windows } = documentPipWindow()
+  const pip = new PictureInPicture({ window: host })
+  await pip.open(win1, fakeCanvas())
+  const seen = []
+  pip.subscribe((s) => seen.push(s && pipKey(s)))
+  const { requestWindow } = host.documentPictureInPicture
+  let refuse
+  host.documentPictureInPicture.requestWindow = () => new Promise((_, reject) => (refuse = reject))
+
+  // Refused while the open one stays: it is still the current one.
+  const kept = pip.open(desktopSource, fakeCanvas())
+  refuse(new Error("needs a user gesture"))
+  await assert.rejects(kept, /user gesture/)
+  assert.ok(pip.isOpen(win1))
+
+  const refused = pip.open(desktopSource, fakeCanvas())
+  windows[0].close()
+  refuse(new Error("needs a user gesture"))
+  await assert.rejects(refused, /user gesture/)
+  assert.equal(pip.current, null)
+  assert.deepEqual(seen, [null])
+  host.documentPictureInPicture.requestWindow = requestWindow
+  assert.notEqual(await pip.toggle(win1, fakeCanvas()), null, "it opens again")
+})

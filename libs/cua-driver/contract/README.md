@@ -50,6 +50,15 @@ explicit `ActionTarget`, and an explicit `InputDeliveryMode`, and returns
 See the [0.8 SDK contract migration](../docs/native-window-sdk-migration.md)
 for the intentional SDK break and unchanged CLI/MCP wire forms.
 
+The optional `default_apps` field in a `list_apps` reply maps each available
+category to `{name, identifier, source}`. The identifier is a macOS bundle ID,
+a Linux desktop file ID without `.desktop`, or a Windows app ID or executable
+basename. The source is `os_default`, `running`, or `installed`. A category
+with no permitted choice is omitted. Send `{"defaults_only":true}` to read
+just this summary with empty `apps` and `processes` arrays. The existing typed
+`list_apps` method still returns the inventory. Use the SDK's `default_apps`
+method for the typed summary.
+
 On macOS, an element's application-defined actions are published in the optional
 `custom_actions` output field as `{name, raw}` records. `name` is the readable
 action label; `raw` is the exact action envelope supplied by the application.

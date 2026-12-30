@@ -466,7 +466,10 @@ impl JobSpec {
             on: String::new(),
             bundle: p.bundle.clone(),
             run_id: p.run_id.clone(),
-            accelerator: normalize_accelerator(&p.accelerator).unwrap_or_default(),
+            // One this host does not know stays as it is: `invalid` refuses
+            // it, where dropping it would run the job without its GPU.
+            accelerator: normalize_accelerator(&p.accelerator)
+                .unwrap_or_else(|_| p.accelerator.clone()),
             retries: 0,
             services: p.services.clone(),
             shared_with: String::new(),
@@ -522,7 +525,7 @@ impl JobSpec {
         if self.run_id.len() > MAX_ID || self.run_id.contains(char::is_control) {
             return Some(format!("a run id is at most {MAX_ID} characters"));
         }
-        None
+        normalize_accelerator(&self.accelerator).err()
     }
 }
 
@@ -853,6 +856,25 @@ mod tests {
         assert!(!said.contains("s3cret-value"), "{said}");
         assert!(said.contains("API_TOKEN") && said.contains("j-1"), "{said}");
         assert!(said.contains("4096 bytes") && said.len() < 1000, "{said}");
+    }
+
+    /// A GPU request this host cannot read is refused, never run without one.
+    #[test]
+    fn an_unknown_accelerator_is_refused_not_dropped() {
+        let ask = |accelerator: &str| {
+            JobSpec::from_pb(&pb::HostJobSpec {
+                job_id: "j".into(),
+                attempt: 1,
+                argv: vec!["true".into()],
+                accelerator: accelerator.into(),
+                ..Default::default()
+            })
+        };
+        let why = ask("tpu:16GB").invalid().expect("refused");
+        assert!(why.contains("tpu"), "{why}");
+        assert_eq!(ask("CUDA").accelerator, "nvidia");
+        assert_eq!(ask("CUDA").invalid(), None);
+        assert_eq!(ask("").invalid(), None);
     }
 
     #[test]

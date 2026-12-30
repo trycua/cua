@@ -606,7 +606,7 @@ Everything the relay keeps lives next to the state file, on one volume:
 | Audit log | `<devices>.audit.jsonl` | One fsynced line per event; the last 5000 per account and nothing older than `CUA_RELAY_AUDIT_RETENTION_DAYS` in memory; rewritten when trimmed lines pass 50 000 and at once when entries expire by age. A failed write drops the event (counted). |
 | Device sessions | `<devices>.sessions.jsonl` | One fsynced line per session opened or ended; rewritten with the live ones when it holds 4096 lines more than twice their number. Best effort: a lost line only costs a client a new session (an ended device's sessions are refused regardless). |
 | Mesh registry | `<state>.mesh.json` | Compact JSON, one coalesced write per burst of changes (off the async workers), retried with backoff on failure. A new node waits for the write that covers it; a pairing is confirmed only once saved. Soft state: nodes register again on reconnect. Endpoint addresses nodes report are never written to it. |
-| Pools | `<state>.pool/<account>/` | `log.jsonl` and `terminal.txt` appended (fsynced) per append; `lease.json`, `keys.json`, `snapshot.bin` replaced whole. A failed append is cut back (no torn line) and answered `500 storage`. |
+| Pools | `<state>.pool/<account>/` | `log.jsonl` and `terminal.txt` appended (fsynced) per append; `lease.json`, `keys.json`, `snapshot.bin` replaced whole. A new snapshot is written as `snapshot-<seq>.bin` and becomes `snapshot.bin` once `lease.json` names its seq, so a stop in between leaves the old one or the new one, never a mix. A failed append is cut back (no torn line) and answered `500 storage`. |
 | Pairing codes | `<state>.pairing.json` | Compact JSON, rewritten (streamed) per mint, spend or revoke. A failed write refuses the mint or spend (`500`); the code stays as it was. |
 | Space settings | `<state>.spaces.json` | Compact JSON of each account's default Space and fallback, rewritten (streamed) per change. A failed write refuses the change (`500`). |
 | Pending deletions | `<state>.pending-deletions.json` | Compact JSON of removed computers' Spaces still to delete on them, rewritten (streamed) per removal and ack; records older than 90 days are dropped. A failed write refuses the removal (`500`, nothing removed). |
@@ -888,6 +888,16 @@ removed: registering the same key again as a computer does not undo it.
   restricts account tokens to the listed OAuth clients (`azp`). Unset accepts
   any client of the issuer, as before. With phone support on, set it to the
   clients meant for this relay (the CLI, the apps and `cua-spaces-mobile`).
+- **Connected chats** (ChatGPT, Claude.ai, through Cua's remote gateway) are a
+  caller class of their own, off until `CUA_RELAY_OIDC_AUTHORIZED_PARTIES` lists
+  `cua-live-mcp`. That client's token, with `cua_live_client` `chatgpt` or
+  `claude`, opens `POST /m/<computer>/cua.live.v1.LiveConnector/Call` on a Cua
+  Live computer its account owns. `GET /v1/machines` lists those computers for it
+  (id, name, role, online, sharing, confirmed and the `cua.live` mark, nothing
+  else). Everything else on the relay answers it with 403. No phone,
+  computer, ticket or share opens that path. The assertion says
+  `dcls: "connector"` and `client`. It needs path mode (with a host domain,
+  `CUA_RELAY_KEEP_PATH_MODE=on`).
 - **The push key.** `CUA_PUSH_APNS_KEY_FILE` must be readable by its owner
   only (`0600` or `0400`); the relay refuses to start with a looser one and
   never logs the key.

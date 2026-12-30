@@ -354,6 +354,36 @@ except FileNotFoundError:
             {"capture_id": "capture-123", "options": {}},
         )
 
+    def test_embedded_exclusion_and_lock_surface(self) -> None:
+        from cua_driver import (
+            ActiveContext, CaptureFilter, CuaDriver, DefaultApps, ExcludedAppsPolicy,
+            PreferredApp, PreferredAppSource,
+            ScreenLockState, ScreenLockStatus,
+        )
+
+        async def scenario() -> None:
+            self.assertEqual(CaptureFilter().include_window_ids, [])
+            policy = ExcludedAppsPolicy(password_managers=True)
+            driver = CuaDriver.create_with_excluded_apps(policy)
+            try:
+                defaults = await driver.default_apps()
+                self.assertIsInstance(defaults, DefaultApps)
+                if defaults.browser is not None:
+                    self.assertIsInstance(defaults.browser, PreferredApp)
+                    self.assertIsInstance(defaults.browser.source, PreferredAppSource)
+                state = await driver.screen_lock()
+                self.assertIsInstance(state, ScreenLockStatus)
+                self.assertEqual(state.screen_locked, state.state == ScreenLockState.LOCKED)
+                context = await driver.active_context()
+                self.assertIsInstance(context, ActiveContext)
+                if context.excluded or context.screen_locked:
+                    self.assertIsNone(context.window_title)
+                    self.assertIsNone(context.url_or_document)
+            finally:
+                await driver.shutdown()
+
+        asyncio.run(scenario())
+
     def test_generated_python_sdk_can_own_the_runtime_in_process(self) -> None:
         from cua_driver import CuaDriver, DriverExecutionMode
 

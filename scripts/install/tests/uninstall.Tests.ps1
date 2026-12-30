@@ -54,6 +54,61 @@ Describe 'helpers' {
     }
 }
 
+Describe 'Invoke-OtherUninstaller' {
+    BeforeEach {
+        $script:Ran = Join-Path ([IO.Path]::GetTempPath()) ("cua-ps-ran-" + [Guid]::NewGuid().ToString('N'))
+        $DryRun = [switch]$false
+        $script:Failed = $false
+        # One answer per connection; the script it serves leaves a file behind.
+        $script:Listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $script:Listener.Start()
+        $script:Base = "http://127.0.0.1:$($script:Listener.LocalEndpoint.Port)"
+        $script:Server = [PowerShell]::Create()
+        [void]$script:Server.AddScript({
+                param($Listener, $Ran)
+                while ($true) {
+                    $client = $Listener.AcceptTcpClient()
+                    $stream = $client.GetStream()
+                    $reader = [IO.StreamReader]::new($stream)
+                    $path = ($reader.ReadLine() -split ' ')[1]
+                    while ($reader.ReadLine()) { }
+                    $location = @{ '/ok' = '/script'; '/file' = 'file:///etc/hosts'; '/plain' = "http://0.0.0.0:$($Listener.LocalEndpoint.Port)/script" }[$path]
+                    $body = "Set-Content -LiteralPath '$Ran' -Value ran"
+                    $answer = if ($location) { "HTTP/1.1 302 Found`r`nLocation: $location`r`nContent-Length: 0`r`nConnection: close`r`n`r`n" }
+                    else { "HTTP/1.1 200 OK`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n$body" }
+                    $bytes = [Text.Encoding]::ASCII.GetBytes($answer)
+                    $stream.Write($bytes, 0, $bytes.Length)
+                    $client.Close()
+                }
+            }).AddArgument($script:Listener).AddArgument($script:Ran)
+        [void]$script:Server.BeginInvoke()
+    }
+    AfterEach {
+        $script:Listener.Stop()
+        $script:Server.Dispose()
+        Remove-Item -Force -LiteralPath $script:Ran -ErrorAction SilentlyContinue
+    }
+
+    It 'runs what an allowed redirect leads to' {
+        Invoke-OtherUninstaller 'cua-driver' "$script:Base/ok" *>&1 | Out-Null
+        $script:Failed | Should -BeFalse
+        Test-Path -LiteralPath $script:Ran | Should -BeTrue
+    }
+
+    It 'refuses a redirect to <_> before it is requested' -ForEach 'plain', 'file' {
+        $out = Invoke-OtherUninstaller 'cua-driver' "$script:Base/$_" *>&1 | Out-String
+        $out | Should -Match 'refusing a redirect to a non-HTTPS URL'
+        $script:Failed | Should -BeTrue
+        Test-Path -LiteralPath $script:Ran | Should -BeFalse
+    }
+
+    It 'never lets an HTTPS download continue on plain HTTP, also on this computer' {
+        Test-DownloadUrl 'https://cua.ai/x' $false | Should -BeTrue
+        Test-DownloadUrl "$script:Base/x" $false | Should -BeFalse
+        Test-DownloadUrl 'http://cua.ai/x' $true | Should -BeFalse
+    }
+}
+
 Describe 'Invoke-CuaUninstall' {
     BeforeEach {
         $script:Root = Join-Path ([IO.Path]::GetTempPath()) ("cua-ps-uninstall-" + [Guid]::NewGuid().ToString('N'))
@@ -150,6 +205,47 @@ Describe 'Invoke-CuaUninstall' {
                 $_ -like 'credential *' -or $_ -like 'user-path *' -or
                 ($_ -like 'cua*' -and $_ -notlike '*sandbox ls --local*' -and $_ -notlike '*agents remove --help' -and $_ -notlike '*agents remove * --dry-run')
             }) | Should -BeNullOrEmpty
+    }
+
+    It 'removes the programs installed next to the CLI, and the folder once it is empty' {
+        $Yes = [switch]$true
+        $names = 'cua-netgw.exe', 'cua-spacesd-linux-aarch64', 'cua-spacesd-linux-x86_64', 'cua.exe.old-0123456789abcdef0123456789abcdef'
+        foreach ($name in $names) { Set-Content -LiteralPath (Join-Path $script:Bin $name) -Value 'x' }
+        $DryRun = [switch]$true
+        $out = Invoke-CuaUninstall *>&1 | Out-String
+        foreach ($name in $names) {
+            $out | Should -Match ([regex]::Escape("[dry-run] remove $(Join-Path $script:Bin $name)"))
+            Join-Path $script:Bin $name | Should -Exist
+        }
+        $DryRun = [switch]$false
+        Invoke-CuaUninstall *>&1 | Out-Null
+        Test-Path -LiteralPath $script:Bin | Should -BeFalse
+    }
+
+    It 'leaves the programs next to a cua.exe that is not the Cua CLI, and files that are not ours' {
+        $Yes = [switch]$true
+        $other = Join-Path $script:Root 'other'
+        $Prefix = $other
+        New-Item -ItemType Directory -Force -Path (Join-Path $other 'bin') | Out-Null
+        Set-Content -LiteralPath (Join-Path $other 'bin/cua.exe') -Value 'something else'
+        Set-Content -LiteralPath (Join-Path $other 'bin/cua-netgw.exe') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Bin 'cua.exe.old-mine') -Value 'x'
+        Invoke-CuaUninstall *>&1 | Out-Null
+        Join-Path $other 'bin/cua-netgw.exe' | Should -Exist
+        @(Get-ChildItem -LiteralPath $script:Bin).Name | Should -Be @('cua.exe.old-mine')
+    }
+
+    It 'reads a relative -Prefix from the current folder' {
+        $Yes = [switch]$true
+        $Prefix = 'tools'
+        $bin = Join-Path (Join-Path $script:Root 'tools') 'bin'
+        New-Item -ItemType Directory -Force -Path $bin | Out-Null
+        Set-Content -LiteralPath (Join-Path $bin 'cua.exe') -Value 'fake cua'
+        $script:UserPath = "C:\Windows;$bin"
+        Push-Location -LiteralPath $script:Root
+        try { Invoke-CuaUninstall *>&1 | Out-Null } finally { Pop-Location }
+        Test-Path -LiteralPath $bin | Should -BeFalse
+        $script:UserPath | Should -Be 'C:\Windows'
     }
 
     It 'removes programs and settings by default and keeps Spaces data' {
@@ -275,6 +371,25 @@ Describe 'Invoke-CuaUninstall' {
         $env:CUA_HOME = $other
         Invoke-CuaUninstall *>&1 | Out-Null
         Test-Path (Join-Path $other 'notes.txt') | Should -BeTrue
+    }
+
+    It 'keeps the files of a CUA_HOME that is not only Cua''s without -DeleteSpaces' {
+        $Yes = [switch]$true
+        $other = Join-Path $script:Root 'elsewhere'
+        # The second folder holds a Cua file, but is one Cua never owns alone.
+        foreach ($folder in $other, $script:Local) {
+            foreach ($name in 'bin', 'config', 'cache') {
+                New-Item -ItemType Directory -Force -Path (Join-Path $folder $name) | Out-Null
+                Set-Content -LiteralPath (Join-Path (Join-Path $folder $name) 'mine.txt') -Value 'mine'
+            }
+        }
+        Set-Content -LiteralPath (Join-Path $script:Local 'credentials.json') -Value 'mine'
+        foreach ($folder in $other, $script:Local) {
+            $env:CUA_HOME = $folder
+            Invoke-CuaUninstall *>&1 | Out-Null
+            foreach ($name in 'bin', 'config', 'cache') { Test-Path (Join-Path (Join-Path $folder $name) 'mine.txt') | Should -BeTrue }
+        }
+        Test-Path (Join-Path $script:Local 'credentials.json') | Should -BeTrue
     }
 
     It 'says so and succeeds when nothing is installed' {

@@ -11,25 +11,97 @@ use serde_json::{json, Value};
 const CLI_FIXTURE: &str = include_str!("../../../../compat-fixtures/cli.json");
 const MCP_FIXTURE: &str = include_str!("../../../../compat-fixtures/mcp.json");
 
+fn cli_fixture() -> Value {
+    serde_json::from_str(CLI_FIXTURE).expect("valid CLI fixture")
+}
+
+/// Stdout of a command that must succeed.
+fn run(args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+        .args(args)
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .output()
+        .expect("run cua-driver");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("UTF-8 output")
+}
+
+fn run_json(args: &[&str]) -> Value {
+    serde_json::from_str(&run(args)).unwrap_or_else(|error| panic!("{args:?}: {error}"))
+}
+
+/// The entry named `name` in a JSON list of commands.
+fn command<'a>(list: &'a Value, name: &str) -> &'a Value {
+    let mut entries = list.as_array().expect("command list").iter();
+    entries
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("the public command `{name}` is gone"))
+}
+
+/// A public command or option may only go away together with its line in
+/// `cli.json`, which is an explicit compatibility decision.
+#[test]
+fn no_public_command_is_removed() {
+    let fixture = cli_fixture();
+    let docs = run_json(&["dump-docs", "--type", "cli"]);
+    let manifest = run_json(&["manifest"]);
+
+    let expected = &fixture["manifest"];
+    assert_eq!(manifest["schema_version"], expected["schema_version"]);
+    semver::Version::parse(manifest["binary_version"].as_str().expect("binary_version"))
+        .expect("binary_version is a semantic version");
+    assert_eq!(manifest["mcp_invocation"]["args"], expected["mcp_args"]);
+    assert!(
+        manifest["mcp_invocation"]["command"]
+            .as_str()
+            .is_some_and(|path| std::path::Path::new(path).is_file()),
+        "{manifest}"
+    );
+
+    for (name, options) in fixture["commands"].as_object().expect("commands") {
+        let documented = command(&docs["commands"], name);
+        assert_eq!(documented["hidden"], false, "{name}");
+        let listed = command(&manifest["subcommands"], name);
+        for option in options.as_array().expect("options") {
+            let (option, kind) = (option[0].as_str().unwrap(), &option[1]);
+            assert!(
+                listed["args"]
+                    .as_array()
+                    .expect("args")
+                    .iter()
+                    .any(|arg| arg["name"] == option && arg["type"] == *kind),
+                "manifest: `{name}` lost {option} ({kind})"
+            );
+            if let Some(long) = option.strip_prefix("--") {
+                assert!(
+                    ["options", "flags"].iter().any(|kind| documented[kind]
+                        .as_array()
+                        .expect("documented options")
+                        .iter()
+                        .any(|entry| entry["name"] == long)),
+                    "dump-docs: `{name}` lost {option}"
+                );
+            }
+        }
+    }
+
+    for (name, subcommands) in fixture["subcommands"].as_object().expect("subcommands") {
+        let documented = &command(&docs["commands"], name)["subcommands"];
+        for subcommand in subcommands.as_array().expect("subcommand names") {
+            command(documented, subcommand.as_str().unwrap());
+        }
+    }
+}
+
 /// Installers, host apps, the SDKs and CI pass these options. `--help` after
 /// them runs nothing, and the parser still refuses one it does not know.
 #[test]
 fn integration_command_lines_still_parse() {
-    let fixture: Value = serde_json::from_str(CLI_FIXTURE).expect("valid CLI fixture");
-    let run = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-            .args(args)
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-            .output()
-            .expect("run cua-driver");
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).expect("UTF-8 output")
-    };
-
+    let fixture = cli_fixture();
     let help = run(&["--help"]);
     for line in fixture["help_lines"].as_array().expect("help lines") {
         let line = line.as_str().expect("help line string");

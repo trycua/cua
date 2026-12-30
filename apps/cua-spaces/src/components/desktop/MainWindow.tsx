@@ -187,7 +187,7 @@ export function MainWindow({
   const sync = useSpacesSync(bridge, dispatch, now);
   // Devices: read quietly while signed in; a device asking for approval
   // posts a notification and opens the approval sheet.
-  const devices = useDevices(devicesBridge, Boolean(sync.identity), now);
+  const devices = useDevices(devicesBridge, sync.identity || null, now);
   const [banner, setBanner] = useState<Banner>(null);
   // Stable, so Settings and first run keep one subscription to the auth events
   // (a new object each render would resubscribe and could miss one).
@@ -1228,24 +1228,24 @@ function SpaceDetail({
 }) {
   const t = useT("spaces");
   const [shot, setShot] = useState<string | null>(null);
-  const alive = useRef(true);
   const reachable = Boolean(space.sdk?.reachable);
 
   useEffect(() => {
-    alive.current = true;
-    if (!space.sdk || !reachable) return;
+    if (!reachable) return;
+    let stopped = false;
     const grab = () =>
       bridge
         .screenshot(space.id, 1280)
-        .then((url) => alive.current && setShot(url))
+        .then((url) => !stopped && setShot(url))
         .catch(() => {});
     void grab();
     const timer = window.setInterval(grab, SCREENSHOT_MS);
     return () => {
-      alive.current = false;
+      stopped = true;
       window.clearInterval(timer);
     };
-  }, [bridge, space.id, space.sdk, reachable]);
+    // Not `space.sdk`: every update of the list makes a new one, four a second while a Space is created.
+  }, [bridge, space.id, reachable]);
 
   const section = (title: string) => {
     switch (title) {

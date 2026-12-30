@@ -13,7 +13,7 @@ use cua_proto::env::v1::*;
 use futures_util::StreamExt as _;
 use tonic::{Code, Request, Response, Status};
 
-use crate::context::ServerContext;
+use crate::context::{GuestPower, ServerContext};
 use crate::error::status;
 use crate::provider::ServiceProvider;
 use crate::services::diagnose::DiagnoseState;
@@ -565,7 +565,7 @@ fn sized(total: u64, free: u64) -> (u64, u64) {
     }
 }
 
-async fn run_power_command(mode: ShutdownMode) {
+pub(crate) async fn run_power_command(mode: ShutdownMode) {
     let args: &[&str] = match (mode, cfg!(windows)) {
         (ShutdownMode::GuestPoweroff, false) => &["shutdown", "-h", "now"],
         (ShutdownMode::GuestReboot, false) => &["shutdown", "-r", "now"],
@@ -793,7 +793,7 @@ impl SystemService for SystemServiceImpl {
                 "gateway bootstrap: token installed by the first Init; bootstrap mode ended"
             );
             if let Some(path) = &self.ctx.config().bootstrap_token_file {
-                match persist_token(path, &body.token) {
+                match crate::token_file::write_token_atomically(path, Some(&body.token), None) {
                     Ok(()) => {
                         tracing::info!(path = %path.display(), "bootstrap token persisted (0600)")
                     }
@@ -1008,9 +1008,10 @@ impl SystemService for SystemServiceImpl {
                 ShutdownMode::DriverExit => ctx.request_shutdown(false),
                 ShutdownMode::DriverRestart => ctx.request_shutdown(true),
                 ShutdownMode::GuestPoweroff | ShutdownMode::GuestReboot => {
-                    ctx.request_shutdown(false);
-                    tokio::time::sleep(grace.min(Duration::from_secs(60))).await;
-                    run_power_command(mode).await;
+                    ctx.request_guest_power(GuestPower {
+                        mode,
+                        grace: grace.min(Duration::from_secs(60)),
+                    });
                 }
                 ShutdownMode::Unspecified => {}
             }
@@ -1226,23 +1227,6 @@ mod phone_ticket_tests {
         limit_phone_ticket(&mut short, &mut body);
         assert_eq!(short, Duration::from_secs(30));
     }
-}
-
-/// Writes the bootstrap token to `path` with mode 0600 (atomic rename).
-fn persist_token(path: &std::path::Path, token: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp)?;
-        std::io::Write::write_all(&mut file, format!("{token}\n").as_bytes())?;
-        file.sync_all()?;
-    }
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
 }
 
 /// Stores the CA bundle for new processes and, as root on Linux, adds it to

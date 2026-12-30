@@ -299,6 +299,88 @@ async fn a_durable_copy_that_is_not_recorded_is_deleted() {
     assert!(knobs.spaces.lock().unwrap().is_empty());
 }
 
+/// A durable Space deleted while its host is down and created again under its
+/// name: the old copy is still deleted once the host answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_created_again_still_deletes_the_copy_on_a_host_that_was_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let (coord, knobs) = lab(dir.path()).await;
+    coord
+        .durable_create("work", DurableSpec::default())
+        .await
+        .unwrap();
+    let old = knobs.spaces.lock().unwrap()[0].local_space.clone();
+    knobs.down.store(true, Ordering::SeqCst);
+    wait_for("the host is down", Duration::from_secs(20), async || {
+        coord
+            .nodes()
+            .iter()
+            .any(|n| n.health == "down")
+            .then_some(())
+    })
+    .await;
+    coord.durable_delete("work").await.unwrap();
+    coord
+        .durable_create_later("work", DurableSpec::default())
+        .await
+        .unwrap();
+    knobs.down.store(false, Ordering::SeqCst);
+    wait_for("the new copy", Duration::from_secs(30), async || {
+        let d = coord.durable_get("work").await.ok()?;
+        (d.state == dstate::RUNNING).then_some(())
+    })
+    .await;
+    wait_for(
+        "the old copy is gone",
+        Duration::from_secs(10),
+        async || {
+            let all = knobs.spaces.lock().unwrap();
+            (all.len() == 1 && all[0].local_space != old).then_some(())
+        },
+    )
+    .await;
+    coord.stop();
+}
+
+/// The fencing token goes on across a delete: a holder of the deleted Space
+/// never passes for the holder of the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lease_of_a_deleted_space_never_counts_for_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (coord, _knobs) = lab(dir.path()).await;
+    let ttl = Duration::from_secs(60);
+    coord
+        .durable_create("work", DurableSpec::default())
+        .await
+        .unwrap();
+    let old = coord.durable_acquire("work", "ada", ttl).await.unwrap();
+    coord.durable_delete("work").await.unwrap();
+    assert!(coord.durable_get("work").await.is_err());
+    coord
+        .durable_create("work", DurableSpec::default())
+        .await
+        .unwrap();
+    let new = coord.durable_acquire("work", "bob", ttl).await.unwrap();
+    assert!(new.lease_token > old.lease_token, "{}", new.lease_token);
+    assert!(
+        coord
+            .durable_connection("work", old.lease_token)
+            .await
+            .is_err()
+    );
+    assert!(
+        coord
+            .durable_release("work", old.lease_token)
+            .await
+            .is_err()
+    );
+    coord
+        .durable_renew("work", new.lease_token, ttl)
+        .await
+        .unwrap();
+    coord.stop();
+}
+
 /// A create that takes long holds up neither the other durable Spaces nor the
 /// sessions that do not use it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

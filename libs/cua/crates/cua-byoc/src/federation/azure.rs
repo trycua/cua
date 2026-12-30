@@ -73,6 +73,8 @@ impl Exchange {
             issuer,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                // A redirect would carry the token on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             login_url: login_url.trim_end_matches('/').into(),

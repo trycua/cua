@@ -16,7 +16,7 @@ from e2b.sandbox.commands.command_handle import (
     Stderr,
     Stdout,
 )
-from e2b.sandbox_async.utils import OutputHandler
+from e2b.sandbox_async.utils import OutputHandler, _bounded
 
 # What e2b reports (observed against e2b 2.42 sandboxes): a process killed by
 # a signal exits with -1 and a Go-style error ("signal: killed"); a non-zero
@@ -256,13 +256,14 @@ class AsyncCommandHandle:
         self, data: Union[str, bytes], request_timeout: Optional[float] = None
     ) -> None:
         try:
-            await self._process.write_stdin(data.encode() if isinstance(data, str) else data)
+            raw = data.encode() if isinstance(data, str) else data
+            await _bounded(self._process.write_stdin(raw), request_timeout)
         except Exception as e:  # noqa: BLE001
             raise map_error(e, process=self._pid)
 
     async def close_stdin(self, request_timeout: Optional[float] = None) -> None:
         try:
-            await self._process.close_stdin()
+            await _bounded(self._process.close_stdin(), request_timeout)
         except Exception as e:  # noqa: BLE001
             raise map_error(e, process=self._pid)
 

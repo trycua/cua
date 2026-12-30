@@ -11,6 +11,8 @@ const CUA_VERSION_HEADERS: Record<string, string> = {
 
 const MAX_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1000;
+// Waiting longer would use up the time of the step, and end it as if its outcome were unknown
+const MAX_RETRY_DELAY_MS = 30_000;
 // A step returns a few messages and at most a few screenshots
 const MAX_REPLY_BYTES = 100 * 1024 * 1024;
 
@@ -56,6 +58,14 @@ function parseReply(text: string): AgentResponse {
   };
 }
 
+/** How long the server asks to wait: `Retry-After` is a number of seconds or a date. */
+function getRetryAfterMs(response: Response): number {
+  const value = response.headers.get('retry-after')?.trim() ?? '';
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? 0 : date - Date.now();
+}
+
 function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -78,8 +88,8 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * Run one agent step.
  *
  * A step can click, type or send, so it is repeated automatically only after 429 or 503, where the
- * server declined to handle it. A lost connection, a timeout, 502, 504 or an unreadable reply can
- * all follow a step that already ran, so those are thrown for the user to decide on.
+ * server declined to handle it. A lost connection, a timeout, 408, 409, 502, 504 or an unreadable
+ * reply can all follow a step that already ran, so those are thrown for the user to decide on.
  */
 export async function createAgentResponse(
   agentUrl: string,
@@ -113,12 +123,16 @@ export async function createAgentResponse(
 
     const message = `Request failed: ${response.status}`;
     const declined = response.status === 429 || response.status === 503;
-    if (declined && attempt < MAX_RETRIES) {
+    const retryDelay = Math.max(RETRY_BASE_DELAY_MS * 2 ** attempt, getRetryAfterMs(response));
+    if (declined && attempt < MAX_RETRIES && retryDelay <= MAX_RETRY_DELAY_MS) {
       onRetry?.(attempt + 1, MAX_RETRIES);
-      await delay(RETRY_BASE_DELAY_MS * 2 ** attempt, signal);
+      await delay(retryDelay, signal);
       continue;
     }
-    if (declined || response.status < 500) {
+    // 409 is the usual answer while the same idempotency key is still being handled, and a proxy can
+    // send 408 for a step it already passed on.
+    const outcomeUnknown = response.status === 408 || response.status === 409;
+    if (declined || (response.status < 500 && !outcomeUnknown)) {
       throw new AgentRequestRejectedError(message);
     }
     throw new Error(message);

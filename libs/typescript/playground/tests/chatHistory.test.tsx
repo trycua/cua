@@ -10,6 +10,7 @@ import { createLocalAdapter } from '../src/adapters/local';
 import type { ComputerInfo, PlaygroundAdapters } from '../src/adapters/types';
 import { ChatList } from '../src/components/composed/ChatList';
 import { ComputerList } from '../src/components/composed/ComputerList';
+import { ChatSidebar } from '../src/components/composed/ChatSidebar';
 import { PlaygroundContent } from '../src/components/composed/PlaygroundContent';
 import { Playground } from '../src/components/Playground';
 import { DeferredChatsLoader } from '../src/components/primitives/DeferredChatsLoader';
@@ -214,6 +215,27 @@ describe('switching the sandbox or model of a chat', () => {
   });
 });
 
+describe('New Chat', () => {
+  it.each([
+    ['ChatList', ChatList],
+    ['ChatSidebar', ChatSidebar],
+  ])('works in %s while the open chat could not be loaded', async (_name, List) => {
+    const loadChat = async () => Promise.reject(new Error('offline'));
+    await render(
+      <PlaygroundProvider adapters={makeAdapters([chat('1')], { persistence: { loadChat } })}>
+        <ActiveChat />
+        <List />
+      </PlaygroundProvider>
+    );
+    await open('1');
+    await click(button('New Chat'));
+    expect(playground.state.chats).toHaveLength(2);
+    // That one is blank, so there is no need for another
+    await click(button('New Chat'));
+    expect(playground.state.chats).toHaveLength(2);
+  });
+});
+
 describe('a chat opened because another one was deleted', () => {
   it('loads its history before anything can be sent in it', async () => {
     let finishLoad!: (c: Chat) => void;
@@ -277,6 +299,38 @@ describe('chats that arrive late', () => {
       ['old', 0],
       ['new', 2],
     ]);
+  });
+
+  it('are kept when they arrive before the computers', async () => {
+    let finish!: (computers: ComputerInfo[]) => void;
+    const listComputers = () => new Promise<ComputerInfo[]>((resolve) => (finish = resolve));
+    await render(
+      <PlaygroundProvider
+        adapters={makeAdapters([], { computer: { listComputers } })}
+        initialChats={[]}
+      >
+        <ActiveChat />
+        <DeferredChatsLoader chatsPromise={Promise.resolve([chat('old')])} />
+      </PlaygroundProvider>
+    );
+    await act(async () => finish([]));
+    expect(playground.state.initialized).toBe(true);
+    expect(playground.state.chats.map((c) => c.id)).toEqual(['old']);
+  });
+
+  it('replace the chats of the previous user, and an error, when the adapters change', async () => {
+    const app = (adapters: PlaygroundAdapters) => (
+      <PlaygroundProvider adapters={adapters}>
+        <ActiveChat />
+      </PlaygroundProvider>
+    );
+    await render(app(makeAdapters([chat('first')])));
+    const loadChats = async () => Promise.reject(new Error('Session expired'));
+    await render(app(makeAdapters([], { persistence: { loadChats } })));
+    expect(playground.state.error).toBe('Session expired');
+    await render(app(makeAdapters([chat('second')])));
+    expect(playground.state.chats.map((c) => c.id)).toEqual(['second']);
+    expect(playground.state.error).toBeNull();
   });
 
   it('do not reset the playground when the host renders again with an equal list', async () => {

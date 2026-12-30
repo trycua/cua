@@ -6,8 +6,10 @@ This module tests:
 - The background timeout checker that reaps inactive environments
 """
 
+import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from cua_bench.types import (
@@ -130,6 +132,14 @@ class TestDeserializeAction:
         action = deserialize_action(action_dict)
         assert action.direction == "up"  # Default
         assert action.amount == 100  # Default
+        assert (action.x, action.y) == (None, None)  # The center of the screen
+
+    def test_scroll_action_keeps_its_point(self):
+        """A scroll must reach the environment at the point the client chose."""
+        action = ScrollAction(direction="down", amount=50, x=0, y=300)
+        assert deserialize_action(serialize_action(action)) == action
+        centered = ScrollAction(direction="down", amount=50)
+        assert deserialize_action(serialize_action(centered)) == centered
 
     def test_type_action(self):
         """Test deserializing TypeAction."""
@@ -381,7 +391,6 @@ class TestTimeoutChecker:
     @pytest.fixture
     def idle_env(self, monkeypatch, tmp_path):
         """Reset one fake env through the API, with the server's event loop running."""
-        saved_available = list(worker_server.available_envs)
         saved_active = list(worker_server.active_envs)
         saved_map = dict(worker_server.env_map)
         env = _FakeEnv()
@@ -392,7 +401,6 @@ class TestTimeoutChecker:
             response = client.post("/reset", json={"env_path": str(tmp_path), "timeout": 60})
             assert response.status_code == 200
             yield client, env
-        worker_server.available_envs[:] = saved_available
         worker_server.active_envs[:] = saved_active
         worker_server.env_map.clear()
         worker_server.env_map.update(saved_map)
@@ -412,3 +420,53 @@ class TestTimeoutChecker:
         _, env = idle_env
         _run_one_sweep(monkeypatch, now=time.time() + 3600)
         assert env.closed.wait(timeout=2.0), "released env was never closed"
+
+    @pytest.mark.parametrize("request_kind", ["step", "screenshot"])
+    @pytest.mark.parametrize("age,released", [(1800, False), (7200, True)])
+    def test_sweep_spares_env_running_a_request(
+        self, idle_env, monkeypatch, request_kind, age, released
+    ):
+        """An env in the middle of a slow request is not idle, unless the request hangs."""
+        client, env = idle_env
+        env_id = worker_server.active_envs[0]
+        swept = []
+
+        async def slow(*args):
+            _run_one_sweep(monkeypatch, now=time.time() + age)
+            monkeypatch.setattr(worker_server, "time", time)
+            swept.append(env_id not in worker_server.env_map)
+            return b"png"
+
+        env.step = slow
+        env.session = SimpleNamespace(screenshot=slow)
+        if request_kind == "step":
+            body = {"env_id": env_id, "action": {"type": "WaitAction"}}
+            response = client.post("/step", json=body)
+        else:
+            response = client.get("/screenshot", params={"env_id": env_id})
+        assert response.status_code == 200
+        assert swept == [released]
+
+
+@pytest.mark.parametrize("token_published", [True, False])
+def test_server_shutdown_closes_active_envs(monkeypatch, tmp_path, token_published):
+    """A stopped worker leaves no sandbox running."""
+
+    class SlowEnv(_FakeEnv):
+        finished = False
+
+        async def close(self):
+            await asyncio.sleep(0.2)
+            self.finished = True
+
+    env = SlowEnv()
+    monkeypatch.setattr(worker_server, "make", lambda env_path, split: env)
+    (tmp_path / "main.py").touch()
+    monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+    if token_published:
+        monkeypatch.setenv("OSGYM_WORKER_PORT", "8001")
+    with make_client() as client:
+        assert client.post("/reset", json={"env_path": str(tmp_path)}).status_code == 200
+        assert not env.finished
+    assert env.finished
+    assert worker_server.active_envs == []

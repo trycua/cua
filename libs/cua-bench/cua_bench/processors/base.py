@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -128,8 +129,32 @@ class BaseProcessor(ABC):
 
         return pairs
 
+    @staticmethod
+    def _bbox_of(tag: Any) -> Dict[str, float] | None:
+        """The box in a tag's ``data-bbox-*``; None unless it is four finite numbers."""
+        try:
+            box = {
+                side: float(tag.get(f"data-bbox-{side}")) for side in ("x", "y", "width", "height")
+            }
+        except (TypeError, ValueError):
+            return None
+        return box if all(map(math.isfinite, box.values())) else None
+
+    @staticmethod
+    def _image_reference(path: Path) -> Any:
+        """The image file at ``path`` as a dataset cell that holds no open file.
+
+        ``datasets`` and :meth:`save_jsonl` read a cell's image by its
+        ``filename``, so a run of any size needs neither an open file nor
+        decoded pixels per screenshot.
+        """
+        from PIL import Image
+
+        with Image.open(path) as image:
+            return image
+
     def save_jsonl(self, rows: List[Dict[str, Any]], save_dir: Path, dataset_name: str) -> Path:
-        """Save dataset rows as JSONL file.
+        """Save dataset rows as JSONL file. Images are written as their file paths.
 
         Args:
             rows: List of dataset row dictionaries
@@ -141,11 +166,18 @@ class BaseProcessor(ABC):
         """
         import json
 
+        from PIL import Image
+
+        def image_path(value: Any) -> str:
+            if isinstance(value, Image.Image) and getattr(value, "filename", ""):
+                return str(value.filename)
+            raise TypeError(f"cannot write a {type(value).__name__} as JSON")
+
         save_dir.mkdir(parents=True, exist_ok=True)
         out_path = save_dir / f"{dataset_name}.jsonl"
         with out_path.open("w", encoding="utf-8") as f:
             for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                f.write(json.dumps(r, ensure_ascii=False, default=image_path) + "\n")
         return out_path
 
     def save_to_disk(self, rows: List[Dict[str, Any]], save_dir: Path, dataset_name: str) -> Path:

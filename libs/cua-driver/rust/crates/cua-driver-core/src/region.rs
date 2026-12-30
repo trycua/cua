@@ -3,8 +3,8 @@
 
 //! Coordinates of a delivered image in its full action frame.
 use crate::{
-    image_utils::{CapturedImage, RgbaFrame},
-    os::{Refusal, RefusalCode},
+    image_utils::RgbaFrame,
+    os::{DisplayFrame, Refusal, RefusalCode},
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,26 @@ impl Region {
         }
     }
 
+    /// One transform for the latest image and for an explicitly named capture.
+    /// Crops stay local to the display until this final translation.
+    pub fn transform(
+        self,
+        origin: (i32, i32),
+        size: (f64, f64),
+    ) -> Result<
+        crate::capture_runtime::ScreenshotToActionTransform,
+        crate::capture_runtime::CaptureStoreError,
+    > {
+        crate::capture_runtime::ScreenshotToActionTransform::new(
+            self.width / size.0,
+            0.,
+            0.,
+            self.height / size.1,
+            self.x + f64::from(origin.0),
+            self.y + f64::from(origin.1),
+        )
+    }
+
     /// Map a child rectangle in an image of size `grid` to this rectangle.
     pub fn subregion(self, child: Self, grid: (f64, f64)) -> Result<Self, Refusal> {
         let r = child.check(grid)?;
@@ -100,11 +120,10 @@ pub(crate) struct Crop {
 impl Crop {
     pub fn apply(
         self,
-        image: CapturedImage,
+        frame: RgbaFrame,
         native: (u32, u32),
-    ) -> Result<(CapturedImage, Region), Refusal> {
-        let frame = image.into_rgba()?;
-        let extent = Region::full((frame.width, frame.height));
+    ) -> Result<(RgbaFrame, Region), Refusal> {
+        let extent = Region::full(frame.dimensions()?);
         let raw = match self.native {
             None => self.region.check((extent.width, extent.height))?,
             Some(expected) if expected == native => {
@@ -121,15 +140,7 @@ impl Crop {
             return Err(invalid());
         }
         let (width, height) = (right - x, bottom - y);
-        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-        for row in frame
-            .rgba
-            .chunks_exact(frame.width as usize * 4)
-            .skip(y as usize)
-            .take(height as usize)
-        {
-            rgba.extend_from_slice(&row[x as usize * 4..right as usize * 4]);
-        }
+        let pixels = frame.crop(x, y, width, height)?;
         let area = Region::full(native).subregion(
             Region {
                 x: x.into(),
@@ -139,14 +150,27 @@ impl Crop {
             },
             (extent.width, extent.height),
         )?;
-        Ok((
-            CapturedImage::Rgba(RgbaFrame {
-                width,
-                height,
-                rgba,
-            }),
-            area,
-        ))
+        Ok((pixels, area))
+    }
+}
+
+impl DisplayFrame {
+    /// Extract an output from a root or compositor capture. Keep the original
+    /// sample density so region reads are still cropped before any resizing.
+    pub fn crop_output(self, image: RgbaFrame, output: Self) -> Result<RgbaFrame, Refusal> {
+        image.density(self.screen)?;
+        if output.origin == self.origin && output.screen == self.screen {
+            return Ok(image);
+        }
+        let crop = Crop {
+            native: Some(self.screen),
+            region: Region {
+                x: f64::from(output.origin.0) - f64::from(self.origin.0),
+                y: f64::from(output.origin.1) - f64::from(self.origin.1),
+                ..Region::full(output.screen)
+            },
+        };
+        Ok(crop.apply(image, self.screen)?.0)
     }
 }
 
@@ -172,11 +196,12 @@ fn nested_zoom_keeps_the_last_pixel_on_fractional_scales() {
 
 #[test]
 fn native_pixels_are_selected_before_resize_and_mapped_to_logical_points() {
-    let data = CapturedImage::Rgba(RgbaFrame {
+    let data = RgbaFrame {
         width: 8,
         height: 4,
-        rgba: (0..128).collect(),
-    });
+        format: Default::default(),
+        pixels: (0..128).collect(),
+    };
     let crop = Crop {
         region: Region {
             x: 2.,
@@ -186,9 +211,8 @@ fn native_pixels_are_selected_before_resize_and_mapped_to_logical_points() {
         },
         native: None,
     };
-    let (image, area) = crop.apply(data, (4, 2)).unwrap();
-    let pixels = image.into_rgba().unwrap();
-    assert_eq!(pixels.rgba, (40..52).chain(72..84).collect::<Vec<_>>());
+    let (pixels, area) = crop.apply(data, (4, 2)).unwrap();
+    assert_eq!(pixels.pixels, (40..52).chain(72..84).collect::<Vec<_>>());
     assert_eq!(
         area,
         Region {

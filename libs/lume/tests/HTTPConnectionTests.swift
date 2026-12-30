@@ -85,6 +85,18 @@ struct HTTPConnectionTests {
         #expect(client.isOpen)
     }
 
+    @Test("The answer to HEAD has no body, so the next response is read right")
+    func headHasNoBody() async throws {
+        let client = try await Client()
+        try await client.send("HEAD /lume/config HTTP/1.1\r\nHost: localhost\r\n\r\n" + Self.get)
+        let responses = try await client.response()
+        let parts = responses.components(separatedBy: "\r\n\r\n")
+        #expect(parts.count == 3)
+        #expect(parts[0].contains("Content-Length: 4"))
+        #expect(parts[1].hasPrefix("HTTP/1.1 200 OK\r\n"), "\(responses)")
+        #expect(parts.last == "done")
+    }
+
     @Test("Connection: close and HTTP/1.0 end the connection after the response")
     func closesWhenAsked() async throws {
         for request in [
@@ -322,6 +334,18 @@ struct HTTPQueryTests {
             root.path.addingPercentEncoding(withAllowedCharacters: .alphanumerics))
         let response = try await send("GET", "/lume/vms/vm?storage=\(storage)")
         #expect(response.statusCode == .ok, "\(text(response))")
+    }
+
+    @Test("A storage that cannot be read is a 400, not the default storage", arguments: [
+        "storage=%FF", "storage", "other=1&storage=%C3",
+    ])
+    func unreadableStorage(query: String) async throws {
+        let vm = "/lume/vms/none-\(UUID().uuidString)"
+        for (method, path) in [("GET", "/lume/vms"), ("GET", vm), ("DELETE", vm)] {
+            let response = try await send(method, "\(path)?\(query)")
+            #expect(response.statusCode == .badRequest, "\(method) \(path)")
+            #expect(text(response).contains("'storage'"), "\(text(response))")
+        }
     }
 
     @Test("A stop whose body cannot be read stops nothing")

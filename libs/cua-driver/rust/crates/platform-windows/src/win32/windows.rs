@@ -105,7 +105,7 @@ fn merge_top_level_windows(
 
 /// Every top-level HWND on this desktop, including the immersive windows
 /// `EnumWindows` leaves out.
-fn top_level_handles() -> Vec<u64> {
+pub(crate) fn top_level_handles() -> Vec<u64> {
     let mut handles = Vec::new();
     let mut after = HWND::default();
     while let Ok(next) = unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), PCWSTR::null()) }
@@ -376,28 +376,39 @@ pub(crate) fn foreground_after_click_matches(
 
 /// The visible top-level windows of `pid`, titled or not.
 pub(crate) fn visible_windows(pid: u32) -> Vec<u64> {
-    struct Search {
-        pid: u32,
-        found: Vec<u64>,
-    }
-    unsafe extern "system" fn visit(hwnd: HWND, search: LPARAM) -> BOOL {
-        let search = &mut *(search.0 as *mut Search);
+    let mut found = Vec::new();
+    for_each_visible_window(|owner, hwnd| {
+        if owner == pid {
+            found.push(hwnd.0 as u64);
+        }
+    });
+    found
+}
+
+/// Titled top-level window owners, without fetching titles or DWM bounds.
+pub(crate) fn visible_app_owners() -> Vec<(u32, u64)> {
+    let mut owners = Vec::new();
+    for_each_visible_window(|pid, hwnd| {
+        if pid != 0 && unsafe { GetWindowTextLengthW(hwnd) } > 0 {
+            owners.push((pid, hwnd.0 as u64));
+        }
+    });
+    owners
+}
+
+fn for_each_visible_window<F: FnMut(u32, HWND)>(mut callback: F) {
+    unsafe extern "system" fn visit<F: FnMut(u32, HWND)>(hwnd: HWND, data: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd).as_bool() {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == search.pid {
-                search.found.push(hwnd.0 as u64);
-            }
+            let callback = &mut *(data.0 as *mut F);
+            callback(pid, hwnd);
         }
         TRUE
     }
-    let mut search = Search {
-        pid,
-        found: Vec::new(),
-    };
-    // SAFETY: `search` outlives the synchronous enumeration that writes to it.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.found
+    // SAFETY: EnumWindows invokes the callback synchronously and serially.
+    // The callback and any data it borrows live through the call.
+    let _ = unsafe { EnumWindows(Some(visit::<F>), LPARAM(&mut callback as *mut F as isize)) };
 }
 
 /// When `menu_hwnd`'s GUI thread is actively in menu mode, return the top-level

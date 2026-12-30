@@ -25,6 +25,8 @@ regex = "1"
 # helpers extracted from `platform-{macos,windows,linux}/src/capture.rs` so
 # all three platforms call the same code path.
 image = { workspace = true }
+# Stream shared native-order pixels into the same PNG codec used by image.
+png = "0.18"
 # Compatibility constraint for image's zune-jpeg decoder. This dependency is
 # intentionally direct so SDK consumers without this workspace lockfile cannot
 # resolve the incompatible zune-core 0.5.2 release.

@@ -308,3 +308,32 @@ test(
     }
   },
 )
+
+test(
+  "embedded exclusion and lock surface",
+  { skip: !existsSync(library), timeout: 10_000 },
+  async () => {
+    const sdk = await import("@trycua/cua-driver")
+    assert.deepEqual(sdk.CaptureFilter.new({}).includeWindowIds, [])
+    const policy = sdk.ExcludedAppsPolicy.new({ passwordManagers: true })
+    const driver = sdk.CuaDriver.createWithExcludedApps(policy)
+    try {
+      const defaults = await driver.defaultApps()
+      assert.ok(Object.hasOwn(defaults, "browser"))
+      if (defaults.browser) {
+        assert.ok(defaults.browser.identifier)
+        assert.ok(Object.values(sdk.PreferredAppSource).includes(defaults.browser.source))
+      }
+      const status = await driver.screenLock()
+      assert.equal(status.screenLocked, status.state === sdk.ScreenLockState.Locked)
+      const context = await driver.activeContext()
+      assert.equal(typeof context.excluded, "boolean")
+      if (context.excluded || context.screenLocked) {
+        assert.equal(context.windowTitle, undefined)
+        assert.equal(context.urlOrDocument, undefined)
+      }
+    } finally {
+      await driver.shutdown()
+    }
+  },
+)

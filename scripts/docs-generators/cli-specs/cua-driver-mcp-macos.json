@@ -1,12 +1,16 @@
 {
  "tools": [
   {
-   "description": "List macOS apps — both currently running and installed-but-not-running — with per-app state flags:\n\n- running: is a process for this app live? (pid is 0 when false)\n- active: is it the system-frontmost app? (implies running)\n- launch_path: filesystem path to the `.app` bundle, when known. Pass this as `name` to `launch_app` to start the app cold.\n- kind: `\"desktop\"` for `.app` bundles on macOS.\n- last_used: RFC3339 timestamp from the bundle's filesystem mtime, when readable.\n\nFields that are unknown (bundle_id, launch_path, kind, last_used) are null.\n\nStandalone running entries include only apps with NSApplicationActivationPolicyRegular — background helpers and system UI agents are filtered out. Installed apps resolve their running/pid state against all live processes by bundle identifier, so an installed app whose process runs as an accessory (LSUIElement / menu-bar apps, e.g. Cua Driver itself) still reports its live pid. Installed apps come from scanning /Applications, /Applications/Utilities, ~/Applications, /System/Applications, and /System/Applications/Utilities.\n\nUse this for \"is X installed?\" as well as \"is X running?\"; the list includes every installed app. To get an open app's pid and window_id, call list_windows({app: \"Name\"}) instead, which also gives per-window state (on-screen, on-current-Space, minimized, window titles). For just opening an app — running or not — call launch_app({bundle_id: ...}) directly; list_apps is not a prerequisite.",
+   "description": "List macOS apps — both currently running and installed-but-not-running — with per-app state flags:\n\n- running: is a process for this app live? (pid is 0 when false)\n- active: is it the system-frontmost app? (implies running)\n- launch_path: filesystem path to the `.app` bundle, when known. Pass this as `name` to `launch_app` to start the app cold.\n- kind: `\"desktop\"` for `.app` bundles on macOS.\n- last_used: RFC3339 timestamp from the bundle's filesystem mtime, when readable.\n\nFields that are unknown (bundle_id, launch_path, kind, last_used) are null.\n\nStandalone running entries include only apps with NSApplicationActivationPolicyRegular — background helpers and system UI agents are filtered out. Installed apps resolve their running/pid state against all live processes by bundle identifier, so an installed app whose process runs as an accessory (LSUIElement / menu-bar apps, e.g. Cua Driver itself) still reports its live pid. Installed apps come from scanning /Applications, /Applications/Utilities, ~/Applications, /System/Applications, and /System/Applications/Utilities.\n\nUse this for \"is X installed?\" as well as \"is X running?\"; the list includes every installed app. To get an open app's pid and window_id, call list_windows({app: \"Name\"}) instead, which also gives per-window state (on-screen, on-current-Space, minimized, window titles). For just opening an app — running or not — call launch_app({bundle_id: ...}) directly; list_apps is not a prerequisite.\n\nThe default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "defaults_only": {
+      "description": "Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty.",
+      "type": "boolean"
+     },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
       "type": "string"
@@ -53,6 +57,37 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_filter": {
+      "additionalProperties": false,
+      "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+      "properties": {
+       "exclude_bundle_ids": {
+        "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+        "items": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "exclude_pids": {
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "type": "array"
+       },
+       "include_window_ids": {
+        "description": "Only these exact native window IDs may appear.",
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "minItems": 1,
+        "type": "array"
+       }
+      },
+      "type": "object"
+     },
      "capture_id": {
       "description": "Read region in this previous screenshot of the same target, without consuming it.",
       "minLength": 1,
@@ -572,9 +607,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
+      "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). Use the same display_id as get_desktop_state, defaulting to \"primary\".",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -681,9 +717,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -847,9 +884,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -984,9 +1022,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -1128,9 +1167,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -1327,9 +1367,10 @@
      },
      "target": {
       "additionalProperties": true,
-      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\nprimary desktop (`kind=\"desktop\"`, `display_id=\"primary\"`).",
+      "description": "Per-call target: an exact window (`kind=\"window\"`, `pid`, `window_id`) or the\ndesktop (`kind=\"desktop\"`, with the display_id used for the screenshot).",
       "properties": {
        "display_id": {
+        "minLength": 1,
         "type": "string"
        },
        "kind": {
@@ -1433,12 +1474,95 @@
    "read_only": false
   },
   {
-   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG as the coordinate source for actions whose target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass metadata_only \"display\" or \"pointer\".",
+   "description": "Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "active_context",
+   "read_only": true
+  },
+  {
+   "description": "Read the session lock state, or wait for a change with after and timeout_ms.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "after": {
+      "description": "Wait for a state different from this one. Omit for an immediate read.",
+      "enum": [
+       "locked",
+       "unlocked",
+       "unavailable",
+       "unknown"
+      ],
+      "type": "string"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "timeout_ms": {
+      "description": "Maximum wait in milliseconds, up to 30000. A timeout returns the current state.",
+      "maximum": 30000,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "screen_lock",
+   "read_only": true
+  },
+  {
+   "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass metadata_only \"display\" or \"pointer\".",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_filter": {
+      "additionalProperties": false,
+      "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+      "properties": {
+       "exclude_bundle_ids": {
+        "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+        "items": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "exclude_pids": {
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "type": "array"
+       },
+       "include_window_ids": {
+        "description": "Only these exact native window IDs may appear.",
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "minItems": 1,
+        "type": "array"
+       }
+      },
+      "type": "object"
+     },
      "capture_id": {
       "description": "Read region in this previous screenshot of the same target, without consuming it.",
       "minLength": 1,
@@ -1464,6 +1588,11 @@
        "height"
       ],
       "type": "object"
+     },
+     "display_id": {
+      "description": "Monitor name from metadata_only=\"display\". Omit or use \"primary\"\nfor the default desktop. Use the same display_id on desktop actions.",
+      "minLength": 1,
+      "type": "string"
      },
      "display_only": {
       "description": "Default false. Returns pixels for display without registering an action capture or changing the frame of desktop-scope x/y. The image cannot ground input actions.",
@@ -2118,7 +2247,7 @@
    "read_only": false
   },
   {
-   "description": "Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.\n\nTake each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}",
+   "description": "Run up to 64 known actions in order (60 s total). Each step takes the same arguments and safeguards as a direct call. All steps are checked before the first one runs, and the batch stops at the first action that fails. Add `observe:{}` for a final window diff, even with one action. A final get_window_state step becomes the observation.\n\nTake each `element_token` from the read before the batch. For a control that an earlier step reveals, end the batch there, read the window and send another batch. A step that names no window runs in the batch's `pid` and `window_id`, or in the window an earlier step named. With `scope:\"desktop\"` it acts on the desktop instead.\nFor example, {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -2195,6 +2324,23 @@
    },
    "name": "run_steps",
    "read_only": false
+  },
+  {
+   "description": "Check the saved stable/nightly Cua Driver channel for a release on GitHub. Returns current and selected channels, current and latest versions, an `update_available` boolean, the install one-liner, and the release notes URL. Read-only — never installs. Pacman-owned Linux executables return package-manager guidance without checking GitHub. Mirror of `cua-driver check-update --json`.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     }
+    },
+    "type": "object"
+   },
+   "name": "check_for_update",
+   "read_only": true
   },
   {
    "description": "Parse one immutable registered capture into model-neutral text and icon regions.",

@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import os
+import sys
+import types
 from pathlib import Path
 
 import pytest
 
-from cua_s1.driver import BaseDriver, DriverError, WindowSnapshot, WindowTarget
+from cua_s1.driver import BaseDriver, DriverError, McpDriver, WindowSnapshot, WindowTarget
 from cua_s1.schema import Element
 
 
@@ -79,7 +84,7 @@ def test_snapshot_requires_a_unique_fresh_element_token():
         elements_complete=True,
         raw={},
     )
-    assert snapshot.token_for(planned) == "snapshot-token"
+    assert snapshot.token_for(planned, snapshot) == "snapshot-token"
 
     duplicate = WindowSnapshot(
         target=target,
@@ -93,7 +98,7 @@ def test_snapshot_requires_a_unique_fresh_element_token():
         raw={},
     )
     with pytest.raises(DriverError) as caught:
-        duplicate.token_for(planned)
+        duplicate.token_for(planned, snapshot)
     assert caught.value.code == "element_not_uniquely_resolved"
 
 
@@ -177,3 +182,143 @@ def test_window_state_falls_back_for_drivers_before_0_35():
     snapshot = OldDriver(session="test").window_state(WindowTarget(pid=10, window_id=20))
     assert snapshot.snapshot_id == "s1"
     assert [("full_output" in args) for args in calls] == [True, False]
+
+
+def _install_fake_mcp(monkeypatch, *, initialize_error=None):
+    """Stand-in for the optional `mcp` package. Its contexts note which task
+    entered and left them, because the real ones may only be left by the task
+    that entered them."""
+    log = []
+
+    @contextlib.asynccontextmanager
+    async def stdio_client(params):
+        log.append(("start", asyncio.current_task()))
+        try:
+            yield "read", "write"
+        finally:
+            log.append(("stop", asyncio.current_task()))
+
+    class ClientSession:
+        def __init__(self, read, write):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return None
+
+        async def initialize(self):
+            if initialize_error:
+                raise initialize_error
+
+        async def list_tools(self):
+            return types.SimpleNamespace(tools=[types.SimpleNamespace(name="click")])
+
+        async def call_tool(self, tool, payload):
+            await asyncio.sleep(60)
+
+    mcp = types.ModuleType("mcp")
+    mcp.ClientSession = ClientSession
+    mcp.StdioServerParameters = types.SimpleNamespace
+    stdio = types.ModuleType("mcp.client.stdio")
+    stdio.stdio_client = stdio_client
+    monkeypatch.setitem(sys.modules, "mcp", mcp)
+    monkeypatch.setitem(sys.modules, "mcp.client", types.ModuleType("mcp.client"))
+    monkeypatch.setitem(sys.modules, "mcp.client.stdio", stdio)
+    return log
+
+
+def test_mcp_timeout_reports_an_unknown_outcome(monkeypatch):
+    log = _install_fake_mcp(monkeypatch)
+    driver = McpDriver(session="test", binary="cua-driver", timeout_seconds=0.5)
+    try:
+        with pytest.raises(DriverError) as caught:
+            driver.call("click", element_token="token")
+    finally:
+        driver.close()
+
+    assert caught.value.code == "driver_timeout"
+    assert caught.value.tool == "click"
+    assert caught.value.outcome_unknown is True
+    (_, started_by), (_, stopped_by) = log
+    assert started_by is stopped_by
+
+
+def test_mcp_connection_failure_stops_the_server(monkeypatch):
+    log = _install_fake_mcp(monkeypatch, initialize_error=RuntimeError("bad handshake"))
+
+    with pytest.raises(RuntimeError, match="bad handshake"):
+        McpDriver(session="test", binary="cua-driver")
+
+    assert [event for event, _ in log] == ["start", "stop"]
+
+
+def test_mcp_server_process_gets_the_whole_environment(monkeypatch, tmp_path):
+    pytest.importorskip("mcp")
+    seen = tmp_path / "seen"
+    server = tmp_path / "cua-driver"
+    server.write_text(f"#!/bin/sh\necho \"$DISPLAY $CUA_DRIVER_HOME\" > '{seen}'\nexec sleep 30\n")
+    server.chmod(0o755)
+    monkeypatch.setenv("DISPLAY", ":7")
+    monkeypatch.setenv("CUA_DRIVER_HOME", "/driver-home")
+
+    with pytest.raises(DriverError):
+        McpDriver(session="test", binary=str(server), timeout_seconds=2)
+
+    assert seen.read_text().split() == [":7", "/driver-home"]
+
+
+def test_mcp_connection_timeout_stops_the_real_server_process(tmp_path):
+    pytest.importorskip("mcp")
+    pid_file = tmp_path / "pid"
+    server = tmp_path / "cua-driver"
+    # Answers nothing, and outlives a closed stdin.
+    server.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nexec sleep 30\n")
+    server.chmod(0o755)
+
+    with pytest.raises(DriverError) as caught:
+        McpDriver(session="test", binary=str(server), timeout_seconds=2)
+
+    assert caught.value.code == "driver_timeout"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+
+
+def _observe(elements, markdown=""):
+    class StateDriver(BaseDriver):
+        def call(self, tool, **args):
+            return {
+                "snapshot_id": "s1",
+                "elements_complete": True,
+                "elements": elements,
+                "tree_markdown": markdown,
+            }
+
+    return StateDriver(session="test").window_state(WindowTarget(pid=10, window_id=20)).elements
+
+
+def test_an_empty_field_does_not_get_the_value_of_a_label_naming_its_index():
+    markdown = (
+        '- [0] Window "Form"\n'
+        '  - [7] Edit "Answer [1] of 2" [value="someone else"]\n'
+        '  - [1] Edit "Name"\n'
+        '  - [2] Edit "City" [value="Rome"]\n'
+    )
+    elements = [
+        {"element_index": 1, "role": "Edit", "label": "Name"},
+        {"element_index": 2, "role": "Edit", "label": "City"},
+    ]
+
+    assert [element.value for element in _observe(elements, markdown)] == ["", "Rome"]
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_a_partly_checked_box_has_no_known_state(selected):
+    """cua-driver reports `checked: "mixed"`, and separately whether the row is selected."""
+
+    raw = {"element_index": 1, "role": "check box", "label": "All", "selected": selected}
+
+    assert _observe([{**raw, "checked": "mixed"}])[0].checked is None
+    assert _observe([{**raw, "checked": None}])[0].checked is selected
+    assert _observe([{**raw, "checked": True}])[0].checked is True

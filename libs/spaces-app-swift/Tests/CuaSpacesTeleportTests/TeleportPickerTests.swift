@@ -15,11 +15,14 @@ final class FakeTeleportHost: TeleportAppHost, @unchecked Sendable {
     var consents: [TeleportConsent] = []
     var planResult: TeleportPlan?
     var failCatalog = false
+    /// Runs while the catalog is on its way.
+    var duringCatalog: (@MainActor () -> Void)?
     var runError: Error?
 
     init(entries: [TeleportCatalogEntry]) { self.entries = entries }
 
     func catalog() async throws -> [TeleportCatalogEntry] {
+        await duringCatalog?()
         if failCatalog { throw CocoaError(.fileReadNoPermission) }
         return entries
     }
@@ -128,6 +131,25 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         #expect(InstallCuaPrompt.openURL == URL(string: "cua://keyvault"))
     }
 
+    /// An app that cannot move was dropped while the catalog loaded: the
+    /// reason stays on screen, whether or not the catalog arrives.
+    @Test(arguments: [false, true])
+    func theCatalogDoesNotHideWhyADroppedAppCannotMove(_ failCatalog: Bool) async {
+        let host = FakeTeleportHost(entries: [firefox, vscode, safari])
+        host.failCatalog = failCatalog
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        host.duringCatalog = { m.preselect(safari) }
+        await m.load()
+        #expect(m.step == .error)
+        #expect(m.error == "Safari cannot be teleported: no Linux build")
+        host.duringCatalog = nil
+        host.failCatalog = false
+        m.back()
+        // Never an empty picker: a catalog that failed is read again.
+        for _ in 0..<200 where m.step != .pick { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(m.step == .pick && m.entries.count == 3)
+    }
+
     @Test func pickOptionsConsentRunDone() async throws {
         let host = FakeTeleportHost(entries: [firefox, vscode, safari])
         let m = TeleportPickerModel(host: host, spaceName: "Dev")
@@ -158,6 +180,21 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         #expect(host.consents == [TeleportConsent(approved: true, acknowledgeSensitive: false)])
     }
 
+    /// A file was dropped with the app, then "app only" chosen: the core
+    /// refuses a plan that names files it would not send.
+    @Test func aPlanNamesFilesOnlyWhenItSendsThem() async throws {
+        let host = FakeTeleportHost(entries: [vscode])
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        m.setMove(.appOnly)
+        await m.makePlan()
+        #expect(host.planned.last?.1.moves == .appOnly)
+        #expect(host.planned.last?.1.files == [])
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        await m.makePlan()
+        #expect(host.planned.last?.1.files == ["/tmp/note.txt"])
+    }
+
     @Test func secretsNeedAcknowledgementAndErrorsGoBack() async throws {
         let host = FakeTeleportHost(entries: [firefox])
         host.planResult = fixturePlan(firefox, sensitive: true)
@@ -184,6 +221,34 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         failing.back()
         #expect(failing.step == .loading)
         #expect(TeleportPickerModel.defaultMove(vscode, files: ["/a"]) == .appWithFiles)
+    }
+
+    /// A catalog that fails after a drop opened an app does not take that
+    /// app's options away.
+    @Test func aFailedCatalogDoesNotCloseADroppedAppsOptions() async {
+        let host = FakeTeleportHost(entries: [vscode])
+        host.failCatalog = true
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        await m.load()
+        #expect(m.step == .options)
+        #expect(m.error == nil)
+        #expect(m.files == ["/tmp/note.txt"])
+    }
+
+    /// Back from a catalog that could not be read reads it again: the view's
+    /// own load ran once already.
+    @Test func backFromAFailedCatalogReadsItAgain() async {
+        let host = FakeTeleportHost(entries: [vscode])
+        host.failCatalog = true
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        await m.load()
+        #expect(m.step == .error)
+        host.failCatalog = false
+        m.back()
+        for _ in 0..<400 where m.step != .pick { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(m.step == .pick)
+        #expect(m.entries.map(\.id) == ["vscode"])
     }
 
     @Test func dropsPreselectAppsAndLeaveFilesAlone() {

@@ -3,6 +3,7 @@ reaches its guest with a token of its own, and a step that fails fails the build
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib
 import json
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 
 import pycdlib
 import pytest
+from cua_sandbox import _build_lock
 from cua_sandbox._qemu_args import opt_value
 from cua_sandbox.builder import build, build_guest, cache, executor, overlay
 from cua_sandbox.image import Image, ImageInfo
@@ -24,6 +26,8 @@ from cua_sandbox.runtime.hyperv import HyperVRuntime
 from ._disks import overlay_of
 
 sdk = importlib.import_module("cua_sandbox._sdk")
+
+_real_sleep = asyncio.sleep  # some fixtures replace it
 
 OK = {"success": True, "return_code": 0}
 
@@ -588,6 +592,12 @@ async def test_android_steps_run_in_order(adb):
     assert [call[0] for call in adb.calls] == ["push", "push", "install", "shell"]
 
 
+async def test_android_run_steps_have_the_env_of_the_image(adb):
+    await _apply(Image.android().env(A="1").run("echo $A"))
+    written, command = adb.calls[0][2], adb.calls[1][1]
+    assert command == f"[ -f {written} ] && . {written}; echo $A"
+
+
 ANDROID_STEPS = {
     "env": (Image.android().env(A="1"), ".cua_env"),
     "copy": (Image.android().copy("a.txt", "/sdcard/a.txt"), "/sdcard/a.txt"),
@@ -629,15 +639,18 @@ async def test_a_step_android_cannot_run_is_an_error(adb):
         await _apply(Image.android().pip_install("requests"))
 
 
-async def test_the_emulator_is_stopped_when_a_step_fails(adb, monkeypatch, tmp_path):
-    stopped = []
+@pytest.fixture
+def emulator(monkeypatch, tmp_path):
+    """An emulator runtime whose processes are only recorded, in ``launched``
+    and ``stopped``."""
+    launched, stopped = [], []
     runtime = AndroidEmulatorRuntime(adb_port=5555)
     monkeypatch.setattr(android_emulator, "_ensure_sdk", lambda: tmp_path)
     monkeypatch.setattr(android_emulator, "_find_bin", lambda sdk, name: name)
     monkeypatch.setattr(android_emulator, "_java_env", dict)
     monkeypatch.setattr(android_emulator, "_AVD_HOME", tmp_path / "avd")
     monkeypatch.setattr(android_emulator, "_reusable_avd", lambda name, env: True)
-    monkeypatch.setattr(android_emulator.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(android_emulator.subprocess, "Popen", lambda cmd, **k: launched.append(cmd))
     monkeypatch.setattr(runtime, "_stop", stopped.append)
 
     async def endpoint(*args):
@@ -648,10 +661,21 @@ async def test_the_emulator_is_stopped_when_a_step_fails(adb, monkeypatch, tmp_p
 
     monkeypatch.setattr(runtime, "_wait_for_endpoint", endpoint)
     monkeypatch.setattr(runtime, "is_ready", ready)
+    return SimpleNamespace(start=runtime.start, launched=launched, stopped=stopped)
+
+
+async def test_the_emulator_is_stopped_when_a_step_fails(adb, emulator):
     adb.fail = "app.apk"
     with pytest.raises(RuntimeError, match="boom"):
-        await runtime.start(Image.android().apk_install("app.apk"), "phone")
-    assert stopped == ["phone"]
+        await emulator.start(Image.android().apk_install("app.apk"), "phone")
+    assert emulator.stopped == ["phone"]
+
+
+async def test_the_emulator_is_sized_as_the_create_asked(adb, emulator):
+    await emulator.start(Image.android(), "phone", cpu_count=6, memory_mb=8192)
+    [cmd] = emulator.launched
+    assert cmd[cmd.index("-cores") + 1] == "6"
+    assert cmd[cmd.index("-memory") + 1] == "8192"
 
 
 async def test_an_apk_that_is_refused_is_not_hidden_by_the_next_one(tmp_path):
@@ -669,3 +693,69 @@ async def test_an_apk_that_is_refused_is_not_hidden_by_the_next_one(tmp_path):
         await Executor(object(), os_type="android").execute_layers(
             [{"type": "apk_install", "packages": apks}]
         )
+
+
+# -- Concurrent builds ---------------------------------------------------------
+
+
+async def test_concurrent_builds_of_one_image_boot_one_vm(qemu_host, base, monkeypatch):
+    monkeypatch.setattr(_build_lock, "_POLL_S", 0.01)
+    image = Image.linux().run("true")
+    built = await asyncio.gather(*(build.build_user_image(image, base) for _ in range(3)))
+    assert len(set(built)) == 1 and qemu_host.booted == 1
+
+
+async def test_a_build_that_waits_for_another_can_be_cancelled(qemu_host, base, monkeypatch):
+    monkeypatch.setattr(_build_lock, "_POLL_S", 0.01)
+    image = Image.linux().run("true")
+    key = cache.cache_key(build._cache_inputs(image, base))
+    async with _build_lock.build_lock(overlay.user_image_path(image.os_type, image.version, key)):
+        waiting = asyncio.create_task(build.build_user_image(image, base))
+        done, _ = await asyncio.wait([waiting], timeout=0.2)
+        assert not done and qemu_host.booted == 0
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+    assert (await build.build_user_image(image, base)).exists() and qemu_host.booted == 1
+
+
+async def test_a_base_built_by_another_process_is_used(monkeypatch):
+    from cua_sandbox.registry import qemu_builder
+
+    def must_not_build(*args, **kwargs):
+        raise AssertionError("built the base a second time")
+
+    monkeypatch.setattr(_build_lock, "_POLL_S", 0.01)
+    monkeypatch.setattr(qemu_builder, "build_image", must_not_build)
+    monkeypatch.setitem(build._MIN_BASE_SIZE, "windows", 1)
+    path = overlay.base_image_path("windows", "11")
+    async with _build_lock.build_lock(path):
+        waiting = asyncio.create_task(build.ensure_base_image("windows", "11"))
+        done, _ = await asyncio.wait([waiting], timeout=0.1)
+        assert not done
+        _file(path, "base")
+    assert await waiting == path
+
+
+async def test_concurrent_hyperv_builds_boot_one_vm_per_layer(hyperv_host, monkeypatch, tmp_path):
+    monkeypatch.setattr(hyperv.asyncio, "sleep", lambda seconds: _real_sleep(0.001))
+    monkeypatch.setattr(hyperv, "download_windows_iso", lambda *a: tmp_path / "win.iso")
+    monkeypatch.setattr(hyperv, "create_unattend_iso", lambda *a, **k: tmp_path / "u.iso")
+    fake_ps = hyperv._ps
+
+    def ps(script, **values):
+        if "New-VHD " in script and "child" not in values:
+            Path(values["disk"]).write_text("disk")
+            return ""
+        return fake_ps(script, **values)
+
+    monkeypatch.setattr(hyperv, "_ps", ps)
+    hyperv_host.base.unlink()
+    bases = await asyncio.gather(*(hyperv_host.runtime._ensure_base_image() for _ in range(2)))
+    assert bases == [hyperv_host.base] * 2 and hyperv_host.booted == 1
+
+    image = Image.windows("11").run("setup.exe")
+    layers = await asyncio.gather(
+        *(hyperv_host.runtime._resolve_backing_disk(image) for _ in range(2))
+    )
+    assert layers[0] == layers[1] and hyperv_host.booted == 2

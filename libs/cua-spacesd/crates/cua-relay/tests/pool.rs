@@ -1040,3 +1040,126 @@ async fn devices_still_enroll_while_the_reserve_refuses_pool_appends() {
         "{metrics}"
     );
 }
+
+/// `lease.json` names the snapshot the pool is at. When it cannot be saved,
+/// the snapshot it names must still be the one on disk: clients open a
+/// snapshot only under its own seq.
+#[tokio::test]
+async fn a_snapshot_whose_lease_was_not_saved_does_not_replace_the_old_one() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("relay.json");
+    let base = start(&issuer, Some(state.clone())).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let list = entries(1, json!([{"kind": "a"}, {"kind": "b"}, {"kind": "c"}]));
+    let (s, v) = a.append(&base, e, 0, list).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let encode = |v: &Value| base64::engine::general_purpose::STANDARD.encode(v.to_string());
+    let (first, second) = (encode(&sealed(1)), encode(&sealed(1)));
+    let put = |base: String, seq: u64, data: String| {
+        let a = &a;
+        async move {
+            let body = json!({"epoch": e, "seq": seq, "data": data});
+            a.put(&base, "/v1/pool/snapshot", body).await
+        }
+    };
+    let (s, v) = put(base.clone(), 1, first.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // A directory in its place: the lease cannot be replaced.
+    let lease = pool_dir(&state).join("lease.json");
+    let saved = std::fs::read(&lease).unwrap();
+    std::fs::remove_file(&lease).unwrap();
+    std::fs::create_dir(&lease).unwrap();
+    let (s, v) = put(base.clone(), 3, second.clone()).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    std::fs::remove_dir(&lease).unwrap();
+    std::fs::write(&lease, saved).unwrap();
+
+    let base = start(&issuer, Some(state.clone())).await;
+    let (_, v) = a.get(&base, "/v1/pool/snapshot").await;
+    assert_eq!((&v["seq"], &v["data"]), (&json!(1), &json!(first)));
+
+    // Written again, it is the one the next start finds.
+    let (s, v) = put(base, 3, second.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let base = start(&issuer, Some(state.clone())).await;
+    let (_, v) = a.get(&base, "/v1/pool/snapshot").await;
+    assert_eq!((&v["seq"], &v["data"]), (&json!(3), &json!(second)));
+
+    // Stopped between saving the lease and settling the snapshot.
+    let pool = pool_dir(&state);
+    std::fs::rename(pool.join("snapshot.bin"), pool.join("snapshot-3.bin")).unwrap();
+    std::fs::write(pool.join("snapshot.bin"), "old").unwrap();
+    let base = start(&issuer, Some(state.clone())).await;
+    let (_, v) = a.get(&base, "/v1/pool/snapshot").await;
+    assert_eq!((&v["seq"], &v["data"]), (&json!(3), &json!(second)));
+    assert!(!pool.join("snapshot-3.bin").exists());
+}
+
+/// The keys of ended jobs are kept one per line: a key with a line break would
+/// come back as two others, and its job could end twice.
+#[tokio::test]
+async fn a_job_key_with_a_line_break_is_refused() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    for job in ["j\n1", "j1\r"] {
+        let list = entries(1, json!([{"kind": "end", "job": job, "terminal": true}]));
+        let (s, v) = a.append(&base, e, 0, list).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{job:?}: {v}");
+        assert_eq!(v["code"], "invalid");
+    }
+}
+
+#[tokio::test]
+async fn reading_after_the_last_possible_entry_finds_nothing() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let (s, _) = a
+        .append(&base, e, 0, entries(1, json!([{"kind": "a"}])))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let url = format!("{base}/v1/pool/log?after={}", u64::MAX);
+    let r = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(&a.token)
+        .header("x-cua-device-session", &a.session)
+        .send()
+        .await
+        .expect("an answer");
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["entries"], json!([]));
+}
+
+#[tokio::test]
+async fn a_release_of_another_epoch_does_not_claim_to_have_released() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    let b = device(&issuer, &base, "ada").await;
+    let (_, v) = a.lease(&base, 0, 10, 60_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    for (epoch, released, next) in [
+        (e + 1, false, StatusCode::CONFLICT),
+        (e, true, StatusCode::OK),
+    ] {
+        let (_, v) = a
+            .post(&base, "/v1/pool/release", json!({"epoch": epoch}))
+            .await;
+        assert_eq!(v["released"], released, "epoch {epoch}");
+        let (s, v) = b.lease(&base, 0, 10, 60_000).await;
+        assert_eq!(s, next, "{v}");
+    }
+}

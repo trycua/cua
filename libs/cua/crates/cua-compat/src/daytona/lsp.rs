@@ -118,6 +118,22 @@ impl Registry {
         m.get(key).cloned()
     }
 
+    /// Registers `server`, or hands it back when `key` has a running one.
+    async fn add(
+        &self,
+        key: (String, String, String),
+        server: Arc<Server>,
+    ) -> Result<(), Arc<Server>> {
+        let mut m = self.servers.lock().await;
+        if m.get(&key)
+            .is_some_and(|s| !s.ended.load(Ordering::Acquire))
+        {
+            return Err(server);
+        }
+        m.insert(key, server);
+        Ok(())
+    }
+
     pub async fn drop_sandbox(&self, sandbox_id: &str) {
         let gone: Vec<Arc<Server>> = {
             let mut m = self.servers.lock().await;
@@ -405,15 +421,7 @@ async fn start(
             ));
         }
     }
-    let mut env: HashMap<String, String> = r.env_vars.clone().into_iter().collect();
-    env.insert(
-        "PATH".into(),
-        format!(
-            "$HOME/.local/bin:{}",
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    );
-    let mut argv = vec![
+    let argv = vec![
         "/bin/sh".to_string(),
         "-c".into(),
         format!(
@@ -425,8 +433,8 @@ async fn start(
         &c,
         &driver,
         &user,
-        std::mem::take(&mut argv),
-        HashMap::new(),
+        argv,
+        r.env_vars.clone().into_iter().collect(),
         root.clone(),
     )
     .await
@@ -468,11 +476,9 @@ async fn start(
     }
     let _ = server.notify("initialized", json!({})).await;
     // Another start may have been faster: one server per project.
-    if d.lsp.live(&key).await.is_some() {
-        server.proc.kill().await;
-        return ok_json(json!({}));
+    if let Err(spare) = d.lsp.add(key, server).await {
+        spare.proc.kill().await;
     }
-    d.lsp.servers.lock().await.insert(key, server);
     ok_json(json!({}))
 }
 
@@ -541,7 +547,9 @@ async fn stop(
         Ok(x) => x,
         Err(e) => return e,
     };
-    if let Some(s) = d.lsp.servers.lock().await.remove(&key) {
+    // Not held while the server ends: it is every sandbox's lock.
+    let server = d.lsp.servers.lock().await.remove(&key);
+    if let Some(s) = server {
         let _ = tokio::time::timeout(
             Duration::from_secs(5),
             s.request("shutdown", Value::Null, Duration::from_secs(5)),

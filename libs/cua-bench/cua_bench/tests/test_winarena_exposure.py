@@ -7,6 +7,7 @@ why these tests load ``cli.py`` by path.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -104,6 +105,49 @@ def test_cli_passes_keys_by_name(run_cli, monkeypatch, names):
     argv, out = run_cli("task", "run")
     assert set(names) <= set(_values(argv, "-e"))
     assert SECRET not in out and not any(SECRET in arg for arg in argv)
+
+
+def _in_container(argv):
+    """What Docker executes for a `docker run` of the WinArena image."""
+    image = argv.index(IMAGE)
+    entrypoint = _values(argv[:image], "--entrypoint") or ["/bin/bash", "-c"]
+    return [*entrypoint, *argv[image + 1 :]]
+
+
+@pytest.mark.parametrize("flags, start_client", [((), "true"), (("--no-client",), "false")])
+def test_cli_task_run_starts_the_benchmark(run_cli, flags, start_client):
+    argv, _ = run_cli("task", "run", *flags)
+    assert _in_container(argv) == [
+        "./entry.sh",
+        "--prepare-image",
+        "false",
+        "--start-client",
+        start_client,
+    ]
+
+
+def test_cli_task_run_interactive_opens_a_shell(run_cli):
+    assert _in_container(run_cli("task", "run", "--interactive")[0]) == ["/bin/bash"]
+
+
+def test_cli_does_not_take_another_container_for_its_own(monkeypatch, capsys):
+    """``docker ps -f name=X`` finds every container with X anywhere in its name."""
+    cli = _load_cli()
+    running, stopped = ["winarena-setup"], []
+
+    def docker(argv, **kwargs):
+        if argv[1] == "stop":
+            stopped.append(argv[2])
+        pattern = next((a.removeprefix("name=") for a in argv if a.startswith("name=")), "")
+        found = "".join("id\n" for name in running if re.search(pattern, name))
+        return SimpleNamespace(returncode=0, stdout=found, stderr="")
+
+    monkeypatch.setattr(cli, "subprocess", SimpleNamespace(**{**vars(subprocess), "run": docker}))
+    args = SimpleNamespace(container_name=None)
+    assert cli.cmd_vm_stop(args) == 0 and stopped == []
+    assert "No running container" in capsys.readouterr().out
+    running.append("winarena")
+    assert cli.cmd_vm_stop(args) == 0 and stopped == ["winarena"]
 
 
 # --------------------------------------------------------------------- run.sh

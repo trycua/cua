@@ -41,6 +41,25 @@ def publish(partial: Path, dest: Path) -> None:
     _fsync_dir(dest.parent)
 
 
+def publish_dir(staged: Path, dest: Path, marker: Path) -> None:
+    """Give the finished directory ``staged`` the name ``dest``.
+
+    ``marker`` is a relative path that every complete directory has. A ``dest``
+    without it is an unfinished install and is replaced; one with it was put
+    there by another process meanwhile and is kept.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if (dest / marker).exists():
+            return
+        if os.path.lexists(dest):
+            dest.rename(staged.with_name(f"{staged.name}.replaced"))
+        staged.rename(dest)
+    except OSError:
+        if not (dest / marker).exists():
+            raise
+
+
 @contextmanager
 def atomic_file(dest: Path) -> Iterator[Path]:
     """A new empty file (0600) to fill; it becomes ``dest`` when the block succeeds."""

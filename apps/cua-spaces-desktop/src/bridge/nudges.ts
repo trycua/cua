@@ -6,7 +6,8 @@
 // `<id>.answer` (`separate` or `here`); with no answer in time it runs the
 // call here (`libs/cua/crates/cua-cli/src/risky.rs`). The same reads and
 // writes as the SwiftUI host's `NudgeRequests`.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { cuaHome } from "../model/daemon";
@@ -47,11 +48,23 @@ export function pendingRequests(dir: string, nowMs = Date.now()): RiskyRequest[]
   return out.sort((a, b) => a.atMs - b.atMs);
 }
 
-/** Answers a waiting request; one that is gone (it ran here already) is left alone. */
+/**
+ * Answers a waiting request; one that is gone (it ran here already) is left
+ * alone. `cua mcp` polls for the file and takes the first read of it, and
+ * runs the action here on anything but `separate`: the answer appears whole
+ * (a private file renamed into place) or not at all.
+ */
 export function answerRequest(dir: string, id: string, choice: string): void {
   if (!ID.test(id) || (choice !== "separate" && choice !== "here")) return;
   if (!existsSync(path.join(dir, `${id}.json`))) return;
-  writeFileSync(path.join(dir, `${id}.answer`), choice);
+  const temporary = path.join(dir, `.${id}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporary, choice, { flag: "wx", mode: 0o600 });
+    renameSync(temporary, path.join(dir, `${id}.answer`));
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 export function nudgesMethods(_ctx: BridgeContext, dir: () => string = () => path.join(cuaHome(), "nudges")): Handlers {

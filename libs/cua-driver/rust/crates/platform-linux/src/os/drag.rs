@@ -101,18 +101,18 @@ impl Native {
             }
             reach::admit_desktop_keys().await?;
         }
-        let space = desktop_input_space().await?;
-        let points: Vec<(i32, i32)> = drag.path.waypoints().iter().copied().map(rounded).collect();
-        // The overlay draws in layout coordinates, like the input below.
-        let overlay: Vec<(f64, f64)> = points
+        let space = desktop_input_space(&input.call).await?;
+        let points: Vec<(i32, i32)> = drag
+            .path
+            .waypoints()
             .iter()
-            .map(|&(x, y)| {
-                let (x, y) = space.to_layout(x, y);
-                (f64::from(x), f64::from(y))
-            })
+            .map(|&p| input.call.desktop_pixel(p, f64::round))
             .collect();
-        let overlay_path = DragPath::through(overlay, drag.path.step_count());
-        let along = self.along(cursor::key(&input.call), overlay_path, drag.duration_ms);
+        let along = self.along(
+            cursor::key(&input.call),
+            drag.path.clone(),
+            drag.duration_ms,
+        );
         let sent = spawn_blocking_bounded("desktop drag", budget(&drag), move |req| {
             let gesture = DesktopDrag {
                 path: &points,

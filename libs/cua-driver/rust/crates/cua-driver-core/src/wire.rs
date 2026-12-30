@@ -38,6 +38,12 @@ pub(crate) use observe::{
     Shortfall, Timings, TIMED_OUT,
 };
 
+/// Existing text-only clients and structured clients see the same redaction.
+pub(crate) fn ambient(result: impl serde::Serialize) -> crate::protocol::ToolResult {
+    let data = serde_json::to_value(result).expect("ambient metadata serializes");
+    crate::protocol::ToolResult::text(data.to_string()).with_structured(data)
+}
+
 fn answer(text: impl Into<String>, facts: Value) -> ToolResult {
     ToolResult::text(text).with_structured(facts)
 }
@@ -259,7 +265,21 @@ pub(crate) fn desktop_windows(
     text
 }
 
+pub(crate) fn app_discovery(apps: Option<AppList>, defaults: crate::DefaultApps) -> ToolResult {
+    let Some(apps) = apps else {
+        return answer(
+            json!({"default_apps":defaults}).to_string(),
+            json!({"apps":[], "processes":[], "default_apps":defaults}),
+        );
+    };
+    render_apps(apps, Some(defaults))
+}
+
 pub(crate) fn app_list(apps: AppList) -> ToolResult {
+    render_apps(apps, None)
+}
+
+fn render_apps(apps: AppList, defaults: Option<crate::DefaultApps>) -> ToolResult {
     let total = apps.len();
     let mut lines = Vec::new();
     let mut processes = Vec::new();
@@ -289,8 +309,14 @@ pub(crate) fn app_list(apps: AppList) -> ToolResult {
         0,
         format!("✅ Found {total} app(s): {count} running, {installed} installed-not-running."),
     );
-    ToolResult::text(lines.join("\n"))
-        .with_structured(json!({"apps": rows, "processes": processes}))
+    let mut data = json!({"apps": rows, "processes": processes});
+    if let Some(defaults) = defaults {
+        data["default_apps"] = json!(defaults);
+        if defaults != crate::DefaultApps::default() {
+            lines.insert(1, format!("default_apps: {}", data["default_apps"]));
+        }
+    }
+    ToolResult::text(lines.join("\n")).with_structured(data)
 }
 
 pub(crate) fn pointer(pointer: Option<Pointer>) -> ToolResult {
@@ -326,17 +352,32 @@ pub(crate) fn display(display: Display) -> ToolResult {
     let Some(monitors) = monitors else {
         return answer(format!("✅ Main display: {w}x{h} {unit} @ {scale}x"), facts);
     };
+    let inside = |monitor: &Monitor| match (monitor.size, monitor.frame_origin) {
+        (Some((width, height)), Some((x, y))) if monitor.powered => {
+            let (x, y) = (i64::from(x), i64::from(y));
+            x >= 0 && y >= 0 && x + i64::from(width) <= w && y + i64::from(height) <= h
+        }
+        _ => true,
+    };
+    // The default desktop can be one physical display or an entire session.
+    let spans_all = monitors.outputs.iter().all(inside);
+    let (mut text, within) = if spans_all {
+        let text = format!(
+            "✅ Desktop frame: {w}x{h} {unit} @ {scale}x, spanning every monitor that is on.\n"
+        );
+        (text, " in the desktop frame")
+    } else {
+        let text = format!(
+            "✅ Main display: {w}x{h} {unit} @ {scale}x (default capture covers the main display \
+             only).\n"
+        );
+        (text, "")
+    };
     // Which monitors are on: the desktop frame covers those only, and changes
     // as they turn on or off.
-    let mut text = format!(
-        "✅ Desktop frame: {w}x{h} {unit} @ {scale}x, spanning every monitor that is on.\n"
-    );
     let line = |monitor: &Monitor| match (monitor.size, monitor.frame_origin) {
         (Some((w, h)), Some((x, y))) if monitor.powered => {
-            format!(
-                "{} {w}x{h} on, at ({x},{y}) in the desktop frame",
-                monitor.name
-            )
+            format!("{} {w}x{h} on, at ({x},{y}){within}", monitor.name)
         }
         _ => format!("{} off (standby), not in the desktop frame", monitor.name),
     };
@@ -349,10 +390,13 @@ pub(crate) fn display(display: Display) -> ToolResult {
         .map(|m| {
             json!({
                 "name": m.name,
+                "display_id": m.name,
+                "primary": m.primary,
                 "width": m.size.map(|size| size.0),
                 "height": m.size.map(|size| size.1),
                 "scale": m.scale,
                 "powered": m.powered,
+                "frame_origin": m.frame_origin.map(|(x,y)| json!({"x":x,"y":y})),
                 "frame_x": m.frame_origin.map(|at| at.0),
                 "frame_y": m.frame_origin.map(|at| at.1),
             })
@@ -501,20 +545,70 @@ mod tests {
         );
         let monitor = |name: &str, frame_origin: Option<(i32, i32)>| Monitor {
             name: name.into(),
+            primary: false,
             size: Some((1920, 1080)),
             scale: 1.0,
             powered: frame_origin.is_some(),
             frame_origin,
         };
+        shown.width = 3840;
         shown.monitors = Some(Monitors {
             origin: (-1920, 0),
             outputs: vec![monitor("DP-1", Some((1920, 0))), monitor("DP-2", None)],
         });
         let (text, facts) = wire(display(shown));
+        assert!(text.starts_with(
+            "✅ Desktop frame: 3840x1080 pixels @ 1.5x, spanning every monitor that is on.\n"
+        ));
         assert!(text.contains("DP-1 1920x1080 on, at (1920,0) in the desktop frame"));
         assert!(text.contains("DP-2 off (standby), not in the desktop frame"));
         assert_eq!(facts["frame_origin"], json!({"x": -1920, "y": 0}));
         assert_eq!(facts["monitors"][1]["frame_x"], Value::Null);
+    }
+
+    #[test]
+    fn a_main_display_is_not_said_to_span_the_monitors_beside_it() {
+        let text = |at: (i32, i32)| {
+            let monitor = |name: &str, size, scale, at| Monitor {
+                name: name.into(),
+                primary: false,
+                size: Some(size),
+                scale,
+                powered: true,
+                frame_origin: Some(at),
+            };
+            let shown = Display {
+                width: 1728,
+                height: 1117,
+                unit: "points",
+                scale: 2.0,
+                monitors: Some(Monitors {
+                    origin: (0, 0),
+                    outputs: vec![
+                        monitor("display-1", (1728, 1117), 2.0, (0, 0)),
+                        monitor("display-7", (1000, 1000), 1.0, at),
+                    ],
+                }),
+            };
+            wire(display(shown)).0
+        };
+        // Left, above, right and below, then across the right and lower edges.
+        let beside = [(-1000, 0), (0, -1000), (1728, 0), (0, 1117)];
+        for (x, y) in beside.into_iter().chain([(729, 0), (0, 118)]) {
+            assert_eq!(
+                text((x, y)),
+                format!(
+                    "✅ Main display: 1728x1117 points @ 2x (default capture covers the main \
+                     display only).\n\
+                     display-1 1728x1117 on, at (0,0)\n\
+                     display-7 1000x1000 on, at ({x},{y})"
+                )
+            );
+        }
+        // Up to both edges is still inside.
+        assert!(text((728, 117)).starts_with("✅ Desktop frame: "));
+        // No corner is far enough out to wrap around.
+        assert!(text((i32::MAX, i32::MAX)).starts_with("✅ Main display: "));
     }
 
     #[test]

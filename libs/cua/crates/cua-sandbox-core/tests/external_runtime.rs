@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use cua_sandbox_core::external::{ExternalRuntime, Registry, WithExternal};
 use cua_sandbox_core::placement::{Kind, Runtime, local_capabilities_with};
 use cua_sandbox_core::{
-    InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
-    RuntimeError, RuntimeResult,
+    DeleteOwned, InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec,
+    LocalSummary, RuntimeError, RuntimeResult,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -388,6 +388,104 @@ async fn the_manifest_limits_are_checked_before_the_provider_is_asked() {
     assert_eq!(f.verbs(), ["info"]);
 }
 
+/// A provider is never told what network settings a Space has, so settings
+/// it would not keep refuse the start instead of being dropped.
+#[tokio::test]
+async fn network_settings_a_provider_cannot_keep_refuse_the_start() {
+    use cua_vmm::egress::EgressPolicy;
+    use cua_vmm::network::{EgressVia, NetworkPreset, NetworkSettings};
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::install(dir.path(), "acme", manifest("acme"));
+    let rt = runtime(dir.path(), "acme");
+    let with = |n: NetworkSettings| {
+        let mut s = spec("s1", Some("acme"));
+        s.network = Some(n);
+        s
+    };
+    let lists = EgressPolicy {
+        allow: vec!["10.1.2.3".into()],
+        deny: vec![],
+    };
+    for refused in [
+        // Nothing but one address.
+        NetworkSettings {
+            preset: NetworkPreset::Custom,
+            custom_base: NetworkPreset::None,
+            custom: lists.clone(),
+            ..Default::default()
+        },
+        // The same with an empty list: nothing at all.
+        NetworkSettings {
+            preset: NetworkPreset::Custom,
+            custom_base: NetworkPreset::None,
+            ..Default::default()
+        },
+        NetworkSettings {
+            preset: NetworkPreset::Lan,
+            custom: lists,
+            ..Default::default()
+        },
+        // One port of this computer, not all of them.
+        NetworkSettings {
+            preset: NetworkPreset::Localhost,
+            localhost_ports: vec![5432],
+            ..Default::default()
+        },
+        NetworkSettings {
+            via: Some(EgressVia::Socks5("socks5://127.0.0.1:1080".into())),
+            ..Default::default()
+        },
+    ] {
+        let got = rt.start(&with(refused.clone())).await;
+        assert!(
+            matches!(&got, Err(RuntimeError::Unsupported { backend, .. }) if backend == "acme"),
+            "{refused:?}: {got:?}"
+        );
+    }
+    assert_eq!(f.verbs(), ["info"], "the provider was never asked");
+
+    // What every create sends when nothing was asked, and No protection.
+    f.answer("start", running("s1", 7400, 41000));
+    for preset in [NetworkPreset::Internet, NetworkPreset::Unprotected] {
+        rt.start(&with(NetworkSettings::preset(preset)))
+            .await
+            .unwrap();
+    }
+}
+
+/// A direct caller asking for `NetworkPreset::None` without also setting
+/// `restrict_network` is refused when the provider cannot restrict the network,
+/// and sends `"restrict_network": true` when it can.
+#[tokio::test]
+async fn network_preset_none_requires_and_sets_restrict_network() {
+    use cua_vmm::network::NetworkSettings;
+    let dir = tempfile::tempdir().unwrap();
+    let without = Fixture::install(dir.path(), "plain", manifest("plain"));
+    let rt_without = runtime(dir.path(), "plain");
+
+    let mut s = spec("s1", Some("plain"));
+    s.network = Some(NetworkSettings::none());
+    s.restrict_network = false;
+    let got = rt_without.start(&s).await;
+    assert!(
+        matches!(&got, Err(RuntimeError::Unsupported { backend, .. }) if backend == "plain"),
+        "{got:?}"
+    );
+    assert_eq!(without.verbs(), ["info"], "the provider was never asked");
+
+    let mut m = manifest("restricted");
+    m["capabilities"]["restrict_network"] = json!(true);
+    let with = Fixture::install(dir.path(), "restricted", m);
+    with.answer("start", running("s1", 3211, 55001));
+    let rt_with = runtime(dir.path(), "restricted");
+
+    s.runtime = Some("restricted".into());
+    rt_with.start(&s).await.unwrap();
+    let (verb, _, req) = with.calls().pop().unwrap();
+    assert_eq!(verb, "start");
+    assert_eq!(req["restrict_network"], json!(true));
+}
+
 #[tokio::test]
 async fn errors_map_to_runtime_errors_with_the_stderr_tail() {
     let dir = tempfile::tempdir().unwrap();
@@ -519,6 +617,8 @@ async fn exec_and_status_and_doctor_speak_the_protocol() {
 #[derive(Default)]
 struct Builtin {
     calls: Mutex<Vec<String>>,
+    /// Names it does not have.
+    missing: Vec<String>,
 }
 
 impl Builtin {
@@ -527,6 +627,12 @@ impl Builtin {
     }
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+    fn has(&self, name: &str) -> RuntimeResult<()> {
+        match self.missing.iter().any(|m| m == name) {
+            true => Err(RuntimeError::NotFound(name.into())),
+            false => Ok(()),
+        }
     }
 }
 
@@ -561,6 +667,7 @@ impl LocalRuntime for Builtin {
     }
     async fn status(&self, name: &str) -> RuntimeResult<InstanceStatus> {
         self.log(format!("status {name}"));
+        self.has(name)?;
         Ok(InstanceStatus::Running)
     }
     async fn status_on(&self, name: &str, runtime_type: &str) -> RuntimeResult<InstanceStatus> {
@@ -569,7 +676,14 @@ impl LocalRuntime for Builtin {
     }
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
         self.log(format!("delete {name}"));
-        Ok(())
+        self.has(name)
+    }
+    async fn delete_if_owned(&self, name: &str, _create_id: &str) -> RuntimeResult<DeleteOwned> {
+        self.log(format!("delete_if_owned {name}"));
+        Ok(match self.has(name) {
+            Ok(()) => DeleteOwned::Deleted,
+            Err(_) => DeleteOwned::NotFound,
+        })
     }
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
         self.log(format!("endpoints {name}"));
@@ -666,6 +780,44 @@ async fn calls_route_to_the_provider_that_owns_the_instance() {
         ]
     );
     assert_eq!(inner.calls(), ["start b1", "list", "stop b1"]);
+}
+
+/// A provider that cannot list its instances may still run the one asked
+/// for: "not found" by the built-in engines alone does not say it is gone.
+#[tokio::test]
+async fn an_instance_is_not_gone_while_a_provider_cannot_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Fixture::install(dir.path(), "acme", manifest("acme"));
+    f.fail("list", "unavailable", "the hypervisor is starting", "");
+    let inner = Arc::new(Builtin {
+        missing: vec!["ext1".into()],
+        ..Default::default()
+    });
+    // A new process: which provider `ext1` runs on is not known yet.
+    let rt = WithExternal::new(inner.clone(), Registry::with_dirs(vec![dir.path().into()]));
+    for e in [
+        rt.delete("ext1").await.unwrap_err(),
+        rt.status("ext1").await.unwrap_err(),
+        rt.delete_if_owned("ext1", "id").await.unwrap_err(),
+    ] {
+        assert!(!matches!(e, RuntimeError::NotFound(_)), "{e}");
+        let e = e.to_string();
+        assert!(e.contains("ext1") && e.contains("acme"), "{e}");
+    }
+    // The built-in engines' own instances do not depend on the provider.
+    rt.delete("b1").await.unwrap();
+
+    // The provider answers again: gone is gone, and what it lists it deletes.
+    std::fs::remove_file(f.state.join("list.code")).unwrap();
+    f.answer("list", json!([]));
+    let e = rt.delete("ext1").await.unwrap_err();
+    assert!(matches!(e, RuntimeError::NotFound(_)), "{e}");
+    f.answer(
+        "list",
+        json!([{"name": "ext1", "backend": "acme", "status": "running"}]),
+    );
+    rt.delete("ext1").await.unwrap();
+    assert!(f.verbs().iter().any(|v| v == "delete"));
 }
 
 /// Replaces the provider `name` in `dir` by a script that answers `info` as

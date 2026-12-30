@@ -484,7 +484,7 @@ fn fail_line(outcomes: &[&Outcome]) -> i32 {
     match failed.first() {
         None => 0,
         Some(o) => {
-            eprintln!(
+            crate::errln!(
                 "{} of {} steps failed; first: {}",
                 failed.len(),
                 outcomes.len(),
@@ -770,9 +770,10 @@ fn run_connect(
         let name = cua_agent_setup::registry::find(agent)
             .map(cua_agent_setup::connection::display_name)
             .unwrap_or(agent);
-        eprintln!(
+        crate::errln!(
             "  {name}: open {} and enter the code {} (it works once and expires in 15 minutes).",
-            d.url, d.code
+            d.url,
+            d.code
         );
     };
     let res = setup

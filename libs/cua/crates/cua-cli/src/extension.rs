@@ -418,7 +418,7 @@ pub(crate) async fn stop_daemon_within(
 ) -> Result<(), CuaError> {
     let forced = cua_daemon::client::stop_and_confirm_exit(discovery, pid, wait).await?;
     if forced {
-        eprintln!(
+        crate::errln!(
             "{}: the running {} daemon (pid {pid}) did not exit when asked; ended it",
             crate::util::cli(),
             crate::util::cli()

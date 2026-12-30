@@ -279,7 +279,7 @@ describe("approval sheet", () => {
 
 describe("approval watch", () => {
   function Probe({ bridge }: { bridge: ReturnType<typeof createFakeDevicesBridge> }) {
-    const d = useDevices(bridge, true, () => NOW * 1000);
+    const d = useDevices(bridge, "ada@example.com", () => NOW * 1000);
     return <p data-testid="approving">{d.approving?.deviceId ?? "none"}</p>;
   }
 
@@ -297,7 +297,7 @@ describe("approval watch", () => {
   it("stays quiet signed out", async () => {
     const bridge = createFakeDevicesBridge({ snapshot });
     function Quiet() {
-      const d = useDevices(bridge, false, () => NOW * 1000);
+      const d = useDevices(bridge, null, () => NOW * 1000);
       return <p>{d.view ? "view" : "none"}</p>;
     }
     render(<Quiet />);

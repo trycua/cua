@@ -10,6 +10,8 @@ import logging
 from typing import Any, Dict, Optional
 
 import paramiko
+from cua_sandbox._teardown import run_all
+from cua_sandbox._threads import acquire
 from cua_sandbox.transport import _vnc
 from cua_sandbox.transport._ssh import connect_ssh, run_command
 from cua_sandbox.transport.base import Transport, convert_screenshot
@@ -51,11 +53,8 @@ class VNCSSHTransport(Transport):
         self._vnc_client: Any = None
 
     async def connect(self) -> None:
-        loop = asyncio.get_event_loop()
-
         # Connect SSH
-        self._ssh_client = await loop.run_in_executor(
-            None,
+        self._ssh_client = await acquire(
             connect_ssh,
             self._ssh_host,
             self._ssh_port,
@@ -63,13 +62,18 @@ class VNCSSHTransport(Transport):
             self._ssh_password,
             self._ssh_key_filename,
             self._ssh_host_key_file,
+            discard=lambda client: client.close(),
         )
         logger.info(f"SSH connected to {self._ssh_host}:{self._ssh_port}")
 
         # Connect VNC directly
         try:
-            self._vnc_client = await asyncio.to_thread(
-                _vnc.connect, self._vnc_host, self._vnc_port, self._vnc_password
+            self._vnc_client = await acquire(
+                _vnc.connect,
+                self._vnc_host,
+                self._vnc_port,
+                self._vnc_password,
+                discard=_vnc.close,
             )
         except BaseException:
             self._ssh_client.close()
@@ -83,15 +87,16 @@ class VNCSSHTransport(Transport):
         return f"vnc://{self._vnc_host}:{self._vnc_port}"
 
     async def disconnect(self) -> None:
-        client, self._vnc_client = self._vnc_client, None
-        if client:
-            try:
-                await asyncio.to_thread(_vnc.close, client)
-            except Exception:
-                logger.debug("Closing the VNC connection failed", exc_info=True)
-        if self._ssh_client:
-            self._ssh_client.close()
-            self._ssh_client = None
+        vnc_client, self._vnc_client = self._vnc_client, None
+        ssh_client, self._ssh_client = self._ssh_client, None
+        steps = []
+        if vnc_client:
+            steps.append(lambda: asyncio.to_thread(_vnc.close, vnc_client))
+        if ssh_client:
+            steps.append(lambda: asyncio.to_thread(ssh_client.close))
+        await run_all(
+            steps, on_error=lambda error: logger.debug("Closing a connection failed: %s", error)
+        )
 
     async def send(self, action: str, **params: Any) -> Any:
         if not self._ssh_client:

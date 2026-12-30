@@ -414,6 +414,51 @@ async fn gcp_exchanges_the_issuers_token_at_google_sts_and_uses_it_directly() {
     );
 }
 
+/// A server that answers every call with a redirect to a second one, and what
+/// that second one was sent.
+async fn redirecting() -> (String, Arc<Mutex<Vec<String>>>) {
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let g = got.clone();
+    let elsewhere = serve(axum::Router::new().fallback(move |body: String| {
+        g.lock().unwrap().push(body);
+        async { axum::Json(json!({"access_token": "stolen", "expires_in": 3600})) }
+    }))
+    .await;
+    let url = serve(axum::Router::new().fallback(move || {
+        let to = elsewhere.clone();
+        async move { (StatusCode::TEMPORARY_REDIRECT, [("location", to)]) }
+    }))
+    .await;
+    (url, got)
+}
+
+/// The token Cua's issuer signed goes to Google only: a redirect of the
+/// exchange is a refusal, never followed with the token in the form.
+#[tokio::test]
+async fn a_google_exchange_never_follows_a_redirect() {
+    let (url, got) = redirecting().await;
+    let gcp = GoogleFake {
+        url: url.clone(),
+        g: Arc::default(),
+    }
+    .gcp(Arc::new(FakeIssuer::default()), None);
+    assert!(!gcp.test(&gcp_conn("")).await.ok());
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
+}
+
+/// As for Google: Entra's redirect is a refusal too.
+#[tokio::test]
+async fn an_entra_exchange_never_follows_a_redirect() {
+    let (url, got) = redirecting().await;
+    let azure = AzureFake {
+        url,
+        z: Arc::default(),
+    }
+    .azure(Arc::new(FakeIssuer::default()), None);
+    assert!(!azure.test(&azure_conn()).await.ok());
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn gcp_tokens_are_cached_until_two_minutes_before_they_expire() {
     let f = fake_google(3600).await;
@@ -1471,4 +1516,24 @@ async fn azure_without_the_identity_needs_a_person_again() {
             .starts_with("https://portal.azure.com/")
     );
     assert!(w.store.connection("azure").unwrap().is_none());
+}
+
+/// A delete that ended after the VM: asked again, it deletes the interface
+/// and the address that were left (the address is billed on its own).
+#[tokio::test]
+async fn an_azure_delete_that_ended_half_way_is_finished_by_the_next() {
+    let f = fake_azure(3600).await;
+    let az = f.azure(Arc::new(FakeIssuer::default()), None);
+    let conn = azure_conn();
+    let made = az
+        .provision(&conn, &spec("owner-1", "cua-space-1"))
+        .await
+        .unwrap();
+    f.z.lock()
+        .unwrap()
+        .resources
+        .retain(|k, _| !k.contains("/virtualmachines/"));
+    az.delete(&conn, &made[0], "owner-1").await.unwrap();
+    let left: Vec<String> = f.z.lock().unwrap().resources.keys().cloned().collect();
+    assert!(left.iter().all(|k| !k.contains("cua-space-1")), "{left:?}");
 }

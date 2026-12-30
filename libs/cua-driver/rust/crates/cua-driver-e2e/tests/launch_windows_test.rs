@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Windows launch behavior against the repo-local Electron harness.
+//! Windows launch behavior against the repo-local Electron harness, and
+//! opening a folder from File Explorer's address bar.
 
 #![cfg(target_os = "windows")]
 
@@ -9,14 +10,17 @@ use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use cua_driver_testkit::ax::element_index_containing;
 use cua_driver_testkit::e2e::{
     execute_case, recording_evidence, CaseSpec, Delivery, DriverRoute, Evidence, Observation,
     OracleKind, RefusalCode, Scope, Targeting,
 };
 use cua_driver_testkit::sentinel::ForegroundSentinel;
 use cua_driver_testkit::{harness_app, spawn_in_job, Driver, FixtureJournal, McpDriver};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindow, SW_MINIMIZE};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsIconic, IsWindowVisible, PostMessageW, ShowWindow, SW_MINIMIZE, WM_CLOSE,
+};
 
 #[path = "support/native_windows.rs"]
 mod native_windows;
@@ -195,6 +199,104 @@ fn launch_app_minimized_preserves_foreground() {
             Evidence::default(),
         )
     });
+}
+
+/// #10897: Explorer loads the current path over a value written before its
+/// address bar has the focus, so Enter used to stay on the first folder.
+#[test]
+#[ignore]
+fn a_folder_set_in_the_explorer_address_bar_opens_on_enter() {
+    let cell_id = "windows-explorer-address-bar-set-value";
+    let case = CaseSpec::delivered(
+        cell_id,
+        "explorer",
+        "xaml",
+        "set_value",
+        Targeting::Ax,
+        Delivery::Foreground,
+        Scope::Window,
+        DriverRoute::UiaValue,
+        vec![OracleKind::FixtureState],
+    );
+    execute_case(case, |evidence| {
+        let root = tempfile::tempdir().expect("tempdir");
+        let folders = ["cua10897-start", "cua10897-one", "cua10897-two"].map(|name| {
+            let path = root.path().join(name);
+            std::fs::create_dir(&path).expect("folder");
+            (name, path)
+        });
+        let mut driver =
+            McpDriver::spawn_named(cell_id).expect("required source-built driver did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+        // The shell opens the window in a process of its own, so it is closed
+        // by handle: killing its owner could take the desktop down.
+        let (start, path) = &folders[0];
+        let explorer = spawn_in_job(Command::new("explorer.exe").arg(path))
+            .expect("explorer.exe did not start");
+        driver.reaper().push(explorer);
+        let shown = |name: &str| {
+            native_windows().into_iter().find(|(_, id, title)| {
+                title.starts_with(name) && unsafe { IsWindowVisible(HWND(*id as *mut _)) }.as_bool()
+            })
+        };
+        wait_until(Duration::from_secs(20), "Explorer window", || {
+            shown(start).is_some()
+        });
+        let (pid, window_id, _) = shown(start).expect("Explorer window");
+        let _close = CloseWindow(window_id);
+        driver.start_behavior_recording();
+
+        for (name, path) in &folders[1..] {
+            let target = serde_json::json!({"pid": pid as i64, "window_id": window_id});
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let token = loop {
+                let state = driver.call("get_window_state", target.clone());
+                let text = state.text();
+                let row = text.lines().find(|line| {
+                    line.contains("Address Bar") && line.to_lowercase().contains("edit")
+                });
+                if let Some(row) = row.and_then(|row| element_index_containing(row, "Address Bar"))
+                {
+                    break state.element_token(row).to_owned();
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no address bar in Explorer: {text}"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let set = driver.call(
+                "set_value",
+                serde_json::json!({
+                    "pid": pid as i64, "window_id": window_id, "element_token": token,
+                    "value": path.to_string_lossy(), "delivery_mode": "foreground"
+                }),
+            );
+            assert!(!set.is_error(), "set_value: {}", set.text());
+            let enter = driver.call(
+                "press_key",
+                serde_json::json!({
+                    "pid": pid as i64, "window_id": window_id, "key": "enter",
+                    "delivery_mode": "foreground"
+                }),
+            );
+            assert!(!enter.is_error(), "press_key: {}", enter.text());
+            eprintln!("{name}: {}", set.text());
+            wait_until(Duration::from_secs(5), name, || {
+                shown(name).is_some_and(|(_, id, _)| id == window_id)
+            });
+        }
+        Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+    });
+}
+
+struct CloseWindow(u64);
+
+impl Drop for CloseWindow {
+    fn drop(&mut self) {
+        let window = Some(HWND(self.0 as *mut _));
+        let _ = unsafe { PostMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 fn wait_for_electron_window(pid: u32) -> u64 {

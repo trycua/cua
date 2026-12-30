@@ -374,6 +374,7 @@ fn a_damaged_or_linked_backup_is_never_restored() {
 fn every_importer_gives_back_what_it_replaced() {
     let firefox = format!("{}/Profiles/{DEST_PROFILE}", root_for(Platform::current()));
     let ini = format!("{}/profiles.ini", root_for(Platform::current()));
+    let chrome = cua_spacesd_teleport::layout::chrome::user_data_dir_for(Platform::current());
     let slack = "electron/Preferences";
     let cases: [(Vec<u8>, Vec<String>); 5] = [
         (
@@ -389,13 +390,19 @@ fn every_importer_gives_back_what_it_replaced() {
             vec!["Library/Group Containers/group.net.whatsapp.WhatsApp.shared/a.plist".to_owned()],
         ),
         (
-            bundle("unity-hub", &[("home/.plastic4/tokens", 0o600, b"theirs")]),
-            vec![".plastic4/tokens".to_owned()],
+            bundle(
+                "unity-hub",
+                &[("home/.plastic4/tokens.conf", 0o600, b"theirs")],
+            ),
+            vec![".plastic4/tokens.conf".to_owned()],
         ),
         (
-            bundle("chrome", &[("other/file", 0o600, b"theirs")]),
+            bundle(
+                "chrome",
+                &[(".config/google-chrome/Default/Bookmarks", 0o600, b"theirs")],
+            ),
             vec![
-                "other/file".to_owned(),
+                format!("{chrome}/Default/Bookmarks"),
                 ".cua/teleport/signed-in-browser.json".to_owned(),
             ],
         ),
@@ -524,16 +531,20 @@ fn a_sqlite_database_is_swapped_with_its_log() {
 /// replaced beside them.
 #[test]
 fn files_named_like_parts_of_a_store_are_not_mistaken_for_one() {
+    let dir = "Library/Group Containers/group.net.whatsapp.WhatsApp.shared/d";
     let deliver = |s: &Space, id: &str, names: &[&str]| {
-        let paths: Vec<String> = names.iter().map(|n| format!("home/d/{n}")).collect();
+        let paths: Vec<String> = names
+            .iter()
+            .map(|n| format!("group-shared/d/{n}"))
+            .collect();
         let entries = paths.iter().map(|p| (&**p, 0o600, id.as_bytes()));
-        s.deliver(id, &bundle("unity-hub", &entries.collect::<Vec<_>>()));
+        s.deliver(id, &bundle("whatsapp", &entries.collect::<Vec<_>>()));
     };
     let mine = ["x", "x-journal", "CURRENT", "notes", "7.log"];
     for order in [["a", "b"], ["b", "a"]] {
         let s = Space::new();
         for name in mine {
-            s.put(&format!("d/{name}"), name);
+            s.put(&format!("{dir}/{name}"), name);
         }
         deliver(&s, "a", &["x", "CURRENT"]);
         deliver(&s, "b", &["x", "x-journal", "CURRENT", "notes", "7.log"]);
@@ -541,14 +552,14 @@ fn files_named_like_parts_of_a_store_are_not_mistaken_for_one() {
             s.wipe(id);
         }
         for name in mine {
-            assert_eq!(s.text(&format!("d/{name}")).as_deref(), Some(name));
+            assert_eq!(s.text(&format!("{dir}/{name}")).as_deref(), Some(name));
         }
         // A new LevelDB beside unrelated files.
         deliver(&s, "a", &["MANIFEST-1", "CURRENT"]);
-        assert_eq!(s.text("d/notes").as_deref(), Some("notes"));
+        assert_eq!(s.text(&format!("{dir}/notes")).as_deref(), Some("notes"));
         s.wipe("a");
         for name in mine {
-            assert_eq!(s.text(&format!("d/{name}")).as_deref(), Some(name));
+            assert_eq!(s.text(&format!("{dir}/{name}")).as_deref(), Some(name));
         }
         s.assert_settled();
     }

@@ -3,6 +3,8 @@ by the conformance goldens), over the in-memory backend."""
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from e2b import (
     AsyncSandbox,
@@ -13,7 +15,7 @@ from e2b import (
 )
 from e2b._backend import CuaProcess, set_backend
 from e2b._errors import map_error
-from fake_backend import CuaError, FakeBackend
+from fake_backend import CuaError, FakeBackend, FakeProcess
 
 
 @pytest.fixture
@@ -233,3 +235,22 @@ async def test_a_signal_the_contract_enum_lacks_still_reports_its_text(backend):
     with pytest.raises(CommandExitException) as info:
         await AsyncCommandHandle(pid=1, process=One()).wait()
     assert (info.value.exit_code, info.value.error) == (-1, "signal: segmentation fault")
+
+
+async def test_a_call_cancelled_while_it_sends_stdin_stops_the_command(backend, monkeypatch):
+    """The command would wait for the rest of its input until its timeout."""
+    sb, _ = await _sandbox(backend)
+    sending, processes = asyncio.Event(), []
+
+    async def write_stdin(self, data):
+        processes.append(self)
+        sending.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(FakeProcess, "write_stdin", write_stdin)
+    task = asyncio.create_task(sb.commands._run_with_input("forever", "secret\n", timeout=0))
+    await asyncio.wait_for(sending.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert processes[0].killed

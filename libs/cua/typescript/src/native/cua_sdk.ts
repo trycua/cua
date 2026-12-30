@@ -17,6 +17,64 @@ const uniffiIsDebug =
   process?.env?.NODE_ENV !== "production" ||
   false;
 
+// Masks secrets when a value is printed (cua post-process,
+// libs/cua/scripts/uniffi-typescript-postprocess.mjs).
+const uniffiSecretFields = {
+    "AgentMcpServer": ["env"],
+    "AgentRunMcpServer": ["headers", "env"],
+    "AgentRunOptions": ["env"],
+    "BuildImageConfig": ["env"],
+    "BuildOptions": ["buildArgs"],
+    "BuildStep.Env": ["vars"],
+    "CloudTarget": ["token"],
+    "Container": ["env"],
+    "DeviceEnrollment": ["code"],
+    "DriveStorageUpdate": ["secretAccessKey"],
+    "HttpHeader": ["value"],
+    "HttpResponse": ["headers"],
+    "ImageBuild": ["env"],
+    "McpConfig": ["headers"],
+    "MediaBridge": ["wsUrl", "ticket", "openMediaResponseJson"],
+    "PairingCode": ["code", "url", "installSh", "installPowershell"],
+    "PersistentAgentOptions": ["env"],
+    "PoolCreateOptions": ["env"],
+    "PublicUrl": ["url"],
+    "RegistrySecret.Basic": ["password"],
+    "SandboxCreateOptions": ["token", "env"],
+    "ServiceEndpoint": ["headers"],
+    "SpaceAgentOptions": ["env"],
+    "SpaceCreateOptions": ["env"],
+    "SpaceServiceDef": ["env"],
+    "SpaceStreamTicket": ["wsUrl", "ticket"],
+    "SpacesdCommand": ["env"],
+    "SpacesdHttpHeader": ["value"],
+    "SpacesdHttpRequest": ["headers"],
+    "SpacesdHttpResponse": ["headers"],
+    "ViewerLink": ["url"],
+};
+
+// Whether the field is set, and a map's keys, never a value.
+function uniffiMasked(value: any): any {
+    if (value instanceof Map) return new Map([...value.keys()].map((key) => [key, "***"]));
+    if (Array.isArray(value)) return value.map(() => "***");
+    return value ? "***" : value;
+}
+
+function uniffiHideSecrets<T extends object>(name: keyof typeof uniffiSecretFields, value: T): T {
+    const show = (fields: any) => {
+        const shown = { ...fields };
+        for (const field of uniffiSecretFields[name]) shown[field] = uniffiMasked(shown[field]);
+        return shown;
+    };
+    return Object.defineProperty(value, Symbol.for("nodejs.util.inspect.custom"), {
+        value(this: any) {
+            return this instanceof UniffiEnum
+                ? { tag: (this as any).tag, inner: show((this as any).inner) }
+                : show(this);
+        },
+    });
+}
+
 // Public interface members begin here.
 
 /**
@@ -1838,7 +1896,8 @@ export const AgentMcpServer = (() => {
         name: "cua",
     });
     const create = (() => {
-        return uniffiCreateRecord<AgentMcpServer, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<AgentMcpServer, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("AgentMcpServer", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -1851,12 +1910,12 @@ const FfiConverterTypeAgentMcpServer = (() => {
     type TypeName = AgentMcpServer;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("AgentMcpServer", {
                 name: FfiConverterString.read(from),
                 command: FfiConverterString.read(from),
                 args: FfiConverterSequenceString.read(from),
                 env: FfiConverterMapStringString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.name, into);
@@ -2119,7 +2178,8 @@ export const AgentRunMcpServer = (() => {
         env: new Map()
     });
     const create = (() => {
-        return uniffiCreateRecord<AgentRunMcpServer, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<AgentRunMcpServer, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("AgentRunMcpServer", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -2132,14 +2192,14 @@ const FfiConverterTypeAgentRunMcpServer = (() => {
     type TypeName = AgentRunMcpServer;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("AgentRunMcpServer", {
                 name: FfiConverterString.read(from),
                 url: FfiConverterOptionalString.read(from),
                 headers: FfiConverterMapStringString.read(from),
                 command: FfiConverterOptionalString.read(from),
                 args: FfiConverterSequenceString.read(from),
                 env: FfiConverterMapStringString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.name, into);
@@ -2241,7 +2301,8 @@ export const AgentRunOptions = (() => {
         label: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<AgentRunOptions, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<AgentRunOptions, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("AgentRunOptions", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -2254,7 +2315,7 @@ const FfiConverterTypeAgentRunOptions = (() => {
     type TypeName = AgentRunOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("AgentRunOptions", {
                 cwd: FfiConverterOptionalString.read(from),
                 repo: FfiConverterOptionalString.read(from),
                 branch: FfiConverterOptionalString.read(from),
@@ -2270,7 +2331,7 @@ const FfiConverterTypeAgentRunOptions = (() => {
                 files: FfiConverterSequenceTypeAgentFile.read(from),
                 exitWhenIdle: FfiConverterBool.read(from),
                 label: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.cwd, into);
@@ -3549,7 +3610,8 @@ export const BuildImageConfig = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<BuildImageConfig, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<BuildImageConfig, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("BuildImageConfig", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -3562,7 +3624,7 @@ const FfiConverterTypeBuildImageConfig = (() => {
     type TypeName = BuildImageConfig;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("BuildImageConfig", {
                 base: FfiConverterString.read(from),
                 env: FfiConverterMapStringString.read(from),
                 workdir: FfiConverterOptionalString.read(from),
@@ -3576,7 +3638,7 @@ const FfiConverterTypeBuildImageConfig = (() => {
                 volumes: FfiConverterSequenceString.read(from),
                 stopSignal: FfiConverterOptionalString.read(from),
                 healthcheck: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.base, into);
@@ -3850,6 +3912,7 @@ inner: {vars: Map<string, string> }) {
             super("BuildStep", "Env");
 
             this.inner = Object.freeze(inner);
+            uniffiHideSecrets("BuildStep.Env", this);
         }
         static new(
 inner: {vars: Map<string, string> }): Env_ {
@@ -4538,7 +4601,8 @@ export const BuildOptions = (() => {
         stepTimeoutMs: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<BuildOptions, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<BuildOptions, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("BuildOptions", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -4551,7 +4615,7 @@ const FfiConverterTypeBuildOptions = (() => {
     type TypeName = BuildOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("BuildOptions", {
                 dockerfile: FfiConverterOptionalString.read(from),
                 contextDir: FfiConverterOptionalString.read(from),
                 base: FfiConverterOptionalString.read(from),
@@ -4565,7 +4629,7 @@ const FfiConverterTypeBuildOptions = (() => {
                 headless: FfiConverterOptionalBoolean.read(from),
                 noCache: FfiConverterBool.read(from),
                 stepTimeoutMs: FfiConverterOptionalUInt64.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.dockerfile, into);
@@ -6367,7 +6431,8 @@ export const CloudTarget = (() => {
         token: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<CloudTarget, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<CloudTarget, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("CloudTarget", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -6380,7 +6445,7 @@ const FfiConverterTypeCloudTarget = (() => {
     type TypeName = CloudTarget;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("CloudTarget", {
                 provider: FfiConverterString.read(from),
                 profile: FfiConverterOptionalString.read(from),
                 region: FfiConverterOptionalString.read(from),
@@ -6388,7 +6453,7 @@ const FfiConverterTypeCloudTarget = (() => {
                 project: FfiConverterOptionalString.read(from),
                 environment: FfiConverterOptionalString.read(from),
                 token: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.provider, into);
@@ -6947,7 +7012,8 @@ export const Container = (() => {
         name: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<Container, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<Container, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("Container", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -6960,13 +7026,13 @@ const FfiConverterTypeContainer = (() => {
     type TypeName = Container;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("Container", {
                 image: FfiConverterString.read(from),
                 command: FfiConverterOptionalSequenceString.read(from),
                 env: FfiConverterMapStringString.read(from),
                 ports: FfiConverterSequenceUInt16.read(from),
                 name: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.image, into);
@@ -7541,7 +7607,8 @@ export const DeviceEnrollment = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<DeviceEnrollment, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<DeviceEnrollment, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("DeviceEnrollment", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -7554,11 +7621,11 @@ const FfiConverterTypeDeviceEnrollment = (() => {
     type TypeName = DeviceEnrollment;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("DeviceEnrollment", {
                 device: FfiConverterTypeRelayDevice.read(from),
                 enrolled: FfiConverterBool.read(from),
                 code: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterTypeRelayDevice.write(value.device, into);
@@ -9401,7 +9468,8 @@ export const DriveStorageUpdate = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<DriveStorageUpdate, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<DriveStorageUpdate, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("DriveStorageUpdate", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -9414,13 +9482,13 @@ const FfiConverterTypeDriveStorageUpdate = (() => {
     type TypeName = DriveStorageUpdate;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("DriveStorageUpdate", {
                 backend: FfiConverterString.read(from),
                 s3: FfiConverterOptionalTypeDriveS3Settings.read(from),
                 accessKeyId: FfiConverterOptionalString.read(from),
                 secretAccessKey: FfiConverterOptionalString.read(from),
                 dryRun: FfiConverterBool.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.backend, into);
@@ -12671,7 +12739,8 @@ export const HttpHeader = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<HttpHeader, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<HttpHeader, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("HttpHeader", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -12684,10 +12753,10 @@ const FfiConverterTypeHttpHeader = (() => {
     type TypeName = HttpHeader;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("HttpHeader", {
                 name: FfiConverterString.read(from),
                 value: FfiConverterString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.name, into);
@@ -12727,7 +12796,8 @@ export const HttpResponse = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<HttpResponse, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<HttpResponse, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("HttpResponse", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -12740,11 +12810,11 @@ const FfiConverterTypeHttpResponse = (() => {
     type TypeName = HttpResponse;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("HttpResponse", {
                 status: FfiConverterUInt16.read(from),
                 headers: FfiConverterSequenceTypeHttpHeader.read(from),
                 body: FfiConverterArrayBuffer.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterUInt16.write(value.status, into);
@@ -13098,7 +13168,8 @@ export const ImageBuild = (() => {
         timeoutMs: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<ImageBuild, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<ImageBuild, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("ImageBuild", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -13111,13 +13182,13 @@ const FfiConverterTypeImageBuild = (() => {
     type TypeName = ImageBuild;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("ImageBuild", {
                 layers: FfiConverterSequenceTypeImageLayer.read(from),
                 env: FfiConverterMapStringString.read(from),
                 ports: FfiConverterSequenceUInt16.read(from),
                 files: FfiConverterSequenceTypeBuildFile.read(from),
                 timeoutMs: FfiConverterOptionalUInt32.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterSequenceTypeImageLayer.write(value.layers, into);
@@ -13678,7 +13749,8 @@ export const McpConfig = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<McpConfig, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<McpConfig, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("McpConfig", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -13691,10 +13763,10 @@ const FfiConverterTypeMcpConfig = (() => {
     type TypeName = McpConfig;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("McpConfig", {
                 url: FfiConverterString.read(from),
                 headers: FfiConverterSequenceTypeHttpHeader.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.url, into);
@@ -13737,7 +13809,8 @@ export const MediaBridge = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<MediaBridge, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<MediaBridge, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("MediaBridge", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -13750,11 +13823,11 @@ const FfiConverterTypeMediaBridge = (() => {
     type TypeName = MediaBridge;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("MediaBridge", {
                 wsUrl: FfiConverterString.read(from),
                 ticket: FfiConverterString.read(from),
                 openMediaResponseJson: FfiConverterString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.wsUrl, into);
@@ -14537,7 +14610,8 @@ export const PairingCode = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<PairingCode, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<PairingCode, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("PairingCode", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -14550,7 +14624,7 @@ const FfiConverterTypePairingCode = (() => {
     type TypeName = PairingCode;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("PairingCode", {
                 id: FfiConverterString.read(from),
                 code: FfiConverterOptionalString.read(from),
                 url: FfiConverterOptionalString.read(from),
@@ -14562,7 +14636,7 @@ const FfiConverterTypePairingCode = (() => {
                 expiresAt: FfiConverterUInt64.read(from),
                 usedAt: FfiConverterOptionalUInt64.read(from),
                 machine: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.id, into);
@@ -14726,7 +14800,8 @@ export const PersistentAgentOptions = (() => {
         env: new Map()
     });
     const create = (() => {
-        return uniffiCreateRecord<PersistentAgentOptions, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<PersistentAgentOptions, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("PersistentAgentOptions", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -14739,12 +14814,12 @@ const FfiConverterTypePersistentAgentOptions = (() => {
     type TypeName = PersistentAgentOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("PersistentAgentOptions", {
                 model: FfiConverterOptionalString.read(from),
                 baseUrl: FfiConverterOptionalString.read(from),
                 envFromHost: FfiConverterSequenceString.read(from),
                 env: FfiConverterMapStringString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.model, into);
@@ -14911,7 +14986,8 @@ export const PoolCreateOptions = (() => {
         idleMs: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<PoolCreateOptions, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<PoolCreateOptions, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("PoolCreateOptions", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -14924,7 +15000,7 @@ const FfiConverterTypePoolCreateOptions = (() => {
     type TypeName = PoolCreateOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("PoolCreateOptions", {
                 name: FfiConverterOptionalString.read(from),
                 on: FfiConverterOptionalString.read(from),
                 kind: FfiConverterOptionalString.read(from),
@@ -14940,7 +15016,7 @@ const FfiConverterTypePoolCreateOptions = (() => {
                 min: FfiConverterUInt32.read(from),
                 max: FfiConverterOptionalUInt32.read(from),
                 idleMs: FfiConverterOptionalUInt64.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.name, into);
@@ -16085,7 +16161,8 @@ export const PublicUrl = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<PublicUrl, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<PublicUrl, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("PublicUrl", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -16098,13 +16175,13 @@ const FfiConverterTypePublicUrl = (() => {
     type TypeName = PublicUrl;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("PublicUrl", {
                 id: FfiConverterString.read(from),
                 url: FfiConverterString.read(from),
                 expiresAtUnix: FfiConverterInt64.read(from),
                 service: FfiConverterString.read(from),
                 providerDetails: FfiConverterMapStringString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.id, into);
@@ -17100,6 +17177,7 @@ inner: {username: string; password: string; registry?: string }) {
             super("RegistrySecret", "Basic");
 
             this.inner = Object.freeze(inner);
+            uniffiHideSecrets("RegistrySecret.Basic", this);
         }
         static new(
 inner: {username: string; password: string; registry?: string }): Basic_ {
@@ -17476,7 +17554,8 @@ export const SandboxCreateOptions = (() => {
         forkable: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<SandboxCreateOptions, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SandboxCreateOptions, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SandboxCreateOptions", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -17489,7 +17568,7 @@ const FfiConverterTypeSandboxCreateOptions = (() => {
     type TypeName = SandboxCreateOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SandboxCreateOptions", {
                 on: FfiConverterOptionalString.read(from),
                 kind: FfiConverterOptionalString.read(from),
                 runtime: FfiConverterOptionalString.read(from),
@@ -17518,7 +17597,7 @@ const FfiConverterTypeSandboxCreateOptions = (() => {
                 spacesd: FfiConverterOptionalBoolean.read(from),
                 profile: FfiConverterOptionalString.read(from),
                 forkable: FfiConverterOptionalBoolean.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.on, into);
@@ -18311,7 +18390,8 @@ export const ServiceEndpoint = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<ServiceEndpoint, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<ServiceEndpoint, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("ServiceEndpoint", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -18324,10 +18404,10 @@ const FfiConverterTypeServiceEndpoint = (() => {
     type TypeName = ServiceEndpoint;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("ServiceEndpoint", {
                 url: FfiConverterString.read(from),
                 headers: FfiConverterSequenceTypeHttpHeader.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.url, into);
@@ -19357,7 +19437,8 @@ export const SpaceAgentOptions = (() => {
         home: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<SpaceAgentOptions, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpaceAgentOptions, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpaceAgentOptions", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -19370,7 +19451,7 @@ const FfiConverterTypeSpaceAgentOptions = (() => {
     type TypeName = SpaceAgentOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpaceAgentOptions", {
                 envFromHost: FfiConverterSequenceString.read(from),
                 env: FfiConverterMapStringString.read(from),
                 repo: FfiConverterOptionalString.read(from),
@@ -19380,7 +19461,7 @@ const FfiConverterTypeSpaceAgentOptions = (() => {
                 baseUrl: FfiConverterOptionalString.read(from),
                 exitWhenIdle: FfiConverterOptionalBoolean.read(from),
                 home: FfiConverterOptionalString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterSequenceString.write(value.envFromHost, into);
@@ -19991,7 +20072,8 @@ export const SpaceCreateOptions = (() => {
         children: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<SpaceCreateOptions, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpaceCreateOptions, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpaceCreateOptions", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -20004,7 +20086,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
     type TypeName = SpaceCreateOptions;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpaceCreateOptions", {
                 image: FfiConverterOptionalString.read(from),
                 on: FfiConverterOptionalString.read(from),
                 kind: FfiConverterOptionalString.read(from),
@@ -20038,7 +20120,7 @@ const FfiConverterTypeSpaceCreateOptions = (() => {
                 instanceType: FfiConverterOptionalString.read(from),
                 region: FfiConverterOptionalString.read(from),
                 children: FfiConverterOptionalBoolean.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.image, into);
@@ -21831,7 +21913,8 @@ export const SpaceServiceDef = (() => {
         startOnBoot: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<SpaceServiceDef, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpaceServiceDef, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpaceServiceDef", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -21844,7 +21927,7 @@ const FfiConverterTypeSpaceServiceDef = (() => {
     type TypeName = SpaceServiceDef;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpaceServiceDef", {
                 name: FfiConverterString.read(from),
                 command: FfiConverterString.read(from),
                 env: FfiConverterMapStringString.read(from),
@@ -21852,7 +21935,7 @@ const FfiConverterTypeSpaceServiceDef = (() => {
                 restart: FfiConverterOptionalString.read(from),
                 probe: FfiConverterOptionalTypeSpaceServiceProbe.read(from),
                 startOnBoot: FfiConverterOptionalBoolean.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.name, into);
@@ -22392,7 +22475,8 @@ export const SpaceStreamTicket = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<SpaceStreamTicket, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpaceStreamTicket, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpaceStreamTicket", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -22405,7 +22489,7 @@ const FfiConverterTypeSpaceStreamTicket = (() => {
     type TypeName = SpaceStreamTicket;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpaceStreamTicket", {
                 space: FfiConverterString.read(from),
                 mediaSessionId: FfiConverterString.read(from),
                 wsUrl: FfiConverterString.read(from),
@@ -22416,7 +22500,7 @@ const FfiConverterTypeSpaceStreamTicket = (() => {
                 width: FfiConverterUInt32.read(from),
                 height: FfiConverterUInt32.read(from),
                 needsHeaders: FfiConverterBool.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.space, into);
@@ -23807,7 +23891,8 @@ export const SpacesdCommand = (() => {
         killOnDisconnect: false
     });
     const create = (() => {
-        return uniffiCreateRecord<SpacesdCommand, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpacesdCommand, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpacesdCommand", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -23820,7 +23905,7 @@ const FfiConverterTypeSpacesdCommand = (() => {
     type TypeName = SpacesdCommand;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpacesdCommand", {
                 program: FfiConverterString.read(from),
                 args: FfiConverterSequenceString.read(from),
                 env: FfiConverterMapStringString.read(from),
@@ -23834,7 +23919,7 @@ const FfiConverterTypeSpacesdCommand = (() => {
                 epoch: FfiConverterOptionalUInt64.read(from),
                 scrollbackBytes: FfiConverterOptionalUInt64.read(from),
                 killOnDisconnect: FfiConverterBool.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.program, into);
@@ -23892,7 +23977,8 @@ export const SpacesdHttpHeader = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<SpacesdHttpHeader, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpacesdHttpHeader, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpacesdHttpHeader", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -23905,10 +23991,10 @@ const FfiConverterTypeSpacesdHttpHeader = (() => {
     type TypeName = SpacesdHttpHeader;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpacesdHttpHeader", {
                 name: FfiConverterString.read(from),
                 value: FfiConverterString.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.name, into);
@@ -23964,7 +24050,8 @@ export const SpacesdHttpRequest = (() => {
         maxResponseBytes: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<SpacesdHttpRequest, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpacesdHttpRequest, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpacesdHttpRequest", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -23977,14 +24064,14 @@ const FfiConverterTypeSpacesdHttpRequest = (() => {
     type TypeName = SpacesdHttpRequest;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpacesdHttpRequest", {
                 method: FfiConverterString.read(from),
                 path: FfiConverterString.read(from),
                 headers: FfiConverterSequenceTypeSpacesdHttpHeader.read(from),
                 body: FfiConverterArrayBuffer.read(from),
                 timeoutMs: FfiConverterOptionalUInt32.read(from),
                 maxResponseBytes: FfiConverterOptionalUInt64.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.method, into);
@@ -24032,7 +24119,8 @@ export const SpacesdHttpResponse = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<SpacesdHttpResponse, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<SpacesdHttpResponse, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("SpacesdHttpResponse", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -24045,11 +24133,11 @@ const FfiConverterTypeSpacesdHttpResponse = (() => {
     type TypeName = SpacesdHttpResponse;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("SpacesdHttpResponse", {
                 status: FfiConverterUInt16.read(from),
                 headers: FfiConverterSequenceTypeSpacesdHttpHeader.read(from),
                 body: FfiConverterArrayBuffer.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterUInt16.write(value.status, into);
@@ -25231,7 +25319,8 @@ export const ViewerLink = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<ViewerLink, ReturnType<typeof defaults>>(defaults);
+        const plain = uniffiCreateRecord<ViewerLink, ReturnType<typeof defaults>>(defaults);
+        return ((partial) => Object.freeze(uniffiHideSecrets("ViewerLink", { ...plain(partial) }))) as typeof plain;
     })();
     return Object.freeze({
         create,
@@ -25244,10 +25333,10 @@ const FfiConverterTypeViewerLink = (() => {
     type TypeName = ViewerLink;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
+            return uniffiHideSecrets("ViewerLink", {
                 url: FfiConverterString.read(from),
                 expiresAtUnix: FfiConverterInt64.read(from)
-            };
+            });
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.url, into);

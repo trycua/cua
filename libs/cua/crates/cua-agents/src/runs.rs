@@ -129,6 +129,10 @@ pub const DEFAULT_IDLE_EXIT_SECS: u32 = 1800;
 /// same lock (30 minutes at most) and the install itself.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
+/// How long a runner that has recorded its end may take to go. It gives the
+/// agent 3 seconds to stop and exits by itself about a second later.
+const RUNNER_EXIT_WAIT: Duration = Duration::from_secs(10);
+
 /// The most of an install's line that is kept; a longer one is no progress
 /// report.
 const LINE_MAX: usize = 64 * 1024;
@@ -1751,18 +1755,45 @@ impl Agents {
         Ok(events::page(whole, 0, usize::MAX).events)
     }
 
-    async fn post(&self, run_id: &str, msg: Value) -> Result<()> {
-        let name = format!(
-            "{:013}-{:04x}.json",
+    /// Puts `msg` in the run's inbox and returns its path there.
+    async fn post(&self, run_id: &str, msg: Value) -> Result<String> {
+        let path = format!(
+            "{}/inbox/{:013}-{:04x}.json",
+            self.run_dir(run_id),
             (now() * 1000.0) as u64,
             rand::random::<u16>()
         );
-        self.write(
-            &format!("{}/inbox/{name}", self.run_dir(run_id)),
-            serde_json::to_vec(&msg)?,
-            0o600,
-        )
-        .await
+        self.write(&path, serde_json::to_vec(&msg)?, 0o600).await?;
+        Ok(path)
+    }
+
+    /// Whether `message` waits in the inbox with no runner to read it. A
+    /// runner that has recorded its end reads no more, though its process
+    /// lives on for some seconds while it stops the agent: this waits for it
+    /// to go. `before` is what stands when the computer does not answer.
+    async fn left_unread(&self, run_id: &str, message: &str, before: &RunInfo) -> bool {
+        let state_path = format!("{}/state.json", self.run_dir(run_id));
+        let deadline = tokio::time::Instant::now() + RUNNER_EXIT_WAIT;
+        loop {
+            let (state, alive) = tokio::join!(self.json_file(&state_path), self.alive(run_id));
+            if alive.or(before.alive) == Some(false) {
+                break;
+            }
+            let ended = state.ok().flatten().is_some_and(|s| {
+                matches!(
+                    s.get("status").and_then(Value::as_str),
+                    Some("exited" | "failed")
+                )
+            });
+            if !ended {
+                return false;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        !matches!(self.read(message, 0, 1).await, Ok(None))
     }
 
     /// Uploads a message's files into the run and returns their paths. The
@@ -1808,8 +1839,9 @@ impl Agents {
     }
 
     /// [`Self::send_with_model`] for a caller that read the run's status
-    /// just now (`before`): with a live runner it is one guest write, no
-    /// status reads around it. The events say what the turn it starts did.
+    /// just now (`before`). After the write it looks once whether the runner
+    /// is still there to read the message, and restarts the run when it is
+    /// not. The events say what the turn it starts did.
     pub async fn send_after(
         &self,
         run_id: &str,
@@ -1823,21 +1855,21 @@ impl Agents {
         }
         let rdir = self.run_dir(run_id);
         let paths = self.attach(&rdir, &files, false).await?;
-        self.post(
-            run_id,
-            match model {
-                Some(m) => json!({"op": "prompt", "text": text, "files": paths, "model": m}),
-                None => json!({"op": "prompt", "text": text, "files": paths}),
-            },
-        )
-        .await?;
-        if before.alive == Some(false) {
+        let message = self
+            .post(
+                run_id,
+                match model {
+                    Some(m) => json!({"op": "prompt", "text": text, "files": paths, "model": m}),
+                    None => json!({"op": "prompt", "text": text, "files": paths}),
+                },
+            )
+            .await?;
+        if self.left_unread(run_id, &message, before).await {
             // Restart: installs are cached, the runner resumes the session.
-            if before.status == RunStatus::Failed {
-                let mut state = self
-                    .json_file(&format!("{rdir}/state.json"))
-                    .await?
-                    .unwrap_or_else(|| json!({}));
+            // `starting` tells another sender that this runner is a new one.
+            // The file is the computer's: it may not hold an object.
+            let state = self.json_file(&format!("{rdir}/state.json")).await?;
+            if let Some(mut state) = state.filter(Value::is_object) {
                 state["status"] = json!("starting");
                 state["error"] = Value::Null;
                 self.write(
@@ -1887,7 +1919,7 @@ impl Agents {
             .await;
         // A run whose files cannot be read can still be stopped.
         if s.alive == Some(true) || (s.alive.is_none() && self.alive(run_id).await == Some(true)) {
-            self.post(run_id, json!({"op": "stop"})).await?;
+            let stop = self.post(run_id, json!({"op": "stop"})).await?;
             for _ in 0..30 {
                 if self.alive(run_id).await == Some(false) {
                     return self.status(run_id).await;
@@ -1910,6 +1942,13 @@ impl Agents {
                     .await;
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if self.alive(run_id).await == Some(false) {
+                    // A run ended before its runner read the inbox (still
+                    // installing) leaves the request there, and it would stop
+                    // the next start before that reads its message.
+                    match self.guest.remove(&stop, false).await {
+                        Ok(_) | Err(cua_spacesd_client::Error::PathNotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     break;
                 }
             }
@@ -1950,9 +1989,14 @@ impl Agents {
             .ok_or_else(|| Error::NotFound(format!("no run {run_id}")))?;
         let out = self
             .sh(
+                // Only GNU find has `-printf`; a macOS Space has BSD find and
+                // stat.
                 &format!(
-                    "find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
-                     -printf '%s\\t%T@\\t%p\\n' 2>/dev/null | head -n 2000; true",
+                    "if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then \
+                     set -- -printf '%s\\t%T@\\t%p\\n'; \
+                     else set -- -exec stat -f '%z%t%Fm%t%N' '{{}}' +; fi; \
+                     find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
+                     \"$@\" 2>/dev/null | head -n 2000; true",
                     cwd = quote(&meta.cwd),
                     rdir = quote(&self.run_dir(run_id)),
                 ),
@@ -2048,7 +2092,8 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
     let last: Vec<&AgentEvent> = evs.iter().filter(|e| e.turn == turn).collect();
     let text = last
         .iter()
-        .filter(|e| e.kind == "message")
+        // What a subagent said is its own, not the agent's answer.
+        .filter(|e| e.kind == "message" && e.parent_tool_id.is_none())
         .filter_map(|e| e.text.as_deref())
         .collect::<Vec<_>>()
         .join("");
@@ -2062,7 +2107,7 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
         usage: ended
             .and_then(|e| e.raw.get("usage").cloned())
             .filter(|u| !u.is_null()),
-        error: evs
+        error: last
             .iter()
             .rev()
             .find(|e| e.kind == "error")
@@ -2358,6 +2403,40 @@ mod tests {
         assert_eq!(r.stop_reason.as_deref(), Some("end_turn"));
         assert_eq!(r.tool_calls, 1);
         assert!(r.usage.is_some());
+    }
+
+    fn log(lines: &[Value]) -> Vec<AgentEvent> {
+        let raw: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let evs = events::page(raw.as_bytes(), 0, usize::MAX).events;
+        assert_eq!(evs.len(), lines.len());
+        evs
+    }
+
+    #[test]
+    fn a_subagents_words_are_not_the_result() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "update", "update": {
+                "_meta": {"claudeCode": {"parentToolUseId": "toolu_1"}},
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "I am the subagent. "}}}),
+            json!({"seq": 2, "turn": 1, "type": "update", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "All done."}}}),
+        ]);
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).text, "All done.");
+    }
+
+    #[test]
+    fn a_result_has_the_error_of_its_own_turn_only() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "error", "message": "signed out"}),
+            json!({"seq": 2, "turn": 1, "type": "turn_ended", "stopReason": "error"}),
+            json!({"seq": 3, "turn": 2, "type": "turn_started", "prompt": "again"}),
+            json!({"seq": 4, "turn": 2, "type": "turn_ended", "stopReason": "end_turn"}),
+        ]);
+        let failed = summarize("run-1", RunStatus::Idle, &evs[..2]);
+        assert_eq!(failed.error.as_deref(), Some("signed out"));
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).error, None);
     }
 
     /// Every run's environment names the run, so a Cua program inside it

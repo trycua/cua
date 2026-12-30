@@ -49,8 +49,10 @@ jobs:
 
       - name: Install dependencies
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
-          if [ "${{ inputs.package_manager }}" = "bun" ]; then
+          if [ "$INPUT_PACKAGE_MANAGER" = "bun" ]; then
             bun install --frozen-lockfile
           else
             pnpm install --frozen-lockfile
@@ -58,8 +60,10 @@ jobs:
 
       - name: Build package
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_MANAGER: ${{ inputs.package_manager }}
         run: |
-          if [ "${{ inputs.package_manager }}" = "bun" ]; then
+          if [ "$INPUT_PACKAGE_MANAGER" = "bun" ]; then
             if grep -q '"build"' package.json; then
               bun run build
             fi
@@ -69,6 +73,8 @@ jobs:
 
       - name: Verify build
         working-directory: ./${{ inputs.package_dir }}
+        env:
+          INPUT_PACKAGE_NAME: ${{ inputs.package_name }}
         run: |
-          echo "Successfully built @trycua/${{ inputs.package_name }}"
+          echo "Successfully built @trycua/${INPUT_PACKAGE_NAME}"
           ls -la

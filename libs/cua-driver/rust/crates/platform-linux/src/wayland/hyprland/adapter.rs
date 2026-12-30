@@ -60,9 +60,8 @@ impl WaylandCompositor for Adapter {
         })
     }
 
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
         capture(id, pid)
-            .map(CapturedImage::Rgba)
             .map_err(|error| {
                 tracing::debug!("Hyprland target capture refused: {error:#}");
                 surface_identity_unproven(
@@ -73,7 +72,7 @@ impl WaylandCompositor for Adapter {
             .into()
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
         if !is_session() {
             return Outcome::NotApplicable;
         }
@@ -81,7 +80,7 @@ impl WaylandCompositor for Adapter {
     }
 
     fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
-        capture_output(name).into()
+        crate::wayland::capture::grim_output(name).into()
     }
 
     fn display_transform(&self) -> Result<u32> {

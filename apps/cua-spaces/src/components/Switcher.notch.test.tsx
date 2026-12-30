@@ -103,6 +103,58 @@ describe("Switcher (the notch panel)", () => {
     expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
   });
 
+  describe("with a search typed", () => {
+    const search = (query: string) => {
+      const outside = vi.fn();
+      window.addEventListener("keydown", outside);
+      const view = renderSwitcher();
+      const box = screen.getByRole("searchbox");
+      fireEvent.change(box, { target: { value: query } });
+      const press = (key: string, init = {}) => fireEvent.keyDown(box, { key, ...init });
+      const done = () => window.removeEventListener("keydown", outside);
+      return { ...view, press, outside, done };
+    };
+
+    it("Enter opens the first Space shown, not the focused one of the full list", () => {
+      const { onSelect, spacesList, press, outside, done } = search("aur");
+      press("Enter", { isComposing: true }); // picks a word in an input method
+      expect(onSelect).not.toHaveBeenCalled();
+      press("Enter");
+      expect(onSelect.mock.calls).toEqual([["direct:aurora"]]);
+      expect(spacesList.open).not.toHaveBeenCalled();
+      // The portal's own handler would open the focused Space of the full list.
+      expect(outside).not.toHaveBeenCalled();
+      done();
+    });
+
+    it("Enter on this machine opens its page, as a click does", () => {
+      const { onSelect, spacesList, press, done } = search("this comp");
+      press("Enter");
+      expect(onSelect).not.toHaveBeenCalled();
+      expect(spacesList.open).toHaveBeenCalledWith(expect.objectContaining({ selectedId: "this-mac" }));
+      done();
+    });
+
+    it("Enter without a match opens nothing", () => {
+      const { onSelect, onNew, spacesList, press, outside, done } = search("no such space");
+      press("Enter");
+      expect(onSelect).not.toHaveBeenCalled();
+      expect(onNew).not.toHaveBeenCalled();
+      expect(spacesList.open).not.toHaveBeenCalled();
+      expect(outside).not.toHaveBeenCalled();
+      done();
+    });
+
+    it("the arrows, Home and End move in the text; Cmd+N still reaches the portal", () => {
+      const { press, outside, done } = search("aur");
+      for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"]) press(key);
+      expect(outside).not.toHaveBeenCalled();
+      press("n", { metaKey: true });
+      expect(outside).toHaveBeenCalledTimes(1);
+      done();
+    });
+  });
+
   it("New asks for the New Space window", () => {
     const { onNew } = renderSwitcher();
     fireEvent.click(screen.getByRole("option", { name: /New/ }));

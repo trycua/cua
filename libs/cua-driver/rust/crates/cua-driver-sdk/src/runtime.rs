@@ -61,6 +61,7 @@ pub(crate) enum RuntimeCreateError {
 #[derive(Clone)]
 pub(crate) struct RuntimeOptions {
     pub cursor: CursorConfig,
+    pub restrictions: Option<Arc<Restrictions>>,
     /// Whether the importing/embedding host owns the runtime (so macOS
     /// permission checks stay status-only without Cua-owned prompts, and
     /// Windows `check_permissions.source` attributes the reply to `host`
@@ -84,6 +85,7 @@ pub(crate) struct RuntimeOptions {
 impl RuntimeOptions {
     pub(crate) fn embedded() -> Self {
         Self {
+            restrictions: None,
             cursor: CursorConfig {
                 enabled: false,
                 ..CursorConfig::default()
@@ -160,6 +162,9 @@ impl DriverRuntime {
             m.validate_for_mode(mode)
                 .map_err(RuntimeCreateError::Authorization)?;
             wire.narrow(&m)
+        }
+        if let Some(restrictions) = options.restrictions {
+            wire.narrow(&restrictions);
         }
         wire.mode = mode;
         wire.ceiling = options.authorization_ceiling;
@@ -487,7 +492,8 @@ mod tests {
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap())
                 .collect();
-            assert_eq!(names.len(), 37, "{names:?}");
+            assert_eq!(names.len(), 39, "{names:?}");
+            assert!(names.contains("active_context") && names.contains("screen_lock"));
             assert_eq!(tools.len(), names.len());
         }
         assert_eq!(

@@ -7,8 +7,8 @@ license = "MIT"
 authors = [{ name = "TryCua", email = "hello@trycua.com" }]
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    # cua_bench_rl.workers/trainer moved here in cua-bench 0.3.0 (0.2.11 is its dev version).
-    "cua-bench>=0.2.11",
+    # ScrollAction has a point since cua-bench 0.4.62.
+    "cua-bench>=0.4.62",
     "fastapi>=0.100.0",
     "uvicorn>=0.30.0",
     "pydantic>=2.0",

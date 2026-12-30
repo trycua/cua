@@ -374,7 +374,7 @@ impl CliInstaller {
                 .keeps_newer_installed_on(source, &target, is_linux)
                 .await
         {
-            return Ok(self.plan_with_os(is_linux).await);
+            return self.finish_install(request, is_linux).await;
         }
         if installed_appimage {
             let app_dest = target.with_file_name("cua-spaces-app");
@@ -440,6 +440,16 @@ impl CliInstaller {
                     .map_or("nothing".into(), |v| format!("{v:?}"))
             ));
         }
+        self.finish_install(request, is_linux).await
+    }
+
+    /// The CLI is in place: adds the bin dir to PATH when asked, and says
+    /// how things are.
+    async fn finish_install(
+        &self,
+        request: &CliInstallRequest,
+        is_linux: bool,
+    ) -> Result<CliInstallPlan, String> {
         if request.modify_path && !path_contains(&self.path_env, &self.bin_dir) {
             self.add_to_path()?;
         }
@@ -1469,6 +1479,28 @@ mod tests {
     }
 
     const LINE: &str = "export PATH=\"/h/.local/bin:$PATH\"";
+
+    /// A newer CLI is there already and stays; PATH is still set up.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keeping_a_newer_cli_still_adds_it_to_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = local_rig();
+        let target = r.bin.join("cua-local");
+        let newer = "#!/bin/sh\necho 'cua 9.9.9'\n";
+        std::fs::write(&target, newer).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let done = r
+            .local
+            .install(&CliInstallRequest { modify_path: true })
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), newer);
+        assert!(done.on_path && done.path_line.is_none(), "{done:?}");
+        let line = path_line(&r.bin, &r.local.profile);
+        let rc = std::fs::read_to_string(&r.local.profile).unwrap_or_default();
+        assert!(rc.contains(&line), "{rc:?}");
+    }
 
     #[test]
     fn a_profile_that_is_not_utf8_keeps_every_byte() {

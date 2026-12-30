@@ -23,7 +23,12 @@ struct VMDirContext {
     }
 
     var name: String { dir.name }
-    var initialized: Bool { dir.initialized() }
+    /// The disk and NVRAM count where this run finds them, which with an
+    /// override is not in the VM directory.
+    var initialized: Bool {
+        dir.initialized()
+            || (dir.configPath.exists() && diskPath.exists() && nvramPath.exists())
+    }
     var diskPath: Path { diskPathOverride ?? dir.diskPath }
     var nvramPath: Path { nvramPathOverride ?? dir.nvramPath }
 
@@ -53,9 +58,9 @@ class VM {
     private var scopedSharedDirectoryURLs: [URL] = []
     private var clipboardTransferInProgress = false
     private var sessionCleanedUp = true
-    /// The framework VM is being started or restored: a stop (or suspend)
-    /// that arrives meanwhile waits for it, since stopping a VM mid-restore
-    /// fails and would leave it running untracked once the restore ends.
+    /// The run is being set up and its framework VM started or restored: a stop
+    /// (or suspend) that arrives meanwhile waits for it. Stopping a VM that did
+    /// not start yet would end the session of a guest that then boots untracked.
     private var starting = false
     /// Policy of the session currently owned by this object. Cleanup needs it
     /// because a VNC-disabled session's marker is not owned by `vncService`.
@@ -304,6 +309,8 @@ class VM {
         ownsRun = true
         activeRunGuard = resizeGuard
         sessionCleanedUp = false
+        starting = true
+        defer { starting = false }
         runDidAcquireLock?()
         activeVNCPolicy = vncPolicy
         activeNoVNCSession = nil
@@ -404,8 +411,6 @@ class VM {
             // framework VM unusable and the VM boots on a fresh one.
             let resumedFromState = !recoveryMode && vmDirContext.dir.hasSavedState()
             if resumedFromState {
-                starting = true
-                defer { starting = false }
                 service = try await restoreOrBoot(service: service, config: config)
             }
 
@@ -468,13 +473,12 @@ class VM {
             // Start the VM (unless it resumed from its saved state above).
             if !resumedFromState {
                 // A state left from before a cold boot no longer matches the disk.
-                vmDirContext.dir.discardSavedState()
+                try vmDirContext.dir.discardSavedState()
                 Logger.info(
                     "Starting VM via virtualization service", metadata: ["name": vmDirContext.name])
-                starting = true
-                defer { starting = false }
                 try await service.start()
             }
+            starting = false
             Logger.info("VM started successfully", metadata: ["name": vmDirContext.name])
             if activeSocketDevice && !forwards.isEmpty {
                 startVsockForwards(forwards, service: service)
@@ -834,8 +838,10 @@ class VM {
     /// Resumes the VM from its saved state, or boots it when the state
     /// cannot be restored (say the configuration changed since it was saved;
     /// the disk is then as the VM left it at the save, like after a power
-    /// loss). The state is consumed either way: once the guest runs, its disk
-    /// diverges from the saved memory. Returns the service now running.
+    /// loss). The state is consumed either way, before the guest runs: its disk
+    /// then diverges from the saved memory, even if lume is killed right after.
+    /// Throws, with no guest running, when the state cannot be removed.
+    /// Returns the service now running.
     private func restoreOrBoot(
         service: VMVirtualizationService, config: VMVirtualizationServiceContext
     ) async throws -> VMVirtualizationService {
@@ -843,8 +849,8 @@ class VM {
         let started = Date()
         do {
             try await service.restoreMachineState(from: state.url)
+            try vmDirContext.dir.discardSavedState()
             try await service.resume()
-            vmDirContext.dir.discardSavedState()
             Logger.info(
                 "VM resumed from its saved state",
                 metadata: [
@@ -853,10 +859,10 @@ class VM {
                 ])
             return service
         } catch {
+            try vmDirContext.dir.discardSavedState()
             Logger.error(
                 "Could not restore the saved state; booting the VM instead",
                 metadata: ["name": vmDirContext.name, "error": "\(error)"])
-            vmDirContext.dir.discardSavedState()
             if service.state == .running || service.state == .paused {
                 try? await service.stop()
             }
@@ -910,7 +916,23 @@ class VM {
                 "name": vmDirContext.name,
                 "ms": "\(Int(Date().timeIntervalSince(started) * 1000))",
             ])
-        try await service.stop()
+        do {
+            try await service.stop()
+        } catch {
+            // A guest that ended anyway stays suspended in its saved state.
+            if service.state != .stopped && service.state != .error {
+                Logger.error(
+                    "Failed to stop the suspended VM",
+                    metadata: ["name": vmDirContext.name, "error": "\(error)"])
+                // A guest that goes on changes the disk its state was saved
+                // with, so it goes on only without that state.
+                try vmDirContext.dir.discardSavedState()
+                if wasRunning, service.state == .paused {
+                    try await service.resume()
+                }
+                throw error
+            }
+        }
         await cleanupSession()
     }
 
@@ -923,6 +945,9 @@ class VM {
         }
     }
 
+    /// Ends the session of this run. `stop` and `run` both get here, and
+    /// whichever comes second returns at once, after which `run` frees the VM
+    /// for its next run. So all of it happens before the first suspension.
     private func cleanupSession() async {
         guard !sessionCleanedUp else { return }
         sessionCleanedUp = true
@@ -937,7 +962,7 @@ class VM {
         displayPresenter?.hide()
         displayPresenter = nil
         displayContext = nil
-        await clipboardWatcher?.stop()
+        let watcher = clipboardWatcher
         clipboardWatcher = nil
         for url in scopedSharedDirectoryURLs {
             url.stopAccessingSecurityScopedResource()
@@ -960,6 +985,7 @@ class VM {
             try? FileManager.default.removeItem(at: runConfigDirectory)
         }
         runConfigDirectory = nil
+        await watcher?.stop()
     }
 
     /// Waits (bounded) until a run whose guest stopped has returned and
@@ -1270,7 +1296,11 @@ class VM {
                 vmDirContext.config.setDiskSize(newSize)  // keep in-memory config fresh
             }
         } else {
-            if options.dryRun { return }
+            try vmDirContext.dir.requireNoSavedState(vmName: vmDirContext.name)
+            if options.dryRun {
+                try vmDirContext.dir.requireDiskGrowth(to: newSize)
+                return
+            }
             try setDiskSize(newSize)
         }
     }
@@ -1301,7 +1331,7 @@ class VM {
     /// own instead of colliding on the network.
     func dropSavedStateForNewIdentity() throws {
         try updateConfig {
-            vmDirContext.dir.discardSavedState()
+            try vmDirContext.dir.discardSavedState()
             $0.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
             if getOSType().caseInsensitiveCompare("macOS") == .orderedSame {
                 $0.setMachineIdentifier(DarwinVirtualizationService.generateMachineIdentifier())
@@ -1543,13 +1573,16 @@ class VM {
         }
         do {
             let forwarder = try VsockForwarder(guestPorts: forwards, connect: connect)
-            let dir = vmDirContext.dir
-            dir.saveVsockSession(forwarder.session(agent: false))
-            let ready = forwarder.session(agent: true)
-            let name = vmDirContext.name
-            forwarder.start {
-                dir.saveVsockSession(ready)
-                Logger.info("The guest agent answers over vsock", metadata: ["name": name])
+            vmDirContext.dir.saveVsockSession(forwarder.session(agent: false))
+            forwarder.start { [weak self, weak forwarder] in
+                Task { @MainActor in
+                    // By now the VM may have been renamed, or this run ended.
+                    guard let self, let forwarder, self.vsockForwarder === forwarder else { return }
+                    self.vmDirContext.dir.saveVsockSession(forwarder.session(agent: true))
+                    Logger.info(
+                        "The guest agent answers over vsock",
+                        metadata: ["name": self.vmDirContext.name])
+                }
             }
             vsockForwarder = forwarder
             Logger.info(

@@ -22,7 +22,10 @@ use cua_sandbox_core::{
     InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
     RuntimeError, RuntimeResult,
 };
-use cua_sdk::{Cua, CuaError, EgressPolicy, SandboxCreateOptions, SpaceCreateOptions};
+use cua_sdk::{
+    CloudConnectOptions, CloudTarget, Cua, CuaError, EgressPolicy, NetworkSettings,
+    SandboxCreateOptions, SpaceCreateOptions,
+};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -40,7 +43,10 @@ struct Old {
     creates: Mutex<Vec<dpb::CreateSpaceRequest>>,
     sandbox_creates: Mutex<Vec<dpb::CreateSandboxRequest>>,
     deleted: Mutex<Vec<String>>,
+    /// What `DeleteSpace` answers instead of deleting.
+    delete_fails: Mutex<Option<tonic::Status>>,
     sandboxes_deleted: Mutex<Vec<String>>,
+    tools_called: Mutex<Vec<String>>,
 }
 
 type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -140,6 +146,9 @@ where
                 })
             }
             "/cua.daemon.v1.SpaceService/DeleteSpace" => {
+                if let Some(s) = old.delete_fails.lock().unwrap().clone() {
+                    return Box::pin(async move { Ok(s.into_http()) });
+                }
                 serve(req, move |r: dpb::DeleteSpaceRequest| {
                     old.deleted.lock().unwrap().push(r.space);
                     dpb::DeleteSpaceResponse {
@@ -165,6 +174,24 @@ where
                 serve(req, move |r: dpb::DeleteSandboxRequest| {
                     old.sandboxes_deleted.lock().unwrap().push(r.name);
                     dpb::DeleteSandboxResponse::default()
+                })
+            }
+            // Its `cloud_connect` takes a sign-in and a budget, and none of
+            // the fields that came later.
+            "/cua.daemon.v1.SpaceService/ListSpaceTools" => {
+                serve(req, |_: dpb::ListSpaceToolsRequest| {
+                    dpb::ListSpaceToolsResponse {
+                        tools_json: r#"{"tools":[{"name":"cloud_connect","inputSchema":{
+                            "properties":{"provider":{},"auth":{},"budget_usd_month":{},
+                            "max_size":{},"account_id":{},"role_arn":{},"check":{}}}}]}"#
+                            .into(),
+                    }
+                })
+            }
+            "/cua.daemon.v1.SpaceService/CallSpaceTool" => {
+                serve(req, move |r: dpb::CallSpaceToolRequest| {
+                    old.tools_called.lock().unwrap().push(r.name);
+                    dpb::CallSpaceToolResponse::default()
                 })
             }
             // Everything else (progress streams, cancels, GetInfo) this old
@@ -268,6 +295,38 @@ async fn egress_through_an_old_daemon_is_refused_and_deleted() {
         panic!("{e:?}")
     };
     assert!(m.contains("too old"), "{m}");
+}
+
+/// A Space that could not be deleted is open and still running: the error
+/// must not say it was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_space_that_could_not_be_deleted_is_not_called_deleted() {
+    let (old, cua) = old_daemon().await;
+    let refused = |name: &'static str| {
+        let cua = cua.clone();
+        async move {
+            let e = cua
+                .spaces()
+                .create(SpaceCreateOptions {
+                    network: Some("none".into()),
+                    ..space(name)
+                })
+                .await
+                .expect_err("an open Space must not come back");
+            too_old(&e, "network none");
+            e.to_string()
+        }
+    };
+    *old.delete_fails.lock().unwrap() = Some(tonic::Status::internal("the disk is busy"));
+    let m = refused("stuck").await;
+    assert!(!m.contains("was deleted"), "{m}");
+    assert!(m.contains("local:stuck"), "{m}");
+    assert!(m.contains("could not be deleted"), "{m}");
+    assert!(m.contains("the disk is busy"), "{m}");
+    // One that is gone already is deleted.
+    *old.delete_fails.lock().unwrap() = Some(tonic::Status::not_found("no such Space"));
+    let m = refused("gone").await;
+    assert!(m.contains("(local:gone) was deleted"), "{m}");
 }
 
 /// What no daemon could keep is refused before any daemon is asked.
@@ -455,6 +514,128 @@ async fn a_current_daemon_cuts_the_network_and_says_so() {
     })
     .await
     .expect("timed out");
+}
+
+/// A create that does not wait is answered before the Space has a record to
+/// carry its network settings: that is no reason to call a current daemon too
+/// old and delete the Space, and an old one is found out before it makes any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_settings_work_in_a_create_that_does_not_wait() {
+    let options = || SpaceCreateOptions {
+        network_settings: Some(NetworkSettings {
+            preset: "internet".into(),
+            ..Default::default()
+        }),
+        wait: Some(false),
+        ..space("later")
+    };
+    let w = current_daemon().await;
+    let created = w.cua.spaces().create(options()).await.unwrap();
+    assert_eq!(created.pending_id.as_deref(), Some("local:later"));
+
+    let (old, cua) = old_daemon().await;
+    let e = cua.spaces().create(options()).await.unwrap_err();
+    assert!(
+        matches!(&e, CuaError::CapabilityMissing(m) if m.contains("network settings")),
+        "{e:?}"
+    );
+    assert!(old.creates.lock().unwrap().is_empty(), "nothing was made");
+}
+
+/// A preset word in `network` works through a daemon as it does in process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_preset_word_reaches_the_daemon_as_settings() {
+    let w = current_daemon().await;
+    let created = w
+        .cua
+        .spaces()
+        .create(SpaceCreateOptions {
+            network: Some("lan".into()),
+            ..space("preset")
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.space.unwrap().id, "local:preset");
+    let info = w.cua.spaces().network("local:preset".into()).await.unwrap();
+    assert_eq!(info.settings.preset, "lan");
+}
+
+/// An older daemon would drop what it does not know and link with this
+/// computer's own sign-in, or without the approval an agent's link waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cloud_link_an_old_daemon_would_do_otherwise_is_refused() {
+    let (old, cua) = old_daemon().await;
+    let text = || Some("x".to_string());
+    let none = CloudConnectOptions::default;
+    for (field, options) in [
+        (
+            "project_number",
+            CloudConnectOptions {
+                project_number: text(),
+                ..none()
+            },
+        ),
+        (
+            "service_account",
+            CloudConnectOptions {
+                service_account: text(),
+                ..none()
+            },
+        ),
+        (
+            "subscription_id",
+            CloudConnectOptions {
+                subscription_id: text(),
+                ..none()
+            },
+        ),
+        (
+            "tenant_id",
+            CloudConnectOptions {
+                tenant_id: text(),
+                ..none()
+            },
+        ),
+        (
+            "client_id",
+            CloudConnectOptions {
+                client_id: text(),
+                ..none()
+            },
+        ),
+        (
+            "resource_group",
+            CloudConnectOptions {
+                resource_group: text(),
+                ..none()
+            },
+        ),
+        (
+            "agent",
+            CloudConnectOptions {
+                agent: text(),
+                ..none()
+            },
+        ),
+    ] {
+        let target = CloudTarget {
+            provider: "gcp".into(),
+            ..Default::default()
+        };
+        let r = cua
+            .spaces()
+            .cloud_connect(target, false, None, Some(options))
+            .await;
+        assert_eq!(
+            *old.tools_called.lock().unwrap(),
+            Vec::<String>::new(),
+            "{field}: nothing is linked"
+        );
+        match r {
+            Err(CuaError::CapabilityMissing(m)) => assert!(m.contains(field), "{m}"),
+            other => panic!("{field}: expected CapabilityMissing, got {other:?}"),
+        }
+    }
 }
 
 /// A daemon that predates renaming says so (nothing was renamed).

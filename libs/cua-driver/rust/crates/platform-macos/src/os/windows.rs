@@ -64,6 +64,72 @@ pub(crate) fn app_names(pid: u32) -> AppNames {
     }
 }
 
+/// The NSWorkspace activation observer invalidates the process cache. Refresh
+/// it here as the workspace's frontmostApplication can lag off the main loop.
+pub(super) fn frontmost() -> Option<cua_driver_core::active_context::Frontmost> {
+    use cua_driver_core::{accessibility::Frame, active_context::Frontmost, ActiveContext};
+    let pid = crate::apps::frontmost_pid_fresh().filter(|&pid| pid > 0)?;
+    let window = crate::windows::visible_surfaces(false)?
+        .into_iter()
+        .find(|w| {
+            w.pid == pid
+                && w.layer == 0
+                && w.alpha > 0.
+                && w.bounds.width > 0.
+                && w.bounds.height > 0.
+        });
+    let app = app_names(pid as u32);
+    let app_name = window
+        .as_ref()
+        .map(|w| w.app_name.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| app.names.first().cloned());
+    let bounds = window.as_ref().map(|w| {
+        let b = &w.bounds;
+        Frame::Points([b.x, b.y, b.width, b.height])
+    });
+    if crate::apps::frontmost_pid_fresh() != Some(pid) {
+        return None;
+    }
+    Some(Frontmost {
+        hosted_pid: None,
+        context: ActiveContext {
+            frontmost_pid: Some(pid as u32),
+            frontmost_window_id: window.as_ref().map(|w| w.window_id.into()),
+            app_name,
+            bundle_id: app.bundle_id,
+            window_title: window.map(|w| w.title).filter(|s| !s.is_empty()),
+            ..Default::default()
+        },
+        aliases: app.names,
+        bounds,
+    })
+}
+
+/// Never enumerate AXWindows or AXChildren. Tie the optional document to the
+/// exact WindowServer surface, even if focus changes during the read.
+pub(super) fn document(pid: i32, window: u32) -> Option<String> {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_element_attr, copy_string_attr, copy_url_attr, Ax,
+    };
+    if !crate::permissions::status::accessibility_granted() {
+        return None;
+    }
+    const TIMEOUT: f32 = 0.002;
+    let app = Ax::app_within(pid, TIMEOUT)?;
+    // SAFETY: both elements are retained by their Ax guards through the read.
+    unsafe {
+        let focused = copy_element_attr(*app, "AXFocusedWindow")?;
+        focused.set_timeout(TIMEOUT);
+        if ax_get_window_id(*focused) != Some(window) {
+            return None;
+        }
+        copy_string_attr(*focused, "AXDocument")
+            .filter(|s| !s.is_empty())
+            .or_else(|| copy_url_attr(*focused))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

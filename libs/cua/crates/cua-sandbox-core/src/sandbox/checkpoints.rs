@@ -57,6 +57,30 @@ pub struct CheckpointRecord {
 /// one checkpoint start and end concurrently).
 static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The name of a fork being made, until this drops. A hold is a name, so a
+/// second fork under it that failed would release the first one's checkpoint.
+struct ForkName<'a> {
+    taken: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+    name: &'a str,
+}
+
+impl<'a> ForkName<'a> {
+    /// `None` while another fork is being made under `name`.
+    fn take(
+        taken: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+        name: &'a str,
+    ) -> Option<Self> {
+        let new = taken.lock().unwrap().insert(name.to_owned());
+        new.then_some(Self { taken, name })
+    }
+}
+
+impl Drop for ForkName<'_> {
+    fn drop(&mut self) {
+        self.taken.lock().unwrap().remove(self.name);
+    }
+}
+
 /// State-file keys a fork takes from its source. Any other key stays with the
 /// source (its lifetime, its create attempt, its stop reason, its host files),
 /// also one this build does not know: a new key is inherited only when it is
@@ -351,14 +375,11 @@ impl Sandboxes {
     /// Deletes checkpoint `name` when it is released with its forks and no
     /// fork holds it (a batch whose forks all failed). True when deleted.
     pub async fn release_if_unheld(&self, name: &str) -> bool {
-        let rec = {
-            let _g = HOLDS.lock().await;
-            match self.checkpoint_record(name) {
-                Some(r) if r.release_with_forks && r.holders.is_empty() && !r.pinned => r,
-                _ => return false,
-            }
-        };
-        self.delete_checkpoint(&rec.name).await.is_ok()
+        self.delete_checkpoint_if(name, |r| {
+            r.release_with_forks && r.holders.is_empty() && !r.pinned
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn write_checkpoint(&self, path: &std::path::Path, rec: &CheckpointRecord) -> Result<()> {
@@ -421,10 +442,28 @@ impl Sandboxes {
     /// A pinned checkpoint is refused ([`Error::InvalidArgument`]) until it
     /// is unpinned.
     pub async fn delete_checkpoint(&self, checkpoint: &str) -> Result<()> {
+        self.delete_checkpoint_if(checkpoint, |_| true)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Sandboxes::delete_checkpoint`] when `wanted` says so of the record
+    /// as it is now; whether it was deleted. Decided and deleted as one step:
+    /// a fork that takes hold of the checkpoint, or a pin, comes before it
+    /// (and is seen) or after it (and finds no checkpoint).
+    async fn delete_checkpoint_if(
+        &self,
+        checkpoint: &str,
+        wanted: impl FnOnce(&CheckpointRecord) -> bool,
+    ) -> Result<bool> {
         let path = self.checkpoint_path(checkpoint)?;
+        let _g = HOLDS.lock().await;
         let rec = self
             .checkpoint_record(checkpoint)
             .ok_or_else(|| Error::NotFound(format!("checkpoint {checkpoint}")))?;
+        if !wanted(&rec) {
+            return Ok(false);
+        }
         if rec.pinned {
             return Err(Error::InvalidArgument(format!(
                 "checkpoint {checkpoint} is pinned; unpin it first (`cua sb checkpoints unpin \
@@ -440,7 +479,7 @@ impl Sandboxes {
             Err(e) => return Err(e.into()),
         }
         std::fs::remove_file(path)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Checkpoint `checkpoint` as files, with its record, to copy it to
@@ -512,13 +551,12 @@ impl Sandboxes {
     /// with its last fork.
     pub async fn prune_checkpoints(&self) -> Result<Vec<String>> {
         let mut deleted = Vec::new();
-        for rec in self
-            .checkpoints()
-            .into_iter()
-            .filter(|r| !r.pinned && r.holders.is_empty())
-        {
-            match self.delete_checkpoint(&rec.name).await {
-                Ok(()) => deleted.push(rec.name),
+        let unused = |r: &CheckpointRecord| !r.pinned && r.holders.is_empty();
+        for rec in self.checkpoints().into_iter().filter(unused) {
+            match self.delete_checkpoint_if(&rec.name, unused).await {
+                Ok(true) => deleted.push(rec.name),
+                // Pinned, or held by a new fork, since the list was read.
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(checkpoint = %rec.name, error = %e, "prune: could not delete a checkpoint; it is kept")
                 }
@@ -581,7 +619,11 @@ impl Sandboxes {
 
     async fn fork_with(&self, source: &str, new_name: &str, apart: bool) -> Result<Sandbox> {
         valid_name(new_name)?;
-        if self.inner.state.load(new_name).is_some() || self.local_name_in_use(new_name).await {
+        let name = ForkName::take(&self.inner.forking, new_name);
+        if name.is_none()
+            || self.inner.state.load(new_name).is_some()
+            || self.local_name_in_use(new_name).await
+        {
             return Err(Error::InvalidArgument(format!(
                 "a sandbox named {new_name:?} already exists"
             )));

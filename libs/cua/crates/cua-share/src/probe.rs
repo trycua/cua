@@ -46,10 +46,7 @@ pub async fn probe_unix(
             .header(http::header::HOST, "share.local")
             .header("x-forwarded-proto", "https");
         if let Some(c) = caller {
-            req = req.header(
-                CALLER_HEADER,
-                serde_json::to_string(c).map_err(|e| e.to_string())?,
-            );
+            req = req.header(CALLER_HEADER, caller_header(c)?);
         }
         let req = req
             .body(Empty::<bytes::Bytes>::new())
@@ -86,4 +83,24 @@ pub async fn probe_unix(
     tokio::time::timeout(Duration::from_secs(20), work)
         .await
         .map_err(|_| "timed out".to_string())?
+}
+
+/// `c` as the JSON of [`CALLER_HEADER`]. The gateway takes only printable
+/// ASCII there, so every other character, which JSON has only inside strings,
+/// is written as `\uXXXX`.
+#[cfg(unix)]
+fn caller_header(c: &Caller) -> std::result::Result<String, String> {
+    use std::fmt::Write as _;
+    let json = serde_json::to_string(c).map_err(|e| e.to_string())?;
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ch == ' ' || ch.is_ascii_graphic() {
+            out.push(ch);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    Ok(out)
 }

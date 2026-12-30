@@ -82,11 +82,14 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           inputs.component != 'automatic'
+        env:
+          INPUT_COMPONENT: ${{ inputs.component }}
+          INPUT_BUMP: ${{ inputs.bump }}
         run: |
           REQUEST=$(python3 .github/scripts/resolve_release_please_request.py \
             --manifest .release-please-manifest.json \
-            --component "${{ inputs.component }}" \
-            --bump "${{ inputs.bump }}")
+            --component "$INPUT_COMPONENT" \
+            --bump "$INPUT_BUMP")
           echo "path=$(jq -r .path <<<"$REQUEST")" >> "$GITHUB_OUTPUT"
           echo "current_version=$(jq -r .current_version <<<"$REQUEST")" >> "$GITHUB_OUTPUT"
           echo "release_as=$(jq -r '.release_as // ""' <<<"$REQUEST")" >> "$GITHUB_OUTPUT"
@@ -170,16 +173,79 @@ jobs:
           manifest-file: .release-please-manifest.json
           skip-github-pull-request: true
 
+      - name: Select automatic release packages
+        id: scope
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch origin "+refs/heads/main:refs/remotes/origin/main"
+          TARGET_SHA=$(git rev-parse origin/main)
+          PLAN=$(python3 .github/scripts/select_release_please_packages.py \
+            --config release-please-config.json \
+            --manifest .release-please-manifest.json \
+            --target "$TARGET_SHA" \
+            --exclude-path libs/cua-driver \
+            --repo "$REPO" \
+            --fetch \
+            --format json)
+          jq -r '.reasons | to_entries[] | "Release scope \(.key): \(.value)"' <<<"$PLAN"
+          {
+            echo "target_sha=$TARGET_SHA"
+            echo "include_paths=$(jq -r '.include_paths | join(",")' <<<"$PLAN")"
+            echo "has_packages=$(jq -r 'if (.include_paths | length) > 0 then "true" else "false" end' <<<"$PLAN")"
+            echo "pre_heads_json=$(jq -c '.pre_heads' <<<"$PLAN")"
+            echo "pending_merged=$(jq -r '.pending_merged' <<<"$PLAN")"
+          } >> "$GITHUB_OUTPUT"
+
+      # Capture the pre-scan main SHA and open release PR heads for manual
+      # dispatch so sync never advances a branch past commits that landed
+      # mid-scan or went unrecorded. Dispatch generation itself stays unfiltered.
+      - name: Snapshot release state before manual dispatch
+        id: dispatch-snapshot
+        if: github.event_name == 'workflow_dispatch' && inputs.component != 'cua-driver-rs'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch origin "+refs/heads/main:refs/remotes/origin/main"
+          TARGET_SHA=$(git rev-parse origin/main)
+          PLAN=$(python3 .github/scripts/select_release_please_packages.py \
+            --config release-please-config.json \
+            --manifest .release-please-manifest.json \
+            --target "$TARGET_SHA" \
+            --exclude-path libs/cua-driver \
+            --repo "$REPO" \
+            --fetch \
+            --format json)
+          {
+            echo "target_sha=$TARGET_SHA"
+            echo "include_paths=$(jq -r '.include_paths | join(",")' <<<"$PLAN")"
+            echo "pre_heads_json=$(jq -c '.pre_heads' <<<"$PLAN")"
+            echo "pending_merged=$(jq -r '.pending_merged' <<<"$PLAN")"
+          } >> "$GITHUB_OUTPUT"
+
       # The action's engine ignores `additional-paths`, so release PRs come from
-      # the same engine with that option added (release_please.sh).
+      # the same engine with that option added (release_please.sh). On push,
+      # restrict generation to packages selected above; manual dispatch with
+      # automatic still evaluates every non-driver package.
       - name: Open or update automatic release pull requests
         if: >-
-          github.event_name == 'push' ||
-          (inputs.component == 'automatic' && inputs.bump == 'automatic')
+          (github.event_name == 'push' && steps.scope.outputs.has_packages == 'true') ||
+          (github.event_name == 'workflow_dispatch' &&
+           inputs.component == 'automatic' && inputs.bump == 'automatic')
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_PLEASE_EXCLUDE_PATH: libs/cua-driver
+          RELEASE_PLEASE_INCLUDE_PATHS: ${{ github.event_name == 'push' && steps.scope.outputs.include_paths || '' }}
         run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
+            unset RELEASE_PLEASE_INCLUDE_PATHS
+          fi
           .github/scripts/release_please.sh release-pr \
             "--token=$GH_TOKEN" \
             "--repo-url=$GITHUB_REPOSITORY" \
@@ -285,9 +351,16 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           DRIVER_PIN: ${{ steps.driver-range.outputs.pin }}
           DRIVER_HEAD: ${{ steps.driver-pr.outputs.head }}
+          TARGET_COMPONENT: ${{ github.event_name == 'workflow_dispatch' && inputs.component != 'automatic' && inputs.component || '' }}
+          SCAN_MAIN: ${{ steps.scope.outputs.target_sha || steps.dispatch-snapshot.outputs.target_sha }}
+          INCLUDE_PATHS: ${{ steps.scope.outputs.include_paths || steps.dispatch-snapshot.outputs.include_paths }}
+          PRE_HEADS_JSON: ${{ steps.scope.outputs.pre_heads_json || steps.dispatch-snapshot.outputs.pre_heads_json }}
+          PENDING_MERGED: ${{ steps.scope.outputs.pending_merged || steps.dispatch-snapshot.outputs.pending_merged }}
         run: |
           set -euo pipefail
           DRIVER_BRANCH=release-please--branches--main--components--cua-driver-rs
+          PRE_HEADS="${PRE_HEADS_JSON:-}"
+          [[ -n "$PRE_HEADS" ]] || PRE_HEADS='{}'
           while read -r number; do
             PR=$(gh pr view "$number" --json headRefName,headRepositoryOwner,files)
             DRIVER=$(echo "$PR" | jq -r \
@@ -332,6 +405,7 @@ jobs:
             # the branch only when it must move. Decide from main's copy of
             # the script, before the checkout swaps in the branch's tree.
             ONTO=()
+            SYNC_BASE="origin/main"
             if [[ "$DRIVER" == true ]]; then
               [[ "$REMOTE_HEAD" == "$DRIVER_HEAD" ]] || { echo "::error::Driver head changed"; exit 1; }
               VERDICT=$(EVENT=pull_request REPO="$GITHUB_REPOSITORY" PR_NUMBER="$number" PR_HEAD_SHA="$REMOTE_HEAD" \
@@ -341,8 +415,66 @@ jobs:
               ONTO=(--onto "$DRIVER_PIN")
               DECISION="rebase freshly generated release onto $DRIVER_PIN"
             else
-              DECISION=$(python3 .github/scripts/release_branch_needs_rebase.py \
-                --branch "$BRANCH" --head "origin/$BRANCH")
+              COMPONENT="${BRANCH#release-please--branches--main--components--}"
+              PRE_HEAD=$(jq -r --arg c "$COMPONENT" '.[$c] // empty' <<<"$PRE_HEADS")
+              FORK=$(git merge-base origin/main "origin/$BRANCH" 2>/dev/null || true)
+              if [[ -n "${SCAN_MAIN:-}" && "$REMOTE_HEAD" == "$PRE_HEAD" ]]; then
+                WAS_SELECTED=$(git show "$SCAN_MAIN:release-please-config.json" | jq -r \
+                  --arg c "$COMPONENT" --arg inc "${INCLUDE_PATHS:-}" \
+                  '($inc | split(",") | map(gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "")) | map(select(length > 0))) as $wanted |
+                   [(.packages // {}) | to_entries[] | select((.value | type) == "object" and .value.component == $c) | .key] as $keys |
+                   if ($keys | length) == 0 then "true"
+                   else any($keys[]; . as $k | ($wanted | index($k)) != null) | tostring
+                   end')
+                if [[ -z "$FORK" ]]; then
+                  DECISION="keep branch has no merge base with origin/main"
+                elif [[ "${PENDING_MERGED:-0}" != "0" ]]; then
+                  SYNC_BASE="$FORK"
+                  DECISION="keep waiting for merged release PR tagging before rebasing"
+                elif [[ "$WAS_SELECTED" == "true" ]]; then
+                  SYNC_BASE="$FORK"
+                  DECISION="keep selected package branch did not advance during generation"
+                else
+                  if git merge-base --is-ancestor "$FORK" "$SCAN_MAIN"; then
+                    SYNC_BASE="$SCAN_MAIN"
+                  else
+                    SYNC_BASE="$FORK"
+                  fi
+                  DECISION=$(python3 .github/scripts/release_branch_needs_rebase.py \
+                    --branch "$BRANCH" --head "origin/$BRANCH" --base "$SYNC_BASE")
+                  if [[ "$SYNC_BASE" != "origin/main" ]]; then
+                    ONTO=(--onto "$SYNC_BASE")
+                  fi
+                fi
+              else
+                UNRECORDED=""
+                if [[ -n "${SCAN_MAIN:-}" ]]; then
+                  set +e
+                  UNRECORDED=$(python3 .github/scripts/select_release_please_packages.py \
+                    --check-unrecorded --config release-please-config.json \
+                    --manifest .release-please-manifest.json \
+                    --branch "$BRANCH" --head "origin/$BRANCH" \
+                    --scan-main "$SCAN_MAIN" --main-ref origin/main \
+                    --repo "$GITHUB_REPOSITORY")
+                  UNRECORDED_RC=$?
+                  set -e
+                  if [[ "$UNRECORDED_RC" != "0" && "$UNRECORDED_RC" != "1" ]]; then
+                    exit "$UNRECORDED_RC"
+                  fi
+                fi
+                if [[ -n "$UNRECORDED" ]]; then
+                  SYNC_BASE="$SCAN_MAIN"
+                  ONTO=(--onto "$SCAN_MAIN")
+                  DECISION="rebase freshly generated release onto $SCAN_MAIN (unrecorded commit $UNRECORDED landed during scan)"
+                elif [[ -n "$FORK" ]]; then
+                  SYNC_BASE="$FORK"
+                  ONTO=(--onto "$FORK")
+                  DECISION=$(python3 .github/scripts/release_branch_needs_rebase.py \
+                    --branch "$BRANCH" --head "origin/$BRANCH" --base "$SYNC_BASE")
+                else
+                  DECISION="keep branch has no merge base with origin/main"
+                fi
+              fi
             fi
             echo "Release PR #$number: $DECISION"
             # Main's copy of the replay tooling, taken before the checkout swaps
@@ -386,7 +518,7 @@ jobs:
               if [[ "${SPACES}" == "true" ]]; then
                 COMPONENT_ARGS+=(--component cua-spaces)
               fi
-              "$TOOLS/replay_release_branch.sh" "origin/$BRANCH" "${ONTO[@]}" "${COMPONENT_ARGS[@]}"
+              "$TOOLS/replay_release_branch.sh" "origin/$BRANCH" ${ONTO[@]+"${ONTO[@]}"} "${COMPONENT_ARGS[@]}"
             fi
             if [[ "$PERCEPTION" == "true" ]]; then
               PERCEPTION_VERSION=$(tr -d '[:space:]' < \
@@ -429,7 +561,7 @@ jobs:
               # Release Please bumps VERSION, pyproject, __init__, package.json
               # and package-lock.json together; the stamped docs and the other
               # lockfiles that lock the checkout's SDK follow here.
-              PREVIOUS=$(git show origin/main:libs/cua/VERSION)
+              PREVIOUS=$(git show "$SYNC_BASE:libs/cua/VERSION")
               python3 .github/scripts/sync_sdk_release_docs.py --from "$PREVIOUS"
               SDK_LOCKS=$(python3 .github/scripts/sync_sdk_release_locks.py)
               python3 .github/scripts/validate_release_versions.py --product sdk
@@ -458,7 +590,7 @@ jobs:
               python3 .github/scripts/validate_release_versions.py --product sandbox
               # The hand-written SDK pages and the other lockfiles that lock the
               # checkout's cua-sandbox record its version too.
-              PREVIOUS=$(git show origin/main:libs/python/cua-sandbox/VERSION)
+              PREVIOUS=$(git show "$SYNC_BASE:libs/python/cua-sandbox/VERSION")
               python3 .github/scripts/sync_sandbox_release_docs.py --from "$PREVIOUS"
               SANDBOX_LOCKS=$(python3 .github/scripts/sync_uv_member_locks.py)
               if [[ -n "$SANDBOX_LOCKS" ]]; then
@@ -496,7 +628,8 @@ jobs:
           # Look up each component's release branch directly. An unfiltered
           # list returns only the newest 100 open pull requests, and the search
           # index can miss a release PR that Release Please opened moments ago.
-          done < <(jq -r '.packages[].component' release-please-config.json |
+          done < <(jq -r --arg only "${TARGET_COMPONENT:-}" \
+            '.packages[].component | select($only == "" or . == $only)' release-please-config.json |
             while read -r component; do
               gh pr list --state open --base main \
                 --head "release-please--branches--main--components--$component" \
@@ -552,7 +685,8 @@ jobs:
           set -euo pipefail
           RELEASE_BRANCH=release-please--branches--main--components--cua-driver-rs
           BOUND_BRANCH=automation/cua-sandbox-driver-bound
-          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          . .github/actions/push-generated/git-app-auth.sh
+          REMOTE="${GITHUB_SERVER_URL}/${REPO}.git"
           if ! git ls-remote --exit-code --heads "$REMOTE" "$RELEASE_BRANCH" > /dev/null; then
             echo "No open Driver release branch; nothing to do"
             exit 0

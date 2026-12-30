@@ -45,9 +45,11 @@
 #   gvisor  gVisor container start (image cached), for comparison
 #   density concurrently running Spaces and memory per Space
 #
-# Raw samples go to $OUT/*.jsonl, a summary to $OUT/summary.json. The daemon
-# is restarted with the settings each phase needs; Spaces it creates are
-# named bench-* and deleted at the end of each phase.
+# Raw samples go to $OUT/*.jsonl (a phase replaces its own from an earlier
+# run), a summary to $OUT/summary.json. The daemon is restarted with the
+# settings each phase needs; Spaces it creates are named bench-* and deleted
+# at the end of each phase. However the run ends, they and the daemon it
+# started go.
 set -uo pipefail
 
 CUA=${CUA:-cua}
@@ -74,6 +76,7 @@ else
 fi
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
 
+STARTED_DAEMON=0
 daemon_restart() {
   "$CUA" daemon stop >/dev/null 2>&1 || true
   sleep 1
@@ -83,6 +86,7 @@ daemon_restart() {
   export CUA_BIN="$CUA"
   # shellcheck disable=SC2068
   env "$@" nohup "$CUA" daemon start --foreground >>"$OUT/daemon.log" 2>&1 &
+  STARTED_DAEMON=1
   for _ in $(seq 1 300); do "$CUA" daemon status >/dev/null 2>&1 && return 0; sleep 0.1; done
   log "daemon did not come up: $(tail -3 "$OUT/daemon.log" 2>/dev/null)"; exit 1
 }
@@ -125,7 +129,18 @@ except Exception:
   done
 }
 
+finish() {
+  [ "$STARTED_DAEMON" = 1 ] || return 0
+  cleanup_all
+  "$CUA" daemon stop >/dev/null 2>&1 || true
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 microvm_phase() {
+  rm -f "$OUT/microvm-cold.jsonl" "$OUT/microvm-warm.jsonl" "$OUT/microvm-checkpoint.jsonl" \
+    "$OUT/microvm-fork-checkpoint.jsonl" "$OUT/microvm-fork-running.jsonl"
   log "microVM cold starts (warm snapshots off), N=$N"
   daemon_restart CUA_MICROVM_WARM=0
   # The rootfs and kernel are built/downloaded once, outside the samples.
@@ -182,6 +197,7 @@ microvm_phase() {
 # microVM cold boot costs before the guest's own userland.
 MINIMAL_IMAGE=${MINIMAL_IMAGE:-nginx:alpine}
 minimal_phase() {
+  rm -f "$OUT/minimal-cold.jsonl" "$OUT/minimal-warm.jsonl" "$OUT/minimal-gvisor.jsonl"
   log "minimal image ($MINIMAL_IMAGE) cold and warm microVM starts, N=$N"
   local img_save=$IMAGE
   IMAGE=$MINIMAL_IMAGE
@@ -211,6 +227,7 @@ minimal_phase() {
 }
 
 gvisor_phase() {
+  rm -f "$OUT/gvisor-start.jsonl" "$OUT/gvisor-checkpoint.jsonl" "$OUT/gvisor-fork-checkpoint.jsonl"
   log "gVisor starts, N=$N (image cached after the first)"
   daemon_restart
   timed_create "$OUT/prepare.jsonl" bench-gprep --kind container --runtime gvisor >/dev/null
@@ -263,6 +280,7 @@ chromium_in() {
 density_kind() {
   local label=$1; shift
   local pattern=$1; shift
+  rm -f "$OUT/density-$label.jsonl"
   local base_avail
   base_avail=$(mem_available_mb)
   local n=0
@@ -273,13 +291,15 @@ density_kind() {
       n=$((n + 1))
       batch+=("bench-d$label-$n")
     done
-    local t0
+    local t0 pids=()
     t0=$(now_ms)
     for b in "${batch[@]}"; do
       ( "$CUA" sb create "$IMAGE" --name "$b" --cpus "$CPUS" --memory "$MEM" "$@" >/dev/null 2>>"$OUT/errors.log" \
           && { [ "${CHROMIUM:-0}" = 1 ] && chromium_in "$b"; true; } ) &
+      pids+=($!)
     done
-    wait
+    # Only these: the daemon is a child of this shell too, and stays.
+    wait "${pids[@]}"
     local t1 avail running pss
     t1=$(now_ms)
     sleep "${SETTLE:-10}"
@@ -351,7 +371,7 @@ vm_density_phase() {
   # A local disk (IMAGE=disk:...): wait for its cua-spacesd, as the daemon
   # does for a catalog image (and records its warm snapshot then).
   case "$IMAGE" in disk:*) hl+=(--wait-tcp 3211) ;; esac
-  label=${VMD_LABEL:-$(python3 -c 'import json,sys; sys.path.insert(0, sys.argv[1]); import sample_host as s; h=s.host(); import os; print(f"{h[\"total_mb\"]//1024}g-{os.cpu_count()}c")' "$(dirname "$0")")}
+  label=${VMD_LABEL:-$(python3 -c 'import json,sys; sys.path.insert(0, sys.argv[1]); import sample_host as s; h=s.host(); import os; print("%dg-%dc" % (h["total_mb"] // 1024, os.cpu_count()))' "$(dirname "$0")")}
   local f="$OUT/vm-density-$label.jsonl"
   : >"$f"
   daemon_restart
@@ -438,8 +458,6 @@ print(json.dumps({
 }))
 PY
   "$ROLLOUT_BENCH" delete --prefix "$prefix" --conc 16 >/dev/null 2>>"$OUT/errors.log" || true
-  cleanup_all
-  "$CUA" daemon stop >/dev/null 2>&1 || true
 }
 
 # guard SUMMARY BASELINE: fail when SUMMARY is past BASELINE's thresholds.
@@ -462,6 +480,9 @@ sys.exit(1 if fails else 0)
 PY
 }
 
+case "$WHAT" in
+  microvm|minimal|gvisor|density|all) rm -f "$OUT/prepare.jsonl" ;;
+esac
 case "$WHAT" in
   vm-density) vm_density_phase; exit 0 ;;
   guard) guard "$2" "$3"; exit $? ;;

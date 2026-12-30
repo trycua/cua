@@ -110,6 +110,27 @@ pub fn check_portable(key: &str) -> Result<()> {
     check_components(key.trim_end_matches('/'), true)
 }
 
+/// Refuses `key` when [`normalize`] takes it for another one (a space around
+/// the whole of it): a change to it would land on that other file.
+pub(crate) fn check_exact(key: &str) -> Result<()> {
+    if normalize(key)? == key {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "{key:?}: a name may not start or end with a space"
+    )))
+}
+
+/// The part of `key` below `folder` (ending in `/`, or `""`), which holds it.
+/// Counted in components, not bytes: a disk that ignores case or how an
+/// accent is written lists a folder's files under the spelling they were
+/// stored with, whatever the caller asked for, and that may be longer or
+/// shorter.
+pub(crate) fn below<'a>(key: &'a str, folder: &str) -> &'a str {
+    let depth = folder.matches('/').count();
+    key.splitn(depth + 1, '/').nth(depth).unwrap_or("")
+}
+
 /// Normalizes to a folder key (always ending in `/`, or `""` for the root).
 pub fn folder(p: &str) -> Result<String> {
     let k = normalize(p)?;

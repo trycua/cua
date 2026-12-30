@@ -1212,6 +1212,7 @@ fn normalize_cidr(s: &str) -> Option<String> {
         Some(l) => l.parse().ok().filter(|l| *l <= max)?,
         None => max,
     };
+    let (ip, len) = crate::proxies::unmap_block(ip, len);
     Some(format!("{ip}/{len}"))
 }
 
@@ -1923,6 +1924,10 @@ mod tests {
             Some("198.51.100.7/32")
         );
         assert_eq!(normalize_cidr("10.0.0.0/33"), None);
+        // An IPv4 client is known by its IPv4 address, however the block is written.
+        let mapped = normalize_cidr("::ffff:203.0.113.0/120").unwrap();
+        assert!(in_cidr(&mapped, ip("203.0.113.9")), "{mapped}");
+        assert!(!in_cidr(&mapped, ip("203.0.114.9")), "{mapped}");
     }
 
     #[test]

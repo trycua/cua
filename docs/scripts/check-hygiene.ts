@@ -2,6 +2,7 @@
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import fg from 'fast-glob';
 
 const DOCS_DIR = path.resolve(__dirname, '..');
@@ -23,40 +24,46 @@ const bannedPatterns: Array<[RegExp, string]> = [
 // (scripts/check-no-em-dash.sh applies the same rule to repo Markdown).
 const EM_DASH = /\u2014/;
 
+/** The rules one page breaks, as `file:line: reason` messages. */
+export function hygieneFailures(file: string, content: string): string[] {
+  const failures: string[] = [];
+  // The marker that opened the current code block. Only a bare run of the same
+  // character, at least as long, closes it; a shorter one is part of the code.
+  let fence = '';
+
+  for (const [lineIndex, line] of content.split(/\r?\n/).entries()) {
+    const at = `${file}:${lineIndex + 1}`;
+    if (EM_DASH.test(line)) {
+      failures.push(
+        `${at}: em dash (use a comma, colon, parentheses or a new sentence): ${line.trim()}`
+      );
+    }
+    for (const [pattern, reason] of bannedPatterns) {
+      if (pattern.test(line)) failures.push(`${at}: ${reason}: ${line.trim()}`);
+    }
+
+    const [, marker, info] = line.match(/^\s*(`{3,}|~{3,})(.*)$/) ?? [];
+    if (!fence && marker) {
+      fence = marker;
+    } else if (fence) {
+      if (marker?.startsWith(fence) && !info.trim()) fence = '';
+    } else if (/^#\s+/.test(line)) {
+      failures.push(
+        `${at}: body-level H1 duplicates the renderer-owned frontmatter title: ${line.trim()}`
+      );
+    }
+  }
+  return failures;
+}
+
 async function main() {
   const files = await fg('**/*.mdx', { cwd: CONTENT_DIR });
+  if (files.length === 0) throw new Error(`No docs pages found under ${CONTENT_DIR}`);
   const failures: string[] = [];
-
   for (const file of files) {
-    const abs = path.join(CONTENT_DIR, file);
-    const content = await fs.readFile(abs, 'utf8');
-    const lines = content.split(/\r?\n/);
-    let inFence = false;
-
-    for (const [lineIndex, line] of lines.entries()) {
-      if (EM_DASH.test(line)) {
-        failures.push(
-          `${file}:${lineIndex + 1}: em dash (use a comma, colon, parentheses or a new sentence): ${line.trim()}`
-        );
-      }
-
-      if (/^\s*(?:```|~~~)/.test(line)) {
-        inFence = !inFence;
-        continue;
-      }
-
-      if (!inFence && /^#\s+/.test(line)) {
-        failures.push(
-          `${file}:${lineIndex + 1}: body-level H1 duplicates the renderer-owned frontmatter title: ${line.trim()}`
-        );
-      }
-
-      for (const [pattern, reason] of bannedPatterns) {
-        if (pattern.test(line)) {
-          failures.push(`${file}:${lineIndex + 1}: ${reason}: ${line.trim()}`);
-        }
-      }
-    }
+    failures.push(
+      ...hygieneFailures(file, await fs.readFile(path.join(CONTENT_DIR, file), 'utf8'))
+    );
   }
 
   if (failures.length > 0) {
@@ -68,7 +75,9 @@ async function main() {
   console.log('Public docs hygiene check passed.');
 }
 
-main().catch((error) => {
-  console.error('Fatal error:', error);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((error) => {
+    console.error('Fatal error:', error);
+    process.exit(1);
+  });
+}

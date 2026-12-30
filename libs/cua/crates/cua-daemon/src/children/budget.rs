@@ -79,6 +79,9 @@ pub struct Limits {
 /// What one child holds, or asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Ask {
+    /// New Spaces: 1 for a create or a fork, 0 for turning on children that
+    /// exist (they count as Spaces while they are off).
+    pub spaces: u32,
     /// vCPUs.
     pub vcpus: u32,
     /// Memory (MiB).
@@ -106,7 +109,7 @@ impl Usage {
     fn plus(mut self, a: &Ask) -> Self {
         // What a child asks for is its own word: a sum that wrapped would
         // read as room left.
-        self.spaces = self.spaces.saturating_add(1);
+        self.spaces = self.spaces.saturating_add(a.spaces);
         self.vcpus = self.vcpus.saturating_add(a.vcpus);
         self.memory_mb = self.memory_mb.saturating_add(a.memory_mb);
         self.usd_per_hour += a.usd_per_hour;
@@ -122,7 +125,7 @@ pub struct Refusal(pub String);
 /// Checks `ask` against `limits` given what is used and reserved.
 pub fn fits(limits: &Limits, used: &Usage, ask: &Ask) -> Result<(), Refusal> {
     let after = used.plus(ask);
-    if after.spaces > limits.max_spaces {
+    if ask.spaces > 0 && after.spaces > limits.max_spaces {
         return Err(Refusal(format!(
             "this tree may hold {} child Spaces at once and holds {}; delete one, or ask the \
              owner to raise it (`cua spaces budget <root> --spaces N`)",
@@ -369,7 +372,7 @@ impl Ledger {
         &self,
         root: &str,
         limits: &Limits,
-        used: impl FnOnce() -> Usage,
+        used: impl FnOnce() -> Result<Usage, Refusal>,
         ask: Ask,
     ) -> Result<Ticket, Refusal> {
         if ask.usd_per_hour > 0.0
@@ -386,7 +389,7 @@ impl Ledger {
         let held =
             r.1.iter()
                 .filter(|x| x.root == root)
-                .fold(used(), |u, x| u.plus(&x.ask));
+                .fold(used()?, |u, x| u.plus(&x.ask));
         fits(limits, &held, &ask)?;
         let id = r.0;
         r.0 += 1;
@@ -419,6 +422,7 @@ mod tests {
 
     fn ask(vcpus: u32, memory_mb: u64, usd: f64) -> Ask {
         Ask {
+            spaces: 1,
             vcpus,
             memory_mb,
             usd_per_hour: usd,
@@ -476,7 +480,12 @@ mod tests {
         };
         for _ in 0..2 {
             let _kept = ledger
-                .reserve("r", &open, Usage::default, ask(u32::MAX, u64::MAX, 0.0))
+                .reserve(
+                    "r",
+                    &open,
+                    || Ok(Usage::default()),
+                    ask(u32::MAX, u64::MAX, 0.0),
+                )
                 .unwrap();
         }
         let r = ledger.reserved("r");
@@ -493,11 +502,11 @@ mod tests {
             let l = Ledger::open(dir.path());
             let limits = l.budget("r").effective();
             assert!(
-                l.reserve("r", &limits, Usage::default, ask(1, 1, 0.5))
+                l.reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.5))
                     .is_err()
             );
             assert!(
-                l.reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+                l.reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
                     .is_ok()
             );
             let b = Budget {
@@ -561,7 +570,9 @@ mod tests {
             .map(|_| {
                 let (ledger, granted) = (ledger.clone(), granted.clone());
                 std::thread::spawn(move || {
-                    if let Ok(t) = ledger.reserve("r", &limits, Usage::default, ask(1, 512, 0.0)) {
+                    if let Ok(t) =
+                        ledger.reserve("r", &limits, || Ok(Usage::default()), ask(1, 512, 0.0))
+                    {
                         granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         // The reservation stays: the test counts what was granted.
                         let _ticket = t;
@@ -577,7 +588,7 @@ mod tests {
         // Another tree has its own room.
         assert!(
             ledger
-                .reserve("other", &limits, Usage::default, ask(1, 1, 0.0))
+                .reserve("other", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
                 .is_ok()
         );
     }
@@ -592,16 +603,16 @@ mod tests {
         }
         .effective();
         let t = ledger
-            .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+            .reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
             .unwrap();
         assert!(
             ledger
-                .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+                .reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
                 .is_err()
         );
         ledger.release(t);
         let t = ledger
-            .reserve("r", &limits, Usage::default, ask(1, 1, 0.0))
+            .reserve("r", &limits, || Ok(Usage::default()), ask(1, 1, 0.0))
             .unwrap();
         ledger.release(t);
         let b = Budget {

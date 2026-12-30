@@ -15,7 +15,14 @@ import threading
 import types
 
 import pytest
-from e2b import AsyncSandbox, CommandExitException, Sandbox, SandboxException
+from e2b import (
+    AsyncSandbox,
+    CommandExitException,
+    GitUpstreamException,
+    InvalidArgumentException,
+    Sandbox,
+    SandboxException,
+)
 from e2b._backend import ProcEvent, set_backend
 from e2b.sandbox_sync._loop import Loop
 from fake_backend import FakeBackend, FakeMachine, FakeProcess, NotFound
@@ -203,6 +210,28 @@ def origin(repo) -> str:
     return r.stdout.strip()
 
 
+def test_a_commit_author_needs_no_configured_identity(guest):
+    """As in e2b, the author given is the committer too, and the half that is
+    not given comes from the sandbox's configuration."""
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.init(str(repo)))
+
+    def last():
+        r = subprocess.run(
+            ["git", "-C", str(repo), "log", "-1", "--format=%an <%ae>|%cn <%ce>"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return r.stdout.strip()
+
+    do(git.commit(str(repo), "one", author_name="Ada", allow_empty=True))
+    assert last() == "Ada <t@example.com>|Ada <t@example.com>"
+    (guest.home / ".gitconfig").write_text("[user]\n\tuseConfigOnly = true\n")
+    do(git.commit(str(repo), "two", "Ada", "ada@example.com", allow_empty=True))
+    assert last() == "Ada <ada@example.com>|Ada <ada@example.com>"
+
+
 def test_clone_pull_and_push_with_a_password(guest, remote):
     git, repo = guest.sb.git, guest.home / "r"
     do(git.clone(remote.url, str(repo), branch="main", depth=1, username=USER, password=PASSWORD))
@@ -219,6 +248,115 @@ def test_clone_pull_and_push_with_a_password(guest, remote):
     assert log.stdout.split() == ["two", "one"]
     do(git.pull(str(repo), branch="main", username=USER, password=PASSWORD))
     check_nothing_leaked(guest, repo)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_push_with_a_password_sets_the_upstream(guest, remote, stored):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    if stored:  # credentials that no longer work: the given ones are used
+        config = ["git", "-C", str(repo), "config", "remote.origin.url"]
+        subprocess.run([*config, remote.url.replace("://", "://old:gone@")], check=True)
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), branch="topic", username=USER, password=PASSWORD))
+    status = do(git.status(str(repo)))
+    assert (status.current_branch, status.upstream) == ("topic", "origin/topic")
+    check_nothing_leaked(guest, repo)
+
+
+def test_a_push_with_a_password_goes_to_the_push_url_only(guest, remote):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    for key, url in (("url", "http://127.0.0.1:9/fetch.git"), ("pushurl", remote.url)):
+        subprocess.run(["git", "-C", str(repo), "config", f"remote.origin.{key}", url], check=True)
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), branch="topic", username=USER, password=PASSWORD))
+    assert (remote.path / "refs" / "heads" / "topic").exists()
+
+
+def git_out(repo, *args) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+@pytest.mark.parametrize("options", [{}, {"branch": "topic", "set_upstream": False}])
+def test_every_push_with_a_password_goes_to_the_push_url(guest, remote, options):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    git_out(repo, "config", "remote.origin.url", "http://127.0.0.1:9/fetch.git")
+    git_out(repo, "config", "remote.origin.pushurl", remote.url)
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), username=USER, password=PASSWORD, **options))
+    assert (remote.path / "refs" / "heads" / "topic").exists()
+    check_nothing_leaked(guest, repo)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_pull_with_a_password_merges_the_upstream_of_the_branch(guest, remote, stored):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    do(git.create_branch(str(repo), "topic"))
+    do(git.push(str(repo), branch="topic", username=USER, password=PASSWORD))
+    # Both branches move on at the remote; only the change of topic may arrive.
+    for branch in ("main", "topic"):
+        tree = git_out(remote.path, "rev-parse", f"{branch}^{{tree}}")
+        who = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+        new = git_out(remote.path, *who, "commit-tree", tree, "-p", branch, "-m", f"on-{branch}")
+        git_out(remote.path, "update-ref", f"refs/heads/{branch}", new)
+    if stored:  # credentials that no longer work: the given ones are used
+        git_out(repo, "config", "remote.origin.url", remote.url.replace("://", "://old:gone@"))
+    do(git.pull(str(repo), username=USER, password=PASSWORD))
+    assert git_out(repo, "log", "--format=%s").split() == ["on-topic", "one"]
+    check_nothing_leaked(guest, repo)
+
+
+def test_a_pull_with_a_password_needs_an_upstream(guest, remote):
+    git, repo = guest.sb.git, guest.home / "r"
+    do(git.clone(remote.url, str(repo), username=USER, password=PASSWORD))
+    do(git.create_branch(str(repo), "topic"))
+    with pytest.raises(GitUpstreamException, match="topic"):
+        do(git.pull(str(repo), username=USER, password=PASSWORD))
+
+
+def test_status_reports_file_names_as_they_are(guest):
+    git, repo = guest.sb.git, guest.home / "n"
+    do(git.init(str(repo)))
+    names = ["\u65e5\u672c.txt", "a -> b.txt", 'q"uote.txt', "sp ace.txt"]
+    for name in names:
+        (repo / name).write_text(name)
+    assert sorted(f.name for f in do(git.status(str(repo))).file_status) == sorted(names)
+    do(git.add(str(repo)))
+    do(git.commit(str(repo), "one"))
+    (repo / names[0]).rename(repo / "\u672c.txt")
+    do(git.add(str(repo)))
+    [renamed] = do(git.status(str(repo))).file_status
+    assert (renamed.name, renamed.renamed_from) == ("\u672c.txt", names[0])
+    assert renamed.status == "renamed" and renamed.staged
+
+
+def test_checking_out_a_missing_branch_keeps_the_file_of_that_name(guest):
+    """`git checkout notes` restores the file `notes` when there is no such branch."""
+    git, repo = guest.sb.git, guest.home / "c"
+    do(git.init(str(repo)))
+    (repo / "notes").write_text("committed")
+    do(git.add(str(repo)))
+    do(git.commit(str(repo), "one"))
+    (repo / "notes").write_text("not committed yet")
+    with pytest.raises(CommandExitException):
+        do(git.checkout_branch(str(repo), "notes"))
+    assert (repo / "notes").read_text() == "not committed yet"
+    do(git.create_branch(str(repo), "topic"))
+    do(git.checkout_branch(str(repo), "main"))
+    assert do(git.status(str(repo))).current_branch == "main"
+
+
+def test_a_clone_url_is_not_read_as_an_option(guest, tmp_path):
+    """git runs the program that `--upload-pack` names."""
+    git, source, ran = guest.sb.git, tmp_path / "source", tmp_path / "ran"
+    do(git.init(str(source)))
+    with pytest.raises(CommandExitException):
+        do(git.clone(f"--upload-pack=touch {ran};", str(source), cwd=str(guest.home)))
+    assert not ran.exists()
 
 
 def test_credentials_in_the_clone_url_are_taken_out_of_it(guest, remote):
@@ -372,3 +510,73 @@ def test_a_command_whose_input_cannot_be_written(running):
         assert procs[0].done
     finally:
         set_backend(None)
+
+
+# ── names that look like git options ──────────────────────────────────────────
+
+
+@pytest.fixture
+def cloned(guest, remote):
+    """A clone (from a path) with one change that is not committed."""
+    repo = guest.home / "r"
+    do(guest.sb.git.clone(str(remote.path), str(repo)))
+    (repo / "a.txt").write_text("changed\n")
+    return repo
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda git, repo, run: git.pull(repo, f"--upload-pack={run}"),
+        lambda git, repo, run: git.pull(repo, branch=f"--upload-pack={run}"),
+        lambda git, repo, run: git.push(repo, f"--receive-pack={run}"),
+        lambda git, repo, run: git.push(repo, branch=f"--receive-pack={run}"),
+        lambda git, repo, run: git.push(repo, branch=f"--receive-pack={run}", set_upstream=False),
+    ],
+    ids=["pull-remote", "pull-branch", "push-remote", "push-branch", "push-branch-only"],
+)
+def test_a_remote_or_branch_name_runs_no_program(guest, cloned, call):
+    ran = guest.home / "ran"
+    try:
+        do(call(guest.sb.git, str(cloned), f"touch {ran};"))
+    except (InvalidArgumentException, CommandExitException) as e:
+        error = e
+    assert not ran.exists()
+    assert isinstance(error, InvalidArgumentException) and "start with '-'" in str(error)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda git, repo: git.checkout_branch(repo, "--force"),
+        lambda git, repo: git.reset(repo, target="--hard"),
+        lambda git, repo: git.delete_branch(repo, "--list"),
+        lambda git, repo: git.remote_get(repo, "--all"),
+        lambda git, repo: git.remote_add(repo, "--mirror=fetch", "https://example.com/r.git"),
+    ],
+    ids=["checkout", "reset", "delete", "remote-get", "remote-add"],
+)
+def test_a_name_is_no_option_of_a_local_command(guest, cloned, call):
+    try:
+        do(call(guest.sb.git, str(cloned)))
+        error = None
+    except (InvalidArgumentException, CommandExitException) as e:
+        error = e
+    assert (cloned / "a.txt").read_text() == "changed\n"  # `--force` and `--hard` discard it
+    assert isinstance(error, InvalidArgumentException) and "start with '-'" in str(error)
+
+
+def test_the_previous_branch_can_be_checked_out(guest, cloned):
+    git, repo = guest.sb.git, str(cloned)
+    do(git.create_branch(repo, "topic"))
+    do(git.checkout_branch(repo, "main"))
+    do(git.checkout_branch(repo, "-"))
+    assert do(git.status(repo)).current_branch == "topic"
+
+
+def test_a_path_or_value_that_starts_with_a_dash_is_taken_as_it_is(guest):
+    git = guest.sb.git
+    do(git.init("--bare"))
+    assert (guest.home / "--bare" / ".git").is_dir()
+    do(git.set_config("core.pager", "-R"))
+    assert do(git.get_config("core.pager")) == "-R"

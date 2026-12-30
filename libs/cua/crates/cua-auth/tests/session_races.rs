@@ -317,17 +317,60 @@ async fn logout_that_cannot_remove_the_session_fails_and_can_be_repeated() {
     assert_eq!(store(d.path()).load().unwrap(), None);
 }
 
-/// Removable but not readable: signed out, without a revocation.
+/// Removable but not readable: signed out, and revoked when this process
+/// still knows the session.
 #[cfg(unix)]
 #[tokio::test]
 async fn logout_removes_a_session_it_cannot_read() {
     let issuer = Issuer::start().await;
     let d = tempfile::tempdir().unwrap();
     let s = issuer.session(d.path());
+    for (by, revoked) in [(issuer.session(d.path()), false), (s.clone(), true)] {
+        s.install(account("a", 60)).await.unwrap();
+        chmod(&d.path().join("credentials.json"), 0o000);
+        assert_eq!(by.logout().await.unwrap(), (true, revoked));
+        assert_eq!(store(d.path()).load().unwrap(), None);
+    }
+    assert_eq!(issuer.revoked(), ["rt-a"]);
+}
+
+/// The Spaces app's former session file could not be moved in while the store
+/// was unreadable. Signing out ends that session too.
+#[cfg(unix)]
+#[tokio::test]
+async fn logout_leaves_no_former_session_to_come_back() {
+    let issuer = Issuer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let s = issuer.session(d.path());
     s.install(account("a", 60)).await.unwrap();
+    let former = d.path().join(cua_auth::LEGACY_SPACES_SESSION);
+    std::fs::write(
+        &former,
+        r#"{"access_token":"at","refresh_token":"rt","expires_at":4102444800}"#,
+    )
+    .unwrap();
     chmod(&d.path().join("credentials.json"), 0o000);
-    assert_eq!(s.logout().await.unwrap(), (true, false));
-    assert_eq!(store(d.path()).load().unwrap(), None);
+    assert!(s.store().migrate_legacy(d.path()).is_err());
+    assert!(former.exists(), "kept for the next try");
+    assert!(s.logout().await.unwrap().0);
+    assert!(!s.store().migrate_legacy(d.path()).unwrap());
+    assert_eq!(store(d.path()).load().unwrap(), None, "signed in again");
+}
+
+/// An answer that leaves `scope` out did not change it.
+#[tokio::test]
+async fn a_refresh_keeps_the_scope_it_was_granted() {
+    let issuer = Issuer::start().await;
+    issuer.answer.add_permits(1);
+    let d = tempfile::tempdir().unwrap();
+    let granted = Credentials {
+        scope: Some("openid offline_access".into()),
+        ..account("a", -5)
+    };
+    store(d.path()).save(&granted).unwrap();
+    let s = issuer.session(d.path());
+    assert_eq!(s.access_token(false).await.unwrap(), "new-rt-a");
+    assert_eq!(s.is_offline(), Some(true));
 }
 
 /// A refresh the store would not save is saved on a later call, unless the
@@ -359,4 +402,37 @@ async fn an_unsaved_refresh_is_saved_later_but_never_after_a_sign_out() {
             assert_eq!(c.refresh_token.as_deref(), Some("next-rt-a"));
         }
     }
+}
+
+/// The keep-alive has nothing to refresh without a refresh token; it must not
+/// sign the user out while the access token is still good.
+#[tokio::test]
+async fn the_keep_alive_leaves_a_session_without_a_refresh_token() {
+    let issuer = Issuer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let mut only_access = account("a", 4);
+    only_access.refresh_token = None;
+    store(d.path()).save(&only_access).unwrap();
+    let session = issuer.session(d.path());
+    within(session.refresh_if_due(Duration::from_secs(300)))
+        .await
+        .unwrap();
+    assert_eq!(store(d.path()).load().unwrap(), Some(only_access));
+    assert_eq!(within(session.access_token(false)).await.unwrap(), "at-a");
+}
+
+/// Asking for a new token does not sign the user out either: the provider was
+/// never asked, so it refused nothing.
+#[tokio::test]
+async fn a_forced_refresh_keeps_a_good_session_without_a_refresh_token() {
+    let issuer = Issuer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let mut only_access = account("a", 30);
+    only_access.refresh_token = None;
+    store(d.path()).save(&only_access).unwrap();
+    let session = issuer.session(d.path());
+    let refused = within(session.access_token(true)).await.unwrap_err();
+    assert!(matches!(refused, Error::Unauthenticated(_)), "{refused}");
+    assert_eq!(store(d.path()).load().unwrap(), Some(only_access));
+    assert_eq!(within(session.access_token(false)).await.unwrap(), "at-a");
 }

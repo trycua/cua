@@ -20,7 +20,6 @@ use super::{
     pixel_route::{self, PixelClickRoute},
     px_frame,
     refuse::{bad_argument, input_failed},
-    screen,
     timing::Steps,
     Native,
 };
@@ -465,12 +464,7 @@ impl Native {
     /// Click a point of the desktop screenshot, whatever window is there.
     async fn desktop_click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let call = &input.call;
-        let (shot_x, shot_y) = input.point.expect("desktop click requires a point");
-        let (x, y) = if call.capture_id.is_some() {
-            input.admit_pixels(self, false, &[]).await?.point()
-        } else {
-            screen::desktop_screenshot_point(call, shot_x, shot_y)
-        };
+        let (x, y) = input.desktop_point(self).await?;
         let Click {
             button,
             count,
@@ -533,10 +527,8 @@ impl Native {
                 .session_config
                 .effective_max_image_dimension(call.session(), &self.state.config.read().unwrap());
             run_input(move || {
-                use cua_driver_core::image_utils::{resize_png_if_needed, write_crosshair_png};
-                let png = crate::capture::screenshot_window_image(wid)?.into_png()?;
-                let png = resize_png_if_needed(&png, max_dim)?;
-                write_crosshair_png(&png, x, y, &path)
+                let frame = crate::capture::screenshot_window_image(wid)?;
+                cua_driver_core::image_utils::write_crosshair_png(frame, max_dim, x, y, &path)
             })
             .await?;
         }
@@ -558,7 +550,7 @@ impl Native {
                 let target = WindowTarget::new(pid as u32, wid.into());
                 self.state
                     .captures
-                    .admit_pixels(call, Some(target), frame.native_size, (x, y), &[], false)?
+                    .admit_pixels(call, target.into(), frame.native_size, (x, y), &[], false)?
                     .point()
             } else {
                 (x, y)

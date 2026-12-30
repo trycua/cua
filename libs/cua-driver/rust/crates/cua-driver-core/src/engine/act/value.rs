@@ -7,6 +7,7 @@
 use super::{held, Aimed, Committed, Sent, Written};
 use crate::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
+    desktop_state::Dispatch,
     os::{notes, wait_for_effect, DeliveryOutcome, Effect, Os, Refusal, RefusalCode, Signal},
     typed_text::{probe_and_burst, values_agree, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT},
 };
@@ -43,6 +44,66 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
         .await
         .map_err(Refusal::task)
     }
+
+    /// Some apps load a field's own text over the value just written when the
+    /// field takes the focus: File Explorer's address bar does, some frames
+    /// later. Watch for that, and write the value once more if it happened.
+    pub fn keep(
+        &self,
+        os: &O,
+        sent: &mut DeliveryOutcome,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
+        rewrite: impl FnOnce() -> Result<Written, Refusal>,
+    ) {
+        let confirmed = sent.record.effect == ActionEffect::Confirmed;
+        if confirmed && !self.lost(os, sent, read, watch, WRITE_SETTLE) {
+            return;
+        }
+        if sent.record.effect != ActionEffect::SuspectedNoop {
+            return;
+        }
+        // The caller may have cancelled during the watch.
+        if Dispatch::current().stopped().is_some() {
+            return;
+        }
+        // Without a second write, `sent` says already that the value is gone.
+        let Ok(Written::Accepted(again)) = rewrite() else {
+            return;
+        };
+        let value = &self.input.action;
+        shows(&|| read(os, self), watch(os, self), value, WRITE_SETTLE);
+        *sent = judged(again, value, read(os, self))
+            .note("The app replaced the value on focus, so it was written again.");
+        if sent.record.effect == ActionEffect::Confirmed {
+            self.lost(os, sent, read, watch, WRITE_SETTLE);
+        }
+    }
+
+    /// Whether the control shows another value within `cap`, which takes back
+    /// what `sent` says of the write. A `cap` of zero reads it once.
+    pub fn lost(
+        &self,
+        os: &O,
+        sent: &mut DeliveryOutcome,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
+        cap: Duration,
+    ) -> bool {
+        let other = wait_for_effect(
+            watch(os, self),
+            |_| Ok::<_, Refusal>(()),
+            |_| read(os, self).filter(|now| !values_agree(&self.input.action, now)),
+            cap,
+        );
+        let Ok(Some(shown)) = other else {
+            return false;
+        };
+        sent.record.evidence.clear();
+        sent.record.effect = ActionEffect::SuspectedNoop;
+        sent.notes.push(notes::reads_back(&shown).into());
+        true
+    }
 }
 
 /// After a direct foreground write on an OS where that leaves the keyboard
@@ -50,18 +111,25 @@ impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
 /// foreground. Because the write has already succeeded, an unconfirmed focus
 /// preserves the delivery outcome and marks `committed` as `unproven` so a
 /// caller or batch stops before sending a follow-up key elsewhere.
+///
+/// A suspected no-op is left alone, unless `replaced` says that the write took
+/// the focus by itself and the app may have put its own text back then.
 pub async fn focus_after_write<B: Os>(
     os: &B,
     front: Option<B::Front>,
-    sent: DeliveryOutcome,
-    focus: impl FnOnce(&B, &B::ForegroundGuard) -> Result<(), Refusal> + Send + 'static,
+    mut sent: DeliveryOutcome,
+    replaced: bool,
+    focus: impl FnOnce(&B, &B::ForegroundGuard, &mut DeliveryOutcome) -> Result<(), Refusal>
+        + Send
+        + 'static,
 ) -> DeliveryOutcome {
-    let Some(front) = front.filter(|_| sent.record.effect != ActionEffect::SuspectedNoop) else {
+    let noop = sent.record.effect == ActionEffect::SuspectedNoop;
+    let Some(front) = front.filter(|_| replaced || !noop) else {
         return sent;
     };
     let fallback = sent.clone();
     let focused = held(os, front, move |os, guard| {
-        Ok(match focus(os, guard) {
+        Ok(match focus(os, guard, &mut sent) {
             Ok(()) => sent,
             Err(refusal) => focus_unconfirmed(sent, refusal),
         })

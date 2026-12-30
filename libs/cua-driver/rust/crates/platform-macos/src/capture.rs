@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pictures of windows and of the main display.
+//! Pictures of windows and displays.
 //!
 //! ScreenCaptureKit ([`sck`]) captures first. It returns nothing for a window
 //! on a Space the user is not looking at. The private SkyLight call
@@ -11,7 +11,7 @@
 //! only where ScreenCaptureKit answered with an error.
 
 mod coalesce;
-mod displays;
+pub(crate) mod displays;
 mod frame_status;
 pub mod live;
 mod parent;
@@ -19,8 +19,8 @@ mod pixels;
 mod sck;
 mod shared_display;
 mod tool;
+mod visibility;
 
-pub use cua_driver_core::image_utils::CapturedImage;
 pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;
 #[cfg(test)]
@@ -51,6 +51,7 @@ use crate::{
     event_cache::Bounded,
     windows::{self, WindowDescription},
 };
+use core_graphics::display::CGDirectDisplayID;
 use cua_driver_core::{
     accessibility::Frame,
     capture_warmup::CaptureWarmup,
@@ -79,6 +80,8 @@ use std::{
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(CAPTURE_TIMEOUT_MS_DEFAULT);
 const DISPLAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Trailing budget reserved for `SkyLight` on-Space fallback during both
+/// `ScreenCaptureKit` busy-waits and live execution.
 const SKYLIGHT_NEEDS: Duration = Duration::from_secs(1);
 
 type Gate = LazyLock<Arc<SingleFlight>>;
@@ -175,11 +178,43 @@ impl ShotBackend {
     }
 }
 
+/// Execution share for `ScreenCaptureKit`. When `SkyLight` fallback is
+/// eligible and strictly more than [`SKYLIGHT_NEEDS`] remains, subtract
+/// [`SKYLIGHT_NEEDS`] so a slow capture leaves time for `SkyLight` without
+/// extending the outer deadline.
+fn sck_execution_share(left: Duration, skylight_eligible: bool) -> Duration {
+    if skylight_eligible && left > SKYLIGHT_NEEDS {
+        left.saturating_sub(SKYLIGHT_NEEDS)
+    } else {
+        left
+    }
+}
+
+/// Portion of `share_deadline` still overlapping the trailing
+/// [`SKYLIGHT_NEEDS`] reserve before `outer_deadline`, so a `Busy` wait stops
+/// at `outer_deadline - SKYLIGHT_NEEDS` without subtracting the reserve a
+/// second time after [`route_recording`] already carved it out.
+fn sck_busy_wait_reserve(
+    share_deadline: Instant,
+    outer_deadline: Instant,
+    off_space: bool,
+) -> Duration {
+    if off_space {
+        return Duration::ZERO;
+    }
+    let Some(reserved_cutoff) = outer_deadline.checked_sub(SKYLIGHT_NEEDS) else {
+        return SKYLIGHT_NEEDS;
+    };
+    share_deadline.saturating_duration_since(reserved_cutoff)
+}
+
 /// Ask one backend after the other within `deadline`, each with a share of
 /// what is left, until one has an image. `None` when none had.
 ///
-/// Once ScreenCaptureKit hangs, WindowServer is likely saturated: another
-/// blocking capture would only add to it.
+/// A prior stalled ScreenCaptureKit worker skips both remaining backends so
+/// callers do not pile onto a wedged capture path. When a running on-Space
+/// ScreenCaptureKit capture hits its capped deadline, `screencapture` is
+/// skipped and `SkyLight` runs within the reserved [`SKYLIGHT_NEEDS`] window.
 #[cfg(test)]
 fn route<T>(
     off_space: bool,
@@ -216,7 +251,8 @@ fn route_recording<T>(
         [Screencapturekit, Screencapture, Skylight]
     };
     let mut attempts = Vec::with_capacity(order.len());
-    let mut hung = false;
+    let mut sck_stalled = false;
+    let mut sck_timed_out = false;
     let mut sck_busy = false;
     for (index, backend) in order.into_iter().enumerate() {
         let started = now();
@@ -230,7 +266,7 @@ fn route_recording<T>(
             skip("capture deadline expired")
         } else if backend == Screencapture && tool_off {
             Err(tool::off())
-        } else if hung {
+        } else if sck_stalled || (backend == Screencapture && sck_timed_out) {
             skip("skipped after ScreenCaptureKit timeout or stall")
         } else if backend == Screencapture && sck_busy {
             skip("skipped screencapture while ScreenCaptureKit capture is busy")
@@ -239,8 +275,7 @@ fn route_recording<T>(
         } else {
             let share = match backend {
                 _ if last => left,
-                // Everything after it is worse, or as slow.
-                Screencapturekit if !off_space => left,
+                Screencapturekit if !off_space => sck_execution_share(left, true),
                 Screencapture => left - SKYLIGHT_NEEDS.min(left * 2 / 3),
                 _ => left * 7 / 10,
             };
@@ -251,8 +286,8 @@ fn route_recording<T>(
             Ok(image) => (Some(image), AttemptOutcome::Ok, None),
             Err(miss) => (None, miss.outcome, Some(miss.detail)),
         };
-        hung |= backend == Screencapturekit
-            && matches!(outcome, AttemptOutcome::Timeout | AttemptOutcome::Stalled);
+        sck_stalled |= backend == Screencapturekit && outcome == AttemptOutcome::Stalled;
+        sck_timed_out |= backend == Screencapturekit && outcome == AttemptOutcome::Timeout;
         sck_busy |= backend == Screencapturekit && outcome == AttemptOutcome::Busy;
         let ms = now().saturating_duration_since(started).as_millis();
         let attempt = ShotAttempt {
@@ -272,9 +307,24 @@ fn route_recording<T>(
     (None, attempts)
 }
 
-/// Run native capture routing after a `shared_display` skip, skipping native
-/// fallback when `shared_display` already exhausted the full capture deadline
-/// (`AttemptOutcome::SkippedBudget`).
+/// Whether a declined `shared_display` attempt should hand the remaining
+/// budget to native capture.
+///
+/// `shared_display` runs against the whole capture deadline, so it returns a
+/// budget skip (`SkippedBudget`) only once WindowServer failed to answer its
+/// metadata lookups in time. Starting cold ScreenCaptureKit and SkyLight
+/// captures against that saturated WindowServer adds load and fails too, so
+/// the capture ends there. Clean refusals (covered, off screen, stale, panel,
+/// invalid frame, ...), a wedged worker (`Stalled`) and worker start failures
+/// hand off.
+fn shared_display_hands_off(skip: &ShotAttempt) -> bool {
+    skip.outcome != AttemptOutcome::SkippedBudget
+}
+
+/// Run native capture routing after a `shared_display` attempt, unless it
+/// was declined because WindowServer is saturated (see
+/// [`shared_display_hands_off`]). With no staged frame (`None`) native
+/// routing always runs, keeping the full SkyLight reserve.
 fn route_after_shared_display<T>(
     off_space: bool,
     tool_off: bool,
@@ -284,13 +334,13 @@ fn route_after_shared_display<T>(
     ask: impl FnMut(ShotBackend, Instant) -> Result<T, Miss>,
     recorder: &ShotRecorder,
 ) -> (Option<T>, Vec<ShotAttempt>) {
-    let (taken, mut attempts) = if shared_display_skip
+    let hand_off = shared_display_skip
         .as_ref()
-        .is_some_and(|skip| skip.outcome == AttemptOutcome::SkippedBudget)
-    {
-        (None, Vec::new())
-    } else {
+        .is_none_or(shared_display_hands_off);
+    let (taken, mut attempts) = if hand_off {
         route_recording(off_space, tool_off, deadline, now, ask, recorder)
+    } else {
+        (None, Vec::new())
     };
     if let Some(skip) = shared_display_skip {
         attempts.insert(0, skip);
@@ -300,8 +350,19 @@ fn route_after_shared_display<T>(
 
 /// Why no backend had an image.
 fn failure(window: u32, off_space: bool, attempts: &[ShotAttempt], took: Duration) -> Refusal {
-    use AttemptOutcome::{SkippedBudget, Timeout};
-    let late = |attempt: &ShotAttempt| matches!(attempt.outcome, Timeout | SkippedBudget);
+    use AttemptOutcome::{Disabled, SkippedBudget, Timeout};
+    // A `shared_display` budget skip ends the capture without native
+    // fallback, so it counts as `timed_out` when no native backend ran; once
+    // native backends ran, their own outcomes decide.
+    let is_native = |attempt: &ShotAttempt| attempt.backend != shared_display::BACKEND_NAME;
+    let native_ran = attempts
+        .iter()
+        .any(|attempt| is_native(attempt) && attempt.outcome != Disabled);
+    let late = |attempt: &ShotAttempt| match attempt.outcome {
+        Timeout => true,
+        SkippedBudget => is_native(attempt) || !native_ran,
+        _ => false,
+    };
     if attempts.iter().any(late) {
         let detail = format!("the capture took over {} ms", took.as_millis());
         return no_image(detail).reason("timed_out");
@@ -322,11 +383,8 @@ fn no_image(detail: String) -> Refusal {
     Refusal::new(RefusalCode::CaptureUnavailable, detail)
 }
 
-fn has_verified_pixels(image: &CapturedImage) -> bool {
-    match image {
-        CapturedImage::Rgba(frame) => !frame.rgba.is_empty() && !pixels::is_transparent(frame),
-        CapturedImage::Png(bytes) => !bytes.is_empty(),
-    }
+fn has_verified_pixels(image: &RgbaFrame) -> bool {
+    !image.is_empty() && !pixels::is_transparent(image)
 }
 
 /// Capture `seen` and return the post-capture [`WindowDescription`] confirmed
@@ -381,24 +439,25 @@ fn capture_window(
         }
     }
     let mut shared_display_skip = None;
-    if let Some((root, path)) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
+    if let Some(handoff) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
         let attempt_started = Instant::now();
         let _stage = recorder.begin(shared_display::BACKEND_NAME);
         let elapsed_ms =
             || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match shared_display::try_crop_window(seen, off_space, &root, &path, deadline) {
-            Ok((pixels, now)) => {
+        match shared_display::try_crop_window(
+            seen,
+            off_space,
+            &handoff.root,
+            &handoff.path,
+            handoff.info.as_ref(),
+            deadline,
+        ) {
+            Ok((pixels, now, timings)) => {
                 // `try_crop_window` already resolved and cached `seen`'s parent
                 // via `parent::query_window_parent_cached_within` and confirmed
                 // `now` matches `seen` (`window_id`, `pid`, `layer`, bounds),
                 // so skip calling `parent::prewarm_if_eligible` a second time.
-                let attempt = ShotAttempt {
-                    backend: shared_display::BACKEND_NAME,
-                    ms: elapsed_ms(),
-                    outcome: AttemptOutcome::Ok,
-                    retake: false,
-                    detail: None,
-                };
+                let attempt = shared_display::ok_attempt(elapsed_ms(), &timings);
                 recorder.record(attempt.clone());
                 let b = now.bounds.clone();
                 return (
@@ -414,35 +473,34 @@ fn capture_window(
                     Some(now),
                 );
             }
-            Err(reason) => {
-                let skip = shared_display::skip_attempt(reason, elapsed_ms());
+            Err((reason, timings)) => {
+                let skip =
+                    shared_display::skip_attempt_with_timings(reason, elapsed_ms(), Some(&timings));
                 recorder.record(skip.clone());
                 shared_display_skip = Some(skip);
             }
         }
     }
     let id = seen.window_id;
-    let unplaced = |image: CapturedImage| {
+    let unplaced = |image: RgbaFrame| {
         let native = image.dimensions().map_err(Miss::error)?;
         Ok((RawCapture { image, native }, None))
     };
-    let ask = |backend, deadline| match backend {
-        ShotBackend::Screencapture => tool::capture(Some(id), deadline).and_then(unplaced),
+    let ask = |backend, share_deadline| match backend {
+        ShotBackend::Screencapture => {
+            tool::capture(tool::Target::Window(id), share_deadline).and_then(unplaced)
+        }
         ShotBackend::Skylight => {
             let expected = off_space.then_some((seen.bounds.width, seen.bounds.height));
-            bounded(&SKYLIGHT, "SkyLight", deadline, move |_| {
+            bounded(&SKYLIGHT, "SkyLight", share_deadline, move |_| {
                 backing_store(id, expected)
             })
             .and_then(unplaced)
         }
         ShotBackend::Screencapturekit => {
             let asked = Instant::now();
-            let reserve = if off_space {
-                Duration::ZERO
-            } else {
-                SKYLIGHT_NEEDS
-            };
-            let captured = coalesce::capture_window(seen, cap, deadline, reserve)?;
+            let reserve = sck_busy_wait_reserve(share_deadline, deadline, off_space);
+            let captured = coalesce::capture_window(seen, cap, share_deadline, reserve)?;
             WARMUP.mark_ready(asked.elapsed().as_millis() as u64);
             Ok((
                 RawCapture {
@@ -578,7 +636,7 @@ fn finalize_capture(
 impl From<sck::Shot> for RawCapture {
     fn from(shot: sck::Shot) -> Self {
         Self {
-            image: CapturedImage::Rgba(shot.frame),
+            image: shot.frame,
             native: shot.native,
         }
     }
@@ -587,7 +645,7 @@ impl From<sck::Shot> for RawCapture {
 /// What WindowServer keeps of a window. The backing store of one that hangs
 /// over a display edge can be cut off there: with a size to `expect`, other
 /// backends are still to come, and a wrong image is refused.
-fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<CapturedImage> {
+fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<RgbaFrame> {
     let image = crate::input::skylight::hw_capture_window(window)
         .ok_or_else(|| anyhow::anyhow!("SLSHWCaptureWindowList returned no image"))?;
     if let Some(size) = expect {
@@ -596,17 +654,17 @@ fn backing_store(window: u32, expect: Option<(f64, f64)>) -> anyhow::Result<Capt
             anyhow::anyhow!("SLSHWCaptureWindowList returned a cut-off image: {wrong}")
         })?;
     }
-    pixels::of_window_server(&image).map(CapturedImage::Rgba)
+    pixels::of_window_server(&image)
 }
 
 /// Capture a window as it is now, at its own size.
-pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> {
+pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<RgbaFrame> {
     let seen = windows::describe_window(window_id)
         .ok_or_else(|| anyhow::anyhow!("WindowServer lists no window {window_id}"))?;
     native_image(&seen).map_err(Into::into)
 }
 
-pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, Refusal> {
+pub(crate) fn native_image(seen: &WindowDescription) -> Result<RgbaFrame, Refusal> {
     match native_image_within(seen, None) {
         Bounded::Ready(result) => result,
         Bounded::TimedOut => unreachable!("unbounded capture cannot time out"),
@@ -616,7 +674,7 @@ pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, Re
 pub(crate) fn native_image_within(
     seen: &WindowDescription,
     deadline: Option<Instant>,
-) -> Bounded<Result<CapturedImage, Refusal>> {
+) -> Bounded<Result<RgbaFrame, Refusal>> {
     let now = Instant::now();
     if deadline.is_some_and(|d| now >= d) {
         return Bounded::TimedOut;
@@ -720,32 +778,42 @@ fn shown_size(
     Some((pixels, backing_scale(size, pixels).ok()?))
 }
 
-fn display_native(leave_out: Option<u32>, cap: u32) -> anyhow::Result<RawCapture> {
+fn display_native(
+    id: CGDirectDisplayID,
+    leave_out: Vec<u32>,
+    cap: u32,
+    policy: Option<&cua_driver_core::CaptureFilter>,
+) -> anyhow::Result<RawCapture> {
+    let policy = policy.cloned();
     let deadline = Instant::now() + DISPLAY_TIMEOUT;
     bounded(
         &SCREENCAPTUREKIT,
         "ScreenCaptureKit",
         deadline,
-        move |gave_up| sck::display(leave_out, cap, gave_up),
+        move |gave_up| sck::display(id, &leave_out, cap, policy.as_ref(), gave_up),
     )
     .map(RawCapture::from)
     .map_err(|miss| anyhow::anyhow!(miss.detail))
 }
 
-/// The main display with every window on it. `screencapture` cannot scale.
-fn display_whole(cap: u32) -> anyhow::Result<RawCapture> {
-    if tool::disabled() {
-        return display_native(None, cap);
-    }
-    let image = tool::capture(None, Instant::now() + DISPLAY_TIMEOUT)
+/// The tool cannot scale or exclude windows. Use it only after a native miss.
+fn display_tool(id: CGDirectDisplayID) -> anyhow::Result<RawCapture> {
+    let image = tool::capture(tool::Target::Display(id), Instant::now() + DISPLAY_TIMEOUT)
         .map_err(|miss| anyhow::anyhow!(miss.detail))?;
-    let native = image.dimensions()?;
-    Ok(RawCapture { image, native })
+    RawCapture::whole(image)
 }
 
-pub(crate) fn screenshot_display_image() -> anyhow::Result<CapturedImage> {
+pub(crate) fn screenshot_display_image() -> anyhow::Result<RgbaFrame> {
     refuse_without_direct_capture_consent()?;
-    Ok(display_whole(0)?.image)
+    let id = displays::main_id();
+    match display_native(id, Vec::new(), 0, None) {
+        Err(error) if !tool::disabled() => {
+            tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
+            display_tool(id)
+        }
+        result => result,
+    }
+    .map(|capture| capture.image)
 }
 
 /// Name reported in `agent_overlay_capture.method` for the macOS mechanism.
@@ -756,42 +824,48 @@ const OVERLAY_EXCLUSION_METHOD: &str = "screencapturekit_excluding_windows";
 struct OverlayExcluder;
 
 impl OverlayCaptureExcluder for OverlayExcluder {
-    type Hidden = u32;
+    type Hidden = Vec<u32>;
 
-    fn exclude(&self) -> ExclusionStart<u32> {
-        match crate::cursor::overlay::overlay_window_id() {
-            Some(window_id) if cursor_overlay::OVERLAY.may_show_pixels() => {
-                ExclusionStart::Excluded {
-                    method: OVERLAY_EXCLUSION_METHOD,
-                    hidden: window_id,
-                }
-            }
-            // No overlay window, or nothing painted in it.
-            _ => ExclusionStart::NotPresent { hold: None },
+    fn exclude(&self) -> ExclusionStart<Self::Hidden> {
+        let windows = crate::cursor::overlay::overlay_window_ids();
+        if windows.is_empty() || !cursor_overlay::OVERLAY.may_show_pixels() {
+            return ExclusionStart::NotPresent { hold: None };
+        }
+        ExclusionStart::Excluded {
+            method: OVERLAY_EXCLUSION_METHOD,
+            hidden: windows,
         }
     }
 
-    fn restore(&self, _window_id: u32) {}
+    fn restore(&self, _windows: Self::Hidden) {}
 }
 
-/// Capture the main display for the agent, with the driver's cursor overlay
+/// Capture the selected display for the agent, with the driver's cursor overlay
 /// left out. `screencapture` cannot leave a window out and costs a process
 /// and a file, so it is only the fallback, and says so.
 pub(crate) fn display_without_overlay(
+    id: CGDirectDisplayID,
     cap: u32,
+    policy: Option<&cua_driver_core::CaptureFilter>,
 ) -> anyhow::Result<(RawCapture, AgentOverlayCapture)> {
     refuse_without_direct_capture_consent()?;
-    crate::display_awake::wake_for_capture()?;
-    capture_excluding_overlays(&OverlayExcluder, |overlay| {
-        let overlay = overlay.copied();
-        let error = match display_native(overlay, cap) {
+    crate::display_awake::wake_for_capture(id)?;
+    let generation = crate::os::screen::display_changes();
+    let captured = capture_excluding_overlays(&OverlayExcluder, |overlay| {
+        let error = match display_native(id, overlay.cloned().unwrap_or_default(), cap, policy) {
             Ok(image) => return Ok((image, ResidualCheck::Clean)),
             // The fallback is this same capture.
             Err(error) if overlay.is_none() && tool::disabled() => return Err(error),
             Err(error) => error,
         };
         tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-        let image = display_whole(cap)?;
+        let image = if tool::disabled() {
+            display_native(id, Vec::new(), cap, policy)?
+        } else if let Some(policy) = policy {
+            visibility::masked(id, policy, || display_tool(id))?
+        } else {
+            display_tool(id)?
+        };
         let residual = match overlay {
             None => ResidualCheck::Clean,
             Some(_) => ResidualCheck::Residual {
@@ -802,7 +876,12 @@ pub(crate) fn display_without_overlay(
             },
         };
         Ok((image, residual))
-    })
+    })?;
+    anyhow::ensure!(
+        generation == crate::os::screen::display_changes(),
+        "display configuration changed during capture. Call get_desktop_state again"
+    );
+    Ok(captured)
 }
 
 /// Skip an implicit capture that would make macOS show its one-time
@@ -818,7 +897,7 @@ fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
 /// the consent appears during the explicit grant flow, while the user expects
 /// system prompts, and not later over their window.
 pub fn capture_probe_frame() -> bool {
-    crate::display_awake::wake_for_capture().is_ok() && sck::probe()
+    crate::display_awake::wake_for_capture(displays::main_id()).is_ok() && sck::probe()
 }
 
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(10);

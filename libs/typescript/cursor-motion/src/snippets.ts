@@ -3,7 +3,15 @@ import { DEFAULT_PARAMS, motionParams, type MotionParams } from './params';
 import type { MotionSpec } from './spec';
 import { EFFECT_NAMES } from './style';
 
-const round = (v: number) => Math.round(v * 1000) / 1000;
+/** Six significant digits: hides float noise and keeps small values. */
+const round = (v: number) => Number(v.toPrecision(6));
+
+/** `v` as TypeScript. JSON has no infinity and would print `null` for it. */
+const literal = (v: unknown): string =>
+  JSON.stringify(v, (_, x) => (x === Infinity || x === -Infinity ? `\0${x}` : x), 2).replace(
+    /"\\u0000(-?Infinity)"/g,
+    '$1'
+  );
 
 /** Knobs that differ from the defaults, rounded for display. */
 function changedKnobs(p: MotionParams): Partial<MotionParams> {
@@ -25,7 +33,7 @@ export function paramsSnippet(params: Partial<MotionParams>): string {
   return [
     "import { planMove } from './vendor/cua-cursor-motion.js';",
     '',
-    `const params = ${JSON.stringify(changedKnobs(motionParams(params)), null, 2)};`,
+    `const params = ${literal(changedKnobs(motionParams(params)))};`,
     'const trajectory = planMove(params, { from, to, target });',
   ].join('\n');
 }
@@ -41,7 +49,7 @@ export function specSnippet(spec: MotionSpec): string {
   return [
     "import { planSpec, type MotionSpec } from './vendor/cua-cursor-motion.js';",
     '',
-    `const spec: MotionSpec = ${JSON.stringify(r(spec), null, 2)};`,
+    `const spec: MotionSpec = ${literal(r(spec))};`,
     'const trajectory = planSpec(spec, { from, to, target });',
   ].join('\n');
 }

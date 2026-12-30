@@ -108,6 +108,18 @@ public struct RunSnapshot: Sendable, Hashable, Identifiable {
             || summary != other.summary || outputTail != other.outputTail
     }
 
+    /// This snapshot with the output and exit code of `known` when it came
+    /// from a call that carries neither (`outputTail` is nil).
+    func keepingOutput(of known: RunSnapshot) -> RunSnapshot {
+        guard outputTail == nil, let tail = known.outputTail else { return self }
+        return RunSnapshot(
+            id: id, space: space, agent: agent, state: state, reason: reason,
+            acceptsMessage: acceptsMessage, exitCode: exitCode ?? known.exitCode,
+            summary: summary, outputTail: tail, outputTruncated: known.outputTruncated,
+            createdAt: createdAt, reasonIsCarriedForward: reasonIsCarriedForward,
+            rawPrompt: rawPrompt)
+    }
+
     static func decode(_ d: [String: JSONValue], id: RunID, space: SpaceID,
                        requestedTail: Int?, carryingReasonFrom previous: RunSnapshot?) -> RunSnapshot {
         let tail = d["output_tail"]?.stringValue
@@ -254,6 +266,9 @@ public actor Outbox {
         cancelled.remove(message.id)
     }
 
+    /// Whether `message` is the oldest one waiting for its run.
+    func isNext(_ message: QueuedMessage) -> Bool { pending[message.run]?.first?.id == message.id }
+
     func isCancelled(_ id: UUID) -> Bool { cancelled.contains(id) }
 
     /// Withdraw a queued message before it is delivered.
@@ -333,7 +348,9 @@ public struct RunEventPage: Sendable, Hashable {
 
     init(_ d: [String: JSONValue]) {
         events = (d["events"]?.arrayValue ?? []).compactMap(\.objectValue)
-        cursor = UInt64(max(0, d["cursor"]?.doubleValue ?? 0))
+        // Not a cursor (negative, past UInt64): from the start again. A plain
+        // conversion traps on it, and the number came from another machine.
+        cursor = d["cursor"]?.doubleValue.flatMap { UInt64(exactly: $0.rounded(.towardZero)) } ?? 0
         caughtUp = d["caught_up"]?.boolValue ?? false
         status = d["status"]?.stringValue ?? ""
     }

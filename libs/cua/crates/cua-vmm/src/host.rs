@@ -609,13 +609,11 @@ pub fn now_secs() -> u64 {
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) via the `kill` utility keeps us free of libc bindings.
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        // 0 and what is negative as a `pid_t` name process groups. The call
+        // itself, not the `kill` program: a host without one, or with no
+        // descriptor left to run it, would report every process as gone.
+        // SAFETY: signal 0 only asks; nothing is delivered.
+        libc::pid_t::try_from(pid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, 0) } == 0)
     }
     #[cfg(windows)]
     {
@@ -972,6 +970,31 @@ mod tests {
         // Reaped (and, on Windows, its last handle closed): gone.
         drop(child);
         assert!(!pid_alive(pid));
+    }
+
+    /// A host without a `kill` program (a minimal container) must not report
+    /// live processes as gone: their files would be cleaned up under them.
+    #[cfg(unix)]
+    #[test]
+    fn pid_alive_needs_no_program() {
+        const CHILD: &str = "CUA_TEST_PID_ALIVE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(pid_alive(std::process::id()));
+            // Process groups, not processes.
+            assert!(!pid_alive(0));
+            assert!(!pid_alive(u32::MAX));
+            return;
+        }
+        // `PATH` is the whole process's, so the check runs in one of its own.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::tests::pid_alive_needs_no_program"])
+            .env(CHILD, "1")
+            .env("PATH", "/nonexistent")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
     }
 
     #[test]

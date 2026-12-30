@@ -15,8 +15,8 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { link, open, readdir, readFile, rename, rm, stat } from "node:fs/promises"
-import { join } from "node:path"
-import { isMissing, PRIVATE_FILE, privateDir, privateFileIfPresent } from "./private-files.js"
+import { dirname, join, resolve } from "node:path"
+import { isMissing, PRIVATE_FILE, privateDir, privateFileIfPresent, syncDirectory } from "./private-files.js"
 import { fileState, fencingEpoch, type SpacesdLike, probe, quote, sh, StagedUploads } from "./spacesd.js"
 
 export interface SpaceProvider {
@@ -166,7 +166,12 @@ export class DirectoryCheckpointStore implements CheckpointStore {
   #open(): Promise<void> {
     if (this.#opened === undefined) {
       const opening = (async () => {
-        privateDir(this.#dir)
+        const made = privateDir(this.#dir)
+        // A new directory is itself a name in its parent, up to the first one that was there.
+        if (made !== undefined) {
+          const top = dirname(resolve(made))
+          for (let dir = resolve(this.#dir); dir !== top && dir !== dirname(dir); ) await syncDirectory((dir = dirname(dir)))
+        }
         for (const name of await readdir(this.#dir)) if (/\.(tar|tmp)$/.test(name)) privateFileIfPresent(join(this.#dir, name))
       })()
       this.#opened = opening
@@ -215,6 +220,8 @@ export class DirectoryCheckpointStore implements CheckpointStore {
           throw new CheckpointConflictError(id, `checkpoint ${id} is already stored with different content`)
         }
       }
+      // The archive's name too, also when an earlier put wrote it and died before this.
+      await syncDirectory(this.#dir)
     } finally {
       await rm(staging, { force: true })
     }
@@ -318,6 +325,8 @@ if [ -f ${quote(path)} ]; then exit 0; fi
 umask 077
 # Staged under a name of its own ($$): a stale driver and its successor can checkpoint at once.
 tmp=${quote(path)}.$$.tmp
+# A failed attempt is retried under another name, so it must not leave a partial archive.
+trap 'rm -f -- "$tmp"' EXIT
 tar -C ${quote(this.#root)} -cf "$tmp" .
 sync "$tmp" 2>/dev/null || sync
 mv -f "$tmp" ${quote(path)}`,

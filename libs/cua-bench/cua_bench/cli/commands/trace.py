@@ -190,48 +190,51 @@ def _variant_trace_dir(task_dir: Path, variant: int) -> Optional[Path]:
     return found[0] if len(found) == 1 else None
 
 
-def _resolve_trace_path(identifier: str) -> Optional[Path]:
-    """Resolve a run_id or session_id to a trace path.
+def _parse_task_dir(name: str) -> Optional[Tuple[str, int, int]]:
+    """``(task, variant, attempt)`` of a ``<task>_v<variant>[_a<attempt>]`` directory."""
+    match = re.fullmatch(r"(.+)_v(\d+)(?:_a(\d+))?", name)
+    return (match[1], int(match[2]), int(match[3] or 0)) if match else None
 
-    Args:
-        identifier: Either a run_id (8 chars) or session_id (task-<run_id>-<task>-v<variant>)
 
-    Returns:
-        Path to the trace directory, or None if not found
-    """
-    runs_dir = _get_runs_dir()
-
-    # Check if it's a session_id (contains "task-")
-    if identifier.startswith("task-"):
-        # Parse session_id: task-<run_id>-<task_name>-v<variant>
-        parts = identifier.split(
-            "-", 2
-        )  # Split into ["task", "<run_id>", "<task_name>-v<variant>"]
-        if len(parts) < 3:
-            return None
-
-        run_id = parts[1]
-        task_variant = parts[2]  # e.g., "click-button-v0" or could have dashes in task name
-
-        # Find the variant number (last -v<N>)
-        import re
-
-        match = re.match(r"(.+)-v(\d+)$", task_variant)
-        if not match:
-            return None
-
-        task_name = match.group(1)
-        variant = match.group(2)
-
-        # Build path: <runs_dir>/<run_id>/<task_name>_v<variant>/task_<variant>_trace
-        task_dir = runs_dir / run_id / f"{task_name}_v{variant}"
-        return _variant_trace_dir(task_dir, int(variant))
-    else:
-        # Assume it's a run_id - just check if the directory exists
-        run_dir = runs_dir / identifier
-        if run_dir.exists():
-            return run_dir
+def _session_id(run_id: str, task_dir_name: str) -> Optional[str]:
+    """The session id ``cb run`` gave the variant of an output directory."""
+    parsed = _parse_task_dir(task_dir_name)
+    if parsed is None:
         return None
+    task, variant, attempt = parsed
+    return f"task-{run_id}-{task}-v{variant}" + (f"-a{attempt}" if attempt else "")
+
+
+def _resolve_trace_path(identifier: str) -> Optional[Path]:
+    """The trace directory of a session id, or the run directory of a run id.
+
+    Recorded sessions know their output directory, wherever ``--output-dir``
+    put it. Runs that are no longer recorded are looked up in the runs directory.
+    """
+    from cua_bench.sessions import get_session, list_sessions
+
+    session = get_session(identifier)
+    if session and session.get("output_dir"):
+        trace = _variant_trace_dir(Path(session["output_dir"]), int(session.get("task_index") or 0))
+        if trace is not None:
+            return trace
+    for session in list_sessions():
+        if session.get("run_id") == identifier and session.get("output_dir"):
+            run_dir = Path(session["output_dir"]).parent
+            if run_dir.is_dir():
+                return run_dir
+
+    runs_dir = _get_runs_dir()
+    if identifier.startswith("task-"):
+        # Run ids and task names may both hold dashes: compare whole ids.
+        for run_dir in sorted(runs_dir.glob("*/")):
+            if not identifier.startswith(f"task-{run_dir.name}-"):
+                continue
+            for task_dir in sorted(run_dir.iterdir()):
+                if _session_id(run_dir.name, task_dir.name) == identifier:
+                    return _variant_trace_dir(task_dir, _parse_task_dir(task_dir.name)[1])
+    run_dir = runs_dir / identifier
+    return run_dir if run_dir.is_dir() else None
 
 
 def _collect_run_traces(run_dir: Path) -> List[Tuple[str, Path]]:
@@ -247,14 +250,14 @@ def _collect_run_traces(run_dir: Path) -> List[Tuple[str, Path]]:
     if not run_dir.exists():
         return traces
 
-    # Each task variant directory is named <task_name>_v<variant>
+    # One directory per variant and attempt: <task_name>_v<variant>[_a<attempt>]
     for task_dir in sorted(run_dir.iterdir()):
         if not task_dir.is_dir():
             continue
 
         # The episode writes task_<variant>_trace (older runs: task_0_trace)
-        match = re.search(r"_v(\d+)$", task_dir.name)
-        trace_dir = _variant_trace_dir(task_dir, int(match.group(1)) if match else 0)
+        parsed = _parse_task_dir(task_dir.name)
+        trace_dir = _variant_trace_dir(task_dir, parsed[1] if parsed else 0)
         if trace_dir is not None:
             try:
                 # Verify it's a valid trace dataset
@@ -431,12 +434,9 @@ def cmd_view(args) -> int:
                 f"{YELLOW}Run contains {len(traces)} traces. Specify a session_id to view a specific trace:{RESET}"
             )
             for name, _ in traces[:5]:
-                session_id = f"task-{identifier}-{name.replace('_v', '-v')}"
-                print(f"  cb trace view {session_id}")
+                print(f"  cb trace view {_session_id(identifier, name) or name}")
             if len(traces) > 5:
                 print(f"  {GREY}... and {len(traces) - 5} more{RESET}")
-            print(f"\n{GREY}Or use grid to view all:{RESET}")
-            print(f"  cb trace grid {identifier}")
             return 1
 
     path = trace_path

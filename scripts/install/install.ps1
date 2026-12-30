@@ -189,13 +189,37 @@ function ConvertTo-TelSwitch([string]$Value) {
     return $null
 }
 
+# A TOML value as a switch: 'off' unless it clearly says on.
+function ConvertFrom-TelConfigValue([string]$Value) {
+    if ($Value -match '^"([^"]*)"' -or $Value -match "^'([^']*)'") {
+        if ((ConvertTo-TelSwitch $Matches[1]) -eq 'on') { return 'on' }
+        return 'off'
+    }
+    $bare = ($Value -replace '[#,}].*$', '').Trim()
+    if ($bare -ceq 'true' -or ($bare -match '^[+-]?[0-9][0-9_]*$' -and $bare -match '[1-9]')) { return 'on' }
+    return 'off'
+}
+
+# The telemetry switch in config.toml ('on', 'off' or $null): enabled under
+# [telemetry], telemetry.enabled, telemetry = { enabled = ... } or
+# telemetry = "off". As in config.rs, doubt means off: a file that cannot be
+# read, or a value that is neither on nor off.
 function Get-TelConfigSwitch([string]$CuaHome) {
     $f = Join-Path $CuaHome 'config.toml'
     if (-not (Test-Path -LiteralPath $f)) { return $null }
+    try { $lines = @(Get-Content -LiteralPath $f -ErrorAction Stop) } catch { return 'off' }
     $section = ''
-    foreach ($line in (Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) {
-        if ($line -match '^\s*\[\s*([^\]]+?)\s*\]') { $section = $Matches[1]; continue }
-        if ($section -eq 'telemetry' -and $line -match '^\s*enabled\s*=\s*"?([^"#\s]*)"?') { return (ConvertTo-TelSwitch $Matches[1]) }
+    foreach ($line in $lines) {
+        if ($line -match '^\s*\[+([^\]]*)\]+\s*(#.*)?$') { $section = $Matches[1] -replace '[\s"'']', ''; continue }
+        if ($line -match '^\s*#' -or $line -notmatch '^([^=]*)=\s*(.*)$') { continue }
+        $value = $Matches[2]
+        $key = $Matches[1] -replace '[\s"'']', ''
+        if ($section) { $key = "$section.$key" }
+        if ($key -ceq 'telemetry' -and $value.StartsWith('{')) {
+            if ($value -cnotmatch '[{,]\s*["'']?enabled["'']?\s*=\s*(.*)$') { return $null }
+            return (ConvertFrom-TelConfigValue $Matches[1])
+        }
+        if ($key -ceq 'telemetry' -or $key -ceq 'telemetry.enabled') { return (ConvertFrom-TelConfigValue $value) }
     }
     return $null
 }
@@ -803,6 +827,69 @@ function Test-CuaVersionNewer([string]$A, [string]$B) {
     return $xs.Count -gt $ys.Count
 }
 
+# What a cua command prints, stderr included, one string per line; nothing when
+# it cannot run. Windows PowerShell 5.1 turns redirected stderr into an error
+# under 'Stop', so one warning from cua would end the install.
+function Get-CuaOutput([string]$Cua, [string[]]$CuaArgs) {
+    $ErrorActionPreference = 'Continue'
+    try { return @($null | & $Cua @CuaArgs 2>&1 | ForEach-Object { "$_" }) } catch { return @() }
+}
+
+# The version a cua says it is, or ''.
+function Get-CuaVersion([string]$Cua) {
+    foreach ($line in @(Get-CuaOutput $Cua @('--version'))) { if ($line -match '^cua\s+(\S+)') { return $Matches[1] } }
+    return ''
+}
+
+# The version of the daemon this cua finds running, or ''. `cua daemon status`
+# prints "cua daemon X.Y.Z (pid N) ..." only when one is up.
+function Get-RunningDaemonVersion([string]$Cua) {
+    foreach ($line in @(Get-CuaOutput $Cua @('daemon', 'status'))) { if ($line -match '^cua daemon (\S+) \(pid ') { return $Matches[1] } }
+    return ''
+}
+
+# After cua.exe was replaced: stops a daemon of the older version with the new
+# cua and starts the new one, as install.sh does. Local Spaces run on.
+function Restart-OldDaemon([string]$Cua, [string]$OldVersion) {
+    $new = Get-CuaVersion $Cua
+    if (-not $OldVersion -or -not $new -or $new -eq $OldVersion) { return }
+    $null = Get-CuaOutput $Cua @('daemon', 'stop')
+    if ($LASTEXITCODE -ne 0) { Write-Warning "the cua daemon $OldVersion is still running; run 'cua daemon stop' to finish updating to $new"; return }
+    # Not Get-CuaOutput: a daemon that keeps its output open would hold the install.
+    $started = $false
+    try {
+        $start = Start-Process -FilePath $Cua -ArgumentList 'daemon', 'start' -NoNewWindow -PassThru
+        $null = $start.Handle
+        $started = $start.WaitForExit(30000) -and $start.ExitCode -eq 0
+    } catch { Write-Info "cua daemon start: $_" }
+    if ($started) { Write-Step "Restarted the cua daemon ($OldVersion -> $new); your Spaces keep running" }
+    else { Write-Warning "stopped the old cua daemon ($OldVersion); it starts again with the next cua command" }
+}
+
+# Puts Source at Target whole or not at all. Windows refuses to write to a
+# program that is running but lets it be renamed, so the old file moves aside
+# first; if it cannot be deleted yet, the next install or uninstall does it.
+function Install-CuaFile([string]$Source, [string]$Target) {
+    if (Test-Path -LiteralPath $Target -PathType Container) { Stop-Install "$Target is a directory; cannot install over it" }
+    $id = [Guid]::NewGuid().ToString('N')
+    $new = "$Target.new-$id"
+    $old = "$Target.old-$id"
+    try {
+        Copy-Item -LiteralPath $Source -Destination $new -Force
+        if (Test-Path -LiteralPath $Target) { Move-Item -LiteralPath $Target -Destination $old -Force }
+        try { Move-Item -LiteralPath $new -Destination $Target -Force }
+        catch {
+            if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old -Destination $Target -Force }
+            throw
+        }
+    } finally {
+        if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
+    }
+    $name = [regex]::Escape((Split-Path -Leaf $Target))
+    Get-ChildItem -LiteralPath (Split-Path -Parent $Target) -File | Where-Object { $_.Name -match "^$name\.old-[0-9a-f]{32}$" } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
+
 function Install-Cli($Manifest, [string]$ManifestUrl, [string]$Platform, [string]$Tmp) {
     $bin = Get-CliBinDir
     $target = Join-Path $bin 'cua.exe'
@@ -811,8 +898,7 @@ function Install-Cli($Manifest, [string]$ManifestUrl, [string]$Platform, [string
     # Never a downgrade: a newer cua already there stays, unless a version
     # was asked for (-Version rolls back on purpose).
     if (-not $Version -and (Test-Path -LiteralPath $target)) {
-        $have = $null
-        try { $have = ((& $target --version 2>$null | Select-Object -First 1) -replace '^cua\s+(\S+).*$', '$1') } catch { }
+        $have = Get-CuaVersion $target
         $entry = Find-Artifact $Manifest 'cli' $Platform 'zip'
         if ($have -and $entry -and (Test-CuaVersionNewer $have ([string]$entry.version))) {
             Write-Step "Kept $target (cua $have is newer than the release's $($entry.version); use -Version $($entry.version) to go back)"
@@ -835,15 +921,14 @@ function Install-Cli($Manifest, [string]$ManifestUrl, [string]$Platform, [string
             $script:CliSigned = $true
         }
         New-Item -ItemType Directory -Force -Path $bin | Out-Null
-        Copy-Item -LiteralPath $exe.FullName -Destination $target -Force
+        $oldDaemon = if (Test-Path -LiteralPath $target -PathType Leaf) { Get-RunningDaemonVersion $target } else { '' }
+        Install-CuaFile $exe.FullName $target
         # QEMU VMs' network gateway, and the static cua-spacesd injected into
         # OCI images that carry none, are found next to the CLI.
-        Get-ChildItem -LiteralPath $out -Recurse -Filter 'cua-netgw.exe' | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $bin $_.Name) -Force
+        foreach ($filter in 'cua-netgw.exe', 'cua-spacesd-linux-*') {
+            Get-ChildItem -LiteralPath $out -Recurse -Filter $filter | ForEach-Object { Install-CuaFile $_.FullName (Join-Path $bin $_.Name) }
         }
-        Get-ChildItem -LiteralPath $out -Recurse -Filter 'cua-spacesd-linux-*' | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $bin $_.Name) -Force
-        }
+        Restart-OldDaemon $target $oldDaemon
         Write-Info "installed $target"
         $script:DidCli = $target
     }
@@ -966,10 +1051,10 @@ function Invoke-HostPair([string]$Cua) {
     if ($DryRun) { Write-Host "[dry-run] $Cua $($pairArgs -join ' ')"; return }
     # A CLI released before pairing exists would fail with a bare
     # "unexpected argument '--pair'"; say what to do instead.
-    $setupHelp = (& $Cua host setup --help 2>&1 | Out-String)
+    $setupHelp = (Get-CuaOutput $Cua @('host', 'setup', '--help')) -join "`n"
     if ($setupHelp -notmatch '--pair') {
-        $have = (& $Cua --version 2>&1 | Out-String).Trim()
-        Stop-Install "the installed cua CLI ($have) cannot add a machine with a code (no 'cua host setup --pair'); install a newer release (-Version) or sign in instead: cua auth login; cua host setup"
+        $have = Get-CuaVersion $Cua
+        Stop-Install "the installed cua CLI ($(if ($have) { "cua $have" } else { 'unknown' })) cannot add a machine with a code (no 'cua host setup --pair'); install a newer release (-Version) or sign in instead: cua auth login; cua host setup"
     }
     # It provides Spaces and keeps its screen private, as a computer added
     # by signing in does; sharing its desktop is a choice on its page.
@@ -990,7 +1075,7 @@ function Invoke-HostSetup([string]$Cua, $Sel) {
         # and a new one provides Spaces with its screen kept private (sharing
         # its desktop is a choice on its page in Cua Spaces).
         if (-not $DryRun) {
-            $status = (& $Cua host status --json 2>$null | Out-String)
+            $status = (Get-CuaOutput $Cua @('host', 'status', '--json')) -join "`n"
             if ($status -match '"configured"\s*:\s*true') { $script:DidHost = $true; return }
         }
         if (-not $NoProvideSpaces) { $setupArgs += @('--no-desktop', '--provide-spaces') }
@@ -1014,7 +1099,7 @@ function Find-ExistingCua {
     if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\cua\bin\cua.exe') }
     foreach ($candidate in $candidates) {
         if (-not (Test-Path -LiteralPath $candidate)) { continue }
-        $help = (& $candidate host setup --help 2>&1 | Out-String)
+        $help = (Get-CuaOutput $candidate @('host', 'setup', '--help')) -join "`n"
         if ($help -match '--pair') { return $candidate }
     }
     return $null
@@ -1074,6 +1159,8 @@ function Invoke-CuaInstall {
     Set-StrictMode -Version 3
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
+    # A relative folder would end up in the user PATH as it is.
+    if ($Prefix) { $Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix) }
     Test-PairArgs
     $sel = Get-CuaSelection
     Initialize-CuaTelemetry

@@ -163,3 +163,36 @@ async def test_request_service_passes_headers():
         ("accept", "application/json, text/event-stream"),
         ("content-type", "application/json"),
     }
+
+
+class _TwoCookies:
+    """A service that sets two cookies."""
+
+    def __init__(self):
+        self.paths = []
+
+    async def request(self, method, path, body, timeout_ms, headers=None):
+        self.paths.append(path)
+        cookies = [SimpleNamespace(name="set-cookie", value=v) for v in ("a=1", "b=2")]
+        return SimpleNamespace(status=200, headers=cookies, body=b"")
+
+
+async def test_a_response_keeps_every_header_of_the_same_name():
+    handle = SimpleNamespace(service=lambda name: _TwoCookies())
+    t = EnvTransport(env_factory=lambda: None, native_sandbox=handle)
+    r = await t.request_service("web", method="GET", path="/")
+    assert r.headers.get_list("set-cookie") == ["a=1", "b=2"]
+
+
+async def test_a_service_path_without_a_slash_is_the_same_request():
+    from cua_sandbox.interfaces.services import ServiceHandle
+
+    service = _TwoCookies()
+
+    async def native_handle():
+        return SimpleNamespace(service=lambda name: service)
+
+    handle = ServiceHandle(SimpleNamespace(_native_handle=native_handle), "web")
+    r = await handle.request("GET", "health")
+    assert service.paths == ["/health"]
+    assert (r.request.url.host, r.request.url.path) == ("web.service", "/health")

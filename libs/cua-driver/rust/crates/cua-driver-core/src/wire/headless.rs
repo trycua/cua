@@ -5,7 +5,7 @@
 use crate::{
     action_record::ActionTransport,
     capture_runtime::CaptureService,
-    image_utils::CapturedImage,
+    image_utils::RgbaFrame,
     observations::Observations,
     os::*,
     recording::{self, EvidenceSource, StateCaptureBudget},
@@ -21,7 +21,7 @@ pub(super) struct Headless {
 }
 
 impl EvidenceSource for Headless {
-    fn screenshot(&self, _: Option<u64>, _: Option<i64>) -> Result<CapturedImage, &'static str> {
+    fn screenshot(&self, _: Option<u64>, _: Option<i64>) -> Result<RgbaFrame, &'static str> {
         Err(recording::TARGET_UNAVAILABLE)
     }
     fn app_state(&self, _: Option<u64>, _: Option<i64>, _: StateCaptureBudget) -> Option<Vec<u8>> {
@@ -83,13 +83,13 @@ impl Os for Headless {
     fn acquire_foreground(&self, f: Self::Front) -> Result<Self::ForegroundGuard, Refusal> {
         match f {}
     }
-    fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+    fn window_action_size(&self, _: WindowTarget) -> Result<(u32, u32), Refusal> {
         unavailable()
     }
     fn captures(&self) -> Option<&CaptureService> {
         None
     }
-    fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
+    fn capture_display(&self, _: Option<&str>, _: u32) -> Result<RawDesktop, Refusal> {
         unavailable()
     }
     fn display(&self) -> Result<Display, Refusal> {

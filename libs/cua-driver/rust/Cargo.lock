@@ -16,7 +16,7 @@ checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
 dependencies = [
  "cfg-if",
  "cipher",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "zeroize",
 ]
 
@@ -48,6 +48,15 @@ name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+
+[[package]]
+name = "android_system_properties"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "anstream"
@@ -469,6 +478,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.2",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -649,6 +671,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "iana-time-zone",
+ "num-traits",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -742,6 +775,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
 name = "cookie"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -820,6 +859,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpufeatures"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -869,8 +917,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-agent-setup"
+version = "0.36.24"
+dependencies = [
+ "base64",
+ "chrono",
+ "cua-home",
+ "hex",
+ "include_dir",
+ "jsonc-parser",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "thiserror 2.0.18",
+ "toml_edit 0.25.12+spec-1.1.0",
+]
+
+[[package]]
 name = "cua-driver"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -878,6 +944,7 @@ dependencies = [
  "base64",
  "clap",
  "core-foundation",
+ "cua-agent-setup",
  "cua-driver-contract",
  "cua-driver-core",
  "cua-driver-live",
@@ -902,10 +969,12 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "sha2",
  "tar",
  "tempfile",
  "tokio",
+ "toml_edit 0.25.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "ureq",
@@ -917,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-bindgen"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "cbindgen",
  "uniffi",
@@ -925,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-contract"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "schemars",
  "serde",
@@ -935,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-core"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -947,6 +1016,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "memmap2",
+ "png",
  "regex",
  "rustix",
  "serde",
@@ -967,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-e2e"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "base64",
  "core-foundation",
@@ -996,11 +1066,12 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-live"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "blake3",
  "cua-driver-contract",
  "cua-driver-core",
  "cua-driver-sdk",
@@ -1013,7 +1084,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tokio",
  "tracing",
@@ -1024,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-sdk"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "async-trait",
  "core-foundation",
@@ -1048,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-testkit"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "arbitrary",
  "async-trait",
@@ -1069,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "cua-driver-uia"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "cua-driver-core",
@@ -1080,6 +1150,14 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cua-home"
+version = "0.36.24"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1099,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.36.8"
+version = "0.36.24"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1111,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "cursor-overlay"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
@@ -1734,6 +1812,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "windows-core 0.61.2",
+]
+
+[[package]]
+name = "iana-time-zone-haiku"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1859,6 +1961,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "include_dir"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "923d117408f1e49d914f1a379a309cffe4f18c05cf4e3d12e613a15fc81bd0dd"
+dependencies = [
+ "include_dir_macros",
+]
+
+[[package]]
+name = "include_dir_macros"
+version = "0.7.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cab85a7ed0bd5f0e76d93846e0147172bed2e2d3f859bcc33a8d9699cad1a75"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1902,6 +2023,15 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jsonc-parser"
+version = "0.33.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ff5a48f48971be8e762a6ff955725a0802b6e46c441057992da5a673db9fd3a"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -2769,7 +2899,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform-linux"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2818,7 +2948,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2851,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.88.0"
+version = "0.89.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3475,7 +3605,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 
@@ -3486,7 +3616,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 

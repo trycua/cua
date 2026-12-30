@@ -116,6 +116,32 @@ describe.skipIf(!posix)("the supervisor", () => {
     expect(await new DaemonSupervisor(path.join(scratch, "missing"), scratch, () => false, {}).start()).toMatch(/could not run/);
   });
 
+  it("gives the whole reason, though it comes in pieces and after the exit", async () => {
+    const bin = path.join(scratch, "cua-late");
+    // The two bytes of "é" apart, from a child that outlives the command a moment.
+    writeFileSync(bin, "#!/bin/sh\n(printf 'caf\\303' >&2; sleep 0.3; printf '\\251 is busy' >&2) &\nexit 1\n");
+    chmodSync(bin, 0o755);
+    expect(await new DaemonSupervisor(bin, scratch, () => false, { PATH: process.env.PATH }).start()).toBe("café is busy");
+  });
+
+  it("leaves no command behind that ignores SIGTERM past its time", async () => {
+    const bin = path.join(scratch, "cua-stuck");
+    // Ends by itself after about 12 s, whatever the supervisor does.
+    writeFileSync(bin, `#!/bin/sh\ntrap '' TERM\necho $$ > '${bin}.pid'\ni=0\nwhile [ $i -lt 120 ]; do sleep 0.1; i=$((i+1)); done\n`);
+    chmodSync(bin, 0o755);
+    const s = new DaemonSupervisor(bin, scratch, () => false, { PATH: process.env.PATH });
+    expect(await s.start(1000)).toMatch(/did not finish/);
+    const pid = Number(readFileSync(`${bin}.pid`, "utf8"));
+    const runs = () => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    await vi.waitFor(() => expect(runs()).toBe(false), { timeout: 6000, interval: 50 });
+  }, 15_000);
+
   it("answers with the reason when the start itself throws", async () => {
     // Node throws, instead of sending `error`, for some executables (here: a path no system takes).
     const s = new DaemonSupervisor("/x/\0cua", scratch, () => false, {});
@@ -398,6 +424,46 @@ describe("the keychain check", () => {
     await k.check(true);
     expect(cua.seen().split("\n").filter(Boolean)).toEqual(["auth keychain started_by=app quiet=1", "auth keychain --prompt started_by=app quiet="]);
   });
+});
+
+describe.skipIf(!posix)("overlapping keychain checks", () => {
+  /** A `cua` whose prompt ignores SIGTERM (blocked on SecurityAgent) and ends by itself after 4 s. */
+  function stuckPrompt(name: string) {
+    const bin = path.join(scratch, name);
+    const log = `${bin}.log`;
+    writeFileSync(log, "");
+    writeFileSync(bin, `#!/bin/sh\ntrap '' TERM\necho "$@" >> '${log}'\nexec sleep 4\n`);
+    chmodSync(bin, 0o755);
+    const prompts = () => readFileSync(log, "utf8").split("\n").filter(Boolean).length;
+    return { keychain: new BundledCuaKeychain(bin, { PATH: process.env.PATH }, 15_000, 500), prompts };
+  }
+  const stopped = { kind: "failed", why: "stopped" };
+
+  it("show one prompt, the last one asked for", async () => {
+    const { keychain, prompts } = stuckPrompt("cua-twice");
+    const first = keychain.check(true);
+    await vi.waitFor(() => expect(prompts()).toBe(1), { timeout: 5000 });
+    // Try again, twice, while the old prompt is still going away.
+    const second = keychain.check(true);
+    const third = keychain.check(true);
+    expect(await first).toEqual(stopped);
+    expect(await second).toEqual(stopped);
+    await vi.waitFor(() => expect(prompts()).toBe(2), { timeout: 3000 });
+    keychain.cancel();
+    expect(await third).toEqual(stopped);
+    expect(prompts()).toBe(2);
+  }, 15_000);
+
+  it("show none once cancelled", async () => {
+    const { keychain, prompts } = stuckPrompt("cua-cancelled");
+    const first = keychain.check(true);
+    await vi.waitFor(() => expect(prompts()).toBe(1), { timeout: 5000 });
+    const second = keychain.check(true);
+    keychain.cancel();
+    expect(await first).toEqual(stopped);
+    expect(await second).toEqual(stopped);
+    expect(prompts()).toBe(1);
+  }, 15_000);
 });
 
 /** A scripted keychain (the SwiftUI app's FixtureKeychain). */

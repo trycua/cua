@@ -5,8 +5,8 @@
 # Usage: libs/cua/scripts/check-proto.sh [--fix]
 #   --fix                 rewrite files with `buf format -w` instead of diffing
 # Environment:
-#   CUA_PROTO_BASE_REF    git ref to compare against (default: main, then
-#                         origin/main)
+#   CUA_PROTO_BASE_REF    git ref to compare against; it must exist
+#                         (default: main, then origin/main)
 #   CUA_PROTO_SKIP_BREAKING=1  skip the breaking check (local iteration only)
 set -euo pipefail
 
@@ -39,15 +39,19 @@ if [[ "${CUA_PROTO_SKIP_BREAKING:-0}" == "1" ]]; then
 fi
 
 base_ref=""
-for candidate in "${CUA_PROTO_BASE_REF:-}" main origin/main; do
-  [[ -n "$candidate" ]] || continue
+if [[ -n "${CUA_PROTO_BASE_REF:-}" ]]; then
+  candidates=("$CUA_PROTO_BASE_REF")
+else
+  candidates=(main origin/main)
+fi
+for candidate in "${candidates[@]}"; do
   if git -C "$repo_root" rev-parse --verify --quiet "$candidate^{commit}" >/dev/null; then
     base_ref="$candidate"
     break
   fi
 done
 if [[ -z "$base_ref" ]]; then
-  echo "error: no base ref found (tried \$CUA_PROTO_BASE_REF, main, origin/main); fetch it or set CUA_PROTO_SKIP_BREAKING=1" >&2
+  echo "error: no base ref found (tried ${candidates[*]}); fetch it or set CUA_PROTO_SKIP_BREAKING=1" >&2
   exit 1
 fi
 

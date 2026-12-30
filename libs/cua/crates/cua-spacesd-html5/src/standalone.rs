@@ -350,6 +350,10 @@ async fn open(
     if !query && !cookie {
         return (StatusCode::UNAUTHORIZED, "missing viewer server key").into_response();
     }
+    // Every ticket given out pushes out an older one, whose page then stops.
+    if !query && !is_same_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "not a page of this viewer server").into_response();
+    }
     match shared.sandboxes.viewer_fragment(&id).await {
         Ok(fragment) => {
             shared.remember_ticket(&id, &fragment);
@@ -482,8 +486,15 @@ fn upstream_url(base: &url::Url, path: &str, query: Option<&str>) -> Option<url:
 }
 
 /// Whether the request comes from a page of this server, or from no page at
-/// all: a page on another port of this computer is sent the cookie too.
+/// all: a page on another port of this computer is sent the cookie too. A
+/// plain GET carries no `Origin`, but browsers say where it comes from.
 fn is_same_origin(headers: &HeaderMap) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none")
+    {
+        return false;
+    }
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -546,8 +557,12 @@ async fn proxy(
     if upgrade {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     }
+    // The upstream's own replace the page's; one may have several values.
+    for name in upstream.headers.keys() {
+        headers.remove(name);
+    }
     for (name, value) in upstream.headers.iter() {
-        headers.insert(name.clone(), value.clone());
+        headers.append(name.clone(), value.clone());
     }
     if let Ok(host) =
         HeaderValue::from_str(&target[url::Position::BeforeHost..url::Position::AfterPort])
@@ -734,6 +749,54 @@ mod tests {
         (url::Url::parse(&base).unwrap(), seen)
     }
 
+    /// Its one sandbox wants a transport header with two values.
+    struct TwoValues(url::Url);
+
+    #[async_trait::async_trait]
+    impl Sandboxes for TwoValues {
+        async fn list(&self) -> Result<Vec<SandboxEntry>, String> {
+            Ok(vec![])
+        }
+        async fn upstream(&self, _: &str) -> Result<Upstream, String> {
+            let mut headers = HeaderMap::new();
+            headers.append("x-transport", HeaderValue::from_static("a"));
+            headers.append("x-transport", HeaderValue::from_static("b"));
+            Ok(Upstream {
+                base: self.0.clone(),
+                headers,
+            })
+        }
+        async fn viewer_fragment(&self, _: &str) -> Result<String, String> {
+            Err("no ticket".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn every_value_of_a_transport_header_arrives_and_none_of_the_pages() {
+        let echo = Router::new().fallback(|headers: HeaderMap| async move {
+            let values: Vec<&str> = headers
+                .get_all("x-transport")
+                .iter()
+                .map(|v| v.to_str().unwrap())
+                .collect();
+            values.join(",")
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, echo).await.unwrap() });
+        let sandboxes = TwoValues(url::Url::parse(&base).unwrap());
+        let mut call = req(&format!("/s/dev/{HEALTH}"));
+        let headers = call.headers_mut();
+        headers.insert(header::COOKIE, HeaderValue::from_static("cua_viewer_key=k"));
+        headers.insert("x-transport", HeaderValue::from_static("page"));
+        let r = router(Arc::new(sandboxes), "k".into())
+            .oneshot(call)
+            .await
+            .unwrap();
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"a,b");
+    }
+
     const HEALTH: &str = "cua.env.v1.SystemService/Health";
 
     fn with(mut r: http::Request<Body>, name: &'static str, value: &str) -> http::Request<Body> {
@@ -874,6 +937,38 @@ mod tests {
             let r = with(r, "origin", origin);
             assert_eq!(status(&app, r).await, StatusCode::FORBIDDEN, "{origin}");
         }
+    }
+
+    /// An image or a link of a page on another port: a GET without `Origin`,
+    /// which the browser sends the cookie with.
+    #[tokio::test]
+    async fn a_page_on_another_port_opens_nothing() {
+        let (base, seen) = spacesd().await;
+        let app = router(Arc::new(One(base)), "k".into());
+        for path in ["open", "files?path=%2Fx"] {
+            for (site, foreign) in [
+                ("same-site", true),
+                ("cross-site", true),
+                ("same-origin", false),
+                ("none", false),
+            ] {
+                let r = with(
+                    req(&format!("/s/local:dev/{path}")),
+                    "cookie",
+                    "cua_viewer_key=k",
+                );
+                let status = status(&app, with(r, "sec-fetch-site", site)).await;
+                assert_eq!(status == StatusCode::FORBIDDEN, foreign, "{path} {site}");
+            }
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Whoever has the key itself may.
+        let r = with(
+            req("/s/local:dev/open?key=k"),
+            "sec-fetch-site",
+            "cross-site",
+        );
+        assert_eq!(status(&app, r).await, StatusCode::SEE_OTHER);
     }
 
     #[tokio::test]

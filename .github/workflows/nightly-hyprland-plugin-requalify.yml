@@ -86,9 +86,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p detect
-          if git fetch --quiet origin "$COMPAT_BRANCH" 2>/dev/null; then
-            git show FETCH_HEAD:compatibility.json >detect/previous.json
-          fi
+          # Exit 2 is "no such branch". Any other failure stops here: without the
+          # previous manifest, the run would publish one that lost its history.
+          rc=0
+          git ls-remote --exit-code --heads origin "refs/heads/$COMPAT_BRANCH" >/dev/null || rc=$?
+          case "$rc" in
+            0)
+              git fetch --quiet origin "$COMPAT_BRANCH"
+              git show FETCH_HEAD:compatibility.json >detect/previous.json ;;
+            2) echo "no $COMPAT_BRANCH branch yet" ;;
+            *) echo "::error::cannot look up the $COMPAT_BRANCH branch"; exit 1 ;;
+          esac
       - name: Detect Hyprland builds
         env:
           GITHUB_TOKEN: ${{ github.token }}

@@ -43,12 +43,15 @@ public struct StreamStatus: Sendable, Hashable {
 
     public var isLive: Bool { phase == .live }
 
-    init(_ status: LiveStreamSession.Status) {
+    /// `isReconnecting`: a stream that dropped is opening again by itself,
+    /// which the session's status alone calls `.connecting`.
+    init(_ status: LiveStreamSession.Status, isReconnecting: Bool) {
         switch status {
         case .idle:
             self.init(phase: .idle, rawStatus: "idle", isClean: true)
         case .connecting:
-            self.init(phase: .connecting, rawStatus: "connecting", isClean: true)
+            self.init(phase: isReconnecting ? .reconnecting : .connecting,
+                      rawStatus: "connecting", isClean: !isReconnecting)
         case .streaming:
             self.init(phase: .live, rawStatus: "streaming", isClean: true)
         case let .suspended(why):
@@ -114,7 +117,7 @@ public final class Viewer {
 
     /// The current state, synchronously, for a `body` that cannot await.
     public var snapshot: ViewerSnapshot {
-        ViewerSnapshot(status: StreamStatus(session.status),
+        ViewerSnapshot(status: StreamStatus(session.status, isReconnecting: session.isReconnecting),
                        surfaceSize: session.surfaceSize,
                        framesDecoded: session.decodedFrameCount,
                        framesPresented: session.presentation.framesPresented,
@@ -128,7 +131,7 @@ public final class Viewer {
             let task = Task { @MainActor in
                 var last: StreamStatus?
                 while !Task.isCancelled {
-                    let now = StreamStatus(session.status)
+                    let now = StreamStatus(session.status, isReconnecting: session.isReconnecting)
                     if now != last {
                         continuation.yield(now)
                         last = now
@@ -143,8 +146,11 @@ public final class Viewer {
 
     /// Decoded frames. Paired with `snapshot`, which answers the same question
     /// without awaiting.
+    ///
+    /// A reader that falls behind gets the newest frame, not a backlog: each
+    /// frame waiting would hold a full decoded surface in memory.
     public var frames: AsyncStream<CVPixelBuffer> {
-        AsyncStream { continuation in
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let task = Task { @MainActor in
                 var lastCount = -1
                 while !Task.isCancelled {
@@ -277,8 +283,8 @@ public struct Screen {
         case .desktop:
             return .desktop
         case let .window(id):
-            await session.refreshWindows()
-            if let match = session.windows.first(where: { $0.id == id.rawValue }) {
+            let windows = try await session.listWindows()
+            if let match = windows.first(where: { $0.id == id.rawValue }) {
                 return .window(match)
             }
             throw SpacesError.malformedResponse(

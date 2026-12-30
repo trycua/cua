@@ -88,8 +88,7 @@ const MaxDomains = 1024
 // ValidDomain reports whether p is a name rule: `example.com` or
 // `*.example.com` (letters, digits, `-`, dots; at least two labels).
 func ValidDomain(p string) bool {
-	p = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p)), ".")
-	p = strings.TrimPrefix(p, "*.")
+	p = strings.TrimPrefix(normalDomain(p), "*.")
 	labels := strings.Split(p, ".")
 	if len(labels) < 2 || len(p) > 253 {
 		return false
@@ -107,10 +106,17 @@ func ValidDomain(p string) bool {
 	return true
 }
 
+// normalDomain is a name rule as matchDomain compares it: lowercase, without
+// the space around it or the root dot. Parse stores the rules this way, so
+// every rule ValidDomain accepts also takes effect.
+func normalDomain(p string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p)), ".")
+}
+
 // matchDomain reports whether name matches pattern: exactly, or for
 // `*.example.com` any subdomain of example.com (not example.com itself).
 func matchDomain(pattern, name string) bool {
-	pattern = strings.TrimSuffix(strings.ToLower(pattern), ".")
+	pattern = normalDomain(pattern)
 	name = strings.TrimSuffix(strings.ToLower(name), ".")
 	if rest, ok := strings.CutPrefix(pattern, "*."); ok {
 		return strings.HasSuffix(name, "."+rest)
@@ -220,9 +226,12 @@ func Parse(data []byte) (*File, error) {
 		if len(d.Allow) > MaxDomains || len(d.Deny) > MaxDomains {
 			return nil, fmt.Errorf("rules: at most %d names in a list", MaxDomains)
 		}
-		for _, p := range append(append([]string{}, d.Allow...), d.Deny...) {
-			if !ValidDomain(p) {
-				return nil, fmt.Errorf("rules: domain %q (example.com or *.example.com)", p)
+		for _, list := range [][]string{d.Allow, d.Deny} {
+			for i, p := range list {
+				if !ValidDomain(p) {
+					return nil, fmt.Errorf("rules: domain %q (example.com or *.example.com)", p)
+				}
+				list[i] = normalDomain(p)
 			}
 		}
 	}
@@ -291,7 +300,12 @@ var (
 	metadataNets = []netip.Prefix{
 		netip.MustParsePrefix("169.254.169.254/32"),
 		netip.MustParsePrefix("169.254.170.2/32"),
+		// The EKS Pod Identity Agent: hands out the pod's AWS credentials.
+		netip.MustParsePrefix("169.254.170.23/32"),
+		netip.MustParsePrefix("fd00:ec2::23/128"),
 		netip.MustParsePrefix("fd00:ec2::254/128"),
+		// Google Cloud's metadata server on IPv6-only instances.
+		netip.MustParsePrefix("fd20:ce::254/128"),
 		netip.MustParsePrefix("168.63.129.16/32"),
 		netip.MustParsePrefix("100.100.100.200/32"),
 	}

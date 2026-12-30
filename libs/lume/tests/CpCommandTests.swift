@@ -23,20 +23,17 @@ func cpKeepsHostPathsLocal() {
 @Test("scp file-copy arguments target the host → guest direction")
 func scpUploadArguments() throws {
     let client = SystemSSHClient(host: "192.168.64.24")
-    let endpoint = client.remoteScpEndpoint(path: "/tmp/dest file.txt")
     let arguments = client.fileCopyArguments(
-        sources: ["/tmp/source.txt"],
-        destination: endpoint,
-        recursive: false
-    )
+        localPath: "/tmp/source.txt", remotePath: "/tmp/dest file.txt", upload: true,
+        recursive: false)
     let separator = try #require(arguments.firstIndex(of: "--"))
 
     #expect(!arguments.contains("-r"))
     #expect(arguments.contains("StrictHostKeyChecking=no"))
     #expect(arguments.contains("ServerAliveInterval=15"))
-    // Remote path is shell-quoted so spaces survive the guest shell.
-    #expect(endpoint == "lume@192.168.64.24:'/tmp/dest file.txt'")
-    #expect(Array(arguments[(separator + 1)...]) == ["/tmp/source.txt", endpoint])
+    #expect(
+        Array(arguments[(separator + 1)...])
+            == ["/tmp/source.txt", "lume@192.168.64.24:/tmp/dest file.txt"])
 }
 
 @Test("scp file-copy arguments carry -r and a port override for recursive copies")
@@ -47,18 +44,54 @@ func scpRecursiveArgumentsWithPort() throws {
         user: "lume",
         password: "secret"
     )
-    let endpoint = client.remoteScpEndpoint(path: "/tmp/out.log")
     let arguments = client.fileCopyArguments(
-        sources: [endpoint],
-        destination: "/tmp/local.log",
-        recursive: true
-    )
+        localPath: "/tmp/local.log", remotePath: "/tmp/out.log", upload: false, recursive: true)
     let separator = try #require(arguments.firstIndex(of: "--"))
 
     #expect(arguments.contains("-r"))
     #expect(arguments.contains("-P"))
     #expect(arguments.contains("2222"))
     // guest → host: the remote endpoint is the source, the host path the target.
-    #expect(Array(arguments[(separator + 1)...]) == [endpoint, "/tmp/local.log"])
-    #expect(endpoint == "lume@192.168.64.24:'/tmp/out.log'")
+    #expect(
+        Array(arguments[(separator + 1)...])
+            == ["lume@192.168.64.24:/tmp/out.log", "/tmp/local.log"])
+}
+
+/// Runs the system's scp with Lume's arguments against the system's SFTP
+/// server, which takes the place of the connection to a guest.
+@Test(
+    "cp copies the named file in both directions",
+    arguments: ["plain.txt", "with space.txt", "it's [1] * ? \\ $HOME.txt"])
+func cpCopiesNamedFile(name: String) throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("lume-cp-\(UUID().uuidString)")
+    let guest = root.appendingPathComponent("guest")
+    try FileManager.default.createDirectory(at: guest, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let connection = root.appendingPathComponent("connection.sh")
+    try Data("#!/bin/sh\nexec /usr/libexec/sftp-server\n".utf8).write(to: connection)
+    try FileManager.default.setAttributes(
+        [.posixPermissions: 0o700], ofItemAtPath: connection.path)
+
+    let client = SystemSSHClient(host: "192.168.64.24")
+    let remote = guest.appendingPathComponent(name)
+    func copy(_ local: URL, upload: Bool) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: SystemSSHClient.scpExecutablePath)
+        process.arguments =
+            ["-S", connection.path]
+            + client.fileCopyArguments(
+                localPath: local.path, remotePath: remote.path, upload: upload, recursive: false)
+        let result = try SystemSSHClient.runCommand(process, timeout: 20)
+        #expect(result.exitCode == 0, "\(result.output)")
+    }
+
+    let source = root.appendingPathComponent("source")
+    try Data("content".utf8).write(to: source)
+    try copy(source, upload: true)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: guest.path) == [name])
+
+    let returned = root.appendingPathComponent("returned")
+    try copy(returned, upload: false)
+    #expect(try Data(contentsOf: returned) == Data("content".utf8))
 }

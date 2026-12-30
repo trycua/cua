@@ -11,20 +11,24 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 use cua_teleport_bundle::layout::firefox::{
-    default_profiles_ini, launch_program_for, root_for, BUNDLE_PREFIX, DEST_PROFILE, DISPLAY, ID,
+    default_profiles_ini, launch_program_for, root_for, within_profile, DEST_PROFILE, DISPLAY, ID,
     ONBOARDING_USER_JS, TABS_JSON,
 };
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::{tab_urls, write_entry};
+use super::{note_left_out, tab_urls, write_entry};
+use crate::host::{default_host, HostEffects};
 use crate::{ImportProvider, ImportRecord, Result};
 
 /// The Firefox importer.
 pub struct FirefoxImporter {
     max_total_bytes: u64,
+    /// Stopping the running app goes through this.
+    host: Arc<dyn HostEffects>,
 }
 
 impl Default for FirefoxImporter {
@@ -37,7 +41,23 @@ impl FirefoxImporter {
     pub fn new() -> Self {
         Self {
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            host: default_host(),
         }
+    }
+
+    /// Act on `host` instead of [`default_host`].
+    pub fn with_host(mut self, host: Arc<dyn HostEffects>) -> Self {
+        self.host = host;
+        self
+    }
+}
+
+/// Whether `executable`, as `ps` names it, is Firefox.
+fn is_firefox(platform: Platform, executable: &str) -> bool {
+    match platform {
+        Platform::MacOS => super::in_macos_bundle(executable, DISPLAY),
+        Platform::Linux => ["firefox", "firefox-bin", "firefox-esr"].contains(&executable),
+        Platform::Windows => false,
     }
 }
 
@@ -57,13 +77,22 @@ impl ImportProvider for FirefoxImporter {
         platform: Platform,
         record: &mut ImportRecord,
     ) -> Result<LaunchSpec> {
+        // Open (and so size-check) the bundle before touching the running app.
+        let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
+        // A running Firefox holds the profile's databases and its lock: it
+        // would write its own session over the import as it exits, and the
+        // launch below would be refused the profile.
+        super::terminate_running(&*self.host, dest_home, &|p| {
+            is_firefox(platform, p.executable)
+        });
+
         let root = dest_home.join(root_for(platform));
         let profile_dir = root.join("Profiles").join(DEST_PROFILE);
         record.create_dir_all(&profile_dir)?;
 
-        let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
         let mut tabs: Vec<String> = Vec::new();
         let (mut cookies, mut local_storage, mut logins) = (None, None, None);
+        let mut left_out = 0;
         while let Some(entry) = reader.next_entry()? {
             // Items from the Keyvault go into the profile's own stores below.
             match entry.rel_path.as_str() {
@@ -86,12 +115,13 @@ impl ImportProvider for FirefoxImporter {
                 continue;
             }
             // Firefox keeps its own key database (key4.db); a keychain entry
-            // or anything outside the profile prefix is ignored.
-            let Some(within) = entry.rel_path.strip_prefix(&format!("{BUNDLE_PREFIX}/")) else {
-                continue;
-            };
-            write_entry(&profile_dir.join(within), &entry, record)?;
+            // or anything that is not a session file of the profile is left out.
+            match within_profile(&entry.rel_path) {
+                Some(within) => write_entry(&profile_dir.join(within), &entry, record)?,
+                None => left_out += 1,
+            }
         }
+        note_left_out(left_out, record);
 
         if let Some(b) = cookies {
             crate::firefox_items::install_cookies(
@@ -256,6 +286,25 @@ mod tests {
             .join("cookies.sqlite")
             .is_file());
         assert_eq!(spec.program, "firefox");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_running_firefox_is_stopped_before_its_profile_is_replaced() {
+        use crate::importers::fixtures::{host_running, kills};
+        let mac = "/Applications/Firefox.app/Contents/MacOS/firefox";
+        for (platform, running) in [
+            (Platform::Linux, ["firefox", "firefox-notes", "firefox-esr"]),
+            (Platform::MacOS, [mac, "firefox", mac]),
+        ] {
+            let dest = tempfile::tempdir().unwrap();
+            let host = host_running(&running);
+            FirefoxImporter::new()
+                .with_host(host.clone())
+                .import_to(&mut Cursor::new(firefox_bundle()), dest.path(), platform)
+                .unwrap();
+            assert_eq!(kills(&host), [["-TERM", "4001", "4003"]], "{platform:?}");
+        }
     }
 
     #[cfg(unix)]

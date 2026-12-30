@@ -14,7 +14,7 @@ use std::{
 
 /// Fields of a local sandbox state file (`sandbox_state.save`), in the same
 /// order and with the same `null`s as the Python writer.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LocalState {
     /// Sandbox name.
     pub name: String,
@@ -60,6 +60,58 @@ pub struct LocalState {
     pub extra: Map<String, Value>,
 }
 
+/// Hand-written so that the cua-spacesd token kept in `extra` never reaches a
+/// log or an error text: only the names of the extra fields are shown.
+impl std::fmt::Debug for LocalState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            name,
+            runtime_type,
+            image,
+            host,
+            api_port,
+            exposed_ports,
+            vnc_port,
+            qmp_port,
+            grpc_port,
+            adb_serial,
+            sdk_root,
+            disk_path,
+            os_type,
+            vnc_display,
+            memory_mb,
+            cpu_count,
+            arch,
+            status,
+            created_at,
+            extra,
+        } = self;
+        f.debug_struct("LocalState")
+            .field("name", name)
+            .field("runtime_type", runtime_type)
+            .field("image", image)
+            .field("host", host)
+            .field("api_port", api_port)
+            .field("exposed_ports", exposed_ports)
+            .field("vnc_port", vnc_port)
+            .field("qmp_port", qmp_port)
+            .field("grpc_port", grpc_port)
+            .field("adb_serial", adb_serial)
+            .field("sdk_root", sdk_root)
+            .field("disk_path", disk_path)
+            .field("os_type", os_type)
+            .field("vnc_display", vnc_display)
+            .field("memory_mb", memory_mb)
+            .field("cpu_count", cpu_count)
+            .field("arch", arch)
+            .field("status", status)
+            .field("created_at", created_at)
+            .field("extra", &extra.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 /// One state file. More kinds of record may be added, so callers match
 /// with a wildcard arm.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,7 +147,7 @@ impl SandboxState {
     /// Sets `status`. A recorded [`STOP_REASON`] belonged to the stop
     /// before: any lifecycle change clears it. Leaving `running` counts as a
     /// stop ([`STOPS_KEY`]).
-    fn set_status(&mut self, status: &str) {
+    pub(crate) fn set_status(&mut self, status: &str) {
         let stops = self.stops();
         match self {
             SandboxState::Local(l) => {
@@ -294,6 +346,14 @@ pub fn registry_image_dict(reference: &str, os_type: &str, kind: Option<&str>) -
     })
 }
 
+/// Why the name of `other` cannot be given to a sandbox somewhere else.
+pub(crate) fn name_taken(other: &SandboxState) -> Error {
+    let (name, other) = (other.name(), other.sandbox_ref());
+    Error::InvalidArgument(format!(
+        "the name {name:?} is taken by {other}: pick another name, or delete {other} first"
+    ))
+}
+
 /// Writes `data` to a uniquely named sibling temp file created `0600` (Unix),
 /// returning its path.
 fn write_private_tmp(path: &Path, data: &[u8]) -> Result<PathBuf> {
@@ -450,6 +510,27 @@ impl StateStore {
     pub fn save(&self, state: &SandboxState) -> Result<()> {
         let _lock = self.exclusive()?;
         self.write(state)
+    }
+
+    /// [`Self::save`], unless the file of that name records a sandbox
+    /// somewhere else ([`SandboxState::shares_place`]): names are one per
+    /// machine, and writing over it would lose the only record of a sandbox
+    /// that still exists.
+    pub(crate) fn save_in_place(&self, state: &SandboxState) -> Result<()> {
+        let _lock = self.exclusive()?;
+        if let Some(other) = self.load(state.name()).filter(|o| !o.shares_place(state)) {
+            return Err(name_taken(&other));
+        }
+        self.write(state)
+    }
+
+    /// Removes the record of the sandbox `r`; one of the same name that
+    /// records another sandbox stays.
+    pub(crate) fn delete_ref(&self, r: &crate::SandboxRef) -> Result<()> {
+        match self.load(r.name()) {
+            Some(s) if s.sandbox_ref() != *r => Ok(()),
+            _ => self.delete(r.name()),
+        }
     }
 
     /// [`Self::save`] with the lock held.
@@ -885,6 +966,18 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_state_is_shown_without_its_token() {
+        let l: LocalState = serde_json::from_value(json!({
+            "name": "a", "runtime_type": "qemu", "image": null, "host": "h",
+            "api_port": 1, "status": "running", "created_at": "", "env_token": "s3cret",
+        }))
+        .unwrap();
+        let shown = format!("{:?}", SandboxState::Local(l));
+        assert!(shown.contains("env_token"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
     use cua_vmm::egress::EgressPolicy;
     use cua_vmm::network::{EgressVia, NetworkPreset, NetworkSettings};
     use serde_json::json;

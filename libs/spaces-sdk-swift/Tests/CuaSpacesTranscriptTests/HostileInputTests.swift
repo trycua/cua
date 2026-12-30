@@ -106,7 +106,7 @@ import Testing
     }
 
     @Test func testACombiningMarkOnAControlCharacterDoesNotCrash() throws {
-        #expect(try render("\u{7f}\u{301}x").line(0).unicodeScalars.map(\.value) == [0x7f, 0x301, 0x78])
+        #expect(try render("\u{7f}\u{301}x").line(0) == "x", "a control character has no cell")
     }
 
     @Test func testALongRunOfCombiningMarksTakesLinearTime() throws {
@@ -126,9 +126,8 @@ import Testing
         try parses("e" + String(repeating: "\u{301}\u{316}", count: 100_000), columns: 80, rows: 24)
     }
 
-    /// U+0650 and U+064D are marks this emulator gives a cell of their own, so
-    /// a run of marks can go on from one cell to the next.
-    @Test func testParsingMarksThatRunAcrossCellsTakesLinearTime() throws {
+    /// Marks with nothing before them, and marks of different classes.
+    @Test func testParsingMarksOfManyClassesTakesLinearTime() throws {
         try parses(String(repeating: "\u{650}\u{64d}", count: 4096 * 64 / 2), columns: 4096, rows: 64)
         let cell = "\u{650}" + String(repeating: "\u{301}\u{316}", count: 15)
         try parses(String(repeating: cell, count: 4096), columns: 4096, rows: 2)
@@ -143,6 +142,10 @@ import Testing
     }
 
     // MARK: - Recordings
+
+    @Test func testAHeaderThatIsNotJSONIsAMalformedCast() {
+        #expect(throws: TranscriptError.self) { try CastRecording(text: "not a cast\n") }
+    }
 
     @Test func testAnOversizedTerminalIsAnErrorNotAnAllocation() throws {
         for (width, height) in [(Int.max, 2), (Int.max, Int.max), (1 << 32, 1 << 32), (4096, 4096), (1, 1 << 20)] {
@@ -187,5 +190,13 @@ import Testing
     @Test func testScrollingALargeScreenIsCheap() throws {
         let screen = try render(String(repeating: "\n", count: 1000) + "x", columns: 4096, rows: 128)
         #expect(screen.line(127) == "x")
+    }
+
+    /// Nodes are public and hold pairs, so a key can be there twice.
+    @Test func testNodesWithARepeatedKeyCompareAsTheyEncode() {
+        let twice = JSONUINode.object([("a", .int(1)), ("a", .int(2))])
+        #expect(twice == twice)
+        #expect(twice == .object([("a", .int(2))]))
+        #expect(twice != .object([("a", .int(1))]))
     }
 }

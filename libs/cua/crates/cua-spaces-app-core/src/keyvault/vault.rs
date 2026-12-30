@@ -365,7 +365,9 @@ fn site_key(provider: &str, site: &str) -> String {
     format!("{provider}|{site}")
 }
 
-fn files_key(provider: &str) -> String {
+/// The key of an app's files: no site can have it (one named `files` would
+/// share `<app>|files`, and one tick would stand for both).
+pub(super) fn files_key(provider: &str) -> String {
     format!("{provider}|\u{1}files")
 }
 

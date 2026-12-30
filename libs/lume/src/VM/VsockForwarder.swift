@@ -185,8 +185,6 @@ final class VsockForwarder: @unchecked Sendable {
     /// Whether the agent on `fd` answers `line` with ok within
     /// `handshakeTimeout`.
     private func request(_ fd: Int32, _ line: Data) -> Bool {
-        var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
         let deadline = ProcessInfo.processInfo.systemUptime + handshakeTimeout
         // A request is far smaller than the room a writable socket has.
         guard Self.wait(fd, for: POLLOUT, deadline: deadline, stopFD: stopPipe.read),
@@ -357,13 +355,17 @@ final class VsockForwarder: @unchecked Sendable {
         return nil
     }
 
+    /// Writes all of `data` to the socket `fd`; `false` once the peer is gone.
+    /// Every send passes MSG_NOSIGNAL: SO_NOSIGPIPE cannot be set on a socket
+    /// whose peer has already closed, and a SIGPIPE ends this process and
+    /// every VM it runs.
     @discardableResult
     static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
         data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) -> Bool in
             guard var p = buf.baseAddress else { return true }
             var left = buf.count
             while left > 0 {
-                let n = write(fd, p, left)
+                let n = send(fd, p, left, MSG_NOSIGNAL)
                 if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 p += n

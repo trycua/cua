@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { create } from "@bufbuild/protobuf";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { CURSOR_SHAPES } from "@trycua/cua/spaces/presence";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { Api } from "./api";
 import { renderCursor } from "./core/presenceLayer";
@@ -172,6 +173,87 @@ describe("ViewerPresence", () => {
     p.stop();
     expect(f.leaves).toEqual(["me"]);
     expect(host.querySelector(".presence-layer")).toBeNull();
+  });
+});
+
+describe("ViewerPresence after its Join stream is lost", () => {
+  /** Each join takes the next stream: its messages, then its error, or open until aborted. */
+  function lossyApi(streams: Array<{ messages: JoinResponse[]; error?: unknown }>) {
+    const calls = { joins: 0, updates: [] as string[], leaves: [] as string[] };
+    const api = {
+      presence: {
+        join: (_req: unknown, opts: { signal: AbortSignal }) => {
+          const stream = streams[calls.joins++];
+          return (async function* () {
+            yield* stream?.messages ?? [];
+            if (stream?.error) throw stream.error;
+            await new Promise<void>((r) => opts.signal.addEventListener("abort", () => r(), { once: true }));
+          })();
+        },
+        updateCursor: async (req: { participantId: string }) => {
+          calls.updates.push(req.participantId);
+          return {};
+        },
+        leave: async (req: { participantId: string }) => {
+          calls.leaves.push(req.participantId);
+          return {};
+        },
+      },
+    } as unknown as Api;
+    return { api, calls };
+  }
+  const joinedAs = (id: string, others: string[] = []) =>
+    msg({
+      case: "joined",
+      value: { participant: participant(id, "Me", "#3cb44b"), roster: others.map((o) => ({ participant: participant(o, o, "#e6194b") })) },
+    } as never);
+
+  it("joins again and moves the new participant's cursor", async () => {
+    vi.useFakeTimers();
+    try {
+      const lost = new ConnectError("network connection was lost", Code.Unavailable);
+      const { api, calls } = lossyApi([
+        { messages: [joinedAs("me-1", ["dana"])], error: lost },
+        { messages: [], error: lost },
+        { messages: [joinedAs("me-2")] },
+      ]);
+      const { host, surface } = stage();
+      const p = new ViewerPresence(api, surface, host, true, "primary");
+      void p.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.joins).toBe(1);
+      // Between two streams there is no participant to move and nobody to draw.
+      move(surface, "pointermove", 250, 100);
+      expect(host.querySelector(".presence-layer")).toBeNull();
+      expect(calls.updates).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(calls.joins).toBe(3);
+      expect(host.querySelectorAll(".presence-layer")).toHaveLength(1);
+      move(surface, "pointermove", 250, 100);
+      expect(calls.updates).toEqual(["me-2"]);
+
+      p.stop();
+      expect(calls.leaves).toEqual(["me-2"]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls.joins).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([Code.Unimplemented, Code.PermissionDenied, Code.Unauthenticated])("does not ask again after refusal %s", async (code) => {
+    vi.useFakeTimers();
+    try {
+      const { api, calls } = lossyApi([{ messages: [], error: new ConnectError("no", code) }]);
+      const { host, surface } = stage();
+      const started = new ViewerPresence(api, surface, host, true, "primary").start();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await started).toBe(false);
+      expect(calls.joins).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

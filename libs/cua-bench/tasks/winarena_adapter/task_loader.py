@@ -9,6 +9,9 @@ import cua_bench as cb
 # Path to embedded task data
 DATA_PATH = Path(__file__).parent / "data"
 
+# The task directory of each difficulty
+EXAMPLES = {"normal": "examples", "hard": "examples_noctxt"}
+
 # All WAA domains
 DOMAINS = [
     "chrome",
@@ -38,14 +41,15 @@ def load_waa_tasks(
 
     Returns:
         List of cb.Task objects
+
+    Raises:
+        ValueError: there is no such difficulty
     """
     tasks = []
 
-    # Select task directory based on difficulty
-    if difficulty == "hard":
-        examples_dir = DATA_PATH / "examples_noctxt"
-    else:
-        examples_dir = DATA_PATH / "examples"
+    if difficulty not in EXAMPLES:
+        raise ValueError(f"unknown difficulty {difficulty!r}: use one of {', '.join(EXAMPLES)}")
+    examples_dir = DATA_PATH / EXAMPLES[difficulty]
 
     # Use all domains if not specified
     target_domains = domains or DOMAINS

@@ -48,6 +48,7 @@ import asyncio
 import logging
 import os
 import random
+import secrets
 import time
 import warnings
 from contextlib import asynccontextmanager
@@ -88,6 +89,7 @@ from cua_sandbox._sdk import (  # noqa: F401 - InvalidPlacement is re-exported
     SpacesdNotAvailable,
     Unsupported,
 )
+from cua_sandbox._teardown import run_all
 from cua_sandbox.image import Image, ImageInfo
 from cua_sandbox.interfaces import (
     Apps,
@@ -148,12 +150,22 @@ def _overlay_specs(overlay: Any) -> list:
 
 async def _with_overlays(sandbox: "Sandbox", overlay: Any) -> "Sandbox":
     """Applies ``overlay`` to a new sandbox; deletes it if that fails (a
-    sandbox that cannot run the build under test is not returned)."""
+    sandbox that cannot run the build under test is not returned). One that was
+    there before is kept."""
     if not overlay:
         return sandbox
     try:
         await sandbox.overlay(overlay)
     except BaseException:
+        if getattr(getattr(sandbox, "_runtime_info", None), "preexisting", False):
+            try:
+                await sandbox.disconnect()
+            except Exception:  # noqa: BLE001 - the overlay error is the one to raise
+                logger.warning("could not disconnect from sandbox %r", sandbox.name)
+            raise
+        # Nobody gets this sandbox. destroy() only stops a persistent one, which
+        # would keep its name and its disk.
+        sandbox._ephemeral = True
         try:
             await sandbox.destroy()
         except Exception:  # noqa: BLE001 - the overlay error is the one to raise
@@ -756,8 +768,7 @@ class Sandbox:
 
     async def disconnect(self) -> None:
         """Drop the transport connection. The sandbox keeps running."""
-        await self.driver.close()
-        await self._transport.disconnect()
+        await run_all([self.driver.close, self._transport.disconnect])
 
     @property
     def exposed_ports(self) -> dict:
@@ -912,18 +923,24 @@ class Sandbox:
         """Disconnect and permanently delete the sandbox (VM/container)."""
         if self.telemetry_enabled and _TELEMETRY_AVAILABLE and is_telemetry_enabled():
             record_event("sandbox_destroy", {"ephemeral": self._ephemeral})
-        # Run each cleanup step independently so a failure in one
-        # (e.g. disconnect timeout) doesn't prevent the VM from being deleted.
-        try:
-            await self.disconnect()
-        except Exception:
-            logger.warning("Failed to disconnect transport for sandbox %r", self.name)
-        if self._runtime and self._runtime_info:
+
+        async def disconnect() -> None:
+            try:
+                await self.disconnect()
+            except Exception:
+                logger.warning("Failed to disconnect transport for sandbox %r", self.name)
+
+        async def release() -> None:
+            if not (self._runtime and self._runtime_info):
+                return
             vm_name = self._runtime_info.name or self.name or "cua-sandbox"
             try:
                 await _release(self._runtime, vm_name, ephemeral=bool(self._ephemeral))
             except Exception:
                 logger.warning("Failed to stop/delete runtime for sandbox %r", self.name)
+
+        # A disconnect that fails, times out or is cancelled must not leave the VM behind.
+        await run_all([disconnect, release])
 
     async def screenshot(
         self, text: Optional[str] = None, format: str = "png", quality: int = 95
@@ -1106,6 +1123,11 @@ class Sandbox:
         3211 is used by the interfaces when the image has it).
         """
         validate_server_port(server_port)
+        # Before a pool or a provider reads the size.
+        if memory is not None:
+            if memory_mb is not None:
+                raise ValueError("pass memory= or memory_mb=, not both")
+            memory_mb = parse_memory(memory)
         # A pool of this machine: the sandbox gets its image and size and
         # takes one of its ready sandboxes.
         local_pool = await _sandbox_pool(pool, on=on, local=local)
@@ -1127,10 +1149,6 @@ class Sandbox:
         # The engine (a string) and a legacy local Runtime object.
         engine, runtime = place.runtime, place.legacy_runtime
         network = check_network(network)
-        if memory is not None:
-            if memory_mb is not None:
-                raise ValueError("pass memory= or memory_mb=, not both")
-            memory_mb = parse_memory(memory)
         wait = probes(wait_for)
         services = check_services(services, wait)
 
@@ -1268,6 +1286,11 @@ class Sandbox:
         ``env``, ``services``, ``wait_for``, ``memory`` and ``network``
         options as :meth:`create`.
         """
+        # Before a pool or a provider reads the size.
+        if memory is not None:
+            if memory_mb is not None:
+                raise ValueError("pass memory= or memory_mb=, not both")
+            memory_mb = parse_memory(memory)
         # A pool of this machine: the sandbox gets its image and size and
         # takes one of its ready sandboxes.
         local_pool = await _sandbox_pool(pool, on=on, local=local)
@@ -1289,10 +1312,6 @@ class Sandbox:
         # The engine (a string) and a legacy local Runtime object.
         engine, runtime = place.runtime, place.legacy_runtime
         network = check_network(network)
-        if memory is not None:
-            if memory_mb is not None:
-                raise ValueError("pass memory= or memory_mb=, not both")
-            memory_mb = parse_memory(memory)
         wait = probes(wait_for)
         services = check_services(services, wait)
 
@@ -1602,21 +1621,9 @@ class Sandbox:
                 use_sdk=False,
             )
             rt_info = await rt.resume(image, name)
-            transport: Transport
-            if rt_info.agent_type == "osworld":
-                from cua_sandbox.transport.osworld import OSWorldTransport
-
-                transport = OSWorldTransport(f"http://{rt_info.host}:{rt_info.api_port}")
-            elif rt_info.qmp_port and rt_info.environment:
-                from cua_sandbox.transport.qmp import QMPTransport
-
-                transport = QMPTransport(
-                    qmp_host=rt_info.host,
-                    qmp_port=rt_info.qmp_port,
-                    environment=rt_info.environment,
-                )
-            else:
-                transport = _env_transport(rt_info, environment=state.get("os_type"))
+            transport = _vm_transport(rt_info) or _env_transport(
+                rt_info, environment=state.get("os_type")
+            )
             sb = cls(transport, name=name, _ephemeral=False)
             await sb._connect()
             return sb
@@ -1688,10 +1695,14 @@ class Sandbox:
             # Deletes the instance (container, VM, Lume clone) and its state.
             await local_runtime().sandboxes().delete(name)
         elif runtime_type == "qemu-baremetal":
-            from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
+            from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime, _remove_vm
 
-            await QEMUBaremetalRuntime(use_sdk=False).stop(name)  # stop() deletes the state file
+            await _remove_vm(QEMUBaremetalRuntime(use_sdk=False), name)  # deletes the state file
             return
+        elif runtime_type == "qemu-wsl2":
+            from cua_sandbox.runtime.qemu import QEMUWSL2Runtime, _remove_vm
+
+            await _remove_vm(QEMUWSL2Runtime(), name)
         elif runtime_type == "androidemulator":
             from cua_sandbox.runtime.android_emulator import AndroidEmulatorRuntime
 
@@ -1786,7 +1797,7 @@ class Sandbox:
                     f"No local sandbox named '{name}' found. "
                     f"Check ~/.cua/sandboxes/ or create it with Sandbox.create()."
                 )
-            if state.get("os_type") == "android":
+            if state.get("os_type") == "android" and not state.get("qmp_port"):
                 grpc_port = state.get("grpc_port")
                 adb_serial = state.get("adb_serial") or f"emulator-{state['api_port'] - 1}"
                 sdk_root = state.get("sdk_root")
@@ -2030,6 +2041,8 @@ class Sandbox:
                 adb_serial=_adb_serial,
                 sdk_root=_sdk_root,
                 os_type=image.os_type,
+                exposed_ports=rt_info.exposed_ports,
+                owned_files=getattr(runtime, "_owned_files", {}).get(name),
                 arch=getattr(runtime, "arch", None),
                 status="running",
             )
@@ -2267,7 +2280,8 @@ _NOUNS = [
 
 
 def _random_name() -> str:
-    return f"{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}"
+    # The words alone are 10,000 names: 100 sandboxes would often share one.
+    return f"{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}-{secrets.token_hex(4)}"
 
 
 def _fallback_transport(
@@ -2356,8 +2370,24 @@ def _env_transport(
     )
 
 
-async def _local_state_transport(name: str, state: dict) -> EnvTransport:
-    """EnvTransport for a local sandbox recorded in ``~/.cua/sandboxes``."""
+def _vm_transport(rt_info: "RuntimeInfo") -> Optional[Transport]:
+    """The transport of a VM that is not driven through cua-spacesd (an OSWorld
+    guest, or QMP when ``environment`` is set), else ``None``."""
+    if rt_info.agent_type == "osworld":
+        from cua_sandbox.transport.osworld import OSWorldTransport
+
+        return OSWorldTransport(f"http://{rt_info.host}:{rt_info.api_port}")
+    if rt_info.qmp_port and rt_info.environment:
+        from cua_sandbox.transport.qmp import QMPTransport
+
+        return QMPTransport(
+            qmp_host=rt_info.host, qmp_port=rt_info.qmp_port, environment=rt_info.environment
+        )
+    return None
+
+
+async def _local_state_transport(name: str, state: dict) -> Transport:
+    """The transport of a local sandbox recorded in ``~/.cua/sandboxes``."""
     from cua_sandbox.runtime.base import RuntimeInfo
     from cua_sandbox.runtime.native import is_native_state, runtime_info_from_state
 
@@ -2367,14 +2397,20 @@ async def _local_state_transport(name: str, state: dict) -> EnvTransport:
         handle = await local_runtime().sandboxes().connect(name)
         rt_info = runtime_info_from_state(name, state, handle=handle)
     else:
+        image = state.get("image")
+        use_qmp = state.get("os_type") == "android" or state.get("use_qmp_transport")
         rt_info = RuntimeInfo(
             host=state.get("host") or "localhost",
             api_port=int(state.get("api_port") or 0),
             vnc_port=state.get("vnc_port"),
             qmp_port=state.get("qmp_port"),
             name=name,
-            environment=state.get("os_type"),
+            environment=state.get("os_type") if use_qmp else None,
+            agent_type=image.get("agent_type") if isinstance(image, dict) else None,
         )
+        transport = _vm_transport(rt_info)
+        if transport is not None:
+            return transport
     return _env_transport(rt_info, environment=state.get("os_type"))
 
 

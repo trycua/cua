@@ -5,20 +5,17 @@
 //! a window the OS vouched for, each within its own deadline, so that neither
 //! waits for the other. Everything after that is a function of what they gave.
 
-use super::{image_content, register};
 use crate::{
     background_input::{BackgroundAction, BackgroundTargetFacts},
-    capture_runtime::CaptureTarget,
     command::Call,
     desktop_state::spawn_blocking,
     image_utils::{capped_dimensions, ScreenshotEncoding},
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
     os::{
-        backing_scale, Effect, Extent, Os, OsCapabilities, PidWindow, RawTree, Refusal,
-        RefusalCode, ShotRead, ShotRecorder, ShotRequest, TreeSource, TreeWalk, WindowFacts,
-        WindowShot, WindowTarget, FRAME_MISMATCH,
+        backing_scale, Extent, Os, OsCapabilities, PidWindow, RawTree, Refusal, RefusalCode,
+        ShotRead, ShotRecorder, ShotRequest, TreeSource, TreeWalk, WindowFacts, WindowShot,
+        WindowTarget, FRAME_MISMATCH,
     },
-    protocol::Content,
     tool_schema,
     walk_budget::cold_start,
     walk_defaults::WalkDefaults,
@@ -47,6 +44,7 @@ const SHOT_GRACE: Duration = Duration::from_millis(250);
 const MODEL_PIXELS: u64 = 1_150_000;
 
 pub struct WindowRead {
+    pub(crate) access: crate::capture_filter::CaptureAccess,
     pub(crate) crop: Option<crate::region::Crop>,
     pub call: Call,
     pub pid: u32,
@@ -187,6 +185,7 @@ async fn verify<B: Os>(os: &B, read: &WindowRead) -> Result<Seen<B>, Refusal> {
             chosen(pid, found.map_err(Refusal::task)?)?
         }
     };
+    read.access.admit_window(os, pid, window)?;
     let target = WindowTarget::new(pid, window);
     let native = os.clone();
     let verified = within(VERIFY_LIMIT, move || native.verify_window(target)).await?;
@@ -327,11 +326,16 @@ fn take<B: Os>(
     window: &B::Window,
     request: ShotRequest,
     recorder: &ShotRecorder,
+    filtered: bool,
 ) -> ShotRead {
     let points = os.capabilities().points;
     let capture = |retake: bool| {
         recorder.enter_pass(retake);
-        let mut read = os.capture_window_recording(window, request, recorder);
+        let mut read = if filtered {
+            os.capture_isolated_window(window, request, recorder)
+        } else {
+            os.capture_window_recording(window, request, recorder)
+        };
         if retake {
             read.attempts
                 .iter_mut()
@@ -372,8 +376,9 @@ async fn shoot<B: Os>(seen: &Seen<B>, read: &WindowRead) -> Option<(ShotRead, Du
     };
     let recorder = ShotRecorder::new();
     let recorded = recorder.clone();
+    let filtered = read.access.filter().is_some();
     let taken = seen.ask(limit + SHOT_GRACE, move |os, window| {
-        take(os, window, request, &recorded)
+        take(os, window, request, &recorded, filtered)
     });
     let shot = match taken.await {
         Ok(Some(shot)) => shot,
@@ -520,14 +525,12 @@ pub(crate) struct ImageSize {
     pub original: (u32, u32),
 }
 
-/// An encoded image, written to a file or held as a content part.
+/// The measured window image and its requested output.
 pub(crate) struct WindowImage {
     pub region: Option<crate::region::Region>,
     pub size: ImageSize,
     pub encoding: ScreenshotEncoding,
-    pub content: Option<Content>,
-    pub file: Option<String>,
-    pub capture_id: Option<String>,
+    pub output: wire::observe::WindowOutput,
     pub extent: Extent,
     pub composited: bool,
     pub overlay: Option<cua_driver_contract::AgentOverlayCapture>,
@@ -554,14 +557,18 @@ fn long_edge((w, h): (u32, u32), cap: u32, pixels: u64) -> u32 {
     edge
 }
 
-/// Encode, register and save the image, in that order. A failure stands in
-/// for the image.
+/// Apply the crop and delivery cap before handing the frame to the caller.
 fn deliver<B: Os>(
     os: &B,
     read: &mut WindowRead,
     window: WindowTarget,
     shot: WindowShot,
 ) -> Result<WindowImage, Refusal> {
+    if read.access.filter().is_some() && shot.composited {
+        return Err(crate::CaptureFilter::unavailable(
+            "Cannot isolate the requested window from overlapping surfaces",
+        ));
+    }
     let encoding = read.encoding;
     let (image, region) = match read.crop {
         Some(crop) => {
@@ -582,60 +589,17 @@ fn deliver<B: Os>(
     if region.is_none() && image.dimensions()? != (w, h) && (cap == 0 || native < cap) {
         cap = native;
     }
-    let (bytes, width, height) = image.encode(cap, encoding)?;
+    let image = image.into_capped(cap)?;
     let size = ImageSize {
-        delivered: (width, height),
+        delivered: (image.width, image.height),
         original: shot.pixels.native,
     };
-    let session = read.call.session();
-    let ended = session.is_some_and(crate::session::is_session_ended);
-    // The registry holds PNGs that actions may name, so not a JPEG, a preview
-    // or the read of a session that is gone.
-    let actionable = encoding == ScreenshotEncoding::Png && !read.view.observation_only && !ended;
-    let (content, unsaved, png) = match read.screenshot_out_file.take() {
-        Some(path) => {
-            let png = actionable.then(|| bytes.clone());
-            (None, Some((path, bytes)), png)
-        }
-        None => {
-            let content = image_content(&bytes, encoding);
-            (Some(content), None, actionable.then_some(bytes))
-        }
-    };
-    // Before any byte reaches the disk: the screen can lock at any moment.
-    os.admit_capture()?;
-    let (pid, window_id) = (window.pid.0, window.window.0);
-    let target = CaptureTarget::Window { pid, window_id };
-    let register = |png| {
-        register(
-            os,
-            session,
-            target,
-            png,
-            size.delivered,
-            size.original,
-            region,
-        )
-    };
-    let capture_id = png.map(register).transpose()?.flatten();
-    let file = match unsaved {
-        Some((path, bytes)) => match std::fs::write(&path, bytes) {
-            Ok(()) => Some(path),
-            Err(error) => {
-                let detail = format!("the image could not be written to {path}: {error}");
-                let refusal = Refusal::new(RefusalCode::CaptureUnavailable, detail);
-                return Err(refusal.effect(Effect::Failed));
-            }
-        },
-        None => None,
-    };
+    let output = wire::observe::window_output(os, read, window, image, size, region)?;
     Ok(WindowImage {
         region,
         size,
         encoding,
-        content,
-        file,
-        capture_id,
+        output,
         extent: shot.extent,
         composited: shot.composited,
         overlay: shot.overlay,
@@ -685,10 +649,27 @@ fn finish<B: Os>(
         window,
         mut walked,
         shot,
-        facts,
+        mut facts,
         background,
         timings,
     } = observed;
+    read.access
+        .admit_window(os, window.pid.0, window.window.0)?;
+    if let (Some(filter), Some(facts)) = (read.access.filter(), facts.as_mut()) {
+        // Adjacent, independently owned windows can carry a vault title even
+        // when the requested window itself is allowed.
+        use crate::os::NativeFacts;
+        let visible = |id: u64, pid: Option<u32>| {
+            os.window_owner(id).is_some_and(|owner| {
+                pid.is_none_or(|p| owner == p) && !filter.excludes_target(os, owner, Some(id))
+            })
+        };
+        match &mut facts.native {
+            NativeFacts::Linux { over, .. } => over.retain(|w| visible(w.id.0, w.pid)),
+            NativeFacts::Windows { owned, .. } => owned.retain(|(id, _)| visible(id.0, None)),
+            NativeFacts::Macos { .. } => {}
+        }
+    }
     let (pid, window_id) = window.key();
     let started = Instant::now();
     let attempts = shot.as_ref().map(|shot| shot.attempts.clone());
@@ -696,7 +677,7 @@ fn finish<B: Os>(
         None => (None, None),
         Some(shot) => match shot.and_then(|shot| deliver(os, &mut read, window, shot)) {
             Ok(image) => (Some(image), None),
-            Err(refusal) if read.crop.is_some() => {
+            Err(refusal) if read.crop.is_some() || read.access.filter().is_some() => {
                 return Err(refusal.target(window.pid.0, window.window.0))
             }
             Err(refusal) => (None, Some(refusal.target(window.pid.0, window.window.0))),

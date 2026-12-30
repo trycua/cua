@@ -8,11 +8,12 @@ unpacked or executed, and the install raises.
 
 from __future__ import annotations
 
-import base64
 import re
 import shlex
 from typing import Any
 from urllib.parse import urlsplit
+
+from ._shell import powershell
 
 
 def _checked(url: str, sha256: str) -> str:
@@ -86,11 +87,7 @@ try {{
 }}
 exit $code
 """
-    # Encoded, so that neither cmd.exe nor PowerShell reinterprets a quote.
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    return (
-        f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
-    )
+    return powershell(script)
 
 
 async def run_install(session: Any, command: str, what: str, *, timeout: float = 1800) -> None:

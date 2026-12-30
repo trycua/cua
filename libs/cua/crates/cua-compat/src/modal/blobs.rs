@@ -392,12 +392,13 @@ pub async fn serve_volume(
         Ok(c) => c,
         Err(why) => return plain(StatusCode::FORBIDDEN, why),
     };
-    let (Some(vid), Some(path), Some(lo), Some(hi), Some(key)) = (
+    let (Some(vid), Some(path), Some(lo), Some(hi), Some(key), Some(read)) = (
         claims["sub"].as_str(),
         claims["path"].as_str(),
         claims["lo"].as_u64(),
         claims["hi"].as_u64(),
         claims["key"].as_str(),
+        claims["read"].as_str(),
     ) else {
         return plain(StatusCode::BAD_REQUEST, "bad token");
     };
@@ -405,7 +406,7 @@ pub async fn serve_volume(
         return plain(StatusCode::NOT_FOUND, "no such volume");
     };
     let who = m.identity_of_key(key).await;
-    let cache_key = format!("{vid}/{path}");
+    let cache_key = format!("{read}/{vid}/{path}");
     let data = {
         let mut cache = m.live.vol_cache.lock().await;
         match cache.as_ref() {

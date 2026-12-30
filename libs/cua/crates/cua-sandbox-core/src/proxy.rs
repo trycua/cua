@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where one proxied request goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyRoute {
     /// Upstream URL for this request, path and query included
     /// (`https://provider.example/sb-mcp/mcp?x=1`).
@@ -43,6 +43,22 @@ pub struct ProxyRoute {
     /// Headers to set on the upstream request (credentials), replacing any
     /// the client sent under the same names.
     pub headers: Vec<(String, String)>,
+}
+
+/// Hand-written so that the credentials in the headers never reach a log or an
+/// error text: only the header names are shown.
+impl std::fmt::Debug for ProxyRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self { url, headers } = self;
+        f.debug_struct("ProxyRoute")
+            .field("url", url)
+            .field(
+                "headers",
+                &headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// The answer of a [`ProxyRouter`] for a request path.
@@ -88,6 +104,9 @@ pub enum Callers {
     ///   none. A web app opened through the forward sends the forward's own
     ///   origin (`http://127.0.0.1:<port>`) and keeps working; every other
     ///   origin is refused, other loopback ports included.
+    /// - What a page only loads (an image, a script) has no `Origin`.
+    ///   Browsers say in `Sec-Fetch-Site` that another site's page asked for
+    ///   it: refused too, unless it is a navigation (a link to the forward).
     /// - A reverse proxy on this computer (the share gateway) names the
     ///   address its visitor used in `X-Forwarded-Host`, so that origin
     ///   counts as the proxy's own too. A page cannot use this: a browser
@@ -115,8 +134,19 @@ impl Callers {
         {
             return Some("the request target must name localhost, 127.0.0.1 or [::1]");
         }
+        const OTHER_PAGE: &str = "requests from other web pages are refused";
         if !headers.contains_key(header::ORIGIN) {
-            return None;
+            let says = |name: &'static str, values: &[&str]| {
+                headers
+                    .get_all(name)
+                    .iter()
+                    .any(|v| values.iter().any(|want| v.as_bytes() == want.as_bytes()))
+            };
+            // The gateway's visitors come from the gateway's site.
+            let loaded_by_another = !headers.contains_key("x-forwarded-host")
+                && says("sec-fetch-site", &["cross-site", "same-site"])
+                && !says("sec-fetch-mode", &["navigate"]);
+            return loaded_by_another.then_some(OTHER_PAGE);
         }
         let own = only(headers, header::ORIGIN)
             .and_then(|o| o.split_once("://"))
@@ -126,7 +156,7 @@ impl Callers {
                         && only(headers, HeaderName::from_static("x-forwarded-host"))
                             .is_some_and(|h| authority.eq_ignore_ascii_case(h))
             });
-        (!own).then_some("requests from other web pages are refused")
+        (!own).then_some(OTHER_PAGE)
     }
 }
 
@@ -502,6 +532,19 @@ pub fn require_loopback_http(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_is_shown_without_its_credentials() {
+        let shown = format!(
+            "{:?}",
+            RouteDecision::Forward(ProxyRoute {
+                url: "https://p.example/mcp".into(),
+                headers: vec![("authorization".into(), "Bearer s3cret".into())],
+            })
+        );
+        assert!(shown.contains("authorization"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
     use cua_spacesd_client::accept::FailFirst;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -682,11 +725,19 @@ mod tests {
             .unwrap();
         let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nhost: local").await.unwrap();
-        let mut out = Vec::new();
-        tokio::time::timeout(Duration::from_secs(600), s.read_to_end(&mut out))
-            .await
-            .expect("the stalled connection is closed")
-            .unwrap();
+        // The simulated clock does not wait for the sockets, which are real:
+        // real time between the tries lets what they carry arrive.
+        let mut buf = [0u8; 256];
+        for _ in 0..500 {
+            match tokio::time::timeout(Duration::from_secs(600), s.read(&mut buf)).await {
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                // An answer before the close.
+                Ok(Ok(n)) if n > 0 => {}
+                // Closed, or reset for the request it left unread.
+                Ok(_) => return,
+            }
+        }
+        panic!("the stalled connection is not closed");
     }
 
     #[tokio::test]
@@ -851,6 +902,37 @@ mod tests {
             ("origin", "http://attacker.example"),
         ];
         assert_eq!(ask(&p, "/", &rebound).await, (403, false));
+    }
+
+    /// Images, scripts and the like of another page carry no `Origin`.
+    #[tokio::test]
+    async fn the_token_is_not_lent_to_what_another_page_loads() {
+        let p = with_token().await;
+        let host = p.local_addr().to_string();
+        for (site, mode, lent) in [
+            ("cross-site", "no-cors", false),
+            ("same-site", "no-cors", false),
+            // The forwarded app's own, a typed address and a followed link.
+            ("same-origin", "no-cors", true),
+            ("none", "navigate", true),
+            ("cross-site", "navigate", true),
+        ] {
+            let h = [
+                ("host", host.as_str()),
+                ("sec-fetch-site", site),
+                ("sec-fetch-mode", mode),
+            ];
+            let want = if lent { (200, true) } else { (403, false) };
+            assert_eq!(ask(&p, "/", &h).await, want, "{site} {mode}");
+        }
+        // The share gateway's visitors come from its site.
+        let shared = [
+            ("host", host.as_str()),
+            ("x-forwarded-host", "app.example"),
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "no-cors"),
+        ];
+        assert_eq!(ask(&p, "/", &shared).await, (200, true));
     }
 
     /// What the share gateway sends for a visitor of a shared web app.

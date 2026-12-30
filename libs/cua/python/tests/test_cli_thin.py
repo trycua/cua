@@ -7,6 +7,8 @@ import hashlib
 import importlib.util
 import io
 import os
+import subprocess
+import sys
 import tarfile
 import threading
 import zipfile
@@ -159,6 +161,19 @@ def test_a_mirror_password_is_refused_and_not_printed(cli, tmp_path, monkeypatch
     assert cli.BASE_ENV in str(error.value)
 
 
+@pytest.mark.parametrize(
+    "base",
+    ["/srv/mirror", "mirror.example/cua", "http://[mirror/cua", "user:hunter2@mirror.example/cua"],
+)
+def test_a_mirror_that_is_not_a_url_is_a_fetch_error(cli, tmp_path, monkeypatch, base):
+    _, manifest = served(cli, tmp_path)
+    monkeypatch.setenv(cli.BASE_ENV, base)
+    with pytest.raises(cli.FetchError) as error:
+        cli.fetch(manifest, quiet=True)
+    assert cli.BASE_ENV in str(error.value)
+    assert "hunter2" not in str(error.value)
+
+
 def test_the_copy_another_process_finished_first_is_used(cli, tmp_path, monkeypatch):
     _, manifest = served(cli, tmp_path)
     download = cli._download
@@ -193,11 +208,64 @@ def test_an_unwritable_cache_is_a_fetch_error(cli, tmp_path, monkeypatch):
 
 
 def test_platform_keys_match_the_release_archives(cli):
-    import sys
-
     sys.path.insert(0, str(SRC.parents[2]))
     try:
         import build_thin_wheel
     finally:
         sys.path.pop(0)
     assert cli.platform_key() in build_thin_wheel.PLATFORMS
+
+
+@pytest.mark.parametrize("extra", ["?sig=hunter2", "#hunter2"])
+def test_a_signed_mirror_url_is_refused_and_not_printed(cli, tmp_path, monkeypatch, extra):
+    path, manifest = served(cli, tmp_path)
+    monkeypatch.setenv(cli.BASE_ENV, (tmp_path / "nowhere").as_uri() + extra)
+    with pytest.raises(cli.FetchError) as error:
+        cli.fetch(manifest, quiet=True)
+    assert cli.BASE_ENV in str(error.value)
+    assert "hunter2" not in str(error.value)
+
+
+def test_a_mirror_url_that_cannot_be_sent_is_a_fetch_error(cli, tmp_path, monkeypatch):
+    _, manifest = served(cli, tmp_path)
+    monkeypatch.setenv(cli.BASE_ENV, "http://127.0.0.1:9/\u00fc/")
+    with pytest.raises(cli.FetchError, match="cannot download"):
+        cli.fetch(manifest, quiet=True)
+
+
+def test_an_unreadable_cached_copy_is_a_fetch_error(cli, tmp_path, monkeypatch):
+    _, manifest = served(cli, tmp_path)
+    cli.fetch(manifest, quiet=True)
+
+    def denied(*_args):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(cli, "_verified", denied)
+    with pytest.raises(cli.FetchError, match="cannot read"):
+        cli.fetch(manifest, quiet=True)
+
+
+def test_installed_never_downloads(cli, tmp_path, monkeypatch):
+    _, manifest = served(cli, tmp_path)
+    monkeypatch.setattr(cli, "release", lambda: manifest)
+    download = cli._download
+    monkeypatch.setattr(cli, "_download", lambda *a: pytest.fail("downloaded"))
+    assert cli.installed() is None
+    monkeypatch.setattr(cli, "_download", download)
+    exe = cli.fetch(quiet=True)
+    monkeypatch.setattr(cli, "_download", lambda *a: pytest.fail("downloaded"))
+    assert cli.installed() == exe
+    monkeypatch.setenv(cli.BINARY_ENV, str(tmp_path / "mine"))
+    assert cli.installed() == tmp_path / "mine"
+
+
+@pytest.mark.parametrize("command", ["fetch", "path"])
+def test_the_module_command_fails_when_there_is_no_cli(tmp_path, command):
+    """A Docker build that runs `python -m cua_cli fetch` must not pass without one."""
+    env = {**os.environ, "PYTHONPATH": str(SRC.parents[1]), "PYTHONDONTWRITEBYTECODE": "1"}
+    env["CUA_CLI_BINARY"] = str(tmp_path / "missing")
+    out = subprocess.run(
+        [sys.executable, "-m", "cua_cli", command], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60
+    )
+    assert out.returncode == 1
+    assert out.stdout == "" and "missing" in out.stderr

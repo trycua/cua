@@ -12,6 +12,7 @@ import time
 import types
 from http.client import HTTPConnection
 
+import psutil
 import pytest
 from bench_ui import _session, api
 
@@ -33,8 +34,12 @@ def child(monkeypatch):
 @pytest.fixture(autouse=True)
 def cua_home(monkeypatch, tmp_path):
     monkeypatch.setenv("CUA_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(api, "_sessions", {})
     return tmp_path / "home"
+
+
+def _use_session(monkeypatch, session):
+    """Let every pid be the window with ``session``."""
+    monkeypatch.setattr(_session, "load", lambda pid: session)
 
 
 @pytest.fixture
@@ -253,6 +258,26 @@ def test_launch_window_skips_warnings_before_the_startup_line(monkeypatch):
         child.wait()
 
 
+def test_a_window_that_prints_a_lot_after_its_start_does_not_stop(monkeypatch, tmp_path):
+    done = tmp_path / "done"
+    code = (
+        "import json, os, pathlib, sys\n"
+        "print(json.dumps({'pid': os.getpid(), 'port': 1234}))\n"
+        "sys.stdout.buffer.write(b'\\xff\\n')\n"  # not text
+        "for _ in range(4000): print('Gtk-WARNING: ' + 'x' * 100)\n"  # more than a pipe holds
+        f"pathlib.Path({str(done)!r}).touch()"
+    )
+    _, child = _launch(monkeypatch, code)
+    try:
+        child.wait(20)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the window is blocked on its own output")
+    finally:
+        child.kill()
+        child.wait()
+    assert done.exists()
+
+
 @pytest.mark.parametrize(
     "code, message",
     [
@@ -275,6 +300,39 @@ def test_a_failed_launch_leaves_no_window_behind(monkeypatch, code, message):
         assert re.search(message, str(error), re.DOTALL)
 
 
+def test_a_config_that_cannot_be_written_leaves_no_file_behind(monkeypatch, tmp_path):
+    # The file holds the token and the page.
+    directory = tmp_path / "configs"
+    directory.mkdir()
+    monkeypatch.setattr(api.tempfile, "tempdir", str(directory))
+    with pytest.raises(TypeError):
+        api.launch_window(html="x", title=object())
+    assert list(directory.iterdir()) == []
+
+    def full_disk(config, file):
+        file.write("{")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(api.json, "dump", full_disk)
+    with pytest.raises(OSError):
+        api.launch_window(html="x")
+    assert list(directory.iterdir()) == []
+
+
+def test_a_closed_window_does_not_stay_as_a_zombie(monkeypatch):
+    code = "import json, os; print(json.dumps({'pid': os.getpid(), 'port': 1234}))"
+    pid, child = _launch(monkeypatch, code)
+    # Not child.poll() or child.wait(): they would collect the process themselves.
+    deadline = time.monotonic() + 20
+    while psutil.pid_exists(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gone = not psutil.pid_exists(pid)
+    child.wait()
+    assert gone
+    with pytest.raises(RuntimeError, match="No bench-ui window"):
+        _session.load(pid)
+
+
 def test_failing_javascript_runs_once(child, monkeypatch):
     ran = []
 
@@ -287,7 +345,7 @@ def test_failing_javascript_runs_once(child, monkeypatch):
     sock = child._listen()
     window = types.SimpleNamespace(evaluate_js=evaluate_js)
     child._serve(child._control_app(window, ready, TOKEN), sock)
-    monkeypatch.setattr(api, "_sessions", {1: _session.Session(sock.getsockname()[1], TOKEN)})
+    _use_session(monkeypatch, _session.Session(sock.getsockname()[1], TOKEN))
     monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
 
     with pytest.raises(RuntimeError, match="ReferenceError: nope"):
@@ -295,9 +353,85 @@ def test_failing_javascript_runs_once(child, monkeypatch):
     assert ran == ["submitOrder(); nope()"]
 
 
+@pytest.fixture
+def silent_window(monkeypatch):
+    """A window that takes requests and never answers; its server, and the requests."""
+    requests = []
+    sock = socket.create_server(("127.0.0.1", 0))
+    opened = api._opener.open
+    monkeypatch.setattr(api._opener, "open", lambda req, timeout: opened(req, timeout=0.3))
+    _use_session(monkeypatch, _session.Session(sock.getsockname()[1], TOKEN))
+
+    def start(hang_up):
+        held = []
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = sock.accept()
+                except OSError:
+                    return
+                requests.append(connection.recv(65536))
+                if hang_up:
+                    connection.close()
+                else:
+                    held.append(connection)
+
+        threading.Thread(target=serve, daemon=True).start()
+        return requests
+
+    yield start
+    sock.close()
+
+
+@pytest.mark.parametrize("hang_up", [True, False], ids=["hangs-up", "hangs"])
+@pytest.mark.parametrize(
+    "call, message",
+    [
+        (lambda: api.execute_javascript(1, "js"), "Failed to execute JavaScript"),
+        (lambda: api.get_element_rect(1, "#x"), "Failed to get element rect"),
+    ],
+    ids=["eval", "rect"],
+)
+def test_a_window_that_does_not_answer_is_a_runtime_error(silent_window, hang_up, call, message):
+    requests = silent_window(hang_up)
+    with pytest.raises(RuntimeError, match=message):
+        call()
+    assert len(requests) == 1
+
+
+def _rect_of(child, monkeypatch, evaluate_js):
+    ready = threading.Event()
+    ready.set()
+    sock = child._listen()
+    window = types.SimpleNamespace(evaluate_js=evaluate_js)
+    child._serve(child._control_app(window, ready, TOKEN), sock)
+    _use_session(monkeypatch, _session.Session(sock.getsockname()[1], TOKEN))
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+    return api.get_element_rect(1, "#x")
+
+
+def test_an_element_that_does_not_exist_has_no_rect(child, monkeypatch):
+    assert _rect_of(child, monkeypatch, lambda js: None) is None
+
+
+def test_an_element_that_appears_late_is_found(child, monkeypatch):
+    rect = {"x": 1, "y": 2, "width": 3, "height": 4}
+    answers = [None, None, rect]
+    assert _rect_of(child, monkeypatch, lambda js: answers.pop(0)) == rect
+
+
+def test_a_bad_selector_is_an_error(child, monkeypatch):
+    def evaluate_js(js):
+        raise RuntimeError("SyntaxError: not a valid selector")
+
+    with pytest.raises(RuntimeError, match="not a valid selector"):
+        _rect_of(child, monkeypatch, evaluate_js)
+
+
 def test_javascript_is_sent_again_until_the_window_is_ready(monkeypatch):
     answers = [{"error": "window_not_ready"}, {"error": "window_not_ready"}, {"result": None}]
-    monkeypatch.setattr(api, "_sessions", {1: _session.Session(1, TOKEN)})
+    _use_session(monkeypatch, _session.Session(1, TOKEN))
     monkeypatch.setattr(api, "_post_json", lambda *args: answers.pop(0))
     assert api.execute_javascript(1, "js") is None
     assert not answers
@@ -329,3 +463,153 @@ def test_a_page_that_never_answers_does_not_block_other_calls(child):
     finally:
         release.set()
         stuck.join(5)
+
+
+def test_a_script_larger_than_a_megabyte_runs(control, monkeypatch):
+    port, ran = control
+    _use_session(monkeypatch, _session.Session(port, TOKEN))
+    script = "/*" + "x" * (3 * 1024 * 1024) + "*/ 42"
+    assert api.execute_javascript(1, script) == 42
+    assert ran == [script]
+
+
+@pytest.mark.parametrize("path", ["/eval", "/rect"])
+@pytest.mark.parametrize("body", ["[]", "null", '"text"', "7", "{"])
+def test_a_body_that_is_not_an_object_is_a_bad_request(control, path, body):
+    port, ran = control
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("POST", path, body, {"Authorization": f"Bearer {TOKEN}"})
+        response = connection.getresponse()
+        assert response.status == 400
+        assert json.loads(response.read()) == {"error": "invalid_json"}
+    finally:
+        connection.close()
+    assert not ran
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda pid: api.execute_javascript(pid, "secret()"),
+        lambda pid: api.get_element_rect(pid, "#x"),
+    ],
+    ids=["eval", "rect"],
+)
+def test_calls_for_a_closed_window_go_nowhere(monkeypatch, tmp_path, call):
+    # Any local user can get the port of a closed window. They must not see the
+    # code, nor answer in place of the window.
+    close = tmp_path / "close"
+    with socket.create_server(("127.0.0.1", 0)) as successor:
+        code = (
+            "import json, os, pathlib, time\n"
+            f"print(json.dumps({{'pid': os.getpid(), 'port': {successor.getsockname()[1]}}}))\n"
+            f"while not pathlib.Path({str(close)!r}).exists(): time.sleep(0.01)"
+        )
+        pid, child = _launch(monkeypatch, code)
+        close.touch()
+        child.wait(20)
+        monkeypatch.setattr(api, "_post_json", lambda *args: pytest.fail("sent to the port"))
+        with pytest.raises(RuntimeError, match="No bench-ui window"):
+            call(pid)
+
+
+# A pywebview whose window opens, or that finds no GUI toolkit.
+FAKE_WEBVIEW = """
+import os, sys, time
+
+class Window: pass
+
+class Event(list):
+    __iadd__ = lambda self, item: self.append(item) or self
+
+def create_window(*args, **kwargs):
+    global window
+    window = Window()
+    window.events = Window()
+    window.events.loaded, window.events.shown = Event(), Event()
+    return window
+
+def start(**kwargs):
+    if os.environ.get("NO_GUI"):
+        time.sleep(0.5)
+        raise RuntimeError("You must have either QT or GTK")
+    for handler in window.events.shown:
+        handler()
+    time.sleep(60)
+"""
+
+
+@pytest.fixture
+def real_child(monkeypatch, tmp_path):
+    """Run the real child with a fake pywebview, and stop it at the end."""
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "webview.py").write_text(FAKE_WEBVIEW, encoding="utf-8")
+    package = os.path.dirname(os.path.dirname(api.__file__))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(modules), package]))
+    children = []
+    real_popen = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        children.append(real_popen(*args, **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(api.subprocess, "Popen", popen)
+    yield children
+    for process in children:
+        process.kill()
+        process.wait()
+
+
+def test_a_window_that_cannot_open_is_a_failed_launch(real_child, monkeypatch):
+    monkeypatch.setenv("NO_GUI", "1")
+    with pytest.raises(RuntimeError, match="(?s)did not start.*You must have either QT or GTK"):
+        api.launch_window(html="x")
+
+
+@pytest.mark.parametrize("module", ["json.py", "webview.py", "bench_ui/child.py"])
+def test_a_launch_runs_no_module_of_the_working_directory(
+    real_child, monkeypatch, tmp_path, module
+):
+    # For example a folder of downloaded task files.
+    planted = tmp_path / "work" / module
+    planted.parent.mkdir(parents=True)
+    (planted.parent / "__init__.py").touch()
+    ran = tmp_path / "ran"
+    planted.write_text(f"open({str(ran)!r}, 'w').close()", encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "work")
+    try:
+        api.launch_window(html="x")
+    finally:
+        assert not ran.exists()
+
+
+def test_a_script_that_is_not_ascii_reaches_webkitgtk_whole(control, monkeypatch):
+    # pywebview gives WebKitGTK the length in characters; WebKit takes that many bytes.
+    port, ran = control
+    _use_session(monkeypatch, _session.Session(port, TOKEN))
+    script = "document.title = '\u4f60\u597d\u4e16\u754c \U0001f600'; \"\\n\""
+    assert api.execute_javascript(1, script) == 42
+    (js,) = ran
+    assert js.encode("utf-8")[: len(js)] == js.encode("utf-8")
+    assert js.startswith("eval(") and js.endswith(")")
+    assert json.loads(js[len("eval(") : -1]) == script
+
+
+@pytest.mark.parametrize("space", ["Screen", "desktop", None])
+def test_an_unknown_space_is_refused(control, monkeypatch, space):
+    # It was taken for "window", so a click at the result missed the element.
+    port, ran = control
+    _use_session(monkeypatch, _session.Session(port, TOKEN))
+    with pytest.raises(ValueError, match="space must be"):
+        api.get_element_rect(1, "#x", space=space)
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        body = json.dumps({"selector": "#x", "space": space})
+        connection.request("POST", "/rect", body, {"Authorization": f"Bearer {TOKEN}"})
+        response = connection.getresponse()
+        assert (response.status, json.loads(response.read())) == (400, {"error": "unknown_space"})
+    finally:
+        connection.close()
+    assert not ran

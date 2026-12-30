@@ -19,6 +19,9 @@ export const EVENT_EXIT = 3
 export interface ExitInfoLike {
   code?: number
   signal?: string
+  /** The terminating signal's number on the guest's OS, also for one `signal` has no name for (SIGSEGV). */
+  signalNumber?: number
+  signalName?: string
   timedOut: boolean
   error?: string
   success: boolean

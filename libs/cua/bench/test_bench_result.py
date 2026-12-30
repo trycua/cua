@@ -6,15 +6,22 @@ on the committed baselines and runs (no Spaces):
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import glob
+import importlib.util
+import io
 import json
 import os
+import random
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -299,6 +306,286 @@ class Runner(unittest.TestCase):
             p = subprocess.run([sys.executable, os.path.join(HERE, "cuabench.py"), "check", os.path.join(d, "result.json"), "--baseline", "rollouts/check.py"], capture_output=True, text=True)
             self.assertEqual(p.returncode, 2)
             self.assertIn("no perf guard", p.stderr)
+
+
+def script(*path):
+    """A bench's own Python file, as a module."""
+    spec = importlib.util.spec_from_file_location("bench_" + re.sub(r"\W", "_", path[0]), os.path.join(HERE, *path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def stub(folder, name, text):
+    path = os.path.join(folder, name)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o755)
+
+
+def done(rc=0, out=""):
+    return subprocess.CompletedProcess([], rc, out, "")
+
+
+class PoolSessions(unittest.TestCase):
+    def wait(self, state, clock):
+        """pool_sessions on one run of one job, whose state never changes."""
+
+        def run(argv, **_):
+            return done(out="run r1\n") if argv[0] == "bash" else done(out=json.dumps({"jobs": [{"state": state}]}))
+
+        times = iter(clock)
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.dict(os.environ, SITE="http://site"),
+            mock.patch.object(cuabench.subprocess, "run", side_effect=run),
+            mock.patch.object(cuabench.time, "time", side_effect=lambda: next(times)),
+            mock.patch.object(cuabench.time, "sleep"),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            return cuabench.pool_sessions(None, 1, {"CUA": "cua"}, d, os.path.join(d, "log"))
+
+    def test_a_canceled_job_has_ended(self):
+        # One look at the clock for the deadline, one spare: no second poll.
+        self.assertEqual(self.wait("canceled", [0, 1]), 0)
+
+    def test_jobs_that_never_end_fail_the_run(self):
+        self.assertEqual(self.wait("running", [0, 10**9]), 1)
+
+
+class RepoCloneTrials(unittest.TestCase):
+    URL = "https://example.com/a repo"
+
+    def setUp(self):
+        self.bench = script("repo-clone", "bench.py")
+        err = contextlib.redirect_stderr(io.StringIO())
+        err.__enter__()
+        self.addCleanup(err.__exit__, None, None, None)
+
+    def space(self, answer):
+        """A Space that answers each command with answer(command)."""
+        s = types.SimpleNamespace(commands=[], deleted=False, create=lambda: None, helper_log=lambda: "")
+
+        def execute(command):
+            s.commands.append(command)
+            return answer(command)
+
+        def delete():
+            s.deleted = True
+
+        s.exec, s.delete = execute, delete
+        return s
+
+    def trial(self, answer):
+        s = self.space(answer)
+        with mock.patch.object(self.bench, "remote_head", return_value="h"):
+            return s, self.bench.trial(lambda: s, None, "off", self.URL, None)
+
+    def test_a_trial_deletes_its_own_clone_only(self):
+        s, _ = self.trial(lambda c: done())
+        clone = next(c for c in s.commands if "git clone" in c)
+        self.assertIn(f"'{self.URL}'", clone)
+        where = re.search(r"/tmp/bench-clone-\w+", clone).group()
+        self.assertEqual(s.commands[-1], f"rm -rf {where}")
+        self.assertTrue(s.deleted)
+
+    def test_a_space_that_hangs_is_deleted_and_the_bench_goes_on(self):
+        def hang(command):
+            raise subprocess.TimeoutExpired(command, 1)
+
+        s, out = self.trial(hang)
+        self.assertFalse(out["ok"])
+        self.assertTrue(s.deleted)
+
+    def canary(self, answer):
+        return self.bench.canary(lambda: self.space(answer), None, self.URL)
+
+    def test_a_canary_that_proves_nothing_does_not_pass(self):
+        self.assertFalse(self.canary(lambda c: done(1))["ok"])
+        # The object was never written, so no clone can hold it.
+        self.assertFalse(self.canary(lambda c: done(1 if "cat-file" in c else 0))["ok"])
+
+    def test_a_canary_passes_and_fails(self):
+        def answer(seen):
+            return lambda c: done(0 if seen or "cat-file" not in c else 1, "a" * 40 if "hash-object" in c else "")
+
+        self.assertTrue(self.canary(answer(False))["ok"])
+        self.assertFalse(self.canary(answer(True))["ok"])
+
+    def test_a_failed_canary_fails_the_bench(self):
+        for ok in (True, False):
+            with (
+                tempfile.TemporaryDirectory() as d,
+                mock.patch.object(self.bench, "prepare"),
+                mock.patch.object(self.bench, "trial", return_value={"ok": True}),
+                mock.patch.object(self.bench, "canary", return_value={"ran": True, "ok": ok}),
+            ):
+                args = ["--repos", "small", "--cases", "off", "--n", "1", "--canary", "--home", d]
+                self.assertEqual(self.bench.main([*args, "--out", os.path.join(d, "o.json")]), 0 if ok else 1)
+
+
+class PoolChaos(unittest.TestCase):
+    def test_no_fault_stops_the_shell_that_injects_it(self):
+        chaos = script("pool-chaos", "chaos.py")
+        commands = []
+
+        def sh(command, **_):
+            commands.append(command)
+            return 0, "", ""
+
+        node = types.SimpleNamespace(w="/work", relay_ip="192.0.2.1", nic="eth0", sh=sh)
+        for kind in ("kill_spacesd", "stop", "tunnel", "mem"):
+            _, heal = chaos.fault(node, kind, random.Random(1))
+            heal()
+        patterns = [(p, c) for c in commands for p in re.findall(r"p(?:kill|grep) [^;)|]*?-f '?([^';]+)'?", c)]
+        self.assertGreaterEqual(len(patterns), 6)
+        for pattern, command in patterns:
+            self.assertIsNone(re.search(pattern, command), command)
+        for pattern, target in (
+            (patterns[0][0], "/opt/cua-spacesd --home /work/home"),
+            ("[t]unnel.sh", "bash tunnel.sh"),
+            ("[s]tress-ng", "stress-ng --vm 2"),
+        ):
+            self.assertIn(pattern, [p for p, _ in patterns])
+            self.assertRegex(target, pattern)
+
+
+# A `cua` with files for Spaces and a daemon that ends on `daemon stop` (or
+# by itself, so a failed test leaves nothing running).
+FAKE_CUA = """#!/bin/bash
+S="$FAKE_STATE"
+case "$1 $2" in
+"daemon start") rm -f "$S/stop"; : >"$S/up"; for _ in $(seq 1 600); do [ -e "$S/stop" ] && break; sleep 0.1; done; rm -f "$S/up" ;;
+"daemon status") [ -e "$S/up" ] ;;
+"daemon stop") : >"$S/stop"; for _ in $(seq 1 50); do [ -e "$S/up" ] || break; sleep 0.1; done ;;
+"sb create") case "$5" in $FAKE_FAIL) exit 1 ;; esac; : >"$S/spaces/$5" ;;
+"sb rm") rm -f "$S/spaces/$3" ;;
+"sb ls") ls "$S/spaces" | python3 -c 'import json, sys; print(json.dumps([{"name": n.strip(), "state": "running"} for n in sys.stdin]))' ;;
+"sb checkpoints") echo "[]" ;;
+esac
+"""
+
+
+class SpacesStartup(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.out = os.path.join(self.dir, "out")
+        self.state = os.path.join(self.dir, "state")
+        os.makedirs(os.path.join(self.state, "spaces"))
+        stub(self.dir, "cua", FAKE_CUA)
+        # MemAvailable and PSS: /proc is not on every machine.
+        stub(self.dir, "awk", "#!/bin/sh\necho 8000\n")
+        stub(self.dir, "pgrep", "#!/bin/sh\nexit 1\n")
+        stub(self.dir, "rollout_bench", '#!/bin/sh\necho \'{"summary": true, "failed": 0, "errors": 0, "p95": 1, "p50": 1}\'\n')
+        # The daemon must not outlive a test that fails.
+        self.addCleanup(lambda: open(os.path.join(self.state, "stop"), "w").close())
+
+    def bench(self, phase, fail="-"):
+        env = dict(
+            os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", CUA=os.path.join(self.dir, "cua"), OUT=self.out,
+            FAKE_STATE=self.state, FAKE_FAIL=fail, N="1", NCKPT="1", SETTLE="0", DENSITY_STEP="1", DENSITY_MAX="1",
+            DENSITY_KINDS="gvisor", ROLLOUT_BENCH=os.path.join(self.dir, "rollout_bench"), VMD_MAX="1",
+        )  # fmt: skip
+        env.pop("VMD_LABEL", None)
+        with open(os.devnull, "w") as null:
+            return subprocess.run(
+                ["bash", os.path.join(HERE, "spaces-startup", "bench.sh"), phase], env=env, stdout=null, stderr=null, timeout=40
+            ).returncode
+
+    def assert_nothing_left(self):
+        self.assertFalse(os.path.exists(os.path.join(self.state, "up")), "the daemon still runs")
+        self.assertEqual(os.listdir(os.path.join(self.state, "spaces")), [])
+
+    def summary(self):
+        with open(os.path.join(self.out, "summary.json")) as f:
+            return json.load(f)
+
+    def test_density_ends(self):
+        self.assertEqual(self.bench("density"), 0)
+        self.assertEqual(self.summary()["density-gvisor"]["running"], 1)
+        self.assert_nothing_left()
+
+    def test_a_second_run_replaces_its_own_samples_only(self):
+        os.mkdir(self.out)
+        with open(os.path.join(self.out, "microvm-cold.jsonl"), "w") as f:
+            f.write('{"ms": 5, "rc": 0}\n')
+        for _ in range(2):
+            self.assertEqual(self.bench("gvisor"), 0)
+        s = self.summary()
+        self.assertEqual((s["gvisor-start"]["n"], s["prepare"]["n"], s["microvm-cold"]["n"]), (1, 2, 1))
+        self.assert_nothing_left()
+
+    def test_a_failed_run_leaves_nothing(self):
+        self.assertEqual(self.bench("gvisor", fail="bench-gsrc"), 1)
+        self.assert_nothing_left()
+
+    def test_vm_density_names_its_run_after_the_host(self):
+        self.bench("vm-density")
+        names = [n for n in os.listdir(self.out) if n.startswith("vm-density-")]
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], r"^vm-density-\d+g-\d+c\.jsonl$")
+
+
+# A docker that runs `exec` commands as `sh -c` here, with /tmp as a folder.
+FAKE_DOCKER = """#!/bin/bash
+echo "$*" >>"$FAKE_STATE/calls"
+case "$1" in
+run) echo "$CUA_ENV_TOKEN" >"$FAKE_STATE/token"; echo cid1 ;;
+container) exit 1 ;;
+inspect) echo healthy ;;
+exec) for a in "$@"; do last="$a"; done
+  case "$last" in *"cat >"*) cat >/dev/null ;; *"wc -l"*) echo "${FAKE_LINES:-0}" ;; *grep*) exit "${FAKE_READY:-0}" ;; esac ;;
+esac
+"""
+
+
+class StreamingSpace(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.tmp = os.path.join(self.dir, "tmp")
+        os.mkdir(self.tmp)
+        stub(self.dir, "docker", FAKE_DOCKER)
+        stub(self.dir, "nc", "#!/bin/sh\n")
+        stub(self.dir, "sleep", "#!/bin/sh\n")
+
+    def run_script(self, *args, **env):
+        env = dict(os.environ, PATH=f"{self.dir}:{os.environ['PATH']}", TMPDIR=self.tmp, FAKE_STATE=self.dir, **env)
+        for k in ("CUA_BENCH_CONTAINER", "CUA_BENCH_DRIVER_BIN"):
+            env.pop(k, None)
+        path = os.path.join(HERE, "streaming", "scripts", "space.sh")
+        return subprocess.run(["bash", path, *args], env=env, capture_output=True, text=True, umask=0o022)
+
+    def read(self, name):
+        with open(os.path.join(self.dir, name)) as f:
+            return f.read()
+
+    def test_the_token_is_strong_and_private(self):
+        self.assertEqual(self.run_script("start").returncode, 0)
+        token = self.read("token").strip()
+        self.assertRegex(token, r"^bench-[0-9a-f]{48}$")
+        self.assertNotIn(token, self.read("calls"))
+        self.assertIn(f"CUA_ENV_TOKEN={token}", self.run_script("env").stdout)
+        for folder, _, files in os.walk(self.tmp):
+            for name in files:
+                self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700, folder)
+                self.assertEqual(stat.S_IMODE(os.stat(os.path.join(folder, name)).st_mode), 0o600, name)
+
+    def test_a_planted_state_folder_is_refused(self):
+        planted = os.path.join(self.dir, "planted")
+        os.mkdir(planted)
+        os.symlink(planted, os.path.join(self.tmp, f"cua-bench-space-{os.getuid()}"))
+        self.assertNotEqual(self.run_script("start").returncode, 0)
+        self.assertEqual(os.listdir(planted), [])
+
+    def test_a_fixture_that_never_starts_is_an_error(self):
+        self.assertEqual(self.run_script("start").returncode, 0)
+        self.assertEqual(self.run_script("fixture", "video").returncode, 0)
+        self.assertFalse(re.search(r"^cp ", self.read("calls"), re.M), "docker cp does not reach a gVisor guest")
+        self.assertNotEqual(self.run_script("fixture", "video", FAKE_READY="1").returncode, 0)
 
 
 if __name__ == "__main__":

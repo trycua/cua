@@ -139,6 +139,7 @@ closed option set -- see `cua_bench_s1.agentic.cua_bench_basic_env`.
 """
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -468,6 +469,10 @@ def _drag_distractors(gold: ActionRecord, elements: list[DomElement]) -> list[Ac
     return out
 
 
+#: Roles whose clicks differ by where in the element they land.
+_POSITION_ROLES = ("Slider", "Generic")
+
+
 def build_candidates(
     *,
     gold: ActionRecord,
@@ -480,6 +485,10 @@ def build_candidates(
     distractors, in priority order (cross-parameterization oracle actions
     first -- the hardest -- then same-target type confusions, then real
     alternative on-page targets), deterministically shuffled and capped.
+
+    A peer action that does what `gold` does is left out: the same kind of
+    action on the same element, some pixels away, is a correct answer too, and
+    as an option it would carry a wrong label.
 
     Returns a list whose first-and-only gold entry is `gold` itself; ordering
     of the returned list is already shuffled, so gold's position carries no
@@ -496,7 +505,15 @@ def build_candidates(
                 seen.add(k)
                 ordered.append(r)
 
-    add([p for p in peer_actions if p.kind == gold.kind])
+    def is_gold(p: ActionRecord) -> bool:
+        return (
+            gold_target is not None
+            and gold_target.role not in _POSITION_ROLES
+            and gold.kind in ("ClickAction", "RightClickAction", "DoubleClickAction")
+            and target_element(p, elements) is gold_target
+        )
+
+    add([p for p in peer_actions if p.kind == gold.kind and not is_gold(p)])
     add([p for p in peer_actions if p.kind != gold.kind])
     add(_same_target_variants(gold))
     if gold.kind == "DragAction":
@@ -757,7 +774,9 @@ async def record_episode(
     try:
         await env.reset(task_id=task_index)
         session = env.session
-        pid = await _first_window_pid(session)
+        pid = await first_window_pid(session)
+        if pid is None:
+            raise RuntimeError("no task window found in the live session snapshot")
         if fit_layout:
             fitted = await fit_window_layout(session, pid) is not None
         offset = await _window_offset(session, pid)
@@ -789,7 +808,7 @@ async def record_episode(
         session.execute_action = recording_execute
         await env.solve()
         session.execute_action = original_execute
-        reward = _scalar_reward(await env.evaluate())
+        reward = scalar_reward(await env.evaluate())
     finally:
         await env.close()
 
@@ -806,29 +825,36 @@ async def record_episode(
     )
 
 
-def _scalar_reward(result: Any) -> float | None:
-    """cua-bench evaluators return `[1.0]`/`[0.0]`, a bare float, or a dict."""
+def scalar_reward(result: Any) -> float | None:
+    """cua-bench evaluators return `[1.0]`/`[0.0]`, a bare float, or a dict.
+
+    Raises `ValueError` for NaN or infinity: that is a broken grader, not a
+    failed or solved task."""
     if isinstance(result, (list, tuple)):
-        vals = [v for v in result if isinstance(v, (int, float))]
-        return float(sum(vals) / len(vals)) if vals else None
-    if isinstance(result, bool):
-        return 1.0 if result else 0.0
+        vals = [scalar_reward(v) for v in result if isinstance(v, (int, float))]
+        return sum(vals) / len(vals) if vals else None
     if isinstance(result, (int, float)):
+        if not math.isfinite(result):
+            raise ValueError(f"the grader returned a reward that is not finite: {result}")
         return float(result)
     if isinstance(result, dict):
         for k in ("reward", "score", "success"):
             if k in result:
-                return _scalar_reward(result[k])
+                return scalar_reward(result[k])
     return None
 
 
-async def _first_window_pid(session: Any) -> str:
-    """The pid of the real task window the env's setup actually launched."""
-    snapshot = await session.get_snapshot()
+async def first_window_pid(session: Any) -> str | None:
+    """The pid of the real task window the env's setup actually launched, or
+    `None` if there is none or the session cannot list its windows."""
+    get_snapshot = getattr(session, "get_snapshot", None)
+    if get_snapshot is None:
+        return None
+    snapshot = await get_snapshot()
     for win in getattr(snapshot, "windows", []) or []:
         if str(getattr(win, "pid", "-1")) != "-1":
             return str(win.pid)
-    raise RuntimeError("no task window found in the live session snapshot")
+    return None
 
 
 async def _window_offset(session: Any, pid: str) -> tuple[int, int]:

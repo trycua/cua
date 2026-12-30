@@ -56,6 +56,7 @@ ALLOWED_SKIPS = (
     "playwright is not installed",
     "Lume runs on macOS hosts only",
 )
+LANGS = ("py", "ts", "rust")
 STATUS_ICON = {
     "pass": "pass",
     "fail": "FAIL",
@@ -64,6 +65,17 @@ STATUS_ICON = {
     "xpass": "XPASS",
     "missing": "—",
 }
+
+
+def requested(lanes: list[str]) -> set[str]:
+    """The lanes a run must have results for: the docs lane has no gate of its
+    own, it runs with hermetic."""
+    return set(lanes) | ({"docs"} if "hermetic" in lanes else set())
+
+
+def known_lanes() -> set[str]:
+    reg = json.loads((SUITE / "scenarios.json").read_text())
+    return set(GATES) | {lane for sc in reg["scenarios"] for lane in sc["lanes"]}
 
 
 def sh(cmd: list[str], env: dict, cwd: Path, timeout: int) -> int:
@@ -278,6 +290,8 @@ def expected(sc: dict, lane: str, lang: str) -> bool:
 
 
 def load(out: Path) -> list[dict]:
+    """Every recorded result. A line that cannot be read (a writer that died
+    mid-line) is a failure: the result it held is lost."""
     rows = []
     for f in sorted(out.glob("*.jsonl")):
         if f.name == "docs-blocks.jsonl":  # the docs coverage manifest (docs/coverage.py)
@@ -287,9 +301,15 @@ def load(out: Path) -> list[dict]:
                 try:
                     rows.append(json.loads(line))
                 except json.JSONDecodeError:
-                    print(
-                        f"warning: unreadable result line in {f.name}: {line[:120]}",
-                        file=sys.stderr,
+                    rows.append(
+                        {
+                            "scenario": "unreadable-result",
+                            "lane": "-",
+                            "lang": f.stem,
+                            "test": f"{f.name}: {line[:120]}",
+                            "status": "fail",
+                            "reason": "a result line is not valid JSON",
+                        }
                     )
     return rows
 
@@ -315,7 +335,7 @@ def render(out: Path, lanes: list[str] | None) -> tuple[str, list[str]]:
     problems = []
     for sc in reg["scenarios"]:
         for lane in sc["lanes"]:
-            if lanes and lane not in lanes and not (lane == "docs" and "hermetic" in lanes):
+            if lanes and lane not in requested(lanes):
                 continue
             cells = []
             for lang in all_langs:
@@ -356,7 +376,7 @@ def skip_problems(rows: list[dict], lanes: list[str]) -> list[str]:
     return [
         f"unexpected skip in requested lane: {r['scenario']}/{r['lane']}/{r['lang']}: {r['reason']}"
         for r in rows
-        if r["lane"] in lanes
+        if r["lane"] in requested(lanes)
         and r["status"] == "skip"
         and not any(a in r.get("reason", "") for a in ALLOWED_SKIPS)
     ]
@@ -369,7 +389,7 @@ def strict_problems(out: Path, lanes: list[str], langs: list[str]) -> list[str]:
     seen = {(r["scenario"], r["lane"], r["lang"]) for r in rows}
     for sc in reg["scenarios"]:
         for lane in sc["lanes"]:
-            if lane not in lanes:
+            if lane not in requested(lanes):
                 continue
             for lang in sc["langs"]:
                 if (
@@ -393,12 +413,11 @@ def docs_coverage(out: Path, lanes: list[str], langs: list[str]) -> list[str]:
     sys.path.insert(0, str(SUITE / "docs"))
     import coverage  # noqa: PLC0415
 
-    ran = set(lanes) | ({"docs"} if "hermetic" in lanes else set())
     rows, problems = coverage.join(
         coverage.extract.all_blocks(),
         coverage.load_results(out),
         coverage.extract.load_policy(),
-        ran,
+        requested(lanes),
     )
     (out / "docs-coverage.json").write_text(json.dumps(rows, indent=1) + "\n")
     if rows:
@@ -535,6 +554,11 @@ def main() -> int:
     a.out = a.out.resolve() if a.out else None
     lanes = [x for x in a.lanes.split(",") if x]
     langs = [x for x in a.langs.split(",") if x]
+    # A misspelled or empty selection would run nothing and end green.
+    for what, chosen, known in (("lane", lanes, known_lanes()), ("language", langs, set(LANGS))):
+        unknown = sorted(set(chosen) - known)
+        if unknown or not chosen:
+            ap.error(f"{'unknown' if unknown else 'no'} {what} {', '.join(unknown)}".rstrip())
     out = (
         a.out
         or Path(os.environ.get("RUNNER_TEMP") or os.environ.get("TMPDIR") or "/tmp")

@@ -134,12 +134,23 @@ impl Target {
 /// One mesh client node per relay, shared by every link of this process.
 #[derive(Default)]
 struct Dialers {
-    by_relay: tokio::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            Result<Arc<cua_mesh::dialer::Dialer>, std::time::Instant>,
-        >,
-    >,
+    by_relay: std::sync::Mutex<std::collections::HashMap<String, Arc<RelayDialer>>>,
+}
+
+/// The node on one relay's mesh. Its lock is held while the node starts, so
+/// the links to that relay share one start, and those to others never wait
+/// for it.
+type RelayDialer = tokio::sync::Mutex<DialerState>;
+
+#[derive(Default)]
+enum DialerState {
+    #[default]
+    New,
+    Up(Arc<cua_mesh::dialer::Dialer>),
+    /// The relay says it has no mesh (when it did).
+    NoMesh(std::time::Instant),
+    /// It could not be joined (when, and why).
+    Failed(std::time::Instant, String),
 }
 
 static DIALERS: std::sync::LazyLock<Dialers> = std::sync::LazyLock::new(Dialers::default);
@@ -147,13 +158,24 @@ static DIALERS: std::sync::LazyLock<Dialers> = std::sync::LazyLock::new(Dialers:
 /// How long a relay without a mesh is not asked again.
 const NO_MESH_RECHECK: Duration = Duration::from_secs(600);
 
+/// How long a start that failed (the relay restarts, or the network is down)
+/// answers the links that ask next, among them those that waited for it.
+const FAILED_RECHECK: Duration = Duration::from_secs(5);
+
 impl Dialers {
     async fn get(&self, relay: &str) -> Result<Arc<cua_mesh::dialer::Dialer>, LinkError> {
-        let mut map = self.by_relay.lock().await;
-        match map.get(relay) {
-            Some(Ok(d)) => return Ok(d.clone()),
-            Some(Err(at)) if at.elapsed() < NO_MESH_RECHECK => {
+        let slot = {
+            let mut map = self.by_relay.lock().expect("dialers");
+            map.entry(relay.to_owned()).or_default().clone()
+        };
+        let mut state = slot.lock().await;
+        match &*state {
+            DialerState::Up(d) => return Ok(d.clone()),
+            DialerState::NoMesh(at) if at.elapsed() < NO_MESH_RECHECK => {
                 return Err(LinkError::Unreachable(format!("{relay} has no mesh")));
+            }
+            DialerState::Failed(at, why) if at.elapsed() < FAILED_RECHECK => {
+                return Err(LinkError::Unreachable(why.clone()));
             }
             _ => {}
         }
@@ -167,12 +189,17 @@ impl Dialers {
         {
             Ok(d) => {
                 let d = Arc::new(d);
-                map.insert(relay.to_owned(), Ok(d.clone()));
+                *state = DialerState::Up(d.clone());
                 Ok(d)
             }
             Err(e) => {
-                map.insert(relay.to_owned(), Err(std::time::Instant::now()));
-                Err(LinkError::Unreachable(format!("mesh {relay}: {e}")))
+                let why = format!("mesh {relay}: {e}");
+                let now = std::time::Instant::now();
+                *state = match e {
+                    cua_mesh::Error::Unsupported(_) => DialerState::NoMesh(now),
+                    _ => DialerState::Failed(now, why.clone()),
+                };
+                Err(LinkError::Unreachable(why))
             }
         }
     }
@@ -580,8 +607,16 @@ impl NodeLink for FailoverLink {
 
     async fn create_space(
         &self,
-        req: pb::CreateHostSpaceRequest,
+        mut req: pb::CreateHostSpaceRequest,
     ) -> Result<pb::HostSpace, LinkError> {
+        // A way can fail after the host got the request. Asked again another
+        // way under one key, the host answers with the Space it made; without
+        // a key it would make a second one that nobody knows of.
+        let keyed = !req.create_key.trim().is_empty()
+            || (req.attach.as_ref()).is_some_and(|a| !a.machine_id.trim().is_empty());
+        if !keyed {
+            req.create_key = format!("link-{:032x}", rand::random::<u128>());
+        }
         self.each(|l| {
             let req = req.clone();
             async move { l.create_space(req).await }
@@ -803,6 +838,8 @@ mod tests {
         name: &'static str,
         up: std::sync::atomic::AtomicBool,
         calls: std::sync::atomic::AtomicUsize,
+        /// The keys of the creates it was asked for.
+        creates: std::sync::Mutex<Vec<String>>,
     }
 
     impl Way {
@@ -811,6 +848,7 @@ mod tests {
                 name,
                 up: up.into(),
                 calls: 0.into(),
+                creates: Default::default(),
             })
         }
         fn calls(&self) -> usize {
@@ -855,9 +893,14 @@ mod tests {
         }
         async fn create_space(
             &self,
-            _: pb::CreateHostSpaceRequest,
+            req: pb::CreateHostSpaceRequest,
         ) -> Result<pb::HostSpace, LinkError> {
-            Err(LinkError::Unreachable("x".into()))
+            self.creates.lock().unwrap().push(req.create_key);
+            if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(pb::HostSpace::default())
+            } else {
+                Err(LinkError::Unreachable("the answer was lost".into()))
+            }
         }
         async fn delete_space(&self, _: &str) -> Result<String, LinkError> {
             Err(LinkError::Unreachable("x".into()))
@@ -890,6 +933,28 @@ mod tests {
         let before = mesh.calls();
         assert_eq!(link.host().await.unwrap().name, "direct");
         assert_eq!(mesh.calls(), before);
+    }
+
+    /// A create asked again another way is the same create to the host, and
+    /// two creates are never one.
+    #[tokio::test]
+    async fn a_create_sent_two_ways_has_one_key() {
+        let (direct, relay) = (Way::new("direct", false), Way::new("relay", true));
+        let link = FailoverLink::new(vec![direct.clone(), relay.clone()]);
+        link.create_space(Default::default()).await.unwrap();
+        let sent = |w: &Way| w.creates.lock().unwrap().clone();
+        assert_eq!(sent(&direct).len(), 1);
+        assert_eq!(sent(&direct), sent(&relay));
+        assert!(!sent(&relay)[0].is_empty());
+        link.create_space(Default::default()).await.unwrap();
+        assert_ne!(sent(&relay)[0], sent(&relay)[1]);
+        // The caller's own key stays.
+        let req = pb::CreateHostSpaceRequest {
+            create_key: "mine".into(),
+            ..Default::default()
+        };
+        link.create_space(req).await.unwrap();
+        assert_eq!(sent(&relay)[2], "mine");
     }
 
     #[test]

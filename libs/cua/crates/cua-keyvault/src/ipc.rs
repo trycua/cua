@@ -43,6 +43,9 @@ use crate::{Error, Result};
 pub const MAX_FRAME: usize = 1024 * 1024;
 /// Idle time before the server drops a connection.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a client may take to read one frame.
+#[cfg(any(unix, windows))]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests per connection.
 pub const MAX_REQUESTS_PER_CONNECTION: usize = 10_000;
 
@@ -348,6 +351,13 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, bytes: &[u8]) -> std::
     w.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
     w.write_all(bytes).await?;
     w.flush().await
+}
+
+/// [`write_frame`] to a client, which gets [`WRITE_TIMEOUT`] to take it: one
+/// that stopped reading (a suspended process) counts as gone.
+#[cfg(any(unix, windows))]
+async fn write_reply<W: AsyncWriteExt + Unpin>(w: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, write_frame(w, bytes)).await?
 }
 
 /// Dispatches one request for a verified caller.
@@ -882,17 +892,18 @@ pub async fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
     if std::fs::symlink_metadata(path).is_ok() {
         // `WouldBlock` on a non-blocking Unix connect indicates a full listen
         // backlog on a live (possibly stopped) listener, never a stale socket.
-        let busy = match tokio::net::UnixStream::connect(path).await {
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
-        };
-        if busy {
-            return Err(Error::Invalid(format!(
-                "{ALREADY_LISTENING_PREFIX}{}",
-                path.display()
-            )));
+        match tokio::net::UnixStream::connect(path).await {
+            Err(e) if cua_home::is_stale_socket(path, &e) => {
+                unlink_if_exists(parent_fd.as_fd(), file_name_c.as_c_str())?;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.into()),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "{ALREADY_LISTENING_PREFIX}{}",
+                    path.display()
+                )));
+            }
         }
-        unlink_if_exists(parent_fd.as_fd(), file_name_c.as_c_str())?;
     }
     let try_staged = cfg!(target_os = "linux")
         || parent
@@ -1186,7 +1197,7 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         };
         drop(resp);
         // An `init` reply carries the recovery key.
-        let written = write_frame(&mut stream, &bytes).await;
+        let written = write_reply(&mut stream, &bytes).await;
         bytes.zeroize();
         if written.is_err() {
             return;
@@ -1196,7 +1207,9 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 /// `import_and_teleport` with its stages written as frames while it runs;
 /// the reply is returned for the caller to write. None when the client went
-/// away (the teleport still finishes).
+/// away (the teleport still finishes). The teleport never waits for the
+/// client to read: it takes the broker's locks, so leaving it half polled
+/// could stop every other caller too.
 #[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 async fn teleport_streaming<S: AsyncWriteExt + Unpin>(
@@ -1213,42 +1226,48 @@ async fn teleport_streaming<S: AsyncWriteExt + Unpin>(
     let sink: StageSink = Arc::new(move |s| {
         let _ = tx.send(s);
     });
-    let work = broker.import_and_teleport_with_options(
-        caller,
-        spec,
-        target,
-        save,
-        launch,
-        options,
-        Some(sink),
-    );
-    tokio::pin!(work);
-    let mut connected = true;
-    let mut sent = 0usize;
-    // Bounded: the teleport future ends, and at most MAX_STAGE_FRAMES go out.
-    let result = loop {
-        tokio::select! {
-            r = &mut work => break r,
-            Some(s) = rx.recv() => {
-                if connected && sent < MAX_STAGE_FRAMES {
-                    sent += 1;
-                    let frame = serde_json::to_vec(&Response::stage(s)).unwrap_or_default();
-                    connected = write_frame(stream, &frame).await.is_ok();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+    let work = async move {
+        let result = broker
+            .import_and_teleport_with_options(
+                caller,
+                spec,
+                target,
+                save,
+                launch,
+                options,
+                Some(sink),
+            )
+            .await;
+        let _ = done_tx.send(());
+        result
+    };
+    // Owns the receiver: once a write fails, later stages go nowhere.
+    let write_stages = async move {
+        let mut sent = 0usize;
+        let mut done = false;
+        // Bounded: the teleport ends, and closing the channel then ends this.
+        loop {
+            let stage = tokio::select! {
+                s = rx.recv() => s,
+                _ = &mut done_rx, if !done => {
+                    done = true;
+                    rx.close();
+                    continue;
                 }
+            };
+            let Some(stage) = stage else {
+                return Ok::<(), std::io::Error>(());
+            };
+            if sent < MAX_STAGE_FRAMES {
+                sent += 1;
+                let frame = serde_json::to_vec(&Response::stage(stage)).unwrap_or_default();
+                write_reply(stream, &frame).await?;
             }
         }
     };
-    if !connected {
-        return None;
-    }
-    while let Ok(s) = rx.try_recv() {
-        if sent >= MAX_STAGE_FRAMES {
-            break;
-        }
-        sent += 1;
-        let frame = serde_json::to_vec(&Response::stage(s)).unwrap_or_default();
-        write_frame(stream, &frame).await.ok()?;
-    }
+    let (result, written) = tokio::join!(work, write_stages);
+    written.ok()?;
     Some(match result {
         Ok(v) => Response::ok(v),
         Err(e) => Response::err(&e),
@@ -1780,31 +1799,31 @@ impl KeyvaultClient {
     }
 }
 
-/// The suffix [`Error::NoVault`]'s display adds.
-const NO_VAULT_FIX: &str = "; run `cua keyvault init`";
-
-/// Maps a wire error back to [`Error`].
+/// Maps a wire error back to [`Error`]. The wire message is the error's
+/// display, so what the display adds around the message is taken off again:
+/// the rebuilt error doesn't repeat it.
 pub fn wire_to_error(e: WireError) -> Error {
+    let rebuild = |error: fn(String) -> Error| {
+        let shown = error(String::new()).to_string();
+        let inner = e.message.strip_prefix(&shown);
+        error(inner.unwrap_or(&e.message).to_string())
+    };
     match e.code.as_str() {
         "locked" => Error::Locked,
-        // The wire message is the display, which already ends with the fix;
-        // strip it so the rebuilt error doesn't repeat it.
-        "no_vault" => Error::NoVault(
-            e.message
-                .strip_suffix(NO_VAULT_FIX)
-                .unwrap_or(&e.message)
-                .to_string(),
-        ),
+        "no_vault" => {
+            let fix = Error::NoVault(String::new()).to_string();
+            Error::NoVault(e.message.strip_suffix(&fix).unwrap_or(&e.message).into())
+        }
         "disabled" => Error::Disabled,
-        "forbidden" => Error::Forbidden(e.message),
-        "presence_failed" => Error::PresenceFailed(e.message),
-        "denied" => Error::Denied(e.message),
-        "replay" | "expired" => Error::Capability(e.message),
-        "not_found" => Error::NotFound(e.message),
-        "invalid" => Error::Invalid(e.message),
-        "unsupported" => Error::Unsupported(e.message),
-        "rate_limited" => Error::RateLimited(e.message),
-        "host_effects_refused" => Error::HostEffectsRefused(e.message),
+        "forbidden" => rebuild(Error::Forbidden),
+        "presence_failed" => rebuild(Error::PresenceFailed),
+        "denied" => rebuild(Error::Denied),
+        "replay" | "expired" => rebuild(Error::Capability),
+        "not_found" => rebuild(Error::NotFound),
+        "invalid" => rebuild(Error::Invalid),
+        "unsupported" => rebuild(Error::Unsupported),
+        "rate_limited" => rebuild(Error::RateLimited),
+        "host_effects_refused" => rebuild(Error::HostEffectsRefused),
         _ => Error::Backend(e.message),
     }
 }
@@ -2105,6 +2124,27 @@ mod tests {
         }
     }
 
+    /// Failing to connect is no proof that nobody serves the socket.
+    #[tokio::test]
+    async fn bind_leaves_a_live_socket_it_may_not_connect_to() {
+        let base = tempfile::Builder::new()
+            .prefix("kv")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock = base.path().join("run/keyvault.sock");
+        let _live = bind(&sock).await.unwrap();
+        let mode = |m| std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            return; // root: permissions do not apply
+        }
+        bind(&sock).await.expect_err("a live socket was taken over");
+        mode(0o600);
+        tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("the first listener still answers");
+    }
+
     #[tokio::test]
     async fn bind_rejects_oversized_path_bare_name_and_symlink_parent() {
         use std::os::unix::ffi::OsStrExt;
@@ -2174,6 +2214,134 @@ mod tests {
             .await
             .expect_err("regular file parent must be rejected");
         assert!(matches!(file_err, Error::Forbidden(_)), "{file_err:?}");
+    }
+
+    /// Uploads in many small steps, then counts the delivery.
+    #[derive(Default)]
+    struct ChattyBackend {
+        delivered: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::broker::Backend for ChattyBackend {
+        fn resolve_target(&self, name: &str) -> Result<String> {
+            Ok(format!("sandbox-{name}"))
+        }
+        fn inventory(&self, app: &str, _: Option<&str>) -> Result<crate::broker::Inventory> {
+            Ok(crate::broker::Inventory {
+                provider_id: app.into(),
+                ..Default::default()
+            })
+        }
+        fn capture(&self, spec: &ImportSpec) -> Result<Vec<crate::broker::Captured>> {
+            let (meta, payload) = crate::record::file_record("app/session.json", 0o600, b"x")?
+                .into_item(&spec.app, &spec.app, "Default", "full");
+            Ok(vec![crate::broker::Captured { meta, payload }])
+        }
+        async fn deliver(
+            &self,
+            _: &crate::broker::Target,
+            _: &str,
+            _: &str,
+            _: Vec<crate::model::PayloadEntry>,
+            _: u64,
+        ) -> Result<crate::broker::DeliveryOutcome> {
+            self.delivered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::broker::DeliveryOutcome {
+                import_id: "imp-1".into(),
+                imported: vec!["app/session.json".into()],
+                skipped: vec![],
+                launched: false,
+            })
+        }
+        async fn deliver_with_progress(
+            &self,
+            target: &crate::broker::Target,
+            provider_id: &str,
+            scope: &str,
+            entries: Vec<crate::model::PayloadEntry>,
+            expires_ms: u64,
+            stage: StageSink,
+        ) -> Result<crate::broker::DeliveryOutcome> {
+            for done in 0..500 {
+                stage(TeleportStage::Uploading { done, total: 500 });
+                tokio::task::yield_now().await;
+            }
+            self.deliver(target, provider_id, scope, entries, expires_ms)
+                .await
+        }
+        async fn wipe(&self, _: &str, _: Option<&str>, _: &str) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    /// A client that asked for progress and then stopped reading (Ctrl-Z
+    /// during a teleport) does not stop the teleport.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_does_not_stop_its_teleport() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(ChattyBackend::default());
+        let broker = Arc::new(
+            Broker::new(
+                crate::broker::BrokerConfig {
+                    dir: dir.path().join("keyvault"),
+                    keychain_path: None,
+                    os_protector: false,
+                },
+                backend.clone(),
+                Arc::new(crate::broker::FakePresence::new(true)),
+            )
+            .unwrap(),
+        );
+        let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+        broker
+            .init(
+                &cua,
+                InitRequest {
+                    os_protector: false,
+                    passphrase: Some("correct horse battery".into()),
+                    recovery_key: false,
+                },
+            )
+            .await
+            .unwrap();
+        // Room for a few stages only.
+        let (mut client, server) = tokio::io::duplex(1024);
+        let connection = tokio::spawn(serve_connection(server, cua, broker));
+        let req = serde_json::to_vec(&Request::ImportAndTeleport {
+            spec: ImportSpec {
+                app: "editor".into(),
+                whole_app: true,
+                ..Default::default()
+            },
+            target: "dev-1".into(),
+            save: false,
+            progress: true,
+            launch: false,
+            options: DeliveryOptions::default(),
+        })
+        .unwrap();
+        write_frame(&mut client, &req).await.unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+            while backend.delivered.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(delivered.is_ok(), "the teleport waits for its client");
+
+        // A client that reads again still gets every stage, then the reply.
+        let mut frames = Vec::new();
+        for _ in 0..502 {
+            frames.push(read_frame(&mut client).await.unwrap().unwrap());
+        }
+        let text = |i: usize| String::from_utf8_lossy(&frames[i]).into_owned();
+        assert!(text(0).contains("reading"), "{}", text(0));
+        assert!(text(500).contains("499"), "{}", text(500));
+        assert!(text(501).contains("session.json"), "{}", text(501));
+        connection.abort();
     }
 
     /// A streaming `import_and_teleport`: stage frames, then the reply; the
@@ -2378,7 +2546,7 @@ fn default_true() -> bool {
 }
 
 #[cfg(test)]
-mod no_vault_copy_tests {
+mod wire_error_tests {
     use super::*;
 
     #[test]
@@ -2394,5 +2562,34 @@ mod no_vault_copy_tests {
         };
         let back = wire_to_error(wire);
         assert_eq!(back.to_string(), e.to_string());
+    }
+
+    #[test]
+    fn an_error_reads_the_same_on_both_ends_of_the_wire() {
+        let kinds: [fn(String) -> Error; 8] = [
+            Error::Forbidden,
+            Error::PresenceFailed,
+            Error::Denied,
+            Error::NotFound,
+            Error::Invalid,
+            Error::Unsupported,
+            Error::RateLimited,
+            Error::HostEffectsRefused,
+        ];
+        let kinds = kinds.map(|kind| kind("item 7".into()));
+        let expired = Error::Capability("token expired".into());
+        for e in kinds.into_iter().chain([expired, Error::WrongCredential]) {
+            let wire = WireError {
+                code: error_code(&e).into(),
+                message: e.to_string(),
+            };
+            let back = wire_to_error(wire);
+            if matches!(e, Error::WrongCredential) {
+                // It has no code of its own.
+                assert_eq!(back.to_string(), format!("invalid: {e}"));
+            } else {
+                assert_eq!(back.to_string(), e.to_string());
+            }
+        }
     }
 }

@@ -30,20 +30,23 @@ usernames, paths, and process IDs: sanitize it before sharing.
 | `stale_element_token` | Call `get_window_state` again and use a fresh `element_token`. The refusal lists the process's current snapshots, so you can tell whether you already hold a newer one. The accessibility route still works. |
 | `screenshot_context_missing` | A window-relative pixel action came before a screenshot read of that window in the same session. Call `get_window_state` (with its screenshot) first, using the same `session` label for one-shot CLI calls. |
 | `invalid_arguments` (`unknown argument element_index`) | Action tools take `element_token` only; read it from the latest `get_window_state` row. |
-| `desktop_scope_disabled` | Pass a window target for window pixels. For coordinates from `get_desktop_state`, pass `target: {kind: "desktop", display_id: "primary"}`. |
+| `desktop_scope_disabled` | Pass a window target for window pixels. For coordinates from `get_desktop_state`, use `target: {kind: "desktop", display_id}` with the same display ID as the screenshot. The default is `"primary"`. |
+| `display_not_found` | Call `get_desktop_state(metadata_only="display")` again. Choose a powered monitor from `monitors` and take a new screenshot with its current `display_id`. |
 
 ## Extra copies of CuaDriver.app
 
 macOS can hold several copies of the app (an old release in Downloads, the Trash
 or a benchmark folder) and picks one of them when something asks for
 `com.trycua.driver`. That copy can start instead of the installed one and label
-the permission rows with its own name. List the copies Spotlight knows:
+the permission rows with its own name. `doctor` lists the extra copies:
 
-```bash skip="host-macos-permissions"
-mdfind "kMDItemCFBundleIdentifier == 'com.trycua.driver'"
+```bash test="cli-shape" id="cua-driver-doctor-copies"
+cua-driver doctor
+cua-driver doctor --fix
 ```
 
-Keep `/Applications/CuaDriver.app` and delete the others. A stale permission row
+`doctor --fix` makes macOS forget the extra copies. It deletes no files, so
+remove the old copies yourself if you no longer need them. A stale permission row
 has to be removed in System Settings: select the extra Cua Driver entry and click
 the minus button.
 

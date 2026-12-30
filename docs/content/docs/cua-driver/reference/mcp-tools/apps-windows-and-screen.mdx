@@ -13,6 +13,7 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
+| [`active_context`](#active_context) | Read the frontmost app and window without a tree walk. | macOS, Linux, Windows |
 | [`list_apps`](#list_apps) | List macOS apps, both currently running and installed-but-not-running, with per-app state flags: - running: is a process for this app live? | macOS, Linux, Windows |
 | [`list_windows`](#list_windows) | List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. | macOS, Linux, Windows |
 | [`launch_app`](#launch_app) | Launch a macOS app in the background: the target does NOT come to the foreground. | macOS, Linux, Windows |
@@ -24,6 +25,7 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`get_window_state`](#get_window_state) | Read a window's AX tree and screenshot. | macOS, Linux, Windows |
 | [`parse_visual_regions`](#parse_visual_regions) | Parse one immutable registered capture into model-neutral text and icon regions. | macOS, Linux, Windows |
 | [`get_desktop_state`](#get_desktop_state) | Capture the full display. | macOS, Linux, Windows |
+| [`screen_lock`](#screen_lock) | Read the session lock state, or wait for a change with after and timeout_ms. | macOS, Linux, Windows |
 | [`agent_display`](#agent_display) | Create, list or remove a virtual display the agent works on, so app windows can be moved off the user's screen with set_window_frame (use the returned x, y, width, height as the target area; screenshots of a virtual display are 1:1, not Retina). | macOS |
 | [`start_session`](#start_session) | Optionally create or return a lifecycle session before acting. | macOS, Linux, Windows |
 | [`get_session`](#get_session) | Read content-free lifecycle, cursor, recording, and idle status for one session visible to this authenticated transport. | macOS, Linux, Windows |
@@ -35,6 +37,16 @@ Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for
 ## App and window tools
 
 List, launch, quit, front and arrange apps and windows.
+
+### `active_context`
+
+Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.
+
+Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="active_context--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
 ### `list_apps`
 
@@ -57,6 +69,8 @@ Standalone running entries include only apps with NSApplicationActivationPolicyR
 
 Use this for "is X installed?" as well as "is X running?"; the list includes every installed app. To get an open app's pid and window_id, call list_windows(&#123;app: "Name"&#125;) instead, which also gives per-window state (on-screen, on-current-Space, minimized, window titles). For just opening an app, running or not, call launch_app(&#123;bundle_id: ...&#125;) directly; list_apps is not a prerequisite.
 
+The default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).
+
 </Tab>
 <Tab value="Linux">
 
@@ -73,6 +87,8 @@ List Linux apps, both currently running and installed-but-not-running, with per-
 Running apps come from `/proc`. Installed apps come from XDG Desktop Entry files in $XDG_DATA_HOME/applications and each $XDG_DATA_DIRS entry's applications/ subdir. Entries with `NoDisplay=true` or `Hidden=true` are filtered. A `.desktop` file whose launcher matches a running process (by basename), or whose WM_CLASS a top-level window carries, is merged into a single entry with `running: true`.
 
 Use this for "is X installed?" as well as "is X running?". For per-window state, visibility, geometry, titles, call list_windows instead.
+
+The default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).
 
 </Tab>
 <Tab value="Windows">
@@ -91,6 +107,8 @@ Running apps are derived from visible top-level windows + the foreground pid (mi
 
 Use this for "is X installed?" as well as "is X running?". For per-window state, on-screen, minimized, window titles, call list_windows instead. For just opening an app, running or not, call launch_app(&#123;path: ...&#125;) directly; list_apps is not a prerequisite.
 
+The default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).
+
 </Tab>
 </Tabs>
 
@@ -98,6 +116,7 @@ Use this for "is X installed?" as well as "is X running?". For per-window state,
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="list_apps--defaults_only"></span>`defaults_only` | `boolean` |  | Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty. |
 | <span id="list_apps--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
 ### `list_windows`
@@ -471,6 +490,10 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_window_state--capture_filter"></span>`capture_filter` | `object` |  | Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture. |
+| <span id="get_window_state--capture_filter-exclude_bundle_ids"></span>`capture_filter.exclude_bundle_ids` | `string[]` |  | Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers. |
+| <span id="get_window_state--capture_filter-exclude_pids"></span>`capture_filter.exclude_pids` | `integer[]` |  |  |
+| <span id="get_window_state--capture_filter-include_window_ids"></span>`capture_filter.include_window_ids` | `integer[]` |  | Only these exact native window IDs may appear. Items: 1 to any. |
 | <span id="get_window_state--capture_id"></span>`capture_id` | `string` |  | Read region in this previous screenshot of the same target, without consuming it. |
 | <span id="get_window_state--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="get_window_state--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
@@ -531,21 +554,21 @@ Effect: read-only. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG as the coordinate source for actions whose target is &#123;kind:"desktop",display_id:"primary"&#125;. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.
+Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.
 
 For only the screen size or the pointer position, with no screenshot, pass metadata_only "display" or "pointer".
 
 </Tab>
 <Tab value="Linux">
 
-Capture the full display in the desktop action coordinate frame. Use the returned PNG directly as the coordinate source for actions whose target is &#123;kind:"desktop",display_id:"primary"&#125;. No AT-SPI walk.
+Capture the full display in the desktop action coordinate frame. Use the returned PNG directly for desktop actions with the same display_id. Omit it for the default desktop. No AT-SPI walk.
 
 For only the screen size or the pointer position, with no screenshot, pass metadata_only "display" or "pointer".
 
 </Tab>
 <Tab value="Windows">
 
-Capture the full display in true screen pixels, full size unless `max_image_dimension` caps it. Use its PNG as the coordinate source for actions whose target is &#123;kind:"desktop",display_id:"primary"&#125;. Returns the true screen size. Vision-only: no UIA tree walk.
+Capture the full display in true screen pixels, full size unless `max_image_dimension` caps it. Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. Returns the true screen size. Vision-only: no UIA tree walk.
 
 For only the screen size or the pointer position, with no screenshot, pass metadata_only "display" or "pointer".
 
@@ -556,10 +579,15 @@ For only the screen size or the pointer position, with no screenshot, pass metad
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_desktop_state--capture_filter"></span>`capture_filter` | `object` |  | Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture. |
+| <span id="get_desktop_state--capture_filter-exclude_bundle_ids"></span>`capture_filter.exclude_bundle_ids` | `string[]` |  | Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers. |
+| <span id="get_desktop_state--capture_filter-exclude_pids"></span>`capture_filter.exclude_pids` | `integer[]` |  |  |
+| <span id="get_desktop_state--capture_filter-include_window_ids"></span>`capture_filter.include_window_ids` | `integer[]` |  | Only these exact native window IDs may appear. Items: 1 to any. |
 | <span id="get_desktop_state--capture_id"></span>`capture_id` | `string` |  | Read region in this previous screenshot of the same target, without consuming it. |
 | <span id="get_desktop_state--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="get_desktop_state--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="get_desktop_state--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
+| <span id="get_desktop_state--display_id"></span>`display_id` | `string` |  | Monitor name from metadata_only="display". Omit or use "primary" for the default desktop. Use the same display_id on desktop actions. |
 | <span id="get_desktop_state--display_only"></span>`display_only` | `boolean` |  | Default false. Returns pixels for display without registering an action capture or changing the frame of desktop-scope x/y. The image cannot ground input actions. |
 | <span id="get_desktop_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Optional long-edge cap for the returned image, in pixels (aspect ratio preserved). Pass 0 for full-size native capture. When omitted, macOS uses the configured default (1366 unless changed via config), while Linux and Windows return the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:"desktop" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically. Minimum: 0. |
 | <span id="get_desktop_state--metadata_only"></span>`metadata_only` | `"display" \| "pointer"` |  | Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options. |
@@ -572,6 +600,18 @@ For only the screen size or the pointer position, with no screenshot, pass metad
 | <span id="get_desktop_state--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | Write the screenshot (PNG, or JPEG with screenshot_format:"jpeg") here instead of base64. |
 | <span id="get_desktop_state--screenshot_quality"></span>`screenshot_quality` | `integer` |  | JPEG quality, 1-95, with screenshot_format:"jpeg" only. Default 85. Range: 1 to 95. |
 | <span id="get_desktop_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
+
+### `screen_lock`
+
+Read the session lock state, or wait for a change with after and timeout_ms.
+
+Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="screen_lock--after"></span>`after` | `"locked" \| "unlocked" \| "unavailable" \| "unknown"` |  | Wait for a state different from this one. Omit for an immediate read. |
+| <span id="screen_lock--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
+| <span id="screen_lock--timeout_ms"></span>`timeout_ms` | `integer` |  | Maximum wait in milliseconds, up to 30000. A timeout returns the current state. Range: 0 to 30000. |
 
 ### `agent_display`
 

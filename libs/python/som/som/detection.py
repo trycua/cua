@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import logging
+import math
 import os
 import stat
 import tempfile
@@ -13,6 +14,8 @@ import torchvision
 from huggingface_hub import hf_hub_download
 from PIL import Image
 from ultralytics import YOLO
+
+from .models import clip_box
 
 logger = logging.getLogger(__name__)
 
@@ -246,6 +249,9 @@ class DetectionProcessor:
 
         Returns:
             List of icon detection dictionaries
+
+        Raises:
+            RuntimeError: If detection failed at every scale
         """
         # Load model if not already loaded
         if self.model is None:
@@ -274,6 +280,8 @@ class DetectionProcessor:
             scales = [scales[0]]
 
         # Run detection at each scale
+        last_error: Optional[Exception] = None
+        failed_scales = 0
         for scale in scales:
             try:
                 if self.model is None:
@@ -310,7 +318,10 @@ class DetectionProcessor:
 
                     for conf, bbox in zip(confidences, coords):
                         # Normalize coordinates
-                        x1, y1, x2, y2 = bbox.tolist()
+                        box = clip_box(*bbox.tolist(), img_width, img_height)
+                        if box is None or not math.isfinite(conf.item()):
+                            continue
+                        x1, y1, x2, y2 = box
                         norm_bbox = [
                             x1 / img_width,
                             y1 / img_height,
@@ -330,7 +341,15 @@ class DetectionProcessor:
 
             except Exception as e:
                 logger.warning(f"Detection failed at scale {scale['size']}: {str(e)}")
+                last_error = e
+                failed_scales += 1
                 continue
+
+        # An empty list means that the screen has no icons, not that nothing looked.
+        if failed_scales == len(scales):
+            raise RuntimeError(
+                f"Icon detection failed at every scale: {last_error}"
+            ) from last_error
 
         # Merge detections using NMS
         if len(all_detections) > 0:

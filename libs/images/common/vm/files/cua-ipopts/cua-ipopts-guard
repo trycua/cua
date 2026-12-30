@@ -39,7 +39,13 @@ case "${1:-start}" in
     stop) stop ;;
     status)
         if have nft && nft list table ip cua_ipopts 2>/dev/null; then exit 0; fi
-        if have iptables && iptables -w -t raw -S CUA_IPOPTS 2>/dev/null; then exit 0; fi
+        # The chain alone proves nothing: a start that failed halfway leaves it
+        # without the drop rule (no xt_u32) or without the jump to it.
+        if have iptables && chain="$(iptables -w -t raw -S CUA_IPOPTS 2>/dev/null)"; then
+            echo "$chain"
+            if echo "$chain" | grep -q -e '-m u32 .*-j DROP' \
+                && iptables -w -t raw -C PREROUTING -j CUA_IPOPTS 2>/dev/null; then exit 0; fi
+        fi
         echo "cua-ipopts-guard: not loaded" >&2; exit 1 ;;
     *) echo "usage: $0 start|stop|status" >&2; exit 2 ;;
 esac

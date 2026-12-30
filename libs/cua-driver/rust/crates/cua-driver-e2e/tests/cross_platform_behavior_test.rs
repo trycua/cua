@@ -2621,6 +2621,57 @@ fn web_set_value_keeps_numeric_text_exact() {
     resume_first_failure(failure);
 }
 
+/// A click on a segment of a Chromium date input focuses it, and text typed in front fills it.
+/// Chromium offers no press on a segment and ignores several characters in one key event (#10921).
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn chromium_date_segments_take_focus_and_typed_text() {
+    let Some(spec) = host_specs()
+        .into_iter()
+        .find(|spec| spec.name == "electron")
+    else {
+        eprintln!("CUA_E2E_HARNESS_FILTER keeps no Chromium host");
+        return;
+    };
+    let case = CaseSpec::delivered(
+        "macos-electron-date-segments-type-text-ax-foreground".to_owned(),
+        spec.name,
+        "chromium",
+        "type_date_segments",
+        Targeting::Ax,
+        Delivery::Foreground,
+        Scope::Window,
+        cua_driver_testkit::e2e::DriverRoute::MacosCgEventHid,
+        vec![OracleKind::FixtureState],
+    );
+    if !cell_selected(&case) {
+        eprintln!("the date segment row did not match CUA_E2E_CELL_FILTER");
+        return;
+    }
+    let failure = run_host_case_with_outcome(case, &spec, |fixture| {
+        for (segment, text) in [("Month", "01"), ("Day", "21"), ("Year", "2027")] {
+            let state = snapshot(fixture);
+            let args = action_target_args(fixture, &state, segment, "ax", "background");
+            let clicked = fixture.driver.call("click", args);
+            assert!(
+                !clicked.is_error() && clicked.action_effect() == Some("confirmed"),
+                "the click did not focus {segment}: {}",
+                clicked.raw
+            );
+            let state = snapshot(fixture);
+            let mut args = action_target_args(fixture, &state, segment, "ax", "foreground");
+            args["text"] = serde_json::json!(text);
+            let typed = fixture.driver.call("type_text", args);
+            assert!(!typed.is_error(), "typing {segment} failed: {}", typed.raw);
+        }
+        assert_fixture_value(fixture, "date-input", "2027-01-21");
+        assert_fixture_value(fixture, "number-input", "42");
+        delivered_observation()
+    });
+    resume_first_failure(failure);
+}
+
 #[test]
 #[ignore]
 fn shared_web_action_matrix_is_state_verified() {

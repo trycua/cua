@@ -3,7 +3,7 @@
 
 use super::batch::{NodeAttr, NodeAttributes};
 use super::bindings::{copy_action_names_checked, AXUIElementRef, Ax};
-use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
+use super::tree::{normalized_label, AXNode};
 use cua_driver_core::accessibility::TextColumns;
 use cua_driver_core::observations::{Observations, SnapshotPayload};
 
@@ -23,24 +23,16 @@ impl ObservedIdentity {
         let title = attrs.string(NodeAttr::Title);
         let description = attrs.string(NodeAttr::Description);
         let identifier = attrs.string(NodeAttr::Identifier);
-        let title =
-            super::tree::title_or_title_element(title.as_deref(), description.as_deref(), || {
-                super::tree::title_element_text(
-                    attrs.title_element()?,
-                    AX_MESSAGING_TIMEOUT_SECONDS,
-                )
-            });
-        (!attrs.timed_out()).then(|| Self {
+        let title = super::tree::title_or_title_element(title, description.as_deref(), || {
+            super::batch::title_element_text_within(attrs.title_element()?, None).0
+        });
+        attrs.ipc_stop().is_none().then(|| Self {
             role,
             title: normalized_label(title),
             description: normalized_label(description),
             identifier,
         })
     }
-}
-
-fn normalized_label(value: Option<String>) -> Option<String> {
-    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 #[derive(Clone, Debug)]
@@ -91,9 +83,9 @@ impl RetainedElement {
         })
     }
 
-    fn checked_attributes(&self) -> Option<NodeAttributes> {
+    fn checked_attributes(&self) -> Option<NodeAttributes<'_>> {
         let expected = self.1.as_ref()?;
-        let attrs = unsafe { NodeAttributes::for_click(**self.0.as_ref()?) };
+        let attrs = unsafe { NodeAttributes::for_click(self.0.as_ref()?) };
         let live = unsafe { ObservedIdentity::read(&attrs)? };
         (live == *expected).then_some(attrs)
     }

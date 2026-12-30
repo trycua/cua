@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from ._shell import posix_path
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
@@ -64,7 +65,7 @@ class OpenShot(App):
         cmd = "openshot-qt"
 
         if project_path:
-            cmd += f" {project_path}"
+            cmd += f" {posix_path(project_path)}"
 
         await self.session.run_command(f"{cmd} &", check=False)
         await asyncio.sleep(3)  # Wait for OpenShot to start

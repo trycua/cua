@@ -67,7 +67,7 @@ function argv(request: ExecRequest): string[] | ExecutionError {
   }
   if (inheritEnv) return base
   // No login environment: `env -i` with only the given variables.
-  const vars = Object.entries(request.options?.env ?? {}).map(([k, v]) => `${k}=${v}`)
+  const vars = Object.entries(request.options?.env ?? {}).flatMap(([k, v]) => (v === undefined ? [] : [`${k}=${v}`]))
   return ["env", "-i", ...vars, ...base]
 }
 
@@ -210,13 +210,15 @@ export async function execOnSpacesd(
           return err(failure)
         }
         if (exit?.code === undefined || exit.code === null) {
-          const message = exit?.error ?? (exit?.signal ? `killed by ${exit.signal}` : "no exit status")
+          const signalled = exit?.signalName || exit?.signal
+          const message = exit?.error ?? (signalled ? `killed by ${signalled}` : "no exit status")
           if (exit?.error && /not found|failed to start|does not exist/.test(exit.error)) {
             return err(new ExecutionError("spawn_error", exit.error))
           }
-          if (exit?.signal && !exit.error) {
+          const number = exit?.signalNumber || (exit?.signal && SIGNALS[exit.signal])
+          if (number && !exit?.error) {
             // Killed by a signal: report it the way a shell does, 128 + n.
-            return ok({ exitCode: 128 + signalNumber(exit.signal), ...spilled })
+            return ok({ exitCode: 128 + number, ...spilled })
           }
           return err(new ExecutionError("unknown", message))
         }
@@ -240,8 +242,5 @@ export async function execOnSpacesd(
   }
 }
 
+/** Numbers of the names in `ExitInfo.signal`, for a cua-spacesd that does not send `signalNumber`. */
 const SIGNALS: Record<string, number> = { hup: 1, int: 2, quit: 3, kill: 9, usr1: 10, usr2: 12, term: 15 }
-
-function signalNumber(name: string): number {
-  return SIGNALS[name.toLowerCase().replace(/^sig(nal_)?/, "")] ?? 0
-}

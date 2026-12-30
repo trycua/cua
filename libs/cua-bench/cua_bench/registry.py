@@ -35,6 +35,7 @@ tree and bypasses the index.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -63,8 +64,28 @@ _GIT_SAFE_CONFIG = (
 )
 
 
+def _public_url(url: str) -> str:
+    """``url`` with only its scheme, host and path.
+
+    An index may pin a private repository as ``https://user:token@host/...``,
+    and an index URL may carry a ``?token=``.
+    """
+    scheme, sep, rest = url.partition("://") if "://" in url else ("", "", url)
+    authority, slash, path = rest.partition("/")
+    host = authority.rpartition("@")[2]
+    return scheme + sep + re.split(r"[?#]", host + slash + path)[0]
+
+
+def _with_public_urls(text: str) -> str:
+    """``text`` (such as git's output) with every URL in it reduced to its public part."""
+    return re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+", lambda m: _public_url(m[0]), text)
+
+
 class RegistryError(RuntimeError):
-    """A dataset that cannot be resolved or fetched."""
+    """A dataset that cannot be resolved or fetched. Its message shows no URL credentials."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(_with_public_urls(message))
 
 
 @dataclass(frozen=True)
@@ -127,8 +148,13 @@ def parse_ref(ref: str) -> tuple[str, Optional[str]]:
 
 
 def _version_key(version: str) -> tuple:
-    parts = re.split(r"[.\-+]", version)
-    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts)
+    """Orders versions as SemVer does: ``1.0.0-rc1`` comes before ``1.0.0``."""
+
+    def key(text: str) -> tuple:
+        return tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"[.\-]", text))
+
+    release, dash, prerelease = version.partition("+")[0].partition("-")
+    return key(release), (0, key(prerelease)) if dash else (1,)
 
 
 def _https_url(url: Any, what: str) -> str:
@@ -146,7 +172,7 @@ def _https_url(url: Any, what: str) -> str:
         or host.startswith("-")
         or re.search(r"[\s\x00-\x1f\x7f\\]", text)
     ):
-        raise RegistryError(f"{what} must be an https:// URL, got {text!r}")
+        raise RegistryError(f"{what} must be an https:// URL, got {_public_url(text)!r}")
     return text
 
 
@@ -161,9 +187,49 @@ class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
 def _read_index_text(source: str) -> str:
     if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", source):
         url = _https_url(source, "the dataset registry")
+        if "@" in urllib.parse.urlsplit(url).netloc:
+            raise RegistryError("the dataset registry URL must not contain a user name or password")
         with urllib.request.build_opener(_HttpsRedirects).open(url, timeout=60) as reply:
             return reply.read().decode("utf-8")
     return Path(source).expanduser().read_text(encoding="utf-8")
+
+
+def _required(item: Any, key: str, what: str) -> str:
+    """``item[key]`` as text, if ``item`` is an object that has it."""
+    if not isinstance(item, dict):
+        raise RegistryError(f"{what} is not an object")
+    if item.get(key) in (None, ""):
+        raise RegistryError(f"{what} has no {key!r}")
+    return str(item[key])
+
+
+def _parse_entry(item: Any, what: str) -> DatasetEntry:
+    name = _required(item, "name", what)
+    raw_tasks = item.get("tasks") or []
+    if not isinstance(raw_tasks, list):
+        raise RegistryError(f"{what}: 'tasks' is not a list")
+    tasks = []
+    for number, task in enumerate(raw_tasks):
+        where = f"{what}: task {number}"
+        path = _required(task, "path", where)
+        tasks.append(
+            TaskRef(
+                name=str(task.get("name") or Path(path).name),
+                git_url=_required(task, "git_url", where),
+                git_commit_id=_required(task, "git_commit_id", where),
+                path=path,
+            )
+        )
+    return DatasetEntry(
+        name=name,
+        version=str(item.get("version") or "latest"),
+        description=str(item.get("description") or ""),
+        git_url=item.get("git_url"),
+        git_commit_id=item.get("git_commit_id"),
+        path=item.get("path"),
+        tasks=tuple(tasks),
+        image=item.get("image") or None,
+    )
 
 
 def load_index(source: Optional[str] = None) -> list[DatasetEntry]:
@@ -171,33 +237,15 @@ def load_index(source: Optional[str] = None) -> list[DatasetEntry]:
     source = source or os.environ.get("CUA_BENCH_REGISTRY") or str(BUNDLED_INDEX)
     try:
         raw = json.loads(_read_index_text(source))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         raise RegistryError(f"cannot read the dataset registry {source}: {error}") from error
     items = raw.get("datasets", raw) if isinstance(raw, dict) else raw
-    entries = []
-    for item in items:
-        tasks = tuple(
-            TaskRef(
-                name=str(t.get("name") or Path(t["path"]).name),
-                git_url=str(t["git_url"]),
-                git_commit_id=str(t["git_commit_id"]),
-                path=str(t["path"]),
-            )
-            for t in item.get("tasks") or ()
-        )
-        entries.append(
-            DatasetEntry(
-                name=str(item["name"]),
-                version=str(item.get("version") or "latest"),
-                description=str(item.get("description") or ""),
-                git_url=item.get("git_url"),
-                git_commit_id=item.get("git_commit_id"),
-                path=item.get("path"),
-                tasks=tasks,
-                image=item.get("image") or None,
-            )
-        )
-    return entries
+    if not isinstance(items, list):
+        raise RegistryError(f"the dataset registry {source} holds no list of datasets")
+    return [
+        _parse_entry(item, f"the dataset registry {source}: dataset {number}")
+        for number, item in enumerate(items)
+    ]
 
 
 def find_entry(ref: str, entries: list[DatasetEntry]) -> Optional[DatasetEntry]:
@@ -309,7 +357,11 @@ def _download_pinned(git_url: str, commit: str, paths: list[str], dest: Path) ->
         head = _git(["rev-parse", "HEAD"], tmp)
         if head != commit:
             raise RegistryError(f"{git_url} served {head} for the pinned commit {commit}")
-        (tmp / ".cb-complete").write_text(f"{git_url} {commit}\n")
+        # The checkout is complete: the cache needs no credentials to fetch more.
+        public_url = _public_url(git_url)
+        _git(["remote", "set-url", "--", "origin", public_url], tmp)
+        (tmp / ".git" / "FETCH_HEAD").unlink(missing_ok=True)  # it names the URL too
+        (tmp / ".cb-complete").write_text(f"{public_url} {commit}\n")
         shutil.rmtree(dest, ignore_errors=True)
         tmp.rename(dest)
     except BaseException:
@@ -357,6 +409,14 @@ def materialize(entry: DatasetEntry, root: Optional[Path] = None) -> Path:
         pins = [_validated(pin, require_name=not entry.path) for pin in pins]
     except RegistryError as error:
         raise RegistryError(f"{entry.ref}: {error}") from error
+    by_directory: dict[str, TaskRef] = {}
+    for pin in pins if not entry.path else ():
+        other = by_directory.setdefault(_safe(pin.name), pin)
+        if other != pin:
+            raise RegistryError(
+                f"{entry.ref}: tasks {other.name!r} and {pin.name!r} need the same "
+                f"directory name {_safe(pin.name)!r}"
+            )
     base = (root or cache_root()) / _cache_key(entry.ref, pins)
     if entry.path:
         pin = pins[0]
@@ -427,7 +487,11 @@ def list_entries(index: Optional[str] = None) -> list[dict[str, Any]]:
             "ref": e.ref,
             "description": e.description,
             "format": "harbor" if e.is_harbor else "cua-bench",
-            "source": f"{e.git_url}@{(e.git_commit_id or '')[:12]}:{e.path}" if e.path else None,
+            "source": (
+                f"{_public_url(str(e.git_url))}@{str(e.git_commit_id or '')[:12]}:{e.path}"
+                if e.path
+                else None
+            ),
             "tasks": len(e.tasks) if e.tasks else None,
             "image": e.image,
         }

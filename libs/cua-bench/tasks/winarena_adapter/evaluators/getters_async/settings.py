@@ -151,14 +151,13 @@ async def get_desktop_background(session, config: Dict[str, Any]) -> str:
     Returns:
         'True' if no wallpaper set (solid color), 'False' if wallpaper set
     """
-    key_path = r"HKCU:Control Panel\Desktop"
-    value_name = "WallPaper"
-
-    value = await get_registry_value(session, key_path, value_name)
-
-    if value is None or value.strip() == "":
-        return "True"
-    return "False"
+    result = await run_powershell(
+        session, r"Get-ItemPropertyValue -Path 'HKCU:Control Panel\Desktop' -Name 'WallPaper'"
+    )
+    # Windows always has this value, so a failed read is not "no wallpaper".
+    if result["exit_code"] != 0:
+        raise RuntimeError(f"cannot read the wallpaper setting: {result['stderr']}")
+    return "False" if result["stdout"].strip() else "True"
 
 
 async def get_system_notifications(session, config: Dict[str, Any]) -> str:

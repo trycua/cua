@@ -446,6 +446,17 @@ impl NetworkSettings {
         Ok(())
     }
 
+    /// These settings without who widened them and when, which is no rule: what
+    /// a memory snapshot is keyed by. One recorded under other rules may hold
+    /// what this Space could not have reached.
+    #[cfg(any(feature = "container", feature = "microvm", feature = "qemu"))]
+    pub(crate) fn rules_only(&self) -> NetworkSettings {
+        NetworkSettings {
+            widened_by: None,
+            ..self.clone()
+        }
+    }
+
     /// The rules the exit applies to each connection it makes for the
     /// Space ([`EgressVia`]): the Space's own settings as if it had no exit,
     /// lists and preset included. Its tree, the host and the platform's
@@ -629,15 +640,11 @@ impl NetworkSettings {
         let mine = compiled(self);
         let theirs = compiled(parent);
         // A name stays allowed only where the other side lets it through
-        // too: it names it, or it reaches the internet and doesn't block it.
+        // too: it names it (or a wildcard over it), or it reaches the
+        // internet and doesn't block it.
         let name_ok = |other: &NetworkSettings, name: &str| {
-            let (_, d) = other.custom.split_domains();
-            let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-            if d.deny.contains(&name) {
-                false
-            } else {
-                d.allow.contains(&name) || !other.default_drops()
-            }
+            let (_, names) = other.custom.split_domains();
+            names.allows(name, !other.default_drops())
         };
         let keep =
             |list: &[String], other: &Rules, other_settings: &NetworkSettings| -> Vec<String> {
@@ -735,15 +742,30 @@ fn all_nets() -> [Net; 2] {
     ]
 }
 
-/// Cloud metadata endpoints: AWS (IPv4 and IPv6), ECS, Azure's wireserver
-/// and Alibaba's. Always blocked.
-pub const METADATA: [&str; 5] = [
+/// Cloud metadata and credentials endpoints over IPv4: AWS, Google Cloud and
+/// most others, ECS tasks, the EKS Pod Identity Agent, Azure's wireserver and
+/// Alibaba's. Always blocked. The one list: cloud computers
+/// (`cua-byoc`) block these too, and the Go gateway (`libs/cua/netgw`,
+/// `metadataNets`) has the same.
+pub const METADATA_V4: [&str; 5] = [
     "169.254.169.254/32",
     "169.254.170.2/32",
-    "fd00:ec2::254/128",
+    "169.254.170.23/32",
     "168.63.129.16/32",
     "100.100.100.200/32",
 ];
+
+/// The IPv6 ones: the EKS Pod Identity Agent, AWS, and Google Cloud's
+/// metadata server on IPv6-only instances.
+pub const METADATA_V6: [&str; 3] = ["fd00:ec2::23/128", "fd00:ec2::254/128", "fd20:ce::254/128"];
+
+/// [`METADATA_V4`] and [`METADATA_V6`].
+pub fn metadata_nets() -> impl Iterator<Item = Net> {
+    METADATA_V4
+        .iter()
+        .chain(&METADATA_V6)
+        .map(|s| Net::parse(s).expect("a valid built-in network"))
+}
 
 /// Private and link-local networks: blocked unless `lan`.
 pub const DEFAULT_DENY_LAN: [&str; 6] = [
@@ -1126,7 +1148,7 @@ pub fn compile_mode(
         }
     }
     // 1. Platform denies.
-    for n in nets(&METADATA) {
+    for n in metadata_nets() {
         r.push(Rule::net(n, false, Reason::PlatformMetadata));
     }
     let host: Vec<IpAddr> = dedup(ctx.host_aliases.iter().chain(&ctx.host_addrs).copied());

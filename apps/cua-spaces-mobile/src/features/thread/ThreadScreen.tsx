@@ -10,6 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ensureUnlocked } from "../../auth/lock";
 import { approvalsView, cacheLine, diffLabels, type PendingApproval } from "../../core/phone";
+import { firstMention } from "../../data/thread/mentions";
 import type { AgentMember, SpaceSummary } from "../../data/types";
 import { useBackend, useSpaceList, useThread, useToolRows } from "../../state/backend";
 import { usePrefs } from "../../state/prefs";
@@ -163,7 +164,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
     async (text: string, how: SendHow = "send", withScreen = false) => {
       let t = text;
       // One agent in the room and no mention: the message is for it (an asleep agent wakes on it).
-      if (defaultTo && !/@[a-z0-9._-]+/i.test(t)) t = `@${defaultTo.name} ${t}`;
+      if (defaultTo && firstMention(t) === null) t = `@${defaultTo.name} ${t}`;
       await thread.post(t, {
         replyTo: replyTo?.seq ?? null,
         view: withScreen ? { kind: "desktop", app: null, title: null, windowId: null } : null,
@@ -204,8 +205,12 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
         const view = exportCardView(item.entry.approval?.card ?? null);
         // An answer to an agent needs Face ID or the passcode if it is not recent: a taken phone cannot allow things.
         const answer = async (a: boolean, scope?: "once" | "space") => {
-          if (!(await ensureUnlocked("Answer your agent", usePrefs.getState().requireUnlock && !backend.capabilities.sample))) return;
-          return thread.answer(item.entry.seq, a, scope);
+          try {
+            if (!(await ensureUnlocked("Answer your agent", usePrefs.getState().requireUnlock && !backend.capabilities.sample))) return;
+            await thread.answer(item.entry.seq, a, scope);
+          } catch (e) {
+            Alert.alert("Could not send your answer", e instanceof Error ? e.message : String(e));
+          }
         };
         const approvals = item.answered
           ? null
@@ -478,7 +483,11 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
           onCancelReply={() => setReplyTo(null)}
           onSend={(t, how) => send(t, how)}
           onSendWithScreen={(t) => send(t, "send", true)}
-          onStop={() => backend.stopAgent(spaceId, thread.live[0]?.agent.replace(/^@/, "") ?? thread.members.find((m) => m.status === "working")?.name ?? "")}
+          onStop={() =>
+            void backend
+              .stopAgent(spaceId, runningAgent ?? "")
+              .catch((e: unknown) => Alert.alert("Could not stop the agent", e instanceof Error ? e.message : String(e)))
+          }
         />
       </View>
       <MembersSheet open={members} onClose={() => setMembersOpen(false)} space={space} members={thread.members} />

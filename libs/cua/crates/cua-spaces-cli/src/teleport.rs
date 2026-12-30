@@ -271,7 +271,7 @@ async fn push(
     match (&args.sandbox, &args.url) {
         (Some(name), _) => push_through_keyvault(host, name, &args, json, out).await,
         (None, Some(_)) if args.read_as_caller => {
-            eprintln!("{READ_AS_CALLER_WARNING}");
+            cua_cli::errln!("{READ_AS_CALLER_WARNING}");
             push_direct(cua, host, args, json, out).await
         }
         (None, Some(url)) => {
@@ -395,7 +395,7 @@ where
         _ = interrupted() => Err("interrupted".into()),
     };
     if let Err(e) = forgotten {
-        eprintln!(
+        cua_cli::errln!(
             "warning: {id} is still registered with its token ({e}); remove it with `cua spaces rm {id}`"
         );
     }
@@ -466,13 +466,13 @@ async fn push_through_keyvault(
     let (_, selected, withheld) =
         cua_teleport::resolve_selection(&manifest, &selection).map_err(teleport_err)?;
     let paths: Vec<String> = selected.iter().map(|i| i.rel_path.clone()).collect();
-    eprintln!(
+    cua_cli::errln!(
         "teleporting {} to {sandbox}: {}",
         manifest.app_display_name,
         paths.join(", ")
     );
     if !withheld.is_empty() {
-        eprintln!(
+        cua_cli::errln!(
             "note: not sending {} (not selected); pass --include <item> to add it",
             withheld
                 .iter()
@@ -481,8 +481,14 @@ async fn push_through_keyvault(
                 .join(", ")
         );
     }
+    // A Chromium variant (Microsoft Edge) is captured from its own profile.
+    let app = if cua_teleport::layout::chrome::is_edge(&args.app.app) {
+        &args.app.app
+    } else {
+        &manifest.provider_id
+    };
     let spec = cua_keyvault::broker::ImportSpec {
-        app: manifest.provider_id.clone(),
+        app: app.clone(),
         profile: args.app.profile.clone(),
         sites: vec![],
         whole_app: true,
@@ -493,8 +499,13 @@ async fn push_through_keyvault(
         passwords: false,
         password_domains: None,
     };
+    let options = cua_keyvault::broker::DeliveryOptions {
+        close_running_app: false,
+        relay_plaintext_ack: args.relay_plaintext_ack,
+    };
+    let launch = !args.no_launch;
     let outcome = client
-        .import_and_teleport_launching(spec, sandbox.to_string(), false, !args.no_launch, |_| {})
+        .import_and_teleport_with_options(spec, sandbox.to_string(), false, launch, options, |_| {})
         .await
         .map_err(|e| CuaError::PermissionDenied(format!("{}: {e}", manifest.provider_id)))?;
     let delivery = outcome.deliveries.first().cloned().unwrap_or_default();
@@ -575,7 +586,7 @@ async fn push_direct(
     // the default selection left behind.
     let approval = Arc::new(|r: &ApprovalRequest<'_>| {
         let names: Vec<&str> = r.selected.iter().map(|i| i.rel_path.as_str()).collect();
-        eprintln!(
+        cua_cli::errln!(
             "teleporting {} to {}: {}",
             r.manifest.app_display_name,
             r.destination,
@@ -589,7 +600,7 @@ async fn push_direct(
             .map(|i| i.rel_path.as_str())
             .collect();
         if !left.is_empty() {
-            eprintln!(
+            cua_cli::errln!(
                 "note: not sending {} (not selected); pass --include <item> to add it",
                 left.join(", ")
             );

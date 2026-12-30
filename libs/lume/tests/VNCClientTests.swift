@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import Network
@@ -256,6 +257,28 @@ struct VNCClientTests {
         let image = try await client.captureFramebuffer()
         #expect(image.width == 2 && image.height == 2)
         #expect(image.dataProvider?.data as Data? == pixels)
+        await client.disconnect()
+    }
+
+    @Test("A captured screen has the colours the server sent")
+    func colours() async throws {
+        // Blue, green, red, unused: the pixel format of `serveHandshake`.
+        let red = Data([0, 0, 255, 0])
+        let client = client(
+            try updateServer(
+                width: 1, height: 1, rectangles: 1, rectangle(1, 1, encoding: 0) + red))
+        try await client.connect()
+        try await client.handshake()
+        let image = try await client.captureFramebuffer()
+
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = try #require(
+            CGContext(
+                data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        #expect(Array(pixel.prefix(3)) == [255, 0, 0])
         await client.disconnect()
     }
 

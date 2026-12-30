@@ -178,6 +178,28 @@ describe("TeleportPicker window tabs", () => {
   });
 });
 
+describe("Return on a button of the picker", () => {
+  it("is that button's: Cancel does not stream the selected window", async () => {
+    const streamRemoteWindow = vi.fn(async () => {});
+    renderPicker(fakeBridge({ streamRemoteWindow }));
+    fireEvent.click(await openTab(/From Aurora/, /bash/));
+    // Not prevented: the browser turns it into the button's click.
+    expect(fireEvent.keyDown(screen.getByRole("button", { name: "Cancel" }), { key: "Enter" })).toBe(true);
+    expect(streamRemoteWindow).not.toHaveBeenCalled();
+  });
+
+  it("is that button's: Cancel does not go on with the selected app", async () => {
+    renderPicker(fakeBridge());
+    fireEvent.click(await openTab(/Apps/, /Visual Studio Code/));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(fireEvent.keyDown(cancel, { key: "Enter" })).toBe(true);
+    expect(screen.queryByRole("heading", { name: "Visual Studio Code" })).toBeNull();
+    // On a tile it still chooses.
+    fireEvent.keyDown(screen.getByRole("option", { name: /Visual Studio Code/ }), { key: "Enter" });
+    expect(await screen.findByRole("heading", { name: "Visual Studio Code" })).toBeInTheDocument();
+  });
+});
+
 /** A fixture host that records plans and runs; nothing leaves the test. */
 function recordingHost(): TeleportHost & { runs: unknown[] } {
   const runs: unknown[] = [];

@@ -569,7 +569,7 @@ async fn submit_acknowledged(params: &Value) -> Result<Value, CuaError> {
         match request(target, "submit", params.clone()).await {
             Err(e) if transient(&e) => {
                 if i == 0 {
-                    eprintln!("{}", unreachable_notice(total));
+                    crate::errln!("{}", unreachable_notice(total));
                 }
                 tokio::time::sleep(*wait).await;
             }
@@ -1419,7 +1419,7 @@ async fn run_command(a: RunArgs, json: bool, out: &mut dyn Write) -> Result<i32,
     let project = project_files(Path::new("."))?;
     // On stderr, so `--json` output stays whole.
     for note in project.notes() {
-        eprintln!("{note}");
+        crate::errln!("{note}");
     }
     let files = project.files;
     let bundle = project_bundle(Path::new("."), &files)?;
@@ -1803,7 +1803,7 @@ fn unpack_result_within(
         written.push(p);
     }
     if !links.is_empty() {
-        eprintln!(
+        crate::errln!(
             "note: links in the result are not saved: {} (first: {})",
             links.len(),
             links[0]
@@ -1903,7 +1903,7 @@ async fn pull(
         {
             Ok(r) => {
                 if std::env::var_os("CUA_JOBS_TRACE").is_some() {
-                    eprintln!("job_output rank {rank} attempt {attempt}: {r}");
+                    crate::errln!("job_output rank {rank} attempt {attempt}: {r}");
                 }
                 s.error = None;
                 r
@@ -1963,7 +1963,7 @@ pub async fn follow(
             Err(CuaError::Timeout(_)) => {
                 if !unreachable_said {
                     unreachable_said = true;
-                    eprintln!(
+                    crate::errln!(
                         "Your computers did not answer; still trying. The run is not lost: it keeps going where it is."
                     );
                 }

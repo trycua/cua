@@ -68,14 +68,20 @@ impl CopyEntry {
 pub(super) struct DockerIgnore(Option<Gitignore>);
 
 impl DockerIgnore {
-    pub fn load(context: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(context.join(".dockerignore")) else {
-            return Self(None);
-        };
-        Self(Self::parse(context, &text))
+    /// An error when the file is there but can't be read or understood:
+    /// going on would copy what it keeps out (keys, `.env`) into the image.
+    pub fn load(context: &Path) -> Result<Self> {
+        match std::fs::read_to_string(context.join(".dockerignore")) {
+            Ok(text) => Ok(Self(Self::parse(context, &text)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(e) => Err(Error::invalid(format!(".dockerignore can't be read: {e}"))),
+        }
     }
 
-    pub fn parse(context: &Path, text: &str) -> Option<Gitignore> {
+    pub fn parse(context: &Path, text: &str) -> Result<Option<Gitignore>> {
+        let bad = |line: &str, e: ignore::Error| {
+            Error::invalid(format!(".dockerignore: {line:?} is not a pattern: {e}"))
+        };
         let mut b = GitignoreBuilder::new(context);
         let mut any = false;
         for raw in text.lines() {
@@ -94,14 +100,13 @@ impl DockerIgnore {
                 continue;
             }
             let line = format!("{}/{pat}", if neg { "!" } else { "" });
-            if b.add_line(None, &line).is_ok() {
-                any = true;
-            }
+            b.add_line(None, &line).map_err(|e| bad(raw, e))?;
+            any = true;
         }
         if !any {
-            return None;
+            return Ok(None);
         }
-        b.build().ok()
+        b.build().map(Some).map_err(|e| bad("the file", e))
     }
 
     /// Whether `rel` (a context-relative path) is excluded, itself or by
@@ -259,6 +264,20 @@ fn entry_for(context: &Path, rel: &str, dest: String) -> Result<CopyEntry> {
     })
 }
 
+/// Refuses a source reached through a symlink that leads out of the context
+/// (`link/key` with `link -> ~/.ssh`): a checkout must not name this
+/// computer's own files. The source itself may be a symlink; it is copied as
+/// one.
+fn within_context(context: &Path, abs: &Path, src: &str) -> Result<()> {
+    let folder = abs.parent().unwrap_or(context);
+    if !folder.canonicalize()?.starts_with(context.canonicalize()?) {
+        return Err(Error::invalid(format!(
+            "COPY source {src:?} is outside the build context"
+        )));
+    }
+    Ok(())
+}
+
 /// What `sources` (context-relative paths or globs) copy to `dest` (absolute
 /// in the image), sorted. `unpack` is `ADD`.
 pub(super) fn plan_copy(
@@ -274,7 +293,7 @@ pub(super) fn plan_copy(
             sources.join(" ")
         ))
     })?;
-    let ignore = DockerIgnore::load(context);
+    let ignore = DockerIgnore::load(context)?;
     // Everything in the context, for globs.
     let mut universe: Option<Vec<String>> = None;
     // (matched relative path, is it a literal source)
@@ -311,6 +330,9 @@ pub(super) fn plan_copy(
                 return Err(Error::invalid(format!(
                     "{verb} {src:?}: not found in the build context (or excluded by .dockerignore)"
                 )));
+            }
+            if !rel.is_empty() {
+                within_context(context, &abs, src)?;
             }
             matched.push(rel);
         }
@@ -534,6 +556,21 @@ mod tests {
         );
     }
 
+    /// What a `.dockerignore` keeps out never gets in because the file could
+    /// not be read or a line of it was not understood.
+    #[test]
+    fn a_dockerignore_that_cannot_be_applied_stops_the_copy() {
+        let d = tree();
+        let file = d.path().join(".dockerignore");
+        for damaged in [&b"app/lib\n# caf\xe9\n"[..], b"app/lib\nsecret[z-a]\n"] {
+            std::fs::write(&file, damaged).unwrap();
+            let e = plan_copy(Some(d.path()), &[".".into()], "/w", false).unwrap_err();
+            assert!(e.to_string().contains(".dockerignore"), "{e}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(plan_copy(Some(d.path()), &[".".into()], "/w", false).is_ok());
+    }
+
     #[test]
     fn sources_cannot_leave_the_context() {
         let d = tree();
@@ -598,6 +635,27 @@ mod tests {
                 target: "hello.txt".into()
             }
         );
+    }
+
+    /// A symlink in the context cannot reach this computer's other files; one
+    /// that stays inside it works.
+    #[cfg(unix)]
+    #[test]
+    fn sources_cannot_leave_the_context_through_a_symlink() {
+        let d = tree();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join("keys")).unwrap();
+        std::fs::write(other.path().join("keys/id"), "secret").unwrap();
+        std::os::unix::fs::symlink(other.path(), d.path().join("out")).unwrap();
+        for src in ["out/keys/id", "out/keys", "./out/keys/"] {
+            for unpack in [false, true] {
+                let e = plan_copy(Some(d.path()), &[src.into()], "/w/", unpack).unwrap_err();
+                assert!(e.to_string().contains("outside the build context"), "{e}");
+            }
+        }
+        std::os::unix::fs::symlink("app", d.path().join("in")).unwrap();
+        let e = plan_copy(Some(d.path()), &["in/main.py".into()], "/w/", false).unwrap();
+        assert_eq!(dests(&e), ["/w/main.py"]);
     }
 
     #[cfg(unix)]

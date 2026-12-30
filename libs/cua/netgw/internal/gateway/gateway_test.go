@@ -286,8 +286,12 @@ func TestHostLoopbackIsRefusedEvenUnderAllowAll(t *testing.T) {
 }
 
 func TestTheHostsOwnAddressIsRefused(t *testing.T) {
+	addrs, err := hostAddrs(net.InterfaceAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var lan netip.Addr
-	for _, a := range hostAddrs()() {
+	for _, a := range addrs() {
 		if a.Is4() && !a.IsLoopback() && !a.IsLinkLocalUnicast() {
 			lan = a
 			break
@@ -298,7 +302,7 @@ func TestTheHostsOwnAddressIsRefused(t *testing.T) {
 	}
 	port := echo(t, net.JoinHostPort(lan.String(), "0"))
 	h := newHarness(t, openRules)
-	_, err := h.dialTCP(lan.String(), port)
+	_, err = h.dialTCP(lan.String(), port)
 	refused(t, err)
 	h.waitEvent(events.Blocked, policy.ReasonHostAddress, lan.String()+":"+itoa(port))
 }

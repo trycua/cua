@@ -647,3 +647,22 @@ async fn an_expired_host_whose_delete_fails_keeps_its_spaces() {
     w.reconcile().await;
     assert_eq!((w.left().len(), w.routed()), (0, 0));
 }
+
+/// What prewarms hold where cannot be read: no host is taken for idle.
+#[tokio::test]
+async fn a_damaged_record_of_prewarms_scales_no_host_in() {
+    let w = world().await;
+    w.live("fake-1", "host-live0001").await;
+    let (_running, _env) = w.answers("host-live0001").await;
+    let record = w.dir.path().join("elastic/prewarm.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, b"[{\"id\": \"pw-a").unwrap();
+    w.long_idle("fake-1");
+    w.reconcile().await;
+    assert_eq!(w.left(), ["fake-1"]);
+    // Readable again, and nothing is held: removed as before.
+    std::fs::write(&record, b"[]").unwrap();
+    w.long_idle("fake-1");
+    w.reconcile().await;
+    assert!(w.left().is_empty());
+}

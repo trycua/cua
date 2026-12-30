@@ -52,6 +52,37 @@ async function openSwitcher(rows: SpaceRow[], overrides: Partial<SpacesBridge> =
   return { trash, deleteSpace, removeSpace, openSpaceWindow };
 }
 
+describe("Enter on a tile", () => {
+  it("opens the Space's desktop window, as a click does", async () => {
+    const { openSpaceWindow } = await openSwitcher([cloudRow("{}")]);
+    fireEvent.click(screen.getByRole("option", { name: /^research-box/ }));
+    expect(openSpaceWindow).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Enter", code: "Enter" });
+    expect(openSpaceWindow).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Enter in the search field", () => {
+  it("opens the Space that is shown, not the first of the full list", async () => {
+    const { openSpaceWindow } = await openSwitcher([
+      cloudRow("{}"),
+      { ...cloudRow("{}"), id: "relay:other", name: "zebra" },
+    ]);
+    for (const [query, id] of [
+      ["zeb", "relay:other"],
+      ["research", "relay:cloud-0000000000000a01"],
+    ]) {
+      const box = screen.getByRole("searchbox");
+      fireEvent.change(box, { target: { value: query } });
+      fireEvent.keyDown(box, { key: "Enter", code: "Enter" });
+      expect(openSpaceWindow).toHaveBeenLastCalledWith(expect.objectContaining({ id }));
+    }
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "nothing like it" } });
+    fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Enter", code: "Enter" });
+    expect(openSpaceWindow).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("the notch's trash button", () => {
   it("asks the core's question first; Keep, Escape and a click outside delete nothing", async () => {
     const { trash, deleteSpace, openSpaceWindow } = await openSwitcher([row({})]);

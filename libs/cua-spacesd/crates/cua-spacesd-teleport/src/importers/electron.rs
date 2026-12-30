@@ -20,7 +20,7 @@ use cua_teleport_bundle::layout::electron::{
 use cua_teleport_bundle::local_storage::LOCAL_STORAGE_ENTRY;
 use cua_teleport_bundle::{LaunchSpec, Platform};
 
-use super::write_entry;
+use super::{note_left_out, write_entry};
 use crate::host::{default_host, HostEffects};
 use crate::keychain;
 use crate::{ImportProvider, ImportRecord, Result};
@@ -79,7 +79,7 @@ impl ElectronImporter {
 /// profile directory in lower case (`code`, `unityhub`).
 fn is_app_process(app: &ElectronApp, platform: Platform, executable: &str) -> bool {
     match platform {
-        Platform::MacOS => executable.contains(&format!("/{}.app/Contents/MacOS/", app.display)),
+        Platform::MacOS => super::in_macos_bundle(executable, app.display),
         Platform::Linux => executable.eq_ignore_ascii_case(app.support_dir),
         Platform::Windows => false,
     }
@@ -119,6 +119,7 @@ impl ImportProvider for ElectronImporter {
         record.create_dir_all(&user_data)?;
         let mut cookies: Option<Vec<u8>> = None;
         let mut local_storage: Option<Vec<u8>> = None;
+        let mut left_out = 0;
         while let Some(entry) = reader.next_entry()? {
             // Items from the Keyvault: re-encrypted for THIS app's own key
             // below (never the source's), or written into its own LevelDB.
@@ -134,10 +135,12 @@ impl ImportProvider for ElectronImporter {
                 keychain::install_all_recorded(&*self.host, &entry.bytes, record);
                 continue;
             }
-            if let Some(rel) = remap(&self.app, &entry.rel_path, platform) {
-                write_entry(&dest_home.join(rel), &entry, record)?;
+            match remap(&self.app, &entry.rel_path, platform) {
+                Some(rel) => write_entry(&dest_home.join(rel), &entry, record)?,
+                None => left_out += 1,
             }
         }
+        note_left_out(left_out, record);
         // Electron keeps its Chromium profile at the root of userData: the
         // cookies and Local State sit right there, not under `Default/`.
         if let Some(bytes) = cookies {

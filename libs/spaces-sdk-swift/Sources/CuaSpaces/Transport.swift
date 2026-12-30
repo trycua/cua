@@ -74,8 +74,7 @@ public struct CuaSpacesTransport: SpacesTransport {
 
     public func callTool(_ name: String, _ arguments: [String: JSONValue]) async throws -> JSONValue {
         SpacesCallCounter.record(name)
-        let json = String(decoding: try JSONSerialization.data(
-            withJSONObject: JSONValue.object(arguments).foundationObject), as: UTF8.self)
+        let json = try Self.encode(arguments, for: name)
         let result: SpaceToolResult
         do {
             result = try await spaces.callToolJson(tool: name, argumentsJson: json)
@@ -89,6 +88,17 @@ public struct CuaSpacesTransport: SpacesTransport {
         }
         if result.text.isEmpty { return .object([:]) }
         return JSONValue.parse(result.text) ?? .string(result.text)
+    }
+
+    /// The arguments as JSON. JSON has no NaN or infinity, and
+    /// `JSONSerialization` answers one with an Objective-C exception that Swift
+    /// cannot catch, so an argument holding one is refused here.
+    static func encode(_ arguments: [String: JSONValue], for tool: String) throws -> String {
+        let object = JSONValue.object(arguments).foundationObject
+        guard JSONSerialization.isValidJSONObject(object) else {
+            throw SpacesError.toolFailed(tool: tool, message: "an argument is not a finite number")
+        }
+        return String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
     }
 
     public func availableTools() async throws -> [String] {

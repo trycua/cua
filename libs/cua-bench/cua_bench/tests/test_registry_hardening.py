@@ -183,6 +183,15 @@ def test_symlink_into_git_metadata_is_rejected(make, path, link, target, upstrea
         registry.materialize(make(path=path, git_commit_id=commit), root=tmp_path / "cache")
 
 
+def test_tasks_may_not_share_a_directory(no_git, tmp_path):
+    first, second = (TaskRef(name, URL, COMMIT, name[0]) for name in ("a/b", "c/b"))
+    other = TaskRef("a b", URL, COMMIT, "other")
+    assert registry._safe(first.name) == registry._safe(other.name)
+    entry = DatasetEntry(name="mini", version="1.0", tasks=(first, second, other))
+    with pytest.raises(RegistryError, match="'a/b' and 'a b' need the same directory"):
+        registry.materialize(entry, root=tmp_path)
+
+
 def test_harbor_task_path_must_be_a_directory(upstream, tmp_path):
     commit = upstream({"t": "not a directory"})
     with pytest.raises(RegistryError, match="is not in"):

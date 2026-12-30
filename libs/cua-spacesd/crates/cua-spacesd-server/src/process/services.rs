@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use cua_proto::env::v1::{
     HealthProbe, ProcessConfig, ProcessEnd, RestartPolicy, ServiceAction, ServiceSpec,
-    ServiceState, ServiceStatus, Signal, StartProcessRequest,
+    ServiceState, ServiceStatus, StartProcessRequest,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
@@ -125,6 +125,34 @@ impl Default for Live {
             probe_error: String::new(),
             next_start_at: None,
         }
+    }
+}
+
+/// The wait between a service's runs: it doubles from `min` up to `max`.
+struct Backoff {
+    min: Duration,
+    max: Duration,
+    /// The next wait.
+    next: Duration,
+}
+
+impl Backoff {
+    fn new(min: Duration, max: Duration) -> Self {
+        Self {
+            min,
+            max,
+            next: min,
+        }
+    }
+
+    /// The wait after a run that lasted `ran`: `min` again after a stable one.
+    fn after(&mut self, ran: Duration) -> Duration {
+        if ran >= STABLE_AFTER {
+            self.next = self.min;
+        }
+        let wait = self.next;
+        self.next = (wait * 2).min(self.max);
+        wait
     }
 }
 
@@ -545,9 +573,16 @@ impl ServiceManager {
         complete(async move {
             let _lease = NameLease::acquire(manager.clone(), &name).await;
             let unit = manager.unit(&name)?;
+            // First: when the definition stays, the next start of the driver
+            // runs the service again, so it is not deleted.
+            match std::fs::remove_file(manager.dir.join(format!("{name}.json"))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(crate::error::internal(format!("delete service: {e}")));
+                }
+                _ => {}
+            }
             manager.halt(&unit).await;
             manager.units.lock().expect("units").remove(&name);
-            let _ = std::fs::remove_file(manager.dir.join(format!("{name}.json")));
             let _ = std::fs::remove_file(manager.log_path(&name));
             let _ = std::fs::remove_file(manager.dir.join(format!("{name}.log.1")));
             Ok(())
@@ -591,8 +626,13 @@ impl ServiceManager {
             ServiceAction::Unspecified => Err(invalid("action is required")),
             ServiceAction::Stop => {
                 self.halt(&unit).await;
+                {
+                    // It is stopped now, whether or not that can be saved.
+                    let mut live = unit.state.lock().expect("unit");
+                    live.state = ServiceState::Stopped;
+                    live.next_start_at = None;
+                }
                 self.save(&unit.spec, true)?;
-                unit.state.lock().expect("unit").state = ServiceState::Stopped;
                 Ok(self.status_of(&unit))
             }
             ServiceAction::Start | ServiceAction::Restart => {
@@ -625,14 +665,12 @@ impl ServiceManager {
             0 => DEFAULT_TAIL,
             n => n.min(MAX_TAIL),
         };
-        let (current, truncated) =
+        let (current, mut truncated) =
             read_private_tail(&self.log_path(name), tail).unwrap_or_default();
         let need = tail - current.len() as u64;
-        let mut data = Vec::new();
-        if need > 0 {
-            let older = self.dir.join(format!("{name}.log.1"));
-            data = read_private_tail(&older, need).unwrap_or_default().0;
-        }
+        let older = self.dir.join(format!("{name}.log.1"));
+        let (mut data, older_truncated) = read_private_tail(&older, need).unwrap_or_default();
+        truncated |= older_truncated;
         data.extend_from_slice(&current);
         Ok((data, truncated))
     }
@@ -643,29 +681,30 @@ impl ServiceManager {
     async fn halt(&self, unit: &Unit) {
         unit.stop.cancel();
         let tag = format!("{TAG_PREFIX}{}", unit.spec.name);
-        for (signal, grace) in [(Signal::Term, STOP_GRACE), (Signal::Kill, KILL_GRACE)] {
-            let deadline = Instant::now() + grace;
-            let mut signalled = HashSet::new();
-            loop {
-                // Read before the processes: a supervisor that has ended
-                // cannot add one after the list is taken.
-                let done = unit.supervisor_done();
-                let running = self.processes.running_with_tag(&tag);
-                if done && running.is_empty() {
-                    return;
+        let deadline = Instant::now() + STOP_GRACE + KILL_GRACE;
+        let mut signalled = HashSet::new();
+        // Tasks of their own: a caller that goes away does not stop them.
+        let mut ending = Vec::new();
+        while Instant::now() < deadline {
+            // Read before the processes: a supervisor that has ended
+            // cannot add one after the list is taken.
+            let done = unit.supervisor_done();
+            let running = self.processes.running_with_tag(&tag);
+            if done && running.is_empty() {
+                // The run is over, but not yet what it left in its group.
+                for task in ending {
+                    let _ = task.await;
                 }
-                // Listed each time: the supervisor may have been starting a
-                // run when it was told to stop.
-                for p in running {
-                    if signalled.insert(p.pid()) {
-                        let _ = p.signal_group(signal);
-                    }
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                return;
             }
+            // Listed each time: the supervisor may have been starting a
+            // run when it was told to stop.
+            for p in running {
+                if signalled.insert(p.pid()) {
+                    ending.push(tokio::spawn(super::terminate(p, STOP_GRACE)));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         tracing::warn!(service = %unit.spec.name, "still ending after SIGKILL");
     }
@@ -686,7 +725,7 @@ impl ServiceManager {
             .filter(|d| !d.is_zero())
             .unwrap_or(DEFAULT_BACKOFF_MAX)
             .clamp(min, LONGEST_BACKOFF);
-        let mut backoff = min;
+        let mut backoff = Backoff::new(min, max);
         let mut first = true;
         loop {
             if unit.stop.is_cancelled() {
@@ -717,7 +756,7 @@ impl ServiceManager {
                         format!("[cua] could not start: {}\n", end.error).as_bytes(),
                     );
                     if !self
-                        .wait_backoff(&unit, policy, &end, &mut backoff, max, Duration::ZERO)
+                        .wait_backoff(&unit, policy, &end, &mut backoff, Duration::ZERO)
                         .await
                     {
                         return;
@@ -751,22 +790,38 @@ impl ServiceManager {
                 let (manager, entry, spec) = (self.clone(), entry.clone(), spec.clone());
                 tokio::spawn(async move { manager.pump_logs(&spec, &entry).await })
             };
-            let probe = spec.probe.clone().map(|p| {
-                let (manager, unit, entry) = (self.clone(), unit.clone(), entry.clone());
-                tokio::spawn(async move { probe_loop(&manager.processes, &unit, &entry, p).await })
+            let mut probe = spec.probe.clone().map(|p| {
+                let (manager, unit) = (self.clone(), unit.clone());
+                tokio::spawn(async move { probe_loop(&manager.processes, &unit, p).await })
             });
+            let gave_up = async {
+                match probe.as_mut() {
+                    Some(p) => p.await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
             let end = tokio::select! {
                 end = entry.ended() => Some(end),
                 _ = unit.stop.cancelled() => None,
+                true = gave_up => {
+                    // All of it, before the next run needs its ports.
+                    super::terminate(entry.clone(), STOP_GRACE).await;
+                    Some(entry.ended().await)
+                }
             };
-            if let Some(p) = probe {
+            if let Some(p) = probe.filter(|p| !p.is_finished()) {
                 p.abort();
                 // It may be mid-write to the state on another thread.
                 let _ = p.await;
             }
             let Some(end) = end else {
                 // Stopped by a caller: `halt` ends the process.
-                let _ = tokio::time::timeout(Duration::from_secs(20), entry.ended()).await;
+                let ended = tokio::time::timeout(Duration::from_secs(20), entry.ended()).await;
+                if let Ok(end) = ended {
+                    let mut live = unit.state.lock().expect("unit");
+                    live.pid = 0;
+                    live.last_end = Some(end);
+                }
                 let _ = logs.await;
                 return;
             };
@@ -778,7 +833,7 @@ impl ServiceManager {
             }
             self.append_log(&spec, describe_end(&end).as_bytes());
             if !self
-                .wait_backoff(&unit, policy, &end, &mut backoff, max, started.elapsed())
+                .wait_backoff(&unit, policy, &end, &mut backoff, started.elapsed())
                 .await
             {
                 return;
@@ -792,8 +847,7 @@ impl ServiceManager {
         unit: &Unit,
         policy: RestartPolicy,
         end: &ProcessEnd,
-        backoff: &mut Duration,
-        max: Duration,
+        backoff: &mut Backoff,
         ran: Duration,
     ) -> bool {
         let failed = end.exit_code != Some(0) || end.signal != 0 || !end.error.is_empty();
@@ -809,11 +863,7 @@ impl ServiceManager {
             }
             return false;
         }
-        if ran >= STABLE_AFTER {
-            *backoff = DEFAULT_BACKOFF_MIN.min(*backoff);
-        }
-        let wait = *backoff;
-        *backoff = (*backoff * 2).min(max);
+        let wait = backoff.after(ran);
         {
             let mut live = unit.state.lock().expect("unit");
             live.state = ServiceState::Backoff;
@@ -886,14 +936,9 @@ fn describe_end(end: &ProcessEnd) -> String {
     }
 }
 
-/// Checks a run's health until it ends; `threshold` failures in a row end
-/// the run (the policy then restarts it).
-async fn probe_loop(
-    processes: &ProcessManager,
-    unit: &Unit,
-    entry: &super::ProcessEntry,
-    probe: HealthProbe,
-) {
+/// Checks a run's health; returns after `threshold` failures in a row, when
+/// the run is to be ended (the policy then restarts it).
+async fn probe_loop(processes: &ProcessManager, unit: &Unit, probe: HealthProbe) {
     let interval = duration(probe.interval.as_ref())
         .filter(|d| !d.is_zero())
         .unwrap_or(DEFAULT_PROBE_INTERVAL);
@@ -944,9 +989,6 @@ async fn probe_loop(
         };
         if give_up {
             tracing::warn!(service = %unit.spec.name, "health check failed {threshold} times; restarting");
-            let _ = entry.signal_group(Signal::Term);
-            tokio::time::sleep(STOP_GRACE).await;
-            let _ = entry.signal_group(Signal::Kill);
             return;
         }
     }
@@ -1146,6 +1188,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_stable_run_resets_the_backoff_to_the_configured_minimum() {
+        let secs = Duration::from_secs;
+        let mut backoff = Backoff::new(secs(30), secs(100));
+        let waits: Vec<_> = (0..3).map(|_| backoff.after(secs(1))).collect();
+        assert_eq!(waits, [secs(30), secs(60), secs(100)]);
+        assert_eq!(backoff.after(STABLE_AFTER), secs(30));
+        assert_eq!(backoff.after(secs(1)), secs(60));
+    }
+
     fn sleeper(name: &str) -> ServiceSpec {
         shell(name, "sleep 600")
     }
@@ -1168,6 +1220,7 @@ mod tests {
 
     #[cfg(unix)]
     mod running {
+        use super::super::super::testing;
         use super::*;
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
@@ -1203,6 +1256,92 @@ mod tests {
             m.processes
                 .running_with_tag(&format!("{TAG_PREFIX}{name}"))
                 .len()
+        }
+
+        #[tokio::test]
+        async fn a_stopped_service_leaves_no_member_that_ignores_sigterm() {
+            let data = tempfile::tempdir().unwrap();
+            let beat = data.path().join("beat");
+            let m = start(data.path());
+            m.put(shell("web", &testing::stubborn(&beat)))
+                .await
+                .unwrap();
+            eventually("a beat", || testing::beats(&beat) > 0).await;
+            m.control("web", ServiceAction::Stop).await.unwrap();
+            testing::assert_silent(&beat).await;
+        }
+
+        #[tokio::test]
+        async fn a_stopped_service_reports_no_process_and_how_it_ended() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.put(sleeper("web")).await.unwrap();
+            eventually("a run", || live(&m).pid != 0).await;
+            let status = m.control("web", ServiceAction::Stop).await.unwrap();
+            assert_eq!(status.state, ServiceState::Stopped as i32);
+            assert_eq!(status.pid, 0);
+            assert!(status.last_end.is_some());
+        }
+
+        #[tokio::test]
+        async fn a_service_stopped_between_runs_has_no_next_start() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            let mut spec = shell("web", "exit 1");
+            spec.backoff_min = Some(crate::util::proto_duration(Duration::from_secs(600)));
+            m.put(spec).await.unwrap();
+            eventually("a backoff", || live(&m).next_start_at.is_some()).await;
+            let status = m.control("web", ServiceAction::Stop).await.unwrap();
+            assert_eq!(status.state, ServiceState::Stopped as i32);
+            assert_eq!(status.next_start_at, None);
+        }
+
+        #[tokio::test]
+        async fn an_unhealthy_run_is_gone_before_the_next_one_starts() {
+            let data = tempfile::tempdir().unwrap();
+            let (beat, runs) = (data.path().join("beat"), data.path().join("runs"));
+            let m = start(data.path());
+            // Only the first run has the stubborn member.
+            let script = format!(
+                "[ -e \"{0}\" ] && {{ echo again >> \"{0}\"; exec sleep 600; }}; echo first > \"{0}\"; {1}",
+                runs.display(),
+                testing::stubborn(&beat)
+            );
+            let mut spec = shell("web", &script);
+            spec.probe = Some(HealthProbe {
+                exec: Some(ProcessConfig {
+                    command: "false".into(),
+                    ..Default::default()
+                }),
+                interval: Some(crate::util::proto_duration(Duration::from_millis(500))),
+                start_period: Some(Default::default()),
+                failure_threshold: 1,
+                ..Default::default()
+            });
+            m.put(spec).await.unwrap();
+            eventually("a second run", || {
+                std::fs::read_to_string(&runs).is_ok_and(|r| r.contains("again"))
+            })
+            .await;
+            assert!(testing::beats(&beat) > 0, "the member never ran");
+            testing::assert_silent(&beat).await;
+            m.delete("web").await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_service_whose_definition_stays_is_not_deleted() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.put(sleeper("web")).await.unwrap();
+            // Something that cannot be removed as a file.
+            let record = data.path().join("services").join("web.json");
+            std::fs::remove_file(&record).unwrap();
+            std::fs::create_dir(&record).unwrap();
+            assert!(m.delete("web").await.is_err());
+            assert_eq!(m.list().len(), 1);
+            std::fs::remove_dir(&record).unwrap();
+            m.delete("web").await.unwrap();
+            assert!(m.list().is_empty());
         }
 
         #[tokio::test]
@@ -1466,6 +1605,22 @@ mod tests {
             })
             .await;
             m.delete("web").await.unwrap();
+        }
+
+        #[test]
+        fn output_left_out_of_the_older_log_is_reported() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _guard = runtime.enter();
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.insert(sleeper("web"));
+            private_dir(&m.dir).unwrap();
+            std::fs::write(m.dir.join("web.log.1"), b"older").unwrap();
+            std::fs::write(m.log_path("web"), b"new").unwrap();
+            assert_eq!(m.logs("web", 8).unwrap(), (b"oldernew".to_vec(), false));
+            assert_eq!(m.logs("web", 5).unwrap(), (b"ernew".to_vec(), true));
+            // The current log alone fills the request.
+            assert_eq!(m.logs("web", 3).unwrap(), (b"new".to_vec(), true));
         }
 
         #[test]

@@ -103,9 +103,13 @@ public final class DriverSupervisor: @unchecked Sendable {
                 continue
             }
             if paused {
+                // Said once: a pause may last for days.
                 report("paused")
                 attempt = 0
-                if sleepWatching(options.poll, shouldStop: shouldStop) == .stop { break }
+                while paused {
+                    if shouldStop() { break outer }
+                    Thread.sleep(forTimeInterval: options.poll)
+                }
                 continue
             }
             // A request written while nothing waited for it is answered by

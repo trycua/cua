@@ -7,21 +7,35 @@ import { Callout } from 'fumadocs-ui/components/callout';
 
 ## Use the default MCP browser
 
+<Callout type="warn">
+  In Cua Driver 0.88.0 the packed `browser` tool cannot attach to a visible
+  browser or start an isolated one. Both fail with
+  `Browser targets require a named session`
+  ([#11093](https://github.com/trycua/cua/issues/11093)). Until that is fixed, use
+  `computer`, or start `cua-driver mcp --legacy-mcp` and use the
+  [full registry](#use-the-full-registry) with a named session.
+</Callout>
+
 Call `apps` with `{}` first. Check `browser.cdp` for the app's front window.
 Discovery checks access without connecting to a debugging endpoint.
 
 | Status | Next step |
 | --- | --- |
-| `grant_required` | Select the PID with `apps` and use `computer`. By default, `cua-driver serve` starts in standard mode without `--grant existing-profile`. Only the host can supply that grant at startup. |
+| `grant_required` | Select the PID with `apps` and use `computer`. By default, `cua-driver serve` starts in standard mode without `--grant existing-profile`. Only the host or a local operator can grant access, at startup or interactively on a running standard-mode daemon. |
 | `attached` | Use `browser` to continue on the bound window. |
 | `endpoint_required` | Call `browser` with `{}`. It attaches if the browser offers a DevTools endpoint and otherwise says that remote debugging is off. Only the user can turn it on. Until then use `computer`. |
 | `unavailable` | Use `computer`. The engine, window selection or host policy prevents attachment. |
 
 In bounded mode, the approved manifest must cover the profile and tools.
-The packed `browser` tool only attaches to an existing window. For an
-[isolated launch](#use-an-isolated-browser), use the full registry.
+The packed `browser` tool attaches to an existing window by default. For a
+driver-owned browser, explicitly request `{"profile":"isolated"}` (a throwaway
+profile) or `{"profile":"isolated:work"}` (a named, reusable profile). The host
+must allow the launch and any applicable manifest must cover the requested
+profile and tools. The [full registry](#use-an-isolated-browser) also supports
+isolated launches.
 
-Call `browser` with `{}` to observe the selected or frontmost supported browser.
+On a fresh connection, call `browser` with `{}` to observe the selected or
+frontmost supported browser without launching one.
 To select and act in one call, pass either `pid` or the exact `app` name
 shown by `apps`. For example, `{"pid":844,"steps":[{"eval":"document.title"}]}`
 reads the title, and `{"app":"Google Chrome","query":"Save"}` searches the page.
@@ -191,9 +205,12 @@ signed-out profile. The browser's own remote-debugging switch is the route into
 the real profile. It needs Chromium 144 or later.
 
 <Callout type="warn">
-  Attachment is an explicit boundary. It needs `--grant existing-profile` at launch (standard),
-  a manifest entry `kind: existing_profile` (bounded), an embedding host's authorization callback,
-  or unrestricted mode. A tool argument or MCP approval cannot grant it.
+  Attachment is an explicit boundary. In standard mode the host must grant
+  existing-profile access at startup or a local operator must grant it interactively
+  on a running daemon. Bounded mode requires a manifest that lists the
+  profile kind `existing_profile` or the exact window under `existing_profiles`.
+  An embedding host can authorize access with its callback; unrestricted mode is
+  another explicit host choice. A tool argument or MCP approval cannot grant it.
 </Callout>
 
 A bounded manifest for this (on Windows and Linux, use Chrome's absolute
@@ -238,6 +255,12 @@ For a standalone standard-mode launch instead, use
 [LaunchAgent](/cua-driver/guides/operate#keep-it-running) installed, `mcp`
 starts the agent's daemon instead, so put `--grant existing-profile` in the
 agent's `serve` arguments.
+
+For an already-running standard-mode daemon, the local operator can instead
+run `cua-driver grant existing-profile` in an interactive terminal and complete
+the required human confirmation. The grant can be scoped with `--browser` and
+`--ttl`, and still obeys any applicable manifest. An MCP tool call cannot issue
+this grant.
 
 Then ask the user to open `chrome://inspect/#remote-debugging` in that browser
 (`edge://`, `brave://` or `helium://` for those) and turn on **Allow remote

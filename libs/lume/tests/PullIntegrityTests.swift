@@ -128,6 +128,22 @@ private final class Workspace: Sendable {
         return digest(manifest).replacingOccurrences(of: ":", with: "_")
     }
 
+    /// Changes one byte in the first cached layer of this type, as a disk error
+    /// would, and returns its file and digest.
+    func damageCachedLayer(_ mediaType: String) throws -> (file: URL, digest: String) {
+        let body = try #require(ImageServer.body("/v2/org/\(image)/manifests/latest"))
+        let manifest = try JSONDecoder().decode(Manifest.self, from: body)
+        let layers = manifest.layers + [manifest.config].compactMap { $0 }
+        let layer = try #require(layers.first { $0.mediaType == mediaType })
+        let file = registry().getCachedLayerPath(
+            manifestId: digest(body).replacingOccurrences(of: ":", with: "_"), digest: layer.digest)
+        var bytes = try Data(contentsOf: file)
+        #expect("sha256:" + bytes.sha256String() == layer.digest)
+        bytes[bytes.count - 1] ^= 1
+        try bytes.write(to: file)
+        return (file, layer.digest)
+    }
+
     func entry(_ manifestId: String) -> URL { cache.appendingPathComponent("org/\(manifestId)") }
 
     func gzip(_ data: Data) throws -> Data {
@@ -266,6 +282,21 @@ struct OCIPullIntegrityTests {
         try workspace.requireNewVM("second", disk: Self.disk)
     }
 
+    @Test(
+        "a cached layer that was damaged is downloaded again",
+        arguments: [OCIMediaType.config, OCIMediaType.nvram, OCIMediaType.disk])
+    func damagedCachedLayer(mediaType: String) async throws {
+        let workspace = try Workspace()
+        try publish(.none, in: workspace)
+        try await workspace.pull()
+        let damaged = try workspace.damageCachedLayer(mediaType)
+        try await workspace.pull()
+        try workspace.requireNewVM(disk: Self.disk)
+        #expect(try Data(contentsOf: workspace.vm.nvramPath.url) == nvram)
+        // The cache is repaired too.
+        #expect("sha256:" + (try sha256OfFile(at: damaged.file)) == damaged.digest)
+    }
+
     @Test("a single disk layer is unpacked and its size is checked", arguments: [true, false])
     func singleLayer(complete: Bool) async throws {
         let workspace = try Workspace()
@@ -396,6 +427,55 @@ struct LegacyPullIntegrityTests {
         }
     }
 
+    @Test(
+        "a layer of an unfinished pull that was damaged is downloaded again",
+        arguments: ["application/octet-stream", "application/octet-stream+lz4"])
+    func damagedCachedLayer(mediaType: String) async throws {
+        let workspace = try Workspace()
+        // One part never arrives, so the others wait in the cache.
+        let image = try publishIncomplete(in: workspace)
+        await #expect(throws: (any Error).self) { try await workspace.pull() }
+        image.complete()
+        #expect(FileManager.default.fileExists(atPath: image.entry.path))
+        _ = try workspace.damageCachedLayer(mediaType)
+        try await workspace.pull()
+        try workspace.requireNewVM(disk: Self.disk)
+        #expect(try Data(contentsOf: workspace.vm.nvramPath.url) == nvram)
+    }
+
+    /// Publishes an image whose last disk part the registry does not have, and
+    /// returns its cache entry and what makes the image complete.
+    private func publishIncomplete(in workspace: Workspace) throws -> (entry: URL, complete: () -> Void)
+    {
+        let entry = workspace.entry(try publish(.none, in: workspace))
+        let last = "/v2/org/\(workspace.image)/blobs/"
+            + digest(try (Self.parts[1] as NSData).compressed(using: .lz4) as Data)
+        let body = try #require(ImageServer.body(last))
+        ImageServer.remove(last)
+        return (entry, { ImageServer.serve(last, body) })
+    }
+
+    @Test("without caching, a failed pull leaves nothing in the cache")
+    func failedPullWithoutCaching() async throws {
+        let workspace = try Workspace()
+        let image = try publishIncomplete(in: workspace)
+        await #expect(throws: (any Error).self) { try await workspace.pull(caching: false) }
+        #expect(!FileManager.default.fileExists(atPath: image.entry.path))
+        try workspace.requireOldVM()
+    }
+
+    @Test("without caching, a pull uses no layer that an earlier pull left behind")
+    func leftoverLayerWithoutCaching() async throws {
+        let workspace = try Workspace()
+        let image = try publishIncomplete(in: workspace)
+        await #expect(throws: (any Error).self) { try await workspace.pull() }
+        _ = try workspace.damageCachedLayer("application/octet-stream")
+        image.complete()
+        try await workspace.pull(caching: false)
+        #expect(try Data(contentsOf: workspace.vm.nvramPath.url) == nvram)
+        #expect(!FileManager.default.fileExists(atPath: image.entry.path))
+    }
+
     @Test("an assembled disk that an earlier version cached is not trusted")
     func unverifiedCachedDisk() async throws {
         let workspace = try Workspace()
@@ -464,6 +544,40 @@ struct ImageCacheLockTests {
         lock = nil
         try clean()
         #expect(!FileManager.default.fileExists(atPath: used.path))
+    }
+
+    /// `ghcr.io/org/team/image` belongs to the organization `org/team`.
+    @Test("prune keeps an entry in use of an organization with several parts")
+    func prunesNestedOrganizations() throws {
+        let workspace = try Workspace()
+        let hex = String(repeating: "a", count: 64)
+        let used = try makeEntry("team/sha256_\(hex)", in: workspace)
+        let old = try makeEntry("team/sha256_old", in: workspace)
+        let direct = try makeEntry("sha256_direct", in: workspace)
+        var lock = try ImageCacheLock.tryAcquire(entry: used, in: workspace.cache)
+        #expect(lock != nil)
+
+        #expect(try pruneImageCache(at: workspace.cache) == 1)
+        #expect(FileManager.default.fileExists(atPath: used.appendingPathComponent("metadata.json").path))
+        #expect(!FileManager.default.fileExists(atPath: old.path))
+        #expect(!FileManager.default.fileExists(atPath: direct.path))
+
+        lock = nil
+        #expect(try pruneImageCache(at: workspace.cache) == 0)
+        #expect(!FileManager.default.fileExists(atPath: used.path))
+    }
+
+    @Test("organizations that share their last part do not wait for each other")
+    func locksAreSeparate() throws {
+        let workspace = try Workspace()
+        let entries = ["a/team", "b/team", "team"].map {
+            workspace.cache.appendingPathComponent("\($0)/sha256_e")
+        }
+        let locks = try entries.map { try ImageCacheLock.tryAcquire(entry: $0, in: workspace.cache) }
+        #expect(locks.allSatisfy { $0 != nil })
+        let second = try entries.map { try ImageCacheLock.tryAcquire(entry: $0, in: workspace.cache) }
+        #expect(second.allSatisfy { $0 == nil })
+        withExtendedLifetime(locks) {}
     }
 
     @Test("a second pull waits for the entry, and cancelling ends the wait")

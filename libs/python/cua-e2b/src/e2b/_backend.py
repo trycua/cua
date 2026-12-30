@@ -490,6 +490,14 @@ class CuaDownload:
                 pass
 
 
+# Moves $1 to the path $2. `mv` moves into a $2 that is a directory; only GNU's
+# has an option (`-T`) against it, and the guest can be a Mac.
+_MOVE = (
+    'if [ -d "$2" ]; then echo "$2 is a directory" >&2; exit 1; fi; '
+    'mkdir -p -- "$(dirname -- "$2")" && mv -f -- "$1" "$2"'
+)
+
+
 def _denied(e: BaseException) -> bool:
     return type(e).__name__ == "PermissionDenied"
 
@@ -743,10 +751,10 @@ class CuaMachine:
                     [
                         "sh",
                         "-c",
-                        'mkdir -p -- "$(dirname -- "$1")" && mv -f -- "$2" "$1"',
+                        _MOVE,
                         "_",
-                        path,
                         stage,
+                        path,
                     ],
                 )
             except BaseException:
@@ -779,17 +787,21 @@ class CuaMachine:
             return CuaDownload(await self._env.open_download(path, None, user="root"))
         stage = self._stage()
         me = await self.driver_user()
-        await self._as(
-            "root", ["sh", "-c", 'cp -- "$1" "$2" && chown "$3": "$2"', "_", path, stage, me]
-        )
 
         async def cleanup():
             try:
-                await self._env.remove(stage, False)
-            except Exception:  # noqa: BLE001
-                pass
+                await self._as("root", ["rm", "-f", "--", stage])
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cua-e2b: could not remove the copy %s of a file: %s", stage, e)
 
-        return CuaDownload(await self._env.open_download(stage, None), cleanup)
+        try:
+            await self._as(
+                "root", ["sh", "-c", 'cp -- "$1" "$2" && chown "$3": "$2"', "_", path, stage, me]
+            )
+            return CuaDownload(await self._env.open_download(stage, None), cleanup)
+        except BaseException:
+            await cleanup()
+            raise
 
     async def remove(self, path: str, user: Optional[str] = None) -> None:
         try:
@@ -1000,7 +1012,7 @@ class CuaMachine:
                 [
                     "sh",
                     "-c",
-                    'mkdir -p -- "$(dirname -- "$2")" && mv -f -- "$1" "$2"',
+                    _MOVE,
                     "_",
                     old,
                     new,
@@ -1144,7 +1156,9 @@ class CuaMachine:
             # machine, one of your machines or the cloud. The forward closes
             # when its handle is dropped, so it is kept.
             fwd = await self._env.forward_tcp(port, bind)
-            self._forwards[port] = fwd
+            # Another caller may have opened one meanwhile. Its address is in use.
+            if self._forwards.setdefault(port, fwd) is not fwd:
+                await fwd.stop()
         return self._forwards[port].local_addr()
 
     # lifecycle
@@ -1203,10 +1217,21 @@ class CuaMachine:
             try:
                 sb = await self._c.sandboxes().fork(ck, name)
             finally:
-                await self._c.sandboxes().delete_checkpoint(ck)
-        return CuaMachine(
-            self._c, sb.name(), await sb.spacesd(None), sandbox=sb, embedded=self._embedded
-        )
+                # Neither the fork nor its error is undone by a checkpoint that stays.
+                try:
+                    await self._c.sandboxes().delete_checkpoint(ck)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("cua-e2b: could not delete the checkpoint %s: %s", ck, e)
+        try:
+            env = await sb.spacesd(None)
+        except BaseException:
+            # The caller gets no handle to end the running copy with.
+            try:
+                await sb.delete()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("cua-e2b: could not delete the failed fork %s: %s", name, e)
+            raise
+        return CuaMachine(self._c, sb.name(), env, sandbox=sb, embedded=self._embedded)
 
     async def _is_paused(self) -> bool:
         return await CuaBackend(self._c).state(self.sandbox_id) == "paused"
@@ -1393,10 +1418,12 @@ def _load_records() -> dict:
 
 def _write_records(path: str, records: dict) -> None:
     """Replaces the file in one step, on disk before it takes the old one's
-    place, so a crash leaves the old records or the new ones."""
+    place, so a crash leaves the old records or the new ones. Only the user can
+    read it: it holds the metadata and network rules of the callers."""
     tmp = f"{path}.tmp-{secrets.token_hex(4)}"
     try:
-        with open(tmp, "x", encoding="utf-8") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(fd, "w", encoding="utf-8") as f:
             json.dump(records, f)
             f.flush()
             os.fsync(f.fileno())
@@ -1555,15 +1582,20 @@ class CuaBackend:
         """The cua client, opened once for the process. The sync API runs on
         its own event-loop thread, so the first caller (from any loop) opens
         it and the others wait on that result."""
-        if self._c is not None:
-            return self._c
-        with self._guard:
-            fut = self._opening
-            owner = fut is None
-            if owner:
-                fut = self._opening = concurrent.futures.Future()
-        if not owner:
-            return await asyncio.wrap_future(fut)
+        while True:
+            if self._c is not None:
+                return self._c
+            with self._guard:
+                opening = self._opening
+                if opening is None:
+                    fut = self._opening = concurrent.futures.Future()
+                    break
+            # Shielded: a waiter that is cancelled must not cancel the result
+            # that the others wait for.
+            c = await asyncio.shield(asyncio.wrap_future(opening))
+            if c is not None:
+                return c
+            # The caller that was opening it was cancelled: open it here.
         try:
             import cua
 
@@ -1580,7 +1612,10 @@ class CuaBackend:
         except BaseException as e:
             with self._guard:
                 self._opening = None  # a later call may try again
-            fut.set_exception(e)
+            if isinstance(e, Exception):
+                fut.set_exception(e)
+            else:  # cancelled or interrupted: that is about this caller only
+                fut.set_result(None)
             raise
 
     async def _daemon_or_embedded(self, cua, address):

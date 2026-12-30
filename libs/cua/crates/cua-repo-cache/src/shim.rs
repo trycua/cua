@@ -47,12 +47,22 @@ pub fn config_text(entries: &[Entry]) -> String {
     out
 }
 
-/// Rewrites `<root>/gitconfig` for the mirrors there now.
+/// Rewrites `<root>/gitconfig` for the mirrors there now: none while the
+/// cache is turned off ([`store::set_off`]).
 pub fn write_config(root: &Path) -> std::io::Result<()> {
-    store::write_atomic(
-        &root.join("gitconfig"),
-        config_text(&store::entries(root)).as_bytes(),
-    )
+    loop {
+        let off = store::is_off(root);
+        let entries = if off {
+            Vec::new()
+        } else {
+            store::entries(root)
+        };
+        store::write_atomic(&root.join("gitconfig"), config_text(&entries).as_bytes())?;
+        // Turned on or off meanwhile: this may have replaced what that wrote.
+        if store::is_off(root) == off {
+            return Ok(());
+        }
+    }
 }
 
 /// The script that makes a Space use the cache, run in the Space by the

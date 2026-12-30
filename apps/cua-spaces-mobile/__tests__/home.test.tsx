@@ -4,6 +4,7 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react-native";
 
 import { HomeScreen } from "../src/features/home/HomeScreen";
+import { createDemoBackend } from "../src/data/demo/backend";
 import type { Backend } from "../src/data/types";
 import { setClockForTests } from "../src/ui/clock";
 import { installFixtureCore, uninstallCore } from "./helpers/core";
@@ -73,6 +74,31 @@ describe("Home", () => {
     expect(await screen.findByText("You're offline. Showing what was saved just now.")).toBeTruthy();
     expect(screen.getAllByText("Needs you").length).toBeGreaterThan(0);
     setClockForTests(null);
+  });
+
+  it("shows every Space again when the computer it was filtered to leaves the account", async () => {
+    let gone = false;
+    let desktop = "";
+    await home((b) => ({
+      ...b,
+      listSpaces: async () => {
+        const l = await b.listSpaces();
+        if (!gone) return l;
+        const kept = l.machines.filter((m) => m.id !== desktop).slice(0, 1);
+        const spaces = l.spaces.filter((s) => s.machineId === kept[0]!.id);
+        return { ...l, machines: kept, spaces, agents: l.agents.filter((a) => spaces.some((s) => s.id === a.places[0]?.spaceId)) };
+      },
+    }));
+    const chip = await screen.findByLabelText(/^Desktop PC, (online|offline)$/);
+    desktop = (await createDemoBackend().listSpaces()).machines.find((m) => m.name === "Desktop PC")!.id;
+    await fireEvent.press(chip);
+    await waitFor(() => expect(screen.queryAllByLabelText(/^Claude Code, in checkout-api/)).toHaveLength(0));
+    gone = true;
+    screen.getByTestId("home-list").props.refreshControl.props.onRefresh();
+    // One computer is left, so there are no chips: a filter kept here could never be cleared.
+    await waitFor(() => expect(screen.queryByLabelText("All computers")).toBeNull());
+    expect(screen.queryByText("Nothing matches")).toBeNull();
+    expect(screen.queryAllByLabelText(/^Claude Code, in checkout-api/).length).toBeGreaterThan(0);
   });
 
   it("starts a task from the compose button", async () => {

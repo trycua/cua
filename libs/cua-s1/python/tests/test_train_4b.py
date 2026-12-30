@@ -124,3 +124,30 @@ def test_build_example_multimodal_requires_a_processor():
         assert "requires a processor" in str(e)
     else:
         raise AssertionError("expected ValueError")
+
+
+def test_build_example_reads_the_screenshot_from_the_dataset(tmp_path, monkeypatch):
+    import pytest
+
+    image_module = pytest.importorskip("PIL.Image")
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    image_module.new("RGB", (4, 3)).save(dataset / "shot.png")
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    class Processor:
+        def apply_chat_template(self, messages, **kwargs):
+            return "<chat-text>"
+
+        def __call__(self, text, images, return_tensors):
+            seen.extend(image.size for image in images)
+            return {"input_ids": [[1, 2]]}
+
+    task = _task(modality_available=["multimodal"], screenshot="shot.png", ax_tree=None)
+    example = build_example(
+        task, _FakeTokenizer(), modality="multimodal", processor=Processor(), data_root=dataset
+    )
+
+    assert example is not None
+    assert seen == [(4, 3)]

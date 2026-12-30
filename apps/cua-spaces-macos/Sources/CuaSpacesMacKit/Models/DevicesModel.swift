@@ -413,6 +413,7 @@ public final class DevicesModel {
         confirming = nil
         announced = []
         dismissed = []
+        refusal = nil
     }
     /// Runs the interactive sign-in; true once signed in again.
     public var signIn: (() async -> Bool)?
@@ -539,20 +540,29 @@ public final class DevicesModel {
         Dictionary((snapshot?.devices ?? []).map { ($0.id, $0.state) }, uniquingKeysWith: { a, _ in a })
     }
 
+    /// Refreshes asked so far, and the newest one whose answer is shown.
+    @ObservationIgnored private var refreshesAsked: UInt64 = 0
+    @ObservationIgnored private var refreshApplied: UInt64 = 0
+
     public func refresh() async {
         guard signedIn, let devices else {
             snapshot = nil
             return
         }
         let generation = accountGeneration
+        refreshesAsked += 1
+        let turn = refreshesAsked
         do {
             let read = try await devices.snapshot()
-            guard generation == accountGeneration else { return }
+            // A refresh asked later has answered already: this one is older.
+            guard generation == accountGeneration, turn > refreshApplied else { return }
+            refreshApplied = turn
             snapshot = read
             refreshedAt = clock()
             error = nil
         } catch {
-            guard generation == accountGeneration else { return }
+            guard generation == accountGeneration, turn > refreshApplied else { return }
+            refreshApplied = turn
             self.error = LiveSpacesBackend.words(error)
             return
         }

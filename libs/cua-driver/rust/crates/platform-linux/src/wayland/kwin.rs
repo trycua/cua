@@ -14,7 +14,7 @@ use crate::routes::Outcome;
 use crate::x11::WindowInfo;
 use anyhow::Result;
 use cua_driver_core::desktop_state::Window;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 
 pub(super) struct Adapter;
 
@@ -107,28 +107,25 @@ impl WaylandCompositor for Adapter {
             .flatten()
     }
 
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
         Outcome::when(kwin_capture::knows_window(id), || {
-            let captured = kwin_capture::capture(id, pid).map_err(|error| {
+            kwin_capture::capture(id, pid).map_err(|error| {
                 tracing::debug!("KWin window capture refused: {error:#}");
                 if error.is::<WindowMinimized>() {
                     return error;
                 }
                 surface_identity_unproven(id, "KWin could not capture this exact window")
-            })?;
-            Ok(CapturedImage::Rgba(captured))
+            })
         })
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
         workspace_capture(
             kwin_capture::may_be_session(),
             kwin_access::allowed,
             kwin_capture::capture_workspace,
         )
-        .map_or(Outcome::NotApplicable, |frame| {
-            Outcome::Done(CapturedImage::Rgba(frame))
-        })
+        .map_or(Outcome::NotApplicable, Outcome::Done)
     }
 
     fn display_coverage(&self) -> DisplayCoverage {

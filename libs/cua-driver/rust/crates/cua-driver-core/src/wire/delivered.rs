@@ -151,9 +151,11 @@ pub(crate) fn delivered(
         text.push_str(&format!(" If it had no effect: {way}."));
     }
     let mut result = ToolResult::text(text);
-    result
-        .content
-        .extend(image.map(|png| Content::image_png(STANDARD.encode(png))));
+    result.content.extend(
+        image
+            .and_then(|frame| frame.into_png().ok())
+            .map(|png| Content::image_png(STANDARD.encode(png))),
+    );
     result.with_action_record(record)
 }
 

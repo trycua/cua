@@ -31,7 +31,8 @@
 //! ```
 
 use chrono::{
-    DateTime, Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDate, TimeZone, Utc,
+    DateTime, Datelike, Days, Duration as ChronoDuration, Local, LocalResult, NaiveDate, TimeZone,
+    Utc,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -78,6 +79,11 @@ pub fn clock_label(hour: u32, minute: u32) -> String {
     format!("{h}:{minute:02} {}", if hour < 12 { "AM" } else { "PM" })
 }
 
+/// 0 (Sunday) to 6 for a schedule's weekday (1 = Sunday).
+fn weekday_index(weekday: u32) -> u32 {
+    (weekday % 7 + 6) % 7
+}
+
 /// Local midnight-based slot: `date` at `hour:minute:00`, or the next
 /// instant that exists when a DST gap swallows it.
 fn local_at(date: NaiveDate, hour: u32, minute: u32) -> Option<DateTime<Utc>> {
@@ -99,7 +105,8 @@ impl Schedule {
         let local = reference.with_timezone(&Local).date_naive();
         match *self {
             Schedule::EveryMinutes { minutes } => {
-                (minutes > 0).then(|| reference + ChronoDuration::minutes(minutes))
+                let every = ChronoDuration::try_minutes(minutes).filter(|_| minutes > 0)?;
+                reference.checked_add_signed(every)
             }
             Schedule::DailyAt { hour, minute } => {
                 let today = local_at(local, hour, minute)?;
@@ -114,15 +121,15 @@ impl Schedule {
                 hour,
                 minute,
             } => {
-                let want = (weekday + 6) % 7; // 0 = Sunday
+                let want = weekday_index(weekday);
                 let have = local.weekday().num_days_from_sunday();
                 let ahead = (want + 7 - have) % 7;
-                let day = local + ChronoDuration::days(ahead as i64);
+                let day = local.checked_add_days(Days::new(ahead.into()))?;
                 let c = local_at(day, hour, minute)?;
                 if c > reference {
                     Some(c)
                 } else {
-                    local_at(day + ChronoDuration::days(7), hour, minute)
+                    local_at(day.checked_add_days(Days::new(7))?, hour, minute)
                 }
             }
         }
@@ -146,7 +153,7 @@ impl Schedule {
                 minute,
             } => format!(
                 "Every {} at {}",
-                WEEKDAYS[((weekday + 6) % 7) as usize],
+                WEEKDAYS[weekday_index(weekday) as usize],
                 clock_label(hour, minute)
             ),
         }
@@ -1559,5 +1566,25 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(first.is_finished() && !second.is_finished());
         second.abort();
+    }
+
+    /// A saved schedule nothing can compute never fires. It must not panic:
+    /// the scheduler asks every routine, so one would stop them all.
+    #[test]
+    fn a_schedule_out_of_range_never_fires() {
+        for minutes in [i64::MAX, i64::MAX / 60_000, 200_000_000_000] {
+            let s = Schedule::EveryMinutes { minutes };
+            assert_eq!(s.next_fire(t0()), None, "{minutes}");
+        }
+        let weekly = Schedule::WeeklyOn {
+            weekday: u32::MAX,
+            hour: 9,
+            minute: 0,
+        };
+        assert!(weekly.next_fire(t0()).is_some());
+        assert!(weekly.label().starts_with("Every "));
+        // The last week of the calendar has no next slot.
+        let end = DateTime::<Utc>::MAX_UTC - ChronoDuration::days(2);
+        assert_eq!(weekly.next_fire(end), None);
     }
 }

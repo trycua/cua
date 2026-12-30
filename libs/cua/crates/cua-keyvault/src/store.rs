@@ -285,6 +285,11 @@ fn blob_aad(vault_id: &str, hash: &str) -> Vec<u8> {
     format!("cua-keyvault/v2/blob|{vault_id}|{hash}").into_bytes()
 }
 
+/// Whether `name` is a [`write_private`] temporary file.
+fn is_temporary(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp")
+}
+
 fn valid_hash(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -302,6 +307,25 @@ impl Vault {
     /// Creates a vault with the given protectors (at least one) and returns
     /// it unlocked.
     pub fn create(dir: &Path, protectors: &[&dyn Protector]) -> Result<Vault> {
+        Self::create_inner(dir, protectors, None)
+    }
+
+    /// [`Self::create`] with `anchor` attached (see [`Self::with_anchor`]).
+    /// The anchor is recorded before the vault exists: one that cannot be
+    /// written leaves nothing, not a vault whose recovery key nobody saw.
+    pub fn create_anchored(
+        dir: &Path,
+        protectors: &[&dyn Protector],
+        anchor: Box<dyn crate::rollback::GenerationAnchor>,
+    ) -> Result<Vault> {
+        Self::create_inner(dir, protectors, Some(anchor))
+    }
+
+    fn create_inner(
+        dir: &Path,
+        protectors: &[&dyn Protector],
+        anchor: Option<Box<dyn crate::rollback::GenerationAnchor>>,
+    ) -> Result<Vault> {
         if protectors.is_empty() {
             return Err(Error::Invalid(
                 "a vault needs at least one protector".into(),
@@ -339,6 +363,9 @@ impl Vault {
             anchor: None,
         };
         v.save_meta()?;
+        if let Some(anchor) = anchor {
+            v = v.with_anchor(anchor)?;
+        }
         // `vault.json` is what makes a vault exist, so it comes last: a crash
         // before it leaves nothing, not a vault that can never be opened.
         v.commit_header(v.header.clone())?;
@@ -440,10 +467,14 @@ impl Vault {
                     self.commit_generation(meta.generation)?;
                     self.keys = Some(keys);
                     self.meta = Some(meta);
-                    if let Err(error) = self.settle_staged_records() {
+                    if let Err(error) = self
+                        .note_audit_loss()
+                        .and_then(|()| self.settle_staged_records())
+                    {
                         self.lock();
                         return Err(error);
                     }
+                    self.shred_unindexed_records();
                     if !pending_delivery.is_empty()
                         && let Err(error) = self.resume_delivery(pending_delivery)
                     {
@@ -781,10 +812,10 @@ impl Vault {
             .collect();
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let Some(hash) = name.strip_suffix(".sealed") else {
-                continue;
-            };
-            if !live.contains(hash) {
+            let unused = name
+                .strip_suffix(".sealed")
+                .is_some_and(|hash| !live.contains(hash));
+            if unused || is_temporary(&name) {
                 let _ = shred(&e.path());
             }
         }
@@ -822,6 +853,34 @@ impl Vault {
     pub fn put_item(&mut self, meta: ItemMeta, payload: &ItemPayload) -> Result<String> {
         let mut out = self.upsert_items(vec![(meta, payload.clone())])?;
         Ok(out.remove(0).id)
+    }
+
+    /// Indexes as `k` the item that already holds the record of `payload`
+    /// under the key an earlier build gave it, so saving the app again updates
+    /// it instead of adding a second copy.
+    fn claim_rekeyed(
+        &self,
+        index: &mut std::collections::HashMap<(String, String), String>,
+        k: &(String, String),
+        meta: &ItemMeta,
+        payload: &ItemPayload,
+    ) {
+        let Some((now, before)) = crate::record::rekeyed(payload) else {
+            return;
+        };
+        let domain = meta.domain.as_deref();
+        let earlier = crate::model::unique_key(meta.kind, domain, &before, meta.path.as_deref());
+        let earlier = (k.0.clone(), earlier);
+        // That key also names the record it used to be merged with.
+        let held = index
+            .get(&earlier)
+            .and_then(|id| self.read_payload(id).ok())
+            .and_then(|p| crate::record::rekeyed(&p));
+        if held.is_some_and(|(key, _)| key == now)
+            && let Some(id) = index.remove(&earlier)
+        {
+            index.insert(k.clone(), id);
+        }
     }
 
     /// Saves a batch of items, upserting by key: an item whose app and
@@ -885,6 +944,12 @@ impl Vault {
                 ))
             }
         };
+        for k in &order {
+            if !index.contains_key(k) {
+                let (meta, payload) = &last[k];
+                self.claim_rekeyed(&mut index, k, meta, payload);
+            }
+        }
         for k in order {
             let (mut meta, payload) = last.remove(&k).expect("keyed above");
             meta.updated_ms = now;
@@ -962,7 +1027,10 @@ impl Vault {
                             .get_mut(&id)
                             .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
                         // Facts about the secret refresh; the user's choices
-                        // (the lock, targets, lifetime) and identity stay.
+                        // (the lock, targets, lifetime) and identity stay. The
+                        // key differs only for a record saved under an earlier
+                        // form of it.
+                        it.key = meta.key;
                         it.updated_ms = meta.updated_ms;
                         it.session = meta.session;
                         it.expires_ms = meta.expires_ms;
@@ -1080,6 +1148,45 @@ impl Vault {
         Ok(())
     }
 
+    /// Shreds every item record, and deletes every blob, the index does not
+    /// name: a delete that stopped once its index was written, or an upsert
+    /// that stopped before. Also what a write that stopped before its rename
+    /// left: a whole sealed file under a temporary name. Nothing else would
+    /// remove them, since a second delete no longer finds the item. The vault
+    /// has one writer, so no write is under way. Call it only once the index is
+    /// durable. What cannot be removed does not keep the vault shut; the next
+    /// call tries again.
+    fn shred_unindexed_records(&self) {
+        let sweep = || -> Result<()> {
+            let meta = self.meta()?;
+            for entry in std::fs::read_dir(&self.dir)? {
+                let entry = entry?;
+                if is_temporary(&entry.file_name().to_string_lossy())
+                    && let Err(e) = shred(&entry.path())
+                {
+                    tracing::warn!(error = %e, "an unfinished Keyvault write is still there");
+                }
+            }
+            for entry in std::fs::read_dir(self.dir.join("items"))? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let deleted = name
+                    .strip_suffix(".sealed")
+                    .is_some_and(|id| valid_id(id) && !meta.items.contains_key(id));
+                if (deleted || is_temporary(&name))
+                    && let Err(e) = shred(&entry.path())
+                {
+                    tracing::warn!(error = %e, "a deleted Keyvault item's record is still there");
+                }
+            }
+            self.gc_blobs()
+        };
+        if let Err(e) = sweep() {
+            tracing::warn!(error = %e, "could not look for deleted Keyvault items' records");
+        }
+    }
+
     /// Decrypts an item's payload after checking its record against the
     /// sealed index (digest and revision).
     pub fn read_payload(&self, id: &str) -> Result<ItemPayload> {
@@ -1195,9 +1302,10 @@ impl Vault {
                 failed = Some(e);
             }
         }
-        // An interrupted upsert's staged record would outlive the delete.
+        // An interrupted upsert's staged record would outlive the delete, and
+        // so would what an earlier interrupted delete left.
         self.settle_staged_records()?;
-        self.gc_blobs()?;
+        self.shred_unindexed_records();
         if let Some(e) = failed {
             return Err(e.into());
         }
@@ -1214,6 +1322,22 @@ impl Vault {
             self.save_meta()?;
         }
         Ok(entry)
+    }
+
+    /// Notes entries missing from the log before anything is written: the
+    /// next write seals the log as it is, and with it this note, so cutting
+    /// the log cannot become the state the vault vouches for.
+    fn note_audit_loss(&mut self) -> Result<()> {
+        let key = &self.keys.as_ref().ok_or(Error::Locked)?.audit;
+        let meta = self.meta.as_mut().ok_or(Error::Locked)?;
+        if meta.audit_loss.is_none()
+            && let Some(intact) = self.audit.lost_before(key, &meta.audit_head)?
+        {
+            let anchored = meta.audit_head.seq;
+            tracing::warn!(intact, anchored, "keyvault audit log lost entries");
+            meta.audit_loss = Some(crate::model::AuditLoss { anchored, intact });
+        }
+        Ok(())
     }
 
     // Only an exact prefix of the sealed plan may be resumed. A damaged
@@ -1382,8 +1506,21 @@ impl Vault {
     /// Verifies the audit chain against the key and the anchored head.
     pub fn verify_audit(&self) -> Result<Verification> {
         let keys = self.keys()?;
-        let anchor = self.meta()?.audit_head.clone();
-        let mut result = self.audit.verify(Some(&keys.audit), Some(&anchor))?;
+        let meta = self.meta()?;
+        let mut result = self
+            .audit
+            .verify(Some(&keys.audit), Some(&meta.audit_head))?;
+        if result.ok()
+            && let Some(loss) = &meta.audit_loss
+        {
+            result.tamper = Some(crate::audit::Tamper {
+                line: loss.intact + 1,
+                reason: format!(
+                    "the log once ended at {} but the vault had anchored {} (truncated)",
+                    loss.intact, loss.anchored
+                ),
+            });
+        }
         if result.ok() && !self.deferred_delivery.is_empty() {
             result.tamper = Some(crate::audit::Tamper {
                 line: result.entries + 1,
@@ -1887,6 +2024,43 @@ mod tests {
         v.unlock(&pp()).unwrap();
         let ver = v.verify_audit().unwrap();
         assert!(!ver.ok());
+    }
+
+    /// An unlock writes to the log and the index. Neither may make a log that
+    /// was cut short the one the vault vouches for.
+    #[test]
+    fn a_truncated_audit_log_stays_reported_after_later_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let log = dir.join("audit.log");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        for i in 0..3 {
+            v.audit(delivery(&format!("i{i}"))).unwrap();
+        }
+        // What a locked vault logs is past the anchor, and no loss.
+        v.lock();
+        v.audit(delivery("locked")).unwrap();
+        v.unlock(&pp()).unwrap();
+        v.update_meta(|_| Ok(())).unwrap();
+        assert!(v.verify_audit().unwrap().ok());
+        drop(v);
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let first: String = text.lines().take(1).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&log, first).unwrap();
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        v.update_meta(|_| Ok(())).unwrap();
+        v.audit(delivery("after")).unwrap();
+        let reported = |v: &Vault| v.verify_audit().unwrap().tamper.expect("reported");
+        assert_eq!(reported(&v).line, 2);
+        drop(v);
+
+        // Nor is it forgotten, and the vault stays usable.
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        v.audit(delivery("later")).unwrap();
+        assert_eq!(reported(&v).line, 2);
     }
 
     #[test]
@@ -2803,6 +2977,99 @@ mod tests {
         assert_eq!(v.read_payload(&out[0].id).unwrap(), sample_payload("4"));
     }
 
+    fn exported(entry: &str, rows: serde_json::Value) -> Vec<(ItemMeta, ItemPayload)> {
+        let entry = crate::model::PayloadEntry {
+            rel_path: entry.into(),
+            mode: 0o600,
+            data: crypto::b64_encode(rows.to_string().as_bytes()),
+        };
+        crate::record::codec_for("chrome")
+            .export(vec![entry], &Default::default())
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|r| r.into_item("chrome", "Google Chrome", "Default", "full"))
+            .collect()
+    }
+
+    /// One partitioned cookie: Chrome keeps one per `ancestor` and allows both.
+    fn partitioned(ancestor: i64, value: &str) -> serde_json::Value {
+        serde_json::json!({
+            "host_key": ".example.com", "name": "sid", "path": "/",
+            "value": crypto::b64_encode(value.as_bytes()), "expires_utc": 0,
+            "is_secure": true, "is_httponly": true, "samesite": 0,
+            "partition_key": "https://top.example", "has_cross_site_ancestor": ancestor
+        })
+    }
+
+    /// Saves `rows`, two records the browser keeps apart, twice.
+    fn assert_kept_apart(entry: &str, rows: serde_json::Value) {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let items = exported(entry, rows);
+        let records: Vec<ItemPayload> = items.iter().map(|(_, p)| p.clone()).collect();
+        let saved = v.upsert_items(items.clone()).unwrap();
+        assert_eq!(saved.len(), 2, "{entry}: a value was lost");
+        for (u, record) in saved.iter().zip(&records) {
+            assert!(v.read_payload(&u.id).unwrap() == *record, "{entry}");
+        }
+        // Saving the app again finds the same two.
+        let again = v.upsert_items(items).unwrap();
+        assert!(again.iter().all(|u| u.outcome == UpsertOutcome::Unchanged));
+        assert_eq!(v.meta().unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn partitioned_cookies_the_browser_keeps_apart_are_not_merged() {
+        assert_kept_apart(
+            crate::record::COOKIES_ENTRY,
+            serde_json::json!([partitioned(1, "cross"), partitioned(0, "same")]),
+        );
+    }
+
+    /// Two keys that are no text (a lone surrogate each) and read the same.
+    #[test]
+    fn storage_keys_that_only_read_the_same_are_not_merged() {
+        assert_kept_apart(
+            crate::record::LOCAL_STORAGE_ENTRY,
+            serde_json::json!([
+                {"origin": "https://a.example", "key": "\u{fffd}", "key_raw": "ANg=", "value": "one"},
+                {"origin": "https://a.example", "key": "\u{fffd}", "key_raw": "Adg=", "value": "two"}
+            ]),
+        );
+    }
+
+    /// An item saved before its key told these records apart is updated, with
+    /// the user's choices kept, not left behind as a stale second copy.
+    #[test]
+    fn an_item_saved_under_an_earlier_key_is_updated_in_place() {
+        for reversed in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut v = vault(&d);
+            let cookies = |rows: &[serde_json::Value]| {
+                exported(crate::record::COOKIES_ENTRY, serde_json::json!(rows))
+            };
+            let mut old = cookies(&[partitioned(0, "old")]);
+            old[0].0.key = "sid (partitioned: https://top.example)".into();
+            old[0].0.policy.unattended = true;
+            let id = v.upsert_items(old).unwrap()[0].id.clone();
+
+            let mut rows = vec![partitioned(0, "new"), partitioned(1, "cross")];
+            if reversed {
+                rows.reverse();
+            }
+            let items = cookies(&rows);
+            let same_site = cookies(&[partitioned(0, "new")]).remove(0);
+            v.upsert_items(items).unwrap();
+            let meta = v.meta().unwrap().clone();
+            assert_eq!(meta.items.len(), 2);
+            let it = &meta.items[&id];
+            assert_eq!(it.key, same_site.0.key);
+            assert!(it.policy.unattended);
+            assert!(v.read_payload(&id).unwrap() == same_site.1);
+        }
+    }
+
     #[test]
     fn delete_items_is_one_write_and_crypto_shreds() {
         let d = tempfile::tempdir().unwrap();
@@ -2841,6 +3108,94 @@ mod tests {
         // An unknown id deletes nothing.
         assert!(v.delete_items(&[ids[2].clone(), "nope".into()]).is_err());
         assert_eq!(v.meta().unwrap().items.len(), 1);
+    }
+
+    /// A delete whose index was written but whose sync failed (or that died
+    /// there) reports an error, and trying again says "not found". The sealed
+    /// records must still go.
+    #[test]
+    fn unlock_shreds_what_an_interrupted_delete_left() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let big = vec![7u8; crate::record::INLINE_FILE_LIMIT + 1];
+        let big = crate::record::file_record("Default/History", 0o600, &big)
+            .unwrap()
+            .into_item("chrome", "Chrome", "Default", "full");
+        let ids: Vec<String> = v
+            .upsert_items(vec![
+                (
+                    item(ItemKind::Cookie, Some("a.test"), "a"),
+                    sample_payload("a"),
+                ),
+                big,
+                (
+                    item(ItemKind::Cookie, Some("b.test"), "b"),
+                    sample_payload("b"),
+                ),
+            ])
+            .unwrap()
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        let sealed = |id: &str| d.path().join("kv/items").join(format!("{id}.sealed"));
+        let blobs = || {
+            std::fs::read_dir(d.path().join("kv/blobs"))
+                .unwrap()
+                .count()
+        };
+        assert_eq!(blobs(), 1);
+
+        io_trace::fail_sync(true);
+        let r = v.delete_items(&ids[..2]);
+        io_trace::fail_sync(false);
+        assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+        assert!(matches!(v.delete_items(&ids[..2]), Err(Error::NotFound(_))));
+
+        v.lock();
+        v.unlock(&pp()).unwrap();
+        for id in &ids[..2] {
+            assert!(!sealed(id).exists(), "a deleted item's record outlived it");
+        }
+        assert_eq!(blobs(), 0, "a deleted file's bytes outlived it");
+        assert_eq!(v.read_payload(&ids[2]).unwrap(), sample_payload("b"));
+    }
+
+    /// A crash between writing a sealed file and renaming it into place leaves
+    /// the whole file, with its wrapped key, under a temporary name.
+    #[test]
+    fn unlock_and_delete_shred_what_an_interrupted_write_left() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let id = v.put_item(sample_meta(), &sample_payload("a")).unwrap();
+        v.put_blob(b"kept only while an item names it").unwrap();
+        let root = d.path().join("kv");
+        let sealed = std::fs::read(v.item_path(&id).unwrap()).unwrap();
+        let left = [
+            root.join(format!("items/.{id}.sealed.{}.tmp", "ab".repeat(16))),
+            root.join(format!("blobs/.{}.sealed.x.tmp", "0".repeat(64))),
+            root.join(".meta.sealed.x.tmp"),
+            root.join(".vault.json.x.tmp"),
+        ];
+        let leave = || {
+            for path in &left {
+                std::fs::write(path, &sealed).unwrap();
+            }
+        };
+        let gone = |when: &str| {
+            for path in &left {
+                assert!(!path.exists(), "{} outlived {when}", path.display());
+            }
+        };
+        leave();
+        v.lock();
+        v.unlock(&pp()).unwrap();
+        gone("an unlock");
+        assert_eq!(v.read_payload(&id).unwrap(), sample_payload("a"));
+
+        leave();
+        v.delete_item(&id).unwrap();
+        gone("a delete");
+        assert!(v.verify_audit().unwrap().ok());
     }
 
     #[test]

@@ -45,6 +45,8 @@ pub(crate) struct Acts {
     focus_written: bool,
     /// `control_focus` returns this refusal detail.
     focus_refused: Option<&'static str>,
+    /// The second write of a value that the app replaced is refused.
+    rewrite_refused: Option<&'static str>,
     /// `Foreground::after` verifies it runs on the blocking `in_turn` thread
     /// where `block_on` is legal, never on the caller's tokio worker thread.
     after_blocks_on_runtime: bool,
@@ -68,6 +70,41 @@ struct TextField {
     done: bool,
     /// Preset `committed` verdict on a direct write.
     committed: Option<cua_driver_contract::ActionCommit>,
+    /// Texts the app puts back, each over one value, once the field has the focus.
+    reloads: Vec<&'static str>,
+    /// Reads that still show the value before the app puts its text back.
+    reload_after: usize,
+    /// A write gives the field the focus by itself.
+    grabs_focus: bool,
+    focused: bool,
+    reads: usize,
+    /// Tells the test that the app put its text back, and waits for its answer.
+    on_reload: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+}
+
+impl TextField {
+    fn write(&mut self, text: &str) {
+        self.text = text.to_owned();
+        self.focused |= self.grabs_focus;
+    }
+    fn read(&mut self) -> String {
+        self.reads += 1;
+        if self.focused && !self.reloads.is_empty() {
+            if self.reload_after == 0 {
+                self.text = self.reloads.remove(0).to_owned();
+                if let Some((reloaded, go_on)) = self.on_reload.take() {
+                    reloaded.send(()).unwrap();
+                    go_on.recv().unwrap();
+                }
+            } else {
+                self.reload_after -= 1;
+            }
+        }
+        self.text.clone()
+    }
 }
 
 pub(crate) struct Guard {
@@ -191,6 +228,10 @@ impl<const OS: char> Fake<OS> {
     }
     pub(crate) async fn send_value(&self, input: Input<Self, String>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        let watched = {
+            let field = self.0.acts.field.lock().unwrap();
+            !field.done && !field.focused
+        };
         let written = self.control_set_value(&mut act).await?;
         let (act, sent) = act
             .confirm(self, written, Self::control_read_value, Self::watch_value)
@@ -206,10 +247,30 @@ impl<const OS: char> Fake<OS> {
             .focus_written(&act)
             .then(|| act.front(self, Self::front))
             .flatten();
-        Ok(act::focus_after_write(self, front, sent, move |os, guard| {
-            os.control_focus(&Held::Front(guard), &act)
-        })
-        .await)
+        let noop = sent.record.effect == ActionEffect::SuspectedNoop;
+        let replaced = noop && watched && self.0.acts.field.lock().unwrap().focused;
+        let act = Arc::new(act);
+        let aimed = act.clone();
+        let (read, watch) = (Self::control_read_value, Self::watch_value);
+        let mut sent =
+            act::focus_after_write(self, front, sent, replaced, move |os, guard, sent| {
+                os.control_focus(&Held::Front(guard), &aimed)?;
+                if watched {
+                    aimed.keep(os, sent, read, watch, || {
+                        if let Some(detail) = os.0.acts.rewrite_refused {
+                            return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
+                        }
+                        os.write_value(&aimed.input.action)
+                    });
+                }
+                Ok(())
+            })
+            .await;
+        let unwatched = sent.record.committed == Some(ActionCommit::Unproven);
+        if watched && unwatched && sent.record.effect == ActionEffect::Confirmed {
+            act.lost(self, &mut sent, read, watch, std::time::Duration::ZERO);
+        }
+        Ok(sent)
     }
     fn retype(&self, held: &Held<'_, Guard, Guard>, act: &Aimed<Self, String>) -> Sent {
         self.control_focus(held, act)?;
@@ -325,13 +386,16 @@ impl Now {
 }
 impl<const OS: char> Fake<OS> {
     async fn control_set_value(&self, act: &mut Aimed<Self, String>) -> Result<Written, Refusal> {
+        self.write_value(&act.input.action)
+    }
+    fn write_value(&self, value: &str) -> Result<Written, Refusal> {
         let acts = &self.0.acts;
         if !acts.a11y {
             return Ok(Written::NeedsTyping);
         }
         let mut field = acts.field.lock().unwrap();
         if !field.stubborn {
-            field.text = act.input.action.clone();
+            field.write(value);
         }
         let done = field.done;
         let committed = field.committed;
@@ -371,11 +435,12 @@ impl<const OS: char> Fake<OS> {
         if let Some(detail) = self.0.acts.focus_refused {
             return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
         }
+        self.0.acts.field.lock().unwrap().focused = true;
         Ok(())
     }
     fn control_read_value(&self, _: &Aimed<Self, String>) -> Option<String> {
-        let field = self.0.acts.field.lock().unwrap();
-        (!field.silent).then(|| field.text.clone())
+        let mut field = self.0.acts.field.lock().unwrap();
+        (!field.silent).then(|| field.read())
     }
     fn watch_value(&self, _: &Aimed<Self, String>) -> Signal {
         let mut signal = Now(0);
@@ -830,6 +895,184 @@ async fn a_direct_foreground_write_focuses_the_control_when_requested() {
     }
 }
 
+/// Set "C:\\new" in front, in a field with these traits. Returns the outcome,
+/// the steps after the first write and what the field holds in the end.
+async fn set_in_front(field: TextField) -> (DeliveryOutcome, Vec<String>, String) {
+    let desk = os(Acts {
+        a11y: true,
+        focus_written: true,
+        field: Mutex::new(field),
+        ..Acts::default()
+    });
+    let sent = desk
+        .set_value(input("C:\\new".to_owned(), FRONT))
+        .await
+        .unwrap();
+    let held = desk.0.acts.field.lock().unwrap().text.clone();
+    (sent, steps(&desk)[3..].to_vec(), held)
+}
+
+const REWRITTEN: &str = "The app replaced the value on focus, so it was written again.";
+
+#[tokio::test]
+async fn a_value_the_focus_replaced_is_written_once_more() {
+    for (label, reload_after, grabs_focus) in [
+        ("at once", 1, false),
+        ("some frames later", 2, false),
+        ("before the write is confirmed", 0, true),
+        ("after a write that took the focus", 1, true),
+    ] {
+        let (sent, steps, held) = set_in_front(TextField {
+            reloads: vec!["C:\\old"],
+            reload_after,
+            grabs_focus,
+            ..TextField::default()
+        })
+        .await;
+        assert_eq!(held, "C:\\new", "{label}");
+        assert_eq!(
+            steps,
+            ["take window", "focus", "a11y", "give back", "look"],
+            "{label}"
+        );
+        assert_eq!(sent.record.effect, ActionEffect::Confirmed, "{label}");
+        assert_eq!(sent.notes, [REWRITTEN, "A window opened."], "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_value_lost_twice_is_never_reported_as_verified() {
+    let (sent, steps, held) = set_in_front(TextField {
+        reloads: vec!["C:\\old"; 2],
+        reload_after: 1,
+        ..TextField::default()
+    })
+    .await;
+    assert_eq!(held, "C:\\old");
+    assert_eq!(steps, ["take window", "focus", "a11y", "give back", "look"]);
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert!(sent.record.evidence.is_empty());
+    assert!(
+        sent.notes.contains(&notes::reads_back("C:\\old").into()),
+        "{:?}",
+        sent.notes
+    );
+}
+
+#[tokio::test]
+async fn a_failed_second_write_leaves_nothing_confirmed() {
+    let desk = os(Acts {
+        a11y: true,
+        focus_written: true,
+        rewrite_refused: Some("the target lost the front"),
+        field: Mutex::new(TextField {
+            reloads: vec!["C:\\old"],
+            reload_after: 1,
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let sent = desk.set_value(input("C:\\new".to_owned(), FRONT)).await;
+    let sent = sent.unwrap();
+    assert_eq!(
+        steps(&desk)[3..],
+        ["take window", "focus", "give back", "look"]
+    );
+    assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
+    assert!(sent.record.evidence.is_empty());
+    assert_eq!(sent.notes[0], notes::reads_back("C:\\old"));
+}
+
+#[tokio::test]
+async fn a_cancelled_request_never_writes_the_value_again() {
+    let (reloaded, seen) = tokio::sync::oneshot::channel();
+    let (go_on, wait) = std::sync::mpsc::channel();
+    let desk = os(Acts {
+        a11y: true,
+        focus_written: true,
+        field: Mutex::new(TextField {
+            reloads: vec!["C:\\old"],
+            reload_after: 1,
+            on_reload: Some((reloaded, wait)),
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let set = desk.set_value(input("C:\\new".to_owned(), FRONT));
+    let mut request = Box::pin(crate::desktop_state::request(set));
+    tokio::select! {
+        _ = &mut request => panic!("the app put its text back too late"),
+        seen = seen => seen.unwrap(),
+    }
+    drop(request);
+    go_on.send(()).unwrap();
+    let mut done = Vec::new();
+    while !done.contains(&"give back".to_owned()) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        done.extend(steps(&desk));
+    }
+    assert!(!done[3..].contains(&"a11y".to_owned()), "{done:?}");
+    assert_eq!(desk.0.acts.field.lock().unwrap().text, "C:\\old");
+}
+
+#[tokio::test]
+async fn an_excluded_control_is_neither_watched_nor_written_again() {
+    // Native code judged the write, or the field had the focus before it.
+    for (label, done, focused, reads) in [("native", true, false, 0), ("focused", false, true, 2)] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            field: Mutex::new(TextField {
+                done,
+                focused,
+                reloads: vec!["C:\\old"],
+                reload_after: 2,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = desk.set_value(input("C:\\new".to_owned(), FRONT)).await;
+        assert_eq!(sent.unwrap().notes, ["A window opened."], "{label}");
+        assert_eq!(
+            steps(&desk)[2..],
+            ["a11y", "take window", "focus", "give back", "look"],
+            "{label}"
+        );
+        // Only the reads that confirm the first write.
+        assert_eq!(desk.0.acts.field.lock().unwrap().reads, reads, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_foreground_still_takes_back_a_value_that_is_gone() {
+    for (reloads, effect) in [
+        (vec!["C:\\old"], ActionEffect::SuspectedNoop),
+        (vec![], ActionEffect::Confirmed),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            front_refused: Some("Windows kept another window in front"),
+            field: Mutex::new(TextField {
+                grabs_focus: true,
+                reloads,
+                reload_after: 2,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = desk.set_value(input("C:\\new".to_owned(), FRONT)).await;
+        let sent = sent.unwrap();
+        assert_eq!(steps(&desk)[2..], ["a11y", "take window"]);
+        assert_eq!(sent.record.effect, effect);
+        assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
+        assert_eq!(
+            sent.record.evidence.is_empty(),
+            effect == ActionEffect::SuspectedNoop
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_direct_write_never_takes_focus_in_background_or_without_opt_in_or_on_noop() {
     for (label, delivery, focus_written, behind, stubborn) in [
@@ -1215,6 +1458,323 @@ async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
             }
         }
     }
+}
+
+fn monitor_desktop() -> (TestOs, Arc<crate::Driver<TestOs>>) {
+    let desk = TestOs::default();
+    let output = |name: &str, origin: Option<_>, size, scale| Monitor {
+        name: name.into(),
+        primary: name == "built-in",
+        size: Some(size),
+        scale,
+        powered: origin.is_some(),
+        frame_origin: origin,
+    };
+    *desk.0.displays.lock().unwrap() = Display::from_primary(
+        "points",
+        vec![
+            output("left", Some((-8, 0)), (8, 4), 1.),
+            output("built-in", Some((0, 0)), (4, 2), 2.),
+            output("above", Some((0, -4)), (8, 4), 1.),
+            output("asleep", None, (8, 4), 1.),
+        ],
+    )
+    .unwrap();
+    let driver = with_tools(
+        &desk,
+        &[
+            Operation::Desktop,
+            Operation::Click,
+            Operation::Drag,
+            Operation::Hover,
+            Operation::Scroll,
+        ],
+    );
+    (desk, driver)
+}
+
+async fn desktop_image(
+    session: &crate::Session<TestOs>,
+    read: serde_json::Value,
+) -> serde_json::Value {
+    let r = call(session, "get_desktop_state", read).await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    r.structured_content.unwrap()
+}
+
+#[test]
+fn a_named_capture_rechecks_the_monitor_geometry_before_publishing() {
+    let (desk, _driver) = monitor_desktop();
+    let display = desk.display().unwrap();
+    let left = display.frame(Some("left")).unwrap();
+    assert!(left.check_current(left).is_ok());
+    for changed in [
+        DisplayFrame {
+            origin: (-4, -4),
+            ..left
+        },
+        DisplayFrame {
+            screen: (4, 4),
+            ..left
+        },
+        DisplayFrame { scale: 2., ..left },
+    ] {
+        assert!(left.check_current(changed).is_err());
+    }
+}
+
+#[tokio::test]
+async fn desktop_reads_bind_the_latest_image_per_session_and_display() {
+    let (desk, driver) = monitor_desktop();
+    let a = driver.session(Default::default());
+    let b = driver.session(Default::default());
+    let main = desktop_image(&a, json!({})).await;
+    assert_eq!(main["display"], "primary");
+    assert_eq!(main["screen_width"], 4);
+    let left = desktop_image(&a, json!({"display_id":"left", "max_image_dimension":4})).await;
+    assert_eq!(left["display"], "left");
+    assert_eq!(left["frame_origin"], json!({"x":-8,"y":0}));
+    assert_eq!(left["screenshot_width"], 4);
+    desktop_image(&a, json!({"display_id":"above", "max_image_dimension":2})).await;
+    desktop_image(&b, json!({"display_id":"left"})).await;
+    let all = desktop_image(&a, json!({"metadata_only":"display"})).await;
+    assert_eq!(all["monitors"][0]["primary"], true);
+    assert_eq!(all["monitors"][1]["display_id"], "left");
+    assert_eq!(all["monitors"][1]["frame_origin"], left["frame_origin"]);
+    let one = desktop_image(&a, json!({"metadata_only":"display","display_id":"left"})).await;
+    assert_eq!(one["frame_origin"], left["frame_origin"]);
+    assert_eq!(one["monitors"].as_array().unwrap().len(), 1);
+    for (session, display, expected) in [
+        (&a, None, (0.5, 0.25)),
+        (&a, Some("primary"), (0.5, 0.25)),
+        (&a, Some("left"), (-6., 1.)),
+        (&a, Some("above"), (4., -2.)),
+        (&b, Some("left"), (-7., 0.5)),
+    ] {
+        let mut request = json!({"x":1, "y":0.5});
+        if let Some(id) = display {
+            request["target"] = json!({"kind":"desktop", "display_id":id});
+        } else {
+            request["scope"] = json!("desktop");
+        }
+        let r = call(session, "click", request).await;
+        assert_ne!(r.is_error, Some(true), "{r:?}");
+        assert_eq!(
+            desk.0.acts.aimed.lock().unwrap().pop(),
+            Some(expected),
+            "{display:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn desktop_actions_apply_the_selected_origin_once_including_drag_waypoints() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    for (display, start, trail) in [
+        ("left", (-6., 1.), "drag behind [(-4.0, 2.0), (-2.0, 0.0)]"),
+        ("above", (2., -3.), "drag behind [(4.0, -2.0), (6.0, -4.0)]"),
+        ("primary", (1., 0.5), "drag behind [(2.0, 1.0), (3.0, 0.0)]"),
+    ] {
+        for (tool, mut args) in [
+            ("click", json!({"x":1,"y":0.5})),
+            ("hover", json!({"x":1,"y":0.5})),
+            ("scroll", json!({"x":1,"y":0.5,"direction":"down"})),
+            ("drag", json!({"steps":2,"path":[[1,0.5],[2,1],[3,0]]})),
+        ] {
+            let img = desktop_image(
+                &session,
+                json!({"display_id":display,"max_image_dimension":2}),
+            )
+            .await;
+            args["target"] = json!({"kind":"desktop","display_id":display});
+            args["coordinate_space"] = json!({"width":4,"height":2});
+            for explicit in [false, true] {
+                if explicit {
+                    args["capture_id"] = img["capture_id"].clone();
+                }
+                let r = call(&session, tool, args.clone()).await;
+                assert_ne!(r.is_error, Some(true), "{args:?} {r:?}");
+                assert_eq!(
+                    desk.0.acts.aimed.lock().unwrap().pop(),
+                    Some(start),
+                    "{tool} {args:?}"
+                );
+                if tool == "drag" {
+                    assert_eq!(steps(&desk).last().unwrap(), trail);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unavailable_displays_and_cross_display_capture_ids_refuse_before_input() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    let mut click = json!({"target":{"kind":"desktop","display_id":"left"},"x":1,"y":1});
+    for id in ["", "missing", "asleep"] {
+        let read = call(&session, "get_desktop_state", json!({"display_id":id})).await;
+        assert_eq!(read.is_error, Some(true), "{read:?}");
+        click["target"]["display_id"] = json!(id);
+        let act = call(&session, "click", click.clone()).await;
+        assert_eq!(act.is_error, Some(true), "{act:?}");
+        assert!(act.structured_content.is_some(), "{act:?}");
+    }
+    let image = desktop_image(&session, json!({"display_id":"left"})).await;
+    click["capture_id"] = image["capture_id"].clone();
+    for id in ["primary", "above"] {
+        click["target"]["display_id"] = json!(id);
+        let r = call(&session, "click", click.clone()).await;
+        assert_eq!(r.is_error, Some(true), "{r:?}");
+        assert_eq!(
+            r.structured_content.unwrap()["code"],
+            "capture_target_mismatch"
+        );
+    }
+    click["target"]["display_id"] = json!("left");
+    assert!(steps(&desk).is_empty());
+    let r = call(&session, "click", click.clone()).await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((-7., 1.)));
+    assert_eq!(
+        call(&session, "click", click.clone()).await.is_error,
+        Some(true)
+    );
+    let image = desktop_image(&session, json!({"display_id":"left"})).await;
+    for new_origin in [Some((-8, -1)), None] {
+        {
+            let mut d = desk.0.displays.lock().unwrap();
+            let monitors = &mut d.monitors.as_mut().unwrap().outputs;
+            if let Some(origin) = new_origin {
+                monitors[1].frame_origin = Some(origin);
+            } else {
+                monitors.remove(1);
+            }
+        }
+        click["capture_id"] = image["capture_id"].clone();
+        for explicit in [true, false] {
+            if !explicit {
+                click.as_object_mut().unwrap().remove("capture_id");
+            }
+            let r = call(&session, "click", click.clone()).await;
+            assert_eq!(r.is_error, Some(true), "{r:?}");
+        }
+        assert!(desk.0.acts.aimed.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_named_action_cannot_cross_an_output_boundary() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    let target = json!({"kind":"desktop","display_id":"left"});
+    let img = desktop_image(
+        &session,
+        json!({"display_id":"left","max_image_dimension":4}),
+    )
+    .await;
+    for mut args in [
+        json!({"target":target,"x":4,"y":1}),
+        json!({"target":target,"x":-1,"y":1}),
+        json!({"target":target,"x":1,"y":2}),
+        json!({"target":target,"path":[[0,0],[4,1],[2,1]],"steps":2}),
+    ] {
+        let tool = if args.get("path").is_some() {
+            "drag"
+        } else {
+            "click"
+        };
+        for explicit in [false, true] {
+            if explicit {
+                args["capture_id"] = img["capture_id"].clone();
+            }
+            let r = call(&session, tool, args.clone()).await;
+            assert_eq!(r.is_error, Some(true), "{r:?}");
+        }
+    }
+    assert!(steps(&desk).is_empty());
+    // None of the failed attempts may consume the capture.
+    let ok = call(
+        &session,
+        "click",
+        json!({"target":target,"x":3,"y":1,"capture_id":img["capture_id"]}),
+    )
+    .await;
+    assert_ne!(ok.is_error, Some(true), "{ok:?}");
+    assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((-2., 2.)));
+}
+
+#[tokio::test]
+async fn composite_and_named_output_land_at_the_same_global_point() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    {
+        let mut report = desk.0.displays.lock().unwrap();
+        report.width = 16;
+        report.height = 8;
+        let monitors = report.monitors.as_mut().unwrap();
+        monitors.origin = (-8, -4);
+        monitors.outputs[0].frame_origin = Some((8, 4));
+        monitors.outputs[1].frame_origin = Some((0, 4));
+        monitors.outputs[2].frame_origin = Some((8, 0));
+    }
+    let whole = desktop_image(&session, json!({})).await;
+    let above = desktop_image(&session, json!({"display_id":"above"})).await;
+    let pointer = desktop_image(&session, json!({"metadata_only":"pointer"})).await;
+    let local = desktop_image(
+        &session,
+        json!({"metadata_only":"pointer","display_id":"above"}),
+    )
+    .await;
+    assert_eq!(pointer, json!({"x":10,"y":2}));
+    assert_eq!(local, json!({"x":2,"y":2}));
+    assert_eq!(whole["frame_origin"], json!({"x":-8,"y":-4}));
+    assert_eq!(above["frame_origin"], json!({"x":0,"y":-4}));
+    for (image, x, y) in [(&whole, 5, 1), (&above, 2, 2)] {
+        let mut args =
+            json!({"target":{"kind":"desktop","display_id":image["display"]},"x":x,"y":y});
+        for explicit in [false, true] {
+            if explicit {
+                args["capture_id"] = image["capture_id"].clone();
+            }
+            let result = call(&session, "hover", args.clone()).await;
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((2., -2.)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn crops_of_a_negative_origin_capture_stay_local_until_input() {
+    let (desk, driver) = monitor_desktop();
+    let session = driver.session(Default::default());
+    let left = desktop_image(
+        &session,
+        json!({"display_id":"left","max_image_dimension":4}),
+    )
+    .await;
+    let mut crop = json!({"display_id":"above","capture_id":left["capture_id"],
+        "region":{"x":1,"y":0,"width":2,"height":2}});
+    assert_eq!(
+        call(&session, "get_desktop_state", crop.clone())
+            .await
+            .is_error,
+        Some(true)
+    );
+    crop["display_id"] = json!("left");
+    let region = desktop_image(&session, crop).await;
+    assert_eq!(region["screenshot_region"]["x"], 2.);
+    assert_eq!(region["screenshot_width"], 4);
+    let r = call(
+        &session,
+        "hover",
+        json!({"target":{"kind":"desktop","display_id":"left"},
+        "x":1,"y":2,"capture_id":region["capture_id"]}),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{r:?}");
+    assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((-5., 2.)));
 }
 
 #[tokio::test]

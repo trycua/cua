@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use cua_teleport_bundle::cookies::{CookieExtra, CookieItem};
 use cua_teleport_bundle::firefox_nss::{self, LoginKey};
-use cua_teleport_bundle::local_storage::LocalStorageItem;
+use cua_teleport_bundle::local_storage::{self, LocalStorageItem};
 use cua_teleport_bundle::logins::{LoginItem, signon_realm};
 
 use crate::TeleportError;
@@ -144,6 +144,18 @@ pub fn partition_of(origin_attributes: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
+/// Whether `origin_attributes` are those of ordinary browsing: no container
+/// (`userContextId`), no private window. A container is a separate identity
+/// (its own sign-ins), and neither the bundle nor the destination has one:
+/// its data would be merged into the default identity's.
+fn is_default_identity(origin_attributes: &str) -> bool {
+    origin_attributes
+        .trim_start_matches('^')
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .all(|(k, v)| !matches!(k, "userContextId" | "privateBrowsingId") || v == "0")
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -151,6 +163,8 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && let Some(hex) = s.get(i + 1..i + 3)
+            // `from_str_radix` alone takes a sign: `%+f` is no escape.
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
             && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
@@ -167,9 +181,10 @@ fn percent_decode(s: &str) -> String {
 /// ones (Firefox 141 and before, ESR) hold seconds.
 const EXPIRY_IN_MS_SCHEMA: i64 = 16;
 
-/// Every cookie of `profile` as the bundle's cookie rows: `expiry` and the
-/// microsecond times become Chromium's microseconds since 1601; a partitioned
-/// cookie keeps its partition.
+/// Every cookie of `profile`'s default identity ([`is_default_identity`]) as
+/// the bundle's cookie rows: `expiry` and the microsecond times become
+/// Chromium's microseconds since 1601; a partitioned cookie keeps its
+/// partition.
 pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
     let src = profile.join("cookies.sqlite");
     if !src.is_file() {
@@ -215,15 +230,28 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
             let last: i64 = r.get(5)?;
             let created: i64 = r.get(6)?;
             let attrs: String = r.get::<_, Option<String>>(10)?.unwrap_or_default();
+            if !is_default_identity(&attrs) {
+                return Ok(None);
+            }
             let micros = |us: i64| (us > 0).then(|| us.saturating_add(CHROME_EPOCH_OFFSET_MICROS));
-            Ok(CookieItem {
+            // A site may send any bytes: a changed name is another cookie, so
+            // that one stays behind and the others travel.
+            let (Ok(name), Ok(path)) = (
+                crate::browser_cookies::text_or_lossy(r, 0)?,
+                crate::browser_cookies::text_or_lossy(r, 3)?,
+            ) else {
+                tracing::warn!("a cookie whose name or path is not valid text was left out");
+                return Ok(None);
+            };
+            Ok(Some(CookieItem {
                 host_key: r.get(2)?,
-                name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                name,
                 value: r
-                    .get::<_, Option<String>>(1)?
+                    .get_ref(1)?
+                    .as_bytes_or_null()?
                     .unwrap_or_default()
-                    .into_bytes(),
-                path: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    .to_vec(),
+                path,
                 // 0 is a session cookie.
                 expires_utc: if expiry > 0 {
                     expiry
@@ -234,17 +262,24 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
                 },
                 is_secure: r.get::<_, i64>(7)? != 0,
                 is_httponly: r.get::<_, i64>(8)? != 0,
-                samesite: r.get::<_, i64>(9)?,
+                // Firefox and Chrome number none, lax and strict alike;
+                // Firefox's "not given" (256) is Chrome's -1.
+                samesite: match r.get::<_, i64>(9)? {
+                    known @ 0..=2 => known,
+                    _ => -1,
+                },
                 extra: CookieExtra {
                     creation_utc: micros(created),
                     last_access_utc: micros(last),
                     partition_key: partition_of(&attrs),
                     ..Default::default()
                 },
-            })
+            }))
         })
         .map_err(perr)?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(perr)
+    rows.filter_map(Result::transpose)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(perr)
 }
 
 // ---- localStorage -----------------------------------------------------------
@@ -265,7 +300,13 @@ pub fn origin_of_dir(dir_name: &str) -> String {
 /// per origin group, so a real value is far below it.
 const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
 
-fn decode_value(conversion: i64, compression: i64, blob: &[u8]) -> Result<String, TeleportError> {
+/// A stored value as text, and its exact form when text cannot hold it
+/// ([`local_storage::text_of_utf16le`]).
+fn decode_value(
+    conversion: i64,
+    compression: i64,
+    blob: &[u8],
+) -> Result<(String, Option<String>), TeleportError> {
     let bytes = if compression == 1 {
         // The length is the block's own claim (up to 4 GiB) and is allocated
         // before anything is decoded.
@@ -283,17 +324,16 @@ fn decode_value(conversion: i64, compression: i64, blob: &[u8]) -> Result<String
         blob.to_vec()
     };
     if conversion == 1 {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), None))
     } else {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        Ok(String::from_utf16_lossy(&units))
+        Ok(local_storage::text_of_utf16le(&bytes))
     }
 }
 
-/// Every localStorage value under `storage/default/*/ls/data.sqlite`.
+/// Every localStorage value under `storage/default/*/ls/data.sqlite` of the
+/// default identity's own origins. A directory with origin attributes is a
+/// container's, or an embedded site's partition: an item has only its origin,
+/// so its values would replace the ones the site itself keeps.
 pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, TeleportError> {
     let root = profile.join("storage").join("default");
     let Ok(dirs) = std::fs::read_dir(&root) else {
@@ -306,6 +346,9 @@ pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, Telep
             continue;
         }
         let name = d.file_name().to_string_lossy().into_owned();
+        if name.contains('^') {
+            continue;
+        }
         let copy = PrivateCopy::of("a Firefox database", &db)?;
         let conn = open(&copy)?;
         // The exact origin is in the database; the directory name is the
@@ -328,12 +371,13 @@ pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, Telep
             .map_err(perr)?;
         for row in rows {
             let (key, conv, comp, blob) = row.map_err(perr)?;
+            let (value, value_raw) = decode_value(conv, comp, &blob)?;
             out.push(LocalStorageItem {
                 origin: origin.clone(),
                 key,
-                value: decode_value(conv, comp, &blob)?,
+                value,
                 key_raw: None,
-                value_raw: None,
+                value_raw,
             });
         }
     }
@@ -653,12 +697,157 @@ mod tests {
         assert_eq!(partition_of("^userContextId=1"), None);
     }
 
+    /// Firefox writes 256 for a cookie that named no `SameSite`. Passed on, a
+    /// Firefox destination would take it for the nearest value it knows:
+    /// strict, which signs the user out of every cross-site login.
+    #[test]
+    fn a_cookie_without_same_site_stays_without_one() {
+        let p = tempfile::tempdir().unwrap();
+        let names = ["none", "lax", "strict", "unset"];
+        let rows = names.map(|n| ("a.test", n, "v", "/", 0, ""));
+        write_cookies(p.path(), &rows);
+        let conn = rusqlite::Connection::open(p.path().join("cookies.sqlite")).unwrap();
+        for (name, stored) in names.iter().zip([0, 1, 2, 256]) {
+            conn.execute(
+                "UPDATE moz_cookies SET sameSite = ?1 WHERE name = ?2",
+                rusqlite::params![stored, name],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let got: Vec<_> = read_cookies(p.path())
+            .unwrap()
+            .iter()
+            .map(|c| (c.name.clone(), c.samesite))
+            .collect();
+        for want in [("none", 0), ("lax", 1), ("strict", 2), ("unset", -1)] {
+            assert!(got.contains(&(want.0.to_string(), want.1)), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_value_that_is_not_utf8_travels_byte_for_byte() {
+        let p = tempfile::tempdir().unwrap();
+        write_cookies(p.path(), &[("a.test", "sid", "v", "/", 0, "")]);
+        rusqlite::Connection::open(p.path().join("cookies.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE moz_cookies SET value = CAST(X'636166e9' AS TEXT)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(read_cookies(p.path()).unwrap()[0].value, b"caf\xe9");
+    }
+
+    #[test]
+    fn a_cookie_name_that_is_not_utf8_does_not_fail_the_read() {
+        let p = tempfile::tempdir().unwrap();
+        let rows = ["sid", "odd"].map(|n| ("a.test", n, "v", "/", 0, ""));
+        write_cookies(p.path(), &rows);
+        rusqlite::Connection::open(p.path().join("cookies.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE moz_cookies SET name = CAST(X'636166e9' AS TEXT) WHERE name = 'odd'",
+                [],
+            )
+            .unwrap();
+        let got = read_cookies(p.path()).unwrap();
+        let names: Vec<_> = got.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["sid"]);
+    }
+
+    /// Firefox keeps a value as UTF-16 when it is not valid text, as the ones
+    /// sites pack binary data into are.
+    #[test]
+    fn a_value_with_a_lone_surrogate_keeps_its_exact_characters() {
+        let p = tempfile::tempdir().unwrap();
+        let rows = [("packed", "", false), ("plain", "", false)];
+        write_local_storage(p.path(), "https+++a.test", "https://a.test", &rows);
+        let db = p
+            .path()
+            .join("storage/default/https+++a.test/ls/data.sqlite");
+        let conn = rusqlite::Connection::open(db).unwrap();
+        for (key, value) in [("packed", &[0x41u8, 0, 0, 0xd8][..]), ("plain", &[0x41, 0])] {
+            conn.execute(
+                "UPDATE data SET conversion_type = 0, value = ?1 WHERE key = ?2",
+                rusqlite::params![value, key],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let mut got = read_local_storage(p.path()).unwrap();
+        got.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(got[0].value, "A\u{fffd}");
+        // The format byte 0 (UTF-16LE), then the characters.
+        assert_eq!(got[0].value_raw.as_deref(), Some("AEEAANg="));
+        assert_eq!((got[1].value.as_str(), &got[1].value_raw), ("A", &None));
+    }
+
+    #[test]
+    fn a_containers_cookies_are_not_merged_into_the_default_identity() {
+        let p = tempfile::tempdir().unwrap();
+        let row = |value, attrs| ("a.test", "sid", value, "/", 0, attrs);
+        write_cookies(
+            p.path(),
+            &[
+                row("own", ""),
+                row("work", "^userContextId=2"),
+                row("private", "^privateBrowsingId=1"),
+                row(
+                    "work-embedded",
+                    "^userContextId=2&partitionKey=%28https%2Ctop.example%29",
+                ),
+                row("embedded", "^partitionKey=%28https%2Ctop.example%29"),
+            ],
+        );
+        let mut cookies: Vec<_> = read_cookies(p.path())
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                (
+                    String::from_utf8(c.value.clone()).unwrap(),
+                    c.extra.partition_key.clone(),
+                )
+            })
+            .collect();
+        cookies.sort();
+        assert_eq!(
+            cookies,
+            [
+                ("embedded".into(), Some("https://top.example".into())),
+                ("own".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_containers_storage_is_not_merged_into_the_default_identity() {
+        let p = tempfile::tempdir().unwrap();
+        for (dir, value) in [
+            ("https+++a.test", "own"),
+            ("https+++a.test^userContextId=2", "work"),
+            (
+                "https+++a.test^partitionKey=%28https%2Ctop.example%29",
+                "embedded",
+            ),
+        ] {
+            write_local_storage(p.path(), dir, "https://a.test", &[("token", value, false)]);
+        }
+        let values: Vec<_> = read_local_storage(p.path())
+            .unwrap()
+            .into_iter()
+            .map(|i| i.value.clone())
+            .collect();
+        assert_eq!(values, ["own"]);
+    }
+
     #[test]
     fn odd_escapes_and_extreme_times_never_panic() {
         // A percent sign in front of a multi-byte character.
         assert_eq!(percent_decode("%a\u{e9}%28"), "%a\u{e9}(");
         assert_eq!(percent_decode("%28"), "(");
         assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("%+f"), "%+f");
         let p = tempfile::tempdir().unwrap();
         write_cookies(p.path(), &[("a.test", "sid", "v", "/", i64::MAX, "")]);
         assert_eq!(read_cookies(p.path()).unwrap()[0].expires_utc, i64::MAX);

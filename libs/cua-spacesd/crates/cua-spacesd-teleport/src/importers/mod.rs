@@ -51,6 +51,12 @@ fn parse_process(line: &str) -> Option<Process<'_>> {
     })
 }
 
+/// Whether `executable`, as macOS `ps` names it, is a program inside the
+/// bundle `<app>.app`.
+pub(crate) fn in_macos_bundle(executable: &str, app: &str) -> bool {
+    executable.contains(&format!("/{app}.app/Contents/MacOS/"))
+}
+
 /// The users whose processes may be stopped for an import into `dest_home`:
 /// spacesd's own, and the one the home belongs to.
 #[cfg(unix)]
@@ -199,6 +205,16 @@ pub(crate) fn write_entry(
     Ok(record.write_file(dest, mode, &entry.bytes)?)
 }
 
+/// Reports the `count` bundle entries an importer left out because the app's
+/// layout has no landing place for them ([`cua_teleport_bundle::layout`]).
+pub(crate) fn note_left_out(count: usize, record: &mut ImportRecord) {
+    if count > 0 {
+        record.notices.push(format!(
+            "{count} files were left out: they are not part of this app's session."
+        ));
+    }
+}
+
 /// Test fixtures: bundles written with the shared [`BundleWriter`], exactly
 /// as the sender lays them out, so importer tests never need the sender.
 ///
@@ -207,6 +223,43 @@ pub(crate) fn write_entry(
 pub(crate) mod fixtures {
     use cua_teleport_bundle::bundle::BundleWriter;
     use cua_teleport_bundle::TransferScope;
+
+    /// A host on which `executables` run, as this user and with PIDs from
+    /// 4001 on, until they are told to stop.
+    #[cfg(unix)]
+    pub fn host_running(executables: &[&str]) -> std::sync::Arc<crate::host::FakeHost> {
+        use crate::host::{EffectKind, FakeHost, HostOutput};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let listing: Vec<String> = (4001..)
+            .zip(executables)
+            .map(|(pid, executable)| format!("{pid} {me} S {executable}"))
+            .collect();
+        let listing = listing.join("\n");
+        let stopped = AtomicBool::new(false);
+        std::sync::Arc::new(FakeHost::new().with_responder(move |command| {
+            Ok(match command.kind {
+                EffectKind::ProcessLookup if !stopped.load(Ordering::SeqCst) => {
+                    HostOutput::ok(listing.clone())
+                }
+                EffectKind::ProcessTerminate => {
+                    stopped.store(true, Ordering::SeqCst);
+                    HostOutput::ok("")
+                }
+                _ => HostOutput::ok(""),
+            })
+        }))
+    }
+
+    /// The arguments of every `kill` that `host` was asked for.
+    #[cfg(unix)]
+    pub fn kills(host: &crate::host::FakeHost) -> Vec<Vec<String>> {
+        host.calls_of(crate::host::EffectKind::ProcessTerminate)
+            .into_iter()
+            .map(|command| command.args)
+            .collect()
+    }
 
     /// A bundle for `provider_id` holding `entries` (`rel_path`, mode, bytes).
     pub fn bundle(provider_id: &str, entries: &[(&str, u32, &[u8])]) -> Vec<u8> {

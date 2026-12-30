@@ -408,15 +408,26 @@ impl PinStore {
             change(&mut pins)?;
             return Ok(());
         };
-        let _lock = lock_beside(path)?;
+        let mut lock = lock_beside(path)?;
         let saved = load_pins(path)?;
-        if saved.is_empty() && !pins.is_empty() {
+        let emptied = is_emptied(&mut lock).map_err(|e| storage(path, e))?;
+        if saved.is_empty() && !pins.is_empty() && !emptied {
             return Err(storage(path, "it was removed while in use"));
+        }
+        if emptied && !saved.is_empty() {
+            // Pinned again since by a sender that does not keep the note.
+            note_emptied(&mut lock, false).map_err(|e| storage(path, e))?;
         }
         *pins = saved;
         let mut next = pins.clone();
         if change(&mut next)? {
+            if next.is_empty() {
+                note_emptied(&mut lock, true).map_err(|e| storage(path, e))?;
+            }
             save_pins(path, &next)?;
+            if !next.is_empty() {
+                note_emptied(&mut lock, false).map_err(|e| storage(path, e))?;
+            }
             *pins = next;
         }
         Ok(())
@@ -499,10 +510,10 @@ fn lock_beside(path: &Path) -> Result<std::fs::File, Error> {
     let open = || {
         cua_home::guard_write(&lock)?;
         if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+            cua_home::create_private_dirs(dir)?;
         }
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).truncate(false).write(true);
+        opts.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -516,6 +527,32 @@ fn lock_beside(path: &Path) -> Result<std::fs::File, Error> {
         Ok(file)
     };
     open().map_err(|e: std::io::Error| storage(&lock, e))
+}
+
+/// What the pin store's lock file holds while the store has no file because
+/// its last pin was removed ([`PinStore::unpin`]). Without it a store that
+/// other senders still have pins of was taken away from under them.
+const EMPTIED: &[u8] = b"emptied";
+
+/// Whether the held `lock` says the pin store was emptied by a sender.
+fn is_emptied(lock: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+    let mut note = Vec::new();
+    lock.rewind()?;
+    lock.take(EMPTIED.len() as u64 + 1).read_to_end(&mut note)?;
+    Ok(note == EMPTIED)
+}
+
+/// Writes or clears the note [`is_emptied`] reads.
+fn note_emptied(lock: &mut std::fs::File, emptied: bool) -> std::io::Result<()> {
+    use std::io::{Seek as _, Write as _};
+    lock.set_len(0)?;
+    if emptied {
+        lock.rewind()?;
+        lock.write_all(EMPTIED)?;
+        lock.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Opens the regular file at `path` for reading; `None` when there is no such
@@ -1363,6 +1400,24 @@ mod tests {
         assert_eq!(&opened[..], b"bundle bytes");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn new_key_and_pin_folders_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        MachineKeypair::load_or_create(&dir.path().join("a/keys/machine.key")).unwrap();
+        let pins = PinStore::open(dir.path().join("b/pins")).unwrap();
+        pins.pin("space-1", MachineKeypair::generate().public())
+            .unwrap();
+        for made in ["a", "a/keys", "b"] {
+            let mode = std::fs::metadata(dir.path().join(made))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{made}");
+        }
+    }
+
     #[test]
     fn keypair_persists_0600_and_pin_store_is_tofu() {
         let dir = tempfile::tempdir().unwrap();
@@ -1453,6 +1508,27 @@ mod tests {
         let e = first.pin("m3", KEY).unwrap_err().to_string();
         assert!(e.contains("removed while in use"), "{e}");
         assert!(!path.exists());
+    }
+
+    /// Two long-lived senders: one removes the last pin, the other goes on.
+    #[test]
+    fn a_store_another_sender_emptied_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let first = PinStore::open(path.clone()).unwrap();
+        first.pin("m1", KEY).unwrap();
+        let second = PinStore::open(path.clone()).unwrap();
+        second.unpin("m1").unwrap();
+        assert!(!path.exists());
+        first.pin("m2", OTHER).unwrap();
+        assert!(!first.is_pinned("m1"));
+        let third = PinStore::open(path.clone()).unwrap();
+        assert_eq!(third.get("m1"), None);
+        assert_eq!(third.get("m2"), Some(OTHER));
+        // A store taken away after that is still noticed.
+        std::fs::remove_file(&path).unwrap();
+        let e = first.pin("m3", KEY).unwrap_err().to_string();
+        assert!(e.contains("removed while in use"), "{e}");
     }
 
     #[test]

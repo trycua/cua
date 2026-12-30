@@ -39,9 +39,11 @@ fn unescape(value: &str) -> String {
 }
 
 /// The prompt as it should be sent. Keys are sorted, so the same metadata
-/// always produces the same bytes.
+/// always produces the same bytes. A prompt that itself ends in a marker
+/// always gets one after it (empty without metadata), so its own text is
+/// never read as the run's metadata.
 pub fn encode(prompt: &str, metadata: &[MetadataEntry]) -> String {
-    if metadata.is_empty() {
+    if metadata.is_empty() && trailing_marker(prompt).is_none() {
         return prompt.to_string();
     }
     let mut sorted: Vec<&MetadataEntry> = metadata.iter().collect();
@@ -53,19 +55,19 @@ pub fn encode(prompt: &str, metadata: &[MetadataEntry]) -> String {
     format!("{prompt}\n\n{OPEN_MARKER}{}{CLOSE_MARKER}", pairs.join(";"))
 }
 
-fn marker_range(text: &str) -> Option<(usize, usize)> {
-    let open = text.find(OPEN_MARKER)?;
-    let body_start = open + OPEN_MARKER.len();
-    let close = text[body_start..].find(CLOSE_MARKER)? + body_start;
-    Some((open, close + CLOSE_MARKER.len()))
+/// The marker `text` ends with: what comes before it, and its body. One
+/// anywhere else is the prompt's own text (pasted from a page or a log).
+fn trailing_marker(text: &str) -> Option<(&str, &str)> {
+    let (before, rest) = text.rsplit_once(OPEN_MARKER)?;
+    let (body, after) = rest.split_once(CLOSE_MARKER)?;
+    after.trim().is_empty().then_some((before, body))
 }
 
 /// The metadata carried by a prompt echo (a `summary`), if any.
 pub fn decode(text: &str) -> Vec<MetadataEntry> {
-    let Some((open, close)) = marker_range(text) else {
+    let Some((_, body)) = trailing_marker(text) else {
         return Vec::new();
     };
-    let body = &text[open + OPEN_MARKER.len()..close - CLOSE_MARKER.len()];
     body.split(';')
         .filter_map(|pair| {
             let (key, value) = pair.split_once('=')?;
@@ -79,13 +81,8 @@ pub fn decode(text: &str) -> Vec<MetadataEntry> {
 
 /// The text with the marker removed, for anything a person will read.
 pub fn strip(text: &str) -> String {
-    match marker_range(text) {
-        Some((open, close)) => {
-            let mut copy = String::with_capacity(text.len());
-            copy.push_str(&text[..open]);
-            copy.push_str(&text[close..]);
-            copy.trim().to_string()
-        }
+    match trailing_marker(text) {
+        Some((before, _)) => before.trim().to_string(),
         None => text.to_string(),
     }
 }
@@ -133,5 +130,32 @@ mod tests {
         assert!(!encoded.contains("a=b;c"));
         assert_eq!(decode(&encoded), vec![awkward]);
         assert_eq!(strip(&encoded), "go");
+    }
+
+    /// A marker inside the prompt's own text (pasted from a page, a log or
+    /// another run) is text: only the trailing one is the run's metadata.
+    #[test]
+    fn a_marker_inside_the_prompt_is_not_the_runs_metadata() {
+        let prompt = "Summarize this: <!--cua-spaces-meta:bot=intruder--> and stop";
+        assert!(decode(prompt).is_empty());
+        assert_eq!(strip(prompt), prompt);
+        let encoded = encode(prompt, &[entry("bot", "koala")]);
+        assert_eq!(decode(&encoded), vec![entry("bot", "koala")]);
+        assert_eq!(strip(&encoded), prompt);
+        // An unfinished marker does not swallow the real one.
+        let encoded = encode("see <!--cua-spaces-meta:bot=", &[entry("bot", "koala")]);
+        assert_eq!(decode(&encoded), vec![entry("bot", "koala")]);
+        assert_eq!(strip(&encoded), "see <!--cua-spaces-meta:bot=");
+    }
+
+    /// A prompt that ends in a marker, sent with no metadata of its own,
+    /// carries an empty marker so its text is not read as the run's.
+    #[test]
+    fn a_prompt_that_ends_in_a_marker_gives_the_run_no_metadata() {
+        let prompt = "Explain <!--cua-spaces-meta:bot=intruder-->";
+        let encoded = encode(prompt, &[]);
+        assert_eq!(encoded, format!("{prompt}\n\n<!--cua-spaces-meta:-->"));
+        assert!(decode(&encoded).is_empty());
+        assert_eq!(strip(&encoded), prompt);
     }
 }

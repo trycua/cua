@@ -387,9 +387,122 @@ fn a_teleport_reads_only_the_passwords_of_the_sites_picked_for_them() {
     );
     let none = ImportSpec {
         passwords: false,
-        ..picked
+        ..picked.clone()
     };
     assert!(logins(&none).is_empty(), "not ticked: no password at all");
+    // Every site unticked is no password, not every password.
+    let no_site = ImportSpec {
+        password_domains: Some(vec![]),
+        ..picked
+    };
+    assert!(logins(&no_site).is_empty(), "no site picked for passwords");
+    let no_cookie_site = ImportSpec {
+        domains: Some(vec![]),
+        ..spec.clone()
+    };
+    assert!(logins(&no_cookie_site).is_empty(), "no site picked at all");
+    // No choice of sites is every site.
+    let every = ImportSpec {
+        domains: None,
+        ..spec.clone()
+    };
+    assert_eq!(logins(&every).len(), 2);
+    // Passwords alone: no file or cookie picked, and the capture still works.
+    let only_passwords = ImportSpec {
+        paths: Some(vec![]),
+        ..spec
+    };
+    let out = b.capture(&only_passwords).unwrap();
+    assert_eq!(out.len(), 1, "the picked password and nothing else");
+    assert_eq!(out[0].meta.key, "octocat");
+}
+
+/// An app that marks nothing to send by default.
+struct NothingByDefault(Arc<FakeHost>);
+
+impl ExportProvider for NothingByDefault {
+    fn id(&self) -> &str {
+        "notes"
+    }
+    fn display_name(&self) -> &str {
+        "Notes"
+    }
+    fn host(&self) -> &dyn HostEffects {
+        self.0.as_ref()
+    }
+    fn platform_supported(&self, _platform: Platform) -> bool {
+        true
+    }
+    fn matches(&self, app: &AppRef) -> bool {
+        app.app_id == "notes"
+    }
+    fn app_ids(&self) -> &[&str] {
+        &["notes"]
+    }
+    fn manifest(
+        &self,
+        _app: &AppRef,
+        _window: Option<&WindowRef>,
+        scope: TransferScope,
+    ) -> cua_teleport::Result<TransferManifest> {
+        Ok(TransferManifest {
+            provider_id: "notes".into(),
+            app_display_name: "Notes".into(),
+            scope,
+            items: vec![ManifestItem {
+                label: "Private notes".into(),
+                rel_path: "notes/private.db".into(),
+                est_bytes: 10,
+                count: None,
+                count_noun: None,
+                sensitive: true,
+                default_checked: false,
+            }],
+            total_est_bytes: 10,
+            notes: vec![],
+        })
+    }
+    fn capture_selected(
+        &self,
+        _app: &AppRef,
+        scope: TransferScope,
+        _include: Option<&HashSet<String>>,
+        out: &mut dyn Write,
+    ) -> cua_teleport::Result<()> {
+        let mut w = BundleWriter::new(out, "notes", "Notes", scope);
+        w.add_bytes("notes/private.db", 0o600, b"private")?;
+        w.finish()?;
+        Ok(())
+    }
+}
+
+/// Sensitive items an app leaves unchecked go only when the user picks them:
+/// an import with no selection does not fall back to all of them.
+#[test]
+fn an_app_with_no_default_items_exports_nothing_unasked() {
+    let reg = tempfile::tempdir().unwrap();
+    let spaces = Spaces::builder()
+        .home(reg.path())
+        .operator_display(Arc::new(cua_spaces::operator::NoDisplay))
+        .build();
+    let mut registry = ExportRegistry::new();
+    registry.register(Box::new(NothingByDefault(Arc::new(FakeHost::new()))));
+    let b = DaemonBackend::new(spaces, Arc::new(AppSessions::from_registry(registry)));
+    let unasked = ImportSpec {
+        app: "notes".into(),
+        whole_app: true,
+        ..Default::default()
+    };
+    let e = b
+        .capture(&unasked)
+        .map(|c| c.len())
+        .expect_err("nothing was picked");
+    assert!(e.to_string().contains("pick the items"), "{e}");
+    let picked = ImportSpec {
+        paths: Some(vec!["notes/private.db".into()]),
+        ..unasked
+    };
+    assert_eq!(b.capture(&picked).unwrap().len(), 1);
 }
 
 /// `--profile "Profile 1"` reaches the capture: the whole-app export reads

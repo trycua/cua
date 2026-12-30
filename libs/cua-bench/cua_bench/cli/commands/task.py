@@ -30,11 +30,11 @@ PROFILE_PATH = Path(os.path.expanduser("~/.cua/cbprofile"))
 
 PYPROJECT_TEMPLATE = """
 [project]
-name = "{project_name}"
+name = {project_name}
 version = "0.1.0"
-license = "{license_name}"
+license = {license_name}
 authors = [
-    {{ name = "{author_name}", email = "{author_email}" }}
+    {{ name = {author_name}, email = {author_email} }}
 ]
 requires-python = ">=3.11"
 dependencies = [
@@ -44,11 +44,21 @@ dependencies = [
 ]
 
 [tool.cua-bench]
-description = "{description}"
-difficulty = "{difficulty}"
-category = "{category}"
-tags = [{tags_toml}]
+description = {description}
+difficulty = {difficulty}
+category = {category}
+tags = {tags}
 """
+
+
+def _render_pyproject(**values: str | list[str]) -> str:
+    """Fill in the template. A JSON string or string list is also valid TOML."""
+    return PYPROJECT_TEMPLATE.format(
+        **{
+            key: json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+            for key, value in values.items()
+        }
+    )
 
 
 def register_parser(subparsers):
@@ -375,13 +385,12 @@ def cmd_create(args) -> int:
     tags_csv = _prompt_input("Tags (comma-separated)", "")
 
     tags_list = [t.strip() for t in tags_csv.split(",") if t.strip()] if tags_csv else []
-    tags_toml = ", ".join([f'"{t}"' for t in tags_list])
 
     # Prepare files
     pyproject_path = target_path / "pyproject.toml"
     main_py_path = target_path / "main.py"
 
-    pyproject_content = PYPROJECT_TEMPLATE.format(
+    pyproject_content = _render_pyproject(
         project_name=project_name,
         license_name=license_name,
         author_name=author_name,
@@ -389,7 +398,7 @@ def cmd_create(args) -> int:
         description=description,
         difficulty=difficulty,
         category=category,
-        tags_toml=tags_toml,
+        tags=tags_list,
     ).strip()
 
     # Load template files
@@ -460,7 +469,7 @@ def _scaffold_starter(prompt: str, dest_dir: Path, profile: dict) -> SimpleNames
     template_main_py = (template_root / "main.py").read_text(encoding="utf-8")
 
     project_name = dest_dir.name.replace("_", "-").replace(" ", "-")
-    pyproject_content = PYPROJECT_TEMPLATE.format(
+    pyproject_content = _render_pyproject(
         project_name=project_name,
         license_name="MIT",
         author_name=profile.get("name", ""),
@@ -468,7 +477,7 @@ def _scaffold_starter(prompt: str, dest_dir: Path, profile: dict) -> SimpleNames
         description=prompt,
         difficulty="easy",
         category="grounding",
-        tags_toml="",
+        tags=[],
     )
 
     pyproject_path.write_text(pyproject_content, encoding="utf-8")
@@ -499,8 +508,8 @@ def _launch_claude(
     work_dir: Path,
     skip_permissions: bool = False,
     no_interaction: bool = False,
-) -> None:
-    """Launch Claude CLI to modify the scaffolded task."""
+) -> bool:
+    """Launch Claude CLI to modify the scaffolded task; whether it ran and succeeded."""
     import sys
 
     exe = shutil.which("claude")
@@ -511,7 +520,7 @@ def _launch_claude(
         print(
             f'{GREY}Tip:{RESET} Install Claude Code CLI and run manually:\n  claude --add-dir {work_dir} "{session_prompt}"'
         )
-        return
+        return False
 
     # Note: CLAUDE_CODE_OAUTH_TOKEN is optional - Claude CLI can authenticate via keychain or other methods
 
@@ -560,15 +569,17 @@ def _launch_claude(
                 if result.stderr.strip():
                     print(f"\n{RED}Error:{RESET}")
                     print(result.stderr)
+            return result.returncode == 0
         else:
             print(f"\n{CYAN}Launching Claude Code in interactive mode...{RESET}")
             print(f"{GREY}Working directory:{RESET} {work_dir}")
             print()
-            subprocess.call(cmd, cwd=str(work_dir))
+            return subprocess.call(cmd, cwd=str(work_dir)) == 0
 
     except Exception as e:
         print(f"{YELLOW}Warning:{RESET} Failed to launch Claude: {e}")
         print(f'{GREY}Tip:{RESET} Run manually:\n  claude --add-dir {work_dir} "{session_prompt}"')
+        return False
 
 
 def cmd_generate(args) -> int:
@@ -607,9 +618,15 @@ def cmd_generate(args) -> int:
     )
 
     skip_permissions = getattr(args, "dangerously_skip_permissions", False) or no_interaction
-    _launch_claude(session_prompt, dest_dir, skip_permissions, no_interaction)
+    generated = _launch_claude(session_prompt, dest_dir, skip_permissions, no_interaction)
 
     if no_interaction:
+        if not generated:
+            print(
+                f"\n{RED}Error: the environment was not generated; "
+                f"{dest_dir} may still be the starter template.{RESET}"
+            )
+            return 1
         print(f"\n{GREEN}✓ Environment generated successfully.{RESET}")
         return 0
 

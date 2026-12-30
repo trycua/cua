@@ -302,6 +302,11 @@ def parse_checksums(text: str) -> dict[str, str]:
     return out
 
 
+def is_verified(sha: str | None) -> bool:
+    """A stored sha256 that vouches for the object: set, and not marked bad by a failed copy."""
+    return bool(sha) and not str(sha).startswith("BAD:")
+
+
 class Publisher:
     def __init__(self, src, store, args):
         self.src, self.store, self.args = src, store, args
@@ -318,7 +323,7 @@ class Publisher:
 
     def verified_present(self, tag: str, name: str) -> bool:
         h = self.store.head(self.key(tag, name))
-        return bool(h and h["size"] and h["sha256"] and not str(h["sha256"]).startswith("BAD:"))
+        return bool(h and h["size"] and is_verified(h["sha256"]))
 
     def checksums_for(self, rel: dict) -> dict[str, str]:
         sums: dict[str, str] = {}
@@ -337,7 +342,7 @@ class Publisher:
         ctype, cache = content_type(name), CACHE_MUTABLE if is_rolling(tag) else CACHE_IMMUTABLE
         existing = self.store.head(key)
         if existing and existing["size"] == size and (
-            (want and existing["sha256"] == want) or (not want and existing["sha256"] not in (None, ""))
+            (want and existing["sha256"] == want) or (not want and is_verified(existing["sha256"]))
         ):
             res.add(name, "present", size)
             return True

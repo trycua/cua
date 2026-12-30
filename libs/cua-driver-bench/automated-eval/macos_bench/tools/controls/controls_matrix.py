@@ -7,7 +7,8 @@ usage: controls_matrix.py RUN_DIR [RUN_DIR ...] [--json OUT] [--md OUT]
 Run directories are named `<label>-<variant>` or hold rows whose trial `notes`/stream name the variant; the variant is
 read from each run's `ctl_variant.txt` (written by run_controls.sh) or from the directory name suffix.
 Pass rule: every D-* variant flags its named criterion in all repeats (detected); N-noop and C-clean flag nothing and
-leave `unmeasured` empty (no false positive). Co-flags (other criteria that fell with it) are listed, not judged: one
+leave `unmeasured` empty (no false positive), and C-clean also passes its task: a control that did nothing proves
+nothing (NOT-DONE). Exit status: 0 when every variant holds, else 1. Co-flags (other criteria that fell with it) are listed, not judged: one
 external action cannot always trip one criterion (a key-window loss is also a deactivation).
 Reads only the registered A22 columns (`multiplayer.criteria`); the secondary columns are in tools/a22_secondary.py.
 """
@@ -107,20 +108,21 @@ def summarize(runs: list[Path]) -> dict:
     for v, e in out.items():
         want = EXPECT.get(v)
         n = e["n"]
-        if want:
+        if v not in EXPECT:
+            e["verdict"] = "UNKNOWN-VARIANT"
+        elif not n:
+            e["verdict"] = "NO-TRIALS"
+        elif want:
             e["named"] = want
             e["detected"] = e["false"][want]
             e["verdict"] = (
-                "detected"
-                if n and e["detected"] == n
-                else "MISSED"
-                if e["detected"] == 0
-                else "PARTIAL"
+                "detected" if e["detected"] == n else "MISSED" if e["detected"] == 0 else "PARTIAL"
             )
         else:
             fp = sum(1 for t in e["trials"] if t["false"] or t["none"])
             e["false_positive_trials"] = fp
-            e["verdict"] = "clean" if n and fp == 0 else "FALSE-POSITIVE"
+            done = v != "C-clean" or e["passed"] == n
+            e["verdict"] = "FALSE-POSITIVE" if fp else "clean" if done else "NOT-DONE"
         e["co_flags"] = sorted({k for t in e["trials"] for k in t["false"]} - {want})
     return out
 
@@ -128,9 +130,7 @@ def summarize(runs: list[Path]) -> dict:
 def markdown(res: dict) -> str:
     head = "| variant | n | named criterion | flagged | co-flags | verdict |\n|---|---|---|---|---|---|\n"
     lines = []
-    for v in EXPECT:
-        if v not in res:
-            continue
+    for v in [*(v for v in EXPECT if v in res), *(v for v in res if v not in EXPECT)]:
         e = res[v]
         lines.append(
             f"| {v} | {e['n']} | {e.get('named', '-')} | {e.get('detected', e.get('false_positive_trials', 0))}/{e['n']} | {', '.join(e['co_flags']) or '-'} | {e['verdict']} |"
@@ -151,7 +151,7 @@ def main() -> int:
     if a.md:
         a.md.write_text(md)
     sys.stdout.write(md)
-    return 0
+    return 0 if all(e["verdict"] in ("detected", "clean") for e in res.values()) else 1
 
 
 if __name__ == "__main__":

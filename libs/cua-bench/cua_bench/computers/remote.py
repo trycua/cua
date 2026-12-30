@@ -122,21 +122,6 @@ def _parse_int(value: Any) -> Optional[int]:
         return None
 
 
-def _parse_memory_mb(value: Any) -> Optional[int]:
-    """Parse '8GB' / '512MB' / '8192' into MiB."""
-    if value in (None, ""):
-        return None
-    text = str(value).strip().upper()
-    try:
-        if text.endswith("GB") or text.endswith("G"):
-            return int(float(text.rstrip("GB")) * 1024)
-        if text.endswith("MB") or text.endswith("M"):
-            return int(float(text.rstrip("MB")))
-        return int(text)
-    except ValueError:
-        return None
-
-
 def _warn_deprecated(message: str) -> None:
     import warnings
 
@@ -460,7 +445,12 @@ class RemoteDesktopSession:
 
     async def __aenter__(self) -> "RemoteDesktopSession":
         """Async context manager entry - initialize and start the session."""
-        await self.start()
+        try:
+            await self.start()
+        except BaseException:
+            # __aexit__ does not run: release what start() already opened.
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -563,7 +553,7 @@ class RemoteDesktopSession:
 
     def _lifecycle_target(self):
         """The Target and EnvSpec this session's constructor arguments ask for."""
-        from ..targets import resolve_env_spec, resolve_target
+        from ..targets import parse_memory_mb, resolve_env_spec, resolve_target
 
         if self._provider_type not in ("docker", "cloud", "local", "native", ""):
             _warn_deprecated(
@@ -578,7 +568,7 @@ class RemoteDesktopSession:
         target = resolve_target(
             "cloud" if self._provider_type == "cloud" else None,
             cpu=_parse_int(self._cpu),
-            memory=_parse_memory_mb(self._memory),
+            memory=parse_memory_mb(self._memory),
         )
         setup = {"os_type": self._os_type, "width": self._width, "height": self._height}
         if self._image:
@@ -951,9 +941,14 @@ class RemoteDesktopSession:
 
         elif isinstance(action, ScrollAction):
             clicks = max(1, abs(action.amount) // 100)
-            if action.direction == "up":
-                clicks = -clicks
-            await sb.mouse.scroll(self._width // 2, self._height // 2, scroll_x=0, scroll_y=clicks)
+            x, y = self._scroll_point(action)
+            # In the SDK a positive scroll_y scrolls up, a positive scroll_x right.
+            await sb.mouse.scroll(
+                x,
+                y,
+                scroll_x={"right": clicks, "left": -clicks}.get(action.direction, 0),
+                scroll_y={"up": clicks, "down": -clicks}.get(action.direction, 0),
+            )
 
         elif isinstance(action, TypeAction):
             await sb.keyboard.type(action.text)
@@ -972,6 +967,11 @@ class RemoteDesktopSession:
 
         else:
             raise NotImplementedError(f"Action type not supported: {type(action).__name__}")
+
+    def _scroll_point(self, action: ScrollAction) -> tuple[int, int]:
+        if action.x is None or action.y is None:
+            return self._width // 2, self._height // 2
+        return action.x, action.y
 
     async def _execute_legacy_action(self, action: Action) -> None:
         """Actions over the cua-computer interface (0.2.x mapping)."""
@@ -994,7 +994,9 @@ class RemoteDesktopSession:
             await iface.move_cursor(action.x, action.y)
         elif isinstance(action, ScrollAction):
             clicks = max(1, abs(action.amount) // 100)
-            await iface.move_cursor(self._width // 2, self._height // 2)
+            if action.direction not in ("up", "down"):
+                raise NotImplementedError("computer-server cannot scroll sideways")
+            await iface.move_cursor(*self._scroll_point(action))
             if action.direction == "up":
                 await iface.scroll_up(clicks)
             else:
@@ -1101,8 +1103,8 @@ class RemoteDesktopSession:
             self._initialized = False
             try:
                 await computer.stop()
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - closing never masks the task's outcome
+                logger.warning("could not stop the computer: %s", e)
             if self._sandbox is None:
                 return
         if self._sandbox is not None and self._attached:
@@ -1117,14 +1119,14 @@ class RemoteDesktopSession:
             self._initialized = False
             try:
                 await lifecycle.aclose()
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - closing never masks the task's outcome
+                logger.warning("could not release the sandbox; it may still be running: %s", e)
             return
         if self._sandbox is not None:
             try:
                 await self._sandbox.disconnect()
-            except Exception:
-                pass
+            except Exception as e:  # noqa: BLE001 - closing never masks the task's outcome
+                logger.warning("could not disconnect from the sandbox: %s", e)
             self._sandbox = None
             self._initialized = False
 
@@ -1293,7 +1295,7 @@ class RemoteDesktopSession:
     async def file_exists(self, path: str) -> bool:
         """Whether ``path`` is an existing file (not a directory), as in 0.2.x.
 
-        On a cua-sandbox session, raises if the sandbox does not answer.
+        Raises if the sandbox or computer-server does not answer.
         """
         await self._ensure_computer()
         return await self.interface.file_exists(path)
@@ -1301,7 +1303,7 @@ class RemoteDesktopSession:
     async def directory_exists(self, path: str) -> bool:
         """Check if a directory exists in the environment.
 
-        On a cua-sandbox session, raises if the sandbox does not answer.
+        Raises if the sandbox or computer-server does not answer.
         """
         await self._ensure_computer()
         return await self.interface.directory_exists(path)

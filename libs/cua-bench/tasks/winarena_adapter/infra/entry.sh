@@ -79,6 +79,9 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
     esac
 done
 
@@ -107,25 +110,21 @@ if [ "$prepare_image" = "true" ]; then
         echo "Windows VM is shutting down..."
         sleep 180 # Wait for any updates to be saved, and for windows.boot to be created
     else
-        echo "Failed to shut down the Windows VM. Response: $response. Exiting..."
+        echo "Failed to shut down the Windows VM. Response: $response. Exiting..." >&2
+        exit 1
     fi
 else
     echo "Skipping image preparation..."
     # Start the client script
     if [ "$start_client" = "true" ]; then
         echo "Starting client..."
-        ./start_client.sh --agent $agent --model $model --som-origin $som_origin --a11y-backend $a11y_backend --clean-results $clean_results --worker-id $worker_id --num-workers $num_workers --result-dir $result_dir --json-name $json_name
+        ./start_client.sh --agent "$agent" --model "$model" --som-origin "$som_origin" --a11y-backend "$a11y_backend" --clean-results "$clean_results" --worker-id "$worker_id" --num-workers "$num_workers" --result-dir "$result_dir" --json-name "$json_name"
+        # The container's status is the client's: the VM never ends by itself
+        exit $?
     else
         echo "Keeping container alive"
         while true; do
             sleep 60
         done
-        echo "Exiting..."
     fi
 fi
-
-# Wait for any process to exit
-wait -n
-
-# Exit with the status of the process that exited first
-exit $?

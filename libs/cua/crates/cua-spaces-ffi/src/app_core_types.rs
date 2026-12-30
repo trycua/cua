@@ -5474,7 +5474,7 @@ pub enum KvApprovalAction {
 pub type KvApprovalRow = core::keyvault::approval::ApprovalRow;
 #[uniffi::remote(Record)]
 pub struct KvApprovalRow {
-    /// Row key: `<app>|<site>`, `<app>|files`, or `import:<n>`.
+    /// Row key: `<app>|<site>`, the app's files key, or `import:<n>`.
     pub key: String,
     /// The site, or the app for files and imports.
     pub title: String,

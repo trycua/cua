@@ -17,6 +17,7 @@ import { useComputerMapping } from '../../hooks/useComputerMapping';
 import { useSelectedComputer } from '../../hooks/useSelectedComputer';
 import type { Computer, VM } from '../../types';
 import { cn } from '../../utils/cn';
+import { findSelectedComputer } from '../../utils/computers';
 
 interface ChatContentProps {
   /** Whether the viewport is mobile */
@@ -97,7 +98,7 @@ export function ChatContent({
   const chatDispatch = useChatDispatch();
   const hasAutoSentRef = useRef(false);
 
-  const { processedMessages, computer, model, currentInput, id: chatId } = chatState;
+  const { processedMessages, chatError, computer, model, currentInput, id: chatId } = chatState;
   const isGenerating = useIsChatGenerating(chatId);
 
   const handleSelectPrompt = (prompt: string) => {
@@ -140,7 +141,7 @@ export function ChatContent({
 
   // Handle computer change
   const handleComputerChange = (computerId: string) => {
-    const computerInfo = state.computers.find((c) => c.id === computerId);
+    const computerInfo = findSelectedComputer(computerId, state.computers);
     if (computerInfo) {
       const { agentUrl, ...rest } = computerInfo;
       const chatComputer: Computer = {
@@ -149,7 +150,7 @@ export function ChatContent({
       } as Computer;
       chatDispatch({ type: 'SET_COMPUTER', payload: chatComputer });
       // Also update global state so VNC overlay can react to computer changes
-      playgroundDispatch({ type: 'SET_CURRENT_COMPUTER', payload: computerId });
+      playgroundDispatch({ type: 'SET_CURRENT_COMPUTER', payload: computerInfo.id });
 
       // Warn if selecting an offline computer
       if (computerInfo.status !== 'running') {
@@ -216,6 +217,14 @@ export function ChatContent({
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.3, delay: 0.15 }}
           >
+            {chatError && (
+              <div role="alert" className="mb-4">
+                <p className="font-medium text-red-600 text-sm dark:text-red-400">Request Failed</p>
+                <p className="mt-1 text-neutral-700 text-sm dark:text-neutral-300">
+                  {chatError.message}
+                </p>
+              </div>
+            )}
             {vmStatusBanner}
             <ChatInput
               currentInput={currentInput}

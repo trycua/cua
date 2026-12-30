@@ -113,14 +113,28 @@ if [[ "$mode" != "--publish" ]]; then
 fi
 
 : "${CARGO_REGISTRY_TOKEN:?CARGO_REGISTRY_TOKEN is required to publish}"
+# Prints yes or no: crates.io's own 200 or 404. Anything else (a rate limit,
+# an outage) is not an answer: taken for "no", it would publish a crate that
+# is already there, which fails the whole release.
 published() {
-  [[ "$(curl -sS -o /dev/null -w '%{http_code}' \
-    -A 'trycua/cua release (https://github.com/trycua/cua)' \
-    "https://crates.io/api/v1/crates/$1/$2")" == 200 ]]
+  local attempt code=""
+  for attempt in 1 2 3 4 5; do
+    [[ "$attempt" == 1 ]] || sleep $(((attempt - 1) * 3))
+    code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' \
+      -A 'trycua/cua release (https://github.com/trycua/cua)' \
+      "https://crates.io/api/v1/crates/$1/$2")" || continue
+    case "$code" in
+      200) echo yes; return 0 ;;
+      404) echo no; return 0 ;;
+    esac
+  done
+  echo "error: cannot tell whether $1 $2 is on crates.io (last answer: ${code:-none})" >&2
+  return 1
 }
 pending=()
 for crate in "${CRATES[@]}"; do
-  if published "$crate" "$version"; then
+  on_registry="$(published "$crate" "$version")"
+  if [[ "$on_registry" == yes ]]; then
     echo "$crate $version is already on crates.io; skipping"
   else
     pending+=(-p "$crate")

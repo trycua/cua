@@ -63,12 +63,11 @@ impl Native {
     }
 
     async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
-        let (x, y) = input.point.unwrap_or_default();
-        let at = if input.call.capture_id.is_some() {
-            let (x, y) = input.admit_pixels(self, false, &[]).await?.point();
+        let (x, y) = input.desktop_point(self).await?;
+        let at = if input.call.capture_id.is_some() && input.call.display_id() == "primary" {
             round_action_point(x, y)?
         } else {
-            (x as i32, y as i32)
+            input.call.desktop_pixel((x, y), f64::trunc)
         };
 
         // Resolve the application window before moving the agent cursor.

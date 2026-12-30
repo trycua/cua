@@ -9,4 +9,6 @@ LUME_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$LUME_DIR"
 
 swift build --product lume
-codesign --force --entitlement resources/lume.entitlements --sign - .build/debug/lume
+# macOS kills an ad-hoc signed binary that has the restricted
+# com.apple.vm.networking entitlement, so use the local entitlements.
+codesign --force --entitlements resources/lume.local.entitlements --sign - .build/debug/lume

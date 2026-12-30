@@ -12,6 +12,7 @@ import sys
 
 import aiohttp
 import pytest
+from cua_bench_rl.workers import worker_manager
 from cua_bench_rl.workers.worker_manager import cleanup_workers, create_workers
 
 N_REQUESTS = 4000
@@ -90,3 +91,29 @@ async def test_reader_stops_when_grandchild_holds_output_open(monkeypatch, tmp_p
         assert "[w0] INFO:     Uvicorn running on" in capfd.readouterr().err
     finally:
         os.kill(int(grandchild_pid.read_text()), signal.SIGKILL)
+
+
+async def test_cancelled_start_leaves_no_worker(monkeypatch):
+    started = []
+    popen = worker_manager.subprocess.Popen
+
+    def record(*args, **kwargs):
+        started.append(popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(worker_manager.subprocess, "Popen", record)
+    start = asyncio.create_task(
+        create_workers(n_workers=2, allowed_ips=["127.0.0.1"], host="127.0.0.1")
+    )
+    while len(started) < 2:
+        await asyncio.sleep(0)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    try:
+        assert [process.poll() is None for process in started] == [False, False]
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.terminate()
+                process.wait()

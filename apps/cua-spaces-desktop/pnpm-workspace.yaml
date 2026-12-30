@@ -12,7 +12,6 @@ allowBuilds:
 # intermediates and is newer than the release-age cooldown.
 minimumReleaseAgeExclude:
   - electron@44.9.1
-  - tar@8.0.5
 # The UniFFI runtime lowers a TypeScript object (a callback such as
 # Teleport's run listener) inside an optional, a sequence or a record as it
 # lowers a bare argument (test/teleport-native.test.ts).
@@ -27,7 +26,7 @@ virtualStoreDirMaxLength: 40
 # until electron-builder ships an @electron/rebuild that uses node-gyp 13+.
 overrides:
   "undici@<7": ">=6.29.1 <7"
-  "tar@<8.0.2": "8.0.5"
+  "tar@<8.2.3": "8.2.3"
   # GHSA-f27v-pv5m-c5g6: http-cache-semantics <4.3.0 improperly matches Vary wildcard values.
   "http-cache-semantics@<4.3.0": ">=4.3.0 <5"
   # Security: these ranges have open advisories; each override points at the

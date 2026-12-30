@@ -229,7 +229,7 @@ pub fn default_domains(domains: &[KvDomainCount]) -> Vec<String> {
 }
 
 /// The choice after the inventory arrived: what was picked last time (only
-/// the sites that still exist), else the minimal default.
+/// the sites that still hold something to send), else the minimal default.
 pub fn with_inventory(
     mut c: ReviewChoice,
     inventory: &KvInventory,
@@ -240,7 +240,7 @@ pub fn with_inventory(
     c.selected_domains = match remembered {
         Some(r) => domains
             .iter()
-            .filter(|d| r.iter().any(|x| site_of(x) == d.domain))
+            .filter(|d| sendable(d) && r.iter().any(|x| site_of(x) == d.domain))
             .map(|d| d.domain.clone())
             .collect(),
         None => default_domains(&domains),
@@ -585,6 +585,23 @@ mod tests {
 
     fn remembered_of(c: &[RememberedChoice], key: &str) -> Vec<String> {
         super::remembered(c, key).unwrap()
+    }
+
+    /// A site picked last time whose cookies cannot be read now: its row
+    /// cannot be ticked or unticked, so it must not start ticked.
+    #[test]
+    fn a_remembered_site_with_nothing_to_send_is_not_selected() {
+        let mut bank = d("bank.test", 0, 0, true, false);
+        bank.unavailable = 3;
+        let inv = KvInventory {
+            provider_id: "chrome".into(),
+            domains: vec![bank, d("plain.test", 1, 0, true, false)],
+            ..Default::default()
+        };
+        let remembered = ["bank.test".to_string(), "plain.test".to_string()];
+        let c = with_inventory(ReviewChoice::default(), &inv, Some(&remembered));
+        assert_eq!(c.selected_domains, ["plain.test"]);
+        assert!(domain_rows(&c).iter().all(|r| r.selectable || !r.selected));
     }
 
     #[test]

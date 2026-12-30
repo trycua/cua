@@ -61,7 +61,10 @@ impl Native {
     }
 
     async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
-        let path = screen_path(&input.action.path, 1., |x, y| (x, y));
+        let path = input.action.path.map_points(|p| {
+            let (x, y) = input.call.desktop_pixel(p, f64::trunc);
+            (x.into(), y.into())
+        });
         let (x, y) = pixels(path.start());
         let hwnd = mouse::window_root_at_point(x, y)?;
         let follow = self.trail(&input, &path);

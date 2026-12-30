@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing_subscriber::EnvFilter;
@@ -39,7 +40,7 @@ impl Drop for DiagnosticsGuard {
 
 pub fn init(component: &str) -> Result<DiagnosticsGuard, Box<dyn Error + Send + Sync>> {
     let directory = log_directory();
-    create_log_directory(&directory)?;
+    make_log_directory(&directory)?;
     archive_legacy_log(&directory, component)?;
     restrict_existing_logs(&directory, component)?;
     let path = directory.join(format!("{component}.panic.log"));
@@ -98,7 +99,9 @@ impl Write for ComponentLog {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let day = today();
         if day != self.day || self.bytes >= MAX_LOG_FILE_BYTES {
-            (self.file, self.bytes) = open_component_file(&self.directory, &self.component, day)?;
+            (self.file, self.bytes) = with_log_directory(&self.directory, || {
+                open_component_file(&self.directory, &self.component, day)
+            })?;
             self.day = day;
         }
         let written = self.file.write(buffer)?;
@@ -160,6 +163,28 @@ fn date(day: u64) -> String {
     format!("{year:04}-{month:02}-{day_of_month:02}")
 }
 
+/// Makes `directory` ready for logs.
+fn make_log_directory(directory: &Path) -> io::Result<()> {
+    if directory == shared_log_directory() {
+        create_shared_log_directory(directory)
+    } else {
+        create_log_directory(directory)
+    }
+}
+
+/// `open`, which opens a file in `directory`, once more with the directory
+/// made again when it is gone: something that tidies up removed it under a
+/// running process, which would log nothing from then on.
+fn with_log_directory<T>(directory: &Path, open: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    match open() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            make_log_directory(directory)?;
+            open()
+        }
+        result => result,
+    }
+}
+
 /// Creates the log directory; the ones it has to make are the user's only.
 fn create_log_directory(directory: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -170,6 +195,50 @@ fn create_log_directory(directory: &Path) -> io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(directory)
+}
+
+/// [`create_log_directory`] for the one under the system's temporary
+/// directory, where another user can make it first and fill it with links to
+/// this user's files: each folder of it must be a real one of this user's.
+fn create_shared_log_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let user = own_uid()?;
+        for folder in directory.parent().into_iter().chain([directory]) {
+            create_log_directory(folder)?;
+            let metadata = fs::symlink_metadata(folder)?;
+            if !metadata.is_dir() || metadata.uid() != user {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} belongs to another user or is a link: remove it, or set CUA_ENV_LOG_DIR",
+                        folder.display()
+                    ),
+                ));
+            }
+            if metadata.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    create_log_directory(directory)
+}
+
+/// The user this process makes files as: the owner of one it just made.
+#[cfg(unix)]
+fn own_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let path = std::env::temp_dir().join(format!(".cua-log-{}-{nanos}", std::process::id()));
+    let file = open_private(OpenOptions::new().write(true).create_new(true), &path)?;
+    let user = file.metadata().map(|metadata| metadata.uid());
+    fs::remove_file(&path)?;
+    user
 }
 
 /// Opens a log file only the user can read, whatever the umask is and
@@ -191,6 +260,15 @@ fn open_private(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// `result`, where a file that is no longer there is fine: another process of
+/// the component, starting at the same time, removed or renamed it first.
+fn or_gone(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Takes other users' access away from the logs older versions wrote.
 fn restrict_existing_logs(directory: &Path, component: &str) -> io::Result<()> {
     #[cfg(unix)]
@@ -204,7 +282,8 @@ fn restrict_existing_logs(directory: &Path, component: &str) -> io::Result<()> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
             if is_file && prefixes.iter().any(|prefix| name.starts_with(prefix)) {
-                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600))?;
+                let private = fs::Permissions::from_mode(0o600);
+                or_gone(fs::set_permissions(entry.path(), private))?;
             }
         }
     }
@@ -229,13 +308,19 @@ fn cap_panic_log(path: &Path) -> std::io::Result<()> {
     f.seek(SeekFrom::Start(len - keep))?;
     let mut tail = Vec::with_capacity(keep as usize);
     f.take(keep).read_to_end(&mut tail)?;
-    let tmp = path.with_extension("log.tmp");
-    open_private(
-        OpenOptions::new().create(true).write(true).truncate(true),
-        &tmp,
-    )?
-    .write_all(&tail)?;
-    fs::rename(tmp, path)
+    // This process's own, and a new file: never one another process is
+    // writing, or what a link at this name points to.
+    let tmp = path.with_extension(format!("log.{}.tmp", std::process::id()));
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    open_private(OpenOptions::new().create_new(true).write(true), &tmp)?
+        .write_all(&tail)
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 fn archive_legacy_log(directory: &Path, component: &str) -> std::io::Result<()> {
@@ -247,10 +332,10 @@ fn archive_legacy_log(directory: &Path, component: &str) -> std::io::Result<()> 
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    fs::rename(
+    or_gone(fs::rename(
         legacy,
         directory.join(format!("{component}.log.legacy-{timestamp}")),
-    )
+    ))
 }
 
 /// Drops the component's logs past the retention window, then the oldest
@@ -313,8 +398,17 @@ fn log_directory() -> PathBuf {
     if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|path| !path.is_empty()) {
         return PathBuf::from(state).join("cua-spacesd/logs");
     }
+    shared_log_directory()
+}
+
+/// Where logs go when the environment names no place of the user's own.
+fn shared_log_directory() -> PathBuf {
     std::env::temp_dir().join("cua-spacesd/logs")
 }
+
+/// Held while the panic log is written and capped: threads can panic at the
+/// same time.
+static PANIC_LOG: Mutex<()> = Mutex::new(());
 
 fn install_panic_hook(path: PathBuf) {
     std::panic::set_hook(Box::new(move |panic| {
@@ -340,7 +434,10 @@ fn install_panic_hook(path: PathBuf) {
             .map(|duration| duration.as_millis())
             .unwrap_or(0);
         let backtrace = Backtrace::force_capture();
-        if let Ok(mut file) = open_private(OpenOptions::new().create(true).append(true), &path) {
+        let writing = PANIC_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = || open_private(OpenOptions::new().create(true).append(true), &path);
+        let directory = path.parent().unwrap_or(Path::new("."));
+        if let Ok(mut file) = with_log_directory(directory, open) {
             let _ = writeln!(
                 file,
                 "{timestamp_ms} ERROR panic pid={} location={location} payload={payload:?}\n{backtrace}",
@@ -348,6 +445,9 @@ fn install_panic_hook(path: PathBuf) {
             );
             let _ = file.flush();
         }
+        // A process that survives its panics never comes back to `init`.
+        let _ = cap_panic_log(&path);
+        drop(writing);
         tracing::error!(%location, %payload, %backtrace, "RCDP process panicked");
     }));
 }
@@ -376,6 +476,89 @@ mod tests {
             std::fs::metadata(&p).unwrap().len(),
             super::MAX_PANIC_LOG_BYTES / 2
         );
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+
+    /// Something that tidies up removes the log directory while a process
+    /// runs: its next log file must bring the directory back.
+    #[test]
+    fn logging_goes_on_after_the_directory_was_removed() {
+        use std::io::Write as _;
+        let temporary =
+            std::env::temp_dir().join(format!("rcdp-log-removed-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let mut log = super::ComponentLog::open(temporary.clone(), "client").unwrap();
+        log.write_all(b"before\n").unwrap();
+        std::fs::remove_dir_all(&temporary).unwrap();
+        log.bytes = super::MAX_LOG_FILE_BYTES;
+        log.write_all(b"after\n").unwrap();
+        let file = temporary.join(format!("client.log.{}", date(super::today())));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "after\n");
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+
+    /// Processes of one component start and prune at the same time: a file
+    /// one of them removes under another must not stop that one from starting.
+    #[test]
+    fn files_that_vanish_while_starting_are_not_an_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temporary =
+            std::env::temp_dir().join(format!("rcdp-log-vanish-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let done = AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            for writer in 0..2 {
+                let (temporary, done) = (&temporary, &done);
+                scope.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let files = (0..16)
+                            .map(|n| temporary.join(format!("client.log.{writer}-{n}")))
+                            .collect::<Vec<_>>();
+                        for file in &files {
+                            std::fs::write(file, b"").unwrap();
+                        }
+                        for file in &files {
+                            std::fs::remove_file(file).unwrap();
+                        }
+                    }
+                });
+            }
+            let failed =
+                (0..3_000).find_map(|_| super::restrict_existing_logs(&temporary, "client").err());
+            done.store(true, Ordering::Relaxed);
+            failed
+        });
+        assert!(failed.is_none(), "{failed:?}");
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+
+    /// The same for the log an older version left: one of them moves it.
+    #[test]
+    fn processes_starting_together_archive_the_legacy_log_once() {
+        let temporary =
+            std::env::temp_dir().join(format!("rcdp-log-legacy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let legacy = temporary.join("client.log");
+        for _ in 0..500 {
+            std::fs::write(&legacy, b"old").unwrap();
+            let start = std::sync::Barrier::new(4);
+            let results = std::thread::scope(|scope| {
+                let starts = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::archive_legacy_log(&temporary, "client")
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                starts
+                    .into_iter()
+                    .map(|start| start.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert!(!legacy.exists());
+        }
         let _ = std::fs::remove_dir_all(&temporary);
     }
 

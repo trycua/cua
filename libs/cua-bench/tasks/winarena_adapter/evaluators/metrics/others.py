@@ -2,9 +2,11 @@ import logging
 import os
 import os.path
 import zipfile
-from typing import Dict, List, TypeVar, Union
+import zlib
+from typing import Dict, TypeVar, Union
 
 import lxml.html
+from lxml.etree import LxmlError
 from lxml.html import HtmlElement
 from mutagen.easyid3 import EasyID3
 
@@ -14,57 +16,53 @@ from .utils import _match_value_to_rule
 logger = logging.getLogger("desktopenv.metric.others")
 
 
-def process_epub(filename: str) -> List[str]:
-    file_list: List[str] = []
+def process_epub(filename: str) -> Dict[str, str]:
+    """The comparable members of an EPUB: member name -> normalized local copy.
 
+    The names come from the archive, so they never become file names here.
+    """
     base_dir: str = filename + ".dir"
     os.makedirs(base_dir, exist_ok=True)
 
-    try:
-        with zipfile.ZipFile(filename, "r") as z_f:
-            with z_f.open("toc.ncx") as in_f, open(os.path.join(base_dir, "toc.ncx"), "w") as out_f:
-                contents: str = in_f.read().decode()
-                contents = contents.splitlines()
-                for line in contents:
-                    if "navPoint" not in line:
-                        out_f.write(line + "\n")
-            file_list.append(os.path.join(base_dir, "toc.ncx"))
-            with (
-                z_f.open("content.opf") as in_f,
-                open(os.path.join(base_dir, "content.opf"), "w") as out_f,
-            ):
-                contents: str = in_f.read().decode()
-                contents = contents.splitlines()
-                for line in contents:
-                    if "dc:identifier" not in line:
-                        out_f.write(line + "\n")
-            file_list.append(os.path.join(base_dir, "content.opf"))
-            for f_n in z_f.namelist():
-                if f_n.endswith(".html"):
-                    with z_f.open(f_n) as in_f, open(os.path.join(base_dir, f_n), "w") as out_f:
-                        html: HtmlElement = lxml.html.fromstring(
-                            "".join(
-                                filter(lambda ch: ch != "\n" and ch != "\r", in_f.read().decode())
-                            ).encode()
-                        )
-                        out_f.write(lxml.html.tostring(html, pretty_print=True, encoding="unicode"))
-                    file_list.append(os.path.join(base_dir, f_n))
-        logger.debug("%s: %s", filename, file_list)
-        return list(sorted(file_list))
-    except zipfile.BadZipFile:
-        return []
+    files: Dict[str, str] = {}
+    with zipfile.ZipFile(filename, "r") as z_f:
+        pages = {name for name in z_f.namelist() if name.endswith(".html")}
+        for index, name in enumerate(["toc.ncx", "content.opf", *sorted(pages)]):
+            contents: str = z_f.read(name).decode()
+            if name in pages:
+                html: HtmlElement = lxml.html.fromstring(
+                    contents.replace("\n", "").replace("\r", "").encode()
+                )
+                contents = lxml.html.tostring(html, pretty_print=True, encoding="unicode")
+            else:
+                volatile = "navPoint" if name == "toc.ncx" else "dc:identifier"
+                contents = "".join(
+                    line + "\n" for line in contents.splitlines() if volatile not in line
+                )
+            files[name] = os.path.join(base_dir, str(index))
+            with open(files[name], "w", encoding="utf-8") as out_f:
+                out_f.write(contents)
+    logger.debug("%s: %s", filename, files)
+    return files
 
 
 def compare_epub(result: str, expected: str) -> float:
     if result is None:
         return 0.0
-    result_files: List[str] = process_epub(result)
-    expected_files: List[str] = process_epub(expected)
+    # A reference that cannot be read is a grader error, not a verdict.
+    expected_files = process_epub(expected)
+    try:
+        result_files = process_epub(result)
+    except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, ValueError, LxmlError) as e:
+        logger.debug("%s is not a usable EPUB: %r", result, e)
+        return 0.0
+    if result_files.keys() != expected_files.keys():
+        return 0.0
 
     metric: float = 1.0
-    for f1, f2 in zip(result_files, expected_files):
-        current_metric: float = diff_text_file(f1, f2)
-        logger.debug("%s vs %s: %f", f1, f2, current_metric)
+    for name, expected_file in expected_files.items():
+        current_metric: float = diff_text_file(result_files[name], expected_file)
+        logger.debug("%s: %f", name, current_metric)
         metric *= current_metric
     return metric
 

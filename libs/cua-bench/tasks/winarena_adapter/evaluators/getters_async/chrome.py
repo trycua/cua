@@ -7,6 +7,14 @@ from typing import Any, Dict, List, Optional
 
 from .base import run_powershell
 
+#: Chrome's own search engines. Only another one is described in the preferences.
+_SEARCH_ENGINES = {
+    "485bf7d3-0215-45af-87dc-538868000001": "Google",
+    "485bf7d3-0215-45af-87dc-538868000002": "Yahoo!",
+    "485bf7d3-0215-45af-87dc-538868000003": "Bing",
+    "485bf7d3-0215-45af-87dc-538868000092": "DuckDuckGo",
+}
+
 
 async def _get_chrome_profile_path(session) -> str:
     """Get the Chrome profile path on the VM."""
@@ -48,70 +56,64 @@ async def get_bookmarks(session, config: Dict[str, Any]) -> Optional[Dict]:
     """Get Chrome bookmarks.
 
     Returns:
-        Bookmarks dict or None
+        The bookmark folders by name ("bookmark_bar", "other", "synced"), or None
     """
     profile_path = await _get_chrome_profile_path(session)
     bookmarks_path = f"{profile_path}\\Bookmarks"
 
     content = await session.read_text(bookmarks_path)
-    return json.loads(content) if content else None
+    return json.loads(content).get("roots") if content else None
 
 
-async def get_history(session, config: Dict[str, Any]) -> Optional[List[Dict]]:
-    """Get Chrome browsing history.
+async def get_history(session, config: Dict[str, Any]) -> Optional[List[tuple]]:
+    """Get Chrome browsing history, latest first.
 
     Config:
-        limit (int): Maximum number of entries (default: 100)
+        limit (int): Maximum number of entries (default: all of them, so that
+            an old entry cannot pass for a deleted one)
 
     Returns:
-        List of history entries or None
+        Rows of (url, title, last_visit_time), as the metrics expect, or None
     """
     profile_path = await _get_chrome_profile_path(session)
     history_path = f"{profile_path}\\History"
 
-    rows = await _query(
+    return await _query(
         session,
         history_path,
         """
-        SELECT url, title, visit_count, last_visit_time
+        SELECT url, title, last_visit_time
         FROM urls
         ORDER BY last_visit_time DESC
         LIMIT ?
         """,
-        (config.get("limit", 100),),
+        (config.get("limit", -1),),  # SQLite: a negative limit is no limit
     )
-    if rows is None:
-        return None
-    keys = ("url", "title", "visit_count", "last_visit_time")
-    return [dict(zip(keys, row)) for row in rows]
 
 
-async def get_cookie_data(session, config: Dict[str, Any]) -> Optional[List[Dict]]:
+async def get_cookie_data(session, config: Dict[str, Any]) -> Optional[List[tuple]]:
     """Get Chrome cookies.
 
     Config:
         domain (str): Optional domain filter
 
     Returns:
-        List of cookie entries or None
+        Rows of (creation_utc, host_key, name, path, expires_utc, is_secure),
+        in the column order the metrics expect, or None
     """
     profile_path = await _get_chrome_profile_path(session)
     cookies_path = f"{profile_path}\\Network\\Cookies"
 
-    rows = await _query(
+    return await _query(
         session,
         cookies_path,
         """
-        SELECT host_key, name, path, expires_utc, is_secure
+        SELECT creation_utc, host_key, name, path, expires_utc, is_secure
         FROM cookies
         WHERE host_key LIKE ?
         """,
         (f"%{config.get('domain', '')}%",),
     )
-    if rows is None:
-        return None
-    keys = ("host_key", "name", "path", "expires_utc", "is_secure")
-    return [dict(zip(keys, row)) for row in rows]
 
 
 async def get_open_tabs_info(session, config: Dict[str, Any]) -> Optional[List[Dict]]:
@@ -126,7 +128,7 @@ async def get_default_search_engine(session, config: Dict[str, Any]) -> Optional
     """Get Chrome's default search engine.
 
     Returns:
-        Search engine name or None
+        Search engine name ("Google" until another one is chosen), or None
     """
     profile_path = await _get_chrome_profile_path(session)
     prefs_path = f"{profile_path}\\Preferences"
@@ -134,4 +136,9 @@ async def get_default_search_engine(session, config: Dict[str, Any]) -> Optional
     content = await session.read_text(prefs_path)
     if not content:
         return None
-    return json.loads(content).get("default_search_provider_data", {}).get("short_name")
+    preferences = json.loads(content)
+    guid = preferences.get("default_search_provider", {}).get("guid")
+    if guid in _SEARCH_ENGINES:
+        return _SEARCH_ENGINES[guid]
+    provider = preferences.get("default_search_provider_data", {})
+    return provider.get("template_url_data", {}).get("short_name", "Google")

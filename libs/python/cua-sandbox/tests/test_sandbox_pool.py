@@ -128,11 +128,15 @@ def _capture(monkeypatch) -> list:
 
     async def _create(cls, **kwargs):
         seen.append(kwargs)
-        return SimpleNamespace(**kwargs)
+        return SimpleNamespace(**kwargs, destroy=_nothing)
 
     monkeypatch.setattr(Sandbox, "_create", classmethod(_create))
     monkeypatch.setattr(sandbox_module, "_with_overlays", _passthrough)
     return seen
+
+
+async def _nothing():
+    pass
 
 
 async def _passthrough(sb, overlay):
@@ -152,6 +156,29 @@ async def test_a_create_from_a_pool_takes_its_shape(daemon, monkeypatch):
     assert seen[0]["name"] == "a1"
 
 
+@pytest.mark.parametrize("ephemeral", [False, True])
+async def test_memory_can_be_given_with_a_pool_or_a_provider(daemon, monkeypatch, ephemeral):
+    from cua_sandbox.runtime import contrib
+
+    monkeypatch.setattr(contrib, "contrib_locations", lambda: ["e2b"])
+    seen = _capture(monkeypatch)
+    await create_pool("ghcr.io/trycua/linux:24.04-slim", name="agents")
+
+    async def make(**kwargs):
+        if not ephemeral:
+            await Sandbox.create(telemetry_enabled=False, **kwargs)
+            return
+        async with Sandbox.ephemeral(telemetry_enabled=False, **kwargs):
+            pass
+
+    await make(pool="agents", memory="4GB")
+    await make(image=Image.from_registry("python:3.12-slim"), on="e2b", memory="8GB")
+    assert [kwargs["memory_mb"] for kwargs in seen] == [4096, 8192]
+    assert seen[1]["runtime"].memory_mb == 8192
+    with pytest.raises(ValueError, match="not both"):
+        await make(pool="agents", memory="4GB", memory_mb=4096)
+
+
 async def test_a_pool_here_cannot_go_to_the_cloud(daemon, monkeypatch):
     _capture(monkeypatch)
     pool = await create_pool("python:3.12-slim", name="agents")
@@ -165,3 +192,24 @@ def test_the_blocking_api_wraps_the_same_pools(daemon):
     assert [p.name for p in cua_sync.list_pools()] == ["agents"]
     assert cua_sync.get_pool("nope") is None
     assert pool.delete() is True
+
+
+async def test_a_pool_keeps_the_environment_and_ports_of_its_image(daemon):
+    image = Image.from_registry("ghcr.io/x/y:1").env(A="image", B="image").expose(8080)
+    await create_pool(image, env={"A": "pool"})
+    [(_, options)] = daemon.created
+    assert options.env == {"A": "pool", "B": "image"}
+    assert options.ports == [8080]
+
+
+@pytest.mark.parametrize("step", ["run", "copy", "secret"])
+async def test_a_pool_refuses_what_it_cannot_apply(daemon, step):
+    base = Image.from_registry("ghcr.io/x/y:1")
+    image, reason = {
+        "run": (base.run("make"), "steps"),
+        "copy": (base.copy("a", "/a"), "steps"),
+        "secret": (base._with(_secret=object()), "secret"),
+    }[step]
+    with pytest.raises(Unsupported, match=reason):
+        await create_pool(image)
+    assert daemon.created == []

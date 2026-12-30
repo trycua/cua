@@ -261,10 +261,14 @@ pub async fn acknowledge(
     let mapping = "scm_rights";
     #[cfg(windows)]
     let mapping = frames.handle.wire_id().to_string();
-    let ack = DaemonResponse::ok(json!({
+    let mut fields = json!({
         "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
-    }));
-    let ack = line(&ack, MAX_COMMAND)?;
+    });
+    let documents = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+    if !documents.is_empty() {
+        fields["exclusion_documents"] = json!(documents);
+    }
+    let ack = line(&DaemonResponse::ok(fields), MAX_COMMAND)?;
     #[cfg(unix)]
     os::send(writer.as_ref(), &frames.handle, &ack).await?;
     #[cfg(windows)]
@@ -303,6 +307,16 @@ impl<R: AsyncBufRead + Unpin> Receiver<R> {
             .map(|bytes| self.sequence.decode(&bytes))
             .transpose()
     }
+}
+
+// A local CLI or MCP proxy cannot inspect native recipients. Refuse an
+// older or differently configured daemon before forwarding a single tool.
+fn require_exclusions(required: &[String], acknowledgement: &Value) -> Result<()> {
+    let enforced = acknowledgement["exclusion_documents"].as_array();
+    ensure!(required.iter().all(|id| enforced.is_some_and(|ids|
+        ids.iter().any(|item| item.as_str() == Some(id.as_str()))
+    )), "The daemon does not enforce the configured application exclusions. Start it with the same policy file.");
+    Ok(())
 }
 
 impl Client {
@@ -351,6 +365,8 @@ impl Client {
             result["version"] == VERSION,
             "the running daemon speaks another protocol version. Stop it with `cua-driver stop` and retry"
         );
+        let required = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+        require_exclusions(&required, &result)?;
         let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
         ensure!(!session.0.is_empty(), "missing session id");
         #[cfg(unix)]

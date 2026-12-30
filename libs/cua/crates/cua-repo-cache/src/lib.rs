@@ -200,8 +200,9 @@ pub(crate) const STRICT: Policy = Policy {
 pub(crate) struct State {
     /// One fill or refresh at a time.
     pub gate: tokio::sync::Mutex<()>,
-    /// Repositories found not public (or unreachable), until when.
-    pub negative: Mutex<std::collections::HashMap<(PathBuf, String), std::time::Instant>>,
+    /// Repositories that are not cached, and until when they are not tried
+    /// again.
+    pub negative: Mutex<std::collections::HashMap<(PathBuf, String), fill::Refused>>,
     /// Repositories [`RepoCache::learn`] is filling or refreshing, or has
     /// waiting for the gate.
     pub learning: Mutex<std::collections::HashSet<(PathBuf, String)>>,
@@ -316,23 +317,47 @@ impl RepoCache {
     }
 
     /// Creates what a Space reads (the helper, the git config) and removes
-    /// what an interrupted run left. Call before mounting.
+    /// what an interrupted run left. Call before mounting, with the settings
+    /// as they are now.
     pub fn prepare(&self) -> std::io::Result<()> {
+        self.make_ready()?;
+        if self.cfg.enabled && store::is_off(&self.root) {
+            self.sync_config();
+        }
+        Ok(())
+    }
+
+    /// [`RepoCache::prepare`] for work that may have read its settings long
+    /// ago: a cache turned off since stays off.
+    fn make_ready(&self) -> std::io::Result<()> {
         store::make_dirs(&self.root)?;
+        let swept = self.sweep_once()?;
+        shim::write_helper(&self.root)?;
+        if !self.root.join("gitconfig").exists() || swept {
+            shim::write_config(&self.root)?;
+        }
+        Ok(())
+    }
+
+    /// Removes what an interrupted run left, once in this process. While
+    /// another process changes the mirrors nothing is removed (its work in
+    /// progress looks the same), and the next call tries again.
+    fn sweep_once(&self) -> std::io::Result<bool> {
+        if state().swept.lock().is_ok_and(|s| s.contains(&self.root)) {
+            return Ok(false);
+        }
+        let Some(_lock) = store::try_lock(&self.root)? else {
+            return Ok(false);
+        };
         let first = state()
             .swept
             .lock()
-            .map(|mut s| s.insert(self.root.clone()))
-            .unwrap_or(false);
+            .is_ok_and(|mut s| s.insert(self.root.clone()));
         if first {
             self.retire_legacy();
             store::sweep_leftovers(&self.root);
         }
-        shim::write_helper(&self.root)?;
-        if !self.root.join("gitconfig").exists() || first {
-            shim::write_config(&self.root)?;
-        }
-        Ok(())
+        Ok(first)
     }
 
     /// Empties the directory an older version kept the cache in.
@@ -356,6 +381,10 @@ impl RepoCache {
     pub fn sync_config(&self) {
         if !self.root.exists() {
             return;
+        }
+        // First the mark: a fill that ends now writes the config too.
+        if let Err(e) = store::set_off(&self.root, !self.cfg.enabled) {
+            tracing::debug!(error = %e, "repo cache: the switch was not recorded");
         }
         let _ = if self.cfg.enabled {
             shim::write_config(&self.root)
@@ -405,6 +434,9 @@ impl RepoCache {
         let repos = url::urls_in(text);
         if repos.is_empty() {
             return;
+        }
+        if store::is_off(&self.root) {
+            self.sync_config();
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
@@ -471,8 +503,13 @@ impl RepoCache {
         }
     }
 
-    /// Checks one mirror again and removes it when it does not pass.
+    /// Checks one mirror again and removes it when it does not pass. Not while
+    /// mirrors are being changed: one whose packs a refresh just replaced is
+    /// not damaged, and the refresh verifies it.
     fn drop_if_damaged(&self, key: &str) {
+        let Ok(Some(_lock)) = store::try_lock(&self.root) else {
+            return;
+        };
         let Some(e) = store::entry(&self.root, key) else {
             return;
         };
@@ -483,7 +520,8 @@ impl RepoCache {
         });
         if !intact {
             store::drop_entry(&self.root, key);
-            let _ = shim::write_config(&self.root);
+            // Spaces report what they logged with the cache off, too.
+            self.sync_config();
         }
     }
 

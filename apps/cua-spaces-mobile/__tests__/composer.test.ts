@@ -43,6 +43,13 @@ describe("the timeline", () => {
     expect(rows.map((r) => r.type)).toEqual(["day", "message", "message", "tools", "day", "message"]);
     expect(rows.filter((r) => r.type === "message").map((r) => (r as { showAuthor: boolean }).showAuthor)).toEqual([true, false, false]);
   });
+  it("names the author again after five quiet minutes, and not before", () => {
+    const now = Date.now();
+    const at = (seq: number, min: number) => entry(seq, now - 60 * 60_000 + min * 60_000, CLAUDE, `m${seq}`);
+    const items = foldThread([at(1, 0), at(2, 4), at(3, 10)], { me: ME.id });
+    const rows = buildRows({ items, me: ME.id, live: [], pending: [], tools: [], now, agentName: (h) => h });
+    expect(rows.flatMap((r) => (r.type === "message" ? [r.showAuthor] : []))).toEqual([true, false, true]);
+  });
   it("adds the live agent's words and the messages the machine has not taken at the end, and an answer shows on its card instead", () => {
     const pending = (id: string, kind: string, state: "waiting" | "sending" | "failed") => ({
       id,
@@ -81,6 +88,7 @@ describe("the timeline", () => {
   });
 });
 
+import { firstMention, mentionRuns } from "../src/data/thread/mentions";
 import { parseBlocks, parseInline } from "../src/features/thread/markdown";
 
 describe("markdown in an agent's message (safe while it streams)", () => {
@@ -102,5 +110,30 @@ describe("markdown in an agent's message (safe while it streams)", () => {
       { t: "code", v: "npm test\n149 pa" },
     ]);
     expect(parseInline("a **bol")).toEqual([{ t: "text", v: "a **bol" }]);
+  });
+});
+
+describe("what counts as a mention", () => {
+  it("is the daemon's rule: never inside a word, and the sentence's full stop is not the name's", () => {
+    expect(firstMention("mail me@example.com")).toBeNull();
+    expect(firstMention("お願い@claude")).toBeNull();
+    expect(firstMention("snake_@claude")).toBeNull();
+    expect(firstMention("\u{20000}@claude")).toBeNull();
+    expect(firstMention("@ and @-")).toBeNull();
+    expect(firstMention("ask @claude.")).toBe("claude");
+    expect(firstMention("**@codex** please")).toBe("codex");
+    expect(mentionRuns("cc a@b.com, @sam-2. ok")).toEqual([
+      { text: "cc a@b.com, ", mention: false },
+      { text: "@sam-2", mention: true },
+      { text: ". ok", mention: false },
+    ]);
+  });
+
+  it("leaves an email address in an agent's message as text", () => {
+    expect(parseInline("mail me@example.com or @sam.")).toEqual([
+      { t: "text", v: "mail me@example.com or " },
+      { t: "mention", v: "@sam" },
+      { t: "text", v: "." },
+    ]);
   });
 });

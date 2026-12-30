@@ -4,6 +4,7 @@ processes)."""
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import io
 import json
@@ -27,7 +28,7 @@ from e2b.volume.types import (
     VolumeInfo,
 )
 from e2b.volume.utils import DualMethod, RawEntryStat, convert_volume_entry_stat
-from e2b.volume.volume_async import MARKER, AsyncVolume, mount_source
+from e2b.volume.volume_async import DIR_MARKER, MARKER, AsyncVolume, mount_source
 from e2b.volume.volume_sync import Volume
 from fake_backend import FakeBackend
 
@@ -336,6 +337,15 @@ async def test_make_dir_options_and_idempotence(vol):
     assert root.path == "/" and root.type is VolumeFileType.DIRECTORY
 
 
+async def test_make_dir_below_a_file_is_refused(vol, backend):
+    await vol.write_file("/f", "x")
+    before = dict(backend.volume.files)
+    for path in ("/f/inner", "/f/deep/er"):
+        with pytest.raises(VolumeException, match="/f is a file, not a directory"):
+            await vol.make_dir(path, force=True)
+    assert backend.volume.files == before
+
+
 async def test_make_dir_over_a_file_is_refused(vol):
     await vol.write_file("/f", "x")
     with pytest.raises(VolumeException, match="already exists and is a file"):
@@ -518,3 +528,62 @@ def test_the_volume_marker_file_is_not_listed_as_a_volume_entry(backend):
     v = Volume.create("sync4")
     assert v.list("/") == []
     assert os.path.basename(MARKER) == ".e2b-volume.json"
+
+
+# ── concurrent writers ─────────────────────────────────────────────────────
+
+
+async def test_concurrent_writes_keep_the_metadata_of_each(vol, backend, monkeypatch):
+    read = backend.volume.volume_read
+
+    async def slow_read(*args):
+        got = await read(*args)
+        await asyncio.sleep(0)  # as over a socket: the others read the same version
+        return got
+
+    monkeypatch.setattr(backend.volume, "volume_read", slow_read)
+    await asyncio.gather(*(vol.write_file(f"f{i}", "x", mode=0o600 + i) for i in range(8)))
+    modes = {e.name: e.mode for e in await vol.list("/")}
+    assert modes == {f"f{i}": 0o600 + i for i in range(8)}
+
+    await asyncio.gather(vol.remove("f0"), vol.update_metadata("f1", uid=7))
+    kept = json.loads(backend.volume.files[vol._key(MARKER)])["meta"]
+    assert "f0" not in kept and kept["f1"]["uid"] == 7
+
+
+async def test_a_metadata_write_that_fails_is_raised_and_not_repeated(vol, backend, monkeypatch):
+    write, tried = backend.volume.volume_write, []
+
+    async def refuse(path, *args):
+        if path.endswith(MARKER):
+            tried.append(path)
+            raise RuntimeError("quota exceeded")
+        return await write(path, *args)
+
+    monkeypatch.setattr(backend.volume, "volume_write", refuse)
+    with pytest.raises(VolumeException, match="quota exceeded"):
+        await vol.write_file("f", "x", mode=0o600)
+    assert len(tried) == 1
+
+
+@pytest.mark.parametrize("volume_id", ["..", "../../other", "", "a/b", ".hidden"])
+@pytest.mark.parametrize("cls", [AsyncVolume, Volume])
+def test_an_object_for_a_place_outside_the_volumes_is_refused(cls, volume_id):
+    """Its file calls would reach the rest of the user's Cua Volume."""
+    with pytest.raises(InvalidArgumentException, match="one folder name"):
+        cls(volume_id, "data")
+
+
+@pytest.mark.parametrize("path", [MARKER, f"d/{DIR_MARKER}"])
+async def test_the_markers_are_no_files_of_a_volume(vol, path):
+    """Removing one would lose the volume, or an empty directory of it."""
+    await vol.make_dir("d")
+    for call in (vol.remove(path), vol.read_file(path), vol.update_metadata(path, uid=1)):
+        with pytest.raises(VolumePathNotFoundException):
+            await call
+    assert not await vol.exists(path)
+    for call in (vol.make_dir(path), vol.write_file(f"{path}/x", b"", force=True)):
+        with pytest.raises(InvalidArgumentException):
+            await call
+    assert (await AsyncVolume.connect("data")).volume_id == "data"
+    assert await vol.exists("d")

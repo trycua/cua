@@ -63,6 +63,7 @@ impl FromStr for Cidr {
                 .ok_or_else(|| format!("`{s}`: prefix length must be 0..={max}"))?,
             None => max,
         };
+        let (addr, prefix) = unmap_block(addr, prefix);
         Ok(Self { addr, prefix })
     }
 }
@@ -119,6 +120,15 @@ fn unmap(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
+    }
+}
+
+/// A block of IPv4-mapped addresses (`::ffff:10.0.0.0/104`) as the IPv4 block
+/// it is: the addresses it is compared with are unmapped.
+pub(crate) fn unmap_block(addr: IpAddr, prefix: u8) -> (IpAddr, u8) {
+    match (unmap(addr), prefix.checked_sub(96)) {
+        (v4 @ IpAddr::V4(_), Some(prefix)) if addr.is_ipv6() => (v4, prefix),
+        _ => (addr, prefix),
     }
 }
 
@@ -212,6 +222,11 @@ mod tests {
             get(&t, "::ffff:127.0.0.1", &["203.0.113.7"]),
             ip("203.0.113.7")
         );
+        for block in ["::ffff:10.42.0.0/112", "::ffff:10.42.1.9"] {
+            let t = tp(block);
+            assert_eq!(get(&t, "10.42.1.9", &["203.0.113.7"]), ip("203.0.113.7"));
+            assert_eq!(get(&t, "10.43.1.9", &["203.0.113.7"]), ip("10.43.1.9"));
+        }
     }
 
     #[test]

@@ -492,17 +492,25 @@ impl Gateway {
     pub async fn serve_unix(self: Arc<Self>, path: &Path) -> crate::Result<GatewayHandle> {
         use std::os::unix::fs::PermissionsExt as _;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            cua_home::create_private_dirs(dir)?;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        if path.exists() {
-            if tokio::net::UnixStream::connect(path).await.is_ok() {
-                return Err(crate::Error::Store(format!(
-                    "{} is already served by another process",
-                    path.display()
-                )));
+        if std::fs::symlink_metadata(path).is_ok() {
+            match tokio::net::UnixStream::connect(path).await {
+                Ok(_) => {
+                    return Err(crate::Error::Store(format!(
+                        "{} is already served by another process",
+                        path.display()
+                    )));
+                }
+                Err(e) if cua_home::is_stale_socket(path, &e) => std::fs::remove_file(path)?,
+                Err(e) => {
+                    return Err(crate::Error::Store(format!(
+                        "{} may be served by another process: {e}",
+                        path.display()
+                    )));
+                }
             }
-            std::fs::remove_file(path)?;
         }
         let listener = tokio::net::UnixListener::bind(path)?;
         let socket_id = socket_file_id(path)?;

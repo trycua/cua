@@ -44,6 +44,10 @@ pub const REFUSED: &[u16] = &[
 pub const MAX_CONNS: usize = 64;
 /// New connections per second from one address (burst 10).
 const CONN_RPS: f64 = 2.0;
+/// Addresses whose connection rate is remembered before old ones are pruned.
+const MAX_RATES: usize = 50_000;
+/// The pause after an `accept` that failed for want of a resource.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 const CONN_BURST: f64 = 10.0;
 
 /// The slot range of this computer, from [`SLOTS_ENV`].
@@ -518,8 +522,10 @@ impl ShareSlots {
 fn admit(rate: &Mutex<HashMap<IpAddr, Bucket>>, ip: IpAddr) -> bool {
     let now = Instant::now();
     let mut g = rate.lock().expect("rate");
-    if g.len() > 50_000 {
-        g.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(300));
+    if g.len() > MAX_RATES {
+        // A bucket that has refilled says no more than having none.
+        let refilled = Duration::from_secs_f64(CONN_BURST / CONN_RPS);
+        g.retain(|_, b| now.duration_since(b.last) < refilled);
     }
     let b = g.entry(ip).or_insert(Bucket {
         tokens: CONN_BURST,
@@ -532,6 +538,23 @@ fn admit(rate: &Mutex<HashMap<IpAddr, Bucket>>, ip: IpAddr) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// The next client `accept` gives. One that fails for want of a resource (file
+/// descriptors) fails again at once, so it is tried again after a pause.
+async fn next_client<T, F>(mut accept: impl FnMut() -> F) -> T
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(client) => return client,
+            Err(error) => {
+                tracing::warn!(%error, "share slot: cannot accept a connection; retrying");
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
+        }
     }
 }
 
@@ -553,10 +576,7 @@ async fn accept(
             biased;
             _ = cut.cancelled() => break,
             _ = &mut until => break,
-            r = listener.accept() => match r {
-                Ok(v) => v,
-                Err(_) => continue,
-            },
+            v = next_client(|| listener.accept()) => v,
         };
         if !allowed(&spec.allow, peer.ip()) || !admit(&rate, peer.ip()) {
             continue;
@@ -672,6 +692,36 @@ mod tests {
         let mut out = vec![body.len() as u8];
         out.extend(body);
         out
+    }
+
+    #[tokio::test]
+    async fn a_failing_accept_is_not_retried_at_once() {
+        let mut tries = 0;
+        let started = Instant::now();
+        next_client(|| {
+            tries += 1;
+            let failed = tries <= 3;
+            async move {
+                match failed {
+                    true => Err(std::io::Error::other("too many open files")),
+                    false => Ok(()),
+                }
+            }
+        })
+        .await;
+        assert!(started.elapsed() >= ACCEPT_RETRY * 3);
+    }
+
+    #[test]
+    fn addresses_that_may_connect_again_are_forgotten() {
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        let last = ago(60).expect("the clock is older than a minute");
+        let full = (0..=MAX_RATES as u32)
+            .map(|i| (IpAddr::from(i.to_be_bytes()), Bucket { tokens: 0.0, last }))
+            .collect();
+        let rate = Mutex::new(full);
+        assert!(admit(&rate, "203.0.113.1".parse().unwrap()));
+        assert_eq!(rate.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -787,6 +787,15 @@ pub(crate) fn is_chromium_embedder(pid: i32) -> bool {
     crate::browser::platform::is_chromium("", &bundle_id) || crate::browser::is_electron(pid)
 }
 
+/// Whether an `AXIncrementor` is a day, hour or other segment that Chromium puts inside a date or
+/// time field, rather than a number stepper.
+pub(super) fn is_date_or_time_segment(incrementor: AXUIElementRef) -> bool {
+    unsafe { ancestry(incrementor, 5) }.skip(1).any(|parent| {
+        let role = unsafe { copy_string_attr(*parent, "AXRole") };
+        matches!(role.as_deref(), Some("AXDateField" | "AXTimeField"))
+    })
+}
+
 /// Whether each event may carry one character only: a Chromium browser that is not in front drops
 /// batches. Characters travel as Unicode on key code 0, so an input method does not convert them.
 fn needs_single_characters(
@@ -863,6 +872,18 @@ fn type_keys_verified(
         }
         let may_send =
             || exact_keys_window.is_none_or(|wid| !skylight::sibling_window_focused(pid, wid));
+        // Chromium date and time segments ignore Unicode batches even in front. Their value is a
+        // number, so a field that reads as text needs no check.
+        let segment = || {
+            addressed_or_focused(pid, window_id, insert.element).is_some_and(|element| {
+                unsafe { copy_string_attr(*element, "AXRole") }.as_deref() == Some("AXIncrementor")
+                    && is_date_or_time_segment(*element)
+            })
+        };
+        if before.is_none() && !terminal && delay_ms == 0 && insert.chars > 1 && segment() {
+            return keyboard::type_text_while_chars(pid, text, delay_ms, may_send)
+                .map(|sent| (sent, false));
+        }
         post_unicode_keys(pid, window, &bundle_id, terminal, text, delay_ms, may_send)
     };
     let stopped = |sent: usize, total: usize, started: bool| {

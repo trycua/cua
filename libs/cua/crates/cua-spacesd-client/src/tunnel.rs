@@ -278,6 +278,9 @@ impl SpacesdClient {
             .as_str()
             .into_client_request()
             .map_err(|e| Error::Protocol(format!("invalid WebSocket URL: {e}")))?;
+        // For errors, which callers log: the query holds the ticket, a
+        // credential that opens the tunnel until it expires.
+        let shown = url.split_once('?').map_or(url.as_str(), |(base, _)| base);
         // Same proxy routing as RPC; the deadline covers the whole setup,
         // fetching the gateway credentials included.
         let deadline = options.connect_timeout.max(Duration::from_secs(5));
@@ -285,7 +288,7 @@ impl SpacesdClient {
         let injector = HeaderInjector::new(&options.channel_config())?;
         tokio::time::timeout(deadline, injector.apply(&mut request))
             .await
-            .map_err(|_| Error::Transport(format!("WebSocket {url}: timed out")))?
+            .map_err(|_| Error::Transport(format!("WebSocket {shown}: timed out")))?
             .map_err(|e| Error::Transport(e.to_string()))?;
         ensure_crypto_provider();
         let config = WebSocketConfig::default()
@@ -321,9 +324,9 @@ impl SpacesdClient {
                 })
             }
             Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                Err(Error::Transport(format!("WebSocket {url}: timed out")))
+                Err(Error::Transport(format!("WebSocket {shown}: timed out")))
             }
-            Err(e) => Err(Error::Transport(format!("WebSocket {url}: {e}"))),
+            Err(e) => Err(Error::Transport(format!("WebSocket {shown}: {e}"))),
         }
     }
 }
@@ -441,13 +444,22 @@ async fn accept_loop(
 
 /// Splices one local connection and its WebSocket until either side ends
 /// or the forward stops.
+///
+/// The local connection is closed cleanly only when the guest said it was
+/// done. Otherwise (the WebSocket dropped, the drain ran out, the forward
+/// stopped) it is reset: a clean end would pass off the bytes that made it
+/// as the whole transfer.
 async fn relay(
     inbound: TcpStream,
     ws: crate::RoutedWebSocket,
     stats: &ForwardStats,
     mut stopped: watch::Receiver<bool>,
 ) {
-    let (mut local_rx, mut local_tx) = inbound.into_split();
+    let mut inbound = Inbound {
+        tcp: inbound,
+        finished: false,
+    };
+    let (mut local_rx, mut local_tx) = inbound.tcp.split();
     let (mut ws_tx, mut ws_rx) = ws.split();
     // Set when the local side reaches EOF: from then on the guest gets at
     // most DRAIN_AFTER_CLOSE to finish.
@@ -456,7 +468,9 @@ async fn relay(
         let mut buf = vec![0u8; RELAY_CHUNK_BYTES];
         loop {
             match local_rx.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                // Reset: no Close, which would tell the guest it got it all.
+                Err(_) => return false,
                 Ok(n) => {
                     stats.bytes_to_guest.fetch_add(n as u64, Ordering::Relaxed);
                     if ws_tx
@@ -464,13 +478,14 @@ async fn relay(
                         .await
                         .is_err()
                     {
-                        break;
+                        return false;
                     }
                 }
             }
         }
         let _ = ws_tx.send(Message::Close(None)).await;
         let _ = local_done_tx.send(true);
+        true
     };
     let down = async {
         loop {
@@ -487,14 +502,14 @@ async fn relay(
                         .bytes_from_guest
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
                     if local_tx.write_all(&data).await.is_err() {
-                        break;
+                        return false;
                     }
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Close(_))) => return local_tx.shutdown().await.is_ok(),
+                Some(Err(_)) | None => return false,
                 Some(Ok(_)) => {}
             }
         }
-        let _ = local_tx.shutdown().await;
     };
     // The guest closing ends the connection; the local side closing first
     // leaves the guest a bounded drain.
@@ -502,12 +517,27 @@ async fn relay(
         tokio::pin!(up);
         tokio::pin!(down);
         tokio::select! {
-            _ = &mut down => {}
-            _ = &mut up => down.await,
+            finished = &mut down => finished,
+            sent = &mut up => sent && down.await,
         }
     };
-    tokio::select! {
-        _ = spliced => {}
-        _ = stopped.wait_for(|s| *s) => {}
+    let finished = tokio::select! {
+        finished = spliced => finished,
+        _ = stopped.wait_for(|s| *s) => false,
+    };
+    inbound.finished = finished;
+}
+
+/// The local end of a [`relay`], reset on drop unless the relay finished.
+struct Inbound {
+    tcp: TcpStream,
+    finished: bool,
+}
+
+impl Drop for Inbound {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.tcp.set_zero_linger();
+        }
     }
 }

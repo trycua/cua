@@ -192,12 +192,19 @@ private func json(_ object: Any) -> Data { try! JSONSerialization.data(withJSONO
 
 private func push(
     _ registry: any ImageRegistry, _ vm: URL, chunkSizeMb: Int = 1, dryRun: Bool = false,
-    legacy: Bool = false, singleLayer: Bool = false, image: String = "img", tag: String = "latest"
+    legacy: Bool = false, singleLayer: Bool = false, reassemble: Bool = false,
+    image: String = "img", tag: String = "latest"
 ) async throws {
     try await registry.push(
         vmDirPath: vm.path, imageName: image, tags: [tag], chunkSizeMb: chunkSizeMb,
-        verbose: false, dryRun: dryRun, reassemble: false, singleLayer: singleLayer, legacy: legacy)
+        verbose: false, dryRun: dryRun, reassemble: reassemble, singleLayer: singleLayer,
+        legacy: legacy)
 }
+
+/// Ends a test that hangs. It is generous because it also counts the time a test
+/// waits for a thread: on a small CI runner that is over a minute, as all tests
+/// start at once, although each of these takes under a second.
+private let hangLimit: TimeLimitTrait.Duration = .minutes(5)
 
 /// Bytes that do not compress to nothing and differ between megabytes.
 private func diskBytes(_ size: Int, seed: UInt64) -> Data {
@@ -263,6 +270,62 @@ struct GCSArchiveContentTests {
         #expect(try entries(archive) == Self.imageFiles)
         let content = try run("/usr/bin/gunzip", ["-c", archive.path])
         #expect(!content.contains("SECRET"))
+    }
+
+    /// Accepts uploads in parts of `partSize` and keeps the parts.
+    private final class PartServer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var sent: [Data] = []
+        private var aborts = 0
+        private(set) var host = ""
+        var parts: [Data] { lock.withLock { sent } }
+        var abortCount: Int { lock.withLock { aborts } }
+
+        init(partSize: Int) {
+            host = ScriptedServer.host { [self] request, body in
+                let url = request.url!
+                switch (request.httpMethod, url.path) {
+                case ("PUT", _):
+                    lock.withLock { sent.append(body) }
+                    return .reply(200, ["ETag": "e"])
+                case ("DELETE", _):
+                    lock.withLock { aborts += 1 }
+                    return .reply(200)
+                case (_, "/v1/images/img/upload"):
+                    return .reply(200, [:], json(["upload_id": "id", "part_size": partSize]))
+                case (_, let path) where path.contains("/part/"):
+                    return .reply(200, [:], json(["upload_url": "https://\(url.host!)/bucket/part"]))
+                default: return .reply(200)
+                }
+            }
+        }
+    }
+
+    @Test("a push sends parts of the size the API asks for")
+    func partSize() async throws {
+        let scratch = try Scratch()
+        let server = PartServer(partSize: 100)
+        try await push(scratch.gcs(server.host), usedVM(scratch))
+        let sizes = server.parts.map(\.count)
+        #expect(sizes.count > 1)
+        #expect(sizes.dropLast().allSatisfy { $0 == 100 })
+        #expect((1...100).contains(sizes.last ?? 0))
+
+        let archive = scratch.root.appendingPathComponent("uploaded.tar.gz")
+        try server.parts.reduce(Data(), +).write(to: archive)
+        #expect(try entries(archive) == Self.imageFiles)
+    }
+
+    @Test("a part size Lume cannot send ends the push and its upload",
+          arguments: [0, -1, 1 << 40])
+    func unusablePartSize(size: Int) async throws {
+        let scratch = try Scratch()
+        let server = PartServer(partSize: size)
+        await #expect(throws: GCSRegistryError.self) {
+            try await push(scratch.gcs(server.host), usedVM(scratch))
+        }
+        #expect(server.parts.isEmpty)
+        #expect(server.abortCount == 1)
     }
 
     @Test("a push refuses a link in place of an image file, and a missing one",
@@ -364,7 +427,7 @@ struct GCSArchiveContentTests {
 // MARK: - A push that fails ends
 
 struct ChunkedPushFailureTests {
-    @Test("a failed compression ends the push with its error", .timeLimit(.minutes(1)),
+    @Test("a failed compression ends the push with its error", .timeLimit(hangLimit),
           arguments: [0, 3, 6])
     func compressionFailure(part: Int) async throws {
         let scratch = try Scratch()
@@ -381,7 +444,7 @@ struct ChunkedPushFailureTests {
         #expect(registry.manifestCount == 0)
     }
 
-    @Test("a failed upload ends the push with its error", .timeLimit(.minutes(1)))
+    @Test("a failed upload ends the push with its error", .timeLimit(hangLimit))
     func uploadFailure() async throws {
         let scratch = try Scratch()
         let vm = try scratch.vm(disk: diskBytes(7 * 1024 * 1024, seed: 2))
@@ -393,7 +456,7 @@ struct ChunkedPushFailureTests {
         #expect(registry.manifestCount == 0)
     }
 
-    @Test("a push that works can be pulled", .timeLimit(.minutes(1)), arguments: [false, true])
+    @Test("a push that works can be pulled", .timeLimit(hangLimit), arguments: [false, true])
     func roundTrip(singleLayer: Bool) async throws {
         let scratch = try Scratch()
         let disk = diskBytes(2 * 1024 * 1024 + 5, seed: 3) + Data(count: 5 * 1024 * 1024)
@@ -404,6 +467,111 @@ struct ChunkedPushFailureTests {
             image: "img:latest", name: "copy", locationName: scratch.directory("storage").path)
         let matches = try Data(contentsOf: pulled.diskPath.url) == disk
         #expect(matches)
+    }
+}
+
+// MARK: - What a push leaves in the VM, and what it refuses
+
+struct PushWorkFilesTests {
+    @Test("a push leaves no copy of the disk in the VM, whether it works or not",
+          .timeLimit(hangLimit), arguments: [false, true], [Int.max, 64 * 1024])
+    func leavesNoDiskData(singleLayer: Bool, largestBlob: Int) async throws {
+        let scratch = try Scratch()
+        let vm = try scratch.vm(disk: diskBytes(5 * 1024 * 1024, seed: 7))
+        let registry = FakeRegistry(largestBlob: largestBlob)
+        do {
+            try await push(scratch.registry(registry.host), vm, singleLayer: singleLayer)
+            #expect(largestBlob == .max)
+        } catch PushError.blobUploadFailed {
+            #expect(largestBlob != .max)
+        }
+        #expect(try files(vm) == ["config.json", "disk.img", "nvram.bin"])
+    }
+
+    @Test("an older-format push keeps its chunks only until it is complete",
+          .timeLimit(hangLimit))
+    func legacyChunks() async throws {
+        let scratch = try Scratch()
+        let vm = try scratch.vm(disk: diskBytes(2 * 1024 * 1024, seed: 8))
+        await #expect(throws: PushError.self) {
+            try await push(
+                scratch.registry(FakeRegistry(largestBlob: 64 * 1024).host), vm, legacy: true)
+        }
+        #expect(try files(vm).contains(".lume_push_cache"), "the push cannot resume")
+        try await push(scratch.registry(FakeRegistry().host), vm, legacy: true)
+        #expect(try files(vm) == ["config.json", "disk.img", "nvram.bin"])
+    }
+
+    @Test("a VM whose configuration cannot be read is not pushed", arguments: [false, true])
+    func unreadableConfig(legacy: Bool) async throws {
+        let scratch = try Scratch()
+        let vm = try scratch.vm(disk: diskBytes(100_000, seed: 9))
+        try Data("{".utf8).write(to: vm.appendingPathComponent("config.json"))
+        let registry = FakeRegistry()
+        await #expect(throws: (any Error).self) {
+            try await push(scratch.registry(registry.host), vm, legacy: legacy)
+        }
+        #expect(registry.manifestCount == 0)
+    }
+
+    /// Pulls of the older format take the disk's size from the configuration.
+    @Test("an older-format push refuses a disk its configuration does not describe",
+          arguments: [false, true])
+    func wrongDiskSize(dryRun: Bool) async throws {
+        let scratch = try Scratch()
+        let vm = try scratch.vm(disk: diskBytes(100_000, seed: 10))
+        try VMDirectory(Path(vm.path)).saveConfig(
+            VMConfig(os: "linux", diskSize: 200_000, display: "1024x768"))
+        let registry = FakeRegistry()
+        await #expect(throws: (any Error).self) {
+            try await push(
+                scratch.registry(registry.host), vm, dryRun: dryRun, legacy: true,
+                reassemble: dryRun)
+        }
+        #expect(registry.manifestCount == 0)
+    }
+
+    /// A directory has the name of the file the disk parts are unpacked to.
+    @Test("a dry run with --reassemble fails when the disk cannot be verified",
+          arguments: ["chunked", "single layer", "older format"])
+    func verificationFailure(format: String) async throws {
+        let scratch = try Scratch()
+        let vm = try scratch.vm(disk: diskBytes(2 * 1024 * 1024 + 5, seed: 11))
+        let legacy = format == "older format"
+        func dryRun() async throws {
+            try await push(
+                scratch.registry(FakeRegistry().host), vm, dryRun: true, legacy: legacy,
+                singleLayer: format == "single layer", reassemble: true)
+        }
+        try await dryRun()
+        let cache = legacy ? ".lume_push_cache" : ".lume_oci_push_cache"
+        _ = try scratch.directory("vm/\(cache)/reassembled.img/in-the-way")
+        await #expect(throws: PushError.self) { try await dryRun() }
+    }
+
+    @Test("a disk part that unpacks to anything else fails verification")
+    func damagedPart() throws {
+        let scratch = try Scratch()
+        let part = diskBytes(100_000, seed: 12)
+        var changed = part
+        changed[50_000] ^= 1
+        func verify(_ stored: Data) throws {
+            let file = try scratch.gzip(stored)
+            try DiskChunking.verify(
+                part: 1, size: UInt64(part.count), digest: "sha256:" + part.sha256String(),
+                in: scratch.root
+            ) { try gunzipChunkAndWriteSparse(inputPath: file, outputHandle: $0, startOffset: 0) }
+        }
+        try verify(part)
+        for damaged in [changed, part.dropLast(), part + [0]] {
+            #expect(throws: PushError.self) { try verify(damaged) }
+        }
+        #expect(
+            !FileManager.default.fileExists(atPath: scratch.root.path + "/reassembled.img"))
+    }
+
+    private func files(_ vm: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: vm.path).sorted()
     }
 }
 
@@ -650,7 +818,7 @@ struct BoundedUnpackTests {
         }
     }
 
-    @Test("a hostile image installs nothing", .timeLimit(.minutes(1)), arguments: [false, true])
+    @Test("a hostile image installs nothing", .timeLimit(hangLimit), arguments: [false, true])
     func hostilePull(legacy: Bool) async throws {
         let scratch = try Scratch()
         let registry = FakeRegistry()

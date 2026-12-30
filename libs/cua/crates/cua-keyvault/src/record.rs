@@ -155,9 +155,25 @@ pub struct CookieRecord {
 impl CookieRecord {
     /// The item key: the cookie's name, and for a partitioned (CHIPS) cookie
     /// its partition too, so a partitioned cookie never collides with (and
-    /// is never merged into) the same name set without a partition.
+    /// is never merged into) the same name set without a partition. Within a
+    /// partition the browser keeps a cookie set with no cross-site ancestor
+    /// apart from one set under one, so that is part of the key as well.
     pub fn key(&self) -> String {
-        match self.partition_key.as_deref().filter(|p| !p.is_empty()) {
+        match self.partition() {
+            Some(p) if self.has_cross_site_ancestor == Some(0) => {
+                format!("{} (partitioned: {p}, same-site)", self.name)
+            }
+            _ => self.key_without_ancestor(),
+        }
+    }
+
+    fn partition(&self) -> Option<&str> {
+        self.partition_key.as_deref().filter(|p| !p.is_empty())
+    }
+
+    /// The key without the cross-site ancestor: what earlier builds saved.
+    fn key_without_ancestor(&self) -> String {
+        match self.partition() {
             Some(p) => format!("{} (partitioned: {p})", self.name),
             None => self.name.clone(),
         }
@@ -211,6 +227,17 @@ pub struct LocalStorageRecord {
     /// them losslessly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_raw: Option<String>,
+}
+
+impl LocalStorageRecord {
+    /// The item key: the storage key, and its exact bytes when the text does
+    /// not hold them, so two keys that only read the same stay two items.
+    pub fn item_key(&self) -> String {
+        match &self.key_raw {
+            Some(raw) => format!("{} (raw: {raw})", self.key),
+            None => self.key.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for LocalStorageRecord {
@@ -505,13 +532,30 @@ pub fn local_storage_record(v: &LocalStorageRecord) -> Result<NewRecord> {
     Ok(NewRecord {
         kind: ItemKind::LocalStorage,
         domain: Some(v.origin.clone()),
-        key: v.key.clone(),
+        key: v.item_key(),
         path: None,
         session: false,
         expires_ms: None,
         bytes: v.value.len() as u64,
         record: serde_json::to_string(v)?,
     })
+}
+
+/// The item key of the record in `p` and the one earlier builds saved it
+/// under, when they differ.
+pub(crate) fn rekeyed(p: &ItemPayload) -> Option<(String, String)> {
+    let (now, before) = match p.schema.as_str() {
+        COOKIE_V1 => {
+            let c: CookieRecord = serde_json::from_str(&p.record).ok()?;
+            (c.key(), c.key_without_ancestor())
+        }
+        LOCAL_STORAGE_V1 => {
+            let v: LocalStorageRecord = serde_json::from_str(&p.record).ok()?;
+            (v.item_key(), v.key.clone())
+        }
+        _ => return None,
+    };
+    (now != before).then_some((now, before))
 }
 
 /// A saved-password record, ready to save.
@@ -610,10 +654,20 @@ impl RecordCodec for GenericCodec {
                     let rows: Vec<LoginRow> = serde_json::from_slice(&bytes)
                         .map_err(|_| Error::Corrupt("logins.json is not valid".into()))?;
                     for r in &rows {
+                        // A record holds text. A changed password signs in
+                        // nowhere, so it is left out and named instead.
+                        let Ok(password) = std::str::from_utf8(&r.password) else {
+                            out.unavailable.push(Unavailable {
+                                what: format!("the saved password for {}", r.origin),
+                                reason: "it is not text this version can keep".into(),
+                                needs_opt_in: false,
+                            });
+                            continue;
+                        };
                         out.records.push(password_record(&LoginRecord {
                             origin: r.origin.clone(),
                             username: r.username.clone(),
-                            password: String::from_utf8_lossy(&r.password).into_owned(),
+                            password: password.to_owned(),
                         })?);
                     }
                 }
@@ -1152,6 +1206,30 @@ mod tests {
         let back: serde_json::Value =
             serde_json::from_slice(&b64().decode(&entries[0].data).unwrap()).unwrap();
         assert_eq!(back, rows);
+    }
+
+    /// A password that is not UTF-8 is named as left out, never saved as
+    /// something else; the others are kept.
+    #[test]
+    fn a_password_that_is_not_text_is_reported_not_changed() {
+        let row = |origin: &str, password: &[u8]| {
+            serde_json::json!({"origin": origin, "username": "octo",
+                "password": b64().encode(password), "signon_realm": format!("{origin}/")})
+        };
+        let rows = serde_json::json!([
+            row("https://old.test", b"caf\xe9"),
+            row("https://github.com", b"gh-pw")
+        ]);
+        let out = GenericCodec
+            .export(
+                vec![entry(LOGINS_ENTRY, rows.to_string().as_bytes())],
+                &ExportOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].domain.as_deref(), Some("https://github.com"));
+        assert_eq!(out.unavailable.len(), 1);
+        assert!(out.unavailable[0].what.contains("https://old.test"));
     }
 
     #[test]

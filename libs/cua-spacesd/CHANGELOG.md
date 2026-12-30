@@ -1,5 +1,77 @@
 # Changelog
 
+## [0.28.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.1...cua-spacesd-v0.28.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** release ended terminals and fix file, log and token edge cases ([#11384](https://github.com/trycua/cua/issues/11384)) ([00f0900](https://github.com/trycua/cua/commit/00f0900b1f31d4b13b740e489f3cda348630d8d7))
+
+## [0.28.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.0...cua-spacesd-v0.28.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** end relay access with its tenant, and repair service, transfer and app import state ([#11350](https://github.com/trycua/cua/issues/11350)) ([65dd6a8](https://github.com/trycua/cua/commit/65dd6a8d2cc2bd6853362ac2e071e81294e2307f))
+
+## [0.28.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.15...cua-spacesd-v0.28.0) (2026-12-30)
+
+
+### Features
+
+* **cua-relay:** let a connected chat make its one call to Cua Live, off by default (CUA-5418) ([#11340](https://github.com/trycua/cua/issues/11340)) ([58a1c4e](https://github.com/trycua/cua/commit/58a1c4ead94e2b5840f44142a684974e14de7ef4))
+
+## [0.27.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.14...cua-spacesd-v0.27.15) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** close sharing, keychain, power-off and tunnel gaps ([#11316](https://github.com/trycua/cua/issues/11316)) ([77ed532](https://github.com/trycua/cua/commit/77ed5326589946199a04ea00a957b3a870adc35e))
+
+## [0.27.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.13...cua-spacesd-v0.27.14) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep files, sessions and tokens safe in the daemon and installer ([#11308](https://github.com/trycua/cua/issues/11308)) ([e4b17a8](https://github.com/trycua/cua/commit/e4b17a82b20b3af78311332d5c1750f0f057243e))
+
+## [0.27.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.12...cua-spacesd-v0.27.13) (2026-12-29)
+
+
+### Performance Improvements
+
+* **cua-driver:** share native window frames with live views ([#11266](https://github.com/trycua/cua/issues/11266)) ([13bd121](https://github.com/trycua/cua/commit/13bd121a9379515bb2ca2e008b790fd4de179988))
+
+## [0.27.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.11...cua-spacesd-v0.27.12) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua:** keep Keyvault history readable, shred leftovers and carry browser data exactly ([#11212](https://github.com/trycua/cua/issues/11212)) ([f5bca91](https://github.com/trycua/cua/commit/f5bca911f02a7846f2afe103dddb57ea948f5949))
+
+## [0.27.11](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.10...cua-spacesd-v0.27.11) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** stop desktop streams from leaking, freezing or spinning ([#11186](https://github.com/trycua/cua/issues/11186)) ([e0ba582](https://github.com/trycua/cua/commit/e0ba582942e1cce5fced628b0995ee0286125fa9))
+* **volume, cli, spacesd:** keep files, output and the access log whole when something fails ([#11183](https://github.com/trycua/cua/issues/11183)) ([24bdae3](https://github.com/trycua/cua/commit/24bdae381197a146e6e3c655aecd24c2c8e5d82a))
+
+## [0.27.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.9...cua-spacesd-v0.27.10) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** end whole process groups and keep file work off the worker ([#11166](https://github.com/trycua/cua/issues/11166)) ([539913b](https://github.com/trycua/cua/commit/539913b1dcdb8558fbb2501a3843fea94bef7b20))
+
+## [0.27.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.8...cua-spacesd-v0.27.9) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep pool data, process ends and uploads safe under faults ([#11100](https://github.com/trycua/cua/issues/11100)) ([24bcc91](https://github.com/trycua/cua/commit/24bcc91a84cc2ee123a5997499f22f1cc6c96821))
+* **spacesd:** harden session teleport recovery, microphone and rate control ([#11109](https://github.com/trycua/cua/issues/11109)) ([b8484ec](https://github.com/trycua/cua/commit/b8484ecc6cf70c07a5ff49ccebf1c35bf4fa465d))
+
 ## [0.27.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.7...cua-spacesd-v0.27.8) (2026-12-29)
 
 

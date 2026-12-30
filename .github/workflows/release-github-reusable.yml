@@ -100,15 +100,17 @@ jobs:
         if: steps.draft.outputs.adopted != 'true' && inputs.module_path != '' && inputs.generate_notes
         id: release-notes
         env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          INPUT_MODULE_PATH: ${{ inputs.module_path }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Extract tag prefix to find previous release (e.g., "pypi-agent-v" from "pypi-agent-v0.5.0")
-          TAG_PREFIX=$(echo "${{ inputs.tag_name }}" | sed 's/[0-9]*\.[0-9]*\.[0-9]*$//')
+          TAG_PREFIX=$(echo "$INPUT_TAG_NAME" | sed 's/[0-9]*\.[0-9]*\.[0-9]*$//')
 
           # Find previous tag with same prefix
-          PREV_TAG=$(git tag -l "${TAG_PREFIX}*" --sort=-v:refname | grep -v "^${{ inputs.tag_name }}$" | head -n 1 || echo "")
+          PREV_TAG=$(git tag -l "${TAG_PREFIX}*" --sort=-v:refname | grep -v "^${INPUT_TAG_NAME}$" | head -n 1 || echo "")
 
-          echo "Current tag: ${{ inputs.tag_name }}"
+          echo "Current tag: ${INPUT_TAG_NAME}"
           echo "Tag prefix: $TAG_PREFIX"
           echo "Previous tag: $PREV_TAG"
 
@@ -116,10 +118,10 @@ jobs:
           NOTES=""
 
           if [ -n "$PREV_TAG" ]; then
-            echo "Generating notes for commits between $PREV_TAG and HEAD in ${{ inputs.module_path }}"
+            echo "Generating notes for commits between $PREV_TAG and HEAD in ${INPUT_MODULE_PATH}"
             COMMIT_RANGE="${PREV_TAG}..HEAD"
           else
-            echo "No previous tag found, generating notes for all commits in ${{ inputs.module_path }}"
+            echo "No previous tag found, generating notes for all commits in ${INPUT_MODULE_PATH}"
             COMMIT_RANGE="HEAD"
           fi
 
@@ -150,7 +152,7 @@ jobs:
 
             SHORT_SHA=$(echo ${sha} | cut -c1-7)
             NOTES="${NOTES}* ${LINKED_SUBJECT} (${SHORT_SHA}) by @${USERNAME}"$'\n'
-          done < <(git log ${COMMIT_RANGE} --pretty=format:"%H|%s" -- "${{ inputs.module_path }}" | head -50)
+          done < <(git log ${COMMIT_RANGE} --pretty=format:"%H|%s" -- "$INPUT_MODULE_PATH" | head -50)
 
           if [ -z "$NOTES" ]; then
             NOTES="Maintenance release — dependency updates only."

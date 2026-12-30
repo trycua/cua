@@ -86,7 +86,7 @@ install_previous() {
 run_installer() {
   env -u SUDO_USER -u LUME_HOME -u INSTALL_DIR HOME="$ROOT/home" TMPDIR="$ROOT/tmp" SHELL=/bin/zsh \
     PATH="$ROOT/stubs:/usr/bin:/bin:/usr/sbin:/sbin" LUME_VERSION="$VERSION" \
-    /bin/bash "$INSTALLER" --no-background-service > "$ROOT/output" 2>&1
+    /bin/bash "$INSTALLER" --no-background-service "$@" > "$ROOT/output" 2>&1
 }
 
 expect_refused() {
@@ -114,6 +114,15 @@ while read -r call; do
     *) fail "a download may leave HTTPS: $call" ;;
   esac
 done < "$ROOT/curl.log"
+
+for form in "--install-dir=" "--install-dir "; do
+  start_case "install_dir_${#form}_${form//[^=]/}"
+  # The second form is two arguments.
+  # shellcheck disable=SC2086
+  run_installer ${form}$ROOT/custom || fail "'$form' was refused"
+  [ "$("$ROOT/custom/lume")" = "new" ] || fail "'$form' was not used"
+  [ ! -e "$WRAPPER" ] || fail "'$form' also installed to the default directory"
+done
 
 start_case replaces_previous
 install_previous

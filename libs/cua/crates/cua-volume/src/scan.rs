@@ -27,16 +27,26 @@ fn patterns() -> &'static [(&'static str, Regex)] {
     P.get_or_init(|| {
         [
             ("private key", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"),
-            ("AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-            ("GitHub token", r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b"),
-            ("Anthropic API key", r"\bsk-ant-[A-Za-z0-9_\-]{20,}"),
-            ("OpenAI API key", r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,}"),
-            ("Slack token", r"\bxox[abposr]-[A-Za-z0-9\-]{10,}"),
-            ("Stripe secret key", r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
-            ("Google API key", r"\bAIza[0-9A-Za-z_\-]{35}\b"),
+            ("AWS access key", r"(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+            ("GitHub token", r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b"),
+            ("Anthropic API key", r"sk-ant-[A-Za-z0-9_\-]{20,}"),
+            ("OpenAI API key", r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,}"),
+            ("Slack token", r"xox[abposr]-[A-Za-z0-9\-]{10,}"),
+            ("Stripe secret key", r"(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
+            ("Google API key", r"AIza[0-9A-Za-z_\-]{35}\b"),
         ]
         .into_iter()
-        .map(|(k, re)| (k, Regex::new(re).expect("valid pattern")))
+        .map(|(k, re)| {
+            // A token starts a word, or follows a JSON escape: the `n` of
+            // `\n` is a letter, but not one of the word after it.
+            let start = if k == "private key" {
+                ""
+            } else {
+                r"(?:\b|\\[bfnrt]|\\u[0-9A-Fa-f]{4})"
+            };
+            let re = format!("{start}(?P<secret>{re})");
+            (k, Regex::new(&re).expect("valid pattern"))
+        })
         .collect()
     })
 }
@@ -61,20 +71,36 @@ pub fn scan(bytes: &[u8]) -> Vec<Finding> {
     out
 }
 
+/// Where the JSON string `rest` continues ends: its first quote that is not
+/// escaped, or the end of `rest`.
+fn string_end(rest: &[u8]) -> usize {
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            b'"' => return i,
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    rest.len()
+}
+
 /// Overwrites every secret in `line` with `*`, keeping its length (so byte
-/// offsets into a journal stay valid and a JSON line stays JSON: the
-/// patterns match no quote or backslash). A private key is blanked from its
-/// header to its `END` marker, or to the end of the JSON string it is in.
-/// Returns the kinds found, in order.
+/// offsets into a journal stay valid) and a JSON line JSON: the patterns
+/// match no quote or backslash, and a private key is blanked, whole escapes
+/// included, from its header to its `END` marker or to the end of the JSON
+/// string it is in. Returns the kinds found, in order.
 pub fn redact_line(line: &mut [u8]) -> Vec<&'static str> {
     let mut kinds = vec![];
     for (kind, re) in patterns() {
         let spans: Vec<(usize, usize)> = re
-            .find_iter(line)
-            .map(|m| {
+            .captures_iter(line)
+            .map(|c| {
+                let m = c.name("secret").expect("in every pattern");
                 let mut end = m.end();
                 if *kind == "private key" {
                     let rest = &line[end..];
+                    let rest = &rest[..string_end(rest)];
                     let stop = rest
                         .windows(9)
                         .position(|w| w == b"-----END ")
@@ -84,7 +110,6 @@ pub fn redact_line(line: &mut [u8]) -> Vec<&'static str> {
                                 .position(|w| w == b"-----")
                                 .map(|j| i + 9 + j + 5)
                         })
-                        .or_else(|| rest.iter().position(|b| *b == b'"'))
                         .unwrap_or(rest.len());
                     end += stop;
                 }
@@ -96,12 +121,7 @@ pub fn redact_line(line: &mut [u8]) -> Vec<&'static str> {
         }
         kinds.push(*kind);
         for (s, e) in spans {
-            for b in &mut line[s..e] {
-                // Keep JSON escapes intact inside a blanked private key.
-                if *b != b'"' && *b != b'\\' {
-                    *b = b'*';
-                }
-            }
+            line[s..e].fill(b'*');
         }
     }
     kinds
@@ -192,6 +212,60 @@ mod tests {
         let mut clean = b"{\"a\":\"nothing here\"}".to_vec();
         assert!(redact_line(&mut clean).is_empty());
         assert_eq!(clean, b"{\"a\":\"nothing here\"}");
+    }
+
+    /// In JSON text the `n` of a newline's `\n` is a letter right before the
+    /// token that starts the next line.
+    #[test]
+    fn a_token_after_a_json_escape_is_found_and_redacted() {
+        let tokens = [
+            format!("sk-{}-{}", "ant", "api03-ABCDEFGHIJKLMNOPQRSTUVWXYZabcd"),
+            format!("gh{}_{}", "p", "A".repeat(36)),
+            format!("AK{}{}", "IA", "ABCDEFGHIJKLMNOP"),
+        ];
+        for token in &tokens {
+            for before in ["\n", "\t", "\u{1}", "key: "] {
+                let text = format!("env:{before}{token}\nend");
+                let inner = serde_json::json!({ "text": text }).to_string();
+                // A tool's JSON answer inside a journal line is escaped twice.
+                let outer = serde_json::json!({ "out": inner }).to_string();
+                for line in [inner, outer] {
+                    assert_eq!(scan(line.as_bytes()).len(), 1, "{line}");
+                    let mut out = line.clone().into_bytes();
+                    assert_eq!(redact_line(&mut out).len(), 1, "{line}");
+                    let want = line.replace(token.as_str(), &"*".repeat(token.len()));
+                    assert_eq!(String::from_utf8(out).unwrap(), want);
+                }
+            }
+        }
+    }
+
+    /// A private key as a program writes it into JSON: its line breaks are
+    /// escapes, and it may be cut before its end marker.
+    #[test]
+    fn a_redacted_private_key_leaves_valid_json() {
+        let begin = format!("-----BEGIN {} KEY-----", "OPENSSH PRIVATE");
+        let end = format!("-----END {} KEY-----", "OPENSSH PRIVATE");
+        let whole = format!("{begin}\nAAAA\u{1}BBBB\n{end}");
+        let cut = format!("{begin}\nAAAABBBB \"quoted\" CCCC");
+        for (key, after) in [(whole.as_str(), " done"), (cut.as_str(), "")] {
+            let line = serde_json::json!({
+                "a": format!("key {key}{after}"),
+                "b": "kept",
+                "c": format!("prose about {end}"),
+            })
+            .to_string();
+            let mut out = line.clone().into_bytes();
+            assert_eq!(redact_line(&mut out), ["private key"]);
+            assert_eq!(out.len(), line.len());
+            let v: serde_json::Value = serde_json::from_slice(&out)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
+            let a = v["a"].as_str().unwrap();
+            assert!(a.starts_with("key ***") && a.ends_with(after), "{a}");
+            assert!(!a.contains("AAAA") && !a.contains("BBBB") && !a.contains("CCCC"));
+            assert_eq!(v["b"], "kept");
+            assert_eq!(v["c"], format!("prose about {end}"));
+        }
     }
 
     #[test]

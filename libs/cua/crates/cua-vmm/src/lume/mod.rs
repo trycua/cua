@@ -899,6 +899,16 @@ impl NewDirGuard {
     }
 }
 
+/// A file still being written, removed when dropped (a rename moved the
+/// finished one away).
+struct UnfinishedFile(PathBuf);
+
+impl Drop for UnfinishedFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl LumeRuntime {
     pub fn new(cfg: LumeConfig) -> Self {
         let client = LumeClient::for_channel(serving_url(&cfg.url), cfg.channel);
@@ -2011,38 +2021,49 @@ impl LumeRuntime {
         let dir = self.cfg.root.join(&spec.name);
         std::fs::create_dir_all(&dir)?;
         let raw = dir.join("disk.img");
-        if !raw.exists() {
-            // The raw copy is sparse; the guest's first writes land on top.
-            crate::disk::ensure_space(
-                &dir,
-                std::fs::metadata(src)
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-                    .saturating_add(crate::disk::VM_CREATE_ESTIMATE),
-                &format!("create VM {}", spec.name),
-            )?;
-            let qemu_img = host::which("qemu-img").ok_or_else(|| {
-                VmmError::missing(
-                    "qemu-img",
-                    "needed to convert Linux disks for Lume (`brew install qemu`)",
-                )
-            })?;
-            let src = crate::disk_image::AdmittedDisk::admit(src)?;
-            let (s, d) = (src.path().display().to_string(), raw.display().to_string());
-            let fmt = src.format().as_str();
+        // Lume has no VM of this name, so a disk that is there is what an
+        // interrupted create or another VM left: never this one's. The new
+        // one takes its place once it is whole.
+        // The raw copy is sparse; the guest's first writes land on top.
+        crate::disk::ensure_space(
+            &dir,
+            std::fs::metadata(src)
+                .map(|m| m.len())
+                .unwrap_or(0)
+                .saturating_add(crate::disk::VM_CREATE_ESTIMATE),
+            &format!("create VM {}", spec.name),
+        )?;
+        let qemu_img = host::which("qemu-img").ok_or_else(|| {
+            VmmError::missing(
+                "qemu-img",
+                "needed to convert Linux disks for Lume (`brew install qemu`)",
+            )
+        })?;
+        let src = crate::disk_image::AdmittedDisk::admit(src)?;
+        let new = UnfinishedFile(dir.join(format!(".disk.img.{}", host::unique_suffix())));
+        let (s, d) = (
+            src.path().display().to_string(),
+            new.0.display().to_string(),
+        );
+        let fmt = src.format().as_str();
+        host::run(
+            &qemu_img,
+            &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+        )
+        .await?;
+        if let Some(gb) = spec.disk_size_gb {
             host::run(
                 &qemu_img,
-                &["convert", "-q", "-f", fmt, "-O", "raw", &s, &d],
+                &["resize", "-q", "-f", "raw", &d, &format!("{gb}G")],
             )
             .await?;
-            if let Some(gb) = spec.disk_size_gb {
-                host::run(
-                    &qemu_img,
-                    &["resize", "-q", "-f", "raw", &d, &format!("{gb}G")],
-                )
-                .await?;
-            }
         }
+        // Another create of this name may have finished meanwhile, and its
+        // VM may be running on the disk that is there.
+        if self.client.get(&spec.name).await?.is_some() {
+            return Err(VmmError::AlreadyExists(spec.name.clone()));
+        }
+        std::fs::rename(&new.0, &raw)?;
         // SSH key / raw user-data plus the guest env (the spacesd token).
         let seed = crate::cloudinit::seed_for_spec(&spec.name, spec)?;
         let seed_path = match seed {
@@ -2078,6 +2099,10 @@ impl LumeRuntime {
             "--log-file".into(),
             log.display().to_string(),
         ];
+        if !builtin::vnc_enabled() {
+            args.push("--vnc".into());
+            args.push("disabled".into());
+        }
         if let Some(s) = seed {
             args.push("--mount".into());
             args.push(s.display().to_string());
@@ -2337,6 +2362,28 @@ impl LumeRuntime {
                 }
             }
         }
+        // One at a time across processes too (the app's daemon and the CLI).
+        // Whoever waited finds the base the other one built.
+        let work = host::cua_home().join("vmm").join("lume").join("derive");
+        let building_here = derive::lock(&work).await?;
+        // (An error here is the pull that just failed; the clone at the end
+        // refuses a name that is taken.)
+        if matches!(self.client.get(base_name).await, Ok(Some(vm)) if vm.status == "stopped") {
+            OwnedVms::default().touch(base_name);
+            return Ok(info());
+        }
+        // Built under a temporary name and cloned into place only once it is
+        // complete, so no Space is ever a clone of a half-built base. One that
+        // a cut off build left goes first (it may hold the disk needed below).
+        let building = format!("{base_name}-new");
+        if self.client.get(&building).await?.is_some() {
+            self.verify_owned_vm(&building).map_err(|e| match e {
+                VmmError::NotFound(name) => VmmError::AlreadyExists(name),
+                e => e,
+            })?;
+            let _ = self.client.stop_for_delete(&building).await;
+            delete_and_forget(&self.client, &building).await?;
+        }
         // The full image the build starts from: a base the SDK already holds
         // for this macOS version (no second download), else the image itself.
         let version = parent
@@ -2396,25 +2443,31 @@ impl LumeRuntime {
                 .detail("Building the macOS Space with developer tools (first time only)"),
         );
         // Recorded before the build, as for a pull: a build cut off still
-        // leaves a VM the cache GC may remove; a failed one's record goes.
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
-        let work = host::cua_home().join("vmm").join("lume").join("derive");
-        let built = derive::Derive {
-            lume: &lume,
-            storage: &self.vm_dir(),
-            base_vm: &parent_base,
-            name: base_name,
-            work: &work,
-        }
-        .run()
-        .await;
-        if let Err(e) = built {
-            if !matches!(self.client.get(base_name).await, Ok(Some(_))) {
-                owned.forget(base_name);
+        // leaves a VM the cache GC may remove.
+        owned.mark(&building, OwnedKind::Base, Some(reference));
+        let made = async {
+            derive::Derive {
+                lume: &lume,
+                storage: &self.vm_dir(),
+                base_vm: &parent_base,
+                name: &building,
+                work: &work,
+                lock: &building_here,
             }
-            return Err(e);
+            .run()
+            .await?;
+            self.clone_recorded(&building, base_name, false, OwnedKind::Base, reference)
+                .await
         }
-        owned.mark(base_name, OwnedKind::Base, Some(reference));
+        .await;
+        if matches!(self.client.get(&building).await, Ok(Some(_))) {
+            let _ = self.client.stop_for_delete(&building).await;
+        }
+        // Still recorded when it fails: the next build deletes it.
+        if let Err(e) = delete_and_forget(&self.client, &building).await {
+            tracing::warn!(vm = %building, error = %e, "could not delete the VM the base was built in");
+        }
+        made?;
         owned.touch(&parent_base);
         Ok(info())
     }

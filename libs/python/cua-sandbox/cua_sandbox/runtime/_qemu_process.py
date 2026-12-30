@@ -109,13 +109,14 @@ class QemuProcesses:
         for pidfile in self._pidfiles(name):
             self.stop_launch(name, pidfile)
 
-    def stop_launch(self, name: str, pidfile: str) -> None:
-        """Stop the QEMU that wrote ``pidfile``.
+    def stop_launch(self, name: str, pidfile: str, *, finished: bool = True) -> None:
+        """Stop the QEMU that wrote ``pidfile``. ``finished`` is false when its
+        launch was cut short, so that it may have yet to write it.
 
         Raises :class:`QemuProcessUnverified` rather than signal a process that
         is not certain to be it, and when it does not exit.
         """
-        self._guard(lambda: self._stop_launch(validate_sandbox_name(name), pidfile))
+        self._guard(lambda: self._stop_launch(validate_sandbox_name(name), pidfile, finished))
 
     @staticmethod
     def _guard(action: Callable):
@@ -149,7 +150,9 @@ class QemuProcesses:
             return None
         return pid
 
-    def _stop_launch(self, name: str, pidfile: str) -> None:
+    def _stop_launch(self, name: str, pidfile: str, finished: bool) -> None:
+        if not finished and self._read(pidfile) is None:
+            raise QemuProcessUnverified(f"the launch was cut short and there is no {pidfile} yet")
         for force, wait_seconds in ((False, 10), (True, 5)):
             pid = self._verified_pid(name, pidfile)
             if pid is None:

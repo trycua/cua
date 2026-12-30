@@ -7,6 +7,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppModel } from "../src/model/app-model";
 import { DevicesModel } from "../src/model/devices";
+import { HostModel } from "../src/model/host";
+import { SignInRuns } from "../src/model/sign-in";
+import { FixtureHost } from "./host-fixtures";
 import type { Native } from "../src/native/load";
 import type { DevicesLike, DevicesSnapshot } from "../src/native/generated/index";
 
@@ -66,8 +69,13 @@ function appModel(devices: DevicesModel, signOut: () => Promise<void> = async ()
     teams: { reset: vi.fn() },
     identity: "ada",
     account: { signOut, identity: () => "ada" },
+    signIns: new SignInRuns(() => null, {} as never),
+    signIn: { tag: "Idle" },
     listeners: new Set(),
     observeChecklist: () => {},
+    registrySpaces: [],
+    rowsReads: 0,
+    refresh: async () => {},
   });
   devices.signedIn = true;
   return { model, host };
@@ -123,6 +131,58 @@ describe("the devices of an account that is no longer signed in", () => {
   });
 });
 
+describe("the Spaces of an account that is no longer signed in", () => {
+  const list = (...ids: string[]) => ({
+    rows: ids.map((id) => ({ id, provider: id.split(":")[0] })),
+    incomplete: false,
+    reaching: 0,
+    stale: false,
+    notice: "",
+  });
+
+  it("go at the sign-out, and a read from before it does not bring them back", async () => {
+    const { model } = sharingApp();
+    const reads: ReturnType<typeof deferred<ReturnType<typeof list>>>[] = [];
+    Object.assign(model, {
+      native: Object.assign(Object.create(core as object), { appRowsToSpaces: (rows: unknown) => rows, appCreatesSettle: (c: unknown) => c }),
+      backend: {
+        loggedIn: async () => false,
+        listRead: () => {
+          const d = deferred<ReturnType<typeof list>>();
+          reads.push(d);
+          return d.promise;
+        },
+      },
+      selectedSpaceId: "local:dev",
+      checklistReadAgents: true,
+      hosts: [{ id: "studio" }],
+    });
+    model.thumbnails.warm = async () => {};
+    model.thumbnails.retain = () => {};
+    Object.defineProperty(model, "streamableSpaceIds", { value: [] });
+    Object.defineProperty(model, "spaces", { value: [] });
+    const ids = () => model.registrySpaces.map((s) => s.id);
+
+    const first = model.refresh();
+    reads[0]!.resolve(list("local:dev", "relay:studio"));
+    await first;
+    expect(ids()).toEqual(["local:dev", "relay:studio"]);
+    const poll = model.refresh();
+    await model.signOut();
+    // Before any read answers; what runs here stays.
+    expect(ids()).toEqual(["local:dev"]);
+    expect(model.hosts).toEqual([]);
+    // Read again for nobody signed in, not joined to the poll's read.
+    expect(reads).toHaveLength(3);
+    reads[1]!.resolve(list("local:dev", "relay:studio"));
+    await poll;
+    expect(ids()).toEqual(["local:dev"]);
+    reads[2]!.resolve(list("local:dev"));
+    await flush();
+    expect(ids()).toEqual(["local:dev"]);
+  });
+});
+
 describe("a sign-out that fails", () => {
   it("says so and stays signed in: the session is still stored", async () => {
     const devices = new DevicesModel(native, () => null);
@@ -133,6 +193,118 @@ describe("a sign-out that fails", () => {
     expect(model.identity).toBe("ada");
     expect(host.identity).toBe("ada");
     expect(devices.signedIn).toBe(true);
+  });
+});
+
+const phase = (tag: string) =>
+  class {
+    tag = tag;
+  };
+
+/** The app core's answers the account needs; every other call answers nothing. */
+const core = new Proxy(
+  {
+    ...native,
+    AppSignInPhase: { Idle: phase("Idle"), Starting: phase("Starting"), Waiting: phase("Waiting") },
+    AppHostAccountStep: { None: 0, Pause: 1, Resume: 2 },
+    AppHostActionId: { ResumeSharing: 0 },
+    appSettingsLoad: () => ({ dismissedAccess: [], experiments: [] }),
+    appThumbnailPolicy: () => ({ openIntervalMs: 1n, backgroundIntervalMs: 1n, maxDimension: 1 }),
+    appHostState: (status: object) => ({ ...status }),
+    appHostAccountKey: (who: { display?: string }) => who.display ?? "",
+    appHostAccountStep: (state: { mode?: string; pausedSignedOut?: boolean }, who?: object) =>
+      state.mode !== "relay" ? 0 : who ? (state.pausedSignedOut ? 2 : 0) : state.pausedSignedOut ? 0 : 1,
+  } as Record<string, unknown>,
+  {
+    get: (known, key: string) => (key in known ? known[key] : Object.assign(function () {}, { Category: class {}, All: 0, Macos: 0 })),
+  },
+) as unknown as Native;
+
+/** The app signed in as Ada, sharing this machine over the relay. Each browser sign-in ends when the test says. */
+function sharingApp() {
+  const browser: ReturnType<typeof deferred<string>>[] = [];
+  const account = {
+    stored: "ada" as string | null,
+    identity: () => account.stored,
+    profile: () => null,
+    beginSignIn: async () => {
+      const done = deferred<string>();
+      browser.push(done);
+      // The SDK stores the session before the wait returns.
+      return { userCode: null, url: "http://127.0.0.1:5000", wait: async () => (account.stored = await done.promise) };
+    },
+    signOut: async () => void (account.stored = null),
+    accessToken: async () => account.stored,
+  };
+  const machine = new FixtureHost();
+  machine.owner = "ada";
+  Object.assign(machine.current, { configured: true, mode: "relay", sharing: true });
+  const host = new HostModel(core, machine.like);
+  host.accountToken = async () => account.stored;
+  const devices = new DevicesModel(core, () => null);
+  const model = new AppModel({
+    native: core,
+    account,
+    host,
+    devices,
+    backend: { loggedIn: async () => false, listRead: () => new Promise(() => {}) },
+    startup: {},
+    cloud: {},
+    telemetry: null,
+    settingsPath: "",
+    servicesIn: () => true,
+    cpus: 4,
+  } as unknown as ConstructorParameters<typeof AppModel>[0]);
+  model.observeChecklist = () => {};
+  model.recompose = () => {};
+  return { model, account, machine, host, browser };
+}
+
+describe("signing out while something else is on its way", () => {
+  it("stays signed out when a sign-in left open in the browser finishes afterwards", async () => {
+    const { model, account, machine, browser } = sharingApp();
+    // Another account's sign-in is open in the browser.
+    const late = model.beginSignIn();
+    await flush();
+    await model.signOut();
+    expect(model.signInPhase()).toBe("Idle");
+    browser[0]!.resolve("bob");
+    await late;
+    await flush();
+    expect(model.identity).toBeNull();
+    // Not in the credential store either: the next launch would sign in with it.
+    expect(account.stored).toBeNull();
+    expect(machine.current.sharing).toBe(false);
+  });
+
+  it("signs in again with a sign-in started after it", async () => {
+    const { model, account, browser } = sharingApp();
+    await model.signOut();
+    const again = model.beginSignIn();
+    await flush();
+    browser[0]!.resolve("ada");
+    await again;
+    expect([model.identity, account.stored]).toEqual(["ada", "ada"]);
+  });
+
+  it("stops sharing over the relay when a check of the account was already running", async () => {
+    const { model, account, machine, host } = sharingApp();
+    // The app's regular check read the token of the account still signed in, and waits for the network.
+    const reading = deferred<void>();
+    let reads = 0;
+    host.accountToken = async () => {
+      const token = account.stored;
+      if (++reads === 1) await reading.promise;
+      return token;
+    };
+    const check = host.reconcileAccount(120_000);
+    await flush();
+    const out = model.signOut();
+    await flush();
+    reading.resolve();
+    await Promise.all([check, out]);
+    expect(machine.calls).toContain("pause");
+    expect(machine.current.sharing).toBe(false);
   });
 });
 

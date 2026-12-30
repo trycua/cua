@@ -114,7 +114,9 @@ export function moveOf(native: Native, word: unknown): TeleportMove {
 export function groupsOf(native: Native, words: unknown): TeleportSensitiveGroup[] {
   if (!Array.isArray(words)) return [];
   const G = native.TeleportSensitiveGroup;
-  return words.flatMap((w): TeleportSensitiveGroup[] => (w === "sign_ins" ? [G.SignIns] : w === "passwords" ? [G.Passwords] : w === "history" ? [G.History] : []));
+  return words.flatMap((w): TeleportSensitiveGroup[] =>
+    w === "sign_ins" ? [G.SignIns] : w === "passwords" ? [G.Passwords] : w === "history" ? [G.History] : [],
+  );
 }
 
 const strings = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every((s) => typeof s === "string") ? (v as string[]) : undefined);
@@ -175,6 +177,8 @@ export interface KeptPlan {
 export class TeleportCache {
   private entries = new Map<string, TeleportCatalogEntry>();
   private readonly plans = new Map<string, KeptPlan>();
+  /** The latest plan asked for per Space, while the SDK makes it. */
+  private readonly asked = new Map<string, symbol>();
 
   /** The latest read replaces the last. */
   setCatalog(catalog: TeleportCatalogEntry[]): void {
@@ -199,17 +203,23 @@ export class TeleportCache {
     return this.entries.size;
   }
 
-  keepPlan(spaceId: string, kept: KeptPlan): void {
-    this.plans.set(spaceId, kept);
+  /** A plan is asked for: it replaces the Space's last one. Returns how to keep it once made; one a later ask overtook is dropped. */
+  startPlan(spaceId: string): (kept: KeptPlan) => void {
+    const mine = Symbol(spaceId);
+    this.asked.set(spaceId, mine);
+    return (kept) => {
+      if (this.asked.get(spaceId) !== mine) return;
+      this.asked.delete(spaceId);
+      this.plans.set(spaceId, kept);
+    };
   }
 
-  plan(spaceId: string): KeptPlan | undefined {
-    return this.plans.get(spaceId);
-  }
-
-  /** Finished, failed or cancelled: the plan is spent (a newer plan for the Space stays). */
-  dropPlan(spaceId: string, json: string): void {
-    if (this.plans.get(spaceId)?.json === json) this.plans.delete(spaceId);
+  /** The Space's plan, when it is still the one the page reviewed (`json`). Taking it spends it: a plan runs once. */
+  takePlan(spaceId: string, json: string): KeptPlan | undefined {
+    const kept = this.plans.get(spaceId);
+    if (kept?.json !== json) return undefined;
+    this.plans.delete(spaceId);
+    return kept;
   }
 
   get planCount(): number {

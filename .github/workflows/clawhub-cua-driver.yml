@@ -6,6 +6,7 @@ on:
       - ".github/workflows/clawhub-cua-driver.yml"
       - "libs/cua-driver/rust/Cargo.toml"
       - "libs/cua-driver/rust/Skills/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver/src/skills.rs"
   workflow_dispatch:
     inputs:
       version:
@@ -69,6 +70,7 @@ jobs:
           print(match.group(1))
           PY
           )"
+          set -o pipefail
           npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${SKILL_PATH}" \
             --slug "${CLAWHUB_SKILL_SLUG}" \
             --name "Cua Driver" \
@@ -157,6 +159,7 @@ jobs:
           OWNER: ${{ inputs.owner }}
           VERSION: ${{ inputs.version }}
         run: |
+          set -o pipefail
           npx --yes "clawhub@${CLAWHUB_CLI_VERSION}" skill publish "${SKILL_PATH}" \
             --slug "${CLAWHUB_SKILL_SLUG}" \
             --name "Cua Driver" \

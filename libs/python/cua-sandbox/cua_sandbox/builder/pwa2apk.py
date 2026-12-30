@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from cua_sandbox._atomic import publish, staging_dir
+from cua_sandbox._download import loggable_url
 from cua_sandbox._paths import cua_home
 
 logger = logging.getLogger(__name__)
@@ -201,7 +202,7 @@ async def build_pwa2apk(
             cache / cache_key / "debug.keystore", keystore_alias, keystore_password, env
         )
 
-    logger.info(f"Building APK with pwa2apk: {manifest_url}")
+    logger.info(f"Building APK with pwa2apk: {loggable_url(manifest_url)}")
     with staging_dir(cache, "build-") as staging:
         built_apk = staging / "app.apk"
         options = {

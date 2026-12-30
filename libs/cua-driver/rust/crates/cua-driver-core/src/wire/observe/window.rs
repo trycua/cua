@@ -105,7 +105,7 @@ impl ResponseParts<'_> {
         let size = image.as_ref().map(|image| image.size);
         if self.platform == Platform::Macos {
             self.content
-                .extend(image.as_mut().and_then(|image| image.content.take()));
+                .extend(image.as_mut().and_then(|image| image.output.content.take()));
             if let Some(ImageSize {
                 delivered: (w, h), ..
             }) = size
@@ -185,9 +185,9 @@ impl ResponseParts<'_> {
         let Some(mut image) = image else { return };
         if self.platform != Platform::Macos {
             let (pid, window_id) = self.window.key();
-            if let Some(content) = image.content.take() {
+            if let Some(content) = image.output.content.take() {
                 self.content.push(content);
-            } else if let Some(path) = &image.file {
+            } else if let Some(path) = &image.output.file {
                 let (w, h) = image.size.delivered;
                 self.content.push(Content::text(format!(
                     "window_id={window_id} pid={pid} size={w}x{h} screenshot written to {path}"
@@ -225,10 +225,10 @@ impl WindowImage {
         if !view.observation_only {
             crate::element_frame::publish_coordinate_space(structured, w, h);
         }
-        if let Some(id) = self.capture_id {
+        if let Some(id) = self.output.capture_id {
             structured["capture_id"] = Value::String(id);
         }
-        if let Some(path) = self.file {
+        if let Some(path) = self.output.file {
             structured["screenshot_file_path"] = Value::String(path);
         }
         if self.composited {

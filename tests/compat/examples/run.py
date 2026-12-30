@@ -44,6 +44,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "manifest.json"
 PROVIDERS = ("e2b", "daytona", "modal")
+GIT_TIMEOUT_S = 900
 KINDS = ("script", "pytest", "vitest", "driver")
 # Licenses whose terms allow running unmodified code from a pinned fetch.
 ALLOWED_SPDX = {
@@ -86,7 +87,10 @@ def load_manifest() -> dict:
 
 
 def select(manifest: dict, ids: str | None, provider: str | None) -> list[dict]:
-    want = set(ids.split(",")) if ids else None
+    want = {x.strip() for x in ids.split(",")} if ids else None
+    unknown = sorted((want or set()) - {e["id"] for e in manifest["entries"]})
+    if unknown:
+        raise SystemExit(f"--ids names no manifest entry: {', '.join(unknown)}")
     out = []
     for e in manifest["entries"]:
         if want is not None and e["id"] not in want:
@@ -201,7 +205,9 @@ def git(args: list[str], cwd: Path, check: bool = True) -> str:
         "-c",
         "filter.lfs.required=false",
     ]
-    r = subprocess.run(base + args, cwd=cwd, env=env, capture_output=True, text=True)
+    r = subprocess.run(
+        base + args, cwd=cwd, env=env, capture_output=True, text=True, timeout=GIT_TIMEOUT_S
+    )
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args[:3])}: {r.stderr.strip()[:400]}")
     return r.stdout
@@ -214,10 +220,15 @@ def fetch_repo(cache: Path, repo: str, commit: str) -> Path:
         + "-"
         + commit[:12]
     )
-    if not (d / ".git").is_dir():
+    # An earlier fetch may have failed after `git init`: only a FETCH_HEAD at the
+    # commit means the objects are here. Each step can be repeated.
+    if (
+        not (d / ".git").is_dir()
+        or git(["rev-parse", "-q", "--verify", "FETCH_HEAD"], d, check=False).strip() != commit
+    ):
         d.mkdir(parents=True, exist_ok=True)
         git(["init", "-q"], d)
-        git(["remote", "add", "origin", repo], d)
+        git(["config", "remote.origin.url", repo], d)
         git(["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit], d)
     head = git(["rev-parse", "FETCH_HEAD"], d).strip()
     if head != commit:
@@ -234,6 +245,7 @@ def read_blob(d: Path, commit: str, path: str) -> bytes:
         ["git", "-c", "core.hooksPath=/dev/null", "show", f"{commit}:{path}"],
         cwd=d,
         capture_output=True,
+        timeout=GIT_TIMEOUT_S,
         env={
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(d),
@@ -255,6 +267,7 @@ def materialize(d: Path, commit: str, path: str, dest: Path) -> int:
         ["git", "-c", "core.hooksPath=/dev/null", "archive", "--format=tar", commit, "--", path],
         cwd=d,
         capture_output=True,
+        timeout=GIT_TIMEOUT_S,
         env={
             "PATH": os.environ.get("PATH", ""),
             "HOME": str(d),
@@ -552,6 +565,10 @@ def judge(e: dict, parsed: dict) -> tuple[str, list[str]]:
             )
         if js["passed"] < ex.get("min_passed", 1):
             why.append(f"only {js['passed']} passed, expected at least {ex.get('min_passed', 1)}")
+        # Exit 1 is what a listed failure gives. Any other failure is the runner's
+        # own (an unhandled error, a crash, a timeout) and is not in the report.
+        if parsed["exit"] not in ((0, 1) if js["failed"] else (0,)):
+            why.append(f"exit {parsed['exit']} with {len(js['failed'])} failed test(s) reported")
         parsed["junit_summary"] = js
     else:
         want = ex.get("exit_code", 0)
@@ -708,6 +725,14 @@ def warm(provider: str, a: argparse.Namespace) -> None:
         shutil.rmtree(job, ignore_errors=True)
 
 
+def parse_shard(spec: str) -> tuple[int, int]:
+    m = re.fullmatch(r"(\d+)/(\d+)", spec)
+    k, n = (int(x) for x in m.groups()) if m else (0, 0)
+    if not 1 <= k <= n:
+        raise SystemExit(f"--shard must be K/N with 1 <= K <= N, not {spec!r}")
+    return k, n
+
+
 def cmd_run(manifest: dict, a: argparse.Namespace) -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -715,9 +740,17 @@ def cmd_run(manifest: dict, a: argparse.Namespace) -> int:
     Path(a.scratch).mkdir(parents=True, exist_ok=True)
     entries = select(manifest, a.ids, a.provider)
     if a.lane:
-        entries = [e for e in entries if a.lane in e.get("lanes", ["nightly"])]
+        in_lane = [e for e in manifest["entries"] if a.lane in e.get("lanes", ["nightly"])]
+        if not in_lane:
+            raise SystemExit(f"no manifest entry is in lane {a.lane!r}")
+        entries = [e for e in entries if e in in_lane]
+    if not entries:
+        # Only known ids get here with nothing to run: they are another provider's.
+        if not a.ids:
+            raise SystemExit("no manifest entry matches --provider/--lane")
+        print("none of --ids is selected by --provider/--lane: nothing to run", flush=True)
     if a.shard:  # K/N: greedy balance by the entries' timeout (a weight proxy), stable
-        k, n = (int(x) for x in a.shard.split("/"))
+        k, n = parse_shard(a.shard)
         loads, mine = [0] * n, []
         for e in sorted(entries, key=lambda e: (-e.get("timeout_s", 600), e["id"])):
             i = loads.index(min(loads))
@@ -751,9 +784,13 @@ def cmd_run(manifest: dict, a: argparse.Namespace) -> int:
                 break
             except OSError as ex:
                 print(f"   host error ({ex}); waiting", flush=True)
-                time.sleep(45)
-        else:
-            continue
+                r = {
+                    **{x: e.get(x) for x in ("id", "provider", "lang", "kind")},
+                    "status": "infra",
+                    "why": [f"host error: {ex}"],
+                }
+                if tries < 7:
+                    time.sleep(45)
         print(
             f"   {r['status']}  {r.get('seconds')}s  {'; '.join(r.get('why', []))[:300]}",
             flush=True,

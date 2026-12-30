@@ -20,7 +20,7 @@
 //! credential kind ("token") with any client-claimed name marked as such.
 
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -122,11 +122,57 @@ fn last_entry(path: &Path) -> Option<AccessEntry> {
         .and_then(|l| serde_json::from_str(&l).ok())
 }
 
+/// The options that write to a log: never through a symbolic link.
+fn log_options() -> std::fs::OpenOptions {
+    let mut opts = std::fs::OpenOptions::new();
+    // Not `append`: Windows refuses to shorten a file opened that way.
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts
+}
+
+/// Cuts a line that was written only in part (a full disk, a power loss) off
+/// the end of `f`, and returns the length of the complete lines. The access
+/// it was for is lost; an entry written after it would lose that one too, and
+/// make the log look tampered with.
+fn cut_torn_line(f: &mut std::fs::File) -> std::io::Result<u64> {
+    let len = f.seek(SeekFrom::End(0))?;
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut last = [0u8; 1];
+    f.seek(SeekFrom::Start(len - 1))?;
+    f.read_exact(&mut last)?;
+    if last == *b"\n" {
+        return Ok(len);
+    }
+    let mut all = Vec::new();
+    f.seek(SeekFrom::Start(0))?;
+    f.read_to_end(&mut all)?;
+    let complete = all.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1) as u64;
+    f.set_len(complete)?;
+    Ok(complete)
+}
+
 impl AccessLog {
     /// Opens (or starts) the log at `path`, continuing the chain from its
-    /// last entry (or the rotated file's).
+    /// last complete entry (or the rotated file's).
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
+        match log_options()
+            .open(&path)
+            .and_then(|mut f| cut_torn_line(&mut f))
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "access log not checked");
+            }
+        }
         let last = last_entry(&path).or_else(|| last_entry(&rotated(&path)));
         let (seq, prev) = match last {
             Some(e) => (e.body.seq, e.hash),
@@ -204,17 +250,16 @@ impl AccessLog {
         if std::fs::metadata(&self.path).is_ok_and(|m| m.len() >= MAX_BYTES) {
             std::fs::rename(&self.path, rotated(&self.path))?;
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(&self.path)?;
+        let mut f = log_options().create(true).open(&self.path)?;
         let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
         line.push('\n');
-        f.write_all(line.as_bytes())
+        let end = cut_torn_line(&mut f)?;
+        f.seek(SeekFrom::Start(end))?;
+        f.write_all(line.as_bytes()).inspect_err(|_| {
+            // Readers must not see part of a line. When this fails too, the
+            // next entry cuts it.
+            let _ = f.set_len(end);
+        })
     }
 }
 
@@ -290,6 +335,33 @@ mod tests {
         let again = AccessLog::open(&path);
         assert!(again.record("token", "token", "MCP"));
         assert_eq!(verify(&path).unwrap(), 4);
+    }
+
+    /// A full disk or a power loss leaves part of a line: the next entry
+    /// neither joins it nor starts another chain.
+    #[test]
+    fn a_line_written_in_part_does_not_break_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let tear = || {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(b"{\"seq\":9,\"ts_ms\":17").unwrap();
+        };
+        let log = AccessLog::open(&path);
+        assert!(log.record("relay", "ada@example.test", "ProcessService"));
+        // While it runs.
+        tear();
+        assert!(log.record("relay", "ada@example.test", "FilesystemService"));
+        assert_eq!(verify(&path), Ok(2));
+        // Before a restart.
+        tear();
+        let log = AccessLog::open(&path);
+        assert_eq!(verify(&path), Ok(2));
+        assert!(log.record("token", "token", "MCP"));
+        assert_eq!(verify(&path), Ok(3));
     }
 
     #[test]

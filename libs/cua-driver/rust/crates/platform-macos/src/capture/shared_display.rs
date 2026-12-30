@@ -13,24 +13,42 @@
 //! parent/panel attachment, unsafe path/ownership, decode error, or concurrent
 //! window change returns `Err(SkipReason)` so the caller records a skipped
 //! `ShotAttempt` and falls through cleanly to the standard native capture route.
+//! A timeout is the exception: it means WindowServer did not answer the crop's
+//! metadata lookups within the whole capture deadline, so the capture ends
+//! instead of adding native captures against the same saturated WindowServer.
+//!
+//! A caller may also send `display_frame_info`: the display geometry and the
+//! front-to-back on-screen window list it saw when it captured the frame. When
+//! that metadata validates (see [`caller_metadata`]), the crop takes the main
+//! display's frame and scale from it instead of the live display list, and
+//! takes the occlusion snapshot from its window list instead of a fresh
+//! WindowServer scan. The checks themselves do not change: the target must
+//! still match `seen` in that snapshot and nothing in front of it may cover
+//! it. The snapshot then describes the exact moment the staged pixels show,
+//! which is what the crop needs to prove. Without usable metadata the crop
+//! asks WindowServer exactly as before.
 
 use super::{displays, parent, sck};
 use crate::{
     event_cache::{jittered_observer_ttl, Bounded, KeyedSingleFlight},
     permissions::dock::Screen,
     windows::{
-        executable_for_pid, is_description_indicator_shaped, is_open_save_panel, is_visible_window,
-        on_screen_descriptions_shared_within, window_sharing_indicator_ids,
-        window_sharing_indicator_ids_in, WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
+        all_descriptions, executable_for_pid, is_description_indicator_shaped, is_open_save_panel,
+        is_visible_window, on_screen_descriptions_since_within, window_sharing_indicator_ids_in,
+        WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
     },
 };
 use cua_driver_core::{
-    image_utils::{CapturedImage, RgbaFrame},
+    display_frame_info::DisplayFrameInfo,
+    image_utils::RgbaFrame,
     os::{backing_scale, AttemptOutcome, RawCapture, ShotAttempt},
     single_flight::{Refusal as Turned, SingleFlight, Unanswered},
+    tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT,
 };
+#[cfg(test)]
 use image::ImageFormat;
 use std::{
+    cell::OnceCell,
     collections::HashSet,
     ffi::CString,
     fmt,
@@ -71,9 +89,16 @@ const VISIBLE_FRAME_CACHE_TTL: Duration = Duration::from_secs(5);
 /// `NSApp` event loop is running without a stalled main queue (matching the
 /// active-display, Space, and window-parent caches).
 const VISIBLE_FRAME_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(300);
+/// How long a crop worker may stay blocked after its caller gave up before
+/// later crops stop queueing behind it: one default capture deadline. A
+/// WindowServer call that has not answered for that long is wedged rather
+/// than slow, so waiting cannot help and native capture is tried instead.
+const WEDGED_WORKER_AFTER: Duration = Duration::from_millis(CAPTURE_TIMEOUT_MS_DEFAULT);
+/// Duration threshold above which `shared_display` includes per-step timing
+/// details in [`ShotAttempt::detail`]. Timeouts always include them.
+const SLOW_STEP_TIMING_THRESHOLD_MS: u64 = 500;
 /// Maximum wait when reading the main screen's `visibleFrame` on thread 0 on a
-/// cache miss (always clamped to the caller's remaining capture deadline),
-/// leaving budget for native capture fallback if thread 0 is genuinely blocked.
+/// cache miss (always clamped to the caller's remaining deadline).
 const VISIBLE_FRAME_MAX_WAIT: Duration = Duration::from_secs(2);
 /// Coordinate tolerance (points) when matching the full-display Dock backing
 /// window or `NSScreen.frame` against `CGDisplayBounds`.
@@ -140,22 +165,195 @@ impl fmt::Display for SkipReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropStep {
+    Displays,
+    Parent,
+    Panel,
+    Winlist,
+    Dock,
+    ReadCrop,
+    Verify,
+}
+
+impl CropStep {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Displays => "displays",
+            Self::Parent => "parent",
+            Self::Panel => "panel",
+            Self::Winlist => "winlist",
+            Self::Dock => "dock",
+            Self::ReadCrop => "read_crop",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+/// Per-step durations collected while executing [`try_crop_window_with`].
+///
+/// Snapshot safely from the caller thread even when the worker is still blocked
+/// inside a WindowServer call after hitting its deadline; in that case
+/// `active` names the in-flight step and its elapsed time up to the snapshot is
+/// included in its `*_ms` field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StepTimings {
+    displays_ms: u64,
+    parent_ms: u64,
+    panel_ms: u64,
+    winlist_ms: u64,
+    dock_ms: u64,
+    read_crop_ms: u64,
+    verify_ms: u64,
+    active: Option<CropStep>,
+}
+
+impl StepTimings {
+    fn add_step(&mut self, step: CropStep, ms: u64) {
+        let slot = match step {
+            CropStep::Displays => &mut self.displays_ms,
+            CropStep::Parent => &mut self.parent_ms,
+            CropStep::Panel => &mut self.panel_ms,
+            CropStep::Winlist => &mut self.winlist_ms,
+            CropStep::Dock => &mut self.dock_ms,
+            CropStep::ReadCrop => &mut self.read_crop_ms,
+            CropStep::Verify => &mut self.verify_ms,
+        };
+        *slot = slot.saturating_add(ms);
+    }
+
+    fn format_summary(self) -> String {
+        let base = format!(
+            "displays_ms={} parent_ms={} panel_ms={} winlist_ms={} dock_ms={} read_crop_ms={} verify_ms={}",
+            self.displays_ms,
+            self.parent_ms,
+            self.panel_ms,
+            self.winlist_ms,
+            self.dock_ms,
+            self.read_crop_ms,
+            self.verify_ms,
+        );
+        match self.active {
+            Some(step) => format!("{base} active={}", step.name()),
+            None => base,
+        }
+    }
+}
+
+#[derive(Default)]
+struct StepTrackerState {
+    timings: StepTimings,
+    active: Option<(CropStep, Instant)>,
+}
+
+#[derive(Default)]
+struct StepTracker {
+    state: Mutex<StepTrackerState>,
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl StepTracker {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, StepTrackerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn enter(&self, step: CropStep, now: Instant) {
+        self.lock().active = Some((step, now));
+    }
+
+    fn leave(&self, step: CropStep, now: Instant) {
+        let mut state = self.lock();
+        if let Some((active, started)) = state.active {
+            if active == step {
+                state.active = None;
+                let elapsed = duration_ms(now.saturating_duration_since(started));
+                state.timings.add_step(step, elapsed);
+            }
+        }
+    }
+
+    fn snapshot(&self, now: Instant) -> StepTimings {
+        let state = self.lock();
+        let mut timings = state.timings;
+        if let Some((step, started)) = state.active {
+            let elapsed = duration_ms(now.saturating_duration_since(started));
+            timings.add_step(step, elapsed);
+            timings.active = Some(step);
+        }
+        timings
+    }
+}
+
+fn time_step<R>(
+    tracker: &StepTracker,
+    step: CropStep,
+    now: &impl Fn() -> Instant,
+    f: impl FnOnce() -> R,
+) -> R {
+    tracker.enter(step, now());
+    let result = f();
+    tracker.leave(step, now());
+    result
+}
+
 /// Build the diagnostic [`ShotAttempt`] recorded when [`try_crop_window`]
-/// declines a staged display frame.
-pub(super) fn skip_attempt(reason: SkipReason, ms: u64) -> ShotAttempt {
+/// succeeds. Per-step timing details are included only when `ms` exceeds
+/// [`SLOW_STEP_TIMING_THRESHOLD_MS`] so fast captures keep `detail` omitted.
+pub(super) fn ok_attempt(ms: u64, timings: &StepTimings) -> ShotAttempt {
+    let detail = (ms > SLOW_STEP_TIMING_THRESHOLD_MS).then(|| timings.format_summary());
+    ShotAttempt {
+        backend: BACKEND_NAME,
+        ms,
+        outcome: AttemptOutcome::Ok,
+        retake: false,
+        detail,
+    }
+}
+
+/// Build the diagnostic [`ShotAttempt`] recorded when [`try_crop_window`]
+/// declines a staged display frame, attaching per-step timings when `ms`
+/// exceeds [`SLOW_STEP_TIMING_THRESHOLD_MS`] or `reason` is
+/// [`SkipReason::TimedOut`].
+pub(super) fn skip_attempt_with_timings(
+    reason: SkipReason,
+    ms: u64,
+    timings: Option<&StepTimings>,
+) -> ShotAttempt {
     let outcome = match reason {
         SkipReason::TimedOut => AttemptOutcome::SkippedBudget,
         SkipReason::WorkerStalled => AttemptOutcome::Stalled,
         SkipReason::WorkerFailed => AttemptOutcome::Error,
         _ => AttemptOutcome::Skipped,
     };
+    let detail = match timings {
+        Some(timings) if reason == SkipReason::TimedOut || ms > SLOW_STEP_TIMING_THRESHOLD_MS => {
+            format!("{reason} ({})", timings.format_summary())
+        }
+        _ => reason.to_string(),
+    };
     ShotAttempt {
         backend: BACKEND_NAME,
         ms,
         outcome,
         retake: false,
-        detail: Some(reason.to_string()),
+        detail: Some(detail),
     }
+}
+
+/// Build the diagnostic [`ShotAttempt`] recorded when [`try_crop_window`]
+/// declines a staged display frame without per-step timing details.
+#[cfg(test)]
+pub(super) fn skip_attempt(reason: SkipReason, ms: u64) -> ShotAttempt {
+    skip_attempt_with_timings(reason, ms, None)
 }
 
 fn check_deadline(now: Instant, deadline: Instant) -> Result<(), SkipReason> {
@@ -174,14 +372,23 @@ fn shared_display_gate() -> &'static Arc<SingleFlight> {
 
 /// Run `work` on a single-flight worker thread bounded by `deadline`.
 ///
+/// A caller arriving while an earlier crop worker is still running waits for
+/// its turn until `deadline`, even when that worker's own caller already gave
+/// up: under load the blocked WindowServer call usually returns soon. Waiting
+/// out the deadline gives [`SkipReason::TimedOut`]. Only a worker stalled for
+/// longer than `stall_patience` ([`WEDGED_WORKER_AFTER`] in production) is
+/// treated as wedged and refused at once
+/// with [`SkipReason::WorkerStalled`], which hands off to native capture.
+///
 /// The underlying window-list, display, parent, and panel lookups run inline
 /// on their single-flight leader when no matching flight is active, so running
 /// `try_crop_window` behind `gate` guarantees a stalled WindowServer leader
-/// cannot block the caller past `deadline` and caps stranded workers to one at
-/// a time.
+/// cannot block the caller past `deadline` and caps stranded workers to
+/// one at a time.
 fn run_bounded_crop<T, F>(
     gate: &Arc<SingleFlight>,
     deadline: Instant,
+    stall_patience: Duration,
     work: F,
 ) -> Result<T, SkipReason>
 where
@@ -191,63 +398,98 @@ where
     if Instant::now() >= deadline {
         return Err(SkipReason::TimedOut);
     }
-    match gate.run_next("cua-shared-display", deadline, move |gave_up| {
-        if gave_up.load(Ordering::Acquire) {
-            return Err(SkipReason::TimedOut);
-        }
-        objc2::rc::autoreleasepool(|_| work(&gave_up))
-    }) {
+    match gate.run_next_within_stall_patience(
+        "cua-shared-display",
+        deadline,
+        stall_patience,
+        move |gave_up| {
+            if gave_up.load(Ordering::Acquire) {
+                return Err(SkipReason::TimedOut);
+            }
+            objc2::rc::autoreleasepool(|_| work(&gave_up))
+        },
+    ) {
         Ok(result) => result,
         Err(Unanswered::Refused(Turned::Busy {
-            stalled: Some(_), ..
-        })) => Err(SkipReason::WorkerStalled),
+            stalled: Some(since),
+            ..
+        })) if since.elapsed() >= stall_patience && Instant::now() < deadline => {
+            Err(SkipReason::WorkerStalled)
+        }
         Err(Unanswered::TimedOut | Unanswered::Refused(_)) => Err(SkipReason::TimedOut),
         Err(Unanswered::NotStarted(_) | Unanswered::Lost) => Err(SkipReason::WorkerFailed),
     }
 }
 
-/// Validate `deadline` and candidate eligibility before forwarding the full
-/// remaining capture `deadline` onto the bounded single-flight crop worker.
+/// Validate `deadline` and candidate eligibility, then run the crop on the
+/// bounded single-flight worker against the whole capture `deadline`.
+///
+/// A staged frame already holds the pixels, so the crop itself costs a few
+/// milliseconds; what it waits on is WindowServer metadata. Cutting it off
+/// early only to start cold ScreenCaptureKit and SkyLight captures against the
+/// same saturated WindowServer made both fail, so there is no separate
+/// sub-budget: the worker may use the whole deadline, and a timeout here ends
+/// the capture instead of handing off (see `capture::route_after_shared_display`).
+/// Clean refusals (covered, off screen, stale, ...) still return as soon as
+/// they are known and hand the remaining budget to native capture.
 fn run_try_crop_window<T, F>(
     gate: &Arc<SingleFlight>,
     seen: &WindowDescription,
     off_space: bool,
     deadline: Instant,
     run: F,
-) -> Result<T, SkipReason>
+) -> (Result<T, SkipReason>, StepTimings)
 where
     T: Send + 'static,
-    F: FnOnce(WindowDescription, Instant, &AtomicBool) -> Result<T, SkipReason> + Send + 'static,
+    F: FnOnce(WindowDescription, Instant, &AtomicBool, &StepTracker) -> Result<T, SkipReason>
+        + Send
+        + 'static,
 {
-    check_deadline(Instant::now(), deadline)?;
-    check_crop_candidate(seen, off_space)?;
+    if let Err(reason) = check_deadline(Instant::now(), deadline) {
+        return (Err(reason), StepTimings::default());
+    }
+    if let Err(reason) = check_crop_candidate(seen, off_space) {
+        return (Err(reason), StepTimings::default());
+    }
     let seen = seen.clone();
-    run_bounded_crop(gate, deadline, move |gave_up| run(seen, deadline, gave_up))
+    let tracker = Arc::new(StepTracker::new());
+    let worker_tracker = Arc::clone(&tracker);
+    let result = run_bounded_crop(gate, deadline, WEDGED_WORKER_AFTER, move |gave_up| {
+        run(seen, deadline, gave_up, &worker_tracker)
+    });
+    (result, tracker.snapshot(Instant::now()))
 }
 
 /// Attempt to satisfy a window capture by cropping `seen` out of a verified
-/// pre-captured main-display PNG at `path` under `root`, bounded by the full
-/// remaining capture `deadline`.
+/// pre-captured main-display PNG at `path` under `root`, bounded by
+/// `deadline`.
 ///
-/// Returns `Err(SkipReason)` whenever the deadline expires, a prior worker is
-/// stalled, the window is not strictly eligible, or the file cannot be
-/// verified, so callers record the skip and fall back to native capture only
-/// on non-timeout skips.
+/// `info` is the caller's validated `display_frame_info`, if any. When it
+/// converts (see [`caller_metadata`]) the display and on-screen window lookups
+/// answer from it instead of WindowServer, and the staged PNG must have
+/// exactly the pixel size it declares.
+///
+/// Returns `Err((SkipReason, StepTimings))` whenever the deadline expires, a
+/// prior worker is stalled, the window is not strictly eligible, or the file
+/// cannot be verified. Callers fall back to native capture on every refusal
+/// except [`SkipReason::TimedOut`].
 pub(super) fn try_crop_window(
     seen: &WindowDescription,
     off_space: bool,
     root: &Path,
     path: &Path,
+    info: Option<&DisplayFrameInfo>,
     deadline: Instant,
-) -> Result<(RawCapture, WindowDescription), SkipReason> {
+) -> Result<(RawCapture, WindowDescription, StepTimings), (SkipReason, StepTimings)> {
     let root = root.to_path_buf();
     let path = path.to_path_buf();
-    run_try_crop_window(
+    let info = info.cloned();
+    let (result, timings) = run_try_crop_window(
         shared_display_gate(),
         seen,
         off_space,
         deadline,
-        move |seen, deadline, gave_up| {
+        move |seen, deadline, gave_up, tracker| {
             let effective_now = || {
                 if gave_up.load(Ordering::Acquire) {
                     deadline
@@ -255,41 +497,222 @@ pub(super) fn try_crop_window(
                     Instant::now()
                 }
             };
+            // At most one full (off-screen included) window list per crop,
+            // read only if the sharing-indicator fallback needs it. The
+            // Open/Save panel check never reads it: it lists only the panel
+            // service's own windows.
+            let full_list = OnceCell::new();
+            let all_windows = || full_list.get_or_init(all_descriptions).as_slice();
+            let metadata = info.as_ref().and_then(|info| caller_metadata(info, &seen));
+            let expected_pixels = metadata.as_ref().map(|metadata| metadata.pixels);
+            let sources = crop_sources(
+                metadata,
+                |d| displays::active_within(Some(d)),
+                |d| on_screen_descriptions_since_within(Instant::now(), Some(d)),
+            );
+            let names_listed = sources.names_listed;
             try_crop_window_with(
                 &seen,
                 off_space,
                 deadline,
                 effective_now,
-                |d| displays::active_within(Some(d)),
+                tracker,
+                sources.displays,
                 |window, d| parent::query_window_parent_cached_within(window, Some(d)),
+                || {
+                    read_verified_png(&root, &path, REQUIRED_OWNER_UID).filter(|png| {
+                        expected_pixels.is_none_or(|pixels| png_dimensions(png) == Some(pixels))
+                    })
+                },
+                sources.on_screen,
+                |target, display_frame, front_to_back, d| {
+                    check_unoccluded(
+                        target,
+                        display_frame,
+                        front_to_back,
+                        names_listed,
+                        d,
+                        all_windows,
+                    )
+                },
                 is_open_save_panel,
-                |d| on_screen_descriptions_shared_within(Some(d)),
-                check_unoccluded,
-                || read_verified_png(&root, &path, REQUIRED_OWNER_UID),
-                confirm_window_unchanged_within,
             )
         },
-    )
+    );
+    match result {
+        Ok((raw, verified)) => Ok((raw, verified, timings)),
+        Err(reason) => Err((reason, timings)),
+    }
 }
 
+/// The caller's `display_frame_info`, converted for one crop of `seen`.
+#[derive(Clone, Debug, PartialEq)]
+struct CallerMetadata {
+    /// The main display the staged frame shows.
+    display: displays::Display,
+    /// The staged frame's declared size in pixels.
+    pixels: (u32, u32),
+    /// The on-screen windows at capture time, front to back, when the list
+    /// reaches `seen`; `None` sends the occlusion snapshot to WindowServer.
+    windows: Option<Arc<[WindowDescription]>>,
+}
+
+/// Convert validated `info` for a crop of `seen`, or `None` to ignore it.
+///
+/// - The staged frame is always of the main display, whose CoreGraphics
+///   origin is `(0, 0)`. Metadata for any other origin is ignored.
+/// - The window list is used only when it contains `seen`. The list runs
+///   front to back, so every window that could cover `seen` comes before it,
+///   even when the caller truncated the back of the list. A list without
+///   `seen` (complete or truncated) cannot prove anything about it, so the
+///   snapshot then comes from WindowServer.
+/// - Listed windows carry no owner or title names. The target keeps the names
+///   from `seen`; other windows get none, so name-based matches (the Dock
+///   backing window) fall back to layer, frame and executable checks.
+/// - A window without `alpha` counts as opaque, which fails closed when it
+///   intersects the target. The target without `alpha` keeps `seen.alpha`.
+fn caller_metadata(info: &DisplayFrameInfo, seen: &WindowDescription) -> Option<CallerMetadata> {
+    let source = &info.display;
+    if source.x != 0.0 || source.y != 0.0 {
+        return None;
+    }
+    let display = displays::Display {
+        id: source.id,
+        main: true,
+        frame: WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: source.width,
+            height: source.height,
+        },
+        scale: Some(source.scale),
+        mirrored: false,
+    };
+    let windows = info
+        .windows
+        .as_deref()
+        .filter(|windows| windows.iter().any(|w| w.window_id == seen.window_id))
+        .map(|windows| {
+            windows
+                .iter()
+                .map(|w| {
+                    let target = w.window_id == seen.window_id;
+                    WindowDescription {
+                        window_id: w.window_id,
+                        pid: w.pid,
+                        app_name: if target {
+                            seen.app_name.clone()
+                        } else {
+                            String::new()
+                        },
+                        title: if target {
+                            seen.title.clone()
+                        } else {
+                            String::new()
+                        },
+                        bounds: WindowBounds {
+                            x: w.x,
+                            y: w.y,
+                            width: w.width,
+                            height: w.height,
+                        },
+                        layer: w.layer,
+                        is_on_screen: true,
+                        alpha: w.alpha.unwrap_or(if target { seen.alpha } else { 1.0 }),
+                    }
+                })
+                .collect()
+        });
+    Some(CallerMetadata {
+        display,
+        pixels: (source.pixel_width, source.pixel_height),
+        windows,
+    })
+}
+
+/// The display and on-screen window lookups for one crop: answered from
+/// [`CallerMetadata`] where it has the answer, from WindowServer otherwise.
+struct CropSources<D, W> {
+    displays: D,
+    on_screen: W,
+    /// Whether on-screen windows carry WindowServer's owner and title names.
+    names_listed: bool,
+}
+
+#[allow(clippy::type_complexity)]
+fn crop_sources(
+    metadata: Option<CallerMetadata>,
+    live_displays: impl FnOnce(Instant) -> Bounded<Vec<displays::Display>>,
+    live_on_screen: impl FnOnce(Instant) -> Bounded<Arc<[WindowDescription]>>,
+) -> CropSources<
+    impl FnOnce(Instant) -> Bounded<Vec<displays::Display>>,
+    impl FnOnce(Instant) -> Bounded<Arc<[WindowDescription]>>,
+> {
+    let (display, windows) = match metadata {
+        Some(metadata) => (Some(metadata.display), metadata.windows),
+        None => (None, None),
+    };
+    CropSources {
+        names_listed: windows.is_none(),
+        displays: move |deadline| match display {
+            Some(display) => Bounded::Ready(vec![display]),
+            None => live_displays(deadline),
+        },
+        on_screen: move |deadline| match windows {
+            Some(windows) => Bounded::Ready(windows),
+            None => live_on_screen(deadline),
+        },
+    }
+}
+
+/// Width and height from a PNG's `IHDR` chunk, without decoding the image.
+fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if png.get(..8)? != SIGNATURE || png.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let read = |at: usize| Some(u32::from_be_bytes(png.get(at..at + 4)?.try_into().ok()?));
+    Some((read(16)?, read(20)?))
+}
+
+/// The crop pipeline, ordered so WindowServer is asked as little as possible:
+///
+/// 1. `displays` and `parent` come from observer-backed caches (warmed at
+///    daemon start and after each capture), so they cost an IPC only when
+///    cold or invalidated.
+/// 2. `read_crop` decodes and crops the staged PNG (no IPC).
+/// 3. `winlist` reads ONE on-screen, front-to-back window list, from a scan
+///    that started after the crop (an in-flight scan that started earlier is
+///    not reused). It serves both as the occlusion snapshot and as the
+///    post-crop confirmation that the window still matches `seen`. Together
+///    with `seen` (read before the attempt) it brackets the crop, which is
+///    what the separate `describe_window` round trip used to provide.
+/// 4. `verify`, `dock` and `panel` answer from that snapshot in memory. Only
+///    a confirmed Dock backing window, a sharing-indicator candidate, or a
+///    live Open/Save panel service needs anything more. The first two are
+///    cached or read the full window list; the panel check lists only the
+///    windows of the running panel service processes.
+///
+/// Every check still fails closed: a missing, moved, covered, off-screen,
+/// parented or panel window is refused, and a timed-out lookup is refused.
 #[allow(clippy::too_many_arguments)]
-fn try_crop_window_with<FDisplays, FParent, FPanel, FOnScreen, FCheck, FRead, FConfirm>(
+fn try_crop_window_with<FDisplays, FParent, FRead, FOnScreen, FCheck, FPanel>(
     seen: &WindowDescription,
     off_space: bool,
     deadline: Instant,
     now: impl Fn() -> Instant,
+    tracker: &StepTracker,
     active_displays: FDisplays,
     window_parent: FParent,
-    is_panel: FPanel,
+    read_png: FRead,
     on_screen: FOnScreen,
     check_occlusion: FCheck,
-    read_png: FRead,
-    confirm_window: FConfirm,
+    is_panel: FPanel,
 ) -> Result<(RawCapture, WindowDescription), SkipReason>
 where
     FDisplays: FnOnce(Instant) -> Bounded<Vec<displays::Display>>,
     FParent: FnOnce(&WindowDescription, Instant) -> Bounded<Option<Option<u32>>>,
-    FPanel: FnOnce(&WindowDescription) -> bool,
+    FRead: FnOnce() -> Option<Vec<u8>>,
     FOnScreen: FnOnce(Instant) -> Bounded<Arc<[WindowDescription]>>,
     FCheck: FnOnce(
         &WindowDescription,
@@ -297,12 +720,13 @@ where
         &[WindowDescription],
         Instant,
     ) -> Result<(), SkipReason>,
-    FRead: FnOnce() -> Option<Vec<u8>>,
-    FConfirm: FnOnce(&WindowDescription, Instant) -> Bounded<Option<WindowDescription>>,
+    FPanel: FnOnce(&WindowDescription) -> bool,
 {
     check_deadline(now(), deadline)?;
     check_crop_candidate(seen, off_space)?;
-    let Bounded::Ready(displays) = active_displays(deadline) else {
+    let Bounded::Ready(displays) = time_step(tracker, CropStep::Displays, &now, || {
+        active_displays(deadline)
+    }) else {
         return Err(SkipReason::TimedOut);
     };
     let (display, local) =
@@ -311,46 +735,50 @@ where
         return Err(SkipReason::NotMainDisplay);
     }
     check_deadline(now(), deadline)?;
-    let Bounded::Ready(parent_id) = window_parent(seen, deadline) else {
+    let Bounded::Ready(parent_id) = time_step(tracker, CropStep::Parent, &now, || {
+        window_parent(seen, deadline)
+    }) else {
         return Err(SkipReason::TimedOut);
     };
     if parent_id != Some(None) {
         return Err(SkipReason::HasParent);
     }
     check_deadline(now(), deadline)?;
-    if is_panel(seen) {
+    let png =
+        time_step(tracker, CropStep::ReadCrop, &now, read_png).ok_or(SkipReason::InvalidFrame)?;
+    check_deadline(now(), deadline)?;
+    let raw = time_step(tracker, CropStep::ReadCrop, &now, || {
+        crop_window_from_png(&png, &display.frame, display.scale, &local)
+    })?;
+    check_deadline(now(), deadline)?;
+    let Bounded::Ready(front_to_back) =
+        time_step(tracker, CropStep::Winlist, &now, || on_screen(deadline))
+    else {
+        return Err(SkipReason::TimedOut);
+    };
+    check_deadline(now(), deadline)?;
+    let current = time_step(tracker, CropStep::Verify, &now, || {
+        let current = verify_unchanged(
+            seen,
+            front_to_back
+                .iter()
+                .find(|w| w.window_id == seen.window_id)
+                .cloned(),
+        )?;
+        // The snapshot is newer than `seen`: re-apply the candidate rules to
+        // it (a window that became transparent is refused too).
+        check_crop_candidate(&current, false)?;
+        Ok(current)
+    })?;
+    time_step(tracker, CropStep::Dock, &now, || {
+        check_occlusion(seen, &display.frame, &front_to_back, deadline)
+    })?;
+    check_deadline(now(), deadline)?;
+    if time_step(tracker, CropStep::Panel, &now, || is_panel(seen)) {
         return Err(SkipReason::OpenSavePanel);
     }
     check_deadline(now(), deadline)?;
-    let Bounded::Ready(front_to_back) = on_screen(deadline) else {
-        return Err(SkipReason::TimedOut);
-    };
-    check_deadline(now(), deadline)?;
-    if !front_to_back
-        .iter()
-        .find(|w| w.window_id == seen.window_id)
-        .is_some_and(|w| sck::same(seen, w))
-    {
-        return Err(SkipReason::Stale);
-    }
-    check_occlusion(seen, &display.frame, &front_to_back, deadline)?;
-    check_deadline(now(), deadline)?;
-    let png = read_png().ok_or(SkipReason::InvalidFrame)?;
-    check_deadline(now(), deadline)?;
-    let raw = crop_window_from_png(&png, &display.frame, display.scale, &local)?;
-    check_deadline(now(), deadline)?;
-    let Bounded::Ready(current) = confirm_window(seen, deadline) else {
-        return Err(SkipReason::TimedOut);
-    };
-    let current = verify_unchanged(seen, current)?;
     Ok((raw, current))
-}
-
-fn confirm_window_unchanged_within(
-    seen: &WindowDescription,
-    deadline: Instant,
-) -> Bounded<Option<WindowDescription>> {
-    super::describe_window_bounded(seen.window_id, deadline)
 }
 
 fn check_crop_candidate(seen: &WindowDescription, off_space: bool) -> Result<(), SkipReason> {
@@ -411,10 +839,18 @@ fn rects_match(a: &WindowBounds, b: &WindowBounds) -> bool {
 /// this transparent full-display surface and exposes no separate window for the
 /// bar, so callers must also confirm the PID matches [`DOCK_EXECUTABLE_PATH`]
 /// and `target` remains wholly inside the display's usable `visibleFrame`.
-fn is_dock_backing_window(window: &WindowDescription, display_frame: &WindowBounds) -> bool {
+///
+/// `names_listed` is false for a caller-supplied window list, which carries no
+/// owner or title names; the layer, frame and the executable check still
+/// apply.
+fn is_dock_backing_window(
+    window: &WindowDescription,
+    display_frame: &WindowBounds,
+    names_listed: bool,
+) -> bool {
     window.layer == DOCK_WINDOW_LAYER
-        && window.app_name == DOCK_WINDOW_NAME
-        && window.title == DOCK_WINDOW_NAME
+        && (!names_listed
+            || (window.app_name == DOCK_WINDOW_NAME && window.title == DOCK_WINDOW_NAME))
         && rects_match(&window.bounds, display_frame)
 }
 
@@ -657,6 +1093,7 @@ pub(super) fn prewarm_visible_frame() {
     if !crate::session::has_graphic_access() {
         return;
     }
+    prewarm_active_displays();
     let warm = || {
         let observers_ok = ensure_visible_frame_observers();
         let observer_backed = visible_frame_is_observer_backed(
@@ -689,6 +1126,22 @@ pub(super) fn prewarm_visible_frame() {
     } else {
         crate::ax::main_thread::dispatch_main_uncancellable(warm);
     }
+}
+
+/// Fill the active-display cache on a background thread so the first staged
+/// crop does not pay the cold display lookup (measured at over a second on a
+/// busy WindowServer). The cache is invalidated by the display
+/// reconfiguration callback, so a later resize is still picked up.
+///
+/// No once-flag is needed: the lookup is cached and coalesced, so a repeated
+/// prewarm is a cache hit, and a failed thread spawn only means the first
+/// crop warms the cache itself.
+fn prewarm_active_displays() {
+    let _ = std::thread::Builder::new()
+        .name("cua-display-prewarm".into())
+        .spawn(|| {
+            let _ = displays::active();
+        });
 }
 
 fn fetch_visible_frame_on_main(
@@ -853,28 +1306,47 @@ fn main_display_visible_frame_within(
 /// - a confirmed macOS window-sharing indicator (`window_sharing_indicator`)
 ///   pill owned by `target.pid` at layer 0, wholly contained in `target.bounds`,
 ///   and attached as a direct child of `target.window_id`.
-fn check_unoccluded(
+///
+/// `all_windows` supplies the full window list for the rare indicator
+/// confirmation that the on-screen list cannot answer; the caller shares it
+/// with the Open/Save panel check so one crop reads it at most once.
+///
+/// `names_listed` is false when `front_to_back` came from the caller's
+/// `display_frame_info` (see [`is_dock_backing_window`]).
+fn check_unoccluded<'a>(
     target: &WindowDescription,
     display_frame: &WindowBounds,
     front_to_back: &[WindowDescription],
+    names_listed: bool,
     deadline: Instant,
+    all_windows: impl FnOnce() -> &'a [WindowDescription],
 ) -> Result<(), SkipReason> {
+    let mut all_windows = Some(all_windows);
     check_unoccluded_bounded(
         target,
         display_frame,
         front_to_back,
+        names_listed,
         is_dock_process,
         |dock_pid| main_display_visible_frame_within(display_frame, Some(dock_pid), deadline),
         |window| parent::query_window_parent_cached_within(window, Some(deadline)),
         window_sharing_indicator_ids_in,
-        || {
-            if Instant::now() >= deadline {
-                Bounded::TimedOut
-            } else {
-                Bounded::Ready(window_sharing_indicator_ids())
-            }
-        },
+        || indicators_from_full_list(&mut all_windows, Instant::now(), deadline),
     )
+}
+
+/// Sharing-indicator ids from the full window list, read through
+/// `all_windows` at most once. `check_unoccluded_bounded` caches the answer,
+/// so a second call never happens; it would fail closed as a timeout.
+fn indicators_from_full_list<'a>(
+    all_windows: &mut Option<impl FnOnce() -> &'a [WindowDescription]>,
+    now: Instant,
+    deadline: Instant,
+) -> Bounded<HashSet<u32>> {
+    match all_windows.take() {
+        Some(read) if now < deadline => Bounded::Ready(window_sharing_indicator_ids_in(read())),
+        _ => Bounded::TimedOut,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -882,6 +1354,7 @@ fn check_unoccluded_bounded(
     target: &WindowDescription,
     display_frame: &WindowBounds,
     front_to_back: &[WindowDescription],
+    names_listed: bool,
     mut is_dock_pid: impl FnMut(i32) -> bool,
     mut visible_frame: impl FnMut(i32) -> Bounded<Option<WindowBounds>>,
     mut window_parent: impl FnMut(&WindowDescription) -> Bounded<Option<Option<u32>>>,
@@ -911,7 +1384,7 @@ fn check_unoccluded_bounded(
         {
             continue;
         }
-        if is_dock_backing_window(window, display_frame)
+        if is_dock_backing_window(window, display_frame, names_listed)
             || is_sharing_indicator_candidate(window, target)
         {
             deferred.push(window);
@@ -930,7 +1403,7 @@ fn check_unoccluded_bounded(
     let mut cached_indicators_in: Option<HashSet<u32>> = None;
     let mut cached_all_indicators: Option<HashSet<u32>> = None;
     for window in deferred {
-        if is_dock_backing_window(window, display_frame) && is_dock_pid(window.pid) {
+        if is_dock_backing_window(window, display_frame, names_listed) && is_dock_pid(window.pid) {
             let usable = match cached_visible.as_ref() {
                 Some(usable) => usable,
                 None => match visible_frame(window.pid) {
@@ -1114,10 +1587,8 @@ fn crop_window_from_png(
     display_scale: Option<f64>,
     local: &WindowBounds,
 ) -> Result<RawCapture, SkipReason> {
-    let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .map_err(|_| SkipReason::InvalidFrame)?
-        .to_rgba8();
-    let (img_w, img_h) = decoded.dimensions();
+    let decoded = RgbaFrame::from_png(png_bytes).map_err(|_| SkipReason::InvalidFrame)?;
+    let (img_w, img_h) = (decoded.width, decoded.height);
     let scale = backing_scale((display_frame.width, display_frame.height), (img_w, img_h))
         .map_err(|_| SkipReason::ScaleMismatch)?;
     if let Some(expected) = display_scale {
@@ -1139,42 +1610,10 @@ fn crop_window_from_png(
     }
     backing_scale((local.width, local.height), (pw, ph)).map_err(|_| SkipReason::ScaleMismatch)?;
 
-    let src = decoded.as_raw();
-    let src_stride = usize::try_from(img_w)
-        .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(SkipReason::InvalidFrame)?;
-    let dst_stride = usize::try_from(pw)
-        .ok()
-        .and_then(|w| w.checked_mul(4))
-        .ok_or(SkipReason::InvalidFrame)?;
-    let x_off = usize::try_from(px)
-        .ok()
-        .and_then(|x| x.checked_mul(4))
-        .ok_or(SkipReason::InvalidFrame)?;
-    let ph_usize = usize::try_from(ph).map_err(|_| SkipReason::InvalidFrame)?;
-    let py_usize = usize::try_from(py).map_err(|_| SkipReason::InvalidFrame)?;
-    let total = dst_stride
-        .checked_mul(ph_usize)
-        .ok_or(SkipReason::InvalidFrame)?;
-    let mut rgba = Vec::with_capacity(total);
-    for row in 0..ph_usize {
-        let start = py_usize
-            .checked_add(row)
-            .and_then(|y| y.checked_mul(src_stride))
-            .and_then(|y| y.checked_add(x_off))
-            .ok_or(SkipReason::InvalidFrame)?;
-        let end = start
-            .checked_add(dst_stride)
-            .ok_or(SkipReason::InvalidFrame)?;
-        rgba.extend_from_slice(src.get(start..end).ok_or(SkipReason::InvalidFrame)?);
-    }
     Ok(RawCapture {
-        image: CapturedImage::Rgba(RgbaFrame {
-            width: pw,
-            height: ph,
-            rgba,
-        }),
+        image: decoded
+            .crop(px, py, pw, ph)
+            .map_err(|_| SkipReason::InvalidFrame)?,
         native: (pw, ph),
     })
 }
@@ -1212,6 +1651,7 @@ mod tests {
             target,
             display_frame,
             front_to_back,
+            true,
             is_dock_pid,
             |_| Bounded::Ready(visible_frame()),
             |window| Bounded::Ready(window_parent(window.window_id)),
@@ -1880,27 +2320,31 @@ mod tests {
         let moved = win(10, 100, (120.0, 100.0, 400.0, 300.0), 0, true, 1.0);
         assert_eq!(verify_unchanged(&seen, Some(moved)), Err(SkipReason::Stale));
 
-        let declined = try_crop_window(
+        let (declined, declined_timings) = try_crop_window(
             &seen,
             true,
             Path::new("/var/tmp/sockdir"),
             Path::new("/var/tmp/sockdir/stage/frame.png"),
+            None,
             Instant::now() + Duration::from_secs(5),
         )
         .err()
         .expect("off-space candidate must be skipped");
         assert_eq!(declined, SkipReason::OffSpace);
+        assert_eq!(declined_timings, StepTimings::default());
 
-        let expired = try_crop_window(
+        let (expired, expired_timings) = try_crop_window(
             &seen,
             false,
             Path::new("/var/tmp/sockdir"),
             Path::new("/var/tmp/sockdir/stage/frame.png"),
+            None,
             Instant::now() - Duration::from_millis(1),
         )
         .err()
         .expect("expired deadline must short-circuit");
         assert_eq!(expired, SkipReason::TimedOut);
+        assert_eq!(expired_timings, StepTimings::default());
 
         for (reason, expected, expected_outcome) in [
             (
@@ -1958,21 +2402,17 @@ mod tests {
         };
         let cropped = crop_window_from_png(&png_1x, &display, Some(1.0), &local).unwrap();
         assert_eq!(cropped.native, (30, 25));
-        let CapturedImage::Rgba(frame) = cropped.image else {
-            panic!("expected RGBA frame");
-        };
+        let frame = cropped.image;
         assert_eq!((frame.width, frame.height), (30, 25));
-        assert_eq!(&frame.rgba[0..4], &[10, 20, 42, 255]);
+        assert_eq!(&frame.pixels[0..4], &[10, 20, 42, 255]);
         let last = ((24 * 30) + 29) * 4;
-        assert_eq!(&frame.rgba[last..last + 4], &[39, 44, 42, 255]);
+        assert_eq!(&frame.pixels[last..last + 4], &[39, 44, 42, 255]);
 
         let png_2x = encode_rgba_png(200, 160, |x, y| [x as u8, y as u8, 99, 255]);
         let cropped_2x = crop_window_from_png(&png_2x, &display, Some(2.0), &local).unwrap();
         assert_eq!(cropped_2x.native, (60, 50));
-        let CapturedImage::Rgba(frame_2x) = cropped_2x.image else {
-            panic!("expected RGBA frame");
-        };
-        assert_eq!(&frame_2x.rgba[0..4], &[20, 40, 99, 255]);
+        let frame_2x = cropped_2x.image;
+        assert_eq!(&frame_2x.pixels[0..4], &[20, 40, 99, 255]);
 
         assert_eq!(
             crop_window_from_png(&png_1x, &display, Some(2.0), &local).err(),
@@ -2907,19 +3347,20 @@ mod tests {
         let deadline = t0 + Duration::from_secs(1);
 
         // Expire at entry: zero lookups invoked.
+        let tracker = StepTracker::new();
         assert_eq!(
             try_crop_window_with(
                 &target,
                 false,
                 deadline,
                 || deadline,
+                &tracker,
                 |_| panic!("must not query displays after deadline"),
                 |_, _| panic!("must not query parent after deadline"),
-                |_| panic!("must not check open/save panel after deadline"),
+                || panic!("must not read PNG after deadline"),
                 |_| panic!("must not query on-screen windows after deadline"),
                 |_, _, _, _| panic!("must not check occlusion after deadline"),
-                || panic!("must not read PNG after deadline"),
-                |_, _| panic!("must not confirm window after deadline"),
+                |_| panic!("must not check open/save panel after deadline"),
             )
             .err(),
             Some(SkipReason::TimedOut)
@@ -2928,11 +3369,13 @@ mod tests {
         // Expire immediately after each stage and confirm later stages do not run.
         for expire_stage in 1..=6u8 {
             let clock = Cell::new(t0);
+            let tracker = StepTracker::new();
             let res = try_crop_window_with(
                 &target,
                 false,
                 deadline,
                 || clock.get(),
+                &tracker,
                 |_| {
                     if expire_stage == 1 {
                         clock.set(deadline);
@@ -2946,15 +3389,15 @@ mod tests {
                     }
                     Bounded::Ready(Some(None))
                 },
-                |_| {
-                    assert!(expire_stage > 2, "panel called after parent expiry");
+                || {
+                    assert!(expire_stage > 2, "read_png called after parent expiry");
                     if expire_stage == 3 {
                         clock.set(deadline);
                     }
-                    false
+                    Some(png.clone())
                 },
                 |_| {
-                    assert!(expire_stage > 3, "on_screen called after panel expiry");
+                    assert!(expire_stage > 3, "on_screen called after read_crop expiry");
                     if expire_stage == 4 {
                         clock.set(deadline);
                     }
@@ -2967,12 +3410,11 @@ mod tests {
                     }
                     Ok(())
                 },
-                || {
-                    assert!(expire_stage > 5, "read_png called after occlusion expiry");
+                |_| {
+                    assert!(expire_stage > 5, "panel called after occlusion expiry");
                     clock.set(deadline);
-                    Some(png.clone())
+                    false
                 },
-                |_, _| panic!("confirm_window called after read_png expiry"),
             );
             assert_eq!(
                 res.err(),
@@ -2997,6 +3439,7 @@ mod tests {
                 &big_target,
                 &display,
                 &[dock, big_target.clone()],
+                true,
                 |pid| pid == 501,
                 |_| Bounded::TimedOut,
                 |_| panic!("parent must not be read"),
@@ -3011,6 +3454,7 @@ mod tests {
                 &big_target,
                 &display,
                 &[pill.clone(), big_target.clone()],
+                true,
                 |_| false,
                 |_| panic!("visibleFrame must not be read"),
                 |_| Bounded::TimedOut,
@@ -3024,6 +3468,7 @@ mod tests {
                 &big_target,
                 &display,
                 &[pill, big_target.clone()],
+                true,
                 |_| false,
                 |_| panic!("visibleFrame must not be read"),
                 |_| Bounded::Ready(Some(Some(10))),
@@ -3035,11 +3480,38 @@ mod tests {
     }
 
     #[test]
-    fn try_crop_window_reuses_cached_parent_rejects_stale_before_occlusion_and_confirms_live() {
+    fn a_staged_main_display_image_never_crops_a_secondary_window() {
+        let secondary = displays::Display {
+            id: 2,
+            main: false,
+            frame: bounds(-100., 0., 100., 80.),
+            scale: Some(1.),
+            mirrored: false,
+        };
+        let result = try_crop_window_with(
+            &win(10, 100, (-90., 20., 30., 25.), 0, true, 1.),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            Instant::now,
+            &StepTracker::new(),
+            |_| Bounded::Ready(vec![secondary]),
+            |_, _| unreachable!(),
+            || unreachable!(),
+            |_| unreachable!(),
+            |_, _, _, _| unreachable!("must not consult the main visible frame"),
+            |_| unreachable!(),
+        );
+        assert!(matches!(result, Err(SkipReason::NotMainDisplay)));
+    }
+
+    #[test]
+    fn try_crop_window_answers_stale_occlusion_panel_and_verify_from_one_snapshot() {
+        use std::cell::Cell;
+
         let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
         let moved = win(10, 100, (15.0, 20.0, 30.0, 25.0), 0, true, 1.0);
         let resized = win(10, 100, (10.0, 20.0, 35.0, 25.0), 0, true, 1.0);
-        let null_win = win(0, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let other_pid = win(10, 200, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
         let main_display = displays::Display {
             id: 1,
             main: true,
@@ -3050,65 +3522,72 @@ mod tests {
         let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
         let deadline = Instant::now() + Duration::from_secs(5);
 
-        // Live post-crop confirmation via `WINDOW_DESCRIBE` returns `Ready(None)`
-        // for null window IDs and `TimedOut` for already-expired deadlines.
-        assert_eq!(
-            confirm_window_unchanged_within(&null_win, deadline),
-            Bounded::Ready(None)
-        );
-        assert_eq!(
-            confirm_window_unchanged_within(&target, Instant::now() - Duration::from_millis(1)),
-            Bounded::TimedOut
-        );
-
-        // Cached parent lookup runs once across repeated crops, while live
-        // on-screen scan and live post-crop confirmation run on every crop.
+        // Success: the cached parent lookup runs once across repeated crops, and
+        // each crop issues exactly ONE on-screen window list, which serves the
+        // stale check, the occlusion check, the panel check and the post-crop
+        // confirmation. The confirmed description comes from that snapshot.
         let mut parent_cache: Option<Option<Option<u32>>> = None;
         let mut underlying_parent_ipcs = 0usize;
-        let mut on_screen_calls = 0usize;
-        let mut confirm_calls = 0usize;
+        let on_screen_calls = Cell::new(0usize);
         for _ in 0..2 {
-            let mut per_call_parent_checks = 0usize;
+            let before = on_screen_calls.get();
+            let snapshot_ptr = Cell::new(std::ptr::null::<WindowDescription>());
+            let tracker = StepTracker::new();
             let (raw, confirmed) = try_crop_window_with(
                 &target,
                 false,
                 deadline,
                 Instant::now,
+                &tracker,
                 |_| Bounded::Ready(vec![main_display.clone()]),
                 |_, _| {
-                    per_call_parent_checks += 1;
                     let value = *parent_cache.get_or_insert_with(|| {
                         underlying_parent_ipcs += 1;
                         Some(None)
                     });
                     Bounded::Ready(value)
                 },
-                |_| false,
+                || {
+                    assert_eq!(
+                        on_screen_calls.get(),
+                        before,
+                        "PNG is read before the snapshot"
+                    );
+                    Some(png.clone())
+                },
                 |_| {
-                    on_screen_calls += 1;
+                    on_screen_calls.set(on_screen_calls.get() + 1);
                     Bounded::Ready(Arc::from([target.clone()]))
                 },
-                |_, _, _, _| Ok(()),
-                || Some(png.clone()),
-                |w, _| {
-                    assert_eq!(w.window_id, target.window_id);
-                    confirm_calls += 1;
-                    Bounded::Ready(Some(target.clone()))
+                |seen, _, front_to_back, _| {
+                    assert_eq!(seen, &target);
+                    snapshot_ptr.set(front_to_back.as_ptr());
+                    Ok(())
+                },
+                |seen| {
+                    assert_eq!(seen, &target);
+                    assert!(!snapshot_ptr.get().is_null(), "panel runs after occlusion");
+                    false
                 },
             )
             .expect("crop succeeds");
-            assert_eq!(per_call_parent_checks, 1);
+            assert_eq!(on_screen_calls.get(), before + 1);
             assert_eq!(raw.native, (30, 25));
             assert_eq!(confirmed, target);
+            let timings = tracker.snapshot(Instant::now());
+            assert_eq!(timings.active, None);
         }
         assert_eq!(underlying_parent_ipcs, 1);
-        assert_eq!(on_screen_calls, 2);
-        assert_eq!(confirm_calls, 2);
+        assert_eq!(on_screen_calls.get(), 2);
 
-        // Stale bounds or missing window in `front_to_back` short-circuit with `Stale`
-        // before running `check_occlusion` (avoiding `visibleFrame`/parent IPCs) or reading PNG.
-        let stale_lists: [Arc<[WindowDescription]>; 2] =
-            [Arc::from([moved.clone()]), Arc::from([])];
+        // Missing, moved, resized or re-owned in the snapshot: `Stale`, before
+        // any occlusion (Dock `visibleFrame`, indicator) or panel lookup.
+        let stale_lists: [Arc<[WindowDescription]>; 4] = [
+            Arc::from([]),
+            Arc::from([moved.clone()]),
+            Arc::from([resized.clone()]),
+            Arc::from([other_pid.clone()]),
+        ];
         for stale_list in stale_lists {
             assert_eq!(
                 try_crop_window_with(
@@ -3116,28 +3595,91 @@ mod tests {
                     false,
                     deadline,
                     Instant::now,
+                    &StepTracker::new(),
                     |_| Bounded::Ready(vec![main_display.clone()]),
                     |_, _| Bounded::Ready(Some(None)),
-                    |_| false,
+                    || Some(png.clone()),
                     |_| Bounded::Ready(stale_list),
-                    |_, _, _, _| {
-                        panic!(
-                            "must not check occlusion when on-screen description already drifted"
-                        )
-                    },
-                    || panic!("must not read PNG when on-screen description already drifted"),
-                    |_, _| panic!("must not confirm after pre-occlusion stale rejection"),
+                    |_, _, _, _| panic!("must not check occlusion for a drifted window"),
+                    |_| panic!("must not check panel for a drifted window"),
                 )
                 .err(),
                 Some(SkipReason::Stale)
             );
         }
 
-        // Move, resize, close, and timeout detected during live post-crop confirmation fail closed.
-        for (confirmed, expected) in [
-            (Bounded::Ready(Some(moved)), SkipReason::Stale),
-            (Bounded::Ready(Some(resized)), SkipReason::Stale),
-            (Bounded::Ready(None), SkipReason::Stale),
+        // A window that turned transparent since `seen` is refused from the
+        // same snapshot.
+        let faded = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 0.0);
+        assert_eq!(
+            try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![main_display.clone()]),
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                |_| Bounded::Ready(Arc::from([faded])),
+                |_, _, _, _| panic!("must not check occlusion for a transparent window"),
+                |_| panic!("must not check panel for a transparent window"),
+            )
+            .err(),
+            Some(SkipReason::Transparent)
+        );
+
+        // Occlusion refusals pass through unchanged and skip the panel check
+        // (and with it any full window-list read).
+        for refusal in [
+            SkipReason::Occluded(OcclusionReason::Window { layer: 3 }),
+            SkipReason::Occluded(OcclusionReason::DockStrip),
+            SkipReason::Occluded(OcclusionReason::DockVisibleFrameUnavailable),
+            SkipReason::TimedOut,
+        ] {
+            assert_eq!(
+                try_crop_window_with(
+                    &target,
+                    false,
+                    deadline,
+                    Instant::now,
+                    &StepTracker::new(),
+                    |_| Bounded::Ready(vec![main_display.clone()]),
+                    |_, _| Bounded::Ready(Some(None)),
+                    || Some(png.clone()),
+                    |_| Bounded::Ready(Arc::from([target.clone()])),
+                    |_, _, _, _| Err(refusal),
+                    |_| panic!("must not check panel for an occluded window"),
+                )
+                .err(),
+                Some(refusal)
+            );
+        }
+
+        // An Open/Save panel is refused after the snapshot proved it unoccluded.
+        assert_eq!(
+            try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![main_display.clone()]),
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                |_| Bounded::Ready(Arc::from([target.clone()])),
+                |_, _, _, _| Ok(()),
+                |_| true,
+            )
+            .err(),
+            Some(SkipReason::OpenSavePanel)
+        );
+
+        // Parented, unknown-parent, off-main and timed-out lookups fail closed
+        // before the PNG or the window list is touched.
+        for (parent, expected) in [
+            (Bounded::Ready(Some(Some(9))), SkipReason::HasParent),
+            (Bounded::Ready(None), SkipReason::HasParent),
             (Bounded::TimedOut, SkipReason::TimedOut),
         ] {
             assert_eq!(
@@ -3146,13 +3688,83 @@ mod tests {
                     false,
                     deadline,
                     Instant::now,
+                    &StepTracker::new(),
                     |_| Bounded::Ready(vec![main_display.clone()]),
-                    |_, _| Bounded::Ready(Some(None)),
-                    |_| false,
-                    |_| Bounded::Ready(Arc::from([target.clone()])),
-                    |_, _, _, _| Ok(()),
-                    || Some(png.clone()),
-                    |_, _| confirmed,
+                    |_, _| parent,
+                    || panic!("must not read PNG"),
+                    |_| panic!("must not list windows"),
+                    |_, _, _, _| panic!("must not check occlusion"),
+                    |_| panic!("must not check panel"),
+                )
+                .err(),
+                Some(expected)
+            );
+        }
+        let secondary = displays::Display {
+            main: false,
+            ..main_display.clone()
+        };
+        assert_eq!(
+            try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![secondary]),
+                |_, _| panic!("must not query parent"),
+                || panic!("must not read PNG"),
+                |_| panic!("must not list windows"),
+                |_, _, _, _| panic!("must not check occlusion"),
+                |_| panic!("must not check panel"),
+            )
+            .err(),
+            Some(SkipReason::NotMainDisplay)
+        );
+
+        // A timed-out window list is a budget skip, never a crop.
+        assert_eq!(
+            try_crop_window_with(
+                &target,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![main_display.clone()]),
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                |_| Bounded::TimedOut,
+                |_, _, _, _| panic!("must not check occlusion"),
+                |_| panic!("must not check panel"),
+            )
+            .err(),
+            Some(SkipReason::TimedOut)
+        );
+
+        // Off-screen, transparent, non-normal-layer and off-Space candidates
+        // are refused before any lookup.
+        let offscreen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, false, 1.0);
+        let transparent = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 0.0);
+        let floating = win(10, 100, (10.0, 20.0, 30.0, 25.0), 3, true, 1.0);
+        for (seen, off_space, expected) in [
+            (&offscreen, false, SkipReason::OffScreen),
+            (&transparent, false, SkipReason::Transparent),
+            (&floating, false, SkipReason::NonNormalLayer),
+            (&target, true, SkipReason::OffSpace),
+        ] {
+            assert_eq!(
+                try_crop_window_with(
+                    seen,
+                    off_space,
+                    deadline,
+                    Instant::now,
+                    &StepTracker::new(),
+                    |_| panic!("must not query displays"),
+                    |_, _| panic!("must not query parent"),
+                    || panic!("must not read PNG"),
+                    |_| panic!("must not list windows"),
+                    |_, _, _, _| panic!("must not check occlusion"),
+                    |_| panic!("must not check panel"),
                 )
                 .err(),
                 Some(expected)
@@ -3161,17 +3773,66 @@ mod tests {
     }
 
     #[test]
-    fn try_crop_window_receives_full_remaining_deadline_without_sub_budget_cap() {
+    fn one_full_window_list_serves_indicator_fallback_and_panel_check() {
+        use std::cell::Cell;
+
+        let reads = Cell::new(0usize);
+        let full_list = OnceCell::new();
+        let all_windows = || {
+            full_list
+                .get_or_init(|| {
+                    reads.set(reads.get() + 1);
+                    vec![win(11, 100, (116.0, 116.0, 66.0, 20.0), 0, false, 1.0)]
+                })
+                .as_slice()
+        };
+        let t0 = Instant::now();
+
+        // An expired deadline fails closed without reading the list.
+        let mut expired = Some(all_windows);
+        assert_eq!(
+            indicators_from_full_list(&mut expired, t0, t0),
+            Bounded::TimedOut
+        );
+        assert_eq!(reads.get(), 0);
+
+        // The indicator fallback reads it once (here: no theme-widget window,
+        // so the pill stays unconfirmed) and a second ask fails closed.
+        let mut once = Some(all_windows);
+        assert_eq!(
+            indicators_from_full_list(&mut once, t0, t0 + Duration::from_secs(1)),
+            Bounded::Ready(HashSet::new())
+        );
+        assert_eq!(
+            indicators_from_full_list(&mut once, t0, t0 + Duration::from_secs(1)),
+            Bounded::TimedOut
+        );
+        assert_eq!(reads.get(), 1);
+
+        // The panel check in the same crop reuses that list.
+        assert_eq!(all_windows().len(), 1);
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn crop_runs_against_the_whole_capture_deadline() {
+        // A staged-frame crop is given the whole capture deadline: cutting it
+        // off early only handed a saturated WindowServer to cold native
+        // captures, which then failed too.
+        assert_eq!(VISIBLE_FRAME_MAX_WAIT, Duration::from_secs(2));
         let gate = Arc::new(SingleFlight::new(Duration::ZERO));
         let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
-        let main_display = displays::Display {
-            id: 1,
-            main: true,
-            frame: bounds(0.0, 0.0, 100.0, 80.0),
-            scale: Some(1.0),
-            mirrored: false,
-        };
-        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
+        let outer = Instant::now() + Duration::from_secs(5);
+        let (observed, _) = run_try_crop_window(&gate, &target, false, outer, |_, d, _, _| Ok(d));
+        assert_eq!(observed, Ok(outer));
+    }
+
+    #[test]
+    fn run_try_crop_window_bounds_worker_to_deadline_and_records_in_flight_step() {
+        use std::sync::mpsc;
+
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
 
         // Expired deadline and ineligible candidates fail before spawning work.
         let now = Instant::now();
@@ -3181,15 +3842,17 @@ mod tests {
                 &target,
                 false,
                 now - Duration::from_millis(10),
-                |_, _, _| panic!("expired deadline must not invoke worker"),
+                |_, _, _, _| panic!("expired deadline must not invoke worker"),
             )
+            .0
             .err(),
             Some(SkipReason::TimedOut)
         );
         assert_eq!(
-            run_try_crop_window::<u32, _>(&gate, &target, false, now, |_, _, _| {
+            run_try_crop_window::<u32, _>(&gate, &target, false, now, |_, _, _, _| {
                 panic!("zero remaining deadline must not invoke worker");
             })
+            .0
             .err(),
             Some(SkipReason::TimedOut)
         );
@@ -3199,78 +3862,175 @@ mod tests {
                 &target,
                 true,
                 now + Duration::from_secs(5),
-                |_, _, _| panic!("off-space candidate must not invoke worker"),
+                |_, _, _, _| panic!("off-space candidate must not invoke worker"),
             )
+            .0
             .err(),
             Some(SkipReason::OffSpace)
         );
 
-        // Full remaining deadline is forwarded verbatim to the worker and every
-        // crop stage (never halved or capped at 2.5 s).
-        for secs in [2, 5, 10, 30] {
-            let t0 = Instant::now();
-            let expected = t0 + Duration::from_secs(secs);
-            let observed = run_try_crop_window(&gate, &target, false, expected, |_, d, _| Ok(d))
-                .expect("worker runs");
-            assert_eq!(observed, expected, "deadline truncated for {secs} s budget");
-        }
+        // A worker blocked inside `winlist` is cut off at the deadline and its
+        // snapshot identifies the in-flight step.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let short_outer = started + Duration::from_millis(200);
+        let (res, timings) = run_try_crop_window::<u32, _>(
+            &gate,
+            &target,
+            false,
+            short_outer,
+            move |_, _, _, tracker| {
+                tracker.enter(CropStep::Winlist, Instant::now());
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                tracker.leave(CropStep::Winlist, Instant::now());
+                Ok(1)
+            },
+        );
+        let finished = Instant::now();
+        assert_eq!(res, Err(SkipReason::TimedOut));
+        assert!(
+            finished < short_outer + Duration::from_millis(500),
+            "worker cutoff overran outer deadline: {:?}",
+            finished.saturating_duration_since(started)
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(timings.active, Some(CropStep::Winlist));
+        assert!(timings.format_summary().contains("active=winlist"));
 
-        // A 5 s capture whose simulated clock reaches 4.4 s still completes
-        // cleanly and forwards the exact 5 s deadline to every stage.
+        release_tx.send(()).unwrap();
+        let wait_end = Instant::now() + Duration::from_secs(2);
+        while gate.is_in_flight() && Instant::now() < wait_end {
+            std::thread::yield_now();
+        }
+        assert!(!gate.is_in_flight());
+    }
+
+    #[test]
+    fn step_timings_emit_on_slow_and_timed_out_attempts_without_changing_json_schema() {
+        use std::cell::Cell;
+
+        let target = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let main_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(1.0),
+            mirrored: false,
+        };
+        let png = encode_rgba_png(100, 80, |_, _| [10, 20, 30, 255]);
         let t0 = Instant::now();
-        let five_s = t0 + Duration::from_secs(5);
-        let stage_deadlines = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&stage_deadlines);
-        let display_for_worker = main_display.clone();
-        let png_for_worker = png.clone();
-        let (_, confirmed) =
-            run_try_crop_window(&gate, &target, false, five_s, move |seen, deadline, _| {
-                let clock = std::cell::Cell::new(t0 + Duration::from_millis(3_500));
-                try_crop_window_with(
-                    &seen,
-                    false,
-                    deadline,
-                    || clock.get(),
-                    |d| {
-                        recorded.lock().unwrap().push(d);
-                        Bounded::Ready(vec![display_for_worker.clone()])
-                    },
-                    |_, d| {
-                        recorded.lock().unwrap().push(d);
-                        Bounded::Ready(Some(None))
-                    },
-                    |_| false,
-                    |d| {
-                        recorded.lock().unwrap().push(d);
-                        clock.set(t0 + Duration::from_millis(4_400));
-                        Bounded::Ready(Arc::from([seen.clone()]))
-                    },
-                    |_, _, _, d| {
-                        recorded.lock().unwrap().push(d);
-                        Ok(())
-                    },
-                    || Some(png_for_worker.clone()),
-                    |_, d| {
-                        recorded.lock().unwrap().push(d);
-                        Bounded::Ready(Some(seen.clone()))
-                    },
-                )
-            })
-            .expect("crop finishing at 4.4 s within 5 s deadline must succeed");
-        assert_eq!(confirmed, target);
-        assert_eq!(*stage_deadlines.lock().unwrap(), vec![five_s; 5]);
-        assert_eq!(VISIBLE_FRAME_MAX_WAIT, Duration::from_secs(2));
+        let deadline = t0 + Duration::from_secs(5);
+        let clock = Cell::new(t0);
+        let advance = |ms: u64| clock.set(clock.get() + Duration::from_millis(ms));
+        let tracker = StepTracker::new();
+
+        try_crop_window_with(
+            &target,
+            false,
+            deadline,
+            || clock.get(),
+            &tracker,
+            |_| {
+                advance(11);
+                Bounded::Ready(vec![main_display.clone()])
+            },
+            |_, _| {
+                advance(22);
+                Bounded::Ready(Some(None))
+            },
+            || {
+                advance(66);
+                Some(png.clone())
+            },
+            |_| {
+                advance(400);
+                Bounded::Ready(Arc::from([target.clone()]))
+            },
+            |_, _, _, _| {
+                advance(55);
+                Ok(())
+            },
+            |_| {
+                advance(33);
+                false
+            },
+        )
+        .expect("crop succeeds");
+
+        let timings = tracker.snapshot(clock.get());
+        assert_eq!(timings.displays_ms, 11);
+        assert_eq!(timings.parent_ms, 22);
+        assert_eq!(timings.panel_ms, 33);
+        assert_eq!(timings.winlist_ms, 400);
+        assert_eq!(timings.dock_ms, 55);
+        assert_eq!(timings.read_crop_ms, 66);
+        // Post-crop confirmation reuses the window-list snapshot: no IPC.
+        assert_eq!(timings.verify_ms, 0);
+        assert_eq!(timings.active, None);
+
+        // Fast Ok (<= 500 ms) omits `detail` completely.
+        let fast_ok = serde_json::to_value(ok_attempt(500, &timings)).unwrap();
+        let fast_ok_obj = fast_ok.as_object().unwrap();
+        assert_eq!(fast_ok_obj.len(), 3);
+        assert_eq!(fast_ok["backend"], "shared_display");
+        assert_eq!(fast_ok["ms"], 500);
+        assert_eq!(fast_ok["outcome"], "ok");
+        assert!(!fast_ok_obj.contains_key("detail"));
+
+        // Slow Ok (> 500 ms) emits concise per-step timing inside `detail` without
+        // adding extra JSON keys beyond the standard `ShotAttempt` schema.
+        let slow_ok = serde_json::to_value(ok_attempt(501, &timings)).unwrap();
+        let slow_ok_obj = slow_ok.as_object().unwrap();
+        assert_eq!(slow_ok_obj.len(), 4);
+        assert_eq!(slow_ok["outcome"], "ok");
+        assert_eq!(
+            slow_ok["detail"],
+            "displays_ms=11 parent_ms=22 panel_ms=33 winlist_ms=400 dock_ms=55 read_crop_ms=66 verify_ms=0"
+        );
+
+        // Fast non-timeout skip keeps plain reason text; slow skip and any
+        // timeout append the timing breakdown.
+        let fast_skip = skip_attempt_with_timings(
+            SkipReason::Occluded(OcclusionReason::Window { layer: 0 }),
+            500,
+            Some(&timings),
+        );
+        assert_eq!(fast_skip.detail.as_deref(), Some("occluded: layer 0"));
+
+        let slow_skip = skip_attempt_with_timings(SkipReason::Stale, 664, Some(&timings));
+        assert_eq!(
+            slow_skip.detail.as_deref(),
+            Some(
+                "stale (displays_ms=11 parent_ms=22 panel_ms=33 winlist_ms=400 dock_ms=55 read_crop_ms=66 verify_ms=0)"
+            )
+        );
+
+        let timed_out_json = serde_json::to_value(skip_attempt_with_timings(
+            SkipReason::TimedOut,
+            40,
+            Some(&timings),
+        ))
+        .unwrap();
+        assert_eq!(timed_out_json.as_object().unwrap().len(), 4);
+        assert_eq!(timed_out_json["outcome"], "skipped_budget");
+        assert_eq!(
+            timed_out_json["detail"],
+            "timed_out (displays_ms=11 parent_ms=22 panel_ms=33 winlist_ms=400 dock_ms=55 read_crop_ms=66 verify_ms=0)"
+        );
     }
 
     #[test]
     fn run_bounded_crop_cuts_off_stalled_leader_and_recovers_once_released() {
         use std::sync::mpsc;
+        const P: Duration = WEDGED_WORKER_AFTER;
 
         let gate = Arc::new(SingleFlight::new(Duration::ZERO));
 
         // Already-expired deadline returns TimedOut without spawning work.
         assert_eq!(
-            run_bounded_crop::<u32, _>(&gate, Instant::now() - Duration::from_millis(1), |_| {
+            run_bounded_crop::<u32, _>(&gate, Instant::now() - Duration::from_millis(1), P, |_| {
                 panic!("expired deadline must not invoke work");
             })
             .err(),
@@ -3283,12 +4043,17 @@ mod tests {
         let saw_gave_up = Arc::new(AtomicBool::new(false));
         let saw_flag = Arc::clone(&saw_gave_up);
         let started = Instant::now();
-        let first = run_bounded_crop(&gate, started + Duration::from_millis(25), move |gave_up| {
-            entered_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            saw_flag.store(gave_up.load(Ordering::Acquire), Ordering::Release);
-            Ok::<u32, SkipReason>(1)
-        });
+        let first = run_bounded_crop(
+            &gate,
+            started + Duration::from_millis(25),
+            P,
+            move |gave_up| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                saw_flag.store(gave_up.load(Ordering::Acquire), Ordering::Release);
+                Ok::<u32, SkipReason>(1)
+            },
+        );
         assert_eq!(first, Err(SkipReason::TimedOut));
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -3296,33 +4061,51 @@ mod tests {
         );
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // A concurrent caller arriving while the first worker is stalled gets
-        // WorkerStalled immediately instead of burning its own deadline.
+        // A caller arriving while that worker is recently stalled queues for
+        // its turn (WindowServer is slow, not wedged). If the worker is still
+        // blocked when the caller's own deadline passes, that is a timeout,
+        // which ends the capture without native fallback.
         let second_started = Instant::now();
-        let second =
-            run_bounded_crop::<u32, _>(&gate, second_started + Duration::from_secs(5), |_| {
-                panic!("stalled gate must not start a second worker");
-            });
-        assert_eq!(second, Err(SkipReason::WorkerStalled));
+        let second = run_bounded_crop::<u32, _>(
+            &gate,
+            second_started + Duration::from_millis(100),
+            P,
+            |_| panic!("stalled gate must not start a second worker"),
+        );
+        assert_eq!(second, Err(SkipReason::TimedOut));
+        assert!(second_started.elapsed() >= Duration::from_millis(100));
         assert!(second_started.elapsed() < Duration::from_secs(1));
 
-        // Releasing the stalled worker sets `gave_up` and reopens the gate.
-        release_tx.send(()).unwrap();
-        let wait_end = Instant::now() + Duration::from_secs(2);
-        while gate.is_in_flight() && Instant::now() < wait_end {
-            std::thread::yield_now();
-        }
-        assert!(!gate.is_in_flight());
-        assert!(saw_gave_up.load(Ordering::Acquire));
+        // Once the stall is older than the patience, the worker is wedged:
+        // refused at once with WorkerStalled, which hands off to native.
+        std::thread::sleep(Duration::from_millis(30));
+        let wedged_started = Instant::now();
+        let wedged = run_bounded_crop::<u32, _>(
+            &gate,
+            wedged_started + Duration::from_secs(5),
+            Duration::from_millis(10),
+            |_| panic!("wedged gate must not start a second worker"),
+        );
+        assert_eq!(wedged, Err(SkipReason::WorkerStalled));
+        assert!(wedged_started.elapsed() < Duration::from_secs(1));
 
-        let third = run_bounded_crop(&gate, Instant::now() + Duration::from_secs(2), |_| {
+        // A queued caller runs as soon as the stalled worker returns, and the
+        // worker saw that its caller gave up.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            release_tx.send(()).unwrap();
+        });
+        let third = run_bounded_crop(&gate, Instant::now() + Duration::from_secs(2), P, |_| {
             Ok::<u32, SkipReason>(42)
         });
         assert_eq!(third, Ok(42));
+        releaser.join().unwrap();
+        assert!(saw_gave_up.load(Ordering::Acquire));
+        assert!(!gate.is_in_flight());
 
         // Panicking worker maps to WorkerFailed and reopens the gate.
         let panicked =
-            run_bounded_crop::<u32, _>(&gate, Instant::now() + Duration::from_secs(2), |_| {
+            run_bounded_crop::<u32, _>(&gate, Instant::now() + Duration::from_secs(2), P, |_| {
                 panic!("simulated worker panic");
             });
         assert_eq!(panicked, Err(SkipReason::WorkerFailed));
@@ -3360,6 +4143,7 @@ mod tests {
                 &target,
                 &display,
                 &[dock.clone(), pill.clone(), occluder, target.clone()],
+                true,
                 |_| panic!("is_dock_pid must not run when a definitive occluder exists"),
                 |_| panic!("visible_frame must not run when a definitive occluder exists"),
                 |_| panic!("window_parent must not run when a definitive occluder exists"),
@@ -3381,6 +4165,7 @@ mod tests {
                     &target,
                     &display,
                     &list,
+                    true,
                     |_| panic!("is_dock_pid must not run when target is missing or stale"),
                     |_| panic!("visible_frame must not run when target is missing or stale"),
                     |_| panic!("window_parent must not run when target is missing or stale"),
@@ -3407,6 +4192,7 @@ mod tests {
                 &target,
                 &display,
                 &[spoofed_dock, pill, target.clone()],
+                true,
                 |pid| pid == DOCK_PID,
                 |_| panic!("visible_frame must not run for spoofed Dock PID"),
                 |_| panic!("window_parent must not run after spoofed Dock fails"),
@@ -3417,5 +4203,445 @@ mod tests {
                 layer: DOCK_WINDOW_LAYER
             }))
         );
+    }
+
+    fn frame_info(
+        display: (f64, f64, f64, f64, u32, u32, f64),
+        windows: Option<Vec<cua_driver_core::display_frame_info::FrameWindow>>,
+        windows_truncated: bool,
+    ) -> DisplayFrameInfo {
+        let (x, y, width, height, pixel_width, pixel_height, scale) = display;
+        DisplayFrameInfo {
+            display: cua_driver_core::display_frame_info::FrameDisplay {
+                id: 1,
+                x,
+                y,
+                width,
+                height,
+                pixel_width,
+                pixel_height,
+                scale,
+            },
+            windows,
+            windows_truncated,
+        }
+    }
+
+    fn listed(
+        window_id: u32,
+        pid: i32,
+        (x, y, width, height): (f64, f64, f64, f64),
+        layer: i32,
+        alpha: Option<f64>,
+    ) -> cua_driver_core::display_frame_info::FrameWindow {
+        cua_driver_core::display_frame_info::FrameWindow {
+            window_id,
+            pid,
+            layer,
+            x,
+            y,
+            width,
+            height,
+            alpha,
+        }
+    }
+
+    const MAIN_2X: (f64, f64, f64, f64, u32, u32, f64) = (0.0, 0.0, 100.0, 80.0, 200, 160, 2.0);
+
+    #[test]
+    fn caller_metadata_converts_display_geometry_and_window_list() {
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 0.75);
+        let info = frame_info(
+            MAIN_2X,
+            Some(vec![
+                listed(5, 200, (60.0, 0.0, 20.0, 20.0), 0, None),
+                listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, None),
+                listed(3, 300, (0.0, 0.0, 100.0, 80.0), -2147483624, Some(0.0)),
+            ]),
+            false,
+        );
+        let metadata = caller_metadata(&info, &seen).expect("main display metadata converts");
+        assert_eq!(
+            metadata.display,
+            displays::Display {
+                id: 1,
+                main: true,
+                frame: bounds(0.0, 0.0, 100.0, 80.0),
+                scale: Some(2.0),
+                mirrored: false,
+            }
+        );
+        assert_eq!(metadata.pixels, (200, 160));
+        let windows = metadata.windows.expect("list reaches the target");
+        assert_eq!(
+            windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
+            [5, 10, 3],
+            "front-to-back order is kept"
+        );
+        assert_eq!(
+            windows[0],
+            WindowDescription {
+                window_id: 5,
+                pid: 200,
+                app_name: String::new(),
+                title: String::new(),
+                bounds: bounds(60.0, 0.0, 20.0, 20.0),
+                layer: 0,
+                is_on_screen: true,
+                alpha: 1.0,
+            },
+            "unknown alpha counts as opaque"
+        );
+        assert_eq!(
+            windows[1], seen,
+            "target keeps the names and alpha read for `seen`"
+        );
+        assert_eq!(windows[2].alpha, 0.0);
+    }
+
+    #[test]
+    fn caller_metadata_ignores_other_displays_and_lists_that_miss_the_target() {
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let target = listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, Some(1.0));
+        let other = listed(5, 200, (60.0, 0.0, 20.0, 20.0), 0, Some(1.0));
+
+        // Only the main display has a (0, 0) origin.
+        for origin in [(-100.0, 0.0), (0.0, 80.0), (1280.0, 0.0)] {
+            let display = (origin.0, origin.1, 100.0, 80.0, 200, 160, 2.0);
+            let info = frame_info(display, Some(vec![target.clone()]), false);
+            assert_eq!(caller_metadata(&info, &seen), None, "{origin:?}");
+        }
+
+        // A truncated list still proves occlusion when it reaches the target:
+        // everything in front of it is listed.
+        let truncated = frame_info(MAIN_2X, Some(vec![other.clone(), target.clone()]), true);
+        assert_eq!(
+            caller_metadata(&truncated, &seen)
+                .unwrap()
+                .windows
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Without the target (truncated or not) or without a list, the
+        // display is still used but the snapshot comes from WindowServer.
+        for info in [
+            frame_info(MAIN_2X, Some(vec![other.clone()]), true),
+            frame_info(MAIN_2X, Some(vec![other.clone()]), false),
+            frame_info(MAIN_2X, Some(vec![]), false),
+            frame_info(MAIN_2X, None, false),
+        ] {
+            let metadata = caller_metadata(&info, &seen).expect("display still converts");
+            assert_eq!(metadata.windows, None, "{info:?}");
+            assert_eq!(metadata.display.frame, bounds(0.0, 0.0, 100.0, 80.0));
+        }
+    }
+
+    #[test]
+    fn crop_sources_answer_from_metadata_and_fall_back_per_lookup() {
+        use std::cell::Cell;
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Full metadata: neither live lookup runs.
+        let full = frame_info(
+            MAIN_2X,
+            Some(vec![listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, None)]),
+            false,
+        );
+        let metadata = caller_metadata(&full, &seen).unwrap();
+        let sources = crop_sources(
+            Some(metadata.clone()),
+            |_| panic!("display list must come from display_frame_info"),
+            |_| panic!("window list must come from display_frame_info"),
+        );
+        assert!(!sources.names_listed);
+        let Bounded::Ready(displays) = (sources.displays)(deadline) else {
+            panic!("metadata answers at once");
+        };
+        assert_eq!(displays, vec![metadata.display.clone()]);
+        let Bounded::Ready(windows) = (sources.on_screen)(deadline) else {
+            panic!("metadata answers at once");
+        };
+        assert!(Arc::ptr_eq(&windows, metadata.windows.as_ref().unwrap()));
+
+        // Display only (no list, or a list that misses the target): the
+        // occlusion snapshot comes from WindowServer, names included.
+        let live_scans = Cell::new(0);
+        let display_only = caller_metadata(&frame_info(MAIN_2X, None, true), &seen).unwrap();
+        let sources = crop_sources(
+            Some(display_only),
+            |_| panic!("display must come from display_frame_info"),
+            |_| {
+                live_scans.set(live_scans.get() + 1);
+                Bounded::Ready(Arc::from([seen.clone()]))
+            },
+        );
+        assert!(sources.names_listed);
+        assert!(matches!((sources.displays)(deadline), Bounded::Ready(_)));
+        assert!(matches!((sources.on_screen)(deadline), Bounded::Ready(_)));
+        assert_eq!(live_scans.get(), 1);
+
+        // No metadata: both lookups are live, exactly as before.
+        let live_displays = Cell::new(0);
+        let sources = crop_sources(
+            None,
+            |_| {
+                live_displays.set(live_displays.get() + 1);
+                Bounded::TimedOut
+            },
+            |_| {
+                live_scans.set(live_scans.get() + 1);
+                Bounded::TimedOut
+            },
+        );
+        assert!(sources.names_listed);
+        assert!(matches!((sources.displays)(deadline), Bounded::TimedOut));
+        assert!(matches!((sources.on_screen)(deadline), Bounded::TimedOut));
+        assert_eq!((live_displays.get(), live_scans.get()), (1, 2));
+    }
+
+    #[test]
+    fn caller_metadata_crop_matches_the_live_path_pixel_for_pixel() {
+        // A 2x staged frame whose every pixel encodes its own position.
+        let png = encode_rgba_png(200, 160, |x, y| [x as u8, y as u8, (x ^ y) as u8, 255]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cases = [
+            win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0),
+            win(10, 100, (0.0, 0.0, 100.0, 80.0), 0, true, 1.0),
+            win(10, 100, (10.5, 20.5, 30.0, 25.5), 0, true, 1.0),
+            win(10, 100, (70.0, 55.0, 30.0, 25.0), 0, true, 1.0),
+        ];
+        let behind = win(7, 300, (0.0, 0.0, 100.0, 80.0), 0, true, 1.0);
+        // In front of every target but fully transparent, so never covering.
+        let beside = win(5, 200, (0.0, 0.0, 5.0, 5.0), 0, true, 0.0);
+        let live_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(2.0),
+            mirrored: false,
+        };
+        let as_listed = |w: &WindowDescription| {
+            let b = &w.bounds;
+            listed(
+                w.window_id,
+                w.pid,
+                (b.x, b.y, b.width, b.height),
+                w.layer,
+                Some(w.alpha),
+            )
+        };
+        for seen in cases {
+            let live_list: Arc<[WindowDescription]> =
+                Arc::from([beside.clone(), seen.clone(), behind.clone()]);
+            let check = |names_listed: bool| {
+                move |target: &WindowDescription,
+                      display_frame: &WindowBounds,
+                      front_to_back: &[WindowDescription],
+                      _: Instant| {
+                    check_unoccluded_bounded(
+                        target,
+                        display_frame,
+                        front_to_back,
+                        names_listed,
+                        |_| false,
+                        |_| panic!("no Dock window in this list"),
+                        |_| panic!("no indicator candidate in this list"),
+                        |_| HashSet::new(),
+                        || panic!("no indicator candidate in this list"),
+                    )
+                }
+            };
+
+            let (live_raw, live_now) = try_crop_window_with(
+                &seen,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![live_display.clone()]),
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                |_| Bounded::Ready(Arc::clone(&live_list)),
+                check(true),
+                |_| false,
+            )
+            .expect("live crop succeeds");
+
+            let info = frame_info(
+                MAIN_2X,
+                Some(live_list.iter().map(as_listed).collect()),
+                false,
+            );
+            let sources = crop_sources(
+                caller_metadata(&info, &seen),
+                |_| panic!("live display lookup must not run"),
+                |_| panic!("live window scan must not run"),
+            );
+            let (fast_raw, fast_now) = try_crop_window_with(
+                &seen,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                sources.displays,
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                sources.on_screen,
+                check(sources.names_listed),
+                |_| false,
+            )
+            .expect("metadata crop succeeds");
+
+            assert_eq!(fast_raw.native, live_raw.native, "{seen:?}");
+            assert_eq!(fast_raw.image, live_raw.image, "{seen:?}");
+            assert_eq!(fast_now, live_now, "{seen:?}");
+            let b = &seen.bounds;
+            let origin = ((b.x * 2.0).round() as u8, (b.y * 2.0).round() as u8);
+            assert_eq!(&fast_raw.image.pixels[..2], &[origin.0, origin.1]);
+        }
+    }
+
+    #[test]
+    fn caller_window_list_still_refuses_stale_and_covered_targets() {
+        let png = encode_rgba_png(200, 160, |_, _| [10, 20, 30, 255]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let run = |windows: Vec<cua_driver_core::display_frame_info::FrameWindow>,
+                   truncated: bool| {
+            let sources = crop_sources(
+                caller_metadata(&frame_info(MAIN_2X, Some(windows), truncated), &seen),
+                |_| panic!("live display lookup must not run"),
+                |_| Bounded::Ready(Arc::from([seen.clone()])),
+            );
+            let names_listed = sources.names_listed;
+            try_crop_window_with(
+                &seen,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                sources.displays,
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                sources.on_screen,
+                |target, display_frame, front_to_back, _| {
+                    check_unoccluded_bounded(
+                        target,
+                        display_frame,
+                        front_to_back,
+                        names_listed,
+                        |_| false,
+                        |_| panic!("no Dock window here"),
+                        |_| Bounded::Ready(None),
+                        |_| HashSet::new(),
+                        || Bounded::Ready(HashSet::new()),
+                    )
+                },
+                |_| false,
+            )
+            .map(|(_, now)| now)
+        };
+        let target = listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, Some(1.0));
+
+        // Covered in the caller's list, even when the list is truncated.
+        for truncated in [false, true] {
+            let cover = listed(5, 200, (20.0, 25.0, 10.0, 10.0), 0, None);
+            assert_eq!(
+                run(vec![cover, target.clone()], truncated),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+            );
+        }
+        // Moved, resized or re-owned between the frame and `seen`: stale.
+        for drifted in [
+            listed(10, 100, (12.0, 20.0, 30.0, 25.0), 0, Some(1.0)),
+            listed(10, 100, (10.0, 20.0, 31.0, 25.0), 0, Some(1.0)),
+            listed(10, 101, (10.0, 20.0, 30.0, 25.0), 0, Some(1.0)),
+            listed(10, 100, (10.0, 20.0, 30.0, 25.0), 3, Some(1.0)),
+        ] {
+            assert_eq!(run(vec![drifted], false), Err(SkipReason::Stale));
+        }
+        // Transparent in the caller's list.
+        assert_eq!(
+            run(
+                vec![listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, Some(0.0))],
+                false
+            ),
+            Err(SkipReason::Transparent)
+        );
+        // Truncated before the target: the live snapshot (unoccluded) decides.
+        let far = listed(5, 200, (90.0, 70.0, 5.0, 5.0), 0, None);
+        assert_eq!(run(vec![far.clone()], true), Ok(seen.clone()));
+        // Behind-the-target windows never matter.
+        let behind = listed(7, 300, (0.0, 0.0, 100.0, 80.0), 0, None);
+        assert_eq!(run(vec![far, target, behind], true), Ok(seen.clone()));
+    }
+
+    #[test]
+    fn unnamed_dock_backing_window_is_accepted_only_from_caller_lists() {
+        const DOCK_PID: i32 = 501;
+        let display = bounds(0.0, 0.0, 100.0, 80.0);
+        let target = win(10, 100, (10.0, 10.0, 30.0, 25.0), 0, true, 1.0);
+        let unnamed_dock = WindowDescription {
+            app_name: String::new(),
+            title: String::new(),
+            ..win(
+                3,
+                DOCK_PID,
+                (0.0, 0.0, 100.0, 80.0),
+                DOCK_WINDOW_LAYER,
+                true,
+                1.0,
+            )
+        };
+        let list = [unnamed_dock.clone(), target.clone()];
+        let check = |names_listed: bool, dock_pid: i32, usable: WindowBounds| {
+            check_unoccluded_bounded(
+                &target,
+                &display,
+                &list,
+                names_listed,
+                |pid| pid == dock_pid,
+                |_| Bounded::Ready(Some(usable.clone())),
+                |_| Bounded::Ready(None),
+                |_| HashSet::new(),
+                || Bounded::Ready(HashSet::new()),
+            )
+        };
+        let visible = bounds(0.0, 0.0, 100.0, 70.0);
+        // Caller list: no names to compare, so layer, frame, Dock executable
+        // and visibleFrame decide.
+        assert_eq!(check(false, DOCK_PID, visible.clone()), Ok(()));
+        assert_eq!(
+            check(false, DOCK_PID, bounds(0.0, 0.0, 100.0, 30.0)),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+        assert_eq!(
+            check(false, 999, visible.clone()),
+            Err(SkipReason::Occluded(OcclusionReason::Window {
+                layer: DOCK_WINDOW_LAYER
+            })),
+            "a non-Dock process is still an occluder"
+        );
+        // Live list: names are still required, exactly as before.
+        assert_eq!(
+            check(true, DOCK_PID, visible),
+            Err(SkipReason::Occluded(OcclusionReason::Window {
+                layer: DOCK_WINDOW_LAYER
+            }))
+        );
+    }
+
+    #[test]
+    fn png_dimensions_reads_the_header_only() {
+        let png = encode_rgba_png(200, 160, |_, _| [0, 0, 0, 255]);
+        assert_eq!(png_dimensions(&png), Some((200, 160)));
+        assert_eq!(png_dimensions(&png[..20]), None);
+        assert_eq!(png_dimensions(b"not a png at all, not even close"), None);
+        let mut wrong_chunk = png.clone();
+        wrong_chunk[12..16].copy_from_slice(b"IDAT");
+        assert_eq!(png_dimensions(&wrong_chunk), None);
     }
 }

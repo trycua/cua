@@ -3,8 +3,10 @@
 //!
 //! `public_url` on a local sandbox returns `http://127.0.0.1:<port>/s/<token>/`.
 //! Requests under that prefix are forwarded to the service's loopback port
-//! (the prefix is stripped); anything else answers 404, an expired or
-//! revoked token 410. The `cua daemon` hosts the table so URLs outlive the
+//! (the prefix is stripped); anything else answers 404, an expired
+//! token 410. The port belongs to the sandbox only while the run it was shared
+//! from lasts, so every request asks for that too ([`Gate`]): 503 while the
+//! sandbox is off, 410 once it is gone or listens elsewhere. The `cua daemon` hosts the table so URLs outlive the
 //! process that created them; an embedded runtime asks the daemon (starting
 //! it when it can) and hosts the proxy itself only as a fallback.
 
@@ -12,7 +14,9 @@ use crate::{Error, Result};
 use cua_sandbox_core::proxy::{self, Callers, HttpProxy, ProxyRoute, RouteDecision, RouteFuture};
 use std::{
     collections::HashMap,
+    future::Future,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -39,13 +43,29 @@ pub struct PublicUrl {
     pub provider_details: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug)]
+/// Whether a sandbox's port is still its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Passage {
+    /// The sandbox runs where it did when the URL was made.
+    Open,
+    /// It is off: another program may have its port by now. The URL works
+    /// again if the sandbox comes back on the same port.
+    Off,
+    /// It is gone, or runs on another port: the URL leads nowhere.
+    Ended,
+}
+
+/// Asks for the [`Passage`] of one URL.
+pub(crate) type Gate = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Passage> + Send>> + Send + Sync>;
+
+#[derive(Clone)]
 struct Share {
     id: String,
     upstream: String,
     expires_at: SystemTime,
     sandbox: String,
     service: String,
+    gate: Gate,
 }
 
 #[derive(Default)]
@@ -100,8 +120,8 @@ impl Shares {
         }
         let table = self.table.clone();
         let router = Arc::new(move |pq: &str| -> RouteFuture {
-            let d = route(&table, pq, SystemTime::now());
-            Box::pin(async move { d })
+            let (table, pq) = (table.clone(), pq.to_string());
+            Box::pin(async move { route(&table, &pq, SystemTime::now()).await })
         });
         // The token in each URL is the credential, and the proxy adds none.
         let start = |addr| HttpProxy::start(addr, Callers::RouterChecked, router.clone());
@@ -123,13 +143,15 @@ impl Shares {
         Ok(url)
     }
 
-    /// Shares `upstream` (a loopback `http://` URL) for `ttl`.
-    pub async fn create(
+    /// Shares `upstream` (a loopback `http://` URL) for `ttl`, as long as
+    /// `gate` lets requests through.
+    pub(crate) async fn create(
         &self,
         upstream: &str,
         ttl: Duration,
         sandbox: &str,
         service: &str,
+        gate: Gate,
     ) -> Result<PublicUrl> {
         proxy::require_loopback_http(upstream)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
@@ -149,6 +171,7 @@ impl Shares {
             expires_at,
             sandbox: sandbox.into(),
             service: service.into(),
+            gate,
         };
         {
             let mut t = self.table.lock().unwrap();
@@ -196,7 +219,7 @@ impl Shares {
     }
 }
 
-fn route(table: &Mutex<Table>, pq: &str, now: SystemTime) -> RouteDecision {
+async fn route(table: &Mutex<Table>, pq: &str, now: SystemTime) -> RouteDecision {
     let not_found = || RouteDecision::Refuse(404, "not found".into());
     let Some(rest) = pq.strip_prefix("/s/") else {
         return not_found();
@@ -205,13 +228,27 @@ fn route(table: &Mutex<Table>, pq: &str, now: SystemTime) -> RouteDecision {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let mut t = table.lock().unwrap();
-    let Some(share) = t.by_token.get(token).cloned() else {
+    let refuse_for_good = |why: &str| {
+        table.lock().unwrap().by_token.remove(token);
+        RouteDecision::Refuse(410, why.into())
+    };
+    let found = table.lock().unwrap().by_token.get(token).cloned();
+    let Some(share) = found else {
         return not_found();
     };
     if share.expires_at <= now {
-        t.by_token.remove(token);
-        return RouteDecision::Refuse(410, "this URL has expired".into());
+        return refuse_for_good("this URL has expired");
+    }
+    match (share.gate)().await {
+        Passage::Open => {}
+        Passage::Off => {
+            return RouteDecision::Refuse(503, "the sandbox behind this URL is not running".into());
+        }
+        Passage::Ended => {
+            return refuse_for_good(
+                "the sandbox behind this URL is gone or restarted; make a new URL",
+            );
+        }
     }
     let tail = if tail.starts_with('?') {
         format!("/{tail}")
@@ -228,6 +265,10 @@ fn route(table: &Mutex<Table>, pq: &str, now: SystemTime) -> RouteDecision {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn open() -> Gate {
+        Arc::new(|| Box::pin(async { Passage::Open }))
+    }
 
     async fn get(url: &str) -> (u16, String) {
         let u = url::Url::parse(url).unwrap();
@@ -285,7 +326,7 @@ mod tests {
         let (shares, up) = (shares.clone(), up.to_string());
         tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(shares.create(&up, DEFAULT_TTL, "sb", "web"))
+            rt.block_on(shares.create(&up, DEFAULT_TTL, "sb", "web", open()))
                 .unwrap()
         })
         .await
@@ -306,12 +347,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        let new = shares.create(&up, DEFAULT_TTL, "sb", "web").await.unwrap();
+        let new = shares
+            .create(&up, DEFAULT_TTL, "sb", "web", open())
+            .await
+            .unwrap();
         assert_eq!(get(&new.url).await.0, 200);
         assert_eq!(port(&new), port(&old));
         assert_eq!(get(&old.url).await.0, 200);
         // A running proxy is kept.
-        let third = shares.create(&up, DEFAULT_TTL, "sb", "web").await.unwrap();
+        let third = shares
+            .create(&up, DEFAULT_TTL, "sb", "web", open())
+            .await
+            .unwrap();
         assert_eq!(port(&third), port(&new));
     }
 
@@ -323,7 +370,10 @@ mod tests {
         let _taken = tokio::net::TcpListener::bind(("127.0.0.1", port(&old)))
             .await
             .unwrap();
-        let new = shares.create(&up, DEFAULT_TTL, "sb", "web").await.unwrap();
+        let new = shares
+            .create(&up, DEFAULT_TTL, "sb", "web", open())
+            .await
+            .unwrap();
         assert_ne!(port(&new), port(&old));
         assert_eq!(get(&new.url).await.0, 200);
     }
@@ -333,7 +383,7 @@ mod tests {
         let shares = Shares::default();
         let up = upstream().await;
         let u = shares
-            .create(&up, Duration::from_secs(60), "sb", "mcp")
+            .create(&up, Duration::from_secs(60), "sb", "mcp", open())
             .await
             .unwrap();
         assert!(
@@ -359,7 +409,7 @@ mod tests {
         assert!(!shares.revoke(&u.id));
         // Expiry.
         let short = shares
-            .create(&up, Duration::from_millis(1), "sb", "mcp")
+            .create(&up, Duration::from_millis(1), "sb", "mcp", open())
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -367,13 +417,26 @@ mod tests {
         // Only loopback http upstreams, bounded TTLs.
         assert!(
             shares
-                .create("http://10.1.1.1:80", DEFAULT_TTL, "sb", "x")
+                .create("http://10.1.1.1:80", DEFAULT_TTL, "sb", "x", open())
                 .await
                 .is_err()
         );
-        assert!(shares.create(&up, Duration::ZERO, "sb", "x").await.is_err());
-        assert!(shares.create(&up, MAX_TTL * 2, "sb", "x").await.is_err());
-        let again = shares.create(&up, DEFAULT_TTL, "sb2", "x").await.unwrap();
+        assert!(
+            shares
+                .create(&up, Duration::ZERO, "sb", "x", open())
+                .await
+                .is_err()
+        );
+        assert!(
+            shares
+                .create(&up, MAX_TTL * 2, "sb", "x", open())
+                .await
+                .is_err()
+        );
+        let again = shares
+            .create(&up, DEFAULT_TTL, "sb2", "x", open())
+            .await
+            .unwrap();
         shares.revoke_sandbox("sb2");
         assert_eq!(get(&again.url).await.0, 404);
     }

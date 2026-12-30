@@ -37,17 +37,27 @@ public final class StreamPiPController: NSObject, ObservableObject, NSWindowDele
     private var ownedSession: LiveStreamSession?
     private var sizeWatch: AnyCancellable?
 
+    /// Every controller whose panel is open. This is what keeps an open panel
+    /// alive: the view that opened it may go away first, and a panel nobody
+    /// holds leaves its session streaming with no way to stop it.
+    private static var open: [StreamPiPController] = []
+
+    /// The controller whose panel shows `session`, if one is open.
+    public static func presenting(_ session: LiveStreamSession) -> StreamPiPController? {
+        open.first { $0.session === session }
+    }
+
     /// The session on screen in the panel, shared or owned.
     public var session: LiveStreamSession? { ownedSession ?? sharedSession }
 
-    /// Pop the stream out into a floating panel.
+    /// Pop the stream out into a floating panel. A panel open on another
+    /// session closes first.
     public func popOut(session: LiveStreamSession, interactive: Bool = true) {
-        if let panel {
+        if let panel, self.session === session {
             if Self.presentsPanels { panel.makeKeyAndOrderFront(nil) }
-            isOpen = true
-            session.isPoppedOut = true
             return
         }
+        if panel != nil { popIn() }
         self.sharedSession = session
         self.source = session.source
         self.ownsSession = false
@@ -56,14 +66,15 @@ public final class StreamPiPController: NSObject, ObservableObject, NSWindowDele
 
     /// Pop out one source on a session of its own: a single window of the
     /// Space (or its desktop) streamed independently of the app's session.
-    /// The session starts now and stops when the panel closes.
+    /// The session starts now and stops when the panel closes. A panel open
+    /// on another source closes first.
     public func popOut(provider: SpaceStreamSourceProviding, source: StreamSource,
                        interactive: Bool = true) {
-        if let panel {
+        if let panel, self.source.pipKey == source.pipKey {
             if Self.presentsPanels { panel.makeKeyAndOrderFront(nil) }
-            isOpen = true
             return
         }
+        if panel != nil { popIn() }
         let session = LiveStreamSession(provider: provider)
         self.ownedSession = session
         self.source = source
@@ -115,19 +126,23 @@ public final class StreamPiPController: NSObject, ObservableObject, NSWindowDele
             }
 
         self.panel = panel
+        Self.open.append(self)
         isOpen = true
         session.isPoppedOut = true
     }
 
     /// Pop back in. A shared session keeps streaming; an owned one stops.
     public func popIn() {
-        let panel = self.panel
-        self.panel = nil
-        panel?.delegate = nil
-        panel?.orderOut(nil)
-        panel?.contentView = nil
-        panel?.close()
-        finish()
+        // The panel's content may hold the last reference to a shared session.
+        withExtendedLifetime(session) {
+            let panel = self.panel
+            self.panel = nil
+            panel?.delegate = nil
+            panel?.orderOut(nil)
+            panel?.contentView = nil
+            panel?.close()
+            finish()
+        }
     }
 
     public func toggle(session: LiveStreamSession) {
@@ -142,8 +157,9 @@ public final class StreamPiPController: NSObject, ObservableObject, NSWindowDele
 
     private func finish() {
         sizeWatch = nil
+        Self.open.removeAll { $0 === self }
         isOpen = false
-        sharedSession?.isPoppedOut = false
+        sharedSession?.poppedIn()
         sharedSession = nil
         if let owned = ownedSession {
             ownedSession = nil
@@ -160,7 +176,9 @@ public final class StreamPiPController: NSObject, ObservableObject, NSWindowDele
     static var presentsPanels = true
 
     static func aspect(of size: CGSize) -> CGFloat {
-        size.width > 0 && size.height > 0 ? size.width / size.height : 16.0 / 10.0
+        guard let size = StreamGeometry.surface(size) else { return 16.0 / 10.0 }
+        // A sliver keeps a panel that fits a screen (the picture letterboxes).
+        return min(max(size.width / size.height, 0.1), 10)
     }
 }
 
@@ -196,19 +214,22 @@ public final class StreamPiPSet: ObservableObject {
                        interactive: Bool = true) {
         let key = source.pipKey
         let controller = controllers[key] ?? StreamPiPController()
+        // A controller given another session closes its panel before it opens
+        // the next one. That close is not the source's: watch from after it.
+        watches[key] = nil
+        if let session {
+            controller.popOut(session: session, interactive: interactive)
+        } else {
+            controller.popOut(provider: provider, source: source, interactive: interactive)
+        }
         controllers[key] = controller
+        openKeys.insert(key)
         watches[key] = controller.$isOpen.dropFirst().sink { [weak self] open in
             guard let self, !open else { return }
             self.openKeys.remove(key)
             self.controllers[key] = nil
             self.watches[key] = nil
         }
-        if let session {
-            controller.popOut(session: session, interactive: interactive)
-        } else {
-            controller.popOut(provider: provider, source: source, interactive: interactive)
-        }
-        openKeys.insert(key)
     }
 
     public func popIn(_ source: StreamSource) {

@@ -17,7 +17,7 @@ export function homePath(ctx: BridgeContext, raw: string): string {
   const home = path.resolve(hostParts(ctx).storage.answers.home);
   const full = path.resolve(homeExpanded(raw, home));
   const rel = path.relative(home, full);
-  const inside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  const inside = rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
   if (!inside) throw Failure.badArgs("path: in your home folder");
   return full;
 }

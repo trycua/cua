@@ -6,7 +6,7 @@
 use super::{
     budget::foreground_budget,
     cursor,
-    element::{rounded, screen_point, screenshot_scale},
+    element::{desktop_input_space, rounded, screen_point, screenshot_scale},
     refuse::worked,
     Native,
 };
@@ -18,7 +18,7 @@ use crate::{
     },
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
-        is_wayland, seat_input, window_local_to_output, DesktopInputSpace,
+        is_wayland, seat_input, window_local_to_output,
     },
 };
 use cua_driver_core::os::Sent;
@@ -52,7 +52,9 @@ impl Native {
     }
 
     async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
-        let at = rounded(input.point.unwrap_or_default());
+        let at = input
+            .call
+            .desktop_pixel(input.point.unwrap_or_default(), f64::round);
         let wayland = is_wayland();
         // X11 with dwell_ms: move the user's real pointer, wait, and return
         // what the hover caused (the only way to see a GTK3 tooltip).
@@ -63,13 +65,8 @@ impl Native {
             });
             return Ok(observed(worked(sent.await)?, &[]));
         }
+        let space = desktop_input_space(&input.call).await?;
         let sent = spawn_blocking_bounded("hover", foreground_budget(0), move |req| {
-            // Only the Wayland routes read the input space.
-            let space = if wayland {
-                DesktopInputSpace::current()?
-            } else {
-                DesktopInputSpace::default()
-            };
             crate::desktop::desktop().move_cursor_desktop(req, &space, at)
         });
         worked(sent.await).map(DeliveryOutcome::untargeted)
@@ -230,8 +227,8 @@ fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
         let changed = format!("{pct:.1}% of the pixels around the point changed");
         sent = sent.evidence(EvidenceKind::ScreenshotComparison, changed);
     }
-    match seen.popups.into_iter().find_map(|shown| shown.png) {
-        Some(png) => sent.image(png),
+    match seen.popups.into_iter().find_map(|shown| shown.image) {
+        Some(frame) => sent.image(frame),
         None => sent,
     }
 }
@@ -241,17 +238,22 @@ fn observed(seen: HoverObservation, tooltips: &[String]) -> DeliveryOutcome {
 fn a_hover_reports_what_it_showed_and_which_pointer_moved() {
     use crate::input::{HoverPopup, PopupWindow};
     let seen = |own: bool, popup: bool| HoverObservation {
-        popups: Vec::from_iter(popup.then(|| HoverPopup {
-            popup: PopupWindow {
-                window: 7,
-                x: 1,
-                y: 2,
-                width: 30,
-                height: 10,
-                title: String::new(),
-                pid: Some(5),
-            },
-            png: Some(vec![1, 2, 3]),
+        popups: Vec::from_iter(popup.then(|| {
+            HoverPopup {
+                popup: PopupWindow {
+                    window: 7,
+                    x: 1,
+                    y: 2,
+                    width: 30,
+                    height: 10,
+                    title: String::new(),
+                    pid: Some(5),
+                },
+                image: Some(
+                    cua_driver_core::image_utils::RgbaFrame::from_bgra(vec![1, 2, 3, 255], 1, 1)
+                        .unwrap(),
+                ),
+            }
         })),
         hover_device_id: own.then_some(14),
         ..Default::default()
@@ -259,7 +261,7 @@ fn a_hover_reports_what_it_showed_and_which_pointer_moved() {
     let shown = observed(seen(true, true), &["AB-1234".to_owned()]);
     assert_eq!(shown.record.transport, ActionTransport::LinuxX11MpxUinput);
     assert_eq!(shown.notes, ["This appeared: tooltip \"AB-1234\"."]);
-    assert_eq!(shown.image, Some(vec![1, 2, 3]));
+    assert_eq!(shown.image.unwrap().pixels, [1, 2, 3, 255]);
 
     let none = observed(seen(true, false), &[]);
     assert_eq!(none.notes, [TOOLTIP_NEEDS_DESKTOP]);

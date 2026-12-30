@@ -117,6 +117,15 @@ impl PlatformMainHooks for Platform {
     fn serve_preflight(no_permissions_gate: bool, no_automation_prompts: bool) -> ServeGate {
         platform_macos::apple_events::refuse_ungranted_automation(no_automation_prompts);
         let opts = platform_macos::permissions::GateOpts::from_env_and_flag(no_permissions_gate);
+        // Before other startup work, so a user who quits here still counts.
+        if let Some((_started, context)) =
+            platform_macos::permissions::gate::prepare_telemetry_context(opts.opt_out)
+        {
+            crate::telemetry::capture_gate_started(
+                context.missing_accessibility,
+                context.missing_screen_recording,
+            );
+        }
         ServeGate { opts }
     }
 
@@ -180,10 +189,24 @@ impl ServeGate {
     /// `CUA_DRIVER_RS_PERMISSIONS_GATE=0`. The gate's NSPanel needs the main
     /// thread; short-lived helper processes own the prompt and status APIs.
     pub(crate) fn settle(self, driver: Arc<cua_driver_sdk::CuaDriver>) {
-        use platform_macos::permissions::gate;
+        use crate::telemetry;
+        use platform_macos::permissions::{gate, GateProgress};
 
         let slow_opts = self.opts.after_timeout();
-        let gate_result = gate::run_if_needed(self.opts);
+        let gate_result = gate::run_if_needed_with_observer(self.opts, |progress, context| {
+            let accessibility = context.missing_accessibility;
+            let screen_recording = context.missing_screen_recording;
+            match progress {
+                GateProgress::Started => {
+                    telemetry::capture_gate_started(accessibility, screen_recording)
+                }
+                GateProgress::Dismissed => telemetry::capture_gate_dismissed(
+                    accessibility,
+                    screen_recording,
+                    context.elapsed,
+                ),
+            }
+        });
         let gate_passed = gate_result.is_ok();
         crate::serve::settle_permission_gate(driver, gate_passed, move || {
             let result = gate::wait_for_grants(&slow_opts);
@@ -194,6 +217,17 @@ impl ServeGate {
         });
         if gate_passed {
             platform_macos::capture::start_capture_warmup();
+        }
+        let context = gate::telemetry_context();
+        if context.engaged {
+            telemetry::capture_gate_completed(
+                context.missing_accessibility,
+                context.missing_screen_recording,
+                context.panel_shown,
+                context.dismissed,
+                gate_passed,
+                context.elapsed,
+            );
         }
         if let Err(e) = gate_result {
             eprintln!("[cua-driver] permissions gate: {e}");

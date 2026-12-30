@@ -9,7 +9,7 @@ Example:
         allowed_ips=["127.0.0.1"],
         task_roots=["./tasks"],
     )
-    # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
+    # A reset releases the worker's other envs, so 4 workers = 4 parallel episodes
 
     # Use workers... CBEnvWorkerClient on this machine finds each worker's token by
     # itself; elsewhere, pass WorkerHandle.token as "token" in its env_config.
@@ -30,6 +30,9 @@ from typing import List, Optional, Sequence
 import aiohttp
 
 from . import worker_security as security
+
+# How long a worker may take to close its sandboxes before it is killed (seconds).
+STOP_TIMEOUT = 60.0
 
 
 def _find_free_ports(n: int) -> List[int]:
@@ -90,6 +93,8 @@ class WorkerHandle:
     async def health_check(self, timeout: float = 5.0) -> bool:
         """Check if the worker is healthy.
 
+        Another server may hold the port, so the answer must come from our process.
+
         Args:
             timeout: Request timeout in seconds
 
@@ -103,7 +108,7 @@ class WorkerHandle:
                     timeout=aiohttp.ClientTimeout(total=timeout),
                 ) as response:
                     if response.status == 200:
-                        return True
+                        return (await response.json())["pid"] == self.process.pid
         except Exception:
             pass
         return False
@@ -115,7 +120,7 @@ class WorkerHandle:
             try:
                 self.process.terminate()
                 try:
-                    self.process.wait(timeout=5)
+                    self.process.wait(timeout=STOP_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     # Force kill if graceful shutdown fails
                     self.process.kill()
@@ -176,7 +181,7 @@ async def create_workers(
             allowed_hosts=["trainer.example"],
             task_roots=["./tasks"],
         )
-        # Each worker manages up to 2 envs, so 4 workers = 8 parallel envs
+        # A reset releases the worker's other envs, so 4 workers = 4 parallel episodes
     """
     security.check_bind_host(host, allow_remote)
     roots = (
@@ -248,20 +253,22 @@ async def create_workers(
                 target=_forward_output, args=(worker_id, output), daemon=True
             )
             handle.output_reader.start()
-        except Exception as e:
+        except BaseException as e:
             for end in (output, worker_output):
                 if end:
                     end.close()
             # Clean up already started workers
             for handle in handles:
                 handle.stop()
+            if not isinstance(e, Exception):
+                raise
             raise RuntimeError(f"Failed to start worker {worker_id}: {e}")
 
     # Wait for all workers to become healthy
     async def wait_for_health(handle: WorkerHandle) -> bool:
         """Wait for a worker to become healthy."""
         start_time = asyncio.get_event_loop().time()
-        while asyncio.get_event_loop().time() - start_time < startup_timeout:
+        while handle.is_running and asyncio.get_event_loop().time() - start_time < startup_timeout:
             if await handle.health_check():
                 return True
             await asyncio.sleep(0.5)
@@ -287,8 +294,8 @@ async def create_workers(
                 f"Workers failed to start: {failed_workers} on ports {failed_ports}."
             )
 
-    except Exception:
-        # Clean up all workers on any error
+    except BaseException:
+        # Clean up all workers on any error or cancellation: they are detached
         for handle in handles:
             handle.stop()
         raise
@@ -302,8 +309,7 @@ async def cleanup_workers(workers: List[WorkerHandle]) -> None:
     Args:
         workers: List of WorkerHandle objects to stop
     """
-    for handle in workers:
-        handle.stop()
+    await asyncio.gather(*(asyncio.to_thread(handle.stop) for handle in workers))
 
 
 async def wait_for_workers(

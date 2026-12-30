@@ -15,7 +15,7 @@ import { inspect } from "node:util"
 
 import { isSpacesError, toSpacesError, parsePlanLimit, PlanLimitError, SpacesError } from "../dist/spaces/errors.js"
 import { TranscriptAdapter, detectApproval } from "../dist/spaces/events.js"
-import { SpaceTurnLock, Thread, validatePlacement, startThread } from "../dist/spaces/thread.js"
+import { SpaceTurnLock, Thread, adoptThread, validatePlacement, startThread } from "../dist/spaces/thread.js"
 import { HostPresentation, cuaHome, readControlEndpoint } from "../dist/spaces/host.js"
 import {
   McpHttpTransport,
@@ -74,6 +74,14 @@ test("the turn lock serializes turns in call order", async () => {
   releaseFirst()
   ;(await secondPromise)()
   assert.deepEqual(order, ["first", "second"])
+})
+
+test("a queued turn names the turn right ahead of it", async () => {
+  const lock = new SpaceTurnLock()
+  const turns = ["turn-1", "turn-2", "turn-3"].map((id) => lock.enqueue(id))
+  assert.deepEqual(turns.map((t) => t.waitingBehind), [null, "turn-1", "turn-2"])
+  for (const t of turns) (await t.acquired)()
+  assert.equal(lock.enqueue("turn-4").waitingBehind, null)
 })
 
 test("a failed turn does not wedge the Space forever", async () => {
@@ -178,6 +186,47 @@ test("a poll without output is not lost output", () => {
   assert.deepEqual(adapter.ingest("one\ntwo\n").map((e) => e.text), ["two"])
 })
 
+/** The events of the last of `tails`, polled one after the other. */
+function lastPoll(...tails) {
+  const adapter = new TranscriptAdapter()
+  let events = []
+  for (const tail of tails) events = adapter.ingest(tail)
+  return events
+}
+
+test("a link or file cut by a poll is reported whole by the next one", () => {
+  const link = lastPoll("see https://exam", "see https://example.com/x\n")
+  assert.deepEqual(link.filter((e) => e.kind === "link").map((e) => e.url), ["https://example.com/x"])
+  assert.deepEqual(link.filter((e) => e.kind === "text").map((e) => e.text), ["ple.com/x"], "text stays the new part")
+  const file = lastPoll("wrote /workspace/re", "wrote /workspace/report.pdf\n")
+  assert.deepEqual(file.filter((e) => e.kind === "file").map((e) => e.path), ["/workspace/report.pdf"])
+  // Also when the window scrolled in between.
+  const scrolled = lastPoll("old\nwrote /workspace/ch", "wrote /workspace/chart.png\n")
+  assert.deepEqual(scrolled.filter((e) => e.kind === "image").map((e) => e.path), ["/workspace/chart.png"])
+})
+
+test("a link or file reported by one poll is not repeated by the next", () => {
+  for (const rest of ["\n", ".\n", " done\n", ")\n"]) {
+    const events = lastPoll("https://example.com/x", `https://example.com/x${rest}`)
+    assert.deepEqual(events.filter((e) => e.kind === "link"), [], JSON.stringify(rest))
+  }
+  assert.deepEqual(lastPoll("/out/a.md", "/out/a.md, ok\n").filter((e) => e.kind === "file"), [])
+  // Printed again, it is new output again.
+  const again = lastPoll("https://example.com/x", "https://example.com/x\nhttps://example.com/x\n")
+  assert.equal(again.filter((e) => e.kind === "link").length, 1)
+})
+
+test("a prompt that arrives in pieces asks for approval once", () => {
+  const approvals = (...tails) => lastPoll(...tails).filter((e) => e.kind === "approval_request")
+  assert.deepEqual(approvals("Continue? [y", "Continue? [y/N]").map((e) => e.prompt), ["Continue?"])
+  assert.deepEqual(approvals("1) allow\n2) deny\n", "1) allow\n2) deny\nChoose:").map((e) => e.options), [["allow", "deny"]])
+  // The same prompt line, still open: reported by the first poll.
+  assert.deepEqual(approvals("Continue? [y/N]", "Continue? [y/N]:"), [])
+  // Asked again after an answer.
+  assert.equal(approvals("Continue? [y/N]", "Continue? [y/N]\nyes\nContinue? [y/N]").length, 1)
+  assert.deepEqual(approvals("Continue? [y/N]", "Continue? [y/N] y\nworking\n"), [])
+})
+
 test("native CuaError variants map to stable codes", () => {
   const native = (tag) => Object.assign(new Error(`${tag}: x`), { tag })
   assert.equal(toSpacesError(native("CapabilityMissing")).code, "capability_missing")
@@ -276,6 +325,27 @@ test("a thread's events stop when the run settles, with a state event per change
   assert.deepEqual(events.filter((e) => e.kind === "text").map((e) => e.text), ["working", "wrote /root/out/a.md", "done"])
 })
 
+test("event numbers grow over a whole thread, state events included", async () => {
+  const space = scriptedSpace(["running", "idle"], ["one\n", "one\ntwo\n"])
+  const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
+  const seqs = []
+  // A second watch of the same thread goes on counting.
+  for (let watch = 0; watch < 2; watch++) for await (const e of thread.events({ intervalMs: 1, maxPolls: 5 })) seqs.push(e.seq)
+  assert.ok(seqs.length >= 4)
+  for (let i = 1; i < seqs.length; i++) assert.ok(seqs[i] > seqs[i - 1], `seq ${seqs[i]} follows ${seqs[i - 1]}`)
+})
+
+test("an interval longer than a timer can hold waits instead of polling at once", async () => {
+  for (const intervalMs of [Infinity, 2 ** 31]) {
+    const controller = new AbortController()
+    const space = scriptedSpace(["running"])
+    const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
+    setTimeout(() => controller.abort(), 60)
+    for await (const _ of thread.events({ intervalMs, signal: controller.signal }));
+    assert.equal(space.calls.filter((c) => c[0] === "status").length, 1, `polls with an interval of ${intervalMs}`)
+  }
+})
+
 test("events() is bounded even when the run never settles", async () => {
   const space = scriptedSpace(["running"])
   const thread = new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
@@ -320,6 +390,38 @@ test("closing a dedicated thread deletes the Space it created", async () => {
   assert.equal(thread.isolation, "space")
   await thread.close()
   assert.deepEqual(spaces.deleted, [space.id()])
+})
+
+test("an adopted run is not reported as isolated: its Space may be shared", async () => {
+  const space = scriptedSpace(["running"])
+  const spaces = scriptedSpaces(space)
+  const started = await startThread(spaces, {
+    agent: "claude-code",
+    prompt: "go",
+    placement: { type: "shared", space: space.id(), acknowledgeNoIsolation: true },
+  })
+  const adopted = await adoptThread(spaces, space.id(), started.runId)
+  assert.equal(adopted.isolation, "none")
+})
+
+test("a dedicated thread asks for its Space with every option the binding requires", async () => {
+  const space = scriptedSpace(["running"])
+  const spaces = scriptedSpaces(space)
+  const asked = []
+  const create = spaces.create
+  spaces.create = (options) => {
+    asked.push(options)
+    return create(options)
+  }
+  const start = (placement) => startThread(spaces, { agent: "claude-code", prompt: "go", placement: { type: "dedicated", ...placement } })
+  await start({})
+  await start({ image: "ubuntu:24.04", on: "local", kind: "vm", runtime: "auto" })
+  // The binding reads these without a default: a missing one fails the create.
+  const required = { env: new Map(), services: new Map(), labels: new Map(), volumes: [], durable: false, reuse: false }
+  assert.deepEqual(asked, [
+    { ...required, wait: true },
+    { ...required, wait: true, image: "ubuntu:24.04", on: "local", kind: "vm", runtime: "auto" },
+  ])
 })
 
 const keptThread = (space) =>
@@ -511,6 +613,17 @@ test("TauriTransport drops its abort listener once a call ends", async () => {
   assert.equal(getEventListeners(controller.signal, "abort").length, 0)
 })
 
+test("TauriTransport reports a refused invoke as a TransportError", async () => {
+  // A Rust command's `Err(String)` rejects with that string, not with an Error.
+  for (const refusal of ["no spaces server", new Error("no spaces server")]) {
+    const t = new TauriTransport({ invoke: () => Promise.reject(refusal) })
+    const refused = (e) => e instanceof TransportError && /^ping: .*no spaces server/.test(e.message)
+    await assert.rejects(t.send({ jsonrpc: "2.0", id: 1, method: "ping" }), refused)
+    const signal = new AbortController().signal
+    await assert.rejects(t.send({ jsonrpc: "2.0", id: 2, method: "ping" }, { signal }), refused)
+  }
+})
+
 /** A transport whose `initialize` waits for `release`, or for its signal. */
 function slowHandshake() {
   const release = deferred()
@@ -558,6 +671,26 @@ test("a caller that joins a handshake keeps its own timeout", async () => {
   t.release()
   assert.equal((await bounded(first)).length, 1)
 })
+
+// A timer longer than 2^31-1 ms fires at once in Node and in browsers.
+for (const timeoutSeconds of [Infinity, 30 * 24 * 3600]) {
+  test(`a wait of ${timeoutSeconds} s does not end at once`, async () => {
+    const t = slowHandshake()
+    const s = new McpSession(t)
+    const listed = s.listTools({ timeoutSeconds })
+    const slowFetch = async (_url, { signal }) => {
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      signal.throwIfAborted()
+      return { status: 200, ok: true, headers: { get: () => null }, text: async () => '{"jsonrpc":"2.0","id":1,"result":{}}' }
+    }
+    const http = new McpHttpTransport({ url: "http://127.0.0.1:1", fetch: slowFetch })
+    const sent = http.send({ jsonrpc: "2.0", id: 1, method: "ping" }, { timeoutSeconds })
+    setTimeout(t.release, 30)
+    const [tools, reply] = await Promise.allSettled([bounded(listed), bounded(sent)])
+    assert.equal(tools.value?.length, 1, `McpSession: ${tools.reason}`)
+    assert.deepEqual(reply.value?.result, {}, `McpHttpTransport: ${reply.reason}`)
+  })
+}
 
 test("a handshake nobody waits for any more is cancelled and can be retried", async () => {
   const t = slowHandshake()

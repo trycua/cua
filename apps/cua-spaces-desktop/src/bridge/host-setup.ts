@@ -77,9 +77,8 @@ export function hostSetupMethods({ model, platform, system }: BridgeContext): Ha
     "host.action": async (args) => {
       if (!model.host.host) throw unavailable();
       const word = string(args, "action");
-      const key = HOST_ACTIONS[word as keyof typeof HOST_ACTIONS];
-      if (!key) throw Failure.badArgs(`${word} is not a host action`);
-      await model.host.run(model.native.AppHostActionId[key] as AppHostActionId);
+      if (!Object.hasOwn(HOST_ACTIONS, word)) throw Failure.badArgs(`${word} is not a host action`);
+      await model.host.run(model.native.AppHostActionId[HOST_ACTIONS[word as keyof typeof HOST_ACTIONS]] as AppHostActionId);
       if (model.host.actionFailure) throw hostFailure(model.host.actionFailure);
       return hostStatus(model);
     },

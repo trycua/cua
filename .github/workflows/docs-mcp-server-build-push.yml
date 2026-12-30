@@ -93,12 +93,14 @@ jobs:
 
       - name: Determine if push is enabled
         id: push-check
+        env:
+          INPUT_FORCE_PUSH: ${{ inputs.force_push }}
         run: |
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             echo "push=false" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          elif [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
             echo "push=true" >> $GITHUB_OUTPUT
-          elif [[ "${{ inputs.force_push }}" == "true" ]]; then
+          elif [[ "$INPUT_FORCE_PUSH" == "true" ]]; then
             echo "push=true" >> $GITHUB_OUTPUT
           else
             echo "push=false" >> $GITHUB_OUTPUT

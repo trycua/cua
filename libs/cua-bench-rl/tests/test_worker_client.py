@@ -6,6 +6,8 @@ via REST API endpoints.
 
 import base64
 import io
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -380,6 +382,27 @@ class TestCBEnvWorkerClientActions:
 
         assert isinstance(action_obj, ClickAction)
 
+    def test_check_and_fix_action_scroll_keeps_the_point(self):
+        """The model's scroll point is scaled to pixels like a click's."""
+        from cua_bench.types import ScrollAction
+
+        client = CBEnvWorkerClient(
+            {
+                "server_url": "http://localhost:8001",
+                "task_configs": [{"env_path": "./task"}],
+                "max_step": 50,
+                "max_hist": 10,
+                "timeout": 300,
+                "img_w": 1920,
+                "img_h": 1080,
+            }
+        )
+
+        action_str, action = client.check_and_fix_action("scroll(250,500,down)")
+
+        assert action_str == "scroll(250,500,down)"
+        assert action == ScrollAction(direction="down", amount=100, x=480, y=540)
+
     def test_check_and_fix_action_finish(self):
         """Test finish action processing."""
         task_configs = [{"env_path": "./task", "task_index": 0, "split": "train"}]
@@ -449,3 +472,110 @@ class TestCBEnvWorkerClientObservations:
         assert "<|vision_start|>img1<|vision_end|>" in obs
         assert "<|action_start|>click(500,500)<|action_end|>" in obs
         assert "<|vision_start|>img2<|vision_end|>" in obs
+
+
+def test_default_image_size_is_landscape():
+    client = CBEnvWorkerClient(
+        {
+            "server_url": "http://localhost:8001",
+            "task_configs": [],
+            "max_step": 50,
+            "max_hist": 10,
+            "timeout": 300,
+        }
+    )
+
+    _, action = client.check_and_fix_action("click(1000,1000)")
+
+    assert (action.x, action.y) == (1920, 1080)
+
+
+def test_render_marks_each_click_on_its_own_screenshot():
+    client = CBEnvWorkerClient(
+        {
+            "server_url": "http://localhost:8001",
+            "task_configs": [],
+            "max_step": 50,
+            "max_hist": 10,
+            "timeout": 300,
+        }
+    )
+    image = client.check_and_resize_image(create_test_image())
+    screenshot = f"<|vision_start|>{image}<|vision_end|>"
+    client.prompt = {
+        "instruction": "Click twice",
+        "steps": [
+            screenshot,
+            "<|action_start|>click(250,500)<|action_end|>",
+            screenshot,
+            "<|action_start|>click(750,500)<|action_end|>",
+            screenshot,
+        ],
+    }
+
+    rendered = client.render()
+
+    # Screenshots are 700 high, texts 100, each followed by 20 of padding.
+    marks = [
+        [rendered.getpixel((20 + x, top + 350)) == (255, 0, 0) for x in (315, 945)]
+        for top in (140, 980, 1820)
+    ]
+    assert marks == [[False, False], [True, False], [False, True]]
+
+
+@pytest.fixture
+def recording_server():
+    """Start HTTP servers that record what they are asked and answer with their name."""
+    servers = []
+
+    def start(name):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, self.headers["Authorization"]))
+                body = f'"{name}"'.encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return server.server_port, seen
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("variable", ["HTTP_PROXY", "ALL_PROXY"])
+def test_a_proxy_never_sees_the_token_of_a_local_worker(recording_server, monkeypatch, variable):
+    for name in ("HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)
+    worker_port, worker_seen = recording_server("worker")
+    proxy_port, proxy_seen = recording_server("proxy")
+    monkeypatch.setenv(variable, f"http://127.0.0.1:{proxy_port}")
+    config = {
+        "task_configs": [],
+        "max_step": 50,
+        "max_hist": 10,
+        "timeout": 300,
+        "token": "secret-token-0123456789",
+    }
+
+    local = CBEnvWorkerClient({**config, "server_url": f"http://127.0.0.1:{worker_port}"})
+    assert local._post("/step", {}) == "worker"
+    assert worker_seen == [("/step", "Bearer secret-token-0123456789")]
+    assert proxy_seen == []
+
+    # A remote worker may only be reachable through the proxy.
+    remote = CBEnvWorkerClient({**config, "server_url": "http://worker.invalid:8001"})
+    assert remote._post("/step", {}) == "proxy"

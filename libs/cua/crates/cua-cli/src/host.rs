@@ -1075,7 +1075,7 @@ impl cua_spaces::share::ShareConsent for TerminalConsent {
         if !std::io::stdin().is_terminal() {
             return Err("no terminal to confirm on; pass --yes".into());
         }
-        eprint!("{reason}? [y/N] ");
+        eprint!("{}? [y/N] ", crate::util::printable(reason));
         let mut answer = String::new();
         std::io::stdin()
             .lock()
@@ -1156,6 +1156,36 @@ fn rm_refusal(id: &str, cloud_delete: &str, local_sandbox_exists: bool) -> Optio
         return Some(rm_refused_for_cloud(id));
     }
     (id.starts_with("local:") && local_sandbox_exists).then(|| rm_refused_for_local(id))
+}
+
+/// Whether a sandbox that was looked up exists. Only "not found" means it is
+/// gone: after any other failure nobody knows, and forgetting its Space could
+/// leave it running with nothing pointing at it.
+fn still_exists<T>(looked_up: Result<T, CuaError>) -> Result<bool, CuaError> {
+    match looked_up {
+        Ok(_) => Ok(true),
+        Err(CuaError::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Cancels creates 1 to `count` with `cancel`, every one of them whatever the
+/// others answer. Returns what to say about each: a create that could not be
+/// cancelled may leave a sandbox running.
+async fn cancel_creates<F>(count: u32, cancel: impl Fn(u32) -> F) -> Vec<String>
+where
+    F: Future<Output = Result<cua_sdk::SpaceCancelOutcome, CuaError>>,
+{
+    let all = futures_util::future::join_all((1..=count).map(cancel)).await;
+    all.into_iter()
+        .zip(1..)
+        .filter_map(|(r, n)| match r {
+            Ok(o) => (o.state != "not_creating").then_some(o.message),
+            Err(e) => Some(format!(
+                "Create {n} could not be cancelled ({e}); look for its Space in `cua spaces list`."
+            )),
+        })
+        .collect()
 }
 
 fn space_json(s: &cua_sdk::SpaceInfo) -> serde_json::Value {
@@ -1307,7 +1337,7 @@ pub async fn run_spaces_sdk(
             let local_exists = match info.id.strip_prefix("local:") {
                 Some(name) => {
                     let sandboxes = cua.sandboxes();
-                    boxed(|| sandboxes.get(name.to_string())).await.is_ok()
+                    still_exists(boxed(|| sandboxes.get(name.to_string())).await)?
                 }
                 None => false,
             };
@@ -1378,7 +1408,7 @@ pub async fn run_spaces_sdk(
         } => {
             let who = boxed(|| team_who(&who)).await?;
             if who.starts_with("team:") && !json {
-                eprintln!(
+                crate::errln!(
                     "Adding {space} to the team… (right after a Teams checkout this can take up to a minute while the plan is set up)"
                 );
             }
@@ -1911,16 +1941,20 @@ pub async fn run_spaces_sdk(
                     // Ctrl-C: stop every create and remove what it made.
                     many.stop();
                     crate::util::clear_program_status();
-                    eprintln!("\nCancelling...");
-                    let mut messages = Vec::new();
-                    for n in 1..=count {
-                        let o = boxed(|| spaces.cancel_create(format!("cli:{run}:{n}"))).await?;
-                        if o.state != "not_creating" {
-                            messages.push(o.message);
-                        }
-                    }
-                    // The creates end with `Cancelled` once cleaned up.
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(120), all).await;
+                    crate::errln!("\nCancelling...");
+                    let mut messages = cancel_creates(count, |n| {
+                        let (spaces, id) = (spaces.clone(), format!("cli:{run}:{n}"));
+                        async move { boxed(|| spaces.cancel_create(id)).await }
+                    })
+                    .await;
+                    // The creates end with `Cancelled` once cleaned up; one
+                    // that was ready before the Ctrl-C keeps its Space.
+                    let ended =
+                        tokio::time::timeout(std::time::Duration::from_secs(120), all).await;
+                    let ready = ended.unwrap_or_default().into_iter().flatten();
+                    messages.extend(ready.filter_map(|c| c.space).map(|s| {
+                        format!("{} was ready already and is still there: {}.", s.name, s.id)
+                    }));
                     let message = if messages.is_empty() {
                         "Cancelled.".to_string()
                     } else {
@@ -1967,7 +2001,7 @@ pub async fn run_spaces_sdk(
                             program_status(ProgramState::Error, None, &e.to_string());
                         }
                         if !json {
-                            eprintln!("cua: {e}");
+                            crate::errln!("cua: {e}");
                         }
                         // `code` is the SDK error's name (`HostCapacity`),
                         // for a script that branches on it.
@@ -2131,10 +2165,10 @@ async fn sign_in_for_setup(flow: cua_auth::Flow, setup: bool) -> cua_host::Resul
     let unauth = |e: cua_auth::Error| cua_host::Error::Unauthenticated(e.to_string());
     let mut pending = auth::session().begin_login(flow).await.map_err(unauth)?;
     pending.return_to = Some(cua_auth::ReturnTo::Terminal);
-    eprintln!("Sign in to cua.ai to register this computer (the session is not stored here):");
-    eprintln!("  {}", pending.url);
+    crate::errln!("Sign in to cua.ai to register this computer (the session is not stored here):");
+    crate::errln!("  {}", pending.url);
     if let Some(code) = &pending.user_code {
-        eprintln!("Enter this code if prompted: {code}");
+        crate::errln!("Enter this code if prompted: {code}");
     }
     let creds = pending.complete().await.map_err(unauth)?;
     Ok(creds.access_token)
@@ -3194,7 +3228,7 @@ pub async fn run_host_to(
                      (cua config set runtime.linux_memory_gib N to change it)."
                 ));
                 if json {
-                    eprintln!("{note}");
+                    crate::errln!("{note}");
                 } else {
                     line(out, note);
                 }
@@ -3210,13 +3244,13 @@ pub async fn run_host_to(
             {
                 let l = format!("Local Network: {}", hint.instructions);
                 if json {
-                    eprintln!("{l}");
+                    crate::errln!("{l}");
                 } else {
                     line(out, l);
                 }
             }
             if allow_any_address && s.provide_spaces {
-                eprintln!(
+                crate::errln!(
                     "warning: --allow-any-address: host calls are accepted from any address; {}.",
                     cua_host::direct::PLAINTEXT_WARNING
                 );
@@ -3238,7 +3272,7 @@ pub async fn run_host_to(
                 ];
                 for l in lines {
                     if json {
-                        eprintln!("{l}");
+                        crate::errln!("{l}");
                     } else {
                         line(out, l);
                     }
@@ -3543,7 +3577,7 @@ async fn setup_unchanged(
             ),
         ),
         Ok(_) => {}
-        Err(e) => eprintln!("warning: could not move the host service to its own name: {e}"),
+        Err(e) => crate::errln!("warning: could not move the host service to its own name: {e}"),
     }
     let started = !state.is_up(want);
     let state = if started {
@@ -3612,16 +3646,16 @@ where
     let cua = match open().await {
         Ok(cua) => cua,
         Err(e) => {
-            eprintln!("Could not turn off the Spaces this computer provides: {e}");
+            crate::errln!("Could not turn off the Spaces this computer provides: {e}");
             return;
         }
     };
     for space in provided {
         let id = space.local_space;
         match tokio::time::timeout(UNINSTALL_STOP_WAIT, cua.spaces().stop(id.clone())).await {
-            Ok(Ok(_)) => eprintln!("Turned off {id}."),
-            Ok(Err(e)) => eprintln!("Could not turn off {id}: {e}"),
-            Err(_) => eprintln!("Timed out turning off {id}."),
+            Ok(Ok(_)) => crate::errln!("Turned off {id}."),
+            Ok(Err(e)) => crate::errln!("Could not turn off {id}: {e}"),
+            Err(_) => crate::errln!("Timed out turning off {id}."),
         }
     }
 }
@@ -3737,7 +3771,7 @@ async fn pair_codes(
                 )));
             }
             if !org.has("team_machines") {
-                eprintln!(
+                crate::errln!(
                     "Note: {} has no team computers on its plan yet (buy Teams at app.cua.ai); a plan bought a moment ago is waited for.",
                     org.label()
                 );
@@ -3862,7 +3896,7 @@ async fn pair_codes(
             std::time::Duration::from_secs(3),
             |_| {
                 if !said && !json {
-                    eprintln!(
+                    crate::errln!(
                         "{} (the team's plan is on its way)",
                         cua_host::spaces_api::FINISHING_SETUP
                     );
@@ -7503,6 +7537,48 @@ mod tests {
         assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "studio");
         assert_eq!(relay.machine(&id).unwrap().name, "studio");
     }
+
+    #[test]
+    fn a_failed_look_up_is_not_a_sandbox_that_is_gone() {
+        assert!(still_exists(Ok(())).unwrap());
+        assert!(!still_exists::<()>(Err(CuaError::NotFound("studio".into()))).unwrap());
+        for e in [
+            CuaError::Timeout("docker did not answer".into()),
+            CuaError::Internal("the cua daemon went away".into()),
+            CuaError::PermissionDenied("the state folder".into()),
+        ] {
+            assert!(still_exists::<()>(Err(e)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_cancels_every_create_even_when_one_cancel_fails() {
+        let asked = std::sync::Mutex::new(vec![]);
+        let said = cancel_creates(4, |n| {
+            asked.lock().unwrap().push(n);
+            async move {
+                let done = |state: &str, message: &str| cua_sdk::SpaceCancelOutcome {
+                    id: format!("local:{n}"),
+                    state: state.into(),
+                    message: message.into(),
+                };
+                match n {
+                    1 => Err(CuaError::Internal("no answer".into())),
+                    2 => Ok(done("cancelling", "Cancelling two.")),
+                    3 => Ok(done("not_creating", "Nothing to cancel.")),
+                    _ => Ok(done("cancelling", "Cancelling four.")),
+                }
+            }
+        })
+        .await;
+        assert_eq!(*asked.lock().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(
+            said[0].contains("Create 1 could not be cancelled"),
+            "{said:?}"
+        );
+        assert_eq!(said[1..], ["Cancelling two.", "Cancelling four."]);
+    }
 }
 
 /// `cua spaces ls` inside a Space: the Space's own children (and theirs),
@@ -7765,7 +7841,7 @@ pub async fn run_service(
                 .await?
                 .service_logs(name, Some(tail))
                 .await?;
-            let _ = out.write_all(text.as_bytes());
+            crate::util::write_log(out, text.as_bytes());
         }
         ServiceCmd::Start { space, name } => {
             one(spaces.space(space).await?.start_service(name).await?, out);

@@ -315,8 +315,8 @@ mod helper {
     //! The helper process itself: plain threads and blocking sockets, no
     //! runtime (it must be single-threaded until it has joined).
 
-    use std::io::{BufRead, Read, Write};
-    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::io::{BufRead, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::time::Duration;
 
@@ -480,31 +480,177 @@ mod helper {
         };
         let _ = inbound.set_nodelay(true);
         let _ = outbound.set_nodelay(true);
-        let (Ok(in2), Ok(out2)) = (inbound.try_clone(), outbound.try_clone()) else {
-            return;
-        };
-        let up = std::thread::spawn(move || pump(in2, out2));
-        pump(outbound, inbound);
-        let _ = up.join();
+        super::splice::run(&inbound, &outbound, super::splice::HALF_CLOSED_IDLE);
+    }
+}
+
+/// One connection's bytes, both ways (Linux; other Unixes test it).
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod splice {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    /// How long a connection whose one side has finished sending may carry
+    /// nothing the other way (as cua-netgw's `tree.Splice`). A side that
+    /// closed for good looks the same as one that only finished sending, so
+    /// without a limit a guest server that never answers the end of the
+    /// stream holds two threads and two sockets forever, until the helper has
+    /// no descriptors left for the VM's other connections.
+    #[cfg(target_os = "linux")]
+    pub const HALF_CLOSED_IDLE: Duration = Duration::from_secs(5 * 60);
+    /// The same after an error (a reset): only what is already on its way the
+    /// other way is still wanted.
+    const BROKEN_IDLE: Duration = Duration::from_secs(5);
+
+    /// One direction of a connection.
+    #[derive(Default)]
+    struct Way {
+        /// One more when a write starts and when it is done: odd while a
+        /// receiver is taking its time, which is not idling.
+        steps: AtomicU64,
     }
 
-    /// Copies `from` to `to` until `from` ends, then half-closes `to`.
-    fn pump(mut from: TcpStream, mut to: TcpStream) {
+    /// Copies both ways until both sides have finished, or one has and the
+    /// other is idle for `idle`.
+    pub fn run(a: &TcpStream, b: &TcpStream, idle: Duration) {
+        let (there, back) = (Way::default(), Way::default());
+        let ended = (Mutex::new(false), Condvar::new());
+        std::thread::scope(|s| {
+            // Not `spawn`, which panics when the host has no thread left.
+            let up = std::thread::Builder::new().spawn_scoped(s, || {
+                let limit = pump(a, b, &there, idle);
+                finish(&ended, &back, limit, a, b);
+            });
+            if up.is_ok() {
+                let limit = pump(b, a, &back, idle);
+                finish(&ended, &there, limit, a, b);
+            }
+        });
+    }
+
+    /// Copies `from` to `to` until `from` ends, then half-closes `to`. How
+    /// long the other direction may idle from then on.
+    fn pump(mut from: &TcpStream, mut to: &TcpStream, way: &Way, idle: Duration) -> Duration {
         let mut buf = vec![0u8; 256 * 1024];
-        loop {
+        let limit = loop {
             match from.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => break idle,
                 Ok(n) => {
-                    if to.write_all(&buf[..n]).is_err() {
+                    way.steps.fetch_add(1, Ordering::Relaxed);
+                    let sent = to.write_all(&buf[..n]);
+                    way.steps.fetch_add(1, Ordering::Relaxed);
+                    if sent.is_err() {
                         let _ = from.shutdown(Shutdown::Read);
-                        break;
+                        break idle.min(BROKEN_IDLE);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => break idle.min(BROKEN_IDLE),
+            }
+        };
+        let _ = to.shutdown(Shutdown::Write);
+        limit
+    }
+
+    /// One direction has ended. The first to end waits for `other`, and ends
+    /// the connection (which wakes `other`'s read) once it idles for `limit`.
+    fn finish(
+        (ended, wake): &(Mutex<bool>, Condvar),
+        other: &Way,
+        limit: Duration,
+        a: &TcpStream,
+        b: &TcpStream,
+    ) {
+        let mut one_ended = ended.lock().unwrap_or_else(|e| e.into_inner());
+        if *one_ended {
+            // The second.
+            *one_ended = false;
+            wake.notify_all();
+            return;
+        }
+        *one_ended = true;
+        loop {
+            let seen = other.steps.load(Ordering::Relaxed);
+            let (guard, waited) = wake
+                .wait_timeout_while(one_ended, limit, |waiting| *waiting)
+                .unwrap_or_else(|e| e.into_inner());
+            one_ended = guard;
+            if !waited.timed_out() {
+                return;
+            }
+            if seen.is_multiple_of(2) && other.steps.load(Ordering::Relaxed) == seen {
+                let _ = a.shutdown(Shutdown::Both);
+                let _ = b.shutdown(Shutdown::Both);
+                return;
             }
         }
-        let _ = to.shutdown(Shutdown::Write);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        /// A connection's two ends.
+        fn pair() -> (TcpStream, TcpStream) {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let out = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            (out, l.accept().unwrap().0)
+        }
+
+        /// A client and a guest server joined by [`run`], and word of its end.
+        fn joined(idle: Duration) -> (TcpStream, TcpStream, mpsc::Receiver<()>) {
+            let (client, inbound) = pair();
+            let (outbound, server) = pair();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                run(&inbound, &outbound, idle);
+                drop((inbound, outbound));
+                let _ = tx.send(());
+            });
+            (client, server, rx)
+        }
+
+        #[test]
+        fn a_server_that_ignores_the_end_does_not_hold_a_closed_connection() {
+            let (mut client, mut server, ended) = joined(Duration::from_millis(200));
+            client.write_all(b"hi").unwrap();
+            drop(client);
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"hi");
+            // The server keeps its side open and says nothing.
+            ended
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the connection was held after its client left");
+        }
+
+        #[test]
+        fn an_answer_after_the_end_is_carried_while_it_goes_on() {
+            let idle = Duration::from_millis(1000);
+            let (mut client, mut server, ended) = joined(idle);
+            client.write_all(b"question").unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let answer = std::thread::spawn(move || {
+                let mut q = Vec::new();
+                server.read_to_end(&mut q).unwrap();
+                assert_eq!(q, b"question");
+                // Longer than the limit in all, never idle for it.
+                for _ in 0..12 {
+                    std::thread::sleep(idle / 8);
+                    server.write_all(b"part ").unwrap();
+                }
+            });
+            let mut got = String::new();
+            client.read_to_string(&mut got).unwrap();
+            answer.join().unwrap();
+            assert_eq!(got, "part ".repeat(12));
+            ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
     }
 }
 

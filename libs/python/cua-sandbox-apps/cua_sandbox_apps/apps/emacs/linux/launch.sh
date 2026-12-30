@@ -1,15 +1,9 @@
-#!/usr/bin/env python3
-import os
-import subprocess
-import time
-
-os.environ['DISPLAY'] = ':1'
+#!/bin/bash
+export DISPLAY=:1
 
 # Launch Emacs in background
-proc = subprocess.Popen(['emacs'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-print(f"Emacs started with PID: {proc.pid}")
+emacs > /dev/null 2>&1 &
+echo "Emacs started with PID: $!"
 
 # Wait a moment for it to render
-time.sleep(3)
-
-print("Done")
+sleep 3

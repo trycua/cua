@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 
 from cua_sandbox._atomic import publish, staging_dir
+from cua_sandbox._build_lock import build_lock
 from cua_sandbox._names import validate_image_version, validate_sandbox_name
 from cua_sandbox._paths import cua_home, guard_write, patched_or
 from cua_sandbox.builder import build_guest, cache
@@ -57,12 +58,18 @@ def _cache_dir() -> Path:
     return patched_or(CACHE_DIR, _CACHE_DIR_DEFAULT, "cua-sandbox", "hyperv")
 
 
+#: Seconds a PowerShell script may take, and one that only asks something.
+_PS_TIMEOUT = 600.0
+_PROBE_TIMEOUT = 30.0
+
+
 def _has_hyperv() -> bool:
     try:
         result = subprocess.run(
             ["powershell", "-Command", "Get-Command New-VM -ErrorAction Stop"],
             capture_output=True,
             text=True,
+            timeout=_PROBE_TIMEOUT,
         )
         return result.returncode == 0
     except (subprocess.SubprocessError, FileNotFoundError):
@@ -76,25 +83,29 @@ _PS_PREAMBLE = (
 )
 
 
-def _ps(script: str, **values: str | int | Path) -> str:
+def _ps(script: str, *, timeout: float = _PS_TIMEOUT, **values: str | int | Path) -> str:
     """Run a PowerShell script and return stdout. Raises on failure.
 
     ``script`` is a constant. Each value reaches it as the environment variable
     ``CUA_PS_<KEY>``: PowerShell parses the script only, never what a variable
     holds, so no value can add code.
     """
-    result = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            _PS_PREAMBLE + script,
-        ],
-        capture_output=True,
-        text=True,
-        env={**os.environ, **{f"CUA_PS_{key.upper()}": str(v) for key, v in values.items()}},
-    )
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _PS_PREAMBLE + script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, **{f"CUA_PS_{key.upper()}": str(v) for key, v in values.items()}},
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"PowerShell did not finish within {timeout:g}s") from None
     if result.returncode != 0:
         raise RuntimeError(f"PowerShell error: {result.stderr.strip()}")
     return result.stdout.strip()
@@ -362,7 +373,11 @@ class HyperVRuntime(Runtime):
         if await asyncio.to_thread(cache.is_cached, user_layer, inputs):
             logger.info(f"Using cached user layer: {user_layer}")
             return user_layer
-        return await self._build_user_layer(image, base, user_layer, inputs)
+        async with build_lock(user_layer):
+            if await asyncio.to_thread(cache.is_cached, user_layer, inputs):
+                logger.info(f"Using the user layer another build made: {user_layer}")
+                return user_layer
+            return await self._build_user_layer(image, base, user_layer, inputs)
 
     async def _ensure_base_image(self, version: str = "11") -> Path:
         """Build or return cached base Windows image with CUA server installed."""
@@ -371,7 +386,13 @@ class HyperVRuntime(Runtime):
         if base_vhdx.exists():
             logger.info(f"Using cached base image: {base_vhdx}")
             return base_vhdx
+        async with build_lock(base_vhdx):
+            if base_vhdx.exists():
+                logger.info(f"Using the base image another build made: {base_vhdx}")
+                return base_vhdx
+            return await self._build_base_image(version, base_vhdx)
 
+    async def _build_base_image(self, version: str, base_vhdx: Path) -> Path:
         logger.info(
             "Building base Windows image (first-time setup, ~15-30 min with Hyper-V acceleration)..."
         )
@@ -396,6 +417,7 @@ class HyperVRuntime(Runtime):
                 self.product_key,
                 include_virtio_drivers=False,
                 include_startup_nsh=False,
+                version=version,
             )
             _ps(
                 "New-VHD -Path $env:CUA_PS_DISK -SizeBytes ([uint64]$env:CUA_PS_SIZE) -Dynamic",
@@ -486,10 +508,12 @@ class HyperVRuntime(Runtime):
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
             try:
-                ip = _ps(
+                ip = await asyncio.to_thread(
+                    _ps,
                     "(Get-VM -Id $env:CUA_PS_VM_ID | Get-VMNetworkAdapter).IPAddresses "
                     r"| Where-Object { $_ -match '\d+\.\d+\.\d+\.\d+' } "
                     "| Select-Object -First 1",
+                    timeout=_PROBE_TIMEOUT,
                     vm_id=vm_id,
                 )
                 if ip and not ip.startswith("0.0.0.0"):

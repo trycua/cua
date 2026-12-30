@@ -472,17 +472,13 @@ def _run_env_worker(env_config, recv_queue, send_queue, worker_id, env_class):
     send_queue.put((worker_id, env_ret, meta_info))
 
     while True:
-        item = recv_queue.get()
-        wid, action, _ = item
+        wid, action, _ = recv_queue.get()
         if wid is None and action is None:
             break
         assert wid == worker_id
-        env_ret, meta_info = env.step(action)
+        # The action after a finished episode is ignored and starts the next one.
+        env_ret, meta_info = env.reset() if env_ret["done"] else env.step(action)
         send_queue.put((worker_id, env_ret, meta_info))
-        if env_ret["done"]:
-            item = recv_queue.get()
-            env_ret, meta_info = env.reset()
-            send_queue.put((worker_id, env_ret, meta_info))
 
 
 class MultiTurnDataloader:
@@ -528,6 +524,8 @@ class MultiTurnDataloader:
 
         self._env_states = [[] for _ in range(self.num_envs)]
         self._env_global_steps = [0 for _ in range(self.num_envs)]
+        # Results each worker still owes: its first observation, then one per action.
+        self._pending_results = [1 for _ in range(self.num_envs)]
         self._max_prompt_length = max_prompt_length
         self._max_response_length = max_response_length
         self._running_reward = 0
@@ -635,12 +633,15 @@ class MultiTurnDataloader:
                         "Install a compatible non-vulnerable verl release separately."
                     ) from exc
 
-                position_ids = get_rope_index(
-                    self._processor,
-                    input_ids=input_ids[0],
-                    image_grid_thw=image_grid_thw,
-                    attention_mask=attention_mask[0],
-                )  # (3, seq_len)
+                # (3, seq_len): keep all three M-RoPE axes (time, height, width).
+                position_ids = [
+                    get_rope_index(
+                        self._processor,
+                        input_ids=input_ids[0],
+                        image_grid_thw=image_grid_thw,
+                        attention_mask=attention_mask[0],
+                    )
+                ]
             else:
                 position_ids = compute_position_id_with_mask(attention_mask)
 
@@ -723,9 +724,15 @@ class MultiTurnDataloader:
             except queue.Empty:
                 if dead:
                     raise RuntimeError(f"Env worker processes {dead} died") from None
+                if not any(self._pending_results):
+                    raise RuntimeError(
+                        "No env result is on its way: every worker waits for an action. "
+                        "Pass the last batch to async_step() first"
+                    ) from None
 
     def _handle_env_ret(self, item):
         wid, env_ret, _ = item
+        self._pending_results[wid] -= 1
         if "worker_error" in env_ret:
             raise RuntimeError(f"Env worker {wid} failed: {env_ret['worker_error']}")
         self._env_states[wid].append(item)
@@ -742,12 +749,21 @@ class MultiTurnDataloader:
         for i in range(len(actions)):
             wid, action = actions[i]
             meta_info = meta_infos[i]
-            self._action_queues[wid].put((wid, action, meta_info))
-            self._env_global_steps[wid] += 1
+            self._send_action(wid, action, meta_info)
+
+    def _send_action(self, wid, action, meta_info):
+        self._pending_results[wid] += 1
+        self._action_queues[wid].put((wid, action, meta_info))
+        self._env_global_steps[wid] += 1
 
     def sample_from_buffer(self, batch_size=None):
         if batch_size is None:
             batch_size = self.batch_size
+        if batch_size > self.replay.capacity:
+            raise ValueError(
+                f"batch_size {batch_size} is larger than the replay capacity "
+                f"{self.replay.capacity}"
+            )
         while len(self.replay) < batch_size:
             self._gather_env_ret()
 
@@ -813,11 +829,9 @@ class MultiTurnDataloader:
         """Close all workers and clean up resources."""
         self._running = False
 
-        # Signal workers to stop - send twice because worker may be waiting
-        # at either the outer loop or inner loop (after episode done)
+        # Signal workers to stop
         for wid in range(self.num_envs):
             try:
-                self._action_queues[wid].put((None, None, None))
                 self._action_queues[wid].put((None, None, None))
             except Exception:
                 pass

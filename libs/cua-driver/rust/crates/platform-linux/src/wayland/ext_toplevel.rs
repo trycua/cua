@@ -27,7 +27,7 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
 
 use crate::routes::{Backend, Outcome};
 use crate::x11::WindowInfo;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::RgbaFrame;
 
 /// Globals a per-toplevel copy needs besides the list itself.
 const TOPLEVEL_CAPTURE_GLOBALS: [&str; 2] = [
@@ -515,7 +515,7 @@ impl WaylandCompositor for Adapter {
 
     /// Copy the toplevel window `id` was listed as. When `pid` is given,
     /// fail closed unless it is the live, verified owner of the window.
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
         let Some(identifier) = identifier_for(id) else {
             return Outcome::NotApplicable;
         };
@@ -532,8 +532,8 @@ impl WaylandCompositor for Adapter {
         )
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
-        oriented_output(super::ext_screencopy::capture_output().map(CapturedImage::Rgba))
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
+        oriented_output(super::ext_screencopy::capture_output())
     }
 }
 
@@ -722,11 +722,10 @@ mod tests {
         let frame = RgbaFrame {
             width: 1,
             height: 1,
-            rgba: vec![7; 4],
+            format: Default::default(),
+            pixels: vec![7; 4],
         };
-        let Outcome::Done(CapturedImage::Rgba(copy)) =
-            exact_toplevel(0xF000_0000, Ok(frame.clone()))
-        else {
+        let Outcome::Done(copy) = exact_toplevel(0xF000_0000, Ok(frame.clone())) else {
             panic!("an ext-listed window should capture through its toplevel source");
         };
         assert_eq!(copy, frame);

@@ -48,16 +48,6 @@ async def qmp():
         await transport.disconnect()
 
 
-async def test_disconnect_removes_tmpdir() -> None:
-    transport = _RecordingQMP()
-    tmpdir = transport._tmpdir
-    try:
-        assert tmpdir.is_dir()
-    finally:
-        await transport.disconnect()
-    assert not tmpdir.exists()
-
-
 async def test_mouse_drag_presses_moves_and_releases(qmp: _RecordingQMP) -> None:
     await Mouse(qmp).drag(10, 10, 200, 100, button="right")
     assert qmp.calls[0] == ("down", 10, 10, "right")
@@ -236,3 +226,11 @@ async def test_drag_does_not_release_if_mouse_down_fails(qmp: _RecordingQMP) -> 
         await qmp.send("drag", path=[[0, 0], [10, 10]])
 
     assert qmp.calls == []
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), asyncio.CancelledError()])
+async def test_drag_releases_a_press_that_qemu_did_not_answer(qmp: _RecordingQMP, error) -> None:
+    qmp.fail_on_down = error
+    with pytest.raises(type(error)):
+        await qmp.send("drag", path=[[5, 6], [10, 10]])
+    assert qmp.calls == [("up", 5, 6, "left")]

@@ -29,8 +29,8 @@ pub struct DeliveryOutcome {
     pub screen: Option<(f64, f64)>,
     /// What the caller should know beside what was done, as whole sentences.
     pub notes: Vec<Cow<'static, str>>,
-    /// A PNG published after the text.
-    pub image: Option<Vec<u8>>,
+    /// Optional raw pixels to publish after the text.
+    pub image: Option<crate::image_utils::RgbaFrame>,
 }
 
 /// An element as the OS names it.
@@ -235,8 +235,8 @@ impl DeliveryOutcome {
         self
     }
 
-    pub fn image(mut self, png: Vec<u8>) -> Self {
-        self.image = Some(png);
+    pub fn image(mut self, frame: crate::image_utils::RgbaFrame) -> Self {
+        self.image = Some(frame);
         self
     }
 

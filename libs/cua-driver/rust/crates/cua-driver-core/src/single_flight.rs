@@ -167,7 +167,7 @@ impl SingleFlight {
         target: u64,
         timed_out: Arc<AtomicBool>,
     ) -> Result<SingleFlightPermit, (Refusal, Option<u64>)> {
-        self.acquire_with_flag(target, None, timed_out)
+        self.acquire_with_flag(target, None, Duration::ZERO, timed_out)
     }
 
     /// Wait until the gate is no longer held by a healthy (non-stalled) worker
@@ -222,14 +222,18 @@ impl SingleFlight {
         target: u64,
         until: Option<Instant>,
     ) -> Result<SingleFlightPermit, Refusal> {
-        self.acquire_with_flag(target, until, Arc::default())
+        self.acquire_with_flag(target, until, Duration::ZERO, Arc::default())
             .map_err(|(refusal, _)| refusal)
     }
 
+    /// Admit a worker, behind the one that holds the gate if `until` allows.
+    /// A worker whose caller gave up is waited for only while it stalled less
+    /// than `stall_patience` ago; [`Duration::ZERO`] never waits for one.
     fn acquire_with_flag(
         self: &Arc<Self>,
         target: u64,
         until: Option<Instant>,
+        stall_patience: Duration,
         timed_out: Arc<AtomicBool>,
     ) -> Result<SingleFlightPermit, (Refusal, Option<u64>)> {
         let mut gate = self.lock();
@@ -240,9 +244,20 @@ impl SingleFlight {
                     target,
                     stalled,
                 } => {
+                    let now = Instant::now();
+                    let stall_left = match stalled {
+                        None => Some(Duration::MAX),
+                        Some(since) => stall_patience
+                            .checked_sub(now.saturating_duration_since(since))
+                            .filter(|left| !left.is_zero()),
+                    };
                     let Some(left) = until
-                        .filter(|_| stalled.is_none())
-                        .and_then(|until| until.checked_duration_since(Instant::now()))
+                        .zip(stall_left)
+                        .and_then(|(until, patience)| {
+                            until
+                                .checked_duration_since(now)
+                                .map(|left| left.min(patience))
+                        })
                         .filter(|left| !left.is_zero())
                     else {
                         let busy_ticket = stalled.is_none().then_some(ticket);
@@ -305,6 +320,28 @@ impl SingleFlight {
         let permit = self
             .acquire(0, Some(deadline))
             .map_err(Unanswered::Refused)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        permit.run(thread_name, left, work)
+    }
+
+    /// [`Self::run_next`], also waiting behind a worker whose caller already
+    /// gave up, as long as that worker stalled less than `stall_patience` ago.
+    ///
+    /// For calls where a stalled worker usually means the provider is slow
+    /// right now and will answer soon: the next caller queues for its turn
+    /// instead of being refused at once. A worker stalled for longer than
+    /// `stall_patience` is treated as wedged and refused immediately with
+    /// [`Refusal::Busy`], so the caller can route around it.
+    pub fn run_next_within_stall_patience<T: Send + 'static>(
+        self: &Arc<Self>,
+        thread_name: &str,
+        deadline: Instant,
+        stall_patience: Duration,
+        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+    ) -> Result<T, Unanswered> {
+        let permit = self
+            .acquire_with_flag(0, Some(deadline), stall_patience, Arc::default())
+            .map_err(|(refusal, _)| Unanswered::Refused(refusal))?;
         let left = deadline.saturating_duration_since(Instant::now());
         permit.run(thread_name, left, work)
     }
@@ -593,6 +630,120 @@ mod tests {
         assert!(matches!(state(&gate), Gate::Busy { stalled: None, .. }));
         drop(permit);
         assert_eq!(state(&gate), Gate::Open);
+    }
+
+    #[test]
+    fn run_next_within_stall_patience_waits_for_a_recent_stall_and_refuses_a_wedged_one() {
+        use std::sync::mpsc;
+
+        // A worker that stalled a moment ago: the next caller queues and runs
+        // as soon as it returns, instead of being refused.
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let stuck = gate.run_next(
+            "stuck",
+            Instant::now() + Duration::from_millis(50),
+            move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            },
+        );
+        assert!(matches!(stuck, Err(Unanswered::TimedOut)));
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            state(&gate),
+            Gate::Busy {
+                stalled: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            gate.run_next("plain", Instant::now() + Duration::from_secs(1), |_| 1),
+            Err(Unanswered::Refused(Refusal::Busy {
+                stalled: Some(_),
+                ..
+            }))
+        ));
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = release_tx.send(());
+        });
+        let waited = gate.run_next_within_stall_patience(
+            "patient",
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_secs(5),
+            |_| 7,
+        );
+        assert_eq!(waited.ok(), Some(7));
+        releaser.join().unwrap();
+        assert_eq!(state(&gate), Gate::Open);
+
+        // A worker stalled for longer than the patience: refused at once.
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let permit = gate.try_acquire().expect("open gate admits");
+        permit.deadline().expire();
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        assert!(matches!(
+            gate.run_next_within_stall_patience(
+                "patient",
+                Instant::now() + Duration::from_secs(2),
+                Duration::from_millis(10),
+                |_| 7,
+            ),
+            Err(Unanswered::Refused(Refusal::Busy {
+                stalled: Some(_),
+                ..
+            }))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A recent stall that outlasts the caller's deadline: refused once the
+        // deadline passes, never run late.
+        let started = Instant::now();
+        assert!(matches!(
+            gate.run_next_within_stall_patience(
+                "patient",
+                Instant::now() + Duration::from_millis(40),
+                Duration::from_secs(5),
+                |_| 7,
+            ),
+            Err(Unanswered::Refused(Refusal::Busy { .. }))
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        drop(permit);
+    }
+
+    #[test]
+    fn run_next_within_stall_patience_wakes_when_patience_expires_before_deadline() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let permit = gate.try_acquire().expect("open gate admits");
+        permit.deadline().expire();
+        std::thread::sleep(Duration::from_millis(10));
+
+        let started = Instant::now();
+        let result = gate.run_next_within_stall_patience(
+            "patient",
+            started + Duration::from_secs(2),
+            Duration::from_millis(50),
+            |_| panic!("a refused worker must not start"),
+        );
+        let elapsed = started.elapsed();
+
+        let since = match result {
+            Err(Unanswered::Refused(Refusal::Busy {
+                stalled: Some(since),
+                ..
+            })) => since,
+            other => panic!("expected stalled Busy refusal, got {other:?}"),
+        };
+        assert!(since.elapsed() >= Duration::from_millis(50));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "caller should wake when stall patience expires, not at deadline (waited {elapsed:?})"
+        );
+        drop(permit);
     }
 
     #[test]

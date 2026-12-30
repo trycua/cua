@@ -241,6 +241,17 @@ async fn fill_or_refresh(folder: &Path, url: &str, token: Option<&str>) -> Resul
         .await
         .map_err(|e| e.to_string())?;
     let repo = folder.join(REPO_DIR);
+    let verified = folder.join(".verified");
+    if repo.exists() && !verified.is_file() {
+        // The last fill ended before it could mark the mirror ready.
+        if verify(&repo).await.is_ok() {
+            mark(&verified).await?;
+        } else {
+            tokio::fs::remove_dir_all(&repo)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
     let fresh = !repo.join("objects").is_dir();
     if fresh {
         let tmp = folder.join(".filling");
@@ -251,30 +262,49 @@ async fn fill_or_refresh(folder: &Path, url: &str, token: Option<&str>) -> Resul
             token,
         )
         .await?;
-        git(
-            &["fsck", "--connectivity-only", "--no-dangling"],
-            Some(&tmp),
-            None,
-        )
-        .await?;
+        verify(&tmp).await?;
         tokio::fs::rename(&tmp, &repo)
             .await
             .map_err(|e| e.to_string())?;
-        tokio::fs::write(folder.join(".verified"), b"")
-            .await
-            .map_err(|e| e.to_string())?;
+        mark(&verified).await?;
     } else {
         git(&["remote", "update", "--prune"], Some(&repo), token).await?;
     }
     Ok(())
 }
 
+async fn verify(repo: &Path) -> Result<(), String> {
+    // This folder, never a repository around it.
+    let args = [
+        "--git-dir=.",
+        "fsck",
+        "--connectivity-only",
+        "--no-dangling",
+    ];
+    git(&args, Some(repo), None).await
+}
+
+async fn mark(verified: &Path) -> Result<(), String> {
+    tokio::fs::write(verified, b"")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Runs git with `token` and no other credential: a public mirror is shared
+/// by every account, so what only the host's owner may read must not get in
+/// (a repository that has just been made private).
 async fn git(args: &[&str], cwd: Option<&Path>, token: Option<&str>) -> Result<(), String> {
     let mut c = tokio::process::Command::new("git");
     c.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "true")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // The owner's configuration (credential helpers, rewritten URLs)
+        // and, through HOME, their `.netrc`.
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", "/dev/null")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     if let Some(d) = cwd {

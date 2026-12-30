@@ -9,6 +9,7 @@ import { Pressable, View } from "react-native";
 import Animated, { FadeIn } from "react-native-reanimated";
 
 import type { OutboxRow } from "../../core/phone";
+import { mentionRuns } from "../../data/thread/mentions";
 import type { ChildNote, LiveChild } from "../../data/thread/protocol";
 import type { ThreadEntry } from "../../data/types";
 import { useTheme } from "../../theme/theme";
@@ -23,16 +24,15 @@ import { authorView } from "./timeline";
 /** The text with @mentions in Cua Blue. */
 export function MentionText({ text, color }: { text: string; color: string }) {
   const { c, scheme } = useTheme();
-  const parts = text.split(/(@[a-z0-9._-]+)/gi);
   return (
     <Text variant="body" style={{ color }}>
-      {parts.map((p, i) =>
-        p.startsWith("@") ? (
+      {mentionRuns(text).map((r, i) =>
+        r.mention ? (
           <Text key={i} variant="body" weight="600" style={{ color: scheme === "dark" ? c.brand : c.brandStrong }}>
-            {p}
+            {r.text}
           </Text>
         ) : (
-          p
+          r.text
         ),
       )}
     </Text>
@@ -239,13 +239,11 @@ export function PendingRow({ row, onRetry, onDiscard }: { row: OutboxRow; onRetr
   const { c } = useTheme();
   const failed = row.state === "failed";
   return (
-    <View
-      style={{ paddingHorizontal: 12, marginTop: 6, alignItems: "flex-end" }}
-      testID={`pending-${row.state}`}
-      accessible
-      accessibilityLabel={`${row.text}. ${row.label}`}
-    >
+    <View style={{ paddingHorizontal: 12, marginTop: 6, alignItems: "flex-end" }} testID={`pending-${row.state}`}>
+      {/* The message is one element for a screen reader, and Retry and Delete are their own: a row that was one element would hide them. */}
       <View
+        accessible
+        accessibilityLabel={`${row.text}. ${row.label}`}
         style={{ maxWidth: "82%", backgroundColor: c.bubbleMine, opacity: failed ? 0.55 : 0.7, borderRadius: 18, paddingHorizontal: 13, paddingVertical: 8 }}
       >
         <MentionText text={row.text} color={c.bubbleMineText} />

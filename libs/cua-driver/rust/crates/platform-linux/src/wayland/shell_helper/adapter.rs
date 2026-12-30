@@ -12,7 +12,6 @@ use crate::wayland::compositor::{
     focus_pair, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
 };
 use anyhow::Context as _;
-use cua_driver_core::image_utils::CapturedImage;
 
 /// Shell reports focus before the client has it; input that follows waits.
 const ACTIVATION_SETTLE: Duration = Duration::from_millis(60);
@@ -76,24 +75,17 @@ impl WaylandCompositor for Adapter {
         )
     }
 
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<RgbaFrame> {
         Outcome::optional(window_capture(id, screenshot_window(id, pid)).transpose())
-            .map(CapturedImage::Png)
     }
 
-    fn preview_window(
-        &self,
-        id: u64,
-        pid: u32,
-        max_dimension: u32,
-    ) -> Outcome<(Vec<u8>, u32, u32)> {
+    fn preview_window(&self, id: u64, pid: u32, max_dimension: u32) -> Outcome<RawCapture> {
         screenshot_window_preview(id, pid, max_dimension)
             .map_or(Outcome::NotApplicable, Outcome::Done)
     }
 
-    fn capture_display(&self) -> Outcome<CapturedImage> {
+    fn capture_display(&self) -> Outcome<RgbaFrame> {
         Outcome::optional(display_capture(available(), screenshot_display).transpose())
-            .map(CapturedImage::Png)
     }
 
     fn activates_by_helper(&self) -> bool {
@@ -106,9 +98,9 @@ impl WaylandCompositor for Adapter {
 /// An older helper and a refused capture both refuse; a stage crop would show
 /// whatever covers the window. `None` means no verified helper, so the caller
 /// takes another route.
-fn window_capture(xid: u64, capture: WindowCapture) -> Option<anyhow::Result<Vec<u8>>> {
+fn window_capture(xid: u64, capture: WindowCapture) -> Option<anyhow::Result<RgbaFrame>> {
     match capture {
-        WindowCapture::Png(png) => Some(Ok(png)),
+        WindowCapture::Frame(frame) => Some(Ok(frame)),
         WindowCapture::Unavailable => Some(Err(surface_identity_unproven(
             xid,
             "the GNOME helper could not capture this window (minimized, closed, \
@@ -136,8 +128,8 @@ fn helper_too_old_reason(api: Option<u32>) -> String {
 
 fn display_capture(
     available: bool,
-    capture: impl FnOnce() -> Option<Vec<u8>>,
-) -> Option<anyhow::Result<Vec<u8>>> {
+    capture: impl FnOnce() -> Option<RgbaFrame>,
+) -> Option<anyhow::Result<RgbaFrame>> {
     available
         .then(|| capture().ok_or_else(|| anyhow::anyhow!("GNOME compositor helper capture failed")))
 }
@@ -172,9 +164,15 @@ mod tests {
             .expect("a refused capture must not fall through to another route")
             .expect_err("a refused capture has no image");
         assert!(is_surface_identity_unproven(&refused));
+        let frame = RgbaFrame {
+            width: 1,
+            height: 1,
+            format: Default::default(),
+            pixels: vec![1; 4],
+        };
         assert_eq!(
-            window_capture(0x2962, WindowCapture::Png(vec![1])).map(Result::unwrap),
-            Some(vec![1])
+            window_capture(0x2962, WindowCapture::Frame(frame.clone())).map(Result::unwrap),
+            Some(frame)
         );
         assert!(window_capture(0x2962, WindowCapture::NoHelper).is_none());
     }
@@ -194,7 +192,7 @@ mod tests {
         let called = std::cell::Cell::new(false);
         let result = display_capture(false, || {
             called.set(true);
-            Some(vec![1, 2, 3])
+            None
         });
         assert!(result.is_none());
         assert!(!called.get());

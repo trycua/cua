@@ -1,8 +1,8 @@
 """Grader errors, lost requests and history bounds, on the server and the client."""
 
 import asyncio
-import importlib
-import logging
+import subprocess
+import sys
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -63,8 +63,12 @@ class TestServerGrader:
             (0.0, 0.0),
             (1, 1.0),
             (True, 1.0),
-            ([0.5, 1], 0.5),
+            # The same rule as `cb run`, so training and benchmark scores agree.
+            ([0.5, 1], 0.75),
+            ([1.0, 0.0], 0.5),
             ({"reward": 0}, 0.0),
+            ({"reward": 0, "score": 1}, 0.0),
+            ({"score": 1}, 1.0),
             (np.float32(0.5), 0.5),
         ],
     )
@@ -76,7 +80,18 @@ class TestServerGrader:
 
     @pytest.mark.parametrize(
         "result",
-        [RuntimeError("boom"), None, [], {}, {"score": 1}, "1.0", [None], float("nan"), 10**400],
+        [
+            RuntimeError("boom"),
+            None,
+            [],
+            {},
+            {"score": "1"},
+            "1.0",
+            [None],
+            float("nan"),
+            [1.0, float("nan")],
+            10**400,
+        ],
     )
     def test_grader_error_is_not_a_zero_reward(self, grade, result):
         answer = grade(result)
@@ -118,6 +133,62 @@ class TestServerGrader:
         assert worker_server.env_map[answers[1].env_id].env is envs[1]
         worker_server._release_env("all")
         await asyncio.sleep(0)
+
+    @pytest.mark.parametrize("everything", [True, False])
+    async def test_an_env_shut_down_during_its_reset_is_closed(
+        self, monkeypatch, tmp_path, everything
+    ):
+        """A shutdown that lands before the env is stored must not leak its sandbox."""
+        monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+        (tmp_path / "main.py").touch()
+        monkeypatch.setattr(worker_server, "_reset_lock", asyncio.Lock())
+        started, resume = asyncio.Event(), asyncio.Event()
+
+        class SlowEnv(FakeEnv):
+            async def reset(self, task_id=0):
+                started.set()
+                await resume.wait()
+                return b"png", {}
+
+        env = SlowEnv(1.0)
+        monkeypatch.setattr(worker_server, "make", lambda path, split: env)
+        reset = asyncio.create_task(
+            worker_server.reset(worker_server.ResetRequest(env_path=str(tmp_path)))
+        )
+        await started.wait()
+        (env_id,) = worker_server.active_envs
+        await worker_server.shutdown(
+            worker_server.ShutdownRequest(env_id=None if everything else env_id)
+        )
+        resume.set()
+        (answer,) = await asyncio.gather(reset, return_exceptions=True)
+        await asyncio.sleep(0)
+        kept = worker_server.env_map.pop(env_id, None)
+        assert kept is None
+        assert env.closed
+        assert isinstance(answer, worker_server.HTTPException)
+        assert answer.status_code == 503  # the client retries it, unlike a 4xx
+
+    def test_a_released_env_id_never_reaches_a_later_env(self, monkeypatch, tmp_path, server_token):
+        """A client that lost its env must not act on, grade or close another one."""
+        monkeypatch.setenv("OSGYM_TASK_ROOTS", str(tmp_path))
+        (tmp_path / "main.py").touch()
+        envs = [FakeEnv(1.0), FakeEnv(1.0)]
+        made = iter(envs)
+        monkeypatch.setattr(worker_server, "make", lambda path, split: next(made))
+        with make_client() as client:
+            stale, current = (
+                client.post("/reset", json={"env_path": str(tmp_path)}).json()["env_id"]
+                for _ in range(2)
+            )
+            body = {"env_id": stale, "action": {"type": "DoneAction"}}
+            assert client.post("/step", json=body).status_code == 404
+            assert client.get("/screenshot", params={"env_id": stale}).status_code == 404
+            client.post("/shutdown", json={"env_id": stale})
+            assert client.get("/health").json()["active_envs"] == 1
+            assert not envs[1].closed
+            answer = client.post("/step", json={**body, "env_id": current}).json()
+            assert answer["reward"] == 1.0
 
 
 def answer(status=200, **body):
@@ -286,6 +357,53 @@ class TestClientRequests:
         assert action.keys == ["ctrl", "1"]
 
 
+class TestModelOutput:
+    """The action that reaches the env is the one the model wrote."""
+
+    @pytest.mark.parametrize(
+        "output,sent",
+        [
+            ("type(hello (world))", {"text": "hello (world)"}),
+            ("type(a, b)", {"text": "a, b"}),
+            ("type(123)", {"text": "123"}),
+            ("type(line 1\nline 2)", {"text": "line 1\nline 2"}),
+            ("key(1)", {"key": "1"}),
+            ("click(500,500) (the button)", {"x": 50, "y": 50}),
+            ("click(0,1000)", {"x": 0, "y": 100}),
+            ("hotkey()", {"seconds": 1.0}),
+            ("type()", {"seconds": 1.0}),
+        ],
+    )
+    def test_action(self, worker, output, sent):
+        client = worker(reset_answer(), step_answer())
+        client.reset()
+        client.img_w = client.img_h = 100
+        client.step(f"<|action_start|>{output}<|action_end|>")
+        action = client.post.call_args.kwargs["json"]["action"]
+        assert {key: action.get(key) for key in sent} == sent
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "click({},5)",
+            "left_double(5,{})",
+            "right_single({},5)",
+            "drag(1,2,3,{})",
+            "scroll({},5,up)",
+        ],
+    )
+    def test_a_point_off_the_screen_waits(self, worker, call):
+        """400 digits do not fit a float: scaling them must not end the env process."""
+        for coordinate in ("9" * 400, "1001", "-1"):
+            text, action = worker().check_and_fix_action(call.format(coordinate))
+            assert (text, type(action).__name__) == ("wait()", "WaitAction")
+
+    def test_multi_line_thought_is_kept(self, worker):
+        client = worker()
+        response = f"{client.think_start_token}one\ntwo{client.think_end_token}{CLICK}"
+        assert "one\ntwo" in client.parse_response(response)[0]
+
+
 class TestHistory:
     @pytest.mark.parametrize("max_hist", [1, 3])
     def test_max_hist_bounds_the_observation(self, worker, max_hist):
@@ -307,10 +425,28 @@ class TestHistory:
             worker(max_hist=0)
 
 
-def test_import_prints_and_configures_nothing(capsys):
-    root_level = logging.getLogger().level
-    importlib.reload(worker_client)
-    assert worker_client.logger.level == logging.NOTSET
-    assert logging.getLogger().level == root_level
-    assert not hasattr(worker_client, "DEBUG")
-    assert capsys.readouterr() == ("", "")
+def test_import_prints_and_configures_nothing():
+    """In a fresh interpreter: reloading the module here would break later tests."""
+    code = """
+import logging
+level = logging.getLogger().level
+from cua_bench_rl.workers import worker_client
+assert worker_client.logger.level == logging.NOTSET
+assert logging.getLogger().level == level
+assert not hasattr(worker_client, "DEBUG")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_that_fails_to_close_is_reported(caplog):
+    class StuckEnv:
+        async def close(self):
+            raise RuntimeError("provider refused the delete")
+
+    await worker_server._close_env_async(StuckEnv())
+
+    assert "provider refused the delete" in caplog.text

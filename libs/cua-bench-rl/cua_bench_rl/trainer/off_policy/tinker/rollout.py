@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -11,6 +10,8 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# How long a timed-out `cb` may take to release its sandboxes before it is killed.
+STOP_GRACE_SECONDS = 60.0
 _RUN_ID_RE = re.compile(r"Run ID:\s+([a-f0-9-]{8,})")
 
 
@@ -39,6 +40,33 @@ def _all_sessions_terminal(run_id: str) -> bool:
     return all(s.get("status") in _terminal_statuses() for s in sessions)
 
 
+def _run_cb(cmd: list[str], env: dict[str, str], timeout: float) -> tuple[str, str, int]:
+    """Run ``cb`` and return (stdout, stderr, exit code); stop it if it exceeds ``timeout``.
+
+    ``cb`` runs the whole dataset in the foreground and releases its sandboxes on
+    SIGTERM, so it gets time to do that before it is killed.
+    """
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return stdout, stderr, proc.returncode
+    except BaseException as exc:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise TimeoutError(
+                f"`{' '.join(cmd[:3])}` did not finish within {timeout:g}s and was stopped. "
+                "Consider increasing the timeout or checking for stuck sandboxes."
+            ) from exc
+        raise
+
+
 def _run_single_rollout(
     tasks_path: str | Path,
     agent: str,
@@ -46,7 +74,6 @@ def _run_single_rollout(
     max_steps: int,
     *,
     timeout: int = 3600,
-    poll_interval: int = 10,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[str, Path]:
     """Run a single ``cb run task`` invocation and block until it finishes."""
@@ -63,34 +90,24 @@ def _run_single_rollout(
         model,
         "--max-steps",
         str(max_steps),
-        "--with",
-        "libs/python/agent/agent",
     ]
 
     print(f"[rollout] Launching: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    stdout, stderr, returncode = _run_cb(cmd, env, timeout)
 
-    combined_output = proc.stdout + proc.stderr
-    run_id = _parse_run_id(combined_output)
+    run_id = _parse_run_id(stdout + stderr)
 
     if run_id is None:
         raise RuntimeError(
-            "Could not parse run_id from cb output.\n"
-            f"STDOUT:\n{proc.stdout}\n"
-            f"STDERR:\n{proc.stderr}"
+            f"Could not parse run_id from cb output.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
 
-    print(f"[rollout] Run {run_id} launched. Waiting for sessions to complete...")
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if _all_sessions_terminal(run_id):
-            break
-        time.sleep(poll_interval)
-    else:
-        raise TimeoutError(
-            f"Run {run_id} did not complete within {timeout}s. "
-            "Consider increasing the timeout or checking for stuck containers."
+    # `cb` runs the sessions itself, so none of them can still finish once it has exited.
+    # Its exit code alone does not tell: it is also 1 when a task failed.
+    if not _all_sessions_terminal(run_id):
+        raise RuntimeError(
+            f"cb exited with code {returncode} before run {run_id} finished.\n"
+            f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
 
     print(f"[rollout] Run {run_id} complete.")
@@ -118,7 +135,6 @@ def run_rollouts(
     *,
     num_rollouts: int = 1,
     timeout: int = 3600,
-    poll_interval: int = 10,
     extra_env: dict[str, str] | None = None,
 ) -> list[tuple[str, Path]]:
     """Run cua-bench rollouts and block until all sessions finish."""
@@ -132,7 +148,6 @@ def run_rollouts(
             model=model,
             max_steps=max_steps,
             timeout=timeout,
-            poll_interval=poll_interval,
             extra_env=extra_env,
         )
         results.append((run_id, run_dir))

@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use cua_sandbox_core::{
-    Error, ImageMode, InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec,
-    LocalState, LocalSummary, PortExposure, PowerControl, PowerState, Provider,
+    Error, ImageMode, InstanceStatus, LocalEndpoints, LocalExpiry, LocalInstance, LocalRuntime,
+    LocalStartSpec, LocalState, LocalSummary, PortExposure, PowerControl, PowerState, Provider,
     ProviderCapabilities, ProviderCreate, ProviderInstance, ProviderKind, Result, RunKind,
     RuntimeError, RuntimeResult, SandboxState, Sandboxes, ServiceEndpoint, Status, StopReason,
 };
@@ -14,6 +14,7 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
 
 /// Instances by name, and every lifecycle call made.
@@ -444,4 +445,37 @@ async fn a_vm_mended_behind_a_new_gateway_is_recorded_running_at_its_new_port() 
     }
     // Told once.
     assert!(sbx.mend_local().await.is_empty());
+}
+
+/// A lifetime that ended by turning the sandbox off is over: turned on again,
+/// it stays on. One that has not passed, or that deletes, still holds.
+#[tokio::test]
+async fn a_sandbox_its_lifetime_turned_off_stays_on_once_started() {
+    let (_dir, rt, sbx) = env();
+    for (name, kind) in [("box", "runc"), ("mac", "lume")] {
+        sbx.state().save(&local(name, kind)).unwrap();
+        rt.set(name, InstanceStatus::Running);
+        let end = |action| sbx.set_local_expiry(name, Duration::ZERO, Some(action));
+        end(LocalExpiry::Suspend).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(1);
+        assert_eq!(sbx.expired_local(later).len(), 1, "{name}");
+        sbx.power_off(name).await.unwrap();
+        assert!(sbx.expired_local(later).is_empty(), "{name}: off already");
+        sbx.power_on(name).await.unwrap();
+        assert!(sbx.expired_local(later).is_empty(), "{name}: ended again");
+
+        let hour = Duration::from_secs(3600);
+        sbx.set_local_expiry(name, hour, Some(LocalExpiry::Suspend))
+            .unwrap();
+        sbx.power_off(name).await.unwrap();
+        sbx.power_on(name).await.unwrap();
+        assert!(sbx.local_expiry(name).is_some(), "{name}: it has an hour");
+
+        end(LocalExpiry::Delete).unwrap();
+        sbx.power_off(name).await.unwrap();
+        assert_eq!(sbx.expired_local(later).len(), 1, "{name}");
+        sbx.power_on(name).await.unwrap();
+        assert_eq!(sbx.expired_local(later).len(), 1, "{name}");
+        sbx.state().delete(name).unwrap();
+    }
 }

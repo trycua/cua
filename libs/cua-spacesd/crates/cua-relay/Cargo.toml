@@ -90,4 +90,5 @@ cua-proto = { path = "../../../cua/crates/cua-proto" }
 native-tls.workspace = true
 tokio-native-tls.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 

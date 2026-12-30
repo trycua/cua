@@ -87,6 +87,24 @@ pub(super) async fn find(d: &Daytona, key_id: &str, id: &str) -> Option<Snapshot
         .cloned()
 }
 
+/// The snapshot a client wants to change: its own. One the operator
+/// registered (`templates.json`) is every key's to use and nobody's to change.
+async fn own(d: &Daytona, key_id: &str, id: &str) -> Result<SnapshotEntry, Response<Body>> {
+    let Some(s) = find(d, key_id, id).await else {
+        return Err(error(
+            StatusCode::NOT_FOUND,
+            format!("Snapshot with ID or name {id} not found"),
+        ));
+    };
+    if s.key_id.is_none() {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            format!("Snapshot {} belongs to the gateway's operator", s.name),
+        ));
+    }
+    Ok(s)
+}
+
 async fn update<T>(d: &Daytona, id: &str, f: impl FnOnce(&mut SnapshotEntry) -> T) -> Option<T> {
     let out = {
         let mut list = d.snapshots.lock().await;
@@ -406,11 +424,9 @@ async fn remove(
         Ok(k) => k,
         Err(r) => return r,
     };
-    let Some(s) = find(&d, &key.id(), &id).await else {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!("Snapshot with ID or name {id} not found"),
-        );
+    let s = match own(&d, &key.id(), &id).await {
+        Ok(s) => s,
+        Err(r) => return r,
     };
     if let TemplateTarget::Checkpoint(cp) = &s.target
         && let Err(e) = d
@@ -436,11 +452,9 @@ async fn set_state(d: &Daytona, headers: &HeaderMap, id: &str, state: &str) -> R
         Ok(k) => k,
         Err(r) => return r,
     };
-    let Some(s) = find(d, &key.id(), id).await else {
-        return error(
-            StatusCode::NOT_FOUND,
-            format!("Snapshot with ID or name {id} not found"),
-        );
+    let s = match own(d, &key.id(), id).await {
+        Ok(s) => s,
+        Err(r) => return r,
     };
     match (s.state.as_str(), state) {
         ("active", "active") => {

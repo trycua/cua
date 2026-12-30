@@ -97,7 +97,7 @@ def _download(url: str, dest: Path, size: int, sha256: str) -> None:
                     raise FetchError(f"{url} is larger than the {size} bytes the wheel expects")
                 h.update(chunk)
                 out.write(chunk)
-    except (OSError, http.client.HTTPException) as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:  # ValueError: a non-ASCII URL
         raise FetchError(f"cannot download {url}: {e}") from e
     if got != size or h.hexdigest() != sha256:
         raise FetchError(
@@ -138,10 +138,29 @@ def _verified(final: Path, sha256: str) -> bool:
 
 def _base_url(manifest: dict[str, Any]) -> str:
     base = os.environ.get(BASE_ENV) or manifest["base_url"]
-    if "@" in urllib.parse.urlsplit(base).netloc:
-        # Not echoed: urllib cannot use it and would print the password.
+    # The value is never echoed: it may hold a password.
+    try:
+        parts = urllib.parse.urlsplit(base)
+    except ValueError:
+        raise FetchError(f"{BASE_ENV} is not a valid URL") from None
+    if parts.scheme not in ("https", "http", "ftp", "file"):
+        raise FetchError(f"{BASE_ENV} must be a URL that starts with https://, http://, ftp:// or file:///")
+    if "@" in parts.netloc:
         raise FetchError(f"{BASE_ENV} must not contain a user name or password")
+    # The archive name goes at the end of the URL, so a query cannot work, and
+    # a signed one would be printed with the failed download.
+    if "?" in base or "#" in base:
+        raise FetchError(f"{BASE_ENV} must not contain a query (?) or fragment (#)")
     return base.rstrip("/") + "/"
+
+
+def _target(manifest: dict) -> tuple[str, dict, Path]:
+    """This machine's key, archive and cache directory."""
+    key = platform_key()
+    asset = manifest["assets"].get(key)
+    if asset is None:
+        raise FetchError(f"cua-cli {manifest['version']} has no build for {key}")
+    return key, asset, _cached(manifest, key)
 
 
 def fetch(manifest: dict | None = None, *, quiet: bool = False) -> Path:
@@ -149,14 +168,13 @@ def fetch(manifest: dict | None = None, *, quiet: bool = False) -> Path:
     manifest = manifest or release()
     if manifest is None:
         raise FetchError("this cua-cli has no release manifest to download from")
-    key = platform_key()
-    asset = manifest["assets"].get(key)
-    if asset is None:
-        raise FetchError(f"cua-cli {manifest['version']} has no build for {key}")
-    final = _cached(manifest, key)
+    key, asset, final = _target(manifest)
     exe = final / EXE
-    if _verified(final, asset["sha256"]):
-        return exe
+    try:
+        if _verified(final, asset["sha256"]):
+            return exe
+    except OSError as e:
+        raise FetchError(f"cannot read the cua CLI in {final}: {e}") from e
 
     url = _base_url(manifest) + asset["name"]
     try:
@@ -192,6 +210,23 @@ def fetch(manifest: dict | None = None, *, quiet: bool = False) -> Path:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return exe
+
+
+def installed() -> Path | None:
+    """What `binary()` returns when that needs no download, else None."""
+    override = os.environ.get(BINARY_ENV)
+    if override:
+        return Path(override)
+    if bundled().is_file():
+        return bundled()
+    manifest = release()
+    if manifest is None:
+        return None
+    try:
+        _, asset, final = _target(manifest)
+        return final / EXE if _verified(final, asset["sha256"]) else None
+    except (FetchError, OSError):
+        return None
 
 
 def binary() -> Path:

@@ -44,6 +44,9 @@ public final class TeleportPickerModel: ObservableObject {
     @Published public private(set) var icons: [String: Data] = [:]
     private var errorBack: Step = .pick
     private var planTurn = 0
+    /// Bumped by every run and by opening another app: a run that finds it
+    /// changed is no longer the one on screen.
+    private var runTurn = 0
 
     public init(host: TeleportAppHost, spaceName: String) {
         self.host = host
@@ -112,7 +115,7 @@ public final class TeleportPickerModel: ObservableObject {
         do {
             let loaded = try await host.catalog()
             entries = loaded
-            if step == .loading || step == .error {
+            if awaitsCatalog {
                 step = .pick
                 error = nil
                 installPrompt = nil
@@ -124,8 +127,16 @@ public final class TeleportPickerModel: ObservableObject {
             }
             icons = next
         } catch {
+            // An app was opened meanwhile (a drop): it needs no catalog.
+            guard awaitsCatalog else { return }
             fail(error, back: .loading)
         }
+    }
+
+    /// The picker shows that the catalog is loading or could not be loaded,
+    /// not an error about something else (a dropped app that cannot move).
+    private var awaitsCatalog: Bool {
+        step == .loading || (step == .error && errorBack == .loading)
     }
 
     public func select(_ id: String) {
@@ -143,6 +154,7 @@ public final class TeleportPickerModel: ObservableObject {
     /// Jumps to one app (a drop or a window drag).
     public func preselect(_ e: TeleportCatalogEntry, files: [String] = []) {
         if e.capability == .unsupported {
+            runTurn += 1
             entry = e
             error = "\(e.name) cannot be teleported: \(e.reason ?? "unsupported")"
             installPrompt = nil
@@ -154,6 +166,7 @@ public final class TeleportPickerModel: ObservableObject {
     }
 
     private func toOptions(_ e: TeleportCatalogEntry, files: [String]) {
+        runTurn += 1
         entry = e
         selectedId = e.id
         move = Self.defaultMove(e, files: files)
@@ -186,7 +199,10 @@ public final class TeleportPickerModel: ObservableObject {
         planTurn += 1
         let turn = planTurn
         do {
-            let p = try await host.plan(entry, TeleportPlanOptions(moves: move, files: files,
+            // Dropped files stay listed while another move is chosen, and the
+            // core refuses a plan that names files it would not send.
+            let sent = move == .appWithFiles ? files : []
+            let p = try await host.plan(entry, TeleportPlanOptions(moves: move, files: sent,
                                                                      stateItems: nil, scope: nil, launch: nil))
             guard turn == planTurn, step == .planning else { return }
             plan = p
@@ -198,24 +214,30 @@ public final class TeleportPickerModel: ObservableObject {
         }
     }
 
-    /// Runs the plan with the user's consent.
+    /// Runs the plan with the user's consent. Another app may be opened
+    /// meanwhile (a drop, a window drag): what this run reports then is not
+    /// shown as that app's.
     public func confirm() async {
         guard step == .consent, canConfirm, let plan else { return }
         step = .running
         events = []
+        runTurn += 1
+        let turn = runTurn
         do {
             let r = try await host.run(plan, consent: TeleportConsent(approved: true, acknowledgeSensitive: acknowledged)) { e in
-                Task { @MainActor [weak self] in self?.record(e) }
+                Task { @MainActor [weak self] in self?.record(e, turn: turn) }
             }
+            guard turn == runTurn else { return }
             report = r
             step = .done
         } catch {
+            guard turn == runTurn else { return }
             fail(error, back: .consent)
         }
     }
 
-    private func record(_ e: TeleportRunEvent) {
-        guard step == .running else { return }
+    private func record(_ e: TeleportRunEvent, turn: Int) {
+        guard turn == runTurn, step == .running else { return }
         events.append(e)
         if events.count > 200 { events.removeFirst(events.count - 200) }
     }
@@ -232,7 +254,10 @@ public final class TeleportPickerModel: ObservableObject {
         case .error:
             error = nil
             installPrompt = nil
-            step = errorBack
+            // No catalog to pick from (it failed behind this error): read it.
+            step = errorBack == .pick && entries.isEmpty ? .loading : errorBack
+            // Nothing else reads the catalog again once the view is up.
+            if step == .loading { Task { await load() } }
         default:
             break
         }

@@ -100,20 +100,31 @@ fn sse_json(text: &str) -> Result<Value, String> {
     serde_json::from_str(body.trim()).map_err(|e| format!("reply is not JSON: {e}"))
 }
 
-impl Shim {
-    async fn get(&self, path: &str) -> Result<(u16, Vec<u8>), String> {
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.target.url()))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_REPLY {
+/// A reply's body, read no further than [`MAX_REPLY`]: the target is not
+/// trusted to send an end.
+async fn read_reply(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > MAX_REPLY as u64) {
+        return Err("reply too large".into());
+    }
+    let mut body = Vec::new();
+    while let Some(part) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + part.len() > MAX_REPLY {
             return Err("reply too large".into());
         }
-        Ok((status, bytes.to_vec()))
+        body.extend_from_slice(&part);
+    }
+    Ok(body)
+}
+
+impl Shim {
+    async fn get(&self, path: &str) -> Result<(u16, Vec<u8>), String> {
+        let mut req = self.http.get(format!("{}{path}", self.target.url()));
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        Ok((status, read_reply(resp).await?))
     }
 
     async fn post(
@@ -139,10 +150,8 @@ impl Shim {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_owned()))
             .collect();
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        if text.len() > MAX_REPLY {
-            return Err("reply too large".into());
-        }
+        let bytes = read_reply(resp).await?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok((status, text, hdrs))
     }
 
@@ -874,6 +883,45 @@ fn distinct_colors(img: &image::RgbImage) -> usize {
 mod tests {
     use super::*;
 
+    /// A target that never stops sending is refused at the limit, not after
+    /// all of it was read.
+    #[tokio::test]
+    async fn an_endless_reply_is_refused() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0u8; 4096]).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                    let some = vec![b'a'; 1 << 20];
+                    while s.write_all(&some).await.is_ok() {}
+                });
+            }
+        });
+        let shim = Shim {
+            target: Target::ComputerServer(url),
+            http: reqwest::Client::new(),
+            token: None,
+            mcp_session: Default::default(),
+        };
+        let limit = Duration::from_secs(30);
+        let get = tokio::time::timeout(limit, shim.get("/")).await;
+        assert!(
+            get.expect("stops reading")
+                .unwrap_err()
+                .contains("too large")
+        );
+        let post = tokio::time::timeout(limit, shim.post("/cmd", json!({}), &[])).await;
+        assert!(
+            post.expect("stops reading")
+                .unwrap_err()
+                .contains("too large")
+        );
+        server.abort();
+    }
+
     #[test]
     fn parses_targets() {
         assert_eq!(
@@ -1094,5 +1142,63 @@ mod tests {
         assert_eq!(sse_json("data: {\"a\":1}\n\n").unwrap()["a"], 1);
         assert_eq!(sse_json("{\"a\":2}").unwrap()["a"], 2);
         assert!(sse_json("nope").is_err());
+    }
+
+    fn shim(url: String, token: Option<&str>) -> Shim {
+        Shim {
+            target: Target::OsWorld(url),
+            http: reqwest::Client::new(),
+            token: token.map(str::to_string),
+            mcp_session: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_goes_with_every_request() {
+        let auth = |h: axum::http::HeaderMap| async move {
+            h.get("authorization")
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default()
+        };
+        let url = serve(Router::new().route("/x", get(auth).post(auth))).await;
+        let s = shim(url.clone(), Some("t0"));
+        assert_eq!(s.get("/x").await.unwrap(), (200, b"Bearer t0".to_vec()));
+        assert_eq!(s.post("/x", json!({}), &[]).await.unwrap().1, "Bearer t0");
+        assert_eq!(shim(url, None).get("/x").await.unwrap().1, b"");
+    }
+
+    /// A target that sends without end is cut off at the limit, not read
+    /// until the request times out.
+    #[tokio::test]
+    async fn an_endless_reply_is_cut_off() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = c.read(&mut [0u8; 4096]).await;
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                    let part = vec![b'x'; 1 << 20];
+                    // Past the limit, then silence on an open connection.
+                    for _ in 0..40 {
+                        if c.write_all(&part).await.is_err() {
+                            return;
+                        }
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let s = shim(url, None);
+        let cut = async {
+            assert_eq!(s.get("/x").await.unwrap_err(), "reply too large");
+            let e = s.post("/x", json!({}), &[]).await.unwrap_err();
+            assert_eq!(e, "reply too large");
+        };
+        tokio::time::timeout(Duration::from_secs(20), cut)
+            .await
+            .expect("cut off at the limit");
     }
 }

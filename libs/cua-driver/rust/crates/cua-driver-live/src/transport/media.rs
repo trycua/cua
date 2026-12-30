@@ -1,35 +1,147 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The SDK currently returns MCP image blocks. Remove their base64 at the
-//! producer, before JSON framing. Only the stdio compatibility edge needs to
-//! put it back. A native consumer can publish/read bytes directly.
+//! Encode native pixels once, then publish the bytes to the ring or inline
+//! them in stdio JSON. Only forwarded MCP responses arrive base64-encoded.
 
+use crate::{camera::Capture, preview, MAX_FRAME_BYTES};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cua_driver_core::image_utils::{RgbaFrame, ScreenshotEncoding};
 use cua_driver_core::ipc::lanes::{
-    Frame, FrameReader, FrameWriter, Message, PixelFormat, TargetEpoch, CAPACITY, SLOTS,
+    Frame, FrameReader, FrameWriter, Message, PixelFormat, TargetEpoch, SLOTS,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
-use zune_jpeg::{zune_core::bytestream::ZCursor, JpegDecoder};
+mod forwarded;
+
+pub(crate) use cua_driver_core::image_utils::EncodedScreenshot as Encoded;
+
+/// Only live tool and preview images have the inline 3 MiB limit. Other
+/// registry screenshots keep their own bounds and the ring capacity.
+pub(crate) fn encode_image(frame: &RgbaFrame, encoding: ScreenshotEncoding) -> Result<Encoded> {
+    let image = frame.encode_pixels(encoding)?;
+    ensure!(
+        image.bytes.len().div_ceil(3) * 4 <= MAX_FRAME_BYTES,
+        "oversized frame"
+    );
+    Ok(image)
+}
+
+fn publish(image: &Encoded, ring: &mut FrameWriter, epoch: TargetEpoch) -> Result<Frame> {
+    let format = match image.encoding {
+        ScreenshotEncoding::Png => PixelFormat::Png,
+        ScreenshotEncoding::Jpeg { .. } => PixelFormat::Jpeg,
+    };
+    ring.publish(&image.bytes, image.width, image.height, format, epoch)
+}
+
+impl Capture {
+    /// Finish the image before granting a view. An encoding failure or size
+    /// refusal must still close the watch instead of leaving a usable view.
+    pub(crate) async fn encode(self, frame: Arc<RgbaFrame>) -> Result<Encoded> {
+        tokio::task::spawn_blocking(move || encode_image(&frame, self.encoding)).await?
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Preview {
     pub epoch: TargetEpoch,
-    pub window: u64,
-    pub sample: u64,
-    pub image: Arc<Value>,
+    pub frame: preview::Frame,
+}
+
+/// Local attachments are ordered alongside the MCP image blocks. Only the
+/// producer supplies them. A forwarded JSON object can never name one.
+pub(super) enum Attachments {
+    Forwarded,
+    Images(Vec<Encoded>),
+    Preview(Arc<RgbaFrame>),
+}
+
+pub(super) struct Receipt {
+    pub value: Value,
+    pub attachments: Attachments,
+}
+
+impl Receipt {
+    pub(super) fn pending_bytes(&self) -> usize {
+        // A large accessibility tree can accompany even a tiny thumbnail.
+        // Count its strings without serializing the whole reply on the actor.
+        fn text_bytes(value: &Value) -> usize {
+            match value {
+                Value::String(s) => s.len(),
+                Value::Array(items) => items.iter().map(text_bytes).sum(),
+                Value::Object(fields) => fields.values().map(text_bytes).sum(),
+                _ => 0,
+            }
+        }
+        text_bytes(&self.value)
+            + match &self.attachments {
+                Attachments::Images(images) => {
+                    images.iter().map(|i| i.bytes.len().div_ceil(3) * 4).sum()
+                }
+                Attachments::Preview(frame) => frame.pixels.len(),
+                Attachments::Forwarded => 0,
+            }
+    }
+
+    /// Resolve each attachment at the final edge. The preview is the only
+    /// image that isn't already encoded as part of completing a tool call.
+    fn attach(&mut self, mut transfer: impl FnMut(&Encoded) -> Result<Value>) -> Result<()> {
+        match &self.attachments {
+            Attachments::Preview(frame) => {
+                let image = encode_image(frame, ScreenshotEncoding::Png)?;
+                let path = if self.value.get("id").is_some() {
+                    "/result/contents/0/blob"
+                } else {
+                    "/params/image/data"
+                };
+                let field = self
+                    .value
+                    .pointer_mut(path)
+                    .context("missing preview field")?;
+                *field = transfer(&image)?;
+            }
+            Attachments::Images(frames) => {
+                let mut frames = frames.iter();
+                for item in images(&mut self.value) {
+                    let frame = frames.next().context("missing attachment")?;
+                    let (mime, field) = image_field(item).unwrap();
+                    ensure!(mime == frame.encoding.mime_type(), "wrong frame format");
+                    ensure!(
+                        item[field].is_null() || item[field] == "",
+                        "image already has data"
+                    );
+                    item[field] = transfer(frame)?;
+                }
+                ensure!(frames.next().is_none(), "extra attachment");
+            }
+            Attachments::Forwarded => bail!("expected native attachments"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn inline(mut self) -> Option<Value> {
+        if self
+            .attach(|image| Ok(Value::String(STANDARD.encode(&image.bytes))))
+            .is_err()
+        {
+            // Drop a failed notification. A request still needs a receipt.
+            self.value.get("id")?;
+            unavailable(&mut self.value);
+        }
+        Some(self.value)
+    }
 }
 
 enum Job {
     Preview(Preview),
-    Receipt(TargetEpoch, Value),
+    Receipt(TargetEpoch, Receipt),
 }
 
 pub(super) struct Media {
-    receipts: mpsc::Sender<(TargetEpoch, Value)>,
+    receipts: mpsc::Sender<(TargetEpoch, Receipt)>,
     latest: watch::Sender<Option<Preview>>,
 }
 
@@ -70,7 +182,7 @@ impl Media {
                         // A cleared watch (Stop / target switch) invalidates
                         // work already in the encoder. Keep space for receipts.
                         if watch.borrow().as_ref().is_some_and(|active| {
-                            active.epoch == frame.epoch && active.window == *window
+                            active.epoch == frame.epoch && active.frame.window == *window
                         }) && output.capacity() > 2
                         {
                             let _ = output.try_send(message);
@@ -88,42 +200,11 @@ impl Media {
         self.latest.send_replace(frame);
     }
 
-    pub(super) fn receipt(&self, epoch: TargetEpoch, value: Value) -> Result<()> {
+    pub(super) fn receipt(&self, epoch: TargetEpoch, value: Receipt) -> Result<()> {
         self.receipts
             .try_send((epoch, value))
             .context("image output stalled")
     }
-}
-
-fn publish(
-    ring: &mut FrameWriter,
-    bytes: &mut Vec<u8>,
-    epoch: TargetEpoch,
-    mime: &str,
-    data: &str,
-) -> Result<Frame> {
-    ensure!(data.len() <= CAPACITY.div_ceil(3) * 4, "frame too large");
-    // Preserve the initialized portion of the scratch buffer between
-    // frames. decode_vec would zero it first on every clear/append.
-    bytes.resize(base64::decoded_len_estimate(data.len()), 0);
-    let len = STANDARD.decode_slice(data, bytes)?;
-    bytes.truncate(len);
-    let (pixel_format, (width, height)) = match mime {
-        "image/png" => (
-            PixelFormat::Png,
-            cua_driver_core::image_utils::png_dimensions(bytes)?,
-        ),
-        "image/jpeg" => {
-            // image::ImageReader copies the entire JPEG just to read its
-            // dimensions. The underlying decoder can read our slice in place.
-            let mut decoder = JpegDecoder::new(ZCursor::new(bytes.as_slice()));
-            decoder.decode_headers()?;
-            let (w, h) = decoder.dimensions().context("missing JPEG dimensions")?;
-            (PixelFormat::Jpeg, (w.try_into()?, h.try_into()?))
-        }
-        _ => bail!("unsupported frame format"),
-    };
-    ring.publish(bytes, width, height, pixel_format, epoch)
 }
 
 // Restrict attachment substitution to the MCP image and resource fields.
@@ -176,27 +257,6 @@ pub(super) fn has_images(value: &mut Value) -> bool {
     images(value).next().is_some()
 }
 
-fn pack(
-    ring: &mut FrameWriter,
-    bytes: &mut Vec<u8>,
-    epoch: TargetEpoch,
-    value: &mut Value,
-) -> Result<()> {
-    for (i, item) in images(value).enumerate() {
-        ensure!(i < SLOTS, "too many images in one receipt");
-        let (mime, field) = image_field(item).unwrap();
-        let frame = publish(
-            ring,
-            bytes,
-            epoch,
-            mime,
-            item[field].as_str().context("missing image bytes")?,
-        )?;
-        item[field] = serde_json::to_value(frame)?;
-    }
-    Ok(())
-}
-
 fn unavailable(value: &mut Value) {
     *value = json!({"jsonrpc":"2.0", "id":value["id"], "error":{
         "code":-32603,"message":"Frame unavailable. Earlier actions may have run. Do not replay."}});
@@ -204,31 +264,28 @@ fn unavailable(value: &mut Value) {
 
 fn encode(ring: &mut FrameWriter, bytes: &mut Vec<u8>, job: Job) -> Option<Message> {
     match job {
-        Job::Preview(Preview {
-            epoch,
-            window,
-            sample,
-            image,
-        }) => {
-            let frame = publish(
-                ring,
-                bytes,
-                epoch,
-                image["mimeType"].as_str()?,
-                image["data"].as_str()?,
-            )
-            .ok()?;
+        Job::Preview(Preview { epoch, frame }) => {
+            let image = encode_image(&frame.payload, ScreenshotEncoding::Png).ok()?;
             Some(Message::Frame {
-                frame,
-                window,
-                sample,
+                frame: publish(&image, ring, epoch).ok()?,
+                window: frame.window,
+                sample: frame.sequence,
             })
         }
-        Job::Receipt(epoch, mut value) => {
-            if pack(ring, bytes, epoch, &mut value).is_err() {
-                unavailable(&mut value);
+        Job::Receipt(epoch, mut receipt) => {
+            let result = match &receipt.attachments {
+                Attachments::Forwarded => forwarded::pack(ring, bytes, epoch, &mut receipt.value),
+                Attachments::Images(images) if images.len() > SLOTS => {
+                    Err(anyhow::anyhow!("too many images in one receipt"))
+                }
+                _ => {
+                    receipt.attach(|image| Ok(serde_json::to_value(publish(image, ring, epoch)?)?))
+                }
+            };
+            if result.is_err() {
+                unavailable(&mut receipt.value);
             }
-            Some(Message::Reply(value))
+            Some(Message::Reply(receipt.value))
         }
     }
 }

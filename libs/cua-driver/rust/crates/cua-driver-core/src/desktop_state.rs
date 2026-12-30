@@ -9,7 +9,8 @@ pub mod foreground;
 mod loan;
 mod machine;
 mod undo;
-use crate::lanes::DesktopLease;
+use crate::image_utils::{EncodedScreenshot, RgbaFrame};
+use crate::lanes::{DesktopLease, WindowLease};
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
@@ -21,7 +22,10 @@ pub use machine::{
     Window,
 };
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    mpsc::{sync_channel, SyncSender},
+    Arc, OnceLock,
+};
 pub use undo::{UndoWatch, Undone};
 
 /// The host selects the desktop policy once for a request. A per-action
@@ -68,7 +72,42 @@ tokio::task_local! {
 
 /// The SDK executor and native blocking workers carry this in memory. The
 /// outer request alone owns cancellation. Cloning the watch cannot extend it.
-type DisplayFrameSlot = Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>;
+type DisplayFrameSlot = Arc<std::sync::Mutex<Option<DisplayFrameHandoff>>>;
+
+/// A caller-staged display frame for one `get_window_state` request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayFrameHandoff {
+    /// The socket directory the frame must sit beneath.
+    pub root: std::path::PathBuf,
+    /// The staged frame file.
+    pub path: std::path::PathBuf,
+    /// Validated metadata captured with the frame, if the caller sent any.
+    pub info: Option<crate::display_frame_info::DisplayFrameInfo>,
+}
+
+/// One receiver per call. A late native worker cannot reach another call's
+/// receiver, and never waits for a cancelled reader.
+#[derive(Clone)]
+pub(crate) enum FrameSink {
+    Window(SyncSender<Arc<RgbaFrame>>),
+    Desktop(SyncSender<Arc<RgbaFrame>>),
+    Binary(SyncSender<EncodedScreenshot>),
+}
+
+/// A retained preview must pass the original reader's publication checks
+/// again before a later poll or replay can expose its pixels.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct CaptureCheck(Option<Arc<dyn Fn() -> bool + Send + Sync>>);
+
+impl CaptureCheck {
+    pub async fn allows_replay(&self) -> bool {
+        let Some(check) = self.0.clone() else {
+            return true;
+        };
+        spawn_blocking(move || check()).await.unwrap_or(false)
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Dispatch {
@@ -76,6 +115,8 @@ pub struct Dispatch {
     cursor_requested: bool,
     owner: Option<Arc<Owner>>,
     call: Option<DesktopLease>,
+    // Held for its drop only.
+    _window: Option<WindowLease>,
     target: Window,
     pub(crate) step: Option<crate::pacing::StepPacing>,
     pub(crate) observer: bool,
@@ -84,6 +125,8 @@ pub struct Dispatch {
     pub(crate) window_report: Option<Arc<crate::window_observation::WindowReport>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
     display_frame: Option<DisplayFrameSlot>,
+    frame_sink: Option<FrameSink>,
+    replay: Option<Arc<OnceLock<CaptureCheck>>>,
 }
 
 impl Dispatch {
@@ -140,6 +183,11 @@ impl Dispatch {
         }
         self
     }
+    /// Workers of this action keep its window until they stop.
+    pub(crate) fn holding(mut self, window: Option<WindowLease>) -> Self {
+        self._window = window;
+        self
+    }
     pub(crate) fn for_target(mut self, target: Window) -> Self {
         self.target = target;
         self
@@ -156,22 +204,79 @@ impl Dispatch {
         self.target
     }
 
-    /// Attach a single-use `(socket_dir, frame_path)` display-frame handoff to
-    /// the current request scope so a blocking window capture worker spawned
-    /// via [`spawn_blocking`] can consume it at most once.
+    async fn with_frame_sink<T, F: Future>(
+        sink: fn(SyncSender<T>) -> FrameSink,
+        read: F,
+    ) -> (F::Output, Option<T>) {
+        let mut context = Self::current();
+        let (tx, rx) = sync_channel(1);
+        context.frame_sink = Some(sink(tx));
+        let result = context.scope(read).await;
+        (result, rx.try_recv().ok())
+    }
+
+    /// Request a recheck for a preview retained beyond the native read.
+    #[doc(hidden)]
+    pub async fn with_capture_check<F: Future>(read: F) -> (F::Output, CaptureCheck) {
+        let mut context = Self::current();
+        let slot = Arc::new(OnceLock::new());
+        context.replay = Some(slot.clone());
+        let result = context.scope(read).await;
+        (result, slot.get().cloned().unwrap_or_default())
+    }
+
+    pub(crate) fn on_replay<F>(make_check: impl FnOnce() -> F)
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        let _ = CURRENT.try_with(|d| {
+            if let Some(slot) = &d.replay {
+                slot.get_or_init(|| CaptureCheck(Some(Arc::new(make_check()))));
+            }
+        });
+    }
+
+    /// Embedded live reads need native pixels for the actor and its film.
+    #[doc(hidden)]
+    pub async fn with_window_frame<F: Future>(read: F) -> (F::Output, Option<Arc<RgbaFrame>>) {
+        Self::with_frame_sink(FrameSink::Window, read).await
+    }
+
+    /// The display-only equivalent for a live desktop consumer. A window
+    /// frame can never satisfy a desktop request, or the other way around.
+    #[doc(hidden)]
+    pub async fn with_desktop_frame<F: Future>(read: F) -> (F::Output, Option<Arc<RgbaFrame>>) {
+        Self::with_frame_sink(FrameSink::Desktop, read).await
+    }
+
+    /// A local registry transport can attach the final encoded bytes to the
+    /// existing image block without relaying them through a base64 string.
+    #[doc(hidden)]
+    pub async fn with_binary_screenshot<F: Future>(
+        read: F,
+    ) -> (F::Output, Option<EncodedScreenshot>) {
+        Self::with_frame_sink(FrameSink::Binary, read).await
+    }
+
+    pub(crate) fn frame_sink() -> Option<FrameSink> {
+        CURRENT.try_with(|d| d.frame_sink.clone()).ok().flatten()
+    }
+
+    /// Attach a single-use display-frame handoff to the current request scope
+    /// so a blocking window capture worker spawned via [`spawn_blocking`] can
+    /// consume it at most once.
     pub fn with_display_frame<F: Future>(
-        root: std::path::PathBuf,
-        path: std::path::PathBuf,
+        handoff: DisplayFrameHandoff,
         future: F,
     ) -> impl Future<Output = F::Output> {
         let mut context = Self::current();
-        context.display_frame = Some(Arc::new(std::sync::Mutex::new(Some((root, path)))));
+        context.display_frame = Some(Arc::new(std::sync::Mutex::new(Some(handoff))));
         context.scope(future)
     }
 
-    /// Take the single-use `(socket_dir, frame_path)` attached to the current
+    /// Take the single-use display-frame handoff attached to the current
     /// request scope, returning `None` if absent or already consumed.
-    pub fn take_display_frame() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    pub fn take_display_frame() -> Option<DisplayFrameHandoff> {
         CURRENT
             .try_with(|d| d.display_frame.clone())
             .ok()
@@ -197,22 +302,67 @@ pub fn spawn_blocking<T: Send + 'static>(
 }
 
 #[cfg(test)]
-mod display_frame_tests {
-    use super::{spawn_blocking, Dispatch};
+mod frame_tests {
+    use super::{spawn_blocking, Dispatch, DisplayFrameHandoff};
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn overlapping_window_reads_have_private_single_use_result_slots() {
+        use super::{Arc, FrameSink, RgbaFrame};
+        let read = |byte| {
+            Dispatch::with_window_frame(async move {
+                let Some(FrameSink::Window(slot)) =
+                    spawn_blocking(Dispatch::frame_sink).await.unwrap()
+                else {
+                    panic!("lost native frame receiver")
+                };
+                tokio::task::yield_now().await;
+                let pixels = Arc::new(RgbaFrame::from_bgra(vec![byte; 4], 1, 1).unwrap());
+                slot.try_send(pixels.clone()).unwrap();
+                assert!(slot.try_send(pixels.clone()).is_err());
+                pixels
+            })
+        };
+        let (a, b) = tokio::join!(read(1), read(2));
+        for (sent, received) in [a, b] {
+            assert!(Arc::ptr_eq(&sent, &received.unwrap()));
+        }
+        assert!(Dispatch::frame_sink().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_window_read_cannot_send_to_the_next_caller() {
+        use super::{Arc, FrameSink, RgbaFrame};
+        let (Some(FrameSink::Window(late)), None) =
+            Dispatch::with_window_frame(async { Dispatch::frame_sink() }).await
+        else {
+            panic!("unexpected result receiver");
+        };
+        let (_, frame) = Dispatch::with_window_frame(async {
+            let pixels = Arc::new(RgbaFrame::from_bgra(vec![1; 4], 1, 1).unwrap());
+            assert!(late.try_send(pixels).is_err());
+        })
+        .await;
+        assert!(frame.is_none());
+    }
 
     #[tokio::test]
     async fn display_frame_propagates_to_spawn_blocking_and_is_single_use() {
         assert_eq!(Dispatch::take_display_frame(), None);
         let root = PathBuf::from("/var/tmp/sockdir");
         let path = PathBuf::from("/var/tmp/sockdir/stage/frame.png");
-        let (first, second) = Dispatch::with_display_frame(root.clone(), path.clone(), async {
+        let handoff = DisplayFrameHandoff {
+            root,
+            path,
+            info: None,
+        };
+        let (first, second) = Dispatch::with_display_frame(handoff.clone(), async {
             let first = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
             let second = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
             (first, second)
         })
         .await;
-        assert_eq!(first, Some((root, path)));
+        assert_eq!(first, Some(handoff));
         assert_eq!(second, None);
         assert_eq!(Dispatch::take_display_frame(), None);
     }

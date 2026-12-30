@@ -12,6 +12,10 @@ use crate::drive_path::{drive_components, same_components};
 /// Top-level Win32 window class used by File Explorer windows.
 pub(crate) const EXPLORER_WINDOW_CLASS: &str = "CabinetWClass";
 
+/// AutomationId of the box around the address bar's text field. The search
+/// box has another. Unlike the field's name, it is not translated.
+pub(crate) const EXPLORER_ADDRESS_BAR: &str = "PART_AutoSuggestBox";
+
 const EXPLORER_EXE: &str = "explorer.exe";
 
 /// Return whether `image_path` refers directly to `<windows_dir>\explorer.exe`

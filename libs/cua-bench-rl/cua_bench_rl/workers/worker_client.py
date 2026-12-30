@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import numpy as np
 import requests
@@ -25,11 +26,13 @@ from cua_bench.types import (
 from PIL import Image
 from urllib3.exceptions import NewConnectionError
 
-from .worker_security import find_token
+from .worker_security import find_token, is_loopback
 
 logger = logging.getLogger(__name__)
 
 MAX_RETRY_DELAY = 30.0
+# None turns off the proxy that requests would take from the environment.
+NO_PROXY = {"http": None, "https": None, "all": None}
 
 
 class WorkerRequestError(RuntimeError):
@@ -114,14 +117,18 @@ def jpg_string_to_rgb(jpg_string):
 
 
 def parse_action(action_string):
-    pattern = r"(\w+)\((.*?)\)"
-    match = re.match(pattern, action_string)
+    # The text of type() may hold parentheses and newlines: it ends at the last ")".
+    match = re.match(r"(type)\((.*)\)", action_string, re.DOTALL) or re.match(
+        r"(\w+)\((.*?)\)", action_string
+    )
     if not match:
         return None, None
     function_name = match.group(1)
     args_string = match.group(2)
     if not args_string:
         return function_name, []
+    if function_name in ("type", "key"):
+        return function_name, [args_string]  # one literal string, not a list
     args = []
     for arg in re.split(r",\s*", args_string):
         try:
@@ -138,6 +145,11 @@ def check_type(inputs, types):
         if not isinstance(i, t):
             return False
     return True
+
+
+def are_coordinates(args, count):
+    """Whether ``args`` are ``count`` integers on the model's 0 to 1000 screen scale."""
+    return check_type(args, [int] * count) and all(0 <= arg <= 1000 for arg in args)
 
 
 class CBEnvWorkerClient:
@@ -196,8 +208,8 @@ class CBEnvWorkerClient:
         if self.max_hist < 1:
             raise ValueError("max_hist must be at least 1: the observation needs a screenshot")
         self.task_configs: List[Dict[str, Any]] = env_config["task_configs"]
-        self.img_h = env_config.get("img_h", 1920)
-        self.img_w = env_config.get("img_w", 1080)
+        self.img_h = env_config.get("img_h", 1080)
+        self.img_w = env_config.get("img_w", 1920)
         self.timeout = env_config["timeout"]
         self.token: Optional[str] = env_config.get("token")
         self.connect_timeout = env_config.get("connect_timeout", 10.0)
@@ -214,6 +226,8 @@ class CBEnvWorkerClient:
         """POST once and return the decoded JSON answer, or raise RequestException."""
         # Looked up each time: a restarted worker has a new token.
         token = self.token or find_token(self.server_url)
+        # A proxy would see the token, and its own loopback is not this machine's.
+        local = is_loopback(urlsplit(self.server_url).hostname or "")
         response = requests.post(
             f"{self.server_url}{path}",
             json=payload,
@@ -221,6 +235,7 @@ class CBEnvWorkerClient:
             timeout=(self.connect_timeout, self.request_timeout),
             # A redirect would send the request a second time.
             allow_redirects=False,
+            proxies=NO_PROXY if local else None,
         )
         response.raise_for_status()
         return response.json()
@@ -311,28 +326,28 @@ class CBEnvWorkerClient:
             return "wait()", default_action
 
         if fn_name == "click":
-            if not check_type(args, [int, int]):
+            if not are_coordinates(args, 2):
                 return "wait()", default_action
             x = int(args[0] / 1000.0 * self.img_w)
             y = int(args[1] / 1000.0 * self.img_h)
             return f"click({args[0]},{args[1]})", ClickAction(x=x, y=y)
 
         elif fn_name == "left_double":
-            if not check_type(args, [int, int]):
+            if not are_coordinates(args, 2):
                 return "wait()", default_action
             x = int(args[0] / 1000.0 * self.img_w)
             y = int(args[1] / 1000.0 * self.img_h)
             return f"left_double({args[0]},{args[1]})", DoubleClickAction(x=x, y=y)
 
         elif fn_name == "right_single":
-            if not check_type(args, [int, int]):
+            if not are_coordinates(args, 2):
                 return "wait()", default_action
             x = int(args[0] / 1000.0 * self.img_w)
             y = int(args[1] / 1000.0 * self.img_h)
             return f"right_single({args[0]},{args[1]})", RightClickAction(x=x, y=y)
 
         elif fn_name == "drag":
-            if not check_type(args, [int, int, int, int]):
+            if not are_coordinates(args, 4):
                 return "wait()", default_action
             x1 = int(args[0] / 1000.0 * self.img_w)
             y1 = int(args[1] / 1000.0 * self.img_h)
@@ -344,6 +359,8 @@ class CBEnvWorkerClient:
 
         elif fn_name == "hotkey":
             keys = [str(arg) for arg in args]  # parse_action turns digits into ints
+            if not keys or not all(keys):
+                return "wait()", default_action
             return f"hotkey({','.join(keys)})", HotkeyAction(keys=keys)
 
         elif fn_name == "key":
@@ -357,14 +374,15 @@ class CBEnvWorkerClient:
             return f"type({args[0]})", TypeAction(text=args[0])
 
         elif fn_name == "scroll":
-            if not check_type(args, [int, int, str]):
+            if len(args) != 3 or not are_coordinates(args[:2], 2):
                 return "wait()", default_action
             direction = args[2]
             if direction not in ["up", "down"]:
                 return "wait()", default_action
-            amount = 100 if direction == "up" else -100
+            x = int(args[0] / 1000.0 * self.img_w)
+            y = int(args[1] / 1000.0 * self.img_h)
             return f"scroll({args[0]},{args[1]},{args[2]})", ScrollAction(
-                direction=direction, amount=abs(amount)
+                direction=direction, amount=100, x=x, y=y
             )
 
         elif fn_name == "wait":
@@ -464,8 +482,8 @@ class CBEnvWorkerClient:
         action_pattern = (
             re.escape(self.action_start_token) + r"(.*?)" + re.escape(self.action_end_token)
         )
-        think_match = re.search(think_pattern, response)
-        action_match = re.search(action_pattern, response)
+        think_match = re.search(think_pattern, response, re.DOTALL)
+        action_match = re.search(action_pattern, response, re.DOTALL)
         think_str = think_match.group(1).strip() if think_match else ""
         action_str = action_match.group(1).strip() if action_match else ""
 
@@ -558,16 +576,17 @@ class CBEnvWorkerClient:
         y_offset += TEXT_HEIGHT + PADDING
 
         # Draw each step
-        for step in self.prompt["steps"]:
+        steps = self.prompt["steps"]
+        for i, step in enumerate(steps):
             if self.vision_start_token in step:
                 # Extract and paste image
                 img_str = step[len(self.vision_start_token) : -len(self.vision_end_token)]
                 img = jpg_string_to_pillow(img_str)
                 combined_img.paste(img, (PADDING, y_offset))
 
-                # Check previous step for click coordinates
-                if len(self.prompt["steps"]) > 1:
-                    prev_step = self.prompt["steps"][-2]  # Get the step before the image
+                # Mark the click that led to this image
+                if i > 0:
+                    prev_step = steps[i - 1]
                     if "<|action_start|>" in prev_step and "<|action_end|>" in prev_step:
                         action = prev_step.split("<|action_start|>")[1].split("<|action_end|>")[0]
                         # Look for click(x,y) pattern

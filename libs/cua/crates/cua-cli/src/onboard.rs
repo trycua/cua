@@ -155,7 +155,7 @@ pub fn pair_setup_args(code: &str, name: Option<&str>, relay: Option<&str>) -> S
         v.push_str(&format!(" --name {}", shell_word(n)));
     }
     if let Some(r) = relay {
-        v.push_str(&format!(" --relay {r}"));
+        v.push_str(&format!(" --relay {}", shell_word(r)));
     }
     v
 }
@@ -177,10 +177,14 @@ pub fn add_line(
             "curl -fsSL {INSTALL_SH} | sh -s -- --cli-only --no-onboarding && \
              PATH=\"$HOME/.local/bin:$PATH\" {env_prefix}cua {setup}"
         ),
+        // Downloaded into a new private directory: in /tmp under a fixed
+        // name, another user of that machine could swap the file between the
+        // checksum and the unpacking.
         InstallSource::Tarball { url, sha256 } => format!(
-            "curl -fsSL '{url}' -o /tmp/cua-linux.tgz && echo '{sha256}  /tmp/cua-linux.tgz' | \
-             sha256sum -c --quiet - && mkdir -p ~/.local/bin && tar -xzf /tmp/cua-linux.tgz \
-             -C ~/.local/bin cua cua-spacesd && {env_prefix}CUA_SPACESD_BIN=$HOME/.local/bin/cua-spacesd \
+            "cua_dl=$(mktemp -d) && curl -fsSL '{url}' -o \"$cua_dl/cua.tgz\" && \
+             echo \"{sha256}  $cua_dl/cua.tgz\" | sha256sum -c --quiet - && \
+             mkdir -p ~/.local/bin && tar -xzf \"$cua_dl/cua.tgz\" -C ~/.local/bin cua cua-spacesd && \
+             rm -r \"$cua_dl\" && {env_prefix}CUA_SPACESD_BIN=$HOME/.local/bin/cua-spacesd \
              ~/.local/bin/cua {setup}"
         ),
     }
@@ -190,7 +194,7 @@ pub fn add_line(
 fn shell_word(s: &str) -> String {
     if !s.is_empty()
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:".contains(c))
     {
         s.to_string()
     } else {
@@ -526,7 +530,7 @@ mod tests {
             None,
         );
         assert!(l.contains("'https://b/x.tgz?a=b&c=d'"));
-        assert!(l.contains(&format!("echo '{SHA}  /tmp/cua-linux.tgz' | sha256sum -c")));
+        assert!(l.contains(&format!("echo \"{SHA}  $cua_dl/cua.tgz\" | sha256sum -c")));
         assert!(l.contains("CUA_ENV=staging CUA_SPACESD_BIN="));
         assert!(l.ends_with(
             "~/.local/bin/cua host setup --pair K7QM-4XPB-2RHD --no-desktop --provide-spaces --relay https://r.example"
@@ -557,6 +561,61 @@ mod tests {
             Some("https://flag.example")
         );
         assert_eq!(relay_for_line(None, Some(" ")), None);
+    }
+
+    /// The relay comes from a flag or the environment, and the line is pasted
+    /// into another machine's shell.
+    #[test]
+    fn the_add_line_quotes_the_relay() {
+        let relay = "https://r.example/?a=1&b=$(id);x";
+        for l in [
+            add_line("C", &InstallSource::Release, "", Some(relay), None),
+            pair_setup_args("C", None, Some(relay)),
+        ] {
+            assert!(l.ends_with(&format!(" --relay '{relay}'")), "{l}");
+        }
+    }
+
+    /// Runs the tarball line with stand-ins for its downloads: it must work,
+    /// and must not put the archive where other users can replace it.
+    #[cfg(unix)]
+    #[test]
+    fn the_tarball_line_downloads_into_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let tmp = home.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("cua");
+        std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let src = InstallSource::Tarball {
+            url: "https://b/x.tgz".into(),
+            sha256: SHA.into(),
+        };
+        let l = add_line("C", &src, "", None, None);
+        assert!(!l.contains("/tmp/"), "{l}");
+        // curl records its -o path and the mode of the directory it is in.
+        let script = format!(
+            "curl() {{ while [ \"$1\" != -o ]; do shift; done; echo x >\"$2\"; \
+             echo \"$2\" >\"$HOME/path\"; cp -Rp \"$(dirname \"$2\")\" \"$HOME/seen\"; }}; \
+             sha256sum() {{ cat >\"$HOME/sum\"; }}; tar() {{ :; }}; {l}"
+        );
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env("HOME", home.path())
+            .env("TMPDIR", &tmp)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stdout).starts_with("host setup --pair C"));
+        let path = std::fs::read_to_string(home.path().join("path")).unwrap();
+        let sum = std::fs::read_to_string(home.path().join("sum")).unwrap();
+        assert_eq!(sum.trim(), format!("{SHA}  {}", path.trim()));
+        let mode = std::fs::metadata(home.path().join("seen")).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o700);
+        assert!(!std::path::Path::new(path.trim()).exists(), "cleaned up");
     }
 
     /// The keys `is_up` reads are the ones `cua host status` writes.

@@ -4,7 +4,7 @@
 
 use cua_agents::{Agents, Attachment, RunOptions, RunStatus};
 use cua_spacesd_client::testing::{MockAuth, MockServer};
-use cua_spacesd_client::{Command, ConnectOptions, SpacesdClient};
+use cua_spacesd_client::{Command, ConnectOptions, SpacesdClient, pb};
 use serde_json::{Value, json};
 
 async fn agents(server: &MockServer) -> Agents {
@@ -66,6 +66,56 @@ async fn the_result_of_a_long_run_is_its_last_turns() {
         .put_file(&format!("{dir}/events.jsonl"), log.into());
     let r = agents.result("run-1").await.unwrap();
     assert_eq!((r.turn, r.text.as_str()), (2, "the answer"));
+}
+
+/// The script the computer is sent, run here: Linux and macOS have different
+/// `find`s.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_artifacts_script_lists_changed_files_on_this_system() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = agents.run_dir("run-1");
+    let here = tempfile::tempdir().unwrap();
+    let (cwd, run) = (here.path().join("work dir"), here.path().join("run"));
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let meta = json!({"run_id": "run-1", "harness": "goose", "prompt": "hi", "cwd": cwd,
+        "created_at": 1.0})
+    .to_string();
+    server
+        .state
+        .put_file(&format!("{dir}/meta.json"), meta.clone().into());
+    server.state.put_file(
+        &format!("{dir}/state.json"),
+        br#"{"status":"idle","turn":1}"#.to_vec(),
+    );
+    // The mock computer runs nothing; it keeps what it was asked to run.
+    let _ = agents.artifacts("run-1").await;
+    let script = server
+        .state
+        .started_processes()
+        .into_iter()
+        .filter_map(|p| p.config)
+        .flat_map(|c| c.args)
+        .find(|a| a.contains("-newer"))
+        .expect("the script")
+        .replace(&dir, run.to_str().unwrap());
+    let meta_file = std::fs::File::create(run.join("meta.json")).unwrap();
+    meta_file
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    std::fs::write(cwd.join("a b.txt"), "hello").unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let row: Vec<&str> = out.trim_end().split('\t').collect();
+    assert_eq!(row.len(), 3, "size, time and path: {out:?}");
+    assert_eq!(row[0], "5");
+    assert!(row[1].parse::<f64>().unwrap() > 1e9, "{out:?}");
+    assert_eq!(row[2], cwd.join("a b.txt").to_str().unwrap());
 }
 
 #[tokio::test]
@@ -244,6 +294,11 @@ async fn a_message_sent_as_another_restarts_the_run_is_accepted() {
     let before = agents.status("run-1").await.unwrap();
     assert_eq!(before.alive, Some(false));
     // The other message's restart comes in between.
+    put_run(
+        &server,
+        &agents,
+        br#"{"status":"starting","turn":1}"#.to_vec(),
+    );
     agents.guest().spawn(runner()).await.unwrap().detach();
     agents
         .send_after("run-1", "and this", vec![], &before, None)
@@ -258,6 +313,80 @@ async fn a_message_sent_as_another_restarts_the_run_is_accepted() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_message_sent_while_the_runner_is_stopping_restarts_the_run() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    // It waited for a message, and ends as this one is sent.
+    let dir = put_run(&server, &agents, br#"{"status":"idle","turn":1}"#.to_vec());
+    agents.guest().spawn(runner()).await.unwrap().detach();
+    let old = server.state.last_pid().unwrap();
+    let before = agents.status("run-1").await.unwrap();
+    assert_eq!(before.alive, Some(true));
+    put_run(
+        &server,
+        &agents,
+        br#"{"status":"exited","turn":1,"sessionId":"s"}"#.to_vec(),
+    );
+    let guest = agents.guest().clone();
+    let gone = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        guest
+            .process()
+            .signal_process(pb::SignalProcessRequest {
+                process: Some(pb::ProcessSelector {
+                    selector: Some(pb::process_selector::Selector::Tag(
+                        "cua-agent/run-1".into(),
+                    )),
+                }),
+                signal: pb::Signal::Kill as i32,
+                process_group: true,
+            })
+            .await
+            .unwrap();
+    });
+    agents
+        .send_after("run-1", "and this", vec![], &before, None)
+        .await
+        .unwrap();
+    gone.await.unwrap();
+    // The tag has one process at a time: a new one means the old one is gone.
+    assert_ne!(server.state.last_pid(), Some(old), "no new runner");
+    let state = server.state.file(&format!("{dir}/state.json")).unwrap();
+    let state: Value = serde_json::from_slice(&state).unwrap();
+    assert_eq!(
+        (&state["status"], &state["sessionId"]),
+        (&json!("starting"), &json!("s"))
+    );
+}
+
+#[tokio::test]
+async fn a_state_file_that_is_not_an_object_does_not_stop_a_message() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    put_run(&server, &agents, br#"{"status":"failed"}"#.to_vec());
+    let before = agents.status("run-1").await.unwrap();
+    // The computer rewrites it after it was read.
+    put_run(&server, &agents, b"[]".to_vec());
+    agents
+        .send_after("run-1", "again", vec![], &before, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_run_stopped_before_it_reads_its_inbox_keeps_no_stop_for_the_next_start() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = put_run(&server, &agents, br#"{"status":"installing"}"#.to_vec());
+    agents.guest().spawn(runner()).await.unwrap().detach();
+    let s = agents.stop("run-1").await.unwrap();
+    assert_eq!(s.alive, Some(false));
+    let left: Vec<String> = server.state.files().into_iter().map(|(p, _)| p).collect();
+    let inbox = format!("{dir}/inbox/");
+    assert!(!left.iter().any(|p| p.starts_with(&inbox)), "{left:?}");
 }
 
 #[tokio::test]

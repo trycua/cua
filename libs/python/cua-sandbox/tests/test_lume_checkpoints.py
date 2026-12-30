@@ -282,3 +282,87 @@ async def test_checkpoint_reads_created_at_or_falls_back(monkeypatch, ckpt_respo
         created_at=expected,
         metadata={"source": "src"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(401, json={"error": "unauthorized"}),
+        httpx.Response(500, text="oops"),
+        httpx.Response(200, text="<html>"),
+        httpx.Response(200, json={"error": "busy"}),
+    ],
+    ids=["unauthorized", "server-error", "not-json", "no-list"],
+)
+async def test_an_error_of_the_server_is_not_an_empty_list(monkeypatch, answer):
+    _patch_httpx(monkeypatch, lambda request: answer)
+    with pytest.raises(RuntimeError, match="Lume"):
+        await LumeRuntime().list_checkpoints()
+
+
+@pytest.mark.asyncio
+async def test_without_a_lume_server_there_are_no_vms(monkeypatch):
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    _patch_httpx(monkeypatch, refuse)
+    assert await LumeRuntime().list() == []
+
+
+async def test_a_checkpoint_is_deleted_on_the_server_that_has_it(monkeypatch):
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append((request.method, str(request.url)))
+        if request.url.path.endswith("cua-ckpt-gone"):
+            return httpx.Response(400, json={"message": "Virtual machine not found"})
+        return httpx.Response(200)
+
+    async def on_this_mac(self, name):
+        raise AssertionError(f"deleted {name!r} on this Mac")
+
+    _patch_httpx(monkeypatch, handler)
+    monkeypatch.setattr(LumeRuntime, "delete", on_this_mac)
+    rt = LumeRuntime(lume_host="mac.example", lume_port=7000)
+
+    await rt.delete_checkpoint("cua-ckpt-old")
+    assert asked == [("DELETE", "http://mac.example:7000/lume/vms/cua-ckpt-old")]
+    with pytest.raises(RuntimeError, match="not found"):
+        await rt.delete_checkpoint("cua-ckpt-gone")
+    with pytest.raises(ValueError, match="does not look like a checkpoint"):
+        await rt.delete_checkpoint("worker-1")
+
+
+@pytest.mark.parametrize("name", ["cua-ckpt-x/../important", "cua-ckpt-x?a", "cua-ckpt-x#a"])
+async def test_a_checkpoint_name_cannot_lead_to_another_vm(monkeypatch, name):
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append((request.method, request.url.path))
+        return httpx.Response(200)
+
+    _patch_httpx(monkeypatch, handler)
+    with pytest.raises(ValueError, match="Invalid Lume VM name"):
+        await LumeRuntime().delete_checkpoint(name)
+    assert asked == []
+
+
+async def test_a_pull_survives_one_slow_poll(monkeypatch):
+    polls = [httpx.ReadTimeout("slow"), httpx.ConnectTimeout("slow"), {"status": "stopped"}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(202, json={})
+        answer = polls.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(200, json=answer)
+
+    async def no_sleep(_seconds):
+        pass
+
+    _patch_httpx(monkeypatch, handler)
+    monkeypatch.setattr("cua_sandbox.runtime.lume.asyncio.sleep", no_sleep)
+    await LumeRuntime()._pull_vm("cua-base-x", "http://localhost:7777", {})
+    assert polls == []

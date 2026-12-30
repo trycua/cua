@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -257,6 +258,52 @@ def test_hosted_macos_lanes_use_in_repo_sccache_without_pr_writes() -> None:
     assert "inputs.mode != 'live' && inputs.source_sha == github.sha" in workflow
 
 
+def test_macos_release_driver_seed_comes_only_from_main_nightly(tmp_path):
+    workflow = yaml.safe_load(read(".github/workflows/e2e-rust-macos.yml"))
+    build = workflow["jobs"]["build"]
+    steps = build["steps"]
+    cache = next(step for step in steps if step.get("id") == "rust-cache")
+    assert cache["env"] == {"BASH_ENV": "${{ github.workspace }}/scripts/ci/macos/cache-timeout.sh"}
+    assert cache["with"]["seed-workflow"] == (
+        "${{ matrix.part == 'driver' && !inputs.quick && 'nightly-cua-driver.yml' || '' }}"
+    )
+    assert cache["with"]["size"] == "${{ matrix.part == 'driver' && !inputs.quick && '768M' || '4G' }}"
+    assert cache["with"]["save-always"] == "true"
+    seed, save = steps[-2:]
+    assert save["uses"] == "./.github/actions/rust-cache-save"
+    assert save["if"] == "${{ always() && steps.rust-cache.outputs.save == 'true' }}"
+    assert save["with"] == {k: "${{ steps.rust-cache.outputs." + k + " }}" for k in ("key", "dir", "exact-hit")}
+    assert seed["if"] == (
+        "success() && matrix.part == 'driver' && github.event_name == 'schedule' && "
+        "github.ref == 'refs/heads/main' && inputs.source_sha == github.sha && !inputs.quick && "
+        "github.workflow_ref == format('{0}/.github/workflows/nightly-cua-driver.yml@refs/heads/main', github.repository) && "
+        "steps.rust-cache.outputs.save == 'true' && env.SCCACHE_DIR != ''"
+    )
+    assert seed["uses"].startswith("actions/upload-artifact@") and seed["continue-on-error"] is True
+    assert seed["with"] == {"name": "${{ steps.rust-cache.outputs.seed-name }}",
+                            "path": "${{ steps.rust-cache.outputs.dir }}",
+                            "compression-level": 0, "retention-days": 2, "overwrite": True}
+    action = yaml.safe_load(read(".github/actions/rust-cache/action.yml"))
+    plan = next(step for step in action["runs"]["steps"] if step.get("id") == "plan")
+    restore = next(step for step in action["runs"]["steps"] if step.get("id") == "restore")
+    assert restore["with"]["restore-keys"] == "${{ steps.plan.outputs.prefix }}"
+    for event, ref, quick, save_if in [
+        ("schedule", "refs/heads/main", False, True), ("push", "refs/heads/main", False, True),
+        ("workflow_dispatch", "refs/heads/pr", True, False), ("workflow_dispatch", "refs/heads/main", True, False),
+    ]:
+        out = tmp_path / "plan"
+        env = dict(os.environ, SHARED="cua-driver-macos-e2e-browser", EVENT=event, REF=ref,
+                   PR_SAVE="false", SAVE_IF=str(save_if).lower(), FAST_LINK=str(quick).lower(),
+                   RUNNER_OS="macOS", RUNNER_ARCH="ARM64", RUNNER_TEMP=str(tmp_path),
+                   GITHUB_OUTPUT=str(out), PRELOAD="false")
+        subprocess.run(["bash", "-ec", plan["run"]], env=env, check=True)
+        values = dict(row.split("=", 1) for row in out.read_text().splitlines())
+        assert values["dir"] == f"{tmp_path}/sccache"
+        assert values["prefix"] == "sccache-v2-macOS-ARM64-cua-driver-macos-e2e-browser_"
+        assert re.fullmatch(values["prefix"] + r"\d{8}", values["key"])
+        assert values["save"] == str(save_if).lower()
+
+
 def test_hosted_macos_full_matrix_shards_browser_and_shared_lanes_in_parallel() -> None:
     workflow = read(".github/workflows/e2e-rust-macos.yml")
     for shard in (
@@ -389,3 +436,23 @@ def test_hosted_macos_minimum_cell_gate_rejects_unknown_or_empty_hosts(harness_f
     assert completed.returncode != 0
     assert completed.stdout == ""
     assert "CUA_E2E_HARNESS_FILTER" in completed.stderr
+
+
+def test_direct_lume_registration_is_manual_and_not_pr_event_chained() -> None:
+    text = read(".github/workflows/e2e-rust-macos.yml")
+    workflow = yaml.safe_load(text)
+    triggers = workflow[True]
+    assert set(triggers) == {"workflow_dispatch", "workflow_call"}
+    # The release-gate call exposes only the hosted source SHA and the rebuild flag; direct Lume
+    # registration stays a manual dispatch.
+    assert set(triggers["workflow_call"]["inputs"]) == {"source_sha", "rebuild_of_released_source"}
+    assert workflow["jobs"]["register-lume"]["if"] == "inputs.mode == 'lume'"
+    callers = sorted(
+        path.name
+        for path in (REPO_ROOT / ".github/workflows").glob("*.yml")
+        if "uses: ./.github/workflows/e2e-rust-macos.yml" in path.read_text(encoding="utf-8")
+    )
+    assert callers == ["cd-rust-cua-driver.yml", "e2e-cua-driver-release-gate.yml"]
+    assert "pull_request:" not in text and "pull_request_target" not in text
+    assert "live-jev-perception" not in workflow["jobs"]
+    assert "authorized-live-jev-macos-evidence.yml" not in text

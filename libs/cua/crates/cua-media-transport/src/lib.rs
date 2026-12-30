@@ -312,20 +312,33 @@ impl VideoDatagramReassembler {
         }
     }
 
+    /// When the frame being reassembled is given up, if there is one.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.pending
+            .as_ref()
+            .map(|pending| pending.started_at + self.deadline)
+    }
+
+    /// Gives up the frame being reassembled once its deadline passed. Call it
+    /// at [`Self::deadline`]: after the last frame before the picture goes
+    /// still, no other datagram arrives to report the loss.
+    pub fn expire(&mut self, now: Instant) -> ReassemblyUpdate {
+        let mut update = ReassemblyUpdate::default();
+        if self.deadline().is_some_and(|deadline| now >= deadline) {
+            let expired = self.pending.take().expect("pending packet was checked");
+            update.dropped_incomplete = 1;
+            update.lost_keyframe = expired.keyframe;
+        }
+        update
+    }
+
     pub fn push(
         &mut self,
         datagram: &[u8],
         now: Instant,
     ) -> Result<ReassemblyUpdate, DatagramError> {
         let fragment = decode_video_datagram(datagram)?;
-        let mut update = ReassemblyUpdate::default();
-        if self.pending.as_ref().is_some_and(|pending| {
-            now.saturating_duration_since(pending.started_at) > self.deadline
-        }) {
-            let expired = self.pending.take().expect("pending packet was checked");
-            update.dropped_incomplete = 1;
-            update.lost_keyframe = expired.keyframe;
-        }
+        let mut update = self.expire(now);
 
         if self
             .latest_packet_id
@@ -656,6 +669,25 @@ mod tests {
         assert_eq!(update.dropped_incomplete, 1);
         assert!(!update.lost_keyframe);
         assert!(update.packet.is_none());
+    }
+
+    #[test]
+    fn an_incomplete_frame_expires_without_another_datagram() {
+        let fragments = fragment_video_packet_v2(5, true, &[3; 3_000], 1_200).unwrap();
+        let now = Instant::now();
+        let mut reassembler = VideoDatagramReassembler::new(Duration::from_millis(20));
+        assert_eq!(reassembler.deadline(), None);
+        reassembler.push(&fragments[0], now).unwrap();
+        let deadline = now + Duration::from_millis(20);
+        assert_eq!(reassembler.deadline(), Some(deadline));
+        let early = reassembler.expire(deadline - Duration::from_millis(1));
+        assert_eq!(early, ReassemblyUpdate::default());
+        let update = reassembler.expire(deadline);
+        assert_eq!((update.dropped_incomplete, update.lost_keyframe), (1, true));
+        // It is reported once, also when the rest arrives late.
+        assert_eq!(reassembler.deadline(), None);
+        let late = reassembler.push(&fragments[1], deadline).unwrap();
+        assert_eq!(late, ReassemblyUpdate::default());
     }
 
     #[test]

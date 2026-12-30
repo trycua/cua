@@ -358,7 +358,9 @@ enum APIDocExtractor {
                 contentType: "application/json",
                 description: "Stop options (optional)",
                 fields: [
-                    APIFieldDoc(name: "storage", type: "string", required: false, description: "VM storage location", defaultValue: nil)
+                    APIFieldDoc(name: "storage", type: "string", required: false, description: "VM storage location", defaultValue: nil),
+                    APIFieldDoc(name: "force", type: "boolean", required: false, description: "Power off the VM immediately instead of attempting a graceful shutdown first", defaultValue: "false"),
+                    APIFieldDoc(name: "timeout", type: "number", required: false, description: "Seconds to wait for a graceful shutdown before forcing power off", defaultValue: "\(Int(VM.defaultStopTimeout))")
                 ]
             ),
             responseBody: APIResponseDoc(
@@ -383,7 +385,13 @@ enum APIDocExtractor {
                 APIParameterDoc(name: "name", type: "string", required: true, description: "Name of the VM to suspend")
             ],
             queryParameters: [],
-            requestBody: nil,
+            requestBody: APIRequestBodyDoc(
+                contentType: "application/json",
+                description: "Suspend options (optional)",
+                fields: [
+                    APIFieldDoc(name: "storage", type: "string", required: false, description: "VM storage location", defaultValue: nil)
+                ]
+            ),
             responseBody: APIResponseDoc(
                 contentType: "application/json",
                 description: "Success message",

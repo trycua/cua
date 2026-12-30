@@ -157,9 +157,11 @@ pub fn refresh_consent() {
 /// idempotent on its own.
 pub fn init_with(cfg: Config, consent: Consent) -> Option<Guard> {
     let dsn: sentry::types::Dsn = cfg.dsn.parse().ok()?;
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok();
+    // An empty one is not set. As text the way an event would hold it.
+    let home = ["HOME", "USERPROFILE"].iter().find_map(|name| {
+        let home = std::env::var_os(name)?.to_string_lossy().into_owned();
+        (!home.trim().is_empty()).then_some(home)
+    });
     let before_send = {
         let consent = consent.clone();
         move |event: sentry::protocol::Event<'static>| {

@@ -162,11 +162,16 @@ pub async fn find_vpc(ec2: &aws_sdk_ec2::Client, owner: &str) -> Result<Option<S
     for f in owner_filters(owner) {
         req = req.filters(f);
     }
-    let out = req.send().await.map_err(|e| err("find the Cua VPC", e))?;
+    let out = req
+        .into_paginator()
+        .items()
+        .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .await
+        .map_err(|e| err("find the Cua VPC", e))?;
     // The lowest id when two processes raced to create one: all of them
     // settle on the same VPC.
     Ok(out
-        .vpcs()
         .iter()
         .filter(|v| !v.is_default().unwrap_or(false) && model::is_ours(&tags_of(v.tags()), owner))
         .filter_map(|v| v.vpc_id())
@@ -220,22 +225,37 @@ pub async fn ensure_vpc(ec2: &aws_sdk_ec2::Client, region: &str, owner: &str) ->
         }
     };
 
-    // The internet gateway attached to this VPC and tagged ours.
-    let gws = ec2
-        .describe_internet_gateways()
-        .filters(filter("attachment.vpc-id", &[&vpc_id]))
+    // Our internet gateway: the one attached to this VPC, else one that a
+    // create cut short before it was attached.
+    let mut req = ec2.describe_internet_gateways();
+    for f in owner_filters(owner) {
+        req = req.filters(f);
+    }
+    let gws = req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list internet gateways", e))?;
-    let gw = gws
-        .internet_gateways()
-        .iter()
-        .find(|g| model::is_ours(&tags_of(g.tags()), owner))
-        .and_then(|g| g.internet_gateway_id())
-        .map(str::to_string);
-    let gateway = match gw {
-        Some(id) => id,
-        None => {
+    let ours = |attached: bool| {
+        gws.iter()
+            .filter(|g| model::is_ours(&tags_of(g.tags()), owner))
+            .find(|g| {
+                let at = g.attachments();
+                if attached {
+                    at.iter().any(|a| a.vpc_id() == Some(vpc_id.as_str()))
+                } else {
+                    at.is_empty()
+                }
+            })
+            .and_then(|g| g.internet_gateway_id())
+            .map(str::to_string)
+    };
+    let (gateway, attached) = match (ours(true), ours(false)) {
+        (Some(id), _) => (id, true),
+        (None, Some(id)) => (id, false),
+        (None, None) => {
             let gw_name = format!("{name}-igw");
             let gw_tags = part_tags(owner, &gw_name);
             let created = ec2
@@ -257,15 +277,17 @@ pub async fn ensure_vpc(ec2: &aws_sdk_ec2::Client, region: &str, owner: &str) ->
                 &gw_tags,
                 &[("vpc", vpc_id.as_str())],
             ));
-            ec2.attach_internet_gateway()
-                .internet_gateway_id(&id)
-                .vpc_id(&vpc_id)
-                .send()
-                .await
-                .map_err(|e| err("attach the internet gateway", e))?;
-            id
+            (id, false)
         }
     };
+    if !attached {
+        ec2.attach_internet_gateway()
+            .internet_gateway_id(&gateway)
+            .vpc_id(&vpc_id)
+            .send()
+            .await
+            .map_err(|e| err("attach the internet gateway", e))?;
+    }
 
     // The route table: ours, in this VPC, with the default route to the
     // gateway.
@@ -646,10 +668,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for v in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua VPCs", e))?
-        .vpcs()
     {
         if !v.is_default().unwrap_or(false) {
             push("vpc", v.vpc_id(), tags_of(v.tags()), "");
@@ -660,10 +684,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for s in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua subnets", e))?
-        .subnets()
     {
         push(
             "subnet",
@@ -677,10 +703,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for r in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua route tables", e))?
-        .route_tables()
     {
         push(
             "route_table",
@@ -694,10 +722,12 @@ pub async fn list_parts(
         req = req.filters(f);
     }
     for g in req
+        .into_paginator()
+        .items()
         .send()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .await
         .map_err(|e| err("list Cua internet gateways", e))?
-        .internet_gateways()
     {
         push(
             "internet_gateway",

@@ -114,7 +114,8 @@ extension VMDirectory {
     /// Checks if the VM directory is initialized (either fully ready or provisioning)
     /// A VM is considered initialized if it has:
     /// - All required files (config + disk + nvram), OR
-    /// - Config + provisioning marker (VM is being created)
+    /// - Config + provisioning marker (VM is being created), OR
+    /// - Config + held run lock (VM runs with a disk or NVRAM kept elsewhere)
     func initialized() -> Bool {
         let configExists = configPath.exists()
         let diskExists = diskPath.exists()
@@ -131,7 +132,7 @@ extension VMDirectory {
             return true
         }
 
-        return false
+        return configExists && heldRunLock() != nil
     }
 
     /// Checks if the VM directory exists
@@ -144,10 +145,26 @@ extension VMDirectory {
         statePath.exists()
     }
 
-    /// Drops the saved machine state: once the VM booted or resumed, its
-    /// disk no longer matches the memory the state holds.
-    func discardSavedState() {
-        try? FileManager.default.removeItem(atPath: statePath.path)
+    /// Refuses a disk resize while a saved state exists: the resumed guest would
+    /// write its old file system and partition map over the resized disk.
+    func requireNoSavedState(vmName: String) throws {
+        guard !hasSavedState() else { throw DiskResizeError.savedState(vmName) }
+    }
+
+    /// Drops the saved machine state. Call it before the guest runs: from
+    /// then on its disk no longer matches the memory the state holds, and a
+    /// later run that restored it would corrupt the guest's file system.
+    /// Throws when the state is still there afterwards.
+    func discardSavedState() throws {
+        do {
+            try FileManager.default.removeItem(atPath: statePath.path)
+        } catch CocoaError.fileNoSuchFile {
+            // Nothing was saved.
+        } catch {
+            throw VMDirectoryError.savedStateNotRemoved(
+                statePath.path, error.localizedDescription)
+        }
+        // Counts only next to a state (`savedStateHasVsock`).
         try? FileManager.default.removeItem(atPath: stateVsockPath.path)
     }
 
@@ -184,6 +201,17 @@ extension VMDirectory {
 // MARK: - Disk Management
 
 extension VMDirectory {
+    /// Throws unless the disk can be resized to `size`: it only ever grows.
+    func requireDiskGrowth(to size: UInt64) throws {
+        let currentSize =
+            ((try? FileManager.default.attributesOfItem(atPath: diskPath.path))?[.size]
+            as? NSNumber)?.uint64Value ?? 0
+        guard size >= currentSize else {
+            throw VMDirectoryError.diskOperationFailed(
+                "refusing to shrink disk from \(currentSize) to \(size) bytes")
+        }
+    }
+
     /// Resizes the VM's disk to the specified size (grow-only).
     /// - Parameter size: The new size in bytes
     /// - Throws: VMDirectoryError if the disk operation fails or would shrink
@@ -195,13 +223,7 @@ extension VMDirectory {
             }
         }
 
-        let currentSize =
-            ((try? FileManager.default.attributesOfItem(atPath: diskPath.path))?[.size]
-            as? NSNumber)?.uint64Value ?? 0
-        guard size >= currentSize else {
-            throw VMDirectoryError.diskOperationFailed(
-                "refusing to shrink disk from \(currentSize) to \(size) bytes")
-        }
+        try requireDiskGrowth(to: size)
 
         let handle: FileHandle
         do {

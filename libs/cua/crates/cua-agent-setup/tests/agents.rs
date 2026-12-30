@@ -9,6 +9,14 @@ use cua_agent_setup::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// A sign-in already waiting in this process is not started twice, and
+/// `cargo test` runs these tests in one process: they take turns.
+#[cfg(unix)]
+fn one_sign_in_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct T {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -991,6 +999,42 @@ fn update_refreshes_outdated_copies_cua_wrote() {
 }
 
 #[test]
+fn update_refreshes_a_copy_its_agent_would_now_be_served_elsewhere() {
+    let t = T::new();
+    let s = t.setup();
+    let skill = ids(&["cua-sandboxes"]);
+    // Cursor alone gets its own folder; Claude Code, set up later, gets one
+    // that Cursor reads too.
+    s.install_skills(&ids(&["cursor"]), &skill, false).unwrap();
+    s.install_skills(&ids(&["claude-code"]), &skill, false)
+        .unwrap();
+    let dest = common::native(t.home.join(".agents/skills/cua-sandboxes"));
+    let old = "---\nname: cua-sandboxes\ndescription: old\n---\n";
+    std::fs::write(dest.join("SKILL.md"), old).unwrap();
+    let state_path = s.state_path().to_path_buf();
+    let mut state: Value = serde_json::from_str(&t.read(&state_path)).unwrap();
+    state["skills"][dest.display().to_string()]["hash"] =
+        json!(cua_agent_setup::hash_dir(&dest).unwrap());
+    std::fs::write(&state_path, state.to_string()).unwrap();
+
+    let out = s.update(None).unwrap();
+    assert!(!t.read(&dest.join("SKILL.md")).contains("description: old"));
+    let row = |dir: &str| {
+        let dir = t.home.join(dir);
+        let o = out.iter().find(|o| o.path.starts_with(&dir)).unwrap();
+        (o.change, o.agents.clone())
+    };
+    assert_eq!(out.len(), 2, "{out:#?}");
+    assert_eq!(row(".agents/skills"), (Change::Updated, ids(&["cursor"])));
+    assert_eq!(
+        row(".claude/skills"),
+        (Change::Unchanged, ids(&["claude-code"]))
+    );
+    let st = s.detect().into_iter().find(|a| a.id == "cursor").unwrap();
+    assert!(st.skills_outdated.is_empty(), "{st:?}");
+}
+
+#[test]
 fn a_skill_the_user_installed_another_way_is_not_outdated() {
     let t = T::new();
     let s = t.setup();
@@ -1640,6 +1684,7 @@ fn sign_in_is_refused_without_a_sign_in_an_install_or_agent_commands() {
 #[cfg(unix)]
 #[test]
 fn sign_in_runs_the_agents_own_login_and_detect_sees_it() {
+    let _one = one_sign_in_test();
     let mut t = T::new();
     let bin = t.home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -1673,6 +1718,7 @@ fn sign_in_runs_the_agents_own_login_and_detect_sees_it() {
 #[cfg(unix)]
 #[test]
 fn claude_code_signs_in_with_its_own_login_and_a_failing_one_says_why() {
+    let _one = one_sign_in_test();
     let mut t = T::new();
     let bin = t.home.join("bin");
     let log = t.home.join("claude-argv.log");
@@ -1720,6 +1766,7 @@ fn claude_code_signs_in_with_its_own_login_and_a_failing_one_says_why() {
 #[cfg(target_os = "macos")]
 #[test]
 fn hermes_signs_in_in_terminal() {
+    let _one = one_sign_in_test();
     let mut t = T::new();
     let bin = t.home.join("bin");
     let log = t.home.join("osascript.log");
@@ -1737,6 +1784,73 @@ fn hermes_signs_in_in_terminal() {
         said.contains("Terminal") && said.contains("hermes") && said.contains("model"),
         "{said}"
     );
+}
+
+/// An agent waiting on a person (Terminal's permission prompt) must not hold
+/// up another one's sign-in.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sign_in_that_waits_does_not_block_another_agents() {
+    let _one = one_sign_in_test();
+    let mut t = T::new();
+    let bin = t.home.join("bin");
+    let (asked, answered) = (t.home.join("asked"), t.home.join("answered"));
+    common::write_script(&bin, "hermes", "exit 0");
+    common::write_script(&bin, "codex", "exit 0");
+    common::write_script(
+        &bin,
+        "osascript",
+        &format!(
+            "touch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done",
+            asked.display(),
+            answered.display()
+        ),
+    );
+    t.env.path = vec![bin, "/bin".into(), "/usr/bin".into()];
+    t.env.run_agent_clis = true;
+    let hermes = t.setup();
+    let waiting = std::thread::spawn(move || hermes.sign_in("hermes"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !asked.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    t.setup().sign_in("codex").unwrap();
+    assert!(!waiting.is_finished(), "codex waited for hermes");
+    std::fs::write(&answered, "").unwrap();
+    waiting.join().unwrap().unwrap();
+}
+
+/// `PATH=:/usr/bin` and `PATH=.` mean the current folder, which may be a
+/// repository someone else wrote: nothing in it is run or written to a config.
+#[cfg(unix)]
+#[test]
+fn programs_are_not_taken_from_the_current_folder() {
+    let mut t = T::new();
+    // Relative to the package's folder, where cargo runs tests.
+    let here = tempfile::Builder::new()
+        .prefix("path-test-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    common::write_script(here.path(), "claude", "exit 0");
+    let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+    let relative = PathBuf::from(format!("{up}{}", here.path().display()));
+    assert!(relative.is_relative() && relative.join("claude").exists());
+    t.env.path = vec!["".into(), relative];
+    assert_eq!(t.env.which("claude"), None);
+    t.env.path.push(here.path().into());
+    assert_eq!(t.env.which("claude"), Some(here.path().join("claude")));
+}
+
+/// `"cua": false` is the person's own way to turn a server off.
+#[test]
+fn an_entry_that_is_not_an_object_is_restored_on_remove() {
+    let t = T::new();
+    let file = t.write(".cursor/mcp.json", "{\"mcpServers\": {\"cua\": false}}");
+    let s = t.setup();
+    s.configure_mcp(&ids(&["cursor"]), &server()).unwrap();
+    s.remove(&ids(&["cursor"]), Parts::ALL).unwrap();
+    let v: Value = serde_json::from_str(&t.read(&file)).unwrap();
+    assert_eq!(v, json!({"mcpServers": {"cua": false}}));
 }
 
 /// Cua's own setup (its entry in a new `~/.claude.json`, its skills under

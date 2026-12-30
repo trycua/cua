@@ -42,6 +42,18 @@ on:
     paths:
       - "libs/cua-spacesd/**"
       - "libs/cua-driver/rust/**"
+      # Pushes run every lane. Skip the driver's private lockfile and
+      # crates outside the daemon workspace's path dependency closure.
+      # Keep the broad PR trigger so the scope decision stays visible.
+      - "!libs/cua-driver/rust/Cargo.lock"
+      - "!libs/cua-driver/rust/crates/*/tests/*.rs"
+      - "!libs/cua-driver/rust/crates/cua-driver/**"
+      - "!libs/cua-driver/rust/crates/cua-driver-bindgen/**"
+      - "!libs/cua-driver/rust/crates/cua-driver-e2e/**"
+      - "!libs/cua-driver/rust/crates/cua-driver-live/**"
+      - "!libs/cua-driver/rust/crates/cua-driver-testkit/**"
+      - "!libs/cua-driver/rust/crates/cua-driver-uia/**"
+      - "!libs/cua-driver/rust/crates/cua-perception/**"
       - "libs/cua/proto/**"
       - "libs/cua/crates/cua-proto/**"
       - "libs/cua/crates/cua-spacesd-client/**"
@@ -138,31 +150,30 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
           set -euo pipefail
-          files=""
-          if [[ "$EVENT" == pull_request ]]; then
-            files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+          # Both decisions need both sides of renames. Run every lane if the
+          # list is incomplete, including PRs beyond the API's 3,000-file cap.
+          files="$RUNNER_TEMP/spacesd-paths"
+          : > "$files"
+          if [[ "$EVENT" == pull_request && "$CHANGED_FILES" =~ ^[1-9][0-9]*$ ]] && (( CHANGED_FILES <= 3000 )); then
+            gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" |
+              jq -rs --argjson expected "$CHANGED_FILES" \
+                'add | select(length == $expected)[] | .filename, (.previous_filename // empty)' > "$files"
           fi
-          python3 .github/scripts/ci_component_scope.py spacesd <<< "$files" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/ci_component_scope.py spacesd < "$files" | tee -a "$GITHUB_STEP_SUMMARY"
       # CUA-3558: `relay e2e (docker)` starts only when a changed file is inside the dependency
       # closure of the relay, spacesd server, socks and teleport packages (package graph from the
       # manifests, ci_graph.py), not for every change the path filter above lets through.
       # Fails closed: pushes, release PRs, shared inputs and unknown files run it.
       - id: relay_scope
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          files=""
-          if [[ "$EVENT" == pull_request ]]; then
-            files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | (.filename, (.previous_filename // empty))')
-          fi
-          python3 .github/scripts/ci_component_scope.py relay-e2e <<< "$files" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/ci_component_scope.py relay-e2e < "$RUNNER_TEMP/spacesd-paths" | tee -a "$GITHUB_STEP_SUMMARY"
       # Reuse results by tree: a squash-merge push whose exact tree a green pull
       # request run of this workflow already tested skips the lanes that run
       # did. Lanes the pull request never ran (other OSes) still run. Any doubt

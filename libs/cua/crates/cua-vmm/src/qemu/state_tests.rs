@@ -572,3 +572,129 @@ async fn an_interrupted_restore_is_told_from_a_running_guest() {
         assert_eq!(sent.lock().unwrap().contains(&"cont".into()), !never_ran);
     }
 }
+
+// ---- names, forks and snapshots that go wrong
+
+/// A name that leads out of the root is no VM's, whatever is there.
+#[tokio::test]
+async fn a_name_that_is_a_path_reaches_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rt(&d.path().join("root"));
+    std::fs::create_dir_all(d.path().join("root")).unwrap();
+    vm(&r, "../out");
+    let whole = names(&r.dir("../out"));
+    let not_found = |r: Result<()>| assert!(matches!(r, Err(VmmError::NotFound(_))), "{r:?}");
+    not_found(r.load("../out").map(drop));
+    not_found(r.stop("../out").await);
+    not_found(r.fork("../out", "new").await);
+    not_found(r.delete_checkpoint("../out").await);
+    not_found(r.delete("../out").await);
+    assert_eq!(names(&r.dir("../out")), whole);
+    assert!(!r.dir("new").exists());
+}
+
+/// A snapshot's name goes into a monitor command line, where a line break
+/// or a space starts something else.
+#[tokio::test]
+async fn a_snapshot_name_never_becomes_a_monitor_command() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rt(d.path());
+    let mut st = vm(&r, "dev");
+    let sent = runs_here(&mut st, d.path(), "running");
+    let bad = "a\nquit";
+    st.snapshots = vec![bad.into()];
+    r.save(&st).unwrap();
+    for res in [
+        r.restore("dev", bad).await,
+        r.delete_checkpoint(&format!("dev@{bad}")).await,
+        r.fork("dev@../../x", "new").await,
+    ] {
+        assert!(matches!(res, Err(VmmError::Invalid(_))), "{res:?}");
+    }
+    assert!(sent.lock().unwrap().is_empty(), "{sent:?}");
+}
+
+/// A fork that fails half way leaves no directory that keeps its name, and
+/// one that finds a directory there leaves it alone.
+#[tokio::test]
+async fn a_failed_fork_leaves_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let r = rt(d.path());
+    let mut ck = vm(&r, "ck");
+    ck.kind = EntryKind::Checkpoint;
+    let vars = d.path().join("vars");
+    ck.firmware = Firmware::UefiPflash {
+        code: d.path().join("code"),
+        vars: vars.clone(),
+        vars_format: "raw".into(),
+    };
+    r.save(&ck).unwrap();
+    // The empty overlay forks copy, as an earlier one made it.
+    let disk = std::fs::canonicalize(&ck.disk).unwrap();
+    Qcow2::overlay(disk.display(), "qcow2").write(&r.dir("ck").join(FORK_OVERLAY));
+    assert!(r.fork("ck", "new").await.is_err(), "no variables to copy");
+    assert!(!r.dir("new").exists());
+
+    std::fs::write(&vars, b"v").unwrap();
+    std::fs::create_dir(r.dir("taken")).unwrap();
+    std::fs::write(r.dir("taken").join("mine"), b"").unwrap();
+    let e = r.fork("ck", "taken").await.unwrap_err();
+    assert!(matches!(e, VmmError::AlreadyExists(_)), "{e}");
+    assert_eq!(names(&r.dir("taken")), ["mine"]);
+    r.fork("ck", "new").await.unwrap();
+    assert_eq!(r.load("new").unwrap().kind, EntryKind::Instance);
+}
+
+struct Ident;
+#[async_trait]
+impl GuestIdentity for Ident {
+    async fn renew(
+        &self,
+        _: &Endpoints,
+        _: &str,
+        _: &ClaimIdentity,
+        _: bool,
+        _: Duration,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A live checkpoint stops the VM while it writes its memory. When its caller
+/// goes away meanwhile, the VM runs again and what was written is removed.
+#[tokio::test]
+async fn a_live_checkpoint_cut_short_resumes_the_vm() {
+    let d = tempfile::tempdir().unwrap();
+    let r = Arc::new(QemuRuntime::new(QemuConfig {
+        root: d.path().to_path_buf(),
+        identity: Some(Arc::new(Ident)),
+        ..Default::default()
+    }));
+    let mut st = vm(&r, "dev");
+    // Its monitor never reports a migration as finished.
+    let sent = runs_here(&mut st, d.path(), "paused");
+    r.save(&st).unwrap();
+    r.record_guest_token(&r.dir("dev"), Some("token")).unwrap();
+    let ran = |c: &str| sent.lock().unwrap().iter().position(|s| s == c);
+    {
+        let checkpoint = r.checkpoint("dev", "ck");
+        tokio::pin!(checkpoint);
+        let started = async {
+            while ran("query-migrate").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            res = &mut checkpoint => panic!("it ended: {res:?}"),
+            () = started => {}
+            () = tokio::time::sleep(Duration::from_secs(20)) => panic!("{sent:?}"),
+        }
+    }
+    let _owner = tokio::time::timeout(Duration::from_secs(10), r.own("dev"))
+        .await
+        .unwrap();
+    let (stop, cancel, cont) = (ran("stop"), ran("migrate_cancel"), ran("cont"));
+    assert!(stop.is_some() && stop < cancel && cancel < cont, "{sent:?}");
+    assert!(!r.dir("ck").exists());
+    assert!(names(&r.layers_dir()).is_empty());
+}

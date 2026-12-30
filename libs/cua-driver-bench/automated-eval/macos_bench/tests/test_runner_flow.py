@@ -819,6 +819,17 @@ class ExecuteTrialTest(unittest.TestCase):
             except rb.StopRun as stop:
                 return None, pauses, stop
 
+    def test_the_launch_gate_reopens_once_the_weekly_window_of_the_ledger_reset(self) -> None:
+        """The ledger holds the newest reading after a stop, so it has to say when that one expires."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_ctx(Path(tmp))
+            reset = time.time() + 3600
+            row = attempt_row(1, None, quota7=0.96, quota_seven_day_resets_at=reset)
+            rb.append_row(ctx, row)
+            latest = core.latest_known_quota(Path(tmp) / "none.json", ctx.ledger.path)
+            self.assertEqual(core.gate_decision(latest)["action"], "gated")
+            self.assertEqual(core.gate_decision(latest, now=reset + 1)["action"], "unknown")
+
     def test_clean_trial_is_final_and_written_to_results_and_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ctx = make_ctx(tmp)

@@ -19,6 +19,7 @@ import asyncio
 import inspect
 import json
 import os
+import signal
 import sys
 import time
 import traceback
@@ -66,12 +67,28 @@ async def _drive(coro):
     return await coro
 
 
-def run_coro_sync(coro):
-    """Runs a coroutine that never truly suspends (sync-mode cases)."""
+def run_coro_sync(coro, timeout: float):
+    """Runs a coroutine that never truly suspends (sync-mode cases). A blocking
+    SDK call cannot be cancelled, so an alarm interrupts it after `timeout`."""
+    expired = False
+
+    def on_alarm(_signum, _frame):
+        nonlocal expired
+        expired = True
+        raise TimeoutError(f"still running after {timeout:g}s")
+
+    # It repeats: a case may catch the first one and block again.
+    previous = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, timeout, timeout)
     try:
         coro.send(None)
     except StopIteration as e:
+        if expired:  # `Ctx.raises` turned the alarm into an observation
+            raise TimeoutError(f"still running after {timeout:g}s") from None
         return e.value
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
     raise RuntimeError("a sync-mode case suspended")
 
 
@@ -252,7 +269,7 @@ async def run_cases(mode: str, selected: list[str], needs_filter: set[str], emit
                 if mode == "async":
                     obs = await asyncio.wait_for(c.fn(ctx), c.timeout)
                 else:
-                    obs = run_coro_sync(c.fn(ctx))
+                    obs = run_coro_sync(c.fn(ctx), c.timeout)
                 results[cid] = {"ok": True, "obs": obs, "seconds": round(time.time() - t0, 2)}
                 emit(f"PASS {cid} ({time.time() - t0:.1f}s)")
             except BaseException as e:  # noqa: BLE001

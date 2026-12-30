@@ -163,7 +163,8 @@ pub fn detect_iso(dirs: &[PathBuf], arch: WindowsArch) -> Option<PathBuf> {
 fn saved_or_limited(req: &IsoRequest<'_>, left: Option<u64>, slug: &str) -> Result<ResolvedIso> {
     let mut why_not = String::new();
     if let Some(p) = detect_iso(&req.scan_dirs, req.arch) {
-        match check_user_iso(&p, req.arch) {
+        let pinned = || req.sha256.map_or(Ok(()), |want| verify(&p, want));
+        match check_user_iso(&p, req.arch).and_then(|()| pinned()) {
             Ok(()) => {
                 // Remembered, so the next create needs nothing.
                 if let Err(e) = register(req.cache_dir, req.version, req.arch, &p) {
@@ -951,6 +952,28 @@ mod tests {
         // Remembered for the next create.
         let v = lookup("11").unwrap();
         assert!(registered(&cache, v, WindowsArch::Arm64).is_some());
+    }
+
+    /// A checksum the person gave holds for the ISO found on their disk too.
+    #[tokio::test]
+    async fn a_saved_iso_that_is_not_the_pinned_one_is_not_used() {
+        let d = tempfile::tempdir().unwrap();
+        let saved = d.path().join("Win11_Arm64.iso");
+        windows_iso_saved(&saved, "CCCOMA_A64FRE_EN-US_DV9");
+        let cache = d.path().join("cache");
+        let mut r = arm_req(&cache);
+        r.scan_dirs = vec![d.path().to_path_buf()];
+        r.sha256 = Some("00");
+        let e = resolve_iso(&r, &limited_ms(), &mut |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("was found but not used"), "{e}");
+        assert!(registered(&cache, r.version, WindowsArch::Arm64).is_none());
+        let sha = sha256_file(&saved).unwrap();
+        r.sha256 = Some(&sha);
+        let got = resolve_iso(&r, &limited_ms(), &mut |_| {}).await.unwrap();
+        assert_eq!(got.origin, IsoOrigin::Detected);
     }
 
     #[test]

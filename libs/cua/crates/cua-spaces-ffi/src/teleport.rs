@@ -295,7 +295,7 @@ impl Teleport {
                 }
             }
             let paths: Vec<String> = selected.iter().map(|i| i.rel_path.clone()).collect();
-            let (spec, launch) = keyvault_import(
+            let (spec, launch, delivery) = keyvault_import(
                 &app_ref.app_id,
                 &manifest.provider_id,
                 paths.clone(),
@@ -310,7 +310,7 @@ impl Teleport {
                     ))
                 })?;
             let outcome = client
-                .import_and_teleport_launching(spec, target, false, launch, |_| {})
+                .import_and_teleport_with_options(spec, target, false, launch, delivery, |_| {})
                 .await
                 .map_err(|e| {
                     CuaError::PermissionDenied(format!("{}: {e}", manifest.provider_id))
@@ -408,13 +408,18 @@ impl Teleport {
 }
 
 /// What the Keyvault is asked to capture and deliver, and whether the Space
-/// then opens the app: the items and the profile the user was shown.
+/// then opens the app: the items and the profile the user was shown, and the
+/// choices the user made for this delivery.
 fn keyvault_import(
     app_id: &str,
     provider_id: &str,
     paths: Vec<String>,
     options: &TeleportOptions,
-) -> (cua_keyvault::broker::ImportSpec, bool) {
+) -> (
+    cua_keyvault::broker::ImportSpec,
+    bool,
+    cua_keyvault::broker::DeliveryOptions,
+) {
     // A Chromium variant (Microsoft Edge) is captured from its own profile.
     let app = if cua_teleport::layout::chrome::is_edge(app_id) {
         app_id
@@ -433,7 +438,11 @@ fn keyvault_import(
         paths: Some(paths),
         ..Default::default()
     };
-    (spec, options.launch_after.unwrap_or(true))
+    let delivery = cua_keyvault::broker::DeliveryOptions {
+        close_running_app: options.close_running_app,
+        relay_plaintext_ack: options.relay_plaintext_ack,
+    };
+    (spec, options.launch_after.unwrap_or(true), delivery)
 }
 
 fn app_ref(app: String, options: &TeleportOptions) -> cua_teleport::AppRef {
@@ -649,7 +658,7 @@ mod tests {
             ..Default::default()
         };
         let paths = vec!["Cookies".to_string()];
-        let (spec, launch) =
+        let (spec, launch, _) =
             keyvault_import("com.google.Chrome", "chrome", paths.clone(), &options);
         assert_eq!(spec.app, "chrome");
         assert_eq!(spec.profile.as_deref(), Some("Profile 1"));
@@ -657,9 +666,9 @@ mod tests {
         assert!(spec.whole_app && spec.confirm_passwords && !spec.passwords);
         assert!(!launch);
         // Another app has no Chrome profile; the app opens unless told not to.
-        let (spec, _) = keyvault_import("Slack", "slack", paths.clone(), &options);
+        let (spec, _, _) = keyvault_import("Slack", "slack", paths.clone(), &options);
         assert_eq!(spec.profile, None);
-        let (_, launch) = keyvault_import("Slack", "slack", paths, &Default::default());
+        let (_, launch, _) = keyvault_import("Slack", "slack", paths, &Default::default());
         assert!(launch);
     }
 }

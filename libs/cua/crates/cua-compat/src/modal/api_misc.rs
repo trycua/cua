@@ -234,10 +234,31 @@ impl Api {
                 "the default Environment cannot be renamed",
             ));
         }
-        let new_name = q.name.filter(|n| !n.is_empty());
+        let new_name = q.name.filter(|n| !n.is_empty() && *n != q.current_name);
+        let kid = c.key_id();
         let out = self.0.db.write(|d| {
-            let key = format!("{}/{}", c.key_id(), q.current_name);
-            let mut e = d.environments.remove(&key)?;
+            let key = format!("{kid}/{}", q.current_name);
+            if let Some(n) = &new_name
+                && d.environments.contains_key(&key)
+            {
+                if n == "main" || d.environments.contains_key(&format!("{kid}/{n}")) {
+                    return Err(errors::exists(format!("Environment '{n}' already exists")));
+                }
+                // What is in it goes with it.
+                macro_rules! rename {
+                    ($($objects:ident),*) => {$(
+                        for x in d.$objects.values_mut() {
+                            if x.key_id == kid && x.environment == q.current_name {
+                                x.environment = n.clone();
+                            }
+                        }
+                    )*};
+                }
+                rename!(apps, secrets, volumes, dicts, queues);
+            }
+            let Some(mut e) = d.environments.remove(&key) else {
+                return Ok(None);
+            };
             if let Some(n) = &new_name {
                 e.name = n.clone();
             }
@@ -245,8 +266,8 @@ impl Api {
             let name = e.name.clone();
             d.environments
                 .insert(format!("{}/{}", c.key_id(), e.name), e);
-            Some((name, created))
-        });
+            Ok(Some((name, created)))
+        })?;
         match out {
             Some((name, created_at)) => Ok(Response::new(pb::EnvironmentListItem {
                 environment_id: format!("en-{name}"),

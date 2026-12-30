@@ -156,15 +156,21 @@ export class SkillRecorder {
     this.log.add(event, performance.now());
   }
 
-  /** Stops and uploads. Resolves when the CLI has the whole recording. */
+  /** Stops and uploads. Resolves when the whole recording went out, and
+   * rejects when the CLI went away before that. */
   async finish(): Promise<number> {
     const recorder = this.recorder;
     if (!recorder) return 0;
     this.recorder = null;
-    await new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
-      recorder.stop();
-    });
+    // One that failed is stopped already, and says so only once: what it
+    // recorded until then still counts.
+    if (recorder.state !== "inactive") {
+      await new Promise<void>((resolve) => {
+        recorder.onstop = () => resolve();
+        recorder.stop();
+      });
+    }
+    for (const track of recorder.stream.getTracks()) track.stop();
     const video = new Uint8Array(await new Blob(this.chunks).arrayBuffer());
     const payload = frameRecording(
       {
@@ -186,7 +192,12 @@ export class SkillRecorder {
         for (let at = 0; at < payload.byteLength; at += step) socket.send(payload.slice(at, at + step));
         socket.close(1000);
       };
-      socket.onclose = () => resolve();
+      // A CLI that stops reading closes without an error. What it did not
+      // take stays counted as buffered.
+      socket.onclose = () => {
+        if (socket.bufferedAmount === 0) resolve();
+        else reject(new Error("the recorder stopped before it had the whole recording"));
+      };
       socket.onerror = () => reject(new Error(`could not reach the recorder at ${this.url}`));
     });
     return payload.byteLength;

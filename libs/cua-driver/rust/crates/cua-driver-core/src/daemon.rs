@@ -46,6 +46,10 @@ pub struct DaemonMetadata {
     /// platforms, and older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_frame_handoff: Option<bool>,
+    /// Highest `display_frame_info` version this daemon reuses alongside
+    /// `display_frame_path`. Present only when `display_frame_handoff` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_info_version: Option<u32>,
 }
 
 pub fn current_daemon_metadata() -> DaemonMetadata {
@@ -65,6 +69,7 @@ pub fn current_daemon_metadata() -> DaemonMetadata {
         capture_ready_reason: None,
         capture_warmup_ms: None,
         display_frame_handoff: None,
+        display_frame_info_version: None,
     }
 }
 
@@ -114,6 +119,14 @@ pub struct DaemonRequest {
     /// additive field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_frame_path: Option<String>,
+    /// Optional display geometry and on-screen window list captured together
+    /// with the frame at `display_frame_path` (see
+    /// [`crate::display_frame_info::DisplayFrameInfo`]). Kept as raw JSON so a
+    /// malformed value never fails the request: it is validated only when a
+    /// display frame is accepted, and ignored otherwise. Older peers ignore
+    /// this additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_info: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -138,6 +151,7 @@ impl DaemonRequest {
             observation_origin: None,
             client_kind: None,
             display_frame_path: None,
+            display_frame_info: None,
         }
     }
 
@@ -461,6 +475,7 @@ mod tests {
             observation_origin: Some(ToolObservationOrigin::Direct),
             client_kind: Some(DaemonClientKind::TypescriptSdk),
             display_frame_path: None,
+            display_frame_info: None,
         };
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["client_kind"], "typescript_sdk");
@@ -486,6 +501,7 @@ mod tests {
         assert_eq!(metadata.capture_ready_reason, None);
         assert_eq!(metadata.capture_warmup_ms, None);
         assert_eq!(metadata.display_frame_handoff, None);
+        assert_eq!(metadata.display_frame_info_version, None);
     }
 
     #[test]
@@ -506,6 +522,27 @@ mod tests {
             decoded.display_frame_path.as_deref(),
             Some("/var/tmp/sock/stage/frame.png")
         );
+    }
+
+    #[test]
+    fn display_frame_info_is_additive_and_never_fails_decoding() {
+        let bare = serde_json::to_value(DaemonRequest::new("call")).unwrap();
+        assert!(bare.get("display_frame_info").is_none());
+        // Any JSON shape decodes; validation happens only where it is used.
+        for info in [
+            serde_json::json!({"version": 1, "display": {}}),
+            serde_json::json!("not an object"),
+            serde_json::json!({"version": 99}),
+        ] {
+            let decoded: DaemonRequest = serde_json::from_value(serde_json::json!({
+                "method": "call",
+                "name": "get_window_state",
+                "display_frame_path": "/var/tmp/sock/stage/frame.png",
+                "display_frame_info": info,
+            }))
+            .unwrap();
+            assert_eq!(decoded.display_frame_info, Some(info));
+        }
     }
 
     #[cfg(unix)]

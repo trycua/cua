@@ -2480,7 +2480,7 @@
     },
     {
       "name": "list_apps",
-      "description": "Discover installed and running native applications.",
+      "description": "Discover installed and running applications and the user's default or preferred apps.",
       "platforms": [
         "macos",
         "windows",
@@ -2501,7 +2501,12 @@
       },
       "input_schema": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "defaults_only": {
+            "description": "Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty.",
+            "type": "boolean"
+          }
+        },
         "required": [],
         "type": "object"
       },
@@ -2558,6 +2563,203 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "default_apps": {
+            "properties": {
+              "browser": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "chat": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "editor": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "mail": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "music": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "notes": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "pdf": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              },
+              "terminal": {
+                "properties": {
+                  "identifier": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "enum": [
+                      "os_default",
+                      "running",
+                      "installed"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "identifier",
+                  "source"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "object"
           }
         },
         "required": [

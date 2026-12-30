@@ -95,6 +95,11 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         None
     }
     fn applications(&self) -> AppList;
+    /// Native identities only. Core applies the active session policy before
+    /// ranking candidates or publishing any of their fields.
+    fn preferred_app_candidates(&self) -> Arc<[crate::default_apps::Candidate]> {
+        Arc::default()
+    }
     /// Start what the call names in the background, and wait for its window
     /// as long as its kind of app may take.
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal>;

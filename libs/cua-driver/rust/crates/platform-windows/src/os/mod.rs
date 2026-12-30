@@ -7,6 +7,7 @@
 
 mod apps;
 mod click;
+mod defaults;
 mod dialog;
 mod drag;
 mod frame;
@@ -282,6 +283,9 @@ impl Os for Native {
     }
     fn applications(&self) -> AppList {
         apps::applications()
+    }
+    fn preferred_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        defaults::candidates()
     }
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
         launch::launch(launch).await

@@ -24,7 +24,9 @@ use cua_driver_core::daemon::{
 };
 use cua_driver_core::image_utils::RgbaFrame;
 use cua_driver_core::paths::{AppPaths, RELEASE_NAMESPACE};
-pub use cua_driver_core::{CaptureFilter, ExcludedAppsPolicy};
+pub use cua_driver_core::{
+    CaptureFilter, DefaultApps, ExcludedAppsPolicy, PreferredApp, PreferredAppSource,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -800,6 +802,23 @@ macro_rules! define_native_window_methods {
     ($driver:ty) => {
         #[uniffi::export(async_runtime = "tokio")]
         impl $driver {
+            /// Read permitted default and preferred apps without listing every
+            /// installed app, process or window. Requires list_apps access.
+            pub async fn default_apps(&self) -> Result<DefaultApps, DriverError> {
+                let result: cua_driver_contract::AppDiscoveryOutput = self
+                    .invoke_typed(
+                        ListAppsInput::TOOL_NAME,
+                        cua_driver_contract::AppDiscoveryInput {
+                            defaults_only: Some(true),
+                        },
+                    )
+                    .await?
+                    .typed_success(ListAppsInput::TOOL_NAME)?;
+                result.default_apps.ok_or_else(|| DriverError::Protocol {
+                    reason: "list_apps response omitted default_apps".into(),
+                })
+            }
+
             /// Read a single foreground window without walking an accessibility tree.
             pub async fn active_context(&self) -> Result<ActiveContext, DriverError> {
                 self.invoke_typed(ActiveContextInput::TOOL_NAME, ActiveContextInput {})

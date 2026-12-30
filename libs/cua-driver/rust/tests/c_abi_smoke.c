@@ -66,6 +66,8 @@ int main(void) {
   if (cua_driver_abi_version_v1(&version) != CUA_DRIVER_STATUS_OK ||
       version.struct_size != sizeof(CuaDriverAbiVersion) ||
       version.major != CUA_DRIVER_ABI_MAJOR ||
+      !cua_driver_abi_is_compatible_v1(1, 1) ||
+      !cua_driver_abi_is_compatible_v1(1, 2) ||
       !cua_driver_abi_is_compatible_v1(CUA_DRIVER_ABI_MAJOR,
                                        CUA_DRIVER_ABI_MINOR)) {
     return fail("ABI version negotiation failed", NULL);
@@ -131,6 +133,15 @@ int main(void) {
   }
   cua_driver_operation_release_v1(&operation);
 
+  atomic_store(&completion.done, 0);
+  completion.expected = "\"default_apps\"";
+  if (cua_driver_default_apps_v1(driver, complete, &completion, &operation,
+                                 &error) != CUA_DRIVER_STATUS_OK ||
+      operation == NULL || !wait_for_completion(&completion) ||
+      atomic_load(&completion.status) != CUA_DRIVER_STATUS_OK) {
+    return fail("default apps callback failed", &error);
+  }
+  cua_driver_operation_release_v1(&operation);
   atomic_store(&completion.done, 0);
   completion.expected = "frontmost_window_id";
   if (cua_driver_active_context_v1(driver, complete, &completion, &operation,

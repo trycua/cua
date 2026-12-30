@@ -1621,6 +1621,158 @@ const FfiConverterTypeCursorPointOutput = (() => {
     return new FFIConverter();
 })();
 
+export enum PreferredAppSource {
+    OsDefault,
+    Running,
+    Installed
+}
+
+const FfiConverterTypePreferredAppSource = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = PreferredAppSource;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return PreferredAppSource.OsDefault;
+                case 2: return PreferredAppSource.Running;
+                case 3: return PreferredAppSource.Installed;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case PreferredAppSource.OsDefault: return ordinalConverter.write(1, into);
+                case PreferredAppSource.Running: return ordinalConverter.write(2, into);
+                case PreferredAppSource.Installed: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * An application identity, without command lines, file paths or window titles.
+ */
+export type PreferredApp = {
+    name: string,
+    identifier: string,
+    source: PreferredAppSource
+}
+
+/**
+ * Generated factory for {@link PreferredApp} record objects.
+ */
+export const PreferredApp = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<PreferredApp, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<PreferredApp>,
+    });
+})();
+
+const FfiConverterTypePreferredApp = (() => {
+    type TypeName = PreferredApp;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                name: FfiConverterString.read(from),
+                identifier: FfiConverterString.read(from),
+                source: FfiConverterTypePreferredAppSource.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterString.write(value.name, into);
+            FfiConverterString.write(value.identifier, into);
+            FfiConverterTypePreferredAppSource.write(value.source, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.name) +
+             FfiConverterString.allocationSize(value.identifier) +
+             FfiConverterTypePreferredAppSource.allocationSize(value.source);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * Each category is omitted when no permitted candidate is known.
+ */
+export type DefaultApps = {
+    browser?: PreferredApp,
+    mail?: PreferredApp,
+    editor?: PreferredApp,
+    pdf?: PreferredApp,
+    terminal?: PreferredApp,
+    music?: PreferredApp,
+    chat?: PreferredApp,
+    notes?: PreferredApp
+}
+
+/**
+ * Generated factory for {@link DefaultApps} record objects.
+ */
+export const DefaultApps = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<DefaultApps, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<DefaultApps>,
+    });
+})();
+
+const FfiConverterTypeDefaultApps = (() => {
+    type TypeName = DefaultApps;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            return {
+                browser: FfiConverterOptionalTypePreferredApp.read(from),
+                mail: FfiConverterOptionalTypePreferredApp.read(from),
+                editor: FfiConverterOptionalTypePreferredApp.read(from),
+                pdf: FfiConverterOptionalTypePreferredApp.read(from),
+                terminal: FfiConverterOptionalTypePreferredApp.read(from),
+                music: FfiConverterOptionalTypePreferredApp.read(from),
+                chat: FfiConverterOptionalTypePreferredApp.read(from),
+                notes: FfiConverterOptionalTypePreferredApp.read(from)
+            };
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            FfiConverterOptionalTypePreferredApp.write(value.browser, into);
+            FfiConverterOptionalTypePreferredApp.write(value.mail, into);
+            FfiConverterOptionalTypePreferredApp.write(value.editor, into);
+            FfiConverterOptionalTypePreferredApp.write(value.pdf, into);
+            FfiConverterOptionalTypePreferredApp.write(value.terminal, into);
+            FfiConverterOptionalTypePreferredApp.write(value.music, into);
+            FfiConverterOptionalTypePreferredApp.write(value.chat, into);
+            FfiConverterOptionalTypePreferredApp.write(value.notes, into);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalTypePreferredApp.allocationSize(value.browser) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.mail) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.editor) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.pdf) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.terminal) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.music) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.chat) +
+             FfiConverterOptionalTypePreferredApp.allocationSize(value.notes);
+
+        }
+    };
+    return new FFIConverter();
+})();
+
 export type DragInput = {
     fromX: number,
     fromY: number,
@@ -5493,6 +5645,9 @@ const FfiConverterSequenceString = new FfiConverterArray(FfiConverterString);
 // FfiConverter for boolean | undefined
 const FfiConverterOptionalBoolean = new FfiConverterOptional(FfiConverterBool);
 
+// FfiConverter for PreferredApp | undefined
+const FfiConverterOptionalTypePreferredApp = new FfiConverterOptional(FfiConverterTypePreferredApp);
+
 // FfiConverter for ActionTarget | undefined
 const FfiConverterOptionalTypeActionTarget = new FfiConverterOptional(FfiConverterTypeActionTarget);
 
@@ -5640,6 +5795,7 @@ export default Object.freeze({
     FfiConverterTypeCursorBadgeOutput,
     FfiConverterTypeCursorBadgeSelection,
     FfiConverterTypeCursorPointOutput,
+    FfiConverterTypeDefaultApps,
     FfiConverterTypeDesktopMetadata,
     FfiConverterTypeDragInput,
     FfiConverterTypeElementCustomAction,
@@ -5664,6 +5820,8 @@ export default Object.freeze({
     FfiConverterTypeParseVisualRegionsOptions,
     FfiConverterTypeParseVisualRegionsOutput,
     FfiConverterTypePlatform,
+    FfiConverterTypePreferredApp,
+    FfiConverterTypePreferredAppSource,
     FfiConverterTypePressKeyInput,
     FfiConverterTypeScreenLockInput,
     FfiConverterTypeScreenLockState,

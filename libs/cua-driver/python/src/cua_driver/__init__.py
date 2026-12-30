@@ -70,6 +70,9 @@ from ._native import (
 from ._native_contract import (
     ActiveContext,
     ActiveContextInput,
+    DefaultApps,
+    PreferredApp,
+    PreferredAppSource,
     ScreenLockInput,
     ScreenLockState,
     ScreenLockStatus,
@@ -222,6 +225,9 @@ CuaDriver = _NativeCuaDriver
 __all__ = [
     "ActiveContext",
     "ActiveContextInput",
+    "DefaultApps",
+    "PreferredApp",
+    "PreferredAppSource",
     "CaptureFilter",
     "ExcludedAppsPolicy",
     "ScreenLockInput",

@@ -265,7 +265,21 @@ pub(crate) fn desktop_windows(
     text
 }
 
+pub(crate) fn app_discovery(apps: Option<AppList>, defaults: crate::DefaultApps) -> ToolResult {
+    let Some(apps) = apps else {
+        return answer(
+            json!({"default_apps":defaults}).to_string(),
+            json!({"apps":[], "processes":[], "default_apps":defaults}),
+        );
+    };
+    render_apps(apps, Some(defaults))
+}
+
 pub(crate) fn app_list(apps: AppList) -> ToolResult {
+    render_apps(apps, None)
+}
+
+fn render_apps(apps: AppList, defaults: Option<crate::DefaultApps>) -> ToolResult {
     let total = apps.len();
     let mut lines = Vec::new();
     let mut processes = Vec::new();
@@ -295,8 +309,14 @@ pub(crate) fn app_list(apps: AppList) -> ToolResult {
         0,
         format!("✅ Found {total} app(s): {count} running, {installed} installed-not-running."),
     );
-    ToolResult::text(lines.join("\n"))
-        .with_structured(json!({"apps": rows, "processes": processes}))
+    let mut data = json!({"apps": rows, "processes": processes});
+    if let Some(defaults) = defaults {
+        data["default_apps"] = json!(defaults);
+        if defaults != crate::DefaultApps::default() {
+            lines.insert(1, format!("default_apps: {}", data["default_apps"]));
+        }
+    }
+    ToolResult::text(lines.join("\n")).with_structured(data)
 }
 
 pub(crate) fn pointer(pointer: Option<Pointer>) -> ToolResult {

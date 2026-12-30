@@ -32,7 +32,8 @@ mod target;
 mod transport;
 
 pub use cua_driver_sdk::{
-    ActiveContext, CaptureFilter, ExcludedAppsPolicy, ScreenLockState, ScreenLockStatus,
+    ActiveContext, CaptureFilter, DefaultApps, ExcludedAppsPolicy, PreferredApp,
+    PreferredAppSource, ScreenLockState, ScreenLockStatus,
 };
 pub use direct::serve_registry;
 pub use dispatch::invoke_daemon_tool;

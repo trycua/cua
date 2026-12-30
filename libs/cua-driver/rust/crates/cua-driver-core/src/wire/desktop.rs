@@ -83,7 +83,15 @@ impl Operation {
         }
         ToolDef {
             name: name.into(),
-            description: self.description(platform).into(),
+            description: if self == ListApps {
+                format!(
+                    "{}\n\nThe default_apps summary lists permitted OS handlers and preferred apps by category. \
+                     Each entry includes name, identifier and source (os_default, running or installed).",
+                    self.description(platform)
+                )
+            } else {
+                self.description(platform).into()
+            },
             input_schema: self.input_schema(platform),
             read_only: matches!(self, ListApps | ListWindows | Desktop | Window)
                 || (self == Permissions && platform != Macos),
@@ -1012,7 +1020,10 @@ impl Operation {
                     Macos => "CGWindowID to verify as the focused, frontmost window. Omit to activate the app only.",
                 })},
             }),
-            ListApps => json!({}),
+            ListApps => {
+                use cua_driver_contract::ToolInput;
+                cua_driver_contract::AppDiscoveryInput::input_schema()["properties"].take()
+            }
             Launch => json!({
                 "name": {"type": "string", "description": (match platform {
                     Linux => "App name or command to launch. Tried as a direct command first, then matched \

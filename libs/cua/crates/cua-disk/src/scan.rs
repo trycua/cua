@@ -276,6 +276,14 @@ struct QemuUse {
 }
 
 impl QemuUse {
+    /// Records that entry `name` uses the files of `chain`.
+    fn add(&mut self, chain: Vec<PathBuf>, name: &str) {
+        for f in chain {
+            let f = std::fs::canonicalize(&f).unwrap_or(f);
+            self.files.entry(f).or_default().push(name.to_string());
+        }
+    }
+
     /// The entries that use a file in `dir`.
     fn by(&self, dir: &Path) -> Vec<String> {
         let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -415,7 +423,7 @@ impl Scanner {
         }
         self.scan_layers(&used, &mut items, &mut notes);
         self.scan_images(&used, now, &mut items);
-        self.scan_builds(&mut items);
+        self.scan_builds(&used, &mut items);
         self.scan_installables(now, &mut items);
         self.scan_icons(&mut items);
         for (desktop, label) in [(false, "container engine"), (true, "Docker Desktop")] {
@@ -540,8 +548,13 @@ impl Scanner {
             }
             let file = dir.join("state.json");
             let st = match std::fs::read(&file) {
-                // A create that did not finish, or no entry (`_run`).
-                Err(e) if gone(&e) => continue,
+                // A create that did not finish, or no entry (`_run`). What
+                // the disk of one still at work sits on is in use already.
+                Err(e) if gone(&e) => {
+                    let chain = crate::qcow2::chain(&dir.join("disk.qcow2"), &root);
+                    used.add(chain.unwrap_or_default(), &name);
+                    continue;
+                }
                 Err(e) => Err(e.to_string()),
                 Ok(raw) => serde_json::from_slice::<QemuState>(&raw).map_err(|e| e.to_string()),
             };
@@ -553,12 +566,7 @@ impl Scanner {
                 }
             };
             match crate::qcow2::chain(&st.disk, &root) {
-                Ok(chain) => {
-                    for f in chain {
-                        let f = std::fs::canonicalize(&f).unwrap_or(f);
-                        used.files.entry(f).or_default().push(st.name.clone());
-                    }
-                }
+                Ok(chain) => used.add(chain, &st.name),
                 Err(e) => used.unread.push(format!("the disk of {}: {e}", st.name)),
             }
             let running = st.process(&root).running();
@@ -733,7 +741,9 @@ impl Scanner {
         }
     }
 
-    fn scan_builds(&self, items: &mut Vec<Item>) {
+    /// What builds left under `build/`. A VM made from a built disk is backed
+    /// by it where it is.
+    fn scan_builds(&self, used: &QemuUse, items: &mut Vec<Item>) {
         let Ok(rd) = std::fs::read_dir(self.layout.build()) else {
             return;
         };
@@ -751,7 +761,8 @@ impl Scanner {
                 location: p.display().to_string(),
                 bytes: disk::allocated_size(&p),
                 last_used: disk::last_used(&p).map(unix),
-                evictable: true,
+                referenced_by: used.by(&p),
+                evictable: used.unread.is_empty(),
                 in_progress: builds(&p),
                 target: Target::Path(p),
                 ..Default::default()

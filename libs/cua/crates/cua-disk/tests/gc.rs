@@ -438,6 +438,50 @@ async fn a_build_whose_vm_runs_stays() {
     assert!(!root.exists());
 }
 
+/// `cua image build` hands back a disk under `build/`, and a VM made from it
+/// is backed by it where it is: over budget, or with `--all`, that disk was
+/// deleted from under the VM.
+#[tokio::test]
+async fn a_build_output_a_vm_is_backed_by_stays() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let output = |name: &str| {
+        let dir = l.build().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        cua_disk::qcow2::write_header(&dir.join("disk-arm64.qcow2"), None).unwrap();
+        mark_used_at(&dir, days_ago(30));
+        dir
+    };
+    let (used, unused) = (output("out-1"), output("out-2"));
+    qemu_sandbox(&l, "dev", &used.join("disk-arm64.qcow2"));
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+
+    // What the VM uses cannot be told: every output stays.
+    let state = l.qemu().join("dev/state.json");
+    let whole = std::fs::read(&state).unwrap();
+    std::fs::write(&state, b"{").unwrap();
+    for all in [false, true] {
+        let g = collect(&s, opts(Some(Budget::Bytes(0)), all, false)).await;
+        assert!(g.removed.is_empty(), "{:?}", g.removed);
+    }
+    std::fs::write(&state, whole).unwrap();
+
+    let r = s.scan_at(now()).await;
+    let item = r.items.iter().find(|i| i.name == "out-1").unwrap();
+    assert_eq!(item.referenced_by, ["dev"]);
+    for all in [false, true] {
+        let g = collect(&s, opts(Some(Budget::Bytes(0)), all, false)).await;
+        assert!(used.join("disk-arm64.qcow2").exists(), "{:?}", g.removed);
+        assert_eq!(g.kept_referenced, 1);
+    }
+    assert!(!unused.exists());
+
+    // The VM is gone: an output like any other.
+    std::fs::remove_dir_all(l.qemu().join("dev")).unwrap();
+    collect(&s, opts(Some(Budget::Bytes(0)), false, false)).await;
+    assert!(!used.exists());
+}
+
 /// A checkpoint, freeze or fork (here: in another process) holds the lock
 /// from before its layer exists until a state names it.
 #[tokio::test]

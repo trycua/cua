@@ -17,6 +17,7 @@ must not turn an error into a value that would be graded.
 """
 
 import base64
+import re
 from typing import Any, Dict, Optional
 
 
@@ -41,7 +42,8 @@ def parse_bool(result: Dict[str, Any]) -> bool:
 
 def ps_quote(text: str) -> str:
     """``text`` as a PowerShell string literal."""
-    return "'" + text.replace("'", "''") + "'"
+    # PowerShell takes the typographic single quotes for the plain one.
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text) + "'"
 
 
 async def run_powershell(session, script: str) -> Dict[str, Any]:

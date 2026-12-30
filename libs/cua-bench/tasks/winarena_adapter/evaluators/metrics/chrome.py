@@ -184,12 +184,13 @@ def compare_pdfs(pdf1_path: Union[str, List[str]], pdf2_path: Union[str, List[st
 
     score = 0.0
     for path1, path2 in zip(pdf1_path, pdf2_path):
+        text2 = extract_text_from_pdf(path2)  # a broken reference is not a wrong answer
         try:
             text1 = extract_text_from_pdf(path1)
-            text2 = extract_text_from_pdf(path2)
-            score += fuzz.ratio(text1, text2) / 100
         except Exception as e:
-            logger.info(f"[ERROR]: unexpected error occurred when comparing PDF files: {e}")
+            logger.info(f"[ERROR]: the PDF file cannot be read: {e}")
+            continue
+        score += fuzz.ratio(text1, text2) / 100
     return score / len(pdf2_path)
 
 
@@ -348,11 +349,11 @@ def is_cookie_deleted(cookie_data, rule):
     """
 
     if rule["type"] == "domains":
-        cookies_domains = [cookie[1] for cookie in cookie_data]
+        # A site also sets cookies for its subdomains, such as www.amazon.com.
+        hosts = ["." + cookie[1].lower().lstrip(".") for cookie in cookie_data]
         for domain in rule["domains"]:
-            for cookies_domain in cookies_domains:
-                if compare_urls(domain, cookies_domain):
-                    return 0.0
+            if any(host.endswith("." + domain.lower().lstrip(".")) for host in hosts):
+                return 0.0
         return 1.0
     else:
         raise TypeError(f"{rule['type']} not support yet!")

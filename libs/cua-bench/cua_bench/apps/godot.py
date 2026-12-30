@@ -56,7 +56,8 @@ class Godot(App):
 
     Install options:
         - version: Godot version (default "4.2.1")
-        - with_shortcut: Create desktop shortcut (default True)
+        - with_shortcut: Create a desktop alias on macOS (default True). Linux and
+          Windows always get the name "Godot" on the desktop: launch starts that
         - mono: Install Mono/.NET version (default False)
         - sha256: SHA-256 of the release zip; required for a version that is
           not pinned here
@@ -97,17 +98,11 @@ class Godot(App):
                 digest,
                 'mkdir -p "$HOME/Desktop"\n'
                 'unzip -oq "$file" -d "$HOME/Desktop"\n'
-                f'chmod +x "$HOME/Desktop/{filename}"',
+                f'chmod +x "$HOME/Desktop/{filename}"\n'
+                f'ln -sf "$HOME/Desktop/{filename}" "$HOME/Desktop/Godot"',
             ),
             "Godot",
         )
-
-        if with_shortcut:
-            # Create a simpler symlink name
-            await self.session.run_command(
-                f"ln -sf ~/Desktop/{filename} ~/Desktop/Godot",
-                check=False,
-            )
 
     @launch("linux")
     async def launch_linux(
@@ -157,30 +152,31 @@ class Godot(App):
         """Install Godot on Windows."""
         variant = "mono_win64" if mono else "win64.exe"
         url, digest = _release(version, variant, sha256)
+        name = f"Godot_v{version}-stable_{variant}"
+        # The mono program stays in its directory, next to the GodotSharp it needs.
+        rename = (
+            f"  Rename-Item \"$desktop\\{name}\\{name}.exe\" 'Godot.exe'\n"
+            f"  Rename-Item \"$desktop\\{name}\" 'Godot'"
+            if mono
+            else f"  Rename-Item \"$desktop\\{name}\" 'Godot.exe'"
+        )
         await run_install(
             self.session,
             windows_install(
                 url,
                 digest,
                 "  $desktop = Join-Path $env:USERPROFILE 'Desktop'\n"
-                "  Expand-Archive -LiteralPath $file -DestinationPath $desktop -Force",
+                "  Expand-Archive -LiteralPath $file -DestinationPath $desktop -Force\n"
+                # An earlier install has the names that launch looks for.
+                '  if (Test-Path "$desktop\\Godot\\Godot.exe") {\n'
+                '    Remove-Item "$desktop\\Godot" -Recurse -Force\n'
+                "  }\n"
+                '  if (Test-Path "$desktop\\Godot.exe") {\n'
+                '    Remove-Item "$desktop\\Godot.exe" -Force\n'
+                "  }\n" + rename,
             ),
             "Godot",
         )
-
-        if with_shortcut:
-            # Rename to simpler names. The mono program stays in its directory,
-            # next to the GodotSharp it needs.
-            name = f"Godot_v{version}-stable_mono_win64"
-            await self.session.run_command(
-                (
-                    f'ren "%USERPROFILE%\\Desktop\\{name}\\{name}.exe" "Godot.exe" && '
-                    f'ren "%USERPROFILE%\\Desktop\\{name}" "Godot"'
-                    if mono
-                    else f'ren "%USERPROFILE%\\Desktop\\Godot_v{version}-stable_win64.exe" "Godot.exe"'
-                ),
-                check=False,
-            )
 
     @launch("windows")
     async def launch_windows(
@@ -254,7 +250,7 @@ class Godot(App):
         if with_shortcut:
             # Create alias
             await self.session.run_command(
-                "ln -sf ~/Desktop/Godot.app ~/Desktop/Godot",
+                "ln -sfn ~/Desktop/Godot.app ~/Desktop/Godot",
                 check=False,
             )
 

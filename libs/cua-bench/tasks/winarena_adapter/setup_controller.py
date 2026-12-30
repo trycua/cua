@@ -71,6 +71,17 @@ if ([Windows]::GetForegroundWindow() -ne $window) {
 }
 """
 
+_SET_WALLPAPER = """\
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class Wallpaper {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int SystemParametersInfo(int action, int size, string path, int flags);
+}
+'@
+if (-not [Wallpaper]::SystemParametersInfo(20, 0, __PATH__, 3)) { throw 'no such wallpaper' }
+"""
+
 
 class WAASetupController:
     """Execute WAA config[] setup operations via cua-bench session."""
@@ -115,6 +126,12 @@ class WAASetupController:
             "error": getattr(result, "stderr", ""),
             "returncode": getattr(result, "exit_code", 0),
         }
+
+    async def _powershell(self, script: str) -> None:
+        """Run a PowerShell script on the VM; raises if it fails."""
+        result = await run_powershell(self.session, "$ErrorActionPreference = 'Stop'\n" + script)
+        if result["exit_code"] != 0:
+            raise RuntimeError(f"the setup script failed: {result['stderr'].strip()[-500:]}")
 
     # --- File Operations ---
 
@@ -284,9 +301,20 @@ class WAASetupController:
         if not window_name:
             raise Exception(f"Invalid window name: {window_name}")
 
-        # Use PowerShell to close window by title
-        cmd = f"powershell -Command \"Get-Process | Where-Object {{$_.MainWindowTitle -like '*{window_name}*'}} | Stop-Process -Force\""
-        await self._run(cmd)
+        if by_class:
+            raise NotImplementedError("close_window by class is not supported on Windows")
+
+        name = ps_quote(window_name)
+        matches = (
+            f"$_.MainWindowTitle -ceq {name}"
+            if strict
+            else f"$_.MainWindowTitle.IndexOf({name}, [StringComparison]::OrdinalIgnoreCase) -ge 0"
+        )
+        # A process that ends by itself in the meantime is closed too.
+        await self._powershell(
+            f"Get-Process | Where-Object {{ {matches} }} | "
+            "Stop-Process -Force -ErrorAction SilentlyContinue"
+        )
         logger.info("Closed window: %s", window_name)
 
     async def _close_all_setup(self):
@@ -318,8 +346,11 @@ class WAASetupController:
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        cmd = f"powershell -Command \"$shell = New-Object -ComObject Shell.Application; $folder = $shell.NameSpace(0); $item = $folder.ParseName('{path}'); if ($item) {{ $item.InvokeVerb('delete') }}\""
-        await self._run(cmd)
+        await self._powershell(
+            "$folder = (New-Object -ComObject Shell.Application).NameSpace(0)\n"
+            f"$item = $folder.ParseName({ps_quote(path)})\n"
+            "if ($item) { $item.InvokeVerb('delete') }"
+        )
         logger.info("Recycled file: %s", path)
 
     async def _change_wallpaper_setup(self, path: str):
@@ -327,15 +358,7 @@ class WAASetupController:
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        # Use PowerShell to set wallpaper
-        cmd = f'''powershell -Command "Add-Type @\\"
-using System.Runtime.InteropServices;
-public class Wallpaper {{
-    [DllImport(\\"user32.dll\\", CharSet = CharSet.Auto)]
-    public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
-}}
-\\"@; [Wallpaper]::SystemParametersInfo(0x0014, 0, '{path}', 0x0001)"'''
-        await self._run(cmd)
+        await self._powershell(_SET_WALLPAPER.replace("__PATH__", ps_quote(path)))
         logger.info("Changed wallpaper to: %s", path)
 
     # --- Browser Operations ---

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional
 
-from ._shell import posix_path, windows_arg
+from ._download import run_install
+from ._shell import posix_path, windows_start_newest
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
@@ -42,7 +44,8 @@ def _stdout(result) -> str:
 def _parse_spice_components(netlist: str) -> List[dict]:
     """Parse SPICE netlist text into a list of component dicts."""
     components = []
-    for line in netlist.splitlines():
+    # A line that starts with "+" continues the one before it.
+    for line in re.sub(r"\r?\n[ \t]*\+", " ", netlist).splitlines():
         line = line.strip()
         if not line or line.startswith(("*", ".", "#")):
             continue
@@ -129,13 +132,13 @@ class KiCad(App):
         project_path: Optional[str] = None,
     ) -> None:
         """Launch KiCad on Linux."""
-        kicad_args = ["/usr/bin/kicad"]
+        kicad_args = "'/usr/bin/kicad'"
         if project_path:
-            kicad_args.append(project_path)
-        kicad_args_repr = repr(kicad_args)
+            # No shell sees this argument, so "~" is expanded here.
+            kicad_args += f", os.path.expanduser({project_path!r})"
         launch_script = (
             "import subprocess, os; "
-            f"subprocess.Popen({kicad_args_repr}, "
+            f"subprocess.Popen([{kicad_args}], "
             "env={**os.environ, 'DISPLAY': ':1'}, "
             "close_fds=True, start_new_session=True, "
             "stdin=open('/dev/null'), "
@@ -166,9 +169,12 @@ class KiCad(App):
         with_shortcut: bool = True,
     ) -> None:
         """Install KiCad on Windows via winget."""
-        await self.session.run_command(
-            "winget install -e --id KiCad.KiCad --accept-package-agreements --accept-source-agreements",
-            check=False,
+        # winget also fails when there is nothing to upgrade; `list` then finds it.
+        await run_install(
+            self.session,
+            "winget install -e --id KiCad.KiCad --accept-package-agreements "
+            "--accept-source-agreements || winget list -e --id KiCad.KiCad",
+            "KiCad",
         )
         await asyncio.sleep(30)  # Installer may take a while
 
@@ -179,18 +185,11 @@ class KiCad(App):
         project_path: Optional[str] = None,
     ) -> None:
         """Launch KiCad on Windows."""
-        if project_path:
-            # Launch KiCad with project path (opens project)
-            await self.session.run_command(
-                'start "" "C:\\Program Files\\KiCad\\8.0\\bin\\kicad.exe" '
-                f"{windows_arg(project_path)}",
-                check=False,
-            )
-        else:
-            await self.session.run_command(
-                'start "" "C:\\Program Files\\KiCad\\8.0\\bin\\kicad.exe"',
-                check=False,
-            )
+        # The directory is named after the version, and winget installs the latest.
+        await self.session.run_command(
+            windows_start_newest("KiCad\\*\\bin\\kicad.exe", project_path or None),
+            check=False,
+        )
         await asyncio.sleep(5)
 
     @uninstall("windows")
@@ -212,10 +211,7 @@ class KiCad(App):
         with_shortcut: bool = True,
     ) -> None:
         """Install KiCad on macOS via Homebrew."""
-        await self.session.run_command(
-            "brew install --cask kicad",
-            check=False,
-        )
+        await run_install(self.session, "brew install --cask kicad", "KiCad")
 
     @launch("macos")
     async def launch_macos(
@@ -255,18 +251,17 @@ class KiCad(App):
             The output_path on success.
 
         Raises:
-            RuntimeError: If the output file was not created.
+            RuntimeError: If the export failed or wrote no file.
         """
+        output = posix_path(output_path)
+        # A file that was already there does not show that this export worked.
         result = await self.session.run_command(
-            f"kicad-cli sch export spice -o {posix_path(output_path)} {posix_path(schematic_path)}",
+            f"kicad-cli sch export netlist --format spice -o {output} "
+            f"{posix_path(schematic_path)} && test -f {output} && echo EXPORTED",
             check=False,
         )
-        verify = await self.session.run_command(
-            f"test -f {posix_path(output_path)} && echo FOUND || echo NOT_FOUND",
-            check=False,
-        )
-        if _stdout(verify) != "FOUND":
-            raise RuntimeError(f"Netlist export failed: {_stdout(result)}")
+        if not _stdout(result).endswith("EXPORTED"):
+            raise RuntimeError(f"Netlist export failed: {_output_tail(result)}")
         return output_path
 
     async def read_netlist(self: "BoundApp", *, netlist_path: str) -> str:

@@ -216,9 +216,10 @@ async function runGenerator(
 
   // Check if generator script exists
   if (!fs.existsSync(generatorPath)) {
-    console.log(`⚠️  Generator script not found: ${generator.generatorScript}`);
-    console.log(`   Create this file to enable documentation generation.`);
-    return true; // Not an error, just not implemented
+    // Only enabled generators run, so nothing was generated or checked.
+    console.error(`❌ Generator script not found: ${generator.generatorScript}`);
+    console.error(`   Fix generatorScript in config.json, or set "enabled": false.`);
+    return false;
   }
 
   try {

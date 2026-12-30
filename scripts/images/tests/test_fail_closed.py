@@ -77,7 +77,7 @@ class StaleReports(Case):
         got = self.run_script("image-parity-lane.sh", "--rootfs", "r", "--disk", self.root / "disk.img", "--cua", cua, "--out", self.out)
         self.assertNotEqual(got.returncode, 0, got.stdout)
 
-    def test_windows_lane_ignores_the_report_of_an_earlier_run(self) -> None:
+    def windows_lane(self, guest_exec: str, qemu: str) -> subprocess.CompletedProcess:
         self.copy("image-doctor-windows.sh")
         # The two host paths the lane needs, moved into the scratch tree.
         lane = self.scripts / "image-doctor-windows.sh"
@@ -87,19 +87,29 @@ class StaleReports(Case):
         for name in ("OVMF_CODE.fd", "OVMF_VARS.fd"):
             (self.root / "ovmf" / name).write_text("")
         self.tool("qemu-img", 'if [ "$1" = info ]; then echo \'{"format": "raw"}\'; fi\n')
-        self.tool("qemu-system-x86_64", "exec sleep 30\n")
+        self.tool("qemu-system-x86_64", qemu)
         self.tool("grpcurl", "case \"$*\" in *'\"token\":\"x\"'*) exit 1 ;; esac; echo '{}'\n")
         guest = self.root / "libs/images/windows-2022"
         guest.mkdir(parents=True)
-        (guest / "guest-exec.py").write_text("")  # the guest answers, but writes no report
+        (guest / "guest-exec.py").write_text(guest_exec)
         (guest / "run-doctor.ps1").write_text("")
         (self.root / "disk.img").write_text("disk")
+        (self.root / "tmp").mkdir()
+        return self.run_script("image-doctor-windows.sh", "--disk", self.root / "disk.img", "--out", self.out,
+                               RUNNER_TEMP=str(self.root / "tmp"))
+
+    def test_windows_lane_ignores_the_report_of_an_earlier_run(self) -> None:
         (self.out / "report.json").write_text(json.dumps(PASSING))
-        got = self.run_script("image-doctor-windows.sh", "--disk", self.root / "disk.img", "--out", self.out)
+        got = self.windows_lane("", "exec sleep 30\n")  # the guest answers, but writes no report
         self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
         self.assertIn("the guest doctor wrote no report", got.stderr)
         self.assertFalse((self.out / "report.json").exists())
 
+    def test_windows_lane_cleans_up_after_a_qemu_that_died(self) -> None:
+        got = self.windows_lane("import sys, time\ntime.sleep(1)\nsys.exit(1)\n", "echo 'no such cpu' >&2; exit 1\n")
+        self.assertEqual(got.returncode, 2, got.stdout + got.stderr)
+        self.assertIn("no such cpu", got.stdout)
+        self.assertEqual(list((self.root / "tmp").iterdir()), [])  # the extracted disk is gone
 
     def test_lume_lane_drops_the_report_of_an_earlier_run(self) -> None:
         self.copy("image-doctor-lume.sh")

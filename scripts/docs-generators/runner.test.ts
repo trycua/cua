@@ -51,7 +51,8 @@ function runnerFixture(t: TestContext) {
       },
     })
   );
-  return (args: string[]) => {
+  return (args: string[], { generator = true } = {}) => {
+    if (!generator) rmSync(join(directory, 'fixture.mjs'));
     const result = spawnSync(
       process.execPath,
       [...process.execArgv, join(source, 'runner.ts'), ...args],
@@ -110,6 +111,13 @@ test('both check spellings still reach the selected generator', (t) => {
     assert.equal(checked.status, 0, checked.stdout + checked.stderr);
     assert.match(checked.stdout, /FIXTURE_GENERATOR_RAN \["--check"\]/);
   }
+});
+
+test('an enabled generator whose script is missing fails the check', (t) => {
+  const missing = runnerFixture(t)(['--check'], { generator: false });
+  assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+  assert.match(missing.stderr, /Generator script not found: fixture\.mjs/);
+  assert.doesNotMatch(missing.stdout, /up to date/);
 });
 
 test('list and changed-file selection report without running generators', (t) => {

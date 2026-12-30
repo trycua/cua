@@ -76,6 +76,22 @@ def test_page_readiness_rejects_missing_or_failed_response(load_docs_page, statu
     page.content.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("tag", "description"),
+    [
+        ('<meta name="description" content="Cua\'s docs">', "Cua's docs"),
+        ("<meta name='description' content='Say \"hi\"'>", 'Say "hi"'),
+        ('<meta content="Order" name="description">', "Order"),
+        ('<meta name="description" content="A &amp; B &lt;c&gt;"/>', "A & B <c>"),
+        ('<meta property="og:description" content="Social">', ""),
+        ("", ""),
+    ],
+)
+def test_description_is_read_whole(crawl_docs, tag, description):
+    page = f"<html><head><title>T</title>{tag}</head><body><main>x</main></body></html>"
+    assert crawl_docs.extract_metadata(page, "T") == {"title": "T", "description": description}
+
+
 def test_page_readiness_rejects_missing_docs_body(load_docs_page):
     page = docs_page(SimpleNamespace(ok=True, status=200))
     page.wait_for_selector.side_effect = TimeoutError("Docs body never attached")
@@ -410,6 +426,44 @@ def test_failed_component_build_keeps_its_last_good_databases(modal_app, monkeyp
         modal_app.index_component("agent", ["agent-v2.0.0"], "unused")
     with sqlite3.connect(root / "code_index_agent.sqlite") as conn:
         assert conn.execute("SELECT version FROM code_files").fetchall() == [("1.0.0",)]
+
+
+def fake_git(monkeypatch, *, fail):
+    """git over one agent tag holding first.py and second.py, which may fail to read."""
+
+    def run(command, **_):
+        if command[1] == "tag":
+            return SimpleNamespace(stdout="agent-v2.0.0\n")
+        if command[1] == "ls-tree":
+            return SimpleNamespace(stdout="first.py\nsecond.py\n")
+        if fail and command[2].endswith("second.py"):
+            raise OSError("Synthetic failure")
+        return SimpleNamespace(stdout=b"print('new')")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def test_failed_sequential_build_keeps_the_last_good_index(modal_app, monkeypatch):
+    root = Path(modal_app.CODE_DB_PATH)
+    root.mkdir(parents=True)
+    (root / "code_index.sqlite").write_bytes(b"last good")
+    modal_app.sync_repo = lambda _: None
+    fake_git(monkeypatch, fail=True)
+    with pytest.raises(OSError, match="Synthetic failure"):
+        asyncio.run(modal_app.generate_code_index())
+    assert (root / "code_index.sqlite").read_bytes() == b"last good"
+
+
+def test_sequential_build_publishes_both_databases(modal_app, monkeypatch):
+    root = Path(modal_app.CODE_DB_PATH)
+    modal_app.sync_repo = lambda _: None
+    modal_app.MAX_FILE_SIZE_EMBEDDINGS = -1  # the fake model embeds nothing
+    fake_git(monkeypatch, fail=False)
+    assert asyncio.run(modal_app.generate_code_index())["files"] == 2
+    with sqlite3.connect(root / "code_index.sqlite") as conn:
+        rows = conn.execute("SELECT file_path FROM code_files ORDER BY file_path").fetchall()
+    assert rows == [("first.py",), ("second.py",)]
+    assert lancedb.connect(root / "code_index.lancedb").open_table("code").count_rows() == 0
 
 
 def test_aggregation_merges_every_component(modal_app):

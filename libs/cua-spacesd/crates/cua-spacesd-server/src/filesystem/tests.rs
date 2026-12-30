@@ -392,3 +392,15 @@ async fn arming_a_watch_on_a_large_tree_holds_up_nobody() {
     other.abort();
     assert!(ran >= 5, "{ran} turns in {:?}", started.elapsed());
 }
+
+#[tokio::test]
+async fn a_file_with_the_longest_name_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("n".repeat(255));
+    let target = write::WriteTarget::new(dest.clone(), WriteMode::Overwrite, 0, false);
+    let mut writer = write::AtomicWriter::create(target).await.unwrap();
+    writer.write(b"content").await.unwrap();
+    writer.finish(0, "").await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"content");
+    assert_eq!(parts(dir.path()), 0);
+}

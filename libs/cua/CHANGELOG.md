@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.19](https://github.com/trycua/cua/compare/cua-sdk-v0.36.18...cua-sdk-v0.36.19) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua:** close gaps in the bindings, network gateway, vz helper and release scripts ([#11320](https://github.com/trycua/cua/issues/11320)) ([18bf67f](https://github.com/trycua/cua/commit/18bf67fc26bc7773b507ea2b5a7d16b87e8bd75b))
+* **spaces-swift:** keep replaced tokens, run metadata and printed secrets safe in the Swift packages ([#11318](https://github.com/trycua/cua/issues/11318)) ([48eebb9](https://github.com/trycua/cua/commit/48eebb9771ce7eb0fd4888e5e61f0f99443ecb8e))
+
 ## [0.36.18](https://github.com/trycua/cua/compare/cua-sdk-v0.36.17...cua-sdk-v0.36.18) (2026-12-29)
 
 

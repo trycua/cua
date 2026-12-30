@@ -292,7 +292,7 @@ fn write_autostart(on: bool) {
     } else {
         command.arg("--delete");
     }
-    let _ = super::silent(&mut command).status();
+    let _ = crate::child_stdio::silent(&mut command).status();
 }
 
 /// Whether `kwinrc` tells KWin to load the helper when it starts.

@@ -4,6 +4,7 @@
 //! Find an installed `.app` bundle by any name it ships.
 
 use super::{plist_string, read_bundle_plist};
+use crate::ax::bindings::lossy_string;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     base::{CFType, TCFType},
@@ -156,7 +157,7 @@ fn localized_names(resources: &Path) -> Vec<AppName> {
             else {
                 continue;
             };
-            names.extend(named(&strings, &language_code(&language.to_string())));
+            names.extend(named(&strings, &language_code(&lossy_string(&language))));
         }
     }
     for folder in sorted_dirs(resources) {
@@ -295,6 +296,44 @@ mod tests {
         );
         assert_eq!(find("Échecs", &roots, &langs(&["fr-FR"])), Ok(chess));
         assert_eq!(find("post", &roots, &langs(&["de-DE"])), Ok(mail));
+    }
+
+    /// A binary plist holding one pair of UTF-16 strings, which unlike XML can
+    /// carry half of a surrogate pair.
+    fn utf16_plist(key: &[u16], value: &[u16]) -> Vec<u8> {
+        let mut plist = b"bplist00".to_vec();
+        let mut offsets = vec![plist.len() as u8];
+        plist.extend([0xD1, 1, 2]);
+        for text in [key, value] {
+            offsets.push(plist.len() as u8);
+            plist.extend([0x6F, 0x10, text.len() as u8]);
+            plist.extend(text.iter().flat_map(|unit| unit.to_be_bytes()));
+        }
+        let table = plist.len() as u64;
+        plist.extend(&offsets);
+        plist.extend([0, 0, 0, 0, 0, 0, 1, 1]);
+        for number in [offsets.len() as u64, 0, table] {
+            plist.extend(number.to_be_bytes());
+        }
+        plist
+    }
+
+    #[test]
+    fn a_bundle_with_malformed_text_does_not_stop_the_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let mut half = utf16("Broken ");
+        half.push(0xD83D);
+        let broken = bundle(&root.path().join("Broken.app"), "com.example.broken", "");
+        std::fs::write(
+            broken.join("Contents/Info.plist"),
+            utf16_plist(&utf16("CFBundleDisplayName"), &half),
+        )
+        .unwrap();
+        let notes = bundle(&root.path().join("Notes.app"), "com.example.notes", "");
+        let roots = [root.path().to_path_buf()];
+        assert_eq!(find("notes", &roots, &[]), Ok(notes));
+        assert_eq!(find("Broken \u{FFFD}", &roots, &[]), Ok(broken));
     }
 
     #[test]

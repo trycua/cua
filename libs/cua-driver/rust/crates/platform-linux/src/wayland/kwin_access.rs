@@ -498,7 +498,7 @@ pub(crate) fn desktop_entry(exe: &Path) -> anyhow::Result<String> {
 /// KWin reads desktop entries through KSycoca; rebuild it so a change applies now.
 fn refresh_service_cache() {
     let mut command = std::process::Command::new("kbuildsycoca6");
-    let Ok(mut child) = super::silent(&mut command).spawn() else {
+    let Ok(mut child) = crate::child_stdio::silent(&mut command).spawn() else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(30);

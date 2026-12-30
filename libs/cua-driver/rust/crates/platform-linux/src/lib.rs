@@ -19,6 +19,9 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use cua_driver_core::wire::Wire;
 
+// Un-gated so its unit tests run on every host.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod child_stdio;
 pub mod health_report;
 pub mod overlay;
 pub mod overlay_capture;

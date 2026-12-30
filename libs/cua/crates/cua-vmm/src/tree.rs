@@ -408,6 +408,53 @@ pub fn join(key: &str, tree: Option<&str>, dir: &Path, ingress: bool) -> Result<
     })
 }
 
+/// Renames VM `from` to `to` in the book, with `move_dir`, which moves its
+/// directory to `dir`: a running VM keeps its address, its ingress socket and
+/// its tree. Both happen under the book's lock, since a member whose directory
+/// is gone loses its address to the next VM. A VM at the top of its tree stays
+/// there: its tree is named after it ([`own_tree`]).
+#[cfg(any(feature = "lume", feature = "microvm", feature = "qemu"))]
+pub(crate) fn rename(
+    from: &str,
+    to: &str,
+    dir: &Path,
+    move_dir: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !enabled() {
+        return move_dir();
+    }
+    let mut moved = false;
+    let kept = with_book(|b| {
+        move_dir()?;
+        moved = true;
+        rename_in(b, from, to, dir)
+    });
+    match kept {
+        // It has its new name by now, whatever the book says.
+        Err(e) if moved => {
+            tracing::warn!(vm = to, error = %e, "could not rename a VM in the tree address book");
+            Ok(())
+        }
+        done => done,
+    }
+}
+
+#[cfg(any(feature = "lume", feature = "microvm", feature = "qemu"))]
+fn rename_in(b: &mut Book, from: &str, to: &str, dir: &Path) -> Result<()> {
+    let Some(mut e) = b.entries.remove(from) else {
+        return Ok(());
+    };
+    if e.dir.is_some() {
+        e.dir = Some(dir.to_path_buf());
+    }
+    if e.tree == own_tree(from) || e.tree == from {
+        e.tree = own_tree(to);
+    }
+    let tree = e.tree.clone();
+    b.entries.insert(to.to_string(), e);
+    write_tree(b, &tree)
+}
+
 /// Records a member that isn't a VM (a container, reached through the
 /// Cua daemon's tree hub on its ingress socket) running in `tree`, so the
 /// tree's VMs reach it at its tree address and by name. It has no peers

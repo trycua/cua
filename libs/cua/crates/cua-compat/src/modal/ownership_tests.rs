@@ -701,6 +701,78 @@ async fn a_volume_is_not_renamed_to_what_is_no_name() {
     }
 }
 
+/// The last push is tried again when the host is busy: the guest and its files
+/// are gone after it.
+#[tokio::test]
+async fn the_final_push_outlasts_a_busy_host() {
+    let x = fixture();
+    let s = synced(&x, Default::default()).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    state.put_file("/vol/result", b"42".to_vec());
+    x.mock.volume_write_failures.store(1, Ordering::SeqCst);
+    s.stop().await;
+    let vol = x.mock.volume.lock().await;
+    let saved = vol.get("modal-volumes/v/result").map(Vec::as_slice);
+    assert_eq!(saved, Some(&b"42"[..]));
+}
+
+/// A file no volume takes is not read into the gateway again and again, and
+/// does not keep the others from being saved.
+#[tokio::test]
+async fn a_file_too_large_for_the_volume_is_left_alone() {
+    let x = fixture();
+    let s = synced(&x, Default::default()).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    state.put_file("/vol/huge", vec![0; (8 << 20) + 1]);
+    state.put_file("/vol/most", vec![1; 8 << 20]);
+    assert_eq!(s.push().await, 0, "nothing another try would save");
+    let vol = x.mock.volume.lock().await;
+    assert!(!vol.contains_key("modal-volumes/v/huge"));
+    assert_eq!(vol["modal-volumes/v/most"].len(), 8 << 20);
+}
+
+/// The archive a mount is filled from, sent a file at a time, is a whole one.
+#[tokio::test]
+async fn a_mount_is_filled_with_every_file_of_the_volume() {
+    let x = fixture();
+    let c = caller("modal_test");
+    x.sandbox(&c, "sb-1", SbState::Running, 60).await;
+    let state = x.mock.state("modal-sb-1").await.unwrap();
+    let archive = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = archive.clone();
+    *state.script_handler.lock().unwrap() = Some(Arc::new(move |s, _| {
+        let start = s.started_processes().pop()?.config?;
+        if start.args.join(" ").contains("tar -xf") {
+            let is_tar = |(p, _): &(String, Vec<u8>)| start.args.contains(p);
+            *seen.lock().unwrap() = s.files().into_iter().find(is_tar)?.1;
+        }
+        Some((0, vec![], vec![]))
+    }));
+    let who = Identity::default();
+    let files = [
+        ("a".to_string(), vec![7; 3 << 20]),
+        ("empty".to_string(), vec![]),
+        (format!("{}/b", "long".repeat(40)), b"b".to_vec()),
+    ];
+    for (p, d) in &files {
+        let key = format!("modal-volumes/v/{p}");
+        x.mock.volume_write(&who, &key, d.clone()).await.unwrap();
+    }
+    let client = x.mock.spacesd(&who, "modal-sb-1").await.unwrap();
+    let s = VolSync::new(who, x.mock.clone(), client, "root".into());
+    s.add("/vol", "modal-volumes/v", false).await.unwrap();
+    let archive = archive.lock().unwrap().clone();
+    let mut got = std::collections::BTreeMap::new();
+    for e in tar::Archive::new(archive.as_slice()).entries().unwrap() {
+        let mut e = e.unwrap();
+        let path = e.path().unwrap().to_str().unwrap().to_string();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut e, &mut data).unwrap();
+        got.insert(path, data);
+    }
+    assert_eq!(got, files.into());
+}
+
 /// A change the guest makes during `reload` is still committed.
 #[tokio::test]
 async fn a_change_during_reload_is_not_lost() {

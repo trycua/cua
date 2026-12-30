@@ -303,6 +303,8 @@ pub struct Submitting<'a> {
     pub depth: u32,
     /// Its network settings.
     pub network: &'a cua_spaces::network::NetworkSettings,
+    /// What it may reach as an agent home (nothing to check for another Space).
+    pub scope: &'a super::home::HomeScope,
     /// [`Ledger::submitter`].
     pub submitter: &'a str,
 }
@@ -313,8 +315,9 @@ pub struct Submitting<'a> {
 /// none to escape, and with it a job that leaves its kind out (a dedicated
 /// host would run it natively); host services (`services`, they make Spaces on
 /// the host's own terms) and a cloud provider (the owner's money, outside the
-/// tree's budget), or an image that is not a published one
-/// ([`super::image`]). Set, over anything the request said (the Space's own
+/// tree's budget), a computer an agent home was not let use (as for a child it
+/// makes: naming none leaves the choice to the pool), or an image that is not
+/// a published one ([`super::image`]). Set, over anything the request said (the Space's own
 /// say-so is never believed): the run every job belongs to, and the parent,
 /// root, depth, network and submitter the job's Space is bound to
 /// ([`cua_cluster::model::ENV_PARENT_SPACE`]).
@@ -365,6 +368,16 @@ pub fn confine_submit(params: &mut Value, by: &Submitting<'_>) -> Result<(), Str
         if spends_on_cloud(&on) {
             return Err(format!(
                 "place a run on {on:?}: it spends the owner's cloud account outside the tree's budget"
+            ));
+        }
+        let machine = on.trim();
+        if by.scope.is_home
+            && !cua_cluster::model::normalize_auto(machine).is_empty()
+            && !by.scope.may_use_machine(machine)
+        {
+            return Err(format!(
+                "use the computer {machine:?} once the person lets this agent use it (ask them, \
+                 or have them @mention it); for now leave `on` out"
             ));
         }
         super::image::published(&word(v, "image")?)?;
@@ -570,6 +583,16 @@ mod tests {
         depth: u32,
         network: &cua_spaces::network::NetworkSettings,
     ) -> Result<(), String> {
+        confine_as(p, run, depth, network, &Default::default())
+    }
+
+    fn confine_as(
+        p: &mut Value,
+        run: &str,
+        depth: u32,
+        network: &cua_spaces::network::NetworkSettings,
+        scope: &super::super::home::HomeScope,
+    ) -> Result<(), String> {
         confine_submit(
             p,
             &Submitting {
@@ -578,9 +601,44 @@ mod tests {
                 root: "local:root",
                 depth,
                 network,
+                scope,
                 submitter: "issuer:local:root",
             },
         )
+    }
+
+    /// The approval a home needs to put a child on a computer holds for its
+    /// runs too, however the submit names the computer.
+    #[test]
+    fn a_home_pins_a_run_only_to_a_computer_it_was_let_use() {
+        use serde_json::json;
+        let open = cua_spaces::network::NetworkSettings::internet();
+        let home = super::super::home::HomeScope {
+            is_home: true,
+            machines: ["my-mac".to_owned()].into(),
+            mentions: ["spare".to_owned()].into(),
+            ..Default::default()
+        };
+        let named = |on: &str| {
+            [
+                json!({"kind": "container", "command": ["x"], "on": on}),
+                json!({"jobs": [{"spec": {"kind": "container", "argv": ["x"], "on": on}}]}),
+                json!({"on": on, "jobs": [{"spec": {"kind": "container", "argv": ["x"]}}]}),
+            ]
+        };
+        for on in ["studio", " studio ", "host:studio", "my"] {
+            for p in named(on) {
+                let e = confine_as(&mut p.clone(), "p-1", 0, &open, &home).unwrap_err();
+                assert!(e.contains("lets this agent use it"), "{on:?}: {e}");
+                // Any other Space places its runs as before.
+                confine(&mut p.clone(), "p-1", 0, &open).unwrap();
+            }
+        }
+        for on in ["", "auto", " AUTO ", "my-mac", "spare"] {
+            for mut p in named(on) {
+                confine_as(&mut p, "p-1", 0, &open, &home).unwrap();
+            }
+        }
     }
 
     fn net(preset: cua_spaces::network::NetworkPreset) -> cua_spaces::network::NetworkSettings {

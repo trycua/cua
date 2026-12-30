@@ -35,7 +35,7 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -159,9 +159,30 @@ pub fn spec_hash(spec: &Spec, parents: &[String], extra: &[String]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Most of one build's output that is kept, counting what each line costs
+/// however short it is. The commands of a build print what they like, and
+/// every sandbox shares this process.
+const MAX_LOG: usize = 16 << 20;
+
+/// The last lines of a build, which its error shows.
+const TAIL_LINES: usize = 12;
+
+/// The kept lines of a [`BuildLog`].
+#[derive(Default)]
+struct Lines {
+    /// From the start, up to [`MAX_LOG`]: a reader's index stays valid.
+    kept: Vec<String>,
+    /// What `kept` costs.
+    bytes: usize,
+    /// `kept` is full and says so.
+    full: bool,
+    /// The last [`TAIL_LINES`], kept or not.
+    tail: VecDeque<String>,
+}
+
 /// A layer's build log: lines, a change signal, and the outcome.
 pub struct BuildLog {
-    lines: Mutex<Vec<String>>,
+    lines: Mutex<Lines>,
     tx: watch::Sender<usize>,
     outcome: Mutex<Option<Result<(), String>>>,
 }
@@ -170,16 +191,33 @@ impl BuildLog {
     pub fn new() -> Arc<BuildLog> {
         let (tx, _) = watch::channel(0);
         Arc::new(BuildLog {
-            lines: Mutex::new(Vec::new()),
+            lines: Mutex::default(),
             tx,
             outcome: Mutex::new(None),
         })
     }
 
     pub fn push(&self, line: impl Into<String>) {
+        let line = line.into();
         let mut l = self.lines.lock().expect("log");
-        l.push(line.into());
-        let _ = self.tx.send(l.len());
+        if l.tail.len() == TAIL_LINES {
+            l.tail.pop_front();
+        }
+        l.tail.push_back(line.clone());
+        if l.full {
+            return;
+        }
+        l.bytes += line.len() + size_of::<String>();
+        if l.bytes > MAX_LOG {
+            l.full = true;
+            l.kept.push(format!(
+                "(the build printed more than {} MiB: the rest is not kept)",
+                MAX_LOG >> 20
+            ));
+        } else {
+            l.kept.push(line);
+        }
+        let _ = self.tx.send(l.kept.len());
     }
 
     pub fn finish(&self, r: Result<(), String>) {
@@ -193,11 +231,20 @@ impl BuildLog {
 
     pub fn lines_from(&self, from: usize) -> Vec<String> {
         let l = self.lines.lock().expect("log");
-        l.get(from..).map(<[String]>::to_vec).unwrap_or_default()
+        l.kept
+            .get(from..)
+            .map(<[String]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// The last lines, whatever came before them.
+    pub fn tail(&self) -> String {
+        let l = self.lines.lock().expect("log");
+        Vec::from_iter(l.tail.iter().map(String::as_str)).join("\n")
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.lock().expect("log").is_empty()
+        self.lines.lock().expect("log").kept.is_empty()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<usize> {
@@ -919,11 +966,10 @@ impl Modal {
                         sp.run(&argv, &env, &workdir, who, log)
                             .await
                             .map_err(|code| {
-                                let all = log.lines_from(0);
-                                let tail = all[all.len().saturating_sub(12)..].join("\n");
                                 format!(
-                                    "The command '{}' returned a non-zero code: {code}\n{tail}",
-                                    argv.join(" ")
+                                    "The command '{}' returned a non-zero code: {code}\n{}",
+                                    argv.join(" "),
+                                    log.tail()
                                 )
                             })?;
                     }
@@ -1477,6 +1523,30 @@ impl Modal {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A build that prints without end does not fill the gateway's memory,
+    /// also with empty lines, and its error still shows how it ended.
+    #[test]
+    fn a_build_log_is_bounded_and_keeps_its_end() {
+        for line in ["x".repeat(MAX_LINE), String::new()] {
+            let log = BuildLog::new();
+            let cost = line.len() + size_of::<String>();
+            let n = MAX_LOG / cost;
+            for _ in 0..2 * n {
+                log.push(line.clone());
+            }
+            log.push("Build failed: the end");
+            let kept = log.lines_from(0);
+            assert_eq!(kept.len(), n + 1);
+            assert!(kept[n].contains("not kept"), "{}", kept[n]);
+            // A reader goes on from where it was.
+            assert_eq!(log.lines_from(n), kept[n..]);
+            assert!(log.lines_from(n + 1).is_empty());
+            let tail = log.tail();
+            assert!(tail.ends_with("Build failed: the end"));
+            assert_eq!(tail.split('\n').count(), TAIL_LINES);
+        }
+    }
 
     #[test]
     fn tools_come_from_pinned_releases() {

@@ -19,6 +19,7 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use cua_spacesd_client::pb;
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use http::{HeaderMap, Response, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2327,44 +2328,118 @@ async fn search_files(
     }
 }
 
-/// A whole file: read directly, or as `user` when the driver may not.
-async fn read_as(
+/// The largest file `/files/replace` changes: it holds the whole text, and
+/// every sandbox shares this process.
+const MAX_REPLACE: usize = 64 << 20;
+
+fn too_large(path: &str) -> FsError {
+    FsError(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!("{path} is larger than {} MiB", MAX_REPLACE >> 20),
+    )
+}
+
+/// A whole file of at most [`MAX_REPLACE`] bytes.
+async fn read_small(
     c: &cua_spacesd_client::SpacesdClient,
     driver: &str,
     user: &str,
     path: &str,
 ) -> Result<Vec<u8>, FsError> {
-    match read_all(c, path).await {
-        Ok(b) => Ok(b),
-        Err(s) if s.code() == tonic::Code::PermissionDenied && switched(driver, user) => {
-            guest_bytes(c, driver, user, &["cat", "--", path])
-                .await
-                .map_err(|_| FsError(StatusCode::FORBIDDEN, format!("permission denied: {path}")))
-        }
-        Err(s) => Err(FsError::from(&s)),
-    }
-}
-
-async fn read_all(
-    c: &cua_spacesd_client::SpacesdClient,
-    path: &str,
-) -> Result<Vec<u8>, tonic::Status> {
-    use pb::read_file_response::Message as M;
-    let mut s = c
-        .filesystem()
-        .read_file(pb::ReadFileRequest {
-            path: path.to_string(),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
+    let mut body = open_file(c, driver, user, path).await?.body;
     let mut out = Vec::new();
-    while let Some(m) = s.next().await {
-        if let Some(M::Chunk(ch)) = m?.message {
-            out.extend_from_slice(&ch.data);
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| FsError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if out.len() + chunk.len() > MAX_REPLACE {
+            return Err(too_large(path));
         }
+        out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+/// A guest file being read, never held whole: the guest makes it as large as
+/// it likes.
+struct OpenFile {
+    /// What the guest says it holds (0: nothing, or it cannot say).
+    size: u64,
+    body: BoxStream<'static, std::io::Result<Bytes>>,
+}
+
+/// Opens a file: directly, or as `user` when the driver may not read it.
+async fn open_file(
+    c: &cua_spacesd_client::SpacesdClient,
+    driver: &str,
+    user: &str,
+    path: &str,
+) -> Result<OpenFile, FsError> {
+    use pb::read_file_response::Message as M;
+    let opened = async {
+        let mut s = c
+            .filesystem()
+            .read_file(pb::ReadFileRequest {
+                path: path.to_string(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        // The entry comes first; a file that cannot be read fails here.
+        let first = s.next().await.transpose()?;
+        Ok::<_, tonic::Status>((first, s))
+    };
+    let (first, rest) = match opened.await {
+        Ok(x) => x,
+        Err(s) if s.code() == tonic::Code::PermissionDenied && switched(driver, user) => {
+            let data = guest_bytes(c, driver, user, &["cat", "--", path])
+                .await
+                .map_err(|_| {
+                    FsError(StatusCode::FORBIDDEN, format!("permission denied: {path}"))
+                })?;
+            return Ok(OpenFile {
+                size: data.len() as u64,
+                body: futures_util::stream::iter([Ok(data.into())]).boxed(),
+            });
+        }
+        Err(s) => return Err(FsError::from(&s)),
+    };
+    let size = match first.as_ref().and_then(|m| m.message.as_ref()) {
+        Some(M::Entry(e)) => e.size,
+        _ => 0,
+    };
+    let body = futures_util::stream::iter(first.map(Ok))
+        .chain(rest)
+        .filter_map(|m| async move {
+            match m {
+                Ok(pb::ReadFileResponse {
+                    message: Some(M::Chunk(ch)),
+                }) => Some(Ok(ch.data.into())),
+                Ok(_) => None,
+                Err(e) => Some(Err(std::io::Error::other(e.message().to_string()))),
+            }
+        })
+        .boxed();
+    Ok(OpenFile { size, body })
+}
+
+/// The first `size` bytes of `body`, as announced to the client: a file that
+/// grows meanwhile is cut there, one that shrank ends the transfer.
+fn exactly(
+    body: BoxStream<'static, std::io::Result<Bytes>>,
+    size: u64,
+) -> BoxStream<'static, std::io::Result<Bytes>> {
+    futures_util::stream::try_unfold((body, size), |(mut body, left)| async move {
+        if left == 0 {
+            return Ok(None);
+        }
+        let Some(chunk) = body.next().await else {
+            return Err(std::io::Error::other("the file shrank while it was read"));
+        };
+        let mut chunk = chunk?;
+        chunk.truncate(usize::try_from(left).unwrap_or(usize::MAX));
+        let left = left - chunk.len() as u64;
+        Ok(Some((chunk, (body, left))))
+    })
+    .boxed()
 }
 
 /// `POST /files/replace` `{files, pattern, newValue}`: literal replacement
@@ -2408,8 +2483,17 @@ async fn replace_in_files(
         let Some(f) = f.as_str() else { continue };
         let path = resolve_path(f, &home);
         let res = async {
-            let data = read_as(&c, &driver, &user, &path).await.map_err(|e| e.1)?;
+            let data = read_small(&c, &driver, &user, &path)
+                .await
+                .map_err(|e| e.1)?;
             let text = String::from_utf8(data).map_err(|_| "not a text file".to_string())?;
+            // Each match can become a much longer value.
+            let n = text.matches(&pattern).count();
+            let grown =
+                (text.len() - n * pattern.len()).saturating_add(n.saturating_mul(new.len()));
+            if grown > MAX_REPLACE {
+                return Err(too_large(&path).1);
+            }
             let replaced = text.replace(&pattern, &new);
             let mut w = Writer::begin(&c, &path, "root", &driver)
                 .await
@@ -2443,44 +2527,15 @@ async fn download(
         Ok(p) => p,
         Err(e) => return e,
     };
-    use pb::read_file_response::Message as M;
-    let s = match c
-        .filesystem()
-        .read_file(pb::ReadFileRequest {
-            path: path.clone(),
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(s) => s.into_inner(),
-        Err(s) if s.code() == tonic::Code::PermissionDenied => {
-            // A file the driver may not read: the sandbox user reads it.
-            let driver = d.drivers.of(&r.id, &c).await;
-            return match read_as(&c, &driver, &user, &path).await {
-                Ok(data) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/octet-stream")
-                    .body(Body::from(data))
-                    .expect("response"),
-                Err(FsError(status, message)) => error(status, message),
-            };
-        }
-        Err(s) => return status_err(s),
-    };
-    let body = s.filter_map(|m| async move {
-        match m {
-            Ok(pb::ReadFileResponse {
-                message: Some(M::Chunk(ch)),
-            }) => Some(Ok::<Bytes, std::io::Error>(ch.data.into())),
-            Ok(_) => None,
-            Err(e) => Some(Err(std::io::Error::other(e.message().to_string()))),
-        }
-    });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .body(Body::from_stream(body))
-        .expect("response")
+    let driver = d.drivers.of(&r.id, &c).await;
+    match open_file(&c, &driver, &user, &path).await {
+        Ok(f) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::from_stream(f.body))
+            .expect("response"),
+        Err(e) => fs_err(e),
+    }
 }
 
 /// A `Content-Disposition` for a bulk-download part: the requested path
@@ -2546,17 +2601,21 @@ async fn bulk_download(
         let (driver, user) = (driver.clone(), user.clone());
         async move {
             let disposition = |name: &str| content_disposition(name, &p);
-            let part = match read_as(&c, &driver, &user, &full).await {
-                Ok(data) => {
-                    let mut v = format!(
-                        "--{boundary}\r\nContent-Disposition: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            let part = match open_file(&c, &driver, &user, &full).await {
+                Ok(OpenFile { size, body }) => {
+                    let (length, body) = match size {
+                        0 => (String::new(), body),
+                        n => (format!("Content-Length: {n}\r\n"), exactly(body, n)),
+                    };
+                    let head = format!(
+                        "--{boundary}\r\nContent-Disposition: {}\r\nContent-Type: application/octet-stream\r\n{length}\r\n",
                         disposition("file"),
-                        data.len()
-                    )
-                    .into_bytes();
-                    v.extend_from_slice(&data);
-                    v.extend_from_slice(b"\r\n");
-                    v
+                    );
+                    let once = |b: Bytes| futures_util::stream::iter([Ok(b)]);
+                    return once(head.into())
+                        .chain(body)
+                        .chain(once(Bytes::from_static(b"\r\n")))
+                        .boxed();
                 }
                 Err(FsError(status, message)) => {
                     // `parse_file_download_error_payload` (SDK): message,
@@ -2574,10 +2633,12 @@ async fn bulk_download(
                     .into_bytes()
                 }
             };
-            Ok::<Bytes, std::io::Error>(Bytes::from(part))
+            futures_util::stream::iter([Ok(Bytes::from(part))]).boxed()
         }
     });
-    let stream = stream.chain(futures_util::stream::once(async move { Ok(closing) }));
+    let stream = stream
+        .flatten()
+        .chain(futures_util::stream::once(async move { Ok(closing) }));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ctype)

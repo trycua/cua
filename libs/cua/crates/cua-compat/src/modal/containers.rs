@@ -344,10 +344,9 @@ impl Modal {
             .await;
         if let Err(e) = r {
             sp.discard().await;
-            let tail: Vec<String> = log.lines_from(log.lines_from(0).len().saturating_sub(12));
             return Err(format!(
                 "installing the modal client in the Function image failed (exit {e}):\n{}",
-                tail.join("\n")
+                log.tail()
             ));
         }
         let saved = sp.checkpoint_as(&cp).await;

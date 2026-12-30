@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::Condition;
 use crate::drive::{Change, ChangeSink};
-use crate::{Drive, Error, Result, new_id, now_ms};
+use crate::path::MAX_KEY;
+use crate::{Drive, Error, Result, new_id, now_ms, sha256_hex};
 
 /// Where feed entries live.
 pub const FEED_PREFIX: &str = ".cua-feed/";
@@ -875,8 +876,15 @@ impl Feed {
     }
 }
 
+/// The longest file name a copy gets, in bytes: disks take 255, and a store
+/// on one adds two to each name.
+const MAX_COPY_NAME: usize = 253;
+/// A longer "extension" is part of the name, and is cut with it.
+const MAX_COPY_EXT: usize = 32;
+
 /// The visible name for the losing copy of `key`:
-/// `notes (conflict from laptop 2026-09-29 17.03.12).md`.
+/// `notes (conflict from laptop 2026-09-29 17.03.12).md`. The end of a name
+/// too long for that gives way to a short hash of the whole name.
 pub fn conflict_path(key: &str, device_name: &str, ts_ms: u64) -> String {
     let (dir, name) = match key.rfind('/') {
         Some(i) => (&key[..=i], &key[i + 1..]),
@@ -887,8 +895,19 @@ pub fn conflict_path(key: &str, device_name: &str, ts_ms: u64) -> String {
         _ => (name, ""),
     };
     let device: String = device_name.chars().take(40).collect();
+    let tag = format!(" (conflict from {device} {})", stamp(ts_ms));
+    let room = MAX_COPY_NAME.min(MAX_KEY.saturating_sub(dir.len()));
+    let copy = if name.len() + tag.len() <= room {
+        format!("{stem}{tag}{ext}")
+    } else {
+        let ext = if ext.len() <= MAX_COPY_EXT { ext } else { "" };
+        let hash = &sha256_hex(name.as_bytes())[..8];
+        let left = room.saturating_sub(1 + hash.len() + tag.len() + ext.len());
+        let stem = &stem[..stem.floor_char_boundary(left)];
+        format!("{stem}~{hash}{tag}{ext}")
+    };
     // The copy is a new name, so it has to be a portable one.
-    let name: String = format!("{stem} (conflict from {device} {}){ext}", stamp(ts_ms))
+    let name: String = copy
         .chars()
         .map(|c| {
             if matches!(c, '/' | '\\' | ':') || c.is_control() {
@@ -1019,6 +1038,49 @@ mod tests {
                 .name,
             a.name
         );
+    }
+
+    /// A store on disk keeps a name with two more bytes, in 255.
+    #[test]
+    fn the_conflict_copy_of_a_long_name_has_a_name_a_disk_takes() {
+        let ts = 1_790_683_200_000;
+        let tag = " (conflict from laptop 2026-09-29 12.00.00)";
+        // The longest that fits is left whole, and one more byte is cut.
+        let fits = "n".repeat(253 - tag.len() - 3);
+        assert_eq!(
+            conflict_path(&format!("public/{fits}.md"), "laptop", ts),
+            format!("public/{fits}{tag}.md")
+        );
+        let wide = "\u{1f4bb}".repeat(50);
+        for (name, ext) in [
+            (format!("{fits}n.md"), ".md"),
+            (format!("{}.md", "n".repeat(250)), ".md"),
+            (format!("{}.txt", "\u{8a18}".repeat(83)), ".txt"),
+            (format!("a.{}", "x".repeat(251)), ""),
+            ("n".repeat(253), ""),
+        ] {
+            for device in ["laptop", &wide] {
+                let copy = conflict_path(&format!("public/{name}"), device, ts);
+                let copy = copy.strip_prefix("public/").unwrap();
+                assert!(copy.len() <= 253, "{} bytes: {copy}", copy.len());
+                assert!(copy.contains(" (conflict from "), "{copy}");
+                assert!(
+                    copy.ends_with(&format!(" 2026-09-29 12.00.00){ext}")),
+                    "{copy}"
+                );
+            }
+        }
+        // Two files that differ only where the name is cut.
+        let long = "n".repeat(240);
+        assert_ne!(
+            conflict_path(&format!("{long}1.md"), "laptop", ts),
+            conflict_path(&format!("{long}2.md"), "laptop", ts)
+        );
+        // The whole key has a limit too.
+        let folder = "d/".repeat(450);
+        let copy = conflict_path(&format!("{folder}{}.md", "n".repeat(120)), "laptop", ts);
+        assert!(copy.len() <= MAX_KEY, "{}", copy.len());
+        assert!(copy.starts_with(&folder), "{copy}");
     }
 
     #[test]

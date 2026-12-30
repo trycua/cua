@@ -764,6 +764,38 @@ async fn presence_is_required_to_expand_access() {
     assert!(err.to_string().contains("confirm_passwords"), "{err}");
 }
 
+/// An app waiting for the user's answer hears that there will be none, now
+/// and not when its wait runs out.
+#[tokio::test]
+async fn the_kill_switch_answers_an_app_that_waits() {
+    let r = rig().await;
+    let ask = AccessRequest {
+        selectors: vec![Selector::Site {
+            app: "chrome".into(),
+            site: "github.com".into(),
+        }],
+        targets: vec!["dev-1".into()],
+        ..Default::default()
+    };
+    let p = r.broker.request_access(&r.koala, ask).await.unwrap();
+    let wait = r
+        .broker
+        .await_decision(&r.koala, &p.id, Duration::from_secs(60));
+    let turn_off = async {
+        // The wait above is polled first, so it is waiting by now.
+        tokio::task::yield_now().await;
+        r.broker.set_disabled(&r.cua, true).await.unwrap();
+    };
+    let both = async { tokio::join!(wait, turn_off).0 };
+    let answer = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("still waiting for an answer that cannot come");
+    assert!(
+        matches!(&answer, Ok(Decision::Denied { reason }) if reason.contains("disabled")),
+        "{answer:?}"
+    );
+}
+
 async fn import_sites_result(
     r: &Rig,
     site: &str,

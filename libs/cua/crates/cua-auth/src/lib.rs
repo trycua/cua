@@ -2405,9 +2405,7 @@ impl Oidc {
     /// Exchanges the refresh token.
     pub async fn refresh(&self, c: &Credentials) -> Result<Credentials> {
         let Some(rt) = &c.refresh_token else {
-            return Err(Error::Unauthenticated(
-                "your session cannot be refreshed; run 'cua auth login' again".into(),
-            ));
+            return Err(cannot_refresh());
         };
         let d = self.discover().await?;
         let (status, v) = self
@@ -3361,6 +3359,11 @@ impl Shared {
     }
 }
 
+/// The error for refreshing a session that has no refresh token.
+fn cannot_refresh() -> Error {
+    Error::Unauthenticated("your session cannot be refreshed; run 'cua auth login' again".into())
+}
+
 /// The shared, refreshing user session.
 pub struct Session {
     oidc: Oidc,
@@ -3534,6 +3537,10 @@ impl Session {
         let current = self.blocking(Shared::current).await?;
         if current.creds.access_token != seen.creds.access_token && !current.creds.needs_refresh() {
             return Ok(current.creds.access_token);
+        }
+        // The provider refused nothing: this session is good until it expires.
+        if current.creds.refresh_token.is_none() && !current.creds.needs_refresh() {
+            return Err(cannot_refresh());
         }
         match self.oidc.refresh(&current.creds).await {
             Ok(n) => {

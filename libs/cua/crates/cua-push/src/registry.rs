@@ -511,10 +511,16 @@ impl Registry {
         })
     }
 
-    /// Removes the registration with `token` of `account`, if any.
-    pub fn unregister_token(&self, account: &str, token: &str) -> Result<bool, RegistryError> {
+    /// Removes `reg` of `account`, if it is still registered as it is here:
+    /// a phone that registered again since `reg` was read keeps its new
+    /// registration.
+    pub fn unregister_unchanged(
+        &self,
+        account: &str,
+        reg: &Registration,
+    ) -> Result<bool, RegistryError> {
         let removed = self.change(|st| {
-            if st.remove_phones(account, |p| p.holds(token)) {
+            if st.remove_phones(account, |p| p == reg) {
                 Ok(())
             } else {
                 Err(RegistryError::NotFound)
@@ -906,7 +912,7 @@ mod tests {
         assert!(reg(&r, "a", 3, 3).is_err());
         assert!(reg(&r, "b", 4, 1).is_err());
         assert!(r.unregister("a", &dev(1)).is_err());
-        assert!(r.unregister_token("a", &tok(1)).is_err());
+        assert!(r.unregister_unchanged("a", &r.phones("a")[0]).is_err());
         assert!(r.set_preferences("a", &off).is_err());
         let ids = |r: &Registry, acct: &str| -> Vec<String> {
             r.phones(acct).into_iter().map(|p| p.id).collect()
@@ -972,7 +978,7 @@ mod tests {
         register("b", 3, Platform::Ios, &upper, true).unwrap();
         assert!(r.phones("a").is_empty());
         assert_eq!(r.phones("b").len(), 1);
-        assert!(r.unregister_token("b", &tok(0xab)).unwrap());
+        r.unregister("b", &dev(3)).unwrap();
 
         // The case of an Android token is part of it.
         register("a", 4, Platform::Android, &upper, true).unwrap();

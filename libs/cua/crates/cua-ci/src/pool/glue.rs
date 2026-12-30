@@ -897,16 +897,18 @@ impl Pool {
             g.building.clear();
             let _ = g.save(&p.golden_path());
         }
-        // Retire the replaced image once no VM runs from it.
-        let prev = p.golden_state().previous;
-        if let Some(prev) = prev
-            && !self.runs_from(&prev)
-        {
-            for n in &prev.checkpoints {
+        // Retire each replaced image once no VM runs from it.
+        let st = p.golden_state();
+        for old in st.previous.iter().chain(&st.retired) {
+            if self.runs_from(old) {
+                continue;
+            }
+            for n in &old.checkpoints {
                 let _ = spaces.delete_checkpoint(n).await;
             }
             let mut g = p.golden.lock().expect("golden");
-            g.previous = None;
+            g.previous.take_if(|r| r == old);
+            g.retired.retain(|r| r != old);
             let _ = g.save(&p.golden_path());
         }
         let Some(mut spec) = p.golden_spec.lock().expect("golden spec").clone() else {
@@ -969,7 +971,9 @@ impl Pool {
                 let fork_ms = done.record.fork_ready_ms;
                 {
                     let mut g = p.golden.lock().expect("golden");
-                    g.previous = g.current.take();
+                    let current = g.current.take();
+                    let older = std::mem::replace(&mut g.previous, current);
+                    g.retired.extend(older);
                     g.current = Some(done.record);
                     g.fork_failures = 0;
                     g.building.clear();

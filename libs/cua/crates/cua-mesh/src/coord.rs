@@ -80,8 +80,15 @@ pub(crate) struct Control {
     pub(crate) state: watch::Sender<ControlState>,
     out: Mutex<Option<mpsc::Sender<ClientMsg>>>,
     pair_waiters: Mutex<HashMap<String, Vec<PairWaiter>>>,
-    endpoints: Mutex<Vec<std::net::SocketAddr>>,
+    endpoints: Mutex<EndpointsOut>,
     usage: Mutex<UsageOut>,
+}
+
+/// This node's endpoints, and those this connection last sent.
+#[derive(Default)]
+struct EndpointsOut {
+    current: Vec<std::net::SocketAddr>,
+    sent: Vec<std::net::SocketAddr>,
 }
 
 pub(crate) struct ControlConfig {
@@ -110,7 +117,7 @@ impl Control {
             state: watch::channel(ControlState::default()).0,
             out: Mutex::new(None),
             pair_waiters: Mutex::new(HashMap::new()),
-            endpoints: Mutex::new(Vec::new()),
+            endpoints: Mutex::new(EndpointsOut::default()),
             usage: Mutex::new(UsageOut::default()),
         })
     }
@@ -166,14 +173,32 @@ impl Control {
     }
 
     pub(crate) fn set_endpoints(&self, endpoints: Vec<std::net::SocketAddr>) {
-        let changed = {
-            let mut e = self.endpoints.lock().expect("endpoints");
-            let changed = *e != endpoints;
-            *e = endpoints.clone();
-            changed
-        };
-        if changed {
-            self.send(ClientMsg::Endpoints { endpoints });
+        let mut e = self.endpoints.lock().expect("endpoints");
+        e.current = endpoints;
+        self.flush_endpoints(&mut e);
+    }
+
+    /// The endpoints for the hello of a new connection.
+    fn hello_endpoints(&self) -> Vec<std::net::SocketAddr> {
+        let mut e = self.endpoints.lock().expect("endpoints");
+        e.sent = e.current.clone();
+        e.sent.clone()
+    }
+
+    /// A new connection was welcomed: sends what changed since its hello.
+    fn endpoints_reconnected(&self) {
+        self.flush_endpoints(&mut self.endpoints.lock().expect("endpoints"));
+    }
+
+    fn flush_endpoints(&self, e: &mut EndpointsOut) {
+        if e.sent == e.current {
+            return;
+        }
+        // Not connected: sent after the next welcome. A full queue: tried
+        // again at the next refresh.
+        let endpoints = e.current.clone();
+        if self.send(ClientMsg::Endpoints { endpoints }) {
+            e.sent = e.current.clone();
         }
     }
 
@@ -580,7 +605,7 @@ async fn session(
             proto::VERSION
         )));
     }
-    let endpoints = control.endpoints.lock().expect("endpoints").clone();
+    let endpoints = control.hello_endpoints();
     let hello = ClientMsg::Hello {
         version: proto::VERSION,
         kind: cfg.kind,
@@ -639,6 +664,7 @@ async fn session(
         s.usage = usage;
     });
     tracing::info!(url = %cfg.url, ?mode, "mesh coordinator connected");
+    control.endpoints_reconnected();
     control.usage_reconnected();
 
     let mut ping = tokio::time::interval(Duration::from_secs(15));
@@ -977,6 +1003,67 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{what}"))
                 .unwrap();
         }
+    }
+
+    /// The network changed while the coordinator was still answering the
+    /// hello, which has the old endpoints.
+    #[tokio::test]
+    async fn endpoints_that_change_before_the_welcome_are_sent_after_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (greeted_tx, greeted) = oneshot::channel();
+        let (go, go_rx) = oneshot::channel::<()>();
+        let (told_tx, told) = oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let text = |m: &ServerMsg| WsMessage::Text(serde_json::to_string(m).unwrap().into());
+            ws.send(text(&ServerMsg::Challenge {
+                version: proto::VERSION,
+                server_key: crate::key::SecretKey::generate().public(),
+                nonce: "n".into(),
+            }))
+            .await
+            .unwrap();
+            let Some(Ok(WsMessage::Text(hello))) = ws.next().await else {
+                panic!("no hello");
+            };
+            let ClientMsg::Hello { node_key, .. } = serde_json::from_str(&hello).unwrap() else {
+                panic!("no hello");
+            };
+            greeted_tx.send(()).unwrap();
+            go_rx.await.unwrap();
+            ws.send(text(&ServerMsg::Welcome {
+                version: proto::VERSION,
+                addr: node_key.mesh_addr(),
+                mode: Mode::Account,
+                stun: Vec::new(),
+                usage: 0,
+            }))
+            .await
+            .unwrap();
+            while let Some(Ok(m)) = ws.next().await {
+                if let WsMessage::Text(t) = m
+                    && let Ok(ClientMsg::Endpoints { endpoints }) = serde_json::from_str(&t)
+                {
+                    let _ = told_tx.send(endpoints);
+                    break;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let node = start(config(url, crate::static_auth(Vec::new()))).await;
+        greeted.await.unwrap();
+        let new: Vec<std::net::SocketAddr> = vec!["203.0.113.7:4500".parse().unwrap()];
+        node.control.set_endpoints(new.clone());
+        go.send(()).unwrap();
+        node.until("no welcome", |s| s.connected).await;
+        // The same again, as every refresh does.
+        node.control.set_endpoints(new.clone());
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        assert_eq!(told.expect("never sent").unwrap(), new);
+        node.shutdown.cancel();
+        node.task.await.unwrap();
     }
 
     fn listed(grant: Option<proto::Grant>) -> proto::PeerInfo {

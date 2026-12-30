@@ -10,6 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+/// How long an undo may take.
+pub(crate) const UNDO_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How a fault is applied and undone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FaultCmd {
@@ -370,7 +373,9 @@ impl From<BTreeMap<String, FaultCmd>> for FaultTable {
 }
 
 impl FaultTable {
-    /// Applies the fault `name`; `Err` carries the command output.
+    /// Applies the fault `name`; `Err` carries the command output. A script
+    /// that failed or timed out may have done part of its work, so it is
+    /// undone before this returns.
     pub fn apply(
         &self,
         name: &str,
@@ -384,8 +389,17 @@ impl FaultTable {
         // As it will run, and before the fault it would have to undo.
         let undo = fill(&cmd.undo, args);
         lint_script(&undo)?;
-        run_sh(&script, env, Duration::from_secs(120))
-            .map_err(|out| format!("fault '{name}' failed: {}", out.trim()))?;
+        // A script that is refused never ran: nothing to undo.
+        lint_script(&script).map_err(|e| format!("fault '{name}' failed: {e}"))?;
+        if let Err(out) = run_sh(&script, env, Duration::from_secs(120)) {
+            let mut why = format!("fault '{name}' failed: {}", out.trim());
+            if !undo.is_empty()
+                && let Err(out) = run_sh(&undo, env, UNDO_TIMEOUT)
+            {
+                why.push_str(&format!("; its undo failed: {}", out.trim()));
+            }
+            return Err(why);
+        }
         Ok(Applied {
             name: name.into(),
             undo: (!undo.is_empty()).then_some(undo),

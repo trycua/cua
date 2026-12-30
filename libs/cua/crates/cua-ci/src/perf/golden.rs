@@ -293,6 +293,10 @@ pub struct GoldenState {
     /// The one before, kept until nothing runs from it.
     #[serde(default)]
     pub previous: Option<GoldenRecord>,
+    /// Older ones that something still ran from when `previous` was
+    /// replaced, kept for the same reason.
+    #[serde(default)]
+    pub retired: Vec<GoldenRecord>,
     /// Forks of the current one that failed in a row (at
     /// [`FORK_FAILURES_TO_REBUILD`] it is rebuilt).
     #[serde(default)]

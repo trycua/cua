@@ -16,7 +16,11 @@
 //!   An append names the head it extends (`from`); a retry of entries
 //!   already stored is answered with the head (appends are idempotent).
 //!   The log never holds two terminal entries for one job. A snapshot
-//!   (`PUT /v1/pool/snapshot`) truncates it. Entries are hash-chained.
+//!   (`PUT /v1/pool/snapshot`) truncates it. Entries are hash-chained. A
+//!   read answers with a page (at most [`LOG_PAGE_MAX_BYTES`], but always an
+//!   entry if there is one) and the head: a reader asks again after its last
+//!   entry until it is there. Pages and snapshots being read are counted per
+//!   account and across the relay, like the mailbox's bytes.
 //! - **Mailbox.** Clients' requests to the holder (`POST /v1/pool/rpc`)
 //!   and its answers, in memory: a request waits for the holder's answer
 //!   or times out. Their bytes are counted per account and across the relay
@@ -90,8 +94,8 @@ use crate::storage::{store, Refusal, Storage};
 /// it (CUA-4413).
 type AccountRef = Arc<tokio::sync::Mutex<Account>>;
 
-/// Runs `f` (file I/O) on the blocking pool with the account still locked
-/// and hands the lock back.
+/// Runs `f` (file I/O, or writing out a large answer) on the blocking pool
+/// with the account still locked and hands the lock back.
 async fn on_disk<T: Send + 'static>(
     mut a: tokio::sync::OwnedMutexGuard<Account>,
     f: impl FnOnce(&mut Account) -> T + Send + 'static,
@@ -118,6 +122,8 @@ const LOG_MAX_ENTRIES: usize = 200_000;
 /// Bytes of log kept between snapshots (on disk, and about as much in
 /// memory) before an append is refused with `snapshot_needed`.
 pub const LOG_MAX_BYTES: u64 = 128 << 20;
+/// Most bytes of log one read answers with (a larger entry goes alone).
+const LOG_PAGE_MAX_BYTES: u64 = 16 << 20;
 /// Largest append, request and answer bodies: one submit of the most jobs
 /// a submit takes (100 000), sealed, fits.
 const BODY_LIMIT: usize = 64 << 20;
@@ -142,6 +148,15 @@ const MAILBOX_RELAY_BYTES: usize = 512 << 20;
 const _: () = assert!(
     MAILBOX_ACCOUNT_BYTES > BODY_LIMIT + SMALL_BODY_LIMIT
         && MAILBOX_RELAY_BYTES >= MAILBOX_ACCOUNT_BYTES
+);
+/// Bytes of log pages and snapshots one account may have on their way to
+/// slow readers (room for the largest snapshot, and another beside it), and
+/// every account together.
+const READS_ACCOUNT_BYTES: usize = 128 << 20;
+const READS_RELAY_BYTES: usize = 512 << 20;
+const _: () = assert!(
+    READS_ACCOUNT_BYTES > SNAPSHOT_BODY_LIMIT + SMALL_BODY_LIMIT
+        && READS_RELAY_BYTES >= READS_ACCOUNT_BYTES
 );
 /// Most requests one take answers with, and most bytes (a larger request
 /// goes alone).
@@ -298,7 +313,7 @@ impl Drop for Charge {
     }
 }
 
-/// Which limit a mailbox message did not fit.
+/// Which limit a mailbox message or a read did not fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Full {
     Account,
@@ -711,6 +726,8 @@ struct Account {
     /// or is due): rewritten at the next append.
     rewrite_due: bool,
     mailbox: Arc<Mailbox>,
+    /// Log pages and snapshots on their way to readers.
+    reads: Budgets,
     keys: KeysFile,
 }
 
@@ -761,6 +778,7 @@ impl Account {
         ttl: Duration,
         storage: Arc<Storage>,
         mailbox: Arc<Mailbox>,
+        reads: Budgets,
     ) -> std::io::Result<Self> {
         let mut a = Self {
             dir,
@@ -783,6 +801,7 @@ impl Account {
             terminal_file_bytes: 0,
             rewrite_due: false,
             mailbox,
+            reads,
             keys: KeysFile::default(),
         };
         let Some(dir) = a.dir.clone() else {
@@ -1096,6 +1115,8 @@ pub struct PoolState {
     /// Every account's mailbox bytes: requests, and answers.
     request_bytes: Arc<Budget>,
     answer_bytes: Arc<Budget>,
+    /// Every account's log pages and snapshots being read.
+    read_bytes: Arc<Budget>,
 }
 
 impl PoolState {
@@ -1118,6 +1139,7 @@ impl PoolState {
             notify: Mutex::default(),
             request_bytes: Budget::new(MAILBOX_RELAY_BYTES),
             answer_bytes: Budget::new(MAILBOX_RELAY_BYTES),
+            read_bytes: Budget::new(READS_RELAY_BYTES),
         })
     }
 
@@ -1149,8 +1171,12 @@ impl PoolState {
             });
             let storage = self.storage.clone();
             let mailbox = self.mailbox();
+            let reads = Budgets {
+                account: Budget::new(READS_ACCOUNT_BYTES),
+                relay: self.read_bytes.clone(),
+            };
             crate::erasure::spawn_blocking(move || {
-                Account::open(dir, TTL_DEFAULT, storage, mailbox)
+                Account::open(dir, TTL_DEFAULT, storage, mailbox, reads)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1703,6 +1729,46 @@ struct ReadQuery {
     limit: Option<usize>,
 }
 
+/// A page of the log, as a reader gets it.
+#[derive(Serialize)]
+struct LogPage<'a> {
+    entries: Vec<&'a Entry>,
+    head: u64,
+    epoch: u64,
+    snapshot_seq: u64,
+}
+
+/// The snapshot, as a reader gets it.
+#[derive(Serialize)]
+struct SnapshotView<'a> {
+    seq: u64,
+    hash: &'a str,
+    data: Option<Base64<'a>>,
+}
+
+/// Bytes written as base64 without a copy in between.
+struct Base64<'a>(&'a [u8]);
+
+impl Serialize for Base64<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+        s.collect_str(&Base64Display::new(self.0, &STANDARD))
+    }
+}
+
+/// JSON made by [`Budgets::json`]; its bytes stay counted until the
+/// connection has taken them.
+fn counted(body: Result<Bytes, Full>) -> Response {
+    match body {
+        Ok(body) => {
+            let mut parts = JsonParts::default();
+            parts.push(body);
+            parts.response(StatusCode::OK)
+        }
+        Err(full) => full.into_response(),
+    }
+}
+
 async fn read_log(
     State(relay): State<Relay>,
     PoolCaller(who, _): PoolCaller,
@@ -1712,7 +1778,7 @@ async fn read_log(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let a = pool.lock().await;
+    let a = pool.lock_owned().await;
     if q.after < a.lease.snapshot_seq {
         return (
             StatusCode::GONE,
@@ -1725,12 +1791,30 @@ async fn read_log(
     }
     let limit = q.limit.unwrap_or(5000).clamp(1, 20_000);
     let skip = (q.after - a.lease.snapshot_seq) as usize;
-    let entries: Vec<&Entry> = a.entries.iter().skip(skip).take(limit).collect();
-    Json(
-        json!({"entries": entries, "head": a.head, "epoch": a.lease.epoch,
-                "snapshot_seq": a.lease.snapshot_seq}),
-    )
-    .into_response()
+    let (_, body) = on_disk(a, move |a| {
+        let mut bytes = 0u64;
+        let entries = a
+            .entries
+            .iter()
+            .zip(&a.sizes)
+            .skip(skip)
+            .take(limit)
+            .take_while(|(_, size)| {
+                let first = bytes == 0;
+                bytes += u64::from(**size);
+                first || bytes <= LOG_PAGE_MAX_BYTES
+            })
+            .map(|(e, _)| e)
+            .collect();
+        a.reads.json(&LogPage {
+            entries,
+            head: a.head,
+            epoch: a.lease.epoch,
+            snapshot_seq: a.lease.snapshot_seq,
+        })
+    })
+    .await;
+    counted(body)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1827,18 +1911,19 @@ async fn put_snapshot(
 }
 
 async fn read_snapshot(State(relay): State<Relay>, PoolCaller(who, _): PoolCaller) -> Response {
-    use base64::Engine as _;
     let pool = match pool_of(&relay, &who).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let a = pool.lock().await;
-    Json(json!({
-        "seq": a.lease.snapshot_seq,
-        "hash": a.lease.snapshot_hash,
-        "data": a.snapshot.as_ref().map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
-    }))
-    .into_response()
+    let (_, body) = on_disk(pool.lock_owned().await, |a| {
+        a.reads.json(&SnapshotView {
+            seq: a.lease.snapshot_seq,
+            hash: &a.lease.snapshot_hash,
+            data: a.snapshot.as_deref().map(Base64),
+        })
+    })
+    .await;
+    counted(body)
 }
 
 #[derive(Deserialize)]
@@ -2294,7 +2379,11 @@ mod mailbox_tests {
         let open = || {
             let mailbox = mailbox(1024, &Budget::new(1024));
             let dir = Some(dir.path().to_path_buf());
-            Account::open(dir, TTL_DEFAULT, Arc::default(), mailbox)
+            let reads = Budgets {
+                account: Budget::new(1024),
+                relay: Budget::new(1024),
+            };
+            Account::open(dir, TTL_DEFAULT, Arc::default(), mailbox, reads)
         };
         assert_eq!(open().unwrap().head, 8);
         for name in ["lease.json", "snapshot.bin", "terminal.txt", "log.jsonl"] {

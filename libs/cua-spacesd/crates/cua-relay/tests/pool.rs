@@ -1163,3 +1163,88 @@ async fn a_release_of_another_epoch_does_not_claim_to_have_released() {
         assert_eq!(s, next, "{v}");
     }
 }
+
+/// A log is read a page of bytes at a time: following the pages gives every
+/// entry once, in order.
+#[tokio::test]
+async fn a_large_log_is_read_in_pages() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    // The third is larger than a page.
+    let sizes = [6 << 20, 6 << 20, 20 << 20, 6 << 20];
+    for (from, size) in sizes.into_iter().enumerate() {
+        let mut list = entries(1, json!([{"kind": "a"}]));
+        list[0]["data"]["c"] = json!("A".repeat(size));
+        let (s, v) = a.append(&base, e, from as u64, list).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let mut pages = Vec::new();
+    let mut at = 0;
+    loop {
+        let (s, v) = a.get(&base, &format!("/v1/pool/log?after={at}")).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["head"], 4);
+        let seqs: Vec<u64> = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["seq"].as_u64().unwrap())
+            .collect();
+        let Some(last) = seqs.last() else { break };
+        at = *last;
+        pages.push(seqs);
+    }
+    assert_eq!(pages, [vec![1, 2], vec![3], vec![4]]);
+}
+
+/// Answers nobody reads are counted: past the account's limit a read is
+/// refused, and there is room again once one is given up.
+#[tokio::test]
+async fn unread_snapshots_hold_a_limited_number_of_bytes() {
+    let issuer = FakeIssuer::new(ISSUER);
+    let base = start(&issuer, None).await;
+    let a = device(&issuer, &base, "ada").await;
+    keys(&base, &a, &[&a]).await;
+    let (_, v) = a.lease(&base, 0, 10, 120_000).await;
+    let e = v["epoch"].as_u64().unwrap();
+    let mut snap = sealed(1);
+    snap["c"] = json!("A".repeat(40 << 20));
+    let data = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&snap).unwrap());
+    let body = json!({"epoch": e, "seq": 0, "data": data});
+    let (s, v) = a.put(&base, "/v1/pool/snapshot", body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let read = || async {
+        reqwest::Client::new()
+            .get(format!("{base}/v1/pool/snapshot"))
+            .bearer_auth(&a.token)
+            .header("x-cua-device-session", &a.session)
+            .send()
+            .await
+            .unwrap()
+    };
+    let first = read().await;
+    let second = read().await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    let refused = read().await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.headers().contains_key("retry-after"));
+    assert_eq!(refused.json::<Value>().await.unwrap()["code"], "busy");
+
+    // One is given up, the other read whole: both make room.
+    drop(first);
+    let v: Value = second.json().await.unwrap();
+    assert!(v["data"] == data.as_str(), "the snapshot arrives whole");
+    for _ in 0..100 {
+        if read().await.status() == StatusCode::OK {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no room was made");
+}

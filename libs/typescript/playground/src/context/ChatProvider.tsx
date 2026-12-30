@@ -111,7 +111,15 @@ interface ChatProviderProps {
 // Provider Component
 // =============================================================================
 
-export function ChatProvider({ chat, children, isGenerating = false }: ChatProviderProps) {
+/**
+ * The key gives each chat its own state. Reusing it would show the children the previous chat once
+ * more after a switch, and what they send then goes to the wrong chat.
+ */
+export function ChatProvider(props: ChatProviderProps) {
+  return <SingleChatProvider key={props.chat.id} {...props} />;
+}
+
+function SingleChatProvider({ chat, children, isGenerating = false }: ChatProviderProps) {
   const [state, dispatch] = useReducer(chatReducer, chat, (c) => ({
     ...createInitialState(c),
     waitingForResponse: isGenerating,
@@ -138,19 +146,9 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
     [adapters.persistence, agentRuns, playgroundDispatch]
   );
 
-  // Reset state when chat changes (different chat selected)
-  useEffect(() => {
-    if (chat.id !== state.id) {
-      dispatch({ type: 'RESET_CHAT', payload: chat });
-    }
-  }, [chat.id, state.id, chat]);
-
   // Load the saved messages of a chat that was listed without them, however it came to be opened
-  const currentChatIdRef = useRef(state.id);
-  currentChatIdRef.current = state.id;
   const { load: loadMessages } = useLoadChatMessages(
-    useCallback((message: string, chatId: string) => {
-      if (currentChatIdRef.current !== chatId) return;
+    useCallback((message: string) => {
       dispatch({ type: 'SET_ERROR', payload: { message, timestamp: new Date() } });
     }, [])
   );
@@ -190,14 +188,13 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
 
   // Sync messages from global state when they change
   useEffect(() => {
-    if (chat.id === state.id && chat.messages && chat.messages.length > state.messages.length) {
+    if (chat.messages && chat.messages.length > state.messages.length) {
       dispatch({ type: 'SET_MESSAGES', payload: chat.messages });
     }
-  }, [chat.id, chat.messages, state.id, state.messages.length]);
+  }, [chat.messages, state.messages.length]);
 
   // What the global store has for this chat, to sync only what the user changed since
   const syncedRef = useRef({
-    id: state.id,
     name: state.name,
     model: state.model,
     computer: state.computer,
@@ -206,22 +203,10 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
 
   // Sync chat metadata back to global store and persist when values actually change
   useEffect(() => {
-    // Another chat was opened, and the state is about to be reset to it
-    if (chat.id !== state.id) return;
-    if (syncedRef.current.id !== chat.id) {
-      syncedRef.current = {
-        id: chat.id,
-        name: chat.name,
-        model: chat.model,
-        computer: chat.computer,
-      };
-      unsavedRef.current = false;
-    }
-
     const { name, model, computer } = state;
     const synced = syncedRef.current;
     if (synced.model !== model || synced.computer !== computer || synced.name !== name) {
-      syncedRef.current = { id: state.id, name, model, computer };
+      syncedRef.current = { name, model, computer };
       unsavedRef.current = true;
 
       // Update global store
@@ -238,7 +223,7 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
     if (!globalChat || agentRuns.isUnloaded(globalChat)) return;
     unsavedRef.current = false;
     persistChat({ ...globalChat, name, model, computer, updated: new Date() });
-  }, [chat, state, agentRuns, playgroundDispatch, playgroundState.chats, persistChat]);
+  }, [state, agentRuns, playgroundDispatch, playgroundState.chats, persistChat]);
 
   return (
     <ChatStateContext.Provider value={state}>

@@ -383,7 +383,11 @@ impl ProcessEntry {
 /// Registry of managed processes.
 pub struct ProcessManager {
     ctx: ServerContext,
+    /// Held briefly: calls take it on the runtime's workers.
     entries: Mutex<Vec<Arc<ProcessEntry>>>,
+    /// Held by one start at a time, from its checks until its process is in
+    /// `entries`. Taken before `entries`, and only on a blocking thread.
+    starting: Mutex<()>,
     next_id: AtomicU64,
     /// The exec ledger and fencing epoch, opened on first use so servers
     /// that never see a `request_id` or epoch never touch the data dir.
@@ -419,6 +423,7 @@ impl ProcessManager {
         let manager = Arc::new(Self {
             ctx,
             entries: Mutex::new(Vec::new()),
+            starting: Mutex::new(()),
             next_id: AtomicU64::new(1),
             ledger: Mutex::new(None),
         });
@@ -475,6 +480,7 @@ impl ProcessManager {
     /// Applies a request's fencing epoch: 0 passes, lower than current is
     /// refused, higher advances the epoch and kills every running process
     /// started with a lower non-zero epoch. Returns how many were killed.
+    /// Blocking: it waits for a start that is under way.
     pub fn fence(&self, epoch: u64) -> Result<u32, Status> {
         if epoch == 0 {
             return Ok(0);
@@ -493,6 +499,8 @@ impl ProcessManager {
         if !advanced {
             return Ok(0);
         }
+        // A start that saw the old epoch lists its process first.
+        let _starting = self.starting.lock().expect("start lock");
         let stale: Vec<Arc<ProcessEntry>> = self
             .entries
             .lock()
@@ -689,8 +697,26 @@ impl ProcessManager {
         })
     }
 
+    /// [`Self::start`] on a blocking thread, then `with` what it did. A caller
+    /// that goes away does not stop the start: `with` runs all the same, and
+    /// its result is dropped.
+    pub async fn start_off_worker<T: Send + 'static>(
+        self: &Arc<Self>,
+        request: StartProcessRequest,
+        with: impl FnOnce(Started) -> T + Send + 'static,
+    ) -> Result<T, Status> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || manager.start(&request).map(with))
+            .await
+            .map_err(|e| crate::error::internal(format!("process start: {e}")))?
+    }
+
     /// Starts a process. Returns the entry, or a `ProcessEnd` describing why
     /// it could not start.
+    ///
+    /// Blocking: the working directory or the executable may be on the Cua
+    /// Volume, which this runtime serves, so on a worker it could wait for
+    /// itself ([`Self::start_off_worker`]).
     pub fn start(self: &Arc<Self>, request: &StartProcessRequest) -> Result<Started, Status> {
         if request.request_id.len() > ledger::MAX_REQUEST_ID {
             return Err(crate::error::invalid(format!(
@@ -707,9 +733,10 @@ impl ProcessManager {
         self.fence(request.epoch)?;
         let request_id = request.request_id.as_str();
 
+        let starting = self.starting.lock().expect("start lock");
         let mut entries = self.entries.lock().expect("registry lock");
         if request.epoch != 0 {
-            // Again under the registry lock: the epoch may have advanced since
+            // Again under the start lock: the epoch may have advanced since
             // `fence`, and whoever advanced it has then listed the processes
             // to kill without this one.
             let current = self.with_ledger(|ledger| ledger.epoch())?;
@@ -721,7 +748,7 @@ impl ProcessManager {
             if let Some(existing) = entries.iter().rev().find(|e| e.request_id == request_id) {
                 return Ok(Started::Attached(existing.clone()));
             }
-            // Under the registry lock, so a concurrent start of the same key
+            // Under the start lock, so a concurrent start of the same key
             // cannot slip between the lookup and the `started` record.
             let known = self.with_ledger(|ledger| ledger.get(request_id).cloned())?;
             if let Some(record) = known {
@@ -747,6 +774,7 @@ impl ProcessManager {
             // An exited process's tag may be reused: evict the old entry.
             entries.retain(|e| e.tag != request.tag);
         }
+        drop(entries);
         let started_at = SystemTime::now();
         if !request_id.is_empty() {
             let record = ledger::Record {
@@ -769,6 +797,8 @@ impl ProcessManager {
             }
             Ok(Started::Failed(end))
         };
+        #[cfg(test)]
+        crate::filesystem::offworker::testing::arming(&spec.cwd);
         // Only what is certain is refused here. This process may not be able to
         // look at a directory that the process's own user can enter.
         let bad_cwd = match std::fs::metadata(&spec.cwd) {
@@ -855,8 +885,11 @@ impl ProcessManager {
             #[cfg(not(unix))]
             kill: Mutex::new(Some(kill_tx)),
         });
-        entries.push(entry.clone());
-        drop(entries);
+        self.entries
+            .lock()
+            .expect("registry lock")
+            .push(entry.clone());
+        drop(starting);
 
         // Readers.
         let mut readers = Vec::new();
@@ -1478,45 +1511,56 @@ impl ProcessService for ProcessServiceImpl {
         let keepalive = keepalive_interval(request.get_ref().keepalive_interval.as_ref(), &request);
         let body = request.into_inner();
         let wrap = |event| StartProcessResponse { event: Some(event) };
-        match self.manager.start(&body)? {
-            Started::New(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry,
-                0,
-                keepalive,
-                body.kill_on_disconnect,
-                false,
-                wrap,
-            )))),
-            // A retry of a known request: replay everything retained from
-            // the start, never run it again. A retry never kills the
-            // original on disconnect.
-            Started::Attached(entry) => Ok(Response::new(Box::pin(subscribe(
-                entry, 0, keepalive, false, true, wrap,
-            )))),
-            Started::Replay(record) => {
-                let events: Vec<_> = replay_events(record)
-                    .into_iter()
-                    .map(|e| Ok(wrap(e)))
-                    .collect();
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
-            }
-            Started::Failed(end) => {
-                let events = vec![
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::Start(ProcessStart {
-                            tag: body.tag.clone(),
-                            started_at: end.ended_at,
-                            request_id: body.request_id.clone(),
-                            ..Default::default()
+        let (kill_on_disconnect, tag, request_id) = (
+            body.kill_on_disconnect,
+            body.tag.clone(),
+            body.request_id.clone(),
+        );
+        // Subscribed where it starts: a caller that is gone by then has
+        // disconnected, which may have to end the process.
+        let events = move |started| -> Self::StartProcessStream {
+            match started {
+                Started::New(entry) => Box::pin(subscribe(
+                    entry,
+                    0,
+                    keepalive,
+                    kill_on_disconnect,
+                    false,
+                    wrap,
+                )),
+                // A retry of a known request: replay everything retained from
+                // the start, never run it again. A retry never kills the
+                // original on disconnect.
+                Started::Attached(entry) => {
+                    Box::pin(subscribe(entry, 0, keepalive, false, true, wrap))
+                }
+                Started::Replay(record) => {
+                    let events: Vec<_> = replay_events(record)
+                        .into_iter()
+                        .map(|e| Ok(wrap(e)))
+                        .collect();
+                    Box::pin(tokio_stream::iter(events))
+                }
+                Started::Failed(end) => {
+                    let events = vec![
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::Start(ProcessStart {
+                                tag,
+                                started_at: end.ended_at,
+                                request_id,
+                                ..Default::default()
+                            })),
                         })),
-                    })),
-                    Ok(wrap(ProcessEvent {
-                        event: Some(Event::End(end)),
-                    })),
-                ];
-                Ok(Response::new(Box::pin(tokio_stream::iter(events))))
+                        Ok(wrap(ProcessEvent {
+                            event: Some(Event::End(end)),
+                        })),
+                    ];
+                    Box::pin(tokio_stream::iter(events))
+                }
             }
-        }
+        };
+        let stream = self.manager.start_off_worker(body, events).await?;
+        Ok(Response::new(stream))
     }
 
     async fn connect_process(
@@ -1684,7 +1728,10 @@ impl ProcessService for ProcessServiceImpl {
         request: Request<AdvanceEpochRequest>,
     ) -> Result<Response<AdvanceEpochResponse>, Status> {
         let body = request.into_inner();
-        let killed = self.manager.fence(body.epoch)?;
+        let manager = self.manager.clone();
+        let killed = tokio::task::spawn_blocking(move || manager.fence(body.epoch))
+            .await
+            .map_err(|e| crate::error::internal(format!("epoch change: {e}")))??;
         Ok(Response::new(AdvanceEpochResponse {
             epoch: self.manager.epoch()?,
             killed,
@@ -2343,6 +2390,63 @@ mod tests {
         let refused = starting.await.unwrap().unwrap_err();
         let info = crate::error::error_info(&refused).unwrap();
         assert_eq!(info.reason, ErrorReason::StaleEpoch as i32);
+    }
+
+    /// A working directory on the Cua Volume answers only once this runtime
+    /// has served it, so a start must not hold the runtime's worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let service = ProcessServiceImpl::new(manager_in(dir.path()));
+        let ran = runs_while_arming(dir.path());
+        let request = Request::new(sh(dir.path(), "true", "", 0));
+        assert!(service.start_process(request).await.is_ok());
+        ran.await.unwrap();
+    }
+
+    /// Nor may it hold the registry, which every other process call takes on
+    /// a worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_calls_are_answered_while_a_process_starts() {
+        use crate::filesystem::offworker::testing::works_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(dir.path());
+        let answered = {
+            let manager = manager.clone();
+            works_while_arming(dir.path(), move || {
+                assert!(manager.list(true, "").is_empty(), "not started yet");
+            })
+        };
+        let starting = {
+            let request = sh(dir.path(), "true", "", 0);
+            tokio::task::spawn_blocking(move || manager.start(&request).map(new_entry))
+        };
+        starting.await.unwrap().unwrap();
+        answered.await.unwrap();
+    }
+
+    /// The supervisor of a service starts its process on the same runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_service_start_does_not_hold_the_only_worker() {
+        use crate::filesystem::offworker::testing::runs_while_arming;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let services =
+            services::ServiceManager::start(manager_in(dir.path()), &dir.path().join("data"));
+        let ran = runs_while_arming(&cwd);
+        let spec = cua_proto::env::v1::ServiceSpec {
+            name: "web".into(),
+            config: sh(&cwd, "sleep 30", "", 0).config,
+            ..Default::default()
+        };
+        services.put(spec).await.unwrap();
+        ran.await.unwrap();
+        services.delete("web").await.unwrap();
     }
 
     #[cfg(unix)]

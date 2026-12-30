@@ -247,6 +247,14 @@ fn caller_of(ctx: &ServerContext, headers: &HeaderMap) -> Result<ShareCaller, Re
             let Some(account) = grant.account else {
                 return Err(refuse(StatusCode::FORBIDDEN, "no account on this call"));
             };
+            // Neither reaches a plain HTTP route, whatever its account opens
+            // from a computer.
+            if account.phone.is_some() || account.space.is_some() {
+                return Err(refuse(
+                    StatusCode::FORBIDDEN,
+                    "this link cannot be opened from a phone or with access to one Space's thread",
+                ));
+            }
             Ok(ShareCaller {
                 account: account.account,
                 email: account.email,
@@ -428,6 +436,48 @@ mod tests {
         ] {
             assert_eq!(label(path), name);
         }
+    }
+
+    /// A phone and a thread grant reach their short lists of calls and no
+    /// plain HTTP route, whatever their account opens from a computer.
+    #[test]
+    fn a_phone_and_a_thread_grant_open_no_share() {
+        use crate::auth::{ExternalAuthenticator, ExternalGrant, PhoneCaller, RelayCaller};
+        struct As(RelayCaller);
+        impl ExternalAuthenticator for As {
+            fn authenticate(&self, _: &HeaderMap) -> Option<Result<ExternalGrant, String>> {
+                Some(Ok(ExternalGrant {
+                    host_only: true,
+                    account: Some(self.0.clone()),
+                    ..ExternalGrant::full(Default::default())
+                }))
+            }
+        }
+        let ctx = ServerContext::new(crate::config::ServerConfig::default(), None);
+        let opened = |account: RelayCaller| {
+            ctx.auth().set_external(std::sync::Arc::new(As(account)));
+            caller_of(&ctx, &HeaderMap::new()).map_err(|r| r.status())
+        };
+        let computer = RelayCaller {
+            account: "ada".into(),
+            role: "owner".into(),
+            teams: vec!["t1".into()],
+            ..Default::default()
+        };
+        assert_eq!(opened(computer.clone()).unwrap().role, "owner");
+        let phone = RelayCaller {
+            phone: Some(PhoneCaller {
+                device: "dev_1".into(),
+            }),
+            ..computer.clone()
+        };
+        assert_eq!(opened(phone).unwrap_err(), StatusCode::FORBIDDEN);
+        let guest = RelayCaller {
+            role: "shared".into(),
+            space: Some("space-1".into()),
+            ..computer
+        };
+        assert_eq!(opened(guest).unwrap_err(), StatusCode::FORBIDDEN);
     }
 
     #[test]

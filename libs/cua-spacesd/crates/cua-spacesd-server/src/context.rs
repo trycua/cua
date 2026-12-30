@@ -71,7 +71,9 @@ struct Inner {
     local_addr: std::sync::OnceLock<std::net::SocketAddr>,
     /// A relay joined at start (`cua-spacesd join`): `AttachRelay` refuses.
     joined_at_start: AtomicBool,
-    /// The relay attached with `SystemService.AttachRelay`, if any.
+    /// The relay attached with `SystemService.AttachRelay`, if any. Held for
+    /// all of an attach and a detach: with it change the share policy and the
+    /// external authenticator.
     relay: std::sync::Mutex<Option<RelayAttachment>>,
     token_rotations: tokio::sync::watch::Sender<u64>,
     session_revocations: tokio::sync::watch::Sender<u64>,
@@ -610,7 +612,8 @@ impl ServerContext {
     /// Joins a relay as machine `machine_id` of `owner` without a restart:
     /// pins the relay's keys, writes the share policy (owner, sharing on,
     /// the relay's allowlist trusted), installs relay-assertion auth and
-    /// starts the tunnel. Replaces an earlier attachment.
+    /// starts the tunnel. Replaces an earlier attachment. A detach (a revoked
+    /// token) waits for an attach under way and undoes it.
     pub fn attach_relay(
         &self,
         relay_url: &str,
@@ -620,6 +623,7 @@ impl ServerContext {
         owner: &str,
         owner_email: &str,
     ) -> Result<(), String> {
+        let mut attached = self.inner.relay.lock().expect("relay lock");
         if self.inner.joined_at_start.load(Ordering::SeqCst) {
             return Err("this driver joined a relay at start (cua-spacesd join)".into());
         }
@@ -664,15 +668,10 @@ impl ServerContext {
                 Some(policy),
             )));
         let stop = self.inner.shutdown.child_token();
-        let previous = self
-            .inner
-            .relay
-            .lock()
-            .expect("relay lock")
-            .replace(RelayAttachment {
-                machine_id: machine_id.to_owned(),
-                stop: stop.clone(),
-            });
+        let previous = attached.replace(RelayAttachment {
+            machine_id: machine_id.to_owned(),
+            stop: stop.clone(),
+        });
         if let Some(p) = previous {
             p.stop.cancel();
         }
@@ -749,7 +748,8 @@ impl ServerContext {
     /// Leaves the relay attached with [`Self::attach_relay`]. Returns
     /// false when none was attached.
     pub fn detach_relay(&self) -> bool {
-        let Some(a) = self.inner.relay.lock().expect("relay lock").take() else {
+        let mut attached = self.inner.relay.lock().expect("relay lock");
+        let Some(a) = attached.take() else {
             return false;
         };
         a.stop.cancel();
@@ -960,6 +960,67 @@ mod tests {
         assert!(ctx.apply_file_token(None));
         assert_no_relay(&ctx);
         assert!(ctx.cursor_probe(), "back to the configured setting");
+    }
+
+    /// The token is revoked while its holder is still attaching a relay: the
+    /// next tenant must not inherit that relay.
+    #[tokio::test]
+    async fn a_token_revoked_during_an_attach_takes_the_relay_with_it() {
+        /// What the attach replaces: it stops there until the revocation has
+        /// run, or shown that it waits for the attach.
+        struct Replaced {
+            reached: std::sync::mpsc::Sender<()>,
+            revoked: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl crate::auth::ExternalAuthenticator for Replaced {
+            fn authenticate(
+                &self,
+                _: &http::HeaderMap,
+            ) -> Option<Result<crate::auth::ExternalGrant, String>> {
+                None
+            }
+        }
+        impl Drop for Replaced {
+            fn drop(&mut self) {
+                let _ = self.reached.send(());
+                let revoked = self.revoked.lock().unwrap();
+                let _ = revoked.recv_timeout(Duration::from_secs(1));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            data_dir: dir.path().join("data"),
+            await_token_file: Some("/nonexistent/env-token".into()),
+            ..ServerConfig::default()
+        };
+        let ctx = ServerContext::new(config, None);
+        ctx.set_local_addr("127.0.0.1:3211".parse().unwrap());
+        assert!(ctx.apply_file_token(Some("alices-long-enough-token")));
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (revoked_tx, revoked) = std::sync::mpsc::channel();
+        ctx.auth().set_external(Arc::new(Replaced {
+            reached: reached_tx,
+            revoked: std::sync::Mutex::new(revoked),
+        }));
+        let revoking = {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                reached.recv().unwrap();
+                assert!(ctx.apply_file_token(None));
+                let _ = revoked_tx.send(());
+            })
+        };
+        let keys = cua_relay::assertion::RelayKey::generate();
+        let _ = ctx.attach_relay(
+            "ws://127.0.0.1:9",
+            "token",
+            "machine-1",
+            &keys.jwks().to_string(),
+            "alice",
+            "",
+        );
+        revoking.join().unwrap();
+        assert_no_relay(&ctx);
     }
 
     #[tokio::test]

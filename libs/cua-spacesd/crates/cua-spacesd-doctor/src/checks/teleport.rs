@@ -12,8 +12,8 @@
 //!   whose provider is not the app asked for). Every bundle it sends is
 //!   refused before an importer runs, so no profile is written.
 //! - `teleport.import.fixture`: a canned Firefox bundle imported by the
-//!   same importer code cua-spacesd links, into a throwaway home under the
-//!   doctor's scratch directory, with process and keychain effects faked.
+//!   same importer code cua-spacesd links, into a throwaway home of the
+//!   doctor's own, with process and keychain effects faked.
 //! - `teleport.receive_files` (effectful): a real file transfer into a
 //!   per-run subdirectory of the guest user's Downloads (ignore rules,
 //!   chunked upload with a duplicate, rename on conflict, abort), checked
@@ -83,22 +83,16 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         .await;
     }
     if advertised.iter().any(|a| a == "firefox") {
-        let home = std::path::Path::new(&ctx.scratch).join("teleport-home");
         rec.run(
             "teleport.import.fixture",
             &["feature:teleport.firefox"],
             Duration::from_secs(30),
-            async move {
-                let result = tokio::task::spawn_blocking({
-                    let home = home.clone();
-                    move || import_fixture(&home)
-                })
-                .await
-                .unwrap_or_else(|e| {
-                    Check::new("teleport.import.fixture", Status::Fail, e.to_string())
-                });
-                let _ = tokio::fs::remove_dir_all(&home).await;
-                result
+            async {
+                tokio::task::spawn_blocking(import_into_temporary_home)
+                    .await
+                    .unwrap_or_else(|e| {
+                        Check::new("teleport.import.fixture", Status::Fail, e.to_string())
+                    })
             },
         )
         .await;
@@ -342,6 +336,23 @@ pub async fn import_verify(client: &SpacesdClient, app: &str, nonce: &str) -> Ch
             problems.join("; ")
         },
     )
+}
+
+/// [`import_fixture`] in a new directory only the doctor can write to. Not the
+/// scratch directory: that one is the service's user's, who could put a link
+/// to someone's real home there for a root doctor to import into.
+fn import_into_temporary_home() -> Check {
+    match tempfile::Builder::new()
+        .prefix("cua-doctor-teleport-")
+        .tempdir()
+    {
+        Ok(home) => import_fixture(home.path()),
+        Err(e) => Check::new(
+            "teleport.import.fixture",
+            Status::Fail,
+            format!("temporary directory: {e}"),
+        ),
+    }
 }
 
 /// Imports a canned Firefox bundle into `home` with the linked importer
@@ -710,5 +721,57 @@ mod tests {
         ] {
             assert!(!is_own_destination(destination, own), "{destination}");
         }
+    }
+
+    /// The scratch directory is made by the service, so its user can put a
+    /// link in it before a root doctor gets here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_fixture_is_not_imported_through_the_scratch_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (scratch, victim) = (dir.path().join("scratch"), dir.path().join("root"));
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, scratch.join("teleport-home")).unwrap();
+
+        // The selected check makes no calls.
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", service.local_addr().unwrap());
+        let mut connect = cua_spacesd_client::ConnectOptions::parse(&url).unwrap();
+        connect.probe = false;
+        let ctx = Ctx {
+            client: SpacesdClient::connect(connect).await.unwrap(),
+            token: None,
+            print_config: Default::default(),
+            driver_version: Default::default(),
+            caps: pb::GetCapabilitiesResponse {
+                features: vec![pb::Feature {
+                    name: "teleport.firefox".into(),
+                    supported: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            manifest: crate::Loaded::read(&dir.path().join("none.json")),
+            options: crate::Options {
+                only: vec!["teleport.import.fixture".into()],
+                ..Default::default()
+            },
+            nonce: "n4".into(),
+            scratch: scratch.to_string_lossy().into_owned(),
+            runtime: String::new(),
+            init: String::new(),
+            fixtures: Default::default(),
+            fidelity: Default::default(),
+            deadline: std::time::Instant::now() + Duration::from_secs(60),
+            started_wall: std::time::SystemTime::now(),
+        };
+        let mut rec = Recorder::new(&ctx, None);
+        run(&ctx, &mut rec).await;
+        let check = rec.checks.last().expect("the check ran");
+        assert_eq!(check.id, "teleport.import.fixture");
+        assert_eq!(check.status, Status::Pass, "{}", check.message);
+        let written = std::fs::read_dir(&victim).unwrap().count();
+        assert_eq!(written, 0, "the import followed the planted link");
     }
 }

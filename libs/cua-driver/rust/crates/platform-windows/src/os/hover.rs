@@ -5,7 +5,9 @@
 //! the real pointer; an app sees nothing of the others.
 
 use super::{blocking, target::cursor_key, Native};
-use crate::input::mouse::{move_cursor_desktop, DesktopPointerMove};
+use crate::input::mouse::{
+    is_winui_popup_at_point, move_cursor_desktop_popup, set_cursor_pos_desktop, DesktopPointerMove,
+};
 use cua_driver_core::{
     action_record::{ActionAttempt, ActionFallback, ActionTransport, ActualDelivery},
     os::{notes, Aimed, DeliveryOutcome, Hover, Input, Refusal, Sent},
@@ -51,7 +53,12 @@ impl Native {
         let (x, y) = input
             .call
             .desktop_pixel(input.point.unwrap_or_default(), f64::trunc);
-        let moved = blocking(move || move_cursor_desktop(x, y)).await??;
+        let moved = if is_winui_popup_at_point(x, y) {
+            blocking(move || move_cursor_desktop_popup(x, y)).await??
+        } else {
+            set_cursor_pos_desktop(x, y)?;
+            DesktopPointerMove::SetCursorPos
+        };
         Ok(desktop_hover_outcome(moved))
     }
 

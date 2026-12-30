@@ -1339,19 +1339,23 @@ pub(crate) enum DesktopPointerMove {
     SetCursorPosFallback,
 }
 
-/// A desktop hover can fall back to moving the cursor without pressing.
-pub(crate) fn move_cursor_desktop(x: i32, y: i32) -> Result<DesktopPointerMove> {
-    let moved = if is_winui_popup_hwnd(root_at_point(x, y)) {
-        if move_pointer_for_winui_popup((x, y))? {
-            return Ok(DesktopPointerMove::SendInput);
-        }
-        DesktopPointerMove::SetCursorPosFallback
-    } else {
-        DesktopPointerMove::SetCursorPos
-    };
+pub(crate) fn is_winui_popup_at_point(x: i32, y: i32) -> bool {
+    is_winui_popup_hwnd(root_at_point(x, y))
+}
+
+pub(crate) fn set_cursor_pos_desktop(x: i32, y: i32) -> Result<()> {
     unsafe { SetCursorPos(x, y) }
-        .map_err(|error| anyhow::anyhow!("SetCursorPos({x}, {y}) failed: {error}"))?;
-    Ok(moved)
+        .map_err(|error| anyhow::anyhow!("SetCursorPos({x}, {y}) failed: {error}"))
+}
+
+/// Move the pointer onto a WinUI popup for a desktop hover, falling back to
+/// `SetCursorPos` when the injected move does not reach `(x, y)`.
+pub(crate) fn move_cursor_desktop_popup(x: i32, y: i32) -> Result<DesktopPointerMove> {
+    if move_pointer_for_winui_popup((x, y))? {
+        return Ok(DesktopPointerMove::SendInput);
+    }
+    set_cursor_pos_desktop(x, y)?;
+    Ok(DesktopPointerMove::SetCursorPosFallback)
 }
 
 /// Classify a `WM_NCHITTEST` result into the non-client regions where a

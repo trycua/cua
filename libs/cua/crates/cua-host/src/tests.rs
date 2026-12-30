@@ -281,6 +281,76 @@ async fn direct_setup_serves_with_a_local_token_and_stop_stops_the_service() {
     assert!(!host.paths().dir.exists());
 }
 
+/// A direct host, set up and then stopped by its owner.
+async fn stopped_direct_host(f: &Fixture) -> Host {
+    let host = f.host();
+    let mut opts = SetupOptions::direct("10.1.2.3:3211".parse().unwrap());
+    opts.driver_bin = Some(f.driver.clone());
+    host.setup(opts, &NoAccount).await.unwrap();
+    host.stop_sharing().await.unwrap();
+    f.manager.calls.lock().unwrap().clear();
+    host
+}
+
+/// In direct mode only the service being down keeps clients out, and an
+/// installed service starts again at the next login: a stop takes it out,
+/// and starting puts it back.
+#[tokio::test]
+async fn a_stopped_direct_host_does_not_come_back_at_login() {
+    let f = fixture();
+    let host = stopped_direct_host(&f).await;
+    let state = f.manager.state();
+    assert!(!state.installed && !state.running, "{state:?}");
+    // Stopping again does not ask the runner to stop what is gone, which
+    // systemd and Windows answer with an error.
+    host.stop_sharing().await.unwrap();
+    let calls = f.manager.calls.lock().unwrap().clone();
+    assert!(!calls.contains(&"stop".to_string()), "{calls:?}");
+
+    let started = host.start_sharing().await.unwrap();
+    assert!(started.sharing && started.service.installed && started.service.running);
+}
+
+/// Changing a setting of a stopped direct host does not install its
+/// service; starting it runs it with the new settings.
+#[tokio::test]
+async fn a_settings_change_leaves_a_stopped_direct_host_uninstalled() {
+    let f = fixture();
+    let host = stopped_direct_host(&f).await;
+    let change = HostSettingsChange {
+        provide_spaces: Some(true),
+        ..Default::default()
+    };
+    let status = host.configure(change).await.unwrap();
+    assert!(!status.sharing);
+    assert!(!f.manager.state().installed);
+
+    host.start_sharing().await.unwrap();
+    let spec = f.manager.spec.lock().unwrap().clone().unwrap();
+    assert!(spec.args.iter().any(|a| a == "--direct-host-policy"));
+}
+
+/// Moving the service off an old name (every app update checks) does not
+/// share a direct host its owner stopped, and takes out a service that a
+/// stop by an older build left installed.
+#[tokio::test]
+async fn an_old_service_name_does_not_restart_a_stopped_direct_host() {
+    let f = fixture();
+    let host = stopped_direct_host(&f).await;
+    *f.manager.legacy_names.lock().unwrap() = vec!["cua-spacesd-host-e9140ee2".into()];
+    host.migrate_service_names().unwrap();
+    let state = f.manager.state();
+    assert!(!state.installed && !state.running, "{state:?}");
+
+    // As an older build left it, started again by a login.
+    let spec = host.service_spec(&host.config().unwrap().unwrap());
+    f.manager.install(&spec).unwrap();
+    f.manager.start().unwrap();
+    host.migrate_service_names().unwrap();
+    let state = f.manager.state();
+    assert!(!state.installed && !state.running, "{state:?}");
+}
+
 #[tokio::test]
 async fn relay_usage_is_none_where_the_relay_does_not_meter() {
     let relay = FakeRelay::start().await;
@@ -1829,7 +1899,10 @@ async fn start_sharing_direct_stops_service_when_confirm_running_fails() {
     scripted.fail_next_start_after(0);
     let err = host.start_sharing().await.unwrap_err();
     assert!(err.to_string().contains("did not start"), "{err}");
-    assert_eq!(*f.manager.calls.lock().unwrap(), vec!["start", "stop"]);
+    assert_eq!(
+        *f.manager.calls.lock().unwrap(),
+        vec!["install", "start", "stop", "uninstall"]
+    );
     assert!(!host.config().unwrap().unwrap().sharing);
     assert!(!host.status().await.unwrap().service.running);
 }

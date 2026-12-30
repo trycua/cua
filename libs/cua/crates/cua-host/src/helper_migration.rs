@@ -52,8 +52,8 @@ pub struct MigrationFacts {
     /// The config's runner (`None`: not configured, or a name this build
     /// does not know).
     pub runner: Option<RunnerKind>,
-    /// Relay sharing is paused while signed out (the service is
-    /// uninstalled on purpose).
+    /// Relay sharing is paused while signed out, or a direct host is
+    /// stopped (the service is uninstalled on purpose).
     pub paused: bool,
     /// What is left of the old LaunchAgent.
     pub legacy: LegacyAgent,
@@ -75,8 +75,8 @@ pub enum MigrationPlan {
     Nothing(&'static str),
     /// The helper is in use; remove what is left of the old agent.
     RemoveLeftovers,
-    /// The service is uninstalled while signed out: switch the runner and
-    /// remove the old agent; resuming starts the helper.
+    /// The service is uninstalled while paused or stopped: switch the
+    /// runner and remove the old agent; resuming starts the helper.
     SwitchPaused,
     /// Stop the old agent, start the helper, check it, keep it or roll
     /// back.

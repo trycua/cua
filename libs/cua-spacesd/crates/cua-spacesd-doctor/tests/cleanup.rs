@@ -28,6 +28,9 @@ struct Guest {
     /// What AttachVolume does.
     attach: Attach,
     detached: Vec<String>,
+    /// What else is in the directory of the mount point (which the desktop
+    /// user can write to) when AttachVolume is called.
+    beside_mount: Vec<std::ffi::OsString>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -150,9 +153,15 @@ impl VolumeService for Fake {
     ) -> Reply<pb::AttachVolumeResponse> {
         let attach = {
             let mut guest = self.0.lock().unwrap();
+            let mount_path = request.into_inner().mount_path;
+            let shared = std::path::Path::new(&mount_path).parent().unwrap();
+            guest.beside_mount = std::fs::read_dir(shared)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
             guest.volume = Some(match guest.attach {
                 Attach::UserIsFaster => ("vol-user".into(), "/volume".into()),
-                Attach::NoAnswer => ("vol-doctor".into(), request.into_inner().mount_path),
+                Attach::NoAnswer => ("vol-doctor".into(), mount_path),
             });
             guest.attach
         };
@@ -260,4 +269,17 @@ async fn a_volume_attached_without_an_answer_is_detached() {
     let guest = guest.lock().unwrap();
     assert_eq!(guest.detached, ["vol-doctor"]);
     assert!(guest.volume.is_none());
+}
+
+/// The doctor may be root, and every user can write where the mount point
+/// goes: a link planted there in place of the volume's own files would be
+/// followed.
+#[tokio::test]
+async fn the_volumes_own_files_are_not_beside_the_mount_point() {
+    let (client, guest) = serve(Guest::default()).await;
+    let work = Duration::from_secs(20);
+    checks::volume::mount_round_trip(&client, "n3", work).await;
+    let guest = guest.lock().unwrap();
+    assert!(guest.volume.is_some(), "AttachVolume was called");
+    assert!(guest.beside_mount.is_empty(), "{:?}", guest.beside_mount);
 }

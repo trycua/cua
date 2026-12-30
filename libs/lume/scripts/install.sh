@@ -123,6 +123,17 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+case "$LUME_PORT" in
+  ''|*[!0-9]*|??????*)
+    echo "${RED}Error: --port must be between 1 and 65535, got '$LUME_PORT'.${NORMAL}" >&2
+    exit 2
+    ;;
+esac
+if [ "$LUME_PORT" -lt 1 ] || [ "$LUME_PORT" -gt 65535 ]; then
+  echo "${RED}Error: --port must be between 1 and 65535, got '$LUME_PORT'.${NORMAL}" >&2
+  exit 2
+fi
+
 RELEASE_CHANNEL_PATH="$LUME_HOME/release-channel"
 if [ "$LUME_CHANNEL_EXPLICIT" = true ] && [ -n "$LUME_VERSION" ]; then
   echo "${RED}Error: --channel cannot be combined with LUME_VERSION; exact pins do not change saved channel state.${NORMAL}" >&2
@@ -432,6 +443,8 @@ persist_release_channel() {
 # Install the verified app
 install_binary() {
   mkdir -p "$INSTALL_DIR"
+  # The LaunchAgent starts in another directory, so a relative path would not work.
+  INSTALL_DIR=$(CDPATH='' cd -- "$INSTALL_DIR" && pwd)
   mkdir -p "$APP_INSTALL_DIR"
 
   if [ -d "$INSTALL_DIR/lume" ] && [ ! -L "$INSTALL_DIR/lume" ]; then
@@ -552,6 +565,11 @@ prepare_daemon_logs() {
   rm -f /tmp/lume_daemon.error.log 2>/dev/null || true
 }
 
+# Print $1 as XML text: a path may contain `&` or `<`.
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
 # Load the Lume daemon LaunchAgent into this user's GUI session, and fail
 # unless launchd has it. `launchctl load` targets the caller's own session,
 # which over SSH is not the GUI one: launchd refuses it, yet `load` exits 0.
@@ -657,7 +675,7 @@ main() {
     <string>$SERVICE_NAME</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$LUME_BIN</string>
+        <string>$(xml_escape "$LUME_BIN")</string>
         <string>serve</string>
         <string>--port</string>
         <string>$LUME_PORT</string>
@@ -667,18 +685,18 @@ main() {
     <key>KeepAlive</key>
     <true/>
     <key>WorkingDirectory</key>
-    <string>$HOME</string>
+    <string>$(xml_escape "$HOME")</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin</string>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$(xml_escape "$HOME")/.local/bin</string>
         <key>HOME</key>
-        <string>$HOME</string>
+        <string>$(xml_escape "$HOME")</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>$LOG_DIR/lume_daemon.log</string>
+    <string>$(xml_escape "$LOG_DIR")/lume_daemon.log</string>
     <key>StandardErrorPath</key>
-    <string>$LOG_DIR/lume_daemon.error.log</string>
+    <string>$(xml_escape "$LOG_DIR")/lume_daemon.error.log</string>
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>SessionType</key>

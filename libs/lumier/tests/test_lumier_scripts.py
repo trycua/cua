@@ -245,6 +245,23 @@ class LumierScripts(unittest.TestCase):
         self.assertFalse((self.tmp / "injected").exists())
         self.assertNotIn(password, (self.tmp / "ssh.log").read_text())
 
+    def test_a_user_script_that_reads_stdin_leaves_the_hook_its_own(self):
+        shared = self.tmp / "vm shared"
+        (shared / "lifecycle").mkdir(parents=True)
+        (shared / "lifecycle" / "on-logon.sh").write_text("#!/bin/bash\ncat\nexit 3\n")
+        hook = (SRC / "hooks" / "on-logon.sh").read_text(encoding="utf-8")
+        hook = hook.replace("/Volumes/My Shared Files", str(shared))
+        (self.tmp / "hook.sh").write_text(hook)
+        result = self.bash(f'execute_remote_script h u p "{self.tmp}/hook.sh" pw data')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "[VM] Executing user lifecycle script",
+                "[VM] User lifecycle script failed with exit code: 3",
+            ],
+        )
+
     def test_a_failed_hook_is_reported_and_leaves_the_vm_running(self):
         script = f'execute_remote_script h u p "{self.tmp}/hook.sh" pw ""'
         self.assertEqual(self.bash(script, SSH_FAILS="1").returncode, 1)

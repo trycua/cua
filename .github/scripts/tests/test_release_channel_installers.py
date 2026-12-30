@@ -254,7 +254,7 @@ def test_lume_daemon_logs_are_private_to_the_user(tmp_path: Path):
     assert logs.stat().st_mode & 0o777 == 0o700
     for name in ("lume_daemon.log", "lume_daemon.error.log"):
         assert (logs / name).stat().st_mode & 0o777 == 0o600
-        assert f"<string>$LOG_DIR/{name}</string>" in source
+        assert f'<string>$(xml_escape "$LOG_DIR")/{name}</string>' in source
     assert 'LOG_DIR="$HOME/Library/Logs/lume"' in source
     assert "<string>/tmp/" not in source
 

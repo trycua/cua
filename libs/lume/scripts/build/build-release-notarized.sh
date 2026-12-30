@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# A failed step must not go on to sign and ship what an earlier build left.
+set -e
+
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -164,7 +167,7 @@ if [ "$LOG_LEVEL" = "minimal" ] || [ "$LOG_LEVEL" = "none" ]; then
       --apple-id "${APPLE_ID}" \
       --team-id "${TEAM_ID}" \
       --password "${APP_SPECIFIC_PASSWORD}" \
-      --wait 2>&1)
+      --wait 2>&1) || true
 
   # Check if notarization was successful
   if echo "$NOTARY_OUTPUT" | grep -q "status: Accepted"; then

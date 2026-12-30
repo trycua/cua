@@ -59,10 +59,11 @@ final class SharedVM {
         return vm
     }
 
+    /// Every VM that runs in this process.
+    var liveVMs: [VM] { entries.values.compactMap(\.vm).filter(\.isRunActive) }
+
     /// Every VM named `name` that runs in this process.
-    func liveVMs(named name: String) -> [VM] {
-        entries.values.compactMap(\.vm).filter { $0.isRunActive && $0.name == name }
-    }
+    func liveVMs(named name: String) -> [VM] { liveVMs.filter { $0.name == name } }
 
     /// The name of a VM other than the one in `directory` that this process
     /// runs with MAC address `mac`.
@@ -304,9 +305,22 @@ final class LumeController {
 
     /// The VMs whose guests are running, across all storage locations unless
     /// `storage` names one. A guest that shut itself down is not counted as running.
+    ///
+    /// Without `storage`, that includes the VMs this process runs that `list`
+    /// does not discover: those in ephemeral storage or a storage path, and
+    /// those whose disk is kept elsewhere. They use the host like any other.
     @MainActor
     public func runningVMs(storage: String? = nil) throws -> [VMDetails] {
-        try list(storage: storage).filter { $0.status == "running" }
+        let listed = try list(storage: storage).filter { $0.status == "running" }
+        guard storage == nil else { return listed }
+        let discovered = Swift.Set(try home.getAllVMDirectories().map(\.directory.canonicalPath))
+        let others = SharedVM.shared.liveVMs
+            .filter { !discovered.contains($0.vmDirContext.dir.canonicalPath) }
+            .compactMap {
+                getVMDetailsLightweight(
+                    vmDir: $0.vmDirContext.dir, locationName: $0.vmDirContext.storage ?? "home")
+            }
+        return listed + others
     }
 
     /// Lists all virtual machines in the system
@@ -316,9 +330,10 @@ final class LumeController {
         do {
             if let storage = storage {
                 // If storage is specified, only return VMs from that location
-                if storage.contains("/") || storage.contains("\\") {
-                    // Direct path - check if it exists
-                    let directory = Path(storage)
+                if storage == Home.ephemeralStorage || Self.isPath(storage) {
+                    // A directory that is no configured location - check if it exists
+                    let directory =
+                        storage == Home.ephemeralStorage ? Home.ephemeralDirectory : Path(storage)
                     if !directory.exists() {
                         // Return empty array if the path doesn't exist
                         return []
@@ -338,7 +353,8 @@ final class LumeController {
                         }
 
                         let vmName = subdir.lastPathComponent
-                        guard let vmDir = try? home.getVMDirectoryFromPath(vmName, storagePath: storage),
+                        guard let vmDir = try? home.getVMDirectoryFromPath(
+                            vmName, storagePath: directory.path),
                               vmDir.initialized() else {
                             return nil
                         }

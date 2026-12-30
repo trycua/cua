@@ -32,8 +32,10 @@ if [ -f "$USER_ON_LOGON_SCRIPT_PATH" ]; then
     # Make script executable
     chmod +x "$USER_ON_LOGON_SCRIPT_PATH"
     
-    # Execute the user script in a subshell with error output captured
-    "$USER_ON_LOGON_SCRIPT_PATH" "$VNC_PASSWORD" "$HOST_SHARED_PATH" 2>&1
+    # Execute the user script in a subshell with error output captured. Its
+    # input is empty: this hook arrives over stdin (execute_remote_script), so
+    # a user script that reads stdin would take the rest of the hook.
+    "$USER_ON_LOGON_SCRIPT_PATH" "$VNC_PASSWORD" "$HOST_SHARED_PATH" 2>&1 </dev/null
     
     # Capture exit code
     USER_SCRIPT_EXIT_CODE=$?

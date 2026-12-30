@@ -106,3 +106,26 @@ async def test_probe_is_bounded(monkeypatch):
     # Port 1 on loopback: nothing listens, the connect is refused at once.
     problem = await interact._probe_display("http://127.0.0.1:1/viewer/")
     assert problem and "Connect" in problem
+
+
+def test_interact_runs_plain_task_functions(cli_env, browser, tmp_path, capsys):
+    task = tmp_path / "plain"
+    task.mkdir()
+    (task / "main.py").write_text(
+        "import cua_bench as cb\n"
+        '@cb.tasks_config(split="train")\n'
+        "def load():\n"
+        '    return [cb.Task(description="d", computer={"provider": "native"})]\n'
+        '@cb.setup_task(split="train")\n'
+        "def setup(task_cfg, session):\n"
+        '    print("setup ran")\n'
+        '@cb.solve_task(split="train")\n'
+        "def solve(task_cfg, session):\n"
+        '    print("solve ran")\n'
+        '@cb.evaluate_task(split="train")\n'
+        "def evaluate(task_cfg, session):\n"
+        "    return 0.75\n"
+    )
+    assert run_cb(["interact", str(task), "--no-wait", "--oracle"]) == 0
+    out = capsys.readouterr().out
+    assert "setup ran" in out and "solve ran" in out and "0.75" in out

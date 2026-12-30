@@ -355,6 +355,15 @@ def test_build_jobs_resolves_specs(task_dir, tmp_path, monkeypatch):
     assert jobs[0].session_id == "task-r1-write_env-v0"
 
 
+@pytest.mark.parametrize("count", [0, -1])
+def test_build_jobs_refuses_fewer_than_one_variant(task_dir, tmp_path, count):
+    from cua_bench.cli.commands import run as run_cmd
+
+    args = SimpleNamespace(dataset_path=str(task_dir.parent), task_filter=None, max_variants=count)
+    with pytest.raises(ValueError, match="--max-variants must be at least 1"):
+        run_cmd.build_jobs(args, "r1", tmp_path / "out", Target(on="local"), "dataset")
+
+
 def test_session_status_without_docker(tmp_path):
     from cua_bench.sessions.status import session_status
 

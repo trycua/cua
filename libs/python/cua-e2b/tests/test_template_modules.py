@@ -104,6 +104,8 @@ def test_log_entries_strip_ansi_and_print_like_e2bs():
     entry = e2b.LogEntry(now, "info", "\x1b[31mred\x1b[0m text \x1b]0;title\x07")
     assert entry.message == "red text "
     assert str(entry) == "[2026-01-02T03:04:05] [info] red text "
+    link = "\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ and more"  # ended by ESC \\, not BEL
+    assert e2b.LogEntry(now, "info", link + " \x1b]0;t\x07end").message == "link and more end"
     assert e2b.LogEntryStart(now, message="s").level == "debug"
     assert e2b.LogEntryEnd(timestamp=now, message="e").level == "debug"
 

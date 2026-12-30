@@ -182,6 +182,8 @@ async def _run_phases(
     result: EpisodeResult,
 ) -> None:
     """Setup, agent and evaluation; fills ``result`` as each phase ends."""
+    from ..environment import call_function
+
     timing = result.timing
     setup_started = _now()
     if session is None:
@@ -205,7 +207,7 @@ async def _run_phases(
             print(f"✓ Desktop ready in {time.perf_counter() - waited:.2f}s")
         t0 = time.perf_counter()
         if env.setup_task_fn:
-            await env.setup_task_fn(task_cfg, session)
+            await call_function(env.setup_task_fn, task_cfg, session)
         await asyncio.sleep(2.0)
         shot = await _screenshot(session)
         elapsed = time.perf_counter() - t0
@@ -226,7 +228,7 @@ async def _run_phases(
         print("ℹ Dump mode: skipping solver")
     elif opts.oracle:
         if env.solve_task_fn:
-            await env.solve_task_fn(task_cfg, session)
+            await call_function(env.solve_task_fn, task_cfg, session)
             shot = await _screenshot(session)
             print("✓ Solution complete")
             _record(env, "solve", {"completed": True}, [shot])
@@ -263,7 +265,7 @@ async def _run_phases(
     timing["agent"] = (agent_started, _now())
     if env.evaluate_task_fn:
         verify_started = _now()
-        evaluation = await env.evaluate_task_fn(task_cfg, session)
+        evaluation = await call_function(env.evaluate_task_fn, task_cfg, session)
         timing["verifier"] = (verify_started, _now())
         result.evaluation = evaluation
         result.reward = reward_of(evaluation)

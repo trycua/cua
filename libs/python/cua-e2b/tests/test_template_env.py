@@ -3,13 +3,25 @@ shell on a profile of the test's own. Also what a failed fork leaves behind."""
 
 from __future__ import annotations
 
+import io
 import subprocess
+import tarfile
 import types
 
 import pytest
 from e2b._backend import CuaMachine
 from e2b.sandbox_async.main import AsyncSandbox
 from e2b.template import _engine
+
+
+def _archive(**files):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as tar:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return data.getvalue()
 
 
 @pytest.fixture
@@ -46,7 +58,16 @@ def build(tmp_path, monkeypatch):
         assert r.returncode == 0, (command, r.stderr)
         return r
 
-    sandbox = types.SimpleNamespace(sandbox_id="b", commands=types.SimpleNamespace(run=run))
+    async def write(path, content, **_):
+        target = home / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    sandbox = types.SimpleNamespace(
+        sandbox_id="b",
+        commands=types.SimpleNamespace(run=run),
+        files=types.SimpleNamespace(write=write),
+    )
 
     async def nothing(*_):
         pass
@@ -57,10 +78,12 @@ def build(tmp_path, monkeypatch):
     sandbox.create_snapshot = sandbox.kill = nothing
     monkeypatch.setattr(AsyncSandbox, "create", create)
 
-    async def go(*steps, parent=None):
-        spec = {"steps": [{"type": t, "args": list(a)} for t, *a in steps]}
+    async def go(*steps, parent=None, files=None):
+        spec = {"steps": [{"type": t, "args": list(a), "filesHash": a[0]} for t, *a in steps]}
         spec["fromTemplate" if parent else "fromImage"] = parent or "ubuntu"
-        record = types.SimpleNamespace(template_id="t", build_id="b", resources={}, files={})
+        record = types.SimpleNamespace(
+            template_id="t", build_id="b", resources={}, files=files or {}
+        )
         await _engine._vm_build(record, spec, lambda *_: None)
         return lambda command: shell(command).stdout
 
@@ -100,6 +123,35 @@ async def test_a_child_template_keeps_the_env_and_workdir_of_its_parent(build, t
     # a build from an image starts clean
     probe = await build(("ENV", "B", "3"))
     assert probe('echo "$A $B"').strip() == "3"
+
+
+async def test_relative_paths_are_below_the_workdir(build, tmp_path):
+    app = tmp_path / "app"
+    probe = await build(
+        ("WORKDIR", str(app)),
+        ("COPY", "a.txt", "."),
+        ("COPY", "a.txt", "conf/b.txt"),
+        ("WORKDIR", "sub"),
+        ("COPY", "a.txt", "../c.txt"),
+        ("RUN", "pwd > where"),
+        files={"a.txt": _archive(**{"a.txt": b"A"})},
+    )
+    assert probe("pwd").strip() == str(app / "sub")
+    assert (app / "sub" / "where").read_text().strip() == str(app / "sub")
+    for name in ("a.txt", "conf/b.txt", "c.txt"):
+        assert (app / name).read_bytes() == b"A"
+
+
+async def test_without_a_workdir_relative_paths_are_where_commands_run(build, tmp_path):
+    await build(("COPY", "a.txt", "."), files={"a.txt": _archive(**{"a.txt": b"A"})})
+    assert (tmp_path / "home" / "a.txt").read_bytes() == b"A"
+
+
+async def test_a_file_copied_to_a_directory_lands_inside_it(build, tmp_path):
+    there = tmp_path / "there"
+    there.mkdir()
+    await build(("COPY", "a.txt", str(there)), files={"a.txt": _archive(**{"a.txt": b"A"})})
+    assert (there / "a.txt").read_bytes() == b"A"
 
 
 class _Sandboxes:

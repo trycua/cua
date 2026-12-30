@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -123,12 +124,20 @@ async def test_kicad_netlist_paths_are_literal(argv_of):
 
 async def test_windows_arguments_cannot_leave_their_quotes():
     command = await launched("godot", "windows", project_path="C:\\my game & calc")
-    assert command.endswith('--path "C:\\my game & calc"')
+    assert '--path "C:\\my game & calc"' in command
     for bad in ('x" & calc & "', "%COMSPEC%", "C:\\dir\\", "\\", "a\x00b", "a\nb", "a\rb"):
         with pytest.raises(ValueError):
             _shell.windows_arg(bad)
         with pytest.raises(ValueError):
             await launched("godot", "windows", project_path=bad)
+
+
+@pytest.mark.parametrize("app", ["godot", "unity"])
+async def test_windows_start_is_given_a_title_before_the_program(app):
+    """`start "C:\\a.exe"` opens a console window with that title and runs nothing."""
+    command = await launched(app, "windows", project_path="C:\\game")
+    starts = re.findall(r"\bstart .*?\.exe", command)
+    assert starts and all(re.match(r'start "" /B "%', start) for start in starts)
 
 
 async def test_photoshop_default_prefix_is_in_the_home_directory(argv_of):

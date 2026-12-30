@@ -290,11 +290,11 @@ def build_jobs(
         if not tasks:
             raise FileNotFoundError(f"No tasks found in {dataset_path}")
         max_variants = getattr(args, "max_variants", None)
+        if max_variants is not None and max_variants < 1:
+            raise ValueError("--max-variants must be at least 1")
         selected = []
         for task_path in tasks:
-            variants = _task_variants(task_path)
-            if max_variants:
-                variants = variants[:max_variants]
+            variants = _task_variants(task_path)[:max_variants]
             selected += [(task_path, i, cfg) for i, cfg in enumerate(variants)]
 
     attempts = int(getattr(args, "attempts", 1) or 1)

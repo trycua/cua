@@ -101,6 +101,22 @@ def test_a_schematic_is_scored_on_components_alone():
     assert compare_schematic_to_netlist(SCHEMATIC, _netlist("C1", "1u", "C", nets="")) == 0.0
 
 
+def test_the_units_of_a_part_are_one_component():
+    def sheet(*units, ref="U1"):
+        placed = (
+            f'(symbol (lib_id "Amplifier_Operational:TL072") (unit {unit})'
+            f' (property "Reference" "{ref}") (property "Value" "TL072"))'
+            for unit in units
+        )
+        return f"(kicad_sch {' '.join(placed)})"
+
+    reference = _netlist("U1", "TL072", "TL072", nets="").replace("Device", "Amplifier_Operational")
+    assert compare_schematic_to_netlist(sheet(1, 2, 3), reference) == 1.0
+    # The same unit twice is two parts, and "U?" may be any part.
+    assert compare_schematic_to_netlist(sheet(1, 1), reference) < 1.0
+    assert compare_schematic_to_netlist(sheet(1, 2, ref="U?"), reference) < 1.0
+
+
 @pytest.mark.parametrize("old", ['"Device:R"', '"R1"', '"1k"'])
 def test_a_malformed_schematic_is_graded_not_an_error(old):
     assert compare_schematic_to_netlist(SCHEMATIC.replace(old, "(x)"), _netlist()) == 0.0
@@ -229,6 +245,19 @@ def test_one_variant_never_stops_the_batch(tmp_path, monkeypatch, evaluate, stat
     assert (odd.status, odd.reward) == (status, reward)
     assert (good.status, good.reward) == ("completed", 1.0)
     assert json.loads((tmp_path / "odd-out" / "result.json").read_text())["status"] == status
+
+
+async def test_task_functions_may_be_plain_functions(tmp_path):
+    called = []
+    env = types.SimpleNamespace(
+        tasks_config_fn=lambda: [types.SimpleNamespace(description="d", metadata={})],
+        setup_task_fn=lambda task_cfg, session: called.append("setup"),
+        solve_task_fn=lambda task_cfg, session: called.append("solve"),
+        evaluate_task_fn=lambda task_cfg, session: 1.0,
+    )
+    result = await run_episode(env, 0, AgentOptions(oracle=True), tmp_path, session=object())
+    assert (result.success, result.reward, result.error) == (True, 1.0, None)
+    assert called == ["setup", "solve"]
 
 
 async def test_a_negative_variant_is_out_of_range(tmp_path):

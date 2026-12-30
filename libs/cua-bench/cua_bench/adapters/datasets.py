@@ -74,6 +74,11 @@ def _verify(path: Path, sha256: Optional[str]) -> None:
         raise RuntimeError(f"{path}: sha256 does not match the pinned {sha256}")
 
 
+def _is_cached(dest: Path, sha256: Optional[str]) -> bool:
+    """A damaged file is not cached: it is downloaded again."""
+    return dest.is_file() and (not sha256 or sha256_of(dest) == sha256)
+
+
 def fetch_url(
     url: str,
     dest: Path,
@@ -82,7 +87,7 @@ def fetch_url(
     timeout: float = 300,
 ) -> Path:
     """``url`` into ``dest`` (skipped when present and matching ``sha256``)."""
-    if dest.is_file() and (sha256 is None or sha256_of(dest) == sha256):
+    if _is_cached(dest, sha256):
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "cua-bench", **(headers or {})})
@@ -111,8 +116,7 @@ def hf_file(
 ) -> Path:
     """One file of a Hugging Face dataset at a pinned ``revision`` (a commit sha)."""
     dest = cache_dir(name or repo.replace("/", "__")) / revision / filename
-    if dest.is_file():
-        _verify(dest, sha256)
+    if _is_cached(dest, sha256):
         return dest
     url = f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{filename}"
     page = f"https://huggingface.co/datasets/{repo}"

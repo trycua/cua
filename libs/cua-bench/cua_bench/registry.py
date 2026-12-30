@@ -362,6 +362,14 @@ def materialize(entry: DatasetEntry, root: Optional[Path] = None) -> Path:
         pins = [_validated(pin, require_name=not entry.path) for pin in pins]
     except RegistryError as error:
         raise RegistryError(f"{entry.ref}: {error}") from error
+    by_directory: dict[str, TaskRef] = {}
+    for pin in pins if not entry.path else ():
+        other = by_directory.setdefault(_safe(pin.name), pin)
+        if other != pin:
+            raise RegistryError(
+                f"{entry.ref}: tasks {other.name!r} and {pin.name!r} need the same "
+                f"directory name {_safe(pin.name)!r}"
+            )
     base = (root or cache_root()) / _cache_key(entry.ref, pins)
     if entry.path:
         pin = pins[0]

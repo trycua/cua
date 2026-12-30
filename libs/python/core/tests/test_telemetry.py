@@ -468,6 +468,70 @@ class TestOtelExport:
         assert b"typed-secret" not in trace
         assert b"Traceback" not in trace
 
+    def test_a_metrics_failure_does_not_lose_the_spans(self, collector, monkeypatch):
+        from cua_core.telemetry import otel
+
+        with otel.create_span("op"):
+            pass
+        monkeypatch.setattr(
+            otel._meter_provider, "shutdown", MagicMock(side_effect=RuntimeError("collector"))
+        )
+        otel._shutdown_otel()
+        assert [path for path, _, _ in collector] == ["/v1/traces"]
+
+
+class TestInterruptedCalls:
+    """A cancelled or interrupted call did not succeed."""
+
+    @pytest.fixture
+    def recorded(self, clean_env, monkeypatch):
+        from cua_core.telemetry import otel
+
+        calls: list = []
+        monkeypatch.setattr(otel, "_initialize_otel", lambda: False)
+        for name in ("record_operation", "record_error"):
+            monkeypatch.setattr(otel, name, lambda *a, _name=name, **k: calls.append((_name, a, k)))
+        return calls
+
+    def test_a_cancelled_async_call_is_an_error(self, recorded):
+        import asyncio
+
+        from cua_core.telemetry import otel
+
+        @otel.instrument_async("op")
+        async def cancelled():
+            raise asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(cancelled())
+        assert "CancelledError" in str(recorded) and "'success'" not in str(recorded)
+
+    def test_an_interrupted_sync_call_is_an_error(self, recorded):
+        from cua_core.telemetry import otel
+
+        @otel.instrument_sync("op")
+        def interrupted():
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            interrupted()
+        assert "KeyboardInterrupt" in str(recorded) and "'success'" not in str(recorded)
+
+    def test_the_span_of_an_interrupted_call_is_an_error(self, monkeypatch):
+        trace = pytest.importorskip("opentelemetry.trace")
+        from cua_core.telemetry import otel
+
+        span = MagicMock()
+        tracer = MagicMock()
+        tracer.start_as_current_span.return_value.__enter__.return_value = span
+        tracer.start_as_current_span.return_value.__exit__.return_value = False
+        monkeypatch.setattr(otel, "_initialize_otel", lambda: True)
+        monkeypatch.setattr(otel, "_tracer", tracer)
+        with pytest.raises(KeyboardInterrupt):
+            with otel.create_span("op"):
+                raise KeyboardInterrupt
+        span.set_status.assert_called_once_with(trace.StatusCode.ERROR)
+
 
 class TestPostHogQueue:
     """Events recorded while there is no client yet."""

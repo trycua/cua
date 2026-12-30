@@ -281,16 +281,14 @@ def _initialize_otel() -> bool:
 
 def _shutdown_otel() -> None:
     """Shutdown OpenTelemetry providers gracefully."""
-    global _meter_provider, _tracer_provider
-
-    try:
-        if _meter_provider is not None:
-            _meter_provider.shutdown()
-        if _tracer_provider is not None:
-            _tracer_provider.shutdown()
-        logger.debug("OpenTelemetry shutdown complete")
-    except Exception as e:
-        logger.debug(f"Error during OpenTelemetry shutdown: {e}")
+    # Each on its own: a metrics export that fails must not lose the last spans.
+    for provider in (_meter_provider, _tracer_provider):
+        if provider is None:
+            continue
+        try:
+            provider.shutdown()
+        except Exception as e:
+            logger.debug(f"Error during OpenTelemetry shutdown: {type(e).__name__}")
 
 
 def _get_sdk_version() -> str:
@@ -476,7 +474,7 @@ def create_span(
             _yielded = True
             try:
                 yield span
-            except Exception:
+            except BaseException:  # also a cancelled call
                 span.set_status(StatusCode.ERROR)
                 raise
     except Exception as e:
@@ -523,7 +521,7 @@ def instrument_async(
                 try:
                     result = await func(*args, **kwargs)
                     return result
-                except Exception as e:
+                except BaseException as e:  # also a cancelled call
                     status = "error"
                     error_type = type(e).__name__
                     raise
@@ -585,7 +583,7 @@ def instrument_sync(
                 try:
                     result = func(*args, **kwargs)
                     return result
-                except Exception as e:
+                except BaseException as e:  # also a cancelled call
                     status = "error"
                     error_type = type(e).__name__
                     raise

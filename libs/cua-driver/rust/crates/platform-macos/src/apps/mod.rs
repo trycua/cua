@@ -967,7 +967,7 @@ fn plist_value(plist: &CFDictionary, key: &str) -> Option<CFType> {
 
 fn plist_string(plist: &CFDictionary, key: &str) -> Option<String> {
     let value = plist_value(plist, key)?.downcast::<CFString>()?;
-    let value = value.to_string().trim().to_owned();
+    let value = crate::ax::bindings::lossy_string(&value).trim().to_owned();
     (!value.is_empty()).then_some(value)
 }
 
@@ -983,7 +983,7 @@ fn plist_flag(plist: &CFDictionary, key: &str) -> bool {
             && value.to_i64() == Some(1);
     }
     value.downcast::<CFString>().is_some_and(|value| {
-        let raw = value.to_string();
+        let raw = crate::ax::bindings::lossy_string(&value);
         let raw = raw.trim();
         raw == "1" || raw.eq_ignore_ascii_case("true")
     })

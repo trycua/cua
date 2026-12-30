@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
+    child_stdio::{opener, silent},
     input::{
         focus_report::{moves, FocusGuardReport},
         FocusSnapshot,
@@ -19,7 +20,7 @@ use cua_driver_core::{
 };
 use std::{
     collections::HashSet,
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 
@@ -155,7 +156,7 @@ fn start(launch: Launch) -> Result<Started, String> {
 }
 
 fn xdg_open(target: &str) -> std::io::Result<Child> {
-    Command::new("xdg-open").arg(target).spawn()
+    opener("xdg-open", target).spawn()
 }
 
 /// Start an executable plus arguments, such as an XDG `Exec=` value with its
@@ -168,13 +169,8 @@ fn spawn(command: &str, arguments: &[String]) -> std::io::Result<u32> {
     if chromium_family_program(program) && !arguments.contains(&ACCESSIBLE) {
         arguments.push(ACCESSIBLE);
     }
-    let child = Command::new(program)
+    let child = silent(&mut Command::new(program))
         .args(&arguments)
-        // In private-worker mode stdout is the JSON-RPC stream to the SDK, and
-        // an app that logs there would corrupt it.
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         // Accessibility for this child only: GNOME's global switch can start
         // Orca. A toolkit that does not need these ignores them.
         .env("ACCESSIBILITY_ENABLED", "1")

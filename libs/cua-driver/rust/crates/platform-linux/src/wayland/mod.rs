@@ -176,12 +176,6 @@ fn wl_sockets(dir: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// `command` cut off from this process's standard streams.
-fn silent(command: &mut std::process::Command) -> &mut std::process::Command {
-    let null = std::process::Stdio::null;
-    command.stdin(null()).stdout(null()).stderr(null())
-}
-
 /// The base directory `variable` names, else `default` in the home directory.
 fn xdg_home(variable: &str, default: &str) -> Option<std::path::PathBuf> {
     std::env::var_os(variable)
@@ -216,7 +210,7 @@ pub fn ensure_nested_session() {
             .env("WLR_HEADLESS_OUTPUTS", "1")
             .env_remove("WAYLAND_DISPLAY") // headless: do not nest into the host compositor
             .env_remove("DISPLAY");
-        match silent(&mut command).spawn() {
+        match crate::child_stdio::silent(&mut command).spawn() {
             Ok(child) => {
                 std::mem::forget(child); // keep the compositor alive for our lifetime
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);

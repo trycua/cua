@@ -15,6 +15,8 @@ name = "cua-launch-helper"
 path = "src/bin/cua_launch_helper.rs"
 
 [dependencies]
+# Agent configs are replaced in one step (`connect`).
+tempfile = "3"
 tokio = { workspace = true }
 serde = { workspace = true }
 # raw_value: a release catalog is signed over its payload text as sent.
@@ -106,7 +108,6 @@ cua-driver-testkit = { path = "../cua-driver-testkit" }
 jsonschema = { version = "0.46", default-features = false }
 tokio = { workspace = true, features = ["full"] }
 base64 = { workspace = true }
-tempfile = "3"
 serde_yaml_ng = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

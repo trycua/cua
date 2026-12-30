@@ -54,6 +54,25 @@ pub fn is_terminal_process_name(process_name: &str) -> bool {
     TERMINAL_PROCESS_NAMES.contains(&process_name)
 }
 
+/// The pty behind the terminal window `xid`: the ptys and the windows of one
+/// emulator pair up in the order they were opened. `ptys` names the pty of
+/// every process below the emulator, oldest process first, so each program a
+/// shell runs repeats its shell's. `None` unless every window has exactly one
+/// pty: with tabs or splits nothing says which one the window shows, and a
+/// guess would type into another shell.
+pub(crate) fn window_pty(windows: &[u64], xid: u64, ptys: &[u32]) -> Option<u32> {
+    let mut windows = windows.to_vec();
+    windows.sort_unstable();
+    let mut opened: Vec<u32> = Vec::new();
+    for pty in ptys {
+        if !opened.contains(pty) {
+            opened.push(*pty);
+        }
+    }
+    let at = windows.iter().position(|window| *window == xid)?;
+    (opened.len() == windows.len()).then(|| opened[at])
+}
+
 /// Returns `true` if either the instance or class field of `WM_CLASS`
 /// contains (case-insensitively) one of the known terminal-emulator
 /// substrings.
@@ -101,6 +120,24 @@ mod tests {
                 "terminal process {n:?} must match"
             );
         }
+    }
+
+    #[test]
+    fn a_window_keeps_its_own_pty_while_shells_run_programs() {
+        // Shells on ptys 4 and 7; the first one runs an editor and its helper.
+        let ptys = [4, 7, 4, 4];
+        assert_eq!(window_pty(&[0x20, 0x10], 0x10, &ptys), Some(4));
+        assert_eq!(window_pty(&[0x20, 0x10], 0x20, &ptys), Some(7));
+        // The editor can also be older than the second window's shell.
+        assert_eq!(window_pty(&[0x10, 0x20], 0x20, &[4, 4, 7]), Some(7));
+    }
+
+    #[test]
+    fn a_window_with_tabs_or_an_unknown_window_has_no_certain_pty() {
+        assert_eq!(window_pty(&[0x10], 0x10, &[4, 7]), None);
+        assert_eq!(window_pty(&[0x10, 0x20], 0x10, &[4]), None);
+        assert_eq!(window_pty(&[0x10], 0x30, &[4]), None);
+        assert_eq!(window_pty(&[], 0x10, &[]), None);
     }
 
     #[test]

@@ -144,6 +144,19 @@ fn outer(conn: &RustConnection, root: Window, mut id: Window) -> Result<Window> 
     anyhow::bail!("the X11 window hierarchy is too deep to verify")
 }
 
+/// QueryTree lists root children bottom first, including unmanaged popups.
+/// EWMH identifies the client in each frame, but may omit those popups or
+/// supply an unordered _NET_CLIENT_LIST. Take Z-order from the root alone.
+fn front_to_back(
+    children: Vec<Window>,
+    mut frames: HashMap<Window, Window>,
+) -> impl Iterator<Item = (Window, Window)> {
+    children.into_iter().rev().map(move |parent| {
+        let client = frames.remove(&parent).unwrap_or(parent);
+        (parent, client)
+    })
+}
+
 /// Called on the very connection reading the pixels, while holding the
 /// server grab. Never open another connection or invoke a compositor here.
 pub(crate) fn surfaces(conn: &RustConnection, root: Window) -> Result<Vec<CaptureWindow>> {
@@ -163,13 +176,12 @@ pub(crate) fn surfaces(conn: &RustConnection, root: Window) -> Result<Vec<Captur
     }
     let owners = OwnerResolver::new(conn);
     let mut windows = Vec::new();
-    for parent in children {
+    for (parent, id) in front_to_back(children, frames) {
         let attributes = conn.get_window_attributes(parent)?.reply()?;
         if attributes.map_state != MapState::VIEWABLE || attributes.class == WindowClass::INPUT_ONLY
         {
             continue;
         }
-        let id = frames.remove(&parent).unwrap_or(parent);
         let bounds = conn.get_geometry(parent)?.reply()?;
         let border = u32::from(bounds.border_width);
         let pid = owners.owner_pid(id);
@@ -190,4 +202,50 @@ pub(crate) fn surfaces(conn: &RustConnection, root: Window) -> Result<Vec<Captur
         });
     }
     Ok(windows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cua_driver_core::{image_utils::RgbaFrame, CaptureFilter};
+
+    #[test]
+    fn root_stacking_keeps_override_redirect_popups_between_client_frames() {
+        let frames = HashMap::from([(10, 300), (20, 200), (30, 100)]);
+        let windows: Vec<_> = front_to_back(vec![10, 20, 99, 30], frames)
+            .map(|(parent, id)| CaptureWindow {
+                id: id.into(),
+                pid: Some(id),
+                identifiers: vec![],
+                bounds: match parent {
+                    10 => Frame::Pixels(0, 0, 8, 1),
+                    20 => Frame::Pixels(0, 0, 6, 1),
+                    99 => Frame::Pixels(2, 0, 4, 1),
+                    30 => Frame::Pixels(4, 0, 4, 1),
+                    _ => unreachable!(),
+                },
+            })
+            .collect();
+        for (include_window_ids, exclude_pids, expected) in [
+            (vec![100], vec![], vec![4, 5, 6, 7]),
+            (vec![200], vec![], vec![0, 1]),
+            (vec![200, 100], vec![], vec![0, 1, 4, 5, 6, 7]),
+            (vec![200, 100], vec![99], vec![0, 1, 6, 7]),
+            (vec![100], vec![300], vec![]),
+        ] {
+            let filter = CaptureFilter {
+                include_window_ids,
+                exclude_pids,
+                ..Default::default()
+            };
+            let mut image = RgbaFrame::from_bgra(vec![255; 32], 8, 1).unwrap();
+            filter
+                .mask(&mut image, Frame::Pixels(0, 0, 8, 1), &windows)
+                .unwrap();
+            let visible: Vec<_> = (0..8)
+                .filter(|&x| image.rgba_at(x, 0) == [255; 4])
+                .collect();
+            assert_eq!(visible, expected, "{filter:?}");
+        }
+    }
 }

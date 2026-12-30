@@ -6,9 +6,21 @@ import AppKit
 
 let app = NSApplication.shared
 let display = UInt32(CommandLine.arguments[1])!
-guard let screen = NSScreen.screens.first(where: {
-    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
-}), screen != NSScreen.main else { exit(2) }
+
+// AppKit can learn about the new display after CoreGraphics reports it active.
+func testScreen() -> NSScreen? {
+    let deadline = ProcessInfo.processInfo.systemUptime + 5
+    repeat {
+        if let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
+        }), screen != NSScreen.main, screen.frame.size == NSSize(width: 900, height: 660) {
+            return screen
+        }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    return nil
+}
+guard let screen = testScreen() else { exit(2) }
 
 app.setActivationPolicy(.accessory)
 app.finishLaunching()
@@ -23,8 +35,8 @@ final class Sentinel: NSView {
     }
 }
 
-func show(_ color: NSColor, x: CGFloat, title: String) -> NSWindow {
-    let rect = NSRect(x: screen.frame.minX + x, y: screen.frame.minY + 160, width: 220, height: 160)
+func show(_ color: NSColor, x: CGFloat, title: String, width: CGFloat = 220) -> NSWindow {
+    let rect = NSRect(x: screen.frame.minX + x, y: screen.frame.minY + 160, width: width, height: 160)
     let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
     window.animationBehavior = .none
     window.title = title
@@ -47,6 +59,8 @@ func show(_ color: NSColor, x: CGFloat, title: String) -> NSWindow {
 let control = CommandLine.arguments[2] == "control"
 if control {
     _ = show(.blue, x: 580, title: "Visible control")
+    // Cover the full target from behind, even on an otherwise empty desktop.
+    _ = show(.gray, x: 20, title: "Backdrop", width: 520)
 } else {
     _ = show(.green, x: 310, title: "Sibling")
     let target = show(.magenta, x: 40, title: "Private sentinel")

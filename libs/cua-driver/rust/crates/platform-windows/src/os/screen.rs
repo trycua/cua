@@ -145,10 +145,9 @@ fn rectangle(handle: HWND) -> Result<Frame, Refusal> {
 /// Include untitled and immersive surfaces as well as ordinary app windows.
 /// A packaged app and its system host share the same painted rectangle.
 fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusal> {
-    use std::collections::BTreeSet;
     unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> windows::core::BOOL {
-        // SAFETY: EnumWindows is synchronous. Only this callback accesses the set.
-        unsafe { &mut *(data.0 as *mut BTreeSet<u64>) }.insert(window.0 as u64);
+        // SAFETY: EnumWindows is synchronous. Only this callback accesses the vector.
+        unsafe { &mut *(data.0 as *mut Vec<u64>) }.push(window.0 as u64);
         TRUE
     }
     if !dpi::current_thread_uses_per_monitor_v2() {
@@ -156,21 +155,25 @@ fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusa
             "Physical window coordinates are unavailable",
         ));
     }
-    let mut handles: BTreeSet<_> = win32::windows::top_level_handles().into_iter().collect();
+    let mut desktop = Vec::<u64>::new();
     unsafe {
         EnumWindows(
             Some(visit),
-            LPARAM(std::ptr::from_mut(&mut handles) as isize),
+            LPARAM(std::ptr::from_mut(&mut desktop) as isize),
         )
     }
     .map_err(|_| CaptureFilter::unavailable("Cannot enumerate visible windows"))?;
+    let mut handles = win32::windows::top_level_handles();
+    let visible = |&id: &u64| unsafe { IsWindowVisible(HWND(id as *mut _)) }.as_bool();
+    desktop.retain(visible);
+    handles.retain(visible);
     let mut windows = Vec::new();
-    for id in handles {
+    for id in crate::capture_order::front_to_back(&desktop, handles)? {
         let handle = HWND(id as *mut _);
-        if !unsafe { IsWindowVisible(handle) }.as_bool()
-            || unsafe { IsIconic(handle) }.as_bool()
+        if unsafe { IsIconic(handle) }.as_bool()
             || win32::windows::window_is_cloaked(handle) == Some(true)
             || !filter.include_window_ids.is_empty()
+                && !filter.has_exclusions()
                 && (handle == unsafe { GetShellWindow() } || win32::is_desktop_worker_host(id))
         {
             continue;

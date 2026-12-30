@@ -44,6 +44,10 @@ pub struct CaptureWindow {
     pub bounds: Frame,
 }
 
+/// A complete visible-window inventory in Z-order, frontmost first.
+/// Keep entries for the same window (e.g. a host and its app) adjacent.
+pub type WindowsFrontToBack = [CaptureWindow];
+
 pub(crate) fn valid_identifier(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 512
@@ -76,9 +80,11 @@ fn matches_id(name: &str, id: &str) -> bool {
 
 impl CaptureFilter {
     pub fn is_empty(&self) -> bool {
-        self.exclude_bundle_ids.is_empty()
-            && self.exclude_pids.is_empty()
-            && self.include_window_ids.is_empty()
+        !self.has_exclusions() && self.include_window_ids.is_empty()
+    }
+
+    pub fn has_exclusions(&self) -> bool {
+        !self.exclude_bundle_ids.is_empty() || !self.exclude_pids.is_empty()
     }
 
     pub fn validate(&self) -> Result<(), Refusal> {
@@ -141,14 +147,14 @@ impl CaptureFilter {
     }
 
     /// For composited frames without an atomic OS snapshot, require matching
-    /// surface geometry on both sides of the capture. An inconsistent frame
-    /// is discarded before any crop, scale or delivery.
+    /// surface geometry and stacking order on both sides of the capture.
+    /// Discard an inconsistent frame before any crop, scale or delivery.
     pub fn mask_stable(
         &self,
         image: &mut RgbaFrame,
         extent: Frame,
-        before: &[CaptureWindow],
-        after: &[CaptureWindow],
+        before: &WindowsFrontToBack,
+        after: &WindowsFrontToBack,
     ) -> Result<(), Refusal> {
         let relevant = |w: &&CaptureWindow| !self.include_window_ids.is_empty() || !self.allows(w);
         if !before
@@ -157,20 +163,20 @@ impl CaptureFilter {
             .eq(after.iter().filter(relevant))
         {
             return Err(Self::unavailable(
-                "Window geometry changed during filtered capture",
+                "Window geometry or stacking order changed during filtered capture",
             ));
         }
         self.mask(image, extent, before)
     }
 
-    /// Apply to an unscaled, uncropped capture with a complete visible-window
-    /// inventory in the same coordinate system. Opaque black has the same
-    /// representation in every packed pixel format the driver accepts.
+    /// Apply to an unscaled, uncropped capture. Supply all visible windows
+    /// front to back in the same coordinate system. Opaque black has the
+    /// same representation in every packed pixel format the driver accepts.
     pub fn mask(
         &self,
         image: &mut RgbaFrame,
         extent: Frame,
-        windows: &[CaptureWindow],
+        windows: &WindowsFrontToBack,
     ) -> Result<(), Refusal> {
         if self.is_empty() {
             return Ok(());
@@ -178,20 +184,25 @@ impl CaptureFilter {
         self.validate()?;
         let (width, height) = image.dimensions()?;
         let [left, top, w, h] = checked(extent)?;
+        // Apply the scale directly so integral edges stay exact at native
+        // resolution and on integer-scale displays.
+        let (sx, sy) = (f64::from(width) / w, f64::from(height) / h);
+        if !sx.is_finite() || !sy.is_finite() {
+            return Err(Self::unavailable("Cannot establish the display scale"));
+        }
         let isolate = !self.include_window_ids.is_empty();
-        let mut keep = Vec::new();
-        let mut hide = Vec::new();
-        for window in windows {
-            let allowed = self.allows(window);
-            if allowed && !isolate {
+        let mut layers = Vec::new();
+        let mut exclusions = Vec::new();
+        for window in windows.iter().rev() {
+            let excluded = self.excludes(window.pid, window.identifiers.iter().map(String::as_str));
+            if !isolate && !excluded {
                 continue;
             }
+            let allowed = !excluded && self.allows_window(window.id);
             let [x, y, dx, dy] = checked(window.bounds)?;
             // Round out to hide every touched pixel. Round in to keep only
-            // pixels wholly inside a requested surface. A monitor's scale is
-            // already represented by the ratio of pixels to input units.
-            let edge = |p: f64, size: f64, pixels: u32, start: bool| {
-                let p = p / size * f64::from(pixels);
+            // pixels wholly inside a requested surface.
+            let edge = |p: f64, pixels: u32, start: bool| {
                 let rounded = if start == allowed {
                     p.ceil()
                 } else {
@@ -200,16 +211,17 @@ impl CaptureFilter {
                 (rounded as usize).min(pixels as usize)
             };
             let rect = (
-                edge(x - left, w, width, true),
-                edge(y - top, h, height, true),
-                edge(x + dx - left, w, width, false),
-                edge(y + dy - top, h, height, false),
+                edge((x - left) * sx, width, true),
+                edge((y - top) * sy, height, true),
+                edge((x + dx - left) * sx, width, false),
+                edge((y + dy - top) * sy, height, false),
             );
             if rect.0 < rect.2 && rect.1 < rect.3 {
-                if allowed {
-                    keep.push(rect)
-                } else {
-                    hide.push(rect)
+                if excluded {
+                    exclusions.push(rect);
+                } else if allowed || !layers.is_empty() {
+                    // Nothing behind the backmost selection can occlude it.
+                    layers.push((rect, allowed));
                 }
             }
         }
@@ -217,19 +229,24 @@ impl CaptureFilter {
         let stride = width as usize;
         const BLACK: [u8; 4] = [0, 0, 0, 255];
         if isolate {
-            // Copy only proven regions onto black. Even a missing or entirely
-            // excluded inclusion set must never become a full-screen capture.
+            // Paint back to front. Each ordinary occluder erases only the
+            // selections behind it. Missing selections leave opaque black.
             let mut isolated = vec![BLACK; pixels.len()];
-            for (x, y, right, bottom) in keep {
+            for ((x, y, right, bottom), allowed) in layers {
                 for row in y..bottom {
                     let span = row * stride + x..row * stride + right;
-                    isolated[span.clone()].copy_from_slice(&pixels[span]);
+                    if allowed {
+                        isolated[span.clone()].copy_from_slice(&pixels[span]);
+                    } else {
+                        isolated[span].fill(BLACK);
+                    }
                 }
             }
             pixels.copy_from_slice(&isolated);
         }
-        // Even an included window can be translucent or partly covered.
-        for (x, y, right, bottom) in hide {
+        // An included window can be translucent. Exclusions at any depth
+        // must win even over a selection painted later in the stack.
+        for (x, y, right, bottom) in exclusions {
             for row in y..bottom {
                 pixels[row * stride + x..row * stride + right].fill(BLACK);
             }
@@ -324,6 +341,120 @@ mod tests {
         }
     }
 
+    fn assert_visible(filter: &CaptureFilter, front_to_back: &[CaptureWindow], visible: &[u32]) {
+        let mut frame =
+            RgbaFrame::from_bgra((0..16).flat_map(|i| [i, 2, 3, 255]).collect(), 8, 2).unwrap();
+        let original = frame.clone();
+        filter
+            .mask(&mut frame, Frame::Pixels(0, -1, 8, 2), front_to_back)
+            .unwrap();
+        for y in 0..2 {
+            for x in 0..8 {
+                let expected = if visible.contains(&x) {
+                    original.rgba_at(x, y)
+                } else {
+                    [0, 0, 0, 255]
+                };
+                assert_eq!(frame.rgba_at(x, y), expected, "at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn only_windows_in_front_occlude_an_included_window() {
+        let filter = CaptureFilter {
+            include_window_ids: vec![1],
+            ..Default::default()
+        };
+        let target = window(1, 1., 6.);
+        let background = window(2, 0., 8.);
+        let sibling = window(3, 4., 4.);
+        assert_visible(
+            &filter,
+            &[target.clone(), background.clone()],
+            &[1, 2, 3, 4, 5, 6],
+        );
+        assert_visible(&filter, &[sibling, target, background], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn integral_edges_preserve_the_entire_selection_at_native_scale() {
+        // Dividing the two edges by 90 before rescaling would trim both.
+        let filter = CaptureFilter {
+            include_window_ids: vec![1],
+            ..Default::default()
+        };
+        let mut image = RgbaFrame::from_bgra(vec![255; 90 * 4], 90, 1).unwrap();
+        let windows = [window(1, 29., 20.), window(2, 0., 90.)];
+        filter
+            .mask(&mut image, Frame::Pixels(0, 0, 90, 1), &windows)
+            .unwrap();
+        for x in 0..90 {
+            let expected = if (29..49).contains(&x) {
+                [255; 4]
+            } else {
+                [0, 0, 0, 255]
+            };
+            assert_eq!(image.rgba_at(x, 0), expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn interleaved_inclusions_follow_the_stack_not_request_order() {
+        let windows = [
+            window(4, 5., 1.),
+            window(3, 3., 4.),
+            window(2, 1., 4.),
+            window(1, 0., 6.),
+            window(5, 0., 8.),
+        ];
+        for include_window_ids in [vec![1, 3], vec![3, 1]] {
+            let filter = CaptureFilter {
+                include_window_ids,
+                ..Default::default()
+            };
+            assert_visible(&filter, &windows, &[0, 3, 4, 6]);
+        }
+    }
+
+    #[test]
+    fn excluded_and_unverifiable_owners_stay_black_at_any_depth() {
+        let mut filter = CaptureFilter {
+            include_window_ids: vec![1, 2],
+            exclude_pids: vec![2],
+            ..Default::default()
+        };
+        let policy = crate::ExcludedAppsPolicy {
+            exclude_bundle_ids: vec!["app3".into()],
+            ..Default::default()
+        };
+        filter.add_exclusions(&policy.capture_filter().unwrap());
+        let mut unknown = window(4, 6., 1.);
+        unknown.pid = None;
+        let protected = [window(2, 1., 2.), window(3, 4., 1.), unknown];
+        let mut stack = protected.to_vec();
+        stack.push(window(1, 0., 8.));
+        assert_visible(&filter, &stack, &[0, 3, 5, 7]);
+        stack.reverse();
+        assert_visible(&filter, &stack, &[0, 3, 5, 7]);
+        assert_visible(&filter, &protected, &[]);
+    }
+
+    #[test]
+    fn a_restack_without_motion_prevents_publication() {
+        let filter = CaptureFilter {
+            include_window_ids: vec![1],
+            ..Default::default()
+        };
+        let before = [window(1, 0., 4.), window(2, 0., 4.)];
+        let mut after = before.clone();
+        after.reverse();
+        let mut frame = RgbaFrame::from_bgra(vec![255; 16], 4, 1).unwrap();
+        assert!(filter
+            .mask_stable(&mut frame, Frame::Pixels(0, 0, 4, 1), &before, &after)
+            .is_err());
+    }
+
     #[test]
     fn masks_signed_fractional_edges_before_scaling_in_all_pixel_formats() {
         let filter = CaptureFilter {
@@ -345,9 +476,9 @@ mod tests {
             };
             let extent = Frame::Pixels(-6, -1, 6, 2);
             let windows = [
+                window(3, -2., 0.5),
                 window(1, -5.75, 5.),
                 window(2, -4.2, 0.9),
-                window(3, -2., 0.5),
             ];
             filter.mask(&mut frame, extent, &windows).unwrap();
             for y in 0..4 {

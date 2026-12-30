@@ -27,6 +27,8 @@ const VENDOR_ID: u32 = 0x0505;
 const PRODUCT_ID: u32 = 0x5678;
 const GLOBAL_QUEUE_PRIORITY_HIGH: isize = 2;
 const DISPLAY_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+// First registration can take longer than a mode change or teardown.
+const DISPLAY_ONLINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 extern "C" {
     fn CGGetOnlineDisplayList(max_displays: u32, displays: *mut u32, count: *mut u32) -> i32;
@@ -639,11 +641,12 @@ fn saved_mode_matches(saved: Option<&CGDisplayMode>, current: Option<&CGDisplayM
 
 fn wait_for_online(id: u32) -> Result<(), String> {
     AxWait::for_displays()
-        .until(DISPLAY_WAIT_TIMEOUT, |_| {
-            let online = CGDisplay::new(id).is_online()
-                && bounds_of(id).width > 0.0
-                && bounds_of(id).height > 0.0;
-            online.then_some(())
+        .until(DISPLAY_ONLINE_TIMEOUT, |_| {
+            if !CGDisplay::new(id).is_online() {
+                return None;
+            }
+            let bounds = bounds_of(id);
+            (bounds.width > 0.0 && bounds.height > 0.0).then_some(())
         })
         .ok_or_else(|| format!("agent display {id} did not come online"))
 }
@@ -667,7 +670,7 @@ fn ensure_size(handle: &Handle, id: u32, width: u32, height: u32) -> Result<(), 
     .ok_or_else(|| format!("agent display {id} did not switch to {width}x{height}"))
 }
 
-fn wait_for_offline(id: u32) -> bool {
+pub(crate) fn wait_for_offline(id: u32) -> bool {
     AxWait::for_displays()
         .until(DISPLAY_WAIT_TIMEOUT, |_| {
             (!CGDisplay::new(id).is_online()).then_some(())

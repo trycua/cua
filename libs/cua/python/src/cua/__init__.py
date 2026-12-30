@@ -42,17 +42,18 @@ With cua-sandbox installed, `cua.Sandbox` is the high-level
 
 from __future__ import annotations
 
+import functools
 import importlib
-import os
 from typing import Any, Optional
 
 # Local public URLs are served by the cua daemon, which the SDK starts on
-# demand with the CLI bundled in this wheel (`CUA_BIN` overrides).
-try:
-    from ._cli import binary as _bundled_cli
+# demand with the CLI of the `cua-cli` package (`CUA_BIN` overrides). An
+# import never downloads that CLI: the calls that may start the daemon do
+# (see "Daemon start" below).
+from . import _cli
 
-    if not os.environ.get("CUA_BIN") and _bundled_cli().is_file():
-        os.environ["CUA_BIN"] = str(_bundled_cli())
+try:
+    _cli.use_installed()
 except Exception:  # noqa: BLE001 - optional convenience
     pass
 
@@ -113,7 +114,16 @@ class PlanLimitError(_CuaError.Http):  # type: ignore[name-defined,misc]
     code = "plan_limit"
     status = 429
 
-    def __init__(self, message, *, kind, plan, used, limit, upgrade_url=None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        plan: str,
+        used: float,
+        limit: float,
+        upgrade_url: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.kind = kind  # "sessions" or "hours"
         self.plan = plan  # "free", "pro", "teams", or the relay's own name
@@ -138,6 +148,14 @@ class PlanLimitError(_CuaError.Http):  # type: ignore[name-defined,misc]
             limit=found.limit,
             upgrade_url=found.upgrade_url,
         )
+
+    def __reduce__(self) -> Any:
+        # The default passes only the message, which __init__ refuses.
+        return _restore_plan_limit, (str(self), dict(self.__dict__))
+
+
+def _restore_plan_limit(message: str, details: dict[str, Any]) -> PlanLimitError:
+    return PlanLimitError(message, **details)
 
 
 _CuaError.Http.plan_limit = property(PlanLimitError.from_error)  # type: ignore[attr-defined]
@@ -205,7 +223,8 @@ async def _agent_run_stream(
         if page.caught_up and until_idle:
             if ended or stopped:
                 return
-            if (await self.status()).status != "running":
+            # "unknown" is a sandbox that could not be read just now, not an end.
+            if (await self.status()).status not in ("running", "unknown"):
                 # What the run wrote between the two calls is read before returning.
                 stopped = True
                 continue
@@ -216,6 +235,61 @@ async def _agent_run_stream(
 
 
 _AgentRun.stream = _agent_run_stream  # type: ignore[attr-defined]
+
+
+# ── Daemon start: the CLI is downloaded by the first call that needs it ────
+from ._native import CuaMode as _CuaMode  # noqa: E402
+from ._native import Host as _Host  # noqa: E402
+from ._native import Service as _Service  # noqa: E402
+
+
+async def _daemon_runs() -> bool:
+    try:
+        await Cua.connect(None, None).info()
+    except _CuaError:
+        return False
+    return True
+
+
+def _starts_daemon(cls: Any, name: str) -> None:
+    call = getattr(cls, name)
+
+    @functools.wraps(call)
+    async def with_cli(self: Any, *args: Any, **kwargs: Any) -> Any:
+        import asyncio
+
+        if _cli.wants_cli() and not (cls is Cua and self.mode() != _CuaMode.EMBEDDED):
+            if cls is _Host or (_cli.autostart() and not await _daemon_runs()):
+                await asyncio.to_thread(_cli.fetch_for_sdk)
+        return await call(self, *args, **kwargs)
+
+    setattr(cls, name, with_cli)
+
+
+for _cls, _names in (
+    (SandboxHandle, ("public_url",)),
+    (_Service, ("public_url",)),
+    (_Host, ("setup",)),
+    (
+        Cua,
+        (
+            "share",
+            "share_tcp",
+            "shares",
+            "stop_share",
+            "approve_share",
+            "deny_share",
+            "share_settings",
+            "set_share_settings",
+            "remove_share_edge",
+            "stop_all_shares",
+            "check_share",
+        ),
+    ),
+):
+    for _name in _names:
+        _starts_daemon(_cls, _name)
+del _cls, _names, _name
 
 
 def auto(*, state_dir: Optional[str] = None, spaces_home: Optional[str] = None) -> Cua:
@@ -270,17 +344,26 @@ _LAZY: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _not_installed(error: ImportError) -> bool:
+    """Whether cua-sandbox is absent, not installed but failing to import."""
+    return isinstance(error, ModuleNotFoundError) and (error.name or "").split(".")[0] == "cua_sandbox"
+
+
 def __getattr__(name: str) -> Any:
     if name == "Sandbox":
         try:
             return importlib.import_module("cua_sandbox").Sandbox
-        except ImportError:
+        except ImportError as error:
+            if not _not_installed(error):
+                raise
             return SandboxHandle
     if name == "Image":
         # cua_sandbox.Image when installed, else the canonical-ref helpers.
         try:
             return importlib.import_module("cua_sandbox").Image
-        except ImportError:
+        except ImportError as error:
+            if not _not_installed(error):
+                raise
             from .images import Image
 
             return Image
@@ -291,6 +374,8 @@ def __getattr__(name: str) -> Any:
     try:
         return getattr(importlib.import_module(module), attribute)
     except ImportError as error:
+        if not _not_installed(error):
+            raise
         raise ImportError(
             f"cua.{name} comes from the optional `{extra}` extra: pip install 'cua[{extra}]'"
         ) from error

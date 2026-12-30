@@ -3,15 +3,19 @@ dependency of `cua`) installs at cua_cli/bin/cua[.exe]."""
 
 from __future__ import annotations
 
+import logging
 import os
+import signal
 import subprocess
 import sys
+import threading
 from importlib import metadata
 from pathlib import Path
 
 # The static Linux cua-spacesd and network gateway every `cua` wheel ships
 # (cua/bin/, where the in-process SDK finds them); the CLI lives in another
 # package, so it is told.
+CLI_ENV = "CUA_BIN"
 SPACESD_ENV = "CUA_SPACESD_STATIC"
 NETGW_ENV = "CUA_NETGW"
 NETGW_EXE = "cua-netgw.exe" if os.name == "nt" else "cua-netgw"
@@ -31,6 +35,16 @@ def binary() -> Path | None:
     return exe if exe.is_file() else None
 
 
+def installed() -> Path | None:
+    """`binary()`, or None when it would have to be downloaded first."""
+    try:
+        import cua_cli
+    except ImportError:
+        return None
+    exe = cua_cli.installed()
+    return exe if exe is not None and exe.is_file() else None
+
+
 def spacesd() -> Path | None:
     """The static cua-spacesd in this wheel, if any."""
     for p in sorted((Path(__file__).resolve().parent / "bin").glob("cua-spacesd-linux-*")):
@@ -43,6 +57,54 @@ def netgw() -> Path | None:
     """The cua-netgw network gateway in this wheel, if any."""
     p = Path(__file__).resolve().parent / "bin" / NETGW_EXE
     return p if p.is_file() else None
+
+
+def _hand_over(exe: Path) -> None:
+    """Tell the CLI at `exe` where this wheel keeps the helpers it lacks."""
+    sd = spacesd()
+    if sd is not None and not os.environ.get(SPACESD_ENV):
+        os.environ[SPACESD_ENV] = str(sd)
+    gw = netgw()
+    if gw is not None and not os.environ.get(NETGW_ENV) and not (exe.parent / gw.name).is_file():
+        os.environ[NETGW_ENV] = str(gw)
+
+
+def _use(exe: Path | None) -> None:
+    """The SDK starts the cua daemon with `exe`."""
+    if exe is not None and not os.environ.get(CLI_ENV):
+        _hand_over(exe)
+        os.environ[CLI_ENV] = str(exe)
+
+
+def use_installed() -> None:
+    """Point the SDK at the CLI already on this machine; no network."""
+    if not os.environ.get(CLI_ENV):
+        _use(installed())
+
+
+def wants_cli() -> bool:
+    return not os.environ.get(CLI_ENV)
+
+
+def autostart() -> bool:
+    """Whether the SDK may start a daemon (`CUA_DAEMON_AUTOSTART`)."""
+    value = os.environ.get("CUA_DAEMON_AUTOSTART", "").strip().lower()
+    return value not in ("0", "false", "off", "no")
+
+
+_fetching = threading.Lock()
+
+
+def fetch_for_sdk() -> None:
+    """Point the SDK at the CLI, downloading it if needed. A failure is
+    logged: the SDK then looks for `cua` on PATH, or says it found none."""
+    with _fetching:
+        if not wants_cli():
+            return
+        try:
+            _use(binary())
+        except _fetch_error() as err:
+            logging.getLogger("cua").warning("the cua CLI is not available: %s", err)
 
 
 def install_hint() -> str:
@@ -82,16 +144,20 @@ def main() -> int:
     if exe is None:
         sys.stderr.write(install_hint())
         return 127
-    sd = spacesd()
-    if sd is not None and not os.environ.get(SPACESD_ENV):
-        os.environ[SPACESD_ENV] = str(sd)
-    gw = netgw()
-    if gw is not None and not os.environ.get(NETGW_ENV) and not (exe.parent / gw.name).is_file():
-        os.environ[NETGW_ENV] = str(gw)
+    _hand_over(exe)
     argv = [str(exe), *sys.argv[1:]]
-    if os.name == "nt":
-        return subprocess.call(argv)
-    os.execv(argv[0], argv)
+    try:
+        if os.name == "nt":
+            # Ctrl-C and Ctrl-Break reach the CLI too, which decides what they
+            # do. Handled here, subprocess.call would kill it mid-cleanup.
+            for name in ("SIGINT", "SIGBREAK"):
+                if hasattr(signal, name):
+                    signal.signal(getattr(signal, name), signal.SIG_IGN)
+            return subprocess.call(argv)
+        os.execv(argv[0], argv)
+    except OSError as err:
+        sys.stderr.write(f"cua: cannot run {exe}: {err.strerror or err}\n")
+        return 126
     return 0  # unreachable
 
 

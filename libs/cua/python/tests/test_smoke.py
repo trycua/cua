@@ -250,7 +250,7 @@ def test_cua_console_command_runs_the_bundled_cli():
     """The wheel ships the Rust `cua` CLI behind the `cua` console script."""
     from cua import _cli
 
-    if not _cli.binary().exists():
+    if _cli.binary() is None:
         pytest.skip("wheel built with --no-cli")
     out = subprocess.run(
         [sys.executable, "-m", "cua._cli", "--version"],

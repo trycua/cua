@@ -557,6 +557,52 @@ async fn the_http_issuer_sends_the_sign_in_and_a_device_proof() {
     );
 }
 
+/// A redirect from the issuer is refused: following it would hand this
+/// device's proof and the call's body to whatever it names.
+#[tokio::test]
+async fn the_issuer_client_never_follows_a_redirect() {
+    async fn serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+    let proofs: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+    let p = proofs.clone();
+    let elsewhere = serve(
+        axum::Router::new().fallback(move |h: axum::http::HeaderMap| {
+            p.lock().unwrap().push(h.contains_key("dpop"));
+            async { axum::Json(serde_json::json!({"token": "a.b.c", "expires_in": 900})) }
+        }),
+    )
+    .await;
+    let url = serve(axum::Router::new().fallback(move || {
+        let to = elsewhere.clone();
+        async move {
+            (
+                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                [("location", to)],
+            )
+        }
+    }))
+    .await;
+    let issuer = HttpIssuer::new(
+        url,
+        Arc::new(cua_host::relay::StaticToken("kc-access".into())),
+        Arc::new(cua_host::DeviceKey::generate().unwrap().0),
+    );
+    let asked = issuer
+        .token(&TokenRequest {
+            connection: "conn_1".into(),
+            purpose: Purpose::Create,
+            audience: "sts.amazonaws.com".into(),
+            agent: None,
+        })
+        .await;
+    assert_eq!(*proofs.lock().unwrap(), Vec::<bool>::new());
+    assert!(matches!(asked, Err(IssuerError::Other(_))), "{asked:?}");
+}
+
 // --- cloud_connect with auth: oidc ------------------------------------------
 
 struct Linked {

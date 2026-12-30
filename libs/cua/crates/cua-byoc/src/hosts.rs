@@ -1155,7 +1155,7 @@ impl Hosts {
         pending: &Resource,
     ) {
         let ended = match api.list_owned(&conn.at(pending), owner).await {
-            Ok(listed) if !listed.iter().any(|x| crate::sweep::same(x, pending)) => {
+            Ok(listed) if !listed.iter().any(|x| x.same(pending)) => {
                 self.store.forget_unchanged(pending)
             }
             _ => self.store.modify(pending, |x| x.state = "failed".into()),
@@ -1274,7 +1274,7 @@ impl Hosts {
                 api.list_owned(&conn, &owner)
                     .await?
                     .into_iter()
-                    .find(|x| crate::sweep::same(x, &r))
+                    .find(|x| x.same(&r))
             } else {
                 Some(r.clone())
             };

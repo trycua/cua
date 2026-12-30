@@ -660,6 +660,8 @@ impl HttpIssuer {
             base: base.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
+                // A redirect would carry the token on to wherever it points.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             tokens,

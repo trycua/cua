@@ -515,6 +515,24 @@ impl Resource {
         self.id.is_empty()
     }
 
+    /// Whether `other` is the same resource: the same cloud id or, while the
+    /// create of either is under way, the name Cua chose. Two with ids of
+    /// their own are never one: a shared part (AWS's group, VPC, gateway) has
+    /// the same name in every region. Where the name is the id (Google Cloud,
+    /// Azure) the project tells them apart.
+    pub(crate) fn same(&self, other: &Resource) -> bool {
+        self.provider == other.provider
+            && self.resource_type == other.resource_type
+            && (self.project.is_empty()
+                || other.project.is_empty()
+                || self.project == other.project)
+            && if self.pending() || other.pending() {
+                !self.name.is_empty() && self.name == other.name
+            } else {
+                self.id == other.id
+            }
+    }
+
     /// Whether it is past its expiry.
     pub fn expired(&self, now: u64) -> bool {
         self.expires > 0 && now >= self.expires

@@ -723,6 +723,35 @@ async fn a_sweep_of_everything_deletes_the_network_of_every_project() {
     assert!(inventory(&w).is_empty(), "{:?}", inventory(&w).keys());
 }
 
+/// Every region has a shared network too, of one name and an id of its own:
+/// each is recorded, and a sweep of everything deletes each of them.
+#[tokio::test]
+async fn a_sweep_of_everything_deletes_the_network_of_every_region() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    let owner = store.owner_id().unwrap();
+    for region in ["us-west-2", "eu-west-1", "ap-south-1"] {
+        let r = Resource {
+            provider: "aws".into(),
+            id: format!("vpc-{region}"),
+            name: "cua-sb-owner".into(),
+            resource_type: "vpc".into(),
+            region: region.into(),
+            tags: model::tags(&owner, "", "", 0),
+            state: "available".into(),
+            created: 1,
+            ..Default::default()
+        };
+        w.fake.preexisting(r.clone());
+        store.record(r).unwrap();
+    }
+    clouds.sweep(Some("aws"), false, true).await.unwrap();
+    assert!(inventory(&w).is_empty(), "{:?}", inventory(&w).keys());
+    assert!(store.resources().unwrap().is_empty());
+}
+
 /// The link moved to another account: what was made in the first one is
 /// "not there" for the second, and is neither forgotten nor called deleted.
 #[tokio::test]

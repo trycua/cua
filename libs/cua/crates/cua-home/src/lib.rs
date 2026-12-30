@@ -400,14 +400,33 @@ pub fn create_new_private_dir(dir: &Path) -> io::Result<()> {
 /// Whether the Unix socket at `path`, which refused a connection with `err`,
 /// is a leftover nobody serves: only then may a new server remove it. Any
 /// other failure (no permission, a full backlog, no free descriptor) says
-/// nothing about the server, which may well be alive.
+/// nothing about the server, which may well be alive. macOS reports a full
+/// backlog as a refused connection too, so a refusal alone is not enough: no
+/// process may hold the socket either.
 #[cfg(unix)]
 pub fn is_stale_socket(path: &Path, err: &io::Error) -> bool {
     use std::os::unix::fs::FileTypeExt as _;
-    matches!(
-        err.kind(),
-        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-    ) || std::fs::metadata(path).is_ok_and(|m| !m.file_type().is_socket())
+    match err.kind() {
+        io::ErrorKind::NotFound => true,
+        io::ErrorKind::ConnectionRefused if is_unheld_socket(path) => true,
+        _ => std::fs::metadata(path).is_ok_and(|m| !m.file_type().is_socket()),
+    }
+}
+
+/// Whether no process holds the stream socket at `path`. A datagram socket
+/// can never connect to it: the kernel answers `EPROTOTYPE` while a process
+/// holds it, however full its backlog, and refuses only when none does. The
+/// attempt does not wait and is never seen by the server.
+#[cfg(unix)]
+fn is_unheld_socket(path: &Path) -> bool {
+    std::os::unix::net::UnixDatagram::unbound()
+        .and_then(|probe| probe.connect(path))
+        .is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            )
+        })
 }
 
 /// Opens `path` with `opts` without following a symlink at its last
@@ -578,6 +597,47 @@ mod tests {
         assert!(f.metadata().unwrap().is_file());
         let e = open_no_follow(&link, &mut read()).unwrap_err();
         assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_socket_is_stale_only_when_no_process_holds_it() {
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s");
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let server = UnixListener::bind(&path).unwrap();
+        assert!(!is_stale_socket(&path, &refused), "a server holds it");
+        drop(server);
+        assert!(is_stale_socket(&path, &refused), "its server is gone");
+        std::fs::remove_file(&path).unwrap();
+        assert!(is_stale_socket(&path, &refused), "removed meanwhile");
+        std::fs::write(&path, b"").unwrap();
+        assert!(is_stale_socket(&path, &refused), "not a socket");
+    }
+
+    /// macOS refuses a connection to a server that is behind with accepting,
+    /// exactly as it does for a socket nobody serves.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_server_with_a_full_backlog_is_not_stale() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("s");
+        let server = UnixListener::bind(&path).unwrap();
+        let mut waiting = Vec::new();
+        let err = loop {
+            assert!(waiting.len() < 4096, "the backlog never filled");
+            match UnixStream::connect(&path) {
+                Ok(s) => waiting.push(s),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(!is_stale_socket(&path, &err), "{} waiting", waiting.len());
+        // It is still the server: the first in line is served.
+        server.accept().unwrap();
+        UnixStream::connect(&path).unwrap();
     }
 
     #[test]

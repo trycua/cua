@@ -79,7 +79,8 @@ pub fn entry_hash(body: &AccessBody) -> String {
     hex::encode(h.finalize())
 }
 
-fn clip(s: &str) -> String {
+/// `s` on one line, cut to the longest field a log keeps.
+pub(crate) fn clip(s: &str) -> String {
     let s: String = s.chars().filter(|c| !c.is_control()).collect();
     if s.len() <= MAX_FIELD {
         return s;

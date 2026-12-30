@@ -1500,9 +1500,15 @@ impl WithExternal {
     /// on, else the one that lists it. `None` (the built-in engines) when
     /// no provider has it, and always when none is installed.
     async fn owner(&self, name: &str) -> Option<ExternalRuntime> {
+        self.find_owner(name).await.0
+    }
+
+    /// [`Self::owner`], and why a `None` is not certain: a provider that
+    /// could not list its instances may have this one.
+    async fn find_owner(&self, name: &str) -> (Option<ExternalRuntime>, Option<RuntimeError>) {
         let providers = self.registry.providers();
         if providers.is_empty() {
-            return None;
+            return (None, None);
         }
         let known = self
             .owners
@@ -1511,24 +1517,31 @@ impl WithExternal {
             .get(name)
             .cloned();
         match known {
-            Some(None) => return None,
+            Some(None) => return (None, None),
             Some(Some(k)) => {
                 if let Some(p) = providers.iter().find(|p| p.name() == k).cloned() {
-                    return Some(ExternalRuntime::new(p));
+                    return (Some(ExternalRuntime::new(p)), None);
                 }
             }
             None => {}
         }
         let asks = providers.into_iter().map(|p| async move {
             let rt = ExternalRuntime::new(p);
-            let rows = rt.list().await.unwrap_or_else(|e| {
-                tracing::debug!(provider = %rt.name(), error = %e, "list failed");
-                vec![]
-            });
+            let rows = rt.list().await;
             (rt, rows)
         });
         let mut found = None;
+        let mut unsure = None;
         for (rt, rows) in futures_util::future::join_all(asks).await {
+            let rows = rows.unwrap_or_else(|e| {
+                tracing::debug!(provider = %rt.name(), error = %e, "list failed");
+                unsure.get_or_insert(RuntimeError::Other(format!(
+                    "cannot tell whether {name} still exists: runtime {} could not list its \
+                     instances: {e}",
+                    rt.name()
+                )));
+                vec![]
+            });
             for r in &rows {
                 self.listed(&r.name, rt.name());
             }
@@ -1536,7 +1549,10 @@ impl WithExternal {
                 found = Some(rt);
             }
         }
-        found
+        if found.is_some() {
+            unsure = None;
+        }
+        (found, unsure)
     }
 
     /// The provider a start spec's runtime names.
@@ -1834,9 +1850,12 @@ impl LocalRuntime for WithExternal {
     }
 
     async fn status(&self, name: &str) -> RuntimeResult<InstanceStatus> {
-        match self.owner(name).await {
-            Some(rt) => rt.status(name).await,
-            None => self.inner.status(name).await,
+        match self.find_owner(name).await {
+            (Some(rt), _) => rt.status(name).await,
+            (None, unsure) => match (self.inner.status(name).await, unsure) {
+                (Err(RuntimeError::NotFound(_)), Some(e)) => Err(e),
+                (r, _) => r,
+            },
         }
     }
 
@@ -1869,16 +1888,19 @@ impl LocalRuntime for WithExternal {
     }
 
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
-        match self.owner(name).await {
-            Some(rt) => {
+        match self.find_owner(name).await {
+            (Some(rt), _) => {
                 let r = rt.delete(name).await;
                 if matches!(r, Ok(()) | Err(RuntimeError::NotFound(_))) {
                     self.forget(name);
                 }
                 r
             }
-            None => {
-                let r = self.inner.delete(name).await;
+            (None, unsure) => {
+                let r = match (self.inner.delete(name).await, unsure) {
+                    (Err(RuntimeError::NotFound(_)), Some(e)) => Err(e),
+                    (r, _) => r,
+                };
                 if matches!(r, Ok(()) | Err(RuntimeError::NotFound(_))) {
                     self.forget(name);
                 }
@@ -1892,8 +1914,8 @@ impl LocalRuntime for WithExternal {
         name: &str,
         create_id: &str,
     ) -> RuntimeResult<crate::DeleteOwned> {
-        match self.owner(name).await {
-            Some(rt) => {
+        match self.find_owner(name).await {
+            (Some(rt), _) => {
                 let r = rt.delete_if_owned(name, create_id).await;
                 if matches!(
                     r,
@@ -1903,8 +1925,11 @@ impl LocalRuntime for WithExternal {
                 }
                 r
             }
-            None => {
-                let r = self.inner.delete_if_owned(name, create_id).await;
+            (None, unsure) => {
+                let r = match (self.inner.delete_if_owned(name, create_id).await, unsure) {
+                    (Ok(crate::DeleteOwned::NotFound), Some(e)) => Err(e),
+                    (r, _) => r,
+                };
                 if matches!(
                     r,
                     Ok(crate::DeleteOwned::Deleted | crate::DeleteOwned::NotFound)

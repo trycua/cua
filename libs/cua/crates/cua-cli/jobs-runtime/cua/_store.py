@@ -15,11 +15,12 @@ except ImportError:  # Windows
     fcntl = None
     import msvcrt
 import hashlib
-import re
 import hmac
+import http.client
 import json
 import os
 import random
+import re
 import shutil
 import threading
 import time
@@ -142,8 +143,21 @@ def _exclusive(lock_path: Path):
             os.close(fd)
 
 
-def _tmp_name(p: Path) -> Path:
-    return p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{random.getrandbits(32):08x}.tmp")
+@contextlib.contextmanager
+def _written_tmp(p: Path, data):
+    """`data` (bytes or a path) in a synced temporary file beside `p`, to be
+    renamed over it.  Whatever fails, the temporary file does not stay."""
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{random.getrandbits(32):08x}.tmp")
+    try:
+        if isinstance(data, (bytes, bytearray)):
+            tmp.write_bytes(bytes(data))
+        else:
+            shutil.copyfile(data, tmp)
+        with open(tmp, "r+b") as f:  # fsync needs a writable handle on Windows
+            os.fsync(f.fileno())
+        yield tmp
+    finally:
+        tmp.unlink(missing_ok=True)  # already gone once it was renamed
 
 
 class FileBackend:
@@ -191,28 +205,25 @@ class FileBackend:
                 fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
             except FileExistsError:
                 raise _Conflict(key) from None
-            with os.fdopen(fd, "wb") as f:
-                f.write(data if isinstance(data, (bytes, bytearray)) else Path(data).read_bytes())
-                f.flush()
-                os.fsync(f.fileno())
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data if isinstance(data, (bytes, bytearray)) else Path(data).read_bytes())
+                    f.flush()
+                    os.fsync(f.fileno())
+            except BaseException:
+                p.unlink(missing_ok=True)  # a torn object must not hold the name
+                raise
             return
-        tmp = _tmp_name(p)
-        if isinstance(data, (bytes, bytearray)):
-            tmp.write_bytes(bytes(data))
-        else:
-            shutil.copyfile(data, tmp)
-        with open(tmp, "r+b") as f:  # fsync needs a writable handle on Windows
-            os.fsync(f.fileno())
-        if if_match is None:
-            os.replace(tmp, p)
-            return
-        # Compare-and-swap under an exclusive lock.
-        with _exclusive(p.with_name(f".{p.name}.lock")):
-            cur = self.get(key)
-            if cur is None or cur[1] != if_match:
-                tmp.unlink(missing_ok=True)
-                raise _Conflict(key)
-            os.replace(tmp, p)
+        with _written_tmp(p, data) as tmp:
+            if if_match is None:
+                os.replace(tmp, p)
+                return
+            # Compare-and-swap under an exclusive lock.
+            with _exclusive(p.with_name(f".{p.name}.lock")):
+                cur = self.get(key)
+                if cur is None or cur[1] != if_match:
+                    raise _Conflict(key)
+                os.replace(tmp, p)
 
     def put_cas_new(self, key: str, data: bytes) -> None:
         """Create `key` only if absent, atomically visible (for LATEST)."""
@@ -221,11 +232,8 @@ class FileBackend:
         with _exclusive(p.with_name(f".{p.name}.lock")):
             if p.exists():
                 raise _Conflict(key)
-            tmp = _tmp_name(p)
-            tmp.write_bytes(data)
-            with open(tmp, "r+b") as f:  # fsync needs a writable handle on Windows
-                os.fsync(f.fileno())
-            os.replace(tmp, p)
+            with _written_tmp(p, data) as tmp:
+                os.replace(tmp, p)
 
     def list(self, prefix: str) -> list[str]:
         base = self._p(prefix.rstrip("/")) if prefix.strip("/") else self.root
@@ -391,11 +399,19 @@ class S3Backend:
                         tmp = sink.with_name(sink.name + ".part")
                         with open(tmp, "wb") as f:
                             shutil.copyfileobj(resp, f, 1 << 20)
+                            got = f.tell()
+                        # Reading in blocks ends early without an error when the connection drops.
+                        size_there = resp.headers.get("content-length")
+                        if size_there is not None and got != int(size_there):
+                            raise ConnectionError(f"reply cut after {got} of {size_there} bytes")
                         os.replace(tmp, sink)
                         return resp.status, dict(resp.headers), b""
                     return resp.status, dict(resp.headers), resp.read()
             except urllib.error.HTTPError as e:
-                payload = e.read()
+                try:
+                    payload = e.read()
+                except (OSError, http.client.HTTPException):
+                    payload = b""  # the status alone decides
                 e.close()
                 if e.code in (409, 412):
                     raise _Conflict(f"{method} {key}: {e.code}") from None
@@ -408,7 +424,7 @@ class S3Backend:
                     last = StoreError(f"S3 {method} {key}: HTTP {e.code}")
                 else:
                     raise StoreError(f"S3 {method} {key}: HTTP {e.code} {payload[:300]!r}") from None
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            except (OSError, http.client.HTTPException) as e:  # URLError and timeouts are OSErrors
                 last = StoreError(f"S3 {method} {key}: {e}")
             finally:
                 if stream:
@@ -546,9 +562,11 @@ class CheckpointStore:
                 new = {"step": cur["step"] if cur else 0, "attempt": self.attempt,
                        "path": cur["path"] if cur else None}
             else:
+                new = {"step": step, "attempt": self.attempt, "path": path}
+                if cur == new:
+                    return cur  # our own write landed, though its reply was lost and the retry conflicted
                 if cur and cur["step"] >= step:
                     return None  # already covered by a committed step (ours or an older attempt's)
-                new = {"step": step, "attempt": self.attempt, "path": path}
             data = (json.dumps(new, sort_keys=True) + "\n").encode()
             try:
                 if got is None:
@@ -663,7 +681,8 @@ class CheckpointStore:
     # ---- GC --------------------------------------------------------------
     def gc(self) -> list[str]:
         """Keep the newest `keep` committed snapshots and every object they
-        point at; drop older attempts' uncommitted uploads."""
+        point at; drop older attempts' uncommitted uploads.  Deletes nothing
+        when it cannot read what a kept snapshot points at."""
         latest = self.latest()
         if latest is None:
             return []
@@ -689,8 +708,8 @@ class CheckpointStore:
             referenced.add(self.k(p, MANIFEST))
             try:
                 files = self.manifest(p)["files"]
-            except (StoreError, ValueError, KeyError):
-                continue
+            except (ValueError, KeyError) as e:
+                raise StoreError(f"cannot read the manifest of {p}: {e}") from None
             for name, meta in files.items():
                 referenced.add(self.k(meta.get("src") or p, FILES, name))
         deleted = []

@@ -23,6 +23,9 @@ pub(crate) struct Shelf {
     pub both: AtomicBool,
     /// Writes and deletes that fail from now on.
     pub refuse: AtomicU64,
+    /// Every write to this key fails, and is counted in `refused`.
+    pub refuse_key: Mutex<Option<String>>,
+    pub refused: AtomicU64,
     /// How long a write or a delete takes.
     pub slow_ms: AtomicU64,
     /// Nothing can be read past this offset (0: everything can).
@@ -59,6 +62,10 @@ impl Backend for Shelf {
 
     async fn put(&self, key: &str, bytes: Vec<u8>, cond: Condition) -> Result<ObjectMeta> {
         self.work().await?;
+        if self.refuse_key.lock().unwrap().as_deref() == Some(key) {
+            self.refused.fetch_add(1, SeqCst);
+            return Err(Error::Backend("the store refuses this file".into()));
+        }
         let mut objects = self.objects.lock().unwrap();
         if let Some(theirs) = self.first.lock().unwrap().take() {
             objects.insert(key.into(), theirs);

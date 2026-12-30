@@ -55,6 +55,8 @@ pub const PIN_TTL: Duration = Duration::from_secs(30);
 pub const UPLOAD_IDLE: Duration = Duration::from_millis(1500);
 /// How often an upload starts over because the file changed in the store.
 const UPLOAD_TRIES: usize = 8;
+/// How long [`Vfs::upload_idle`] leaves a file alone after its upload failed.
+const UPLOAD_RETRY: Duration = Duration::from_secs(30);
 /// How long one file operation served to a mount (a Space's NFS or FUSE
 /// mount, this machine's own) may take before it is answered with an I/O
 /// error. Most operations wait on the store, and with replication on, on
@@ -316,8 +318,11 @@ struct Dirty {
     /// given up half way (a caller's timeout, an unmount): the spool then
     /// uploads again.
     claim: Weak<()>,
-    /// The last upload failure (kept until the next write retries).
-    error: Option<String>,
+    /// When the last upload failed (until the next write).
+    failed_at: Option<Instant>,
+    /// Versions of others copied aside for this spool, reported once it is
+    /// stored.
+    lost: Vec<Conflict>,
     mtime_ms: u64,
 }
 
@@ -968,7 +973,8 @@ impl Vfs {
             generation: Arc::default(),
             last_write: Instant::now(),
             claim: Weak::new(),
-            error: None,
+            failed_at: None,
+            lost: vec![],
             mtime_ms: now_ms(),
         };
         let writing = Writing::of(&made);
@@ -982,7 +988,7 @@ impl Vfs {
             let Some(x) = d.get_mut(key) else { return };
             x.last_write = Instant::now();
             x.mtime_ms = now_ms();
-            x.error = None;
+            x.failed_at = None;
             fs::metadata(&x.spool).map(|m| m.len()).unwrap_or(0)
         };
         if let Some(f) = &self.feed {
@@ -1780,7 +1786,7 @@ impl Vfs {
             }
             Err(e) => {
                 if let Some(x) = d.get_mut(key) {
-                    x.error = Some(e.to_string());
+                    x.failed_at = Some(Instant::now());
                 }
                 drop(d);
                 if let Some(f) = &self.feed {
@@ -1800,7 +1806,6 @@ impl Vfs {
         }
         let feed = self.feed.as_ref();
         let mut base = base.map(str::to_string);
-        let mut lost: Vec<Conflict> = vec![];
         for _ in 0..UPLOAD_TRIES {
             let current = backend.head(key).await?;
             // Changed in the store since this spool was based on it: keep the
@@ -1815,15 +1820,20 @@ impl Vfs {
                 let copy = conflict_path(key, &other_name, now_ms());
                 session.copy(key, &copy).await?;
                 base = Some(cur.etag.clone());
-                lost.push(Conflict {
-                    path: key.to_string(),
-                    conflict_path: copy,
-                    winner_device: feed.map(|f| f.device().id.clone()).unwrap_or_default(),
-                    loser_device: other,
-                    winner_version: String::new(),
-                    loser_version: cur.version.clone(),
-                    ts_ms: now_ms(),
-                });
+                // Kept with the spool: when the write below fails, the next
+                // try must not copy the same version again.
+                if let Some(x) = self.dirty.lock().unwrap().get_mut(key) {
+                    x.base_etag = base.clone();
+                    x.lost.push(Conflict {
+                        path: key.to_string(),
+                        conflict_path: copy,
+                        winner_device: feed.map(|f| f.device().id.clone()).unwrap_or_default(),
+                        loser_device: other,
+                        winner_version: String::new(),
+                        loser_version: cur.version.clone(),
+                        ts_ms: now_ms(),
+                    });
+                }
             }
             // Only over what was looked at: a write that lands from now on
             // is a conflict too.
@@ -1835,6 +1845,10 @@ impl Vfs {
             let meta = match session.write_file(key, spool, cond).await {
                 Err(Error::Precondition(_)) => continue,
                 r => r?,
+            };
+            let lost = match self.dirty.lock().unwrap().get_mut(key) {
+                Some(x) => std::mem::take(&mut x.lost),
+                None => vec![],
             };
             if let Some(f) = feed {
                 let detail = if lost.is_empty() { "" } else { "conflict" };
@@ -1860,7 +1874,7 @@ impl Vfs {
             .filter(|(_, d)| {
                 !d.claimed()
                     && d.last_write.elapsed() >= UPLOAD_IDLE
-                    && (d.error.is_none() || d.last_write.elapsed() >= UPLOAD_IDLE * 20)
+                    && d.failed_at.is_none_or(|t| t.elapsed() >= UPLOAD_RETRY)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -3271,6 +3285,86 @@ mod tests {
         let v = Vfs::new(&d, Context::user(), None, None, dir).unwrap();
         let a = find(&v, "public/a").await.unwrap().ino;
         (shelf, d, v, a)
+    }
+
+    /// Files that were written long ago, as their upload timer sees them.
+    fn age(v: &Vfs, by: Duration) {
+        for x in v.dirty.lock().unwrap().values_mut() {
+            x.last_write = x.last_write.checked_sub(by).unwrap();
+        }
+    }
+
+    /// The mount asks for idle uploads several times a second. One that
+    /// failed is not tried again each time, however old the write is.
+    #[tokio::test]
+    async fn a_failed_upload_waits_before_it_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, _d, v, a) = shelved(dir.path(), b"old").await;
+        v.write(a, 0, b"new").await.unwrap();
+        *shelf.refuse_key.lock().unwrap() = Some("public/a".into());
+        age(&v, Duration::from_secs(60));
+        for _ in 0..5 {
+            assert_eq!(v.upload_idle().await, 0);
+        }
+        assert_eq!(shelf.refused.load(Ordering::SeqCst), 1);
+        // A new write is tried as soon as it is idle.
+        v.write(a, 0, b"NEW").await.unwrap();
+        *shelf.refuse_key.lock().unwrap() = None;
+        age(&v, UPLOAD_IDLE);
+        assert_eq!(v.upload_idle().await, 1);
+        assert_eq!(shelf.get("public/a", None).await.unwrap().0, b"NEW");
+    }
+
+    /// The other device's version is copied aside once, not again on every
+    /// try of an upload that keeps failing after the copy.
+    #[tokio::test]
+    async fn a_failing_upload_makes_one_conflict_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, _d, v, a) = shelved(dir.path(), b"old").await;
+        v.write(a, 0, b"new").await.unwrap();
+        shelf
+            .put("public/a", b"theirs".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        *shelf.refuse_key.lock().unwrap() = Some("public/a".into());
+        for _ in 0..3 {
+            v.flush("public/a").await.unwrap_err();
+            // Copies are named by the second.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        *shelf.refuse_key.lock().unwrap() = None;
+        v.flush("public/a").await.unwrap();
+        assert_eq!(shelf.get("public/a", None).await.unwrap().0, b"new");
+        let mut copies = shelf.list("public/a (conflict").await.unwrap();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        let copy = copies.pop().unwrap().key;
+        assert_eq!(shelf.get(&copy, None).await.unwrap().0, b"theirs");
+    }
+
+    /// A conflict is reported once its winner is stored, also when that took
+    /// more than one try.
+    #[tokio::test]
+    async fn a_conflict_is_reported_after_a_failed_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Arc::new(Shelf::default());
+        let d = Drive::new(shelf.clone(), dir.path());
+        let id = DeviceId {
+            id: "dev".into(),
+            name: "DEV".into(),
+        };
+        let f = Feed::new(&d, id);
+        let put = |b: &[u8]| shelf.put("public/a", b.to_vec(), Condition::None);
+        put(b"old").await.unwrap();
+        let v = Vfs::new(&d, Context::user(), None, Some(f.clone()), dir.path()).unwrap();
+        let a = find(&v, "public/a").await.unwrap().ino;
+        v.write(a, 0, b"new").await.unwrap();
+        put(b"theirs").await.unwrap();
+        *shelf.refuse_key.lock().unwrap() = Some("public/a".into());
+        v.flush("public/a").await.unwrap_err();
+        assert!(f.status().conflicts.is_empty());
+        *shelf.refuse_key.lock().unwrap() = None;
+        v.flush("public/a").await.unwrap();
+        assert_eq!(f.status().conflicts.len(), 1);
     }
 
     /// A rename is a copy and a delete: what another device writes to the old

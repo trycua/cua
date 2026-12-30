@@ -5,6 +5,8 @@ The S3 backend runs against a real bucket only when CUA_TEST_S3_URL is set
 everything else is hermetic.
 """
 import datetime as dt
+import hashlib
+import http.server
 import json
 import os
 import subprocess
@@ -13,8 +15,10 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import uuid
 from pathlib import Path
+from unittest import mock
 
 RUNTIME = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RUNTIME))
@@ -194,6 +198,162 @@ class S3Store(StoreContract, unittest.TestCase):
         with self.assertRaises(_store._Conflict):
             b.put_cas_new("k", b"4")
         self.assertEqual(b.get("k")[0], b"2")
+
+
+class FakeS3(http.server.ThreadingHTTPServer):
+    """An in-memory S3 bucket whose replies a test can break.
+
+    `fail(method, key)` names what goes wrong with a request, or None:
+    "lost" (done, but the reply is a 503), "error" (a 503, not done),
+    "cut" (half the body, then the connection closes)."""
+
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), FakeS3Handler)
+        self.objects = {}
+        self.lock = threading.Lock()
+        self.fail = lambda method, key: None
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.shutdown()
+        self.server_close()
+
+    def backend(self):
+        return _store.S3Backend("b", "", {
+            "AWS_ACCESS_KEY_ID": "id", "AWS_SECRET_ACCESS_KEY": "secret",
+            "AWS_ENDPOINT_URL_S3": f"http://127.0.0.1:{self.server_address[1]}"})
+
+
+class FakeS3Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body=b"", etag=None, cut=False):
+        self.send_response(status)
+        self.send_header("content-length", str(len(body)))
+        if etag:
+            self.send_header("etag", etag)
+        self.end_headers()
+        self.wfile.write(body[:len(body) // 2] if cut else body)
+        self.close_connection = True
+
+    def handle_one(self):
+        url = urllib.parse.urlsplit(self.path)
+        key = urllib.parse.unquote(url.path)[len("/b/"):]
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        fault = self.server.fail(self.command, key)
+        if fault == "error":
+            return self.reply(503)
+        with self.server.lock:
+            objects = self.server.objects
+            if self.command == "GET" and not key:
+                prefix = urllib.parse.parse_qs(url.query)["prefix"][0]
+                rows = "".join(f"<Contents><Key>{k}</Key></Contents>" for k in objects if k.startswith(prefix))
+                return self.reply(200, f"<ListBucketResult>{rows}</ListBucketResult>".encode())
+            have = objects.get(key)
+            etag = f'"{hashlib.md5(have).hexdigest()}"' if have is not None else None
+            if self.command == "GET":
+                if have is None:
+                    return self.reply(404)
+                return self.reply(200, have, etag, cut=fault == "cut")
+            if self.command == "DELETE":
+                objects.pop(key, None)
+                return self.reply(204)
+            if self.headers.get("if-none-match") and have is not None:
+                return self.reply(412)
+            if self.headers.get("if-match") and self.headers["if-match"] != etag:
+                return self.reply(412)
+            objects[key] = body
+        self.reply(503 if fault == "lost" else 200)
+
+    do_GET = do_PUT = do_DELETE = handle_one
+
+
+class UnreliableS3(unittest.TestCase):
+    """The S3 backend against a server that loses replies, fails and cuts bodies."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.s3 = FakeS3()
+        self.addCleanup(self.s3.close)
+
+    def once(self, fault, method, suffix):
+        left = [fault]
+
+        def fail(m, key):
+            return left.pop() if left and m == method and key.endswith(suffix) else None
+
+        self.s3.fail = fail
+        return left
+
+    def store(self, attempt=1, keep=3):
+        return _store.CheckpointStore("s3://b", "r", attempt, backend=self.s3.backend(), keep=keep)
+
+    def test_a_commit_whose_reply_was_lost_is_still_ours(self):
+        data = self.dir / "data"
+        sync = _store.DataDirSync(self.store(), data)
+        sync.restore()
+        write(data, "a", b"1")
+        left = self.once("lost", "PUT", "/LATEST")
+        self.assertEqual(sync.sync(final=True), "attempt-1/step-1")
+        self.assertEqual(left, [])
+        self.assertFalse(sync.fenced)
+        self.assertIn("r/COMMITTED/step-1", self.s3.objects)
+        write(data, "a", b"22")
+        self.assertEqual(sync.sync(final=True), "attempt-1/step-2")
+
+    def test_a_cut_reply_is_asked_for_again(self):
+        b = self.s3.backend()
+        self.s3.objects["k"] = b"x" * 1000
+        left = self.once("cut", "GET", "k")
+        self.assertEqual(b.get("k")[0], b"x" * 1000)
+        self.assertEqual(left, [])
+        left = self.once("cut", "GET", "k")
+        self.assertTrue(b.get_to("k", self.dir / "k"))
+        self.assertEqual(left, [])
+        self.assertEqual((self.dir / "k").read_bytes(), b"x" * 1000)
+
+    def test_gc_deletes_nothing_when_a_kept_manifest_cannot_be_read(self):
+        s = self.store()
+        s.save(1, {"w": write(self.dir, "w", b"one")})
+        s.save(2, {"w": write(self.dir, "w", b"two")})
+        before = dict(self.s3.objects)
+        self.s3.fail = lambda m, key: "error" if key.endswith("step-2/manifest.json") else None
+        with mock.patch.object(_store.time, "sleep"), self.assertRaises(_store.StoreError):
+            s.gc()
+        self.assertEqual(self.s3.objects, before)
+        self.s3.fail = lambda m, key: None
+        s.download(s.latest(), self.dir / "dl")
+        self.assertEqual((self.dir / "dl" / "w").read_bytes(), b"two")
+
+
+class FailedFileWrites(unittest.TestCase):
+    """A write the disk refuses leaves nothing behind in a file:// store."""
+
+    def test_no_partial_files_stay(self):
+        def full(*_a):
+            raise OSError(28, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as d:
+            b = _store.FileBackend(d)
+            src = write(Path(d), "src", b"data")
+            b.put("r/LATEST", b"1")
+            etag = b.get("r/LATEST")[1]
+            with mock.patch.object(_store.os, "fsync", full):
+                for put in (lambda: b.put("r/new", b"2"), lambda: b.put("r/new", src),
+                            lambda: b.put("r/LATEST", b"2", if_match=etag),
+                            lambda: b.put("r/marker", b"2", if_none_match=True),
+                            lambda: b.put_cas_new("r/new", b"2")):
+                    with self.assertRaises(OSError):
+                        put()
+            left = sorted(p.name for p in (Path(d) / "r").iterdir() if not p.name.endswith(".lock"))
+            self.assertEqual(left, ["LATEST"])
+            self.assertEqual(b.get("r/LATEST")[0], b"1")
+            b.put("r/marker", b"2", if_none_match=True)  # not taken by the failed write
 
 
 class SigV4(unittest.TestCase):

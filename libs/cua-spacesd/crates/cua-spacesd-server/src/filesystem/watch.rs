@@ -292,7 +292,10 @@ pub fn arm(
     sink: Arc<dyn Fn(WatchMessage) + Send + Sync>,
 ) -> notify::Result<ArmedWatch> {
     #[cfg(test)]
-    super::offworker::testing::blocks();
+    {
+        super::offworker::testing::blocks();
+        super::offworker::testing::arming(path);
+    }
     let mode = if recursive {
         RecursiveMode::Recursive
     } else {

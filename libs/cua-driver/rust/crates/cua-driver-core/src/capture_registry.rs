@@ -68,7 +68,11 @@ impl FromStr for CaptureId {
         let (namespace, sequence) = value
             .split_once('_')
             .ok_or(CaptureIdParseError::InvalidFormat)?;
-        if namespace.len() != 32 || sequence.len() != 16 {
+        // Digits only: the byte offsets below would otherwise split a wider
+        // character, and from_str_radix also accepts a sign.
+        let hex =
+            |text: &str, len| text.len() == len && text.bytes().all(|b| b.is_ascii_hexdigit());
+        if !hex(namespace, 32) || !hex(sequence, 16) {
             return Err(CaptureIdParseError::InvalidFormat);
         }
         let mut namespace_bytes = [0_u8; 16];
@@ -2170,6 +2174,10 @@ mod tests {
             "capture_deadbeef_000000000000000f",
             "capture_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz_000000000000000f",
             "capture_abababababababababababababababab_0_f",
+            // 32 bytes, but the second one is inside a character.
+            "capture_a\u{20ac}abababababababababababababab_000000000000000f",
+            "capture_+bababababababababababababababab_000000000000000f",
+            "capture_abababababababababababababababab_+00000000000000f",
         ] {
             assert_eq!(
                 invalid.parse::<CaptureId>().unwrap_err(),

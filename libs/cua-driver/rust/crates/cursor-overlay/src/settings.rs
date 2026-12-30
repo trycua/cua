@@ -102,23 +102,20 @@ fn read(path: &Path) -> BadgeMode {
 /// Save one write, keeping every other key in the file.
 fn write(path: &Path, value: &Value) -> Result<BadgeMode, String> {
     let mode = parse(value)?;
-    let mut config = read_config(path);
-    let mut cursor = match config.remove("cursor") {
-        Some(Value::Object(cursor)) => cursor,
-        _ => Map::new(),
-    };
-    match mode {
-        Some(mode) => cursor.insert("badges".into(), mode.as_str().into()),
-        None => cursor.remove("badges"),
-    };
-    if !cursor.is_empty() {
-        config.insert("cursor".into(), cursor.into());
-    }
-    let failed = |error: std::io::Error| format!("failed to save {BADGES_KEY}: {error}");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(failed)?;
-    }
-    std::fs::write(path, format!("{:#}", Value::Object(config))).map_err(failed)?;
+    cua_driver_core::config_file::update_at(path, |config| {
+        let mut cursor = match config.remove("cursor") {
+            Some(Value::Object(cursor)) => cursor,
+            _ => Map::new(),
+        };
+        match mode {
+            Some(mode) => cursor.insert("badges".into(), mode.as_str().into()),
+            None => cursor.remove("badges"),
+        };
+        if !cursor.is_empty() {
+            config.insert("cursor".into(), cursor.into());
+        }
+    })
+    .map_err(|error| format!("failed to save {BADGES_KEY}: {error}"))?;
     Ok(mode.unwrap_or_default())
 }
 
@@ -192,6 +189,11 @@ mod tests {
         assert_eq!(write(&path, &json!("default")), Ok(BadgeMode::Minimal));
         let left = Value::Object(read_config(&path));
         assert_eq!(left, json!({"telemetry": false, "cursor": {"other": 1}}));
+
+        let broken = r#"{"telemetry": false,}"#;
+        std::fs::write(&path, broken).unwrap();
+        assert!(write(&path, &json!("verbose")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

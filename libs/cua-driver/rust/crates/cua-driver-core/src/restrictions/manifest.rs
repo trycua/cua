@@ -41,6 +41,15 @@ fn origin(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.origin().ascii_serialization())
 }
+/// `path` without links. Parts that do not exist yet are kept as written.
+fn resolve(path: &Path) -> std::path::PathBuf {
+    path.ancestors()
+        .find_map(|known| {
+            let rest = path.strip_prefix(known).ok()?;
+            Some(known.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_owned())
+}
 impl Restrictions {
     pub fn from_manifest_file(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path)
@@ -175,9 +184,15 @@ impl CapabilityManifest {
         })
     }
     pub(super) fn denied(&self, path: &Path) -> bool {
+        // Either side may be spelled through a link, so compare the real
+        // locations as well as the paths as given.
+        let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+        let real = resolve(path);
         entries(&self.data["files"]["deny"]).any(|v| {
-            v.as_str()
-                .is_none_or(|p| path.starts_with(p) || Path::new(p).starts_with(path))
+            v.as_str().is_none_or(|p| {
+                let denied = Path::new(p);
+                overlap(path, denied) || overlap(&real, &resolve(denied))
+            })
         })
     }
     fn file(&self, kind: &str, raw: &str) -> bool {
@@ -269,6 +284,7 @@ impl CapabilityManifest {
         };
         for (key, kind) in [
             ("screenshot_out_file", "write"),
+            ("debug_image_out", "write"),
             ("image_path", "read"),
             ("file_path", "read"),
             ("output_dir", "write"),
@@ -434,5 +450,63 @@ mod tests {
             std::os::unix::fs::symlink(temp.path(), output.join("alias")).unwrap();
             assert_eq!(write("alias/screen.png"), Decision::Deny);
         }
+    }
+
+    #[test]
+    fn a_click_writes_its_debug_image_only_where_files_allow() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("shots");
+        std::fs::create_dir(&output).unwrap();
+        let document = temp.path().join("capabilities.json");
+        std::fs::write(&document,json!({
+          "version":3,"allow":["click"],
+          "resources":{"desktop":{"applications":[7]},"files":{"write":[{"dir":output,"recursive":true}]}}
+        }).to_string()).unwrap();
+        let policy = Restrictions::from_manifest_file(&document).unwrap();
+        let click = |path: Option<&Path>| {
+            let mut args = json!({"pid":7,"window_id":1,"x":1,"y":1});
+            if let Some(path) = path {
+                args["debug_image_out"] = json!(path);
+            }
+            policy.decision("click", &args)
+        };
+        assert_eq!(click(None), Decision::Allow);
+        assert_eq!(click(Some(&output.join("a.png"))), Decision::Allow);
+        assert_eq!(click(Some(&document)), Decision::Deny);
+        assert_eq!(click(Some(Path::new("~/a.png"))), Decision::Deny);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_path_named_through_a_link_covers_its_real_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("secret")).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        let document = root.join("capabilities.json");
+        std::fs::write(
+            &document,
+            json!({
+              "version":3,"allow":["get_desktop_state"],
+              "resources":{"desktop":{"display":true},"files":{
+                "write":[{"dir":real,"recursive":true}],
+                "deny":[root.join("link/secret"), root.join("link/later")]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let policy = Restrictions::from_manifest_file(&document).unwrap();
+        let write = |name: &str| {
+            policy.decision(
+                "get_desktop_state",
+                &json!({"screenshot_out_file":real.join(name)}),
+            )
+        };
+        assert_eq!(write("a.png"), Decision::Allow);
+        assert_eq!(write("secret/a.png"), Decision::Deny);
+        // Denied before anything exists at that path.
+        assert_eq!(write("later"), Decision::Deny);
+        assert!(policy.path_touches_denied(&real.join("secret")));
     }
 }

@@ -203,12 +203,19 @@ impl Settings {
                     "max_image_dimension={dim} (session-scoped; persisted default unchanged)"
                 ));
             } else {
-                let mut cfg = self.config.write().unwrap();
-                cfg.max_image_dimension = dim;
-                if let Err(e) = config_file::write_config_key("max_image_dimension", dim.into()) {
-                    tracing::warn!("set_config: failed to persist max_image_dimension: {e}");
-                }
-                parts.push(format!("max_image_dimension={dim}"));
+                self.config.write().unwrap().max_image_dimension = dim;
+                let saved = config_file::update(|config| {
+                    config.insert("max_image_dimension".into(), dim.into());
+                });
+                parts.push(match saved {
+                    Ok(()) => format!("max_image_dimension={dim}"),
+                    Err(error) => {
+                        tracing::warn!(
+                            "set_config: failed to persist max_image_dimension: {error}"
+                        );
+                        format!("max_image_dimension={dim} (applies until restart; {error})")
+                    }
+                });
             }
         }
         Ok(if parts.is_empty() {

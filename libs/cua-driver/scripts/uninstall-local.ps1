@@ -246,7 +246,7 @@ if (Test-Path -LiteralPath $LocalHomeMarker) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force -Recurse }
     }
     foreach ($file in @(
-        ".installation_recorded", ".telemetry_enabled", ".telemetry_id",
+        ".config.lock", ".installation_recorded", ".telemetry_enabled", ".telemetry_id",
         ".telemetry_identity.lock", ".telemetry_install_channel",
         ".telemetry_lifecycle.lock", ".telemetry_retry_after",
         ".telemetry_rollup.lock", "telemetry_rollup.json",

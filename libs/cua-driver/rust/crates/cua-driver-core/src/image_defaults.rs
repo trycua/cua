@@ -5,7 +5,7 @@
 //! settings once, with independent overrides for format and JPEG quality.
 
 use crate::{
-    config_file::{read_config_value, write_config_key},
+    config_file::{self, read_config_value},
     image_utils::{ScreenshotEncoding, DEFAULT_JPEG_QUALITY, MAX_JPEG_QUALITY},
 };
 use serde::{Deserialize, Serialize};
@@ -132,20 +132,23 @@ pub fn apply_config_args(args: &Value) -> Result<Vec<String>, String> {
     }
     check_config_args(args)?;
     let mut updates = Vec::new();
-    let mut saved = read_config_value("image")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    for (key, field) in FIELDS {
-        if let Some(value) = args.get(key) {
-            if value == "default" {
-                saved.remove(field);
-            } else {
-                saved.insert(field.into(), value.clone());
+    config_file::update(|config| {
+        let mut saved = match config.remove("image") {
+            Some(Value::Object(saved)) => saved,
+            _ => Map::new(),
+        };
+        for (key, field) in FIELDS {
+            if let Some(value) = args.get(key) {
+                if value == "default" {
+                    saved.remove(field);
+                } else {
+                    saved.insert(field.into(), value.clone());
+                }
+                updates.push(format!("{key}={value}"));
             }
-            updates.push(format!("{key}={value}"));
         }
-    }
-    write_config_key("image", Value::Object(saved))?;
+        config.insert("image".into(), saved.into());
+    })?;
     Ok(updates)
 }
 

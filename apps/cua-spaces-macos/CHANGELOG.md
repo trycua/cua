@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.52](https://github.com/trycua/cua/compare/cua-spaces-v0.46.51...cua-spaces-v0.46.52) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua:** keep media streams going through rate changes, losses and bad packets ([#11422](https://github.com/trycua/cua/issues/11422)) ([8465444](https://github.com/trycua/cua/commit/84654444deb2792c12fb804f4586c8edc305119b))
+* **teleport:** only let a bundle write its own app's session files ([#11418](https://github.com/trycua/cua/issues/11418)) ([a91c8e4](https://github.com/trycua/cua/commit/a91c8e41929af303ab6006a82df51f70a5f3ea31))
+
 ## [0.46.51](https://github.com/trycua/cua/compare/cua-spaces-v0.46.50...cua-spaces-v0.46.51) (2026-12-30)
 
 

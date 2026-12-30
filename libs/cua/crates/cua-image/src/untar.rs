@@ -1,8 +1,25 @@
 //! Reading an untrusted tar without reading a header of any size into memory.
 
 use std::cell::Cell;
-use std::io::{Error, ErrorKind, Read, Result};
+use std::io::{BufRead, Error, ErrorKind, Read, Result};
 use std::rc::Rc;
+
+/// The tar in layer blob `blob`: gunzipped or unzstd-ed when it starts as one
+/// of them, whatever its media type says.
+///
+/// A gzip blob may be several members, one after the other (eStargz starts one
+/// for each file), and all of them are the layer: a reader that stops after
+/// the first leaves out the rest of the files without an error.
+pub(crate) fn decompressed(mut blob: impl BufRead + 'static) -> Result<Box<dyn Read>> {
+    let magic = blob.fill_buf()?;
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        Ok(Box::new(flate2::bufread::MultiGzDecoder::new(blob)))
+    } else if magic.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Ok(Box::new(zstd::stream::read::Decoder::with_buffer(blob)?))
+    } else {
+        Ok(Box::new(blob))
+    }
+}
 
 /// The most the headers of one entry may take: its long name and link name,
 /// its PAX records and its sparse map. Real ones take a few KiB. The `tar`

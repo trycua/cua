@@ -27,8 +27,10 @@ use crate::registry::RegistryClient;
 use crate::spec::{ImageLayer, ImageResource, is_env_name};
 
 /// One build step. A superset of [`ImageLayer`] covering the local-only
-/// steps of the Python `Image` builder (`env`, `copy`, `expose`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// steps of the Python `Image` builder (`env`, `copy`, `expose`). `Debug`,
+/// which build logs and errors show, names variables without their values:
+/// those may be secrets.
+#[derive(Clone, PartialEq, Eq)]
 pub enum BuildStep {
     Layer(ImageLayer),
     Env(BTreeMap<String, String>),
@@ -39,6 +41,24 @@ pub enum BuildStep {
     },
     /// Record a port in the image config (no guest action).
     Expose(u16),
+}
+
+impl std::fmt::Debug for BuildStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Layer(layer) => f.debug_tuple("Layer").field(layer).finish(),
+            Self::Env(vars) => {
+                let names: Vec<_> = vars.keys().collect();
+                f.debug_tuple("Env").field(&names).finish()
+            }
+            Self::Copy { src, dst } => f
+                .debug_struct("Copy")
+                .field("src", src)
+                .field("dst", dst)
+                .finish(),
+            Self::Expose(port) => f.debug_tuple("Expose").field(port).finish(),
+        }
+    }
 }
 
 impl BuildStep {
@@ -721,6 +741,34 @@ mod tests {
         env.insert("BAD-NAME".to_string(), "x".to_string());
         assert!(render(&BuildStep::Env(env), "").is_err());
         assert!(render(&BuildStep::Expose(1), "").unwrap().is_none());
+    }
+
+    /// A build's log and errors are kept and shown: a variable's value, which
+    /// may be a token, is in neither.
+    #[tokio::test]
+    async fn the_values_of_env_steps_are_not_logged() {
+        struct Failing;
+        #[async_trait::async_trait]
+        impl GuestExec for Failing {
+            async fn exec(&self, _: ExecRequest) -> cua_vmm::Result<cua_vmm::ExecOutput> {
+                Ok(cua_vmm::ExecOutput {
+                    exit_code: 1,
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            }
+            async fn is_root(&self) -> cua_vmm::Result<bool> {
+                Ok(true)
+            }
+        }
+        let env = BTreeMap::from([("API_TOKEN".to_string(), "hunter2".to_string())]);
+        let lines = std::sync::Mutex::new(String::new());
+        let log = |line: &str| lines.lock().unwrap().push_str(line);
+        let e = apply_steps(&Failing, &[BuildStep::Env(env)], &log).await;
+        for shown in [e.unwrap_err().to_string(), lines.into_inner().unwrap()] {
+            assert!(shown.contains("API_TOKEN"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        }
     }
 
     /// Apply every step kind against the host shell through PrefixExec, with

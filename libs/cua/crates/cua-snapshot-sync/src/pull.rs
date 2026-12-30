@@ -397,10 +397,13 @@ pub async fn pull(
                 // source resumes from what is on disk.
                 let before = tokio::fs::metadata(&partial).await.map(|m| m.len()).unwrap_or(0);
                 let counted = AtomicU64::new(0);
-                done.fetch_add(before, Ordering::Relaxed);
+                // What this attempt adds to `done`. Never more than the file:
+                // a host that cannot resume sends all of it again.
+                let share = |counted: u64| before.saturating_add(counted).min(size);
+                done.fetch_add(share(0), Ordering::Relaxed);
                 let on = |n: u64| {
-                    counted.fetch_add(n, Ordering::Relaxed);
-                    done.fetch_add(n, Ordering::Relaxed);
+                    let was = counted.fetch_add(n, Ordering::Relaxed);
+                    done.fetch_add(share(was + n) - share(was), Ordering::Relaxed);
                     report(&label, false);
                 };
                 let got = src.fetch(&sha, size, &partial, &on).await;
@@ -416,7 +419,7 @@ pub async fn pull(
                         if matches!(e, Error::Unavailable(_)) && counted.load(Ordering::Relaxed) == 0 {
                             dead.lock().unwrap().insert(si);
                         }
-                        done.fetch_sub(before + counted.load(Ordering::Relaxed), Ordering::Relaxed);
+                        done.fetch_sub(share(counted.load(Ordering::Relaxed)), Ordering::Relaxed);
                         tracing::info!(sha, source = %label, "snapshot file not copied from this source: {e}");
                         errors.push(format!("{label}: {e}"));
                         // The file it added to was thrown away: the bad bytes
@@ -648,6 +651,46 @@ mod tests {
         assert_eq!(r.bytes_done, 4 << 20);
         assert!(b.has_blob(&big.sha256, big.size));
         assert_eq!(std::fs::read(b.blob_path(&big.sha256)).unwrap(), full);
+    }
+
+    /// A host without range support sends a resumed file from its start: the
+    /// bytes that were here are not counted a second time.
+    #[tokio::test]
+    async fn a_file_sent_again_from_its_start_is_counted_once() {
+        let (dir, served, m, _url, grant) = setup().await;
+        let big = m.files.iter().find(|f| f.size == 3 << 20).unwrap().clone();
+        let idx = served
+            .export_index(&served.digest_of("w0").unwrap())
+            .unwrap();
+        let files: std::collections::HashMap<String, Vec<u8>> = m
+            .files
+            .iter()
+            .map(|f| {
+                let bytes = std::fs::read(&idx.files[&f.sha256].path).unwrap();
+                (format!("/blobs/{}", f.sha256), bytes)
+            })
+            .collect();
+        let b = Store::at(dir.path().join("b"));
+        let start = &files[&format!("/blobs/{}", big.sha256)][..1 << 20];
+        std::fs::write(b.partial_path(&big.sha256).unwrap(), start).unwrap();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let body = files[uri.path()].clone();
+            async move { body }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "old").unwrap());
+        let most = Arc::new(AtomicU64::new(0));
+        let seen = most.clone();
+        let progress: ProgressFn = Arc::new(move |p: Progress| {
+            assert_eq!(p.bytes_total, 4 << 20);
+            seen.fetch_max(p.bytes_done, Ordering::Relaxed);
+        });
+        let r = pull(&b, &m, vec![src], Some(progress)).await.unwrap();
+        assert_eq!(r.bytes_done, 4 << 20);
+        assert_eq!(most.load(Ordering::Relaxed), 4 << 20);
+        assert!(b.has_blob(&big.sha256, big.size));
     }
 
     #[tokio::test]

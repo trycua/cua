@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import logging
+import math
 import os
 import stat
 import tempfile
@@ -13,6 +14,8 @@ import torchvision
 from huggingface_hub import hf_hub_download
 from PIL import Image
 from ultralytics import YOLO
+
+from .models import clip_box
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +318,10 @@ class DetectionProcessor:
 
                     for conf, bbox in zip(confidences, coords):
                         # Normalize coordinates
-                        x1, y1, x2, y2 = bbox.tolist()
+                        box = clip_box(*bbox.tolist(), img_width, img_height)
+                        if box is None or not math.isfinite(conf.item()):
+                            continue
+                        x1, y1, x2, y2 = box
                         norm_bbox = [
                             x1 / img_width,
                             y1 / img_height,

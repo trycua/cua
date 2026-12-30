@@ -26,7 +26,7 @@ from .models import (
     TextElement,
     UIElement,
 )
-from .ocr import OCRProcessor, load_reader
+from .ocr import OCRProcessor, run_with_timeout
 from .visualization import BoxAnnotator
 
 logger = logging.getLogger(__name__)
@@ -46,13 +46,15 @@ def process_text_box(box, image):
         pad = 2
         x1 = max(0, x1 - pad)
         y1 = max(0, y1 - pad)
-        x2 = min(image.shape[1], x2 + pad)
-        y2 = min(image.shape[0], y2 + pad)
+        x2 = max(0, min(image.shape[1], x2 + pad))  # a negative end counts from the far edge
+        y2 = max(0, min(image.shape[0], y2 + pad))
 
         region = image[y1:y2, x1:x2]
         if region.size > 0:
-            reader = load_reader()
-            results = reader.readtext(region)
+            processor = OCRProcessor()
+            processor._ensure_reader()  # shared: a new one loads the models for every box
+            reader = processor.reader
+            results = run_with_timeout(lambda: reader.readtext(region), 5)
             if results and len(results) > 0:
                 # EasyOCR returns a list of tuples (bbox, text, confidence)
                 first_result = results[0]
@@ -94,9 +96,9 @@ def check_ocr_box(image_path: Union[str, Path]) -> Tuple[List[str], List[List[fl
     img_height, img_width = image_cv.shape[:2]
     confidence_threshold = 0.5
 
-    # EasyOCR expects the BGR channel order that OpenCV reads.
     detections = OCRProcessor().detect_text(
-        image=Image.fromarray(image_cv), confidence_threshold=confidence_threshold
+        image=Image.fromarray(cv2.cvtColor(image_cv, cv2.COLOR_BGR2RGB)),
+        confidence_threshold=confidence_threshold,
     )
 
     texts = []

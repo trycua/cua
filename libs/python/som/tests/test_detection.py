@@ -460,3 +460,21 @@ def test_detection_keeps_the_results_of_the_scales_that_work() -> None:
 def test_a_screen_without_icons_gives_an_empty_list() -> None:
     processor = _processor_with_model(lambda **_kwargs: [], "cpu")
     assert processor.detect_icons(Image.new("RGB", (100, 100))) == []
+
+
+def test_a_box_that_is_not_a_place_on_the_screen_is_dropped() -> None:
+    nan = float("nan")
+    result = MagicMock()
+    result.boxes.conf = torch.tensor([0.9, 0.9, nan, 0.9, 0.8])
+    result.boxes.xyxy = torch.tensor(
+        [
+            [nan, 20.0, 30.0, 40.0],
+            [120.0, 20.0, 130.0, 40.0],  # right of the image
+            [60.0, 60.0, 70.0, 70.0],
+            [30.0, 20.0, 10.0, 40.0],  # corners swapped
+            [-10.0, 20.0, 30.0, 110.0],
+        ]
+    )
+    processor = _processor_with_model(lambda **_kwargs: [result], "cpu")
+    (found,) = processor.detect_icons(Image.new("RGB", (100, 100)))
+    assert found["bbox"] == pytest.approx([0.0, 0.2, 0.3, 1.0])

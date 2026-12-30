@@ -144,6 +144,10 @@ def telemetry_enabled_from_env(env: Optional[Mapping[str, str]] = None) -> bool:
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._:@\-]+$")
 
+# Ids that name an account: OpenAI fine-tunes (``ft:<base>:<org>:<suffix>:<id>``)
+# and AWS ARNs (``arn:aws:bedrock:<region>:<account id>:...``).
+_ACCOUNT_SEGMENT = re.compile(r"^(ft|arn):", re.IGNORECASE)
+
 # Provider prefixes that may appear before a "/" in a model id (LiteLLM and
 # Cua routing prefixes). Anything else before a "/" may be a user or org name.
 KNOWN_MODEL_PROVIDERS = frozenset(
@@ -183,12 +187,13 @@ def _sanitize_model_part(part: str) -> str:
     segments = part.split("/")
     if not all(seg and _SAFE_SEGMENT.match(seg) for seg in segments):
         return "custom"
+    names_account = any(_ACCOUNT_SEGMENT.match(seg) for seg in segments)
     if len(segments) == 1:
-        return part
+        return "custom" if names_account else part
     provider = segments[0].lower()
     if provider not in KNOWN_MODEL_PROVIDERS:
         return "custom"
-    if len(segments) == 2:
+    if len(segments) == 2 and not names_account:
         return part
     # provider/org/model: org may be a private user or organisation name.
     return f"{segments[0]}/custom"
@@ -203,6 +208,7 @@ def sanitize_model_name(model: Optional[str], max_len: int = 64) -> Optional[str
     (leading ``/``, ``~`` or ``.``, a backslash, ``://``), with an unknown
     prefix before ``/``, with unusual characters, or longer than ``max_len``
     becomes ``"custom"``. ``provider/org/model`` becomes ``provider/custom``.
+    Fine-tune ids and ARNs name the account of the user and become ``custom`` too.
     """
     if model is None:
         return None

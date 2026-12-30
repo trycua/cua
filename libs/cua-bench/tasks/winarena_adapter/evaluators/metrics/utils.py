@@ -193,7 +193,7 @@ def load_charts(xlsx_file: Workbook, sheet_name: str, **options) -> Dict[str, An
         if "type" in chart_props:
             info["type"] = ch.tagname
         if "direction" in chart_props:
-            info["direction"] = ch.barDir
+            info["direction"] = getattr(ch, "barDir", None)  # only bar charts have one
 
         if "xtitle" in chart_props:
             try:
@@ -735,10 +735,14 @@ def are_lists_equal(list1, list2, comparison_func):
     if len(list1) != len(list2):
         return False
 
-    # Now make sure each element in one list has an equal element in the other list
+    # Each element needs an equal one of its own in the other list
+    rest = list(list2)
     for item1 in list1:
-        # Use the supplied function to test for an equal item
-        if not any(comparison_func(item1, item2) for item2 in list2):
+        for index, item2 in enumerate(rest):
+            if comparison_func(item1, item2):
+                del rest[index]
+                break
+        else:
             return False
 
     # If all items match, the lists are equal

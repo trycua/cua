@@ -211,10 +211,10 @@
     return elements;
   }
 
-  // Every labelled box in a row's window snapshots; null for a row without a snapshot.
+  // Every labelled box in a row's window snapshots; none for a row without a snapshot.
   function rowBboxes(row) {
     const windows = ROWS[row].data?.snapshot?.windows;
-    if (!Array.isArray(windows)) return null;
+    if (!Array.isArray(windows)) return [];
     return windows.flatMap((window) => parseBboxData(window?.html));
   }
 
@@ -380,12 +380,10 @@
       const row = parseInt(img.getAttribute('data-row'));
       const allBboxData = rowBboxes(row);
 
-      if (allBboxData) {
-        if (img.complete && img.naturalWidth > 0) {
-          createOverlays(img, allBboxData);
-        } else {
-          img.onload = () => createOverlays(img, allBboxData);
-        }
+      if (img.complete && img.naturalWidth > 0) {
+        createOverlays(img, allBboxData);
+      } else {
+        img.onload = () => createOverlays(img, allBboxData);
       }
     });
   }
@@ -506,15 +504,10 @@
     scrollToRow(row);
     updateProgress(row);
 
-    // Create overlays for full-screen preview
+    // Create overlays for full-screen preview, replacing those of the row shown before
     const allBboxData = rowBboxes(row);
-    if (allBboxData) {
-      if (overlayImg.complete && overlayImg.naturalWidth > 0) {
-        createFullScreenOverlays(overlayImg, allBboxData);
-      } else {
-        overlayImg.onload = () => createFullScreenOverlays(overlayImg, allBboxData);
-      }
-    }
+    overlayImg.onload = () => createFullScreenOverlays(overlayImg, allBboxData);
+    createFullScreenOverlays(overlayImg, overlayImg.complete ? allBboxData : []);
   }
   function hideOverlay() {
     overlay.style.display = 'none';
@@ -533,10 +526,9 @@
 
       // Update full-screen overlays on resize
       if (current.row >= 0) {
-        const allBboxData = rowBboxes(current.row);
-        if (allBboxData) {
-          setTimeout(() => createFullScreenOverlays(overlayImg, allBboxData), 100);
-        }
+        setTimeout(() => {
+          if (current.row >= 0) createFullScreenOverlays(overlayImg, rowBboxes(current.row));
+        }, 100);
       }
     }
   });
@@ -616,13 +608,7 @@
 
       // Update fullscreen overlays if currently in fullscreen mode
       if (current.row >= 0) {
-        const allBboxData = rowBboxes(current.row);
-        if (allBboxData) {
-          const overlayImg = document.getElementById('overlayImg');
-          if (overlayImg.complete && overlayImg.naturalWidth > 0) {
-            createFullScreenOverlays(overlayImg, allBboxData);
-          }
-        }
+        createFullScreenOverlays(overlayImg, rowBboxes(current.row));
       }
     });
 

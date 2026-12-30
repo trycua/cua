@@ -423,10 +423,10 @@ def docs(monkeypatch):
 def test_an_unformatted_last_paragraph_is_not_struck_through(docs):
     struck, plain = [("end", "Arial", True)], [("end", "Arial", None)]
     check = docs.evaluate_strike_through_last_paragraph
-    assert check(_document(plain, struck), "gold") == 1
-    assert check(_document(struck, []), "gold") == 1
-    assert check(_document(plain, []), "gold") == 0
-    assert check(_document([]), "gold") == 0
+    assert check(_document(plain, struck), _document(plain, struck)) == 1
+    assert check(_document(struck, []), _document(struck)) == 1
+    assert check(_document(plain, []), _document(struck)) == 0
+    assert check(_document([]), _document(struck)) == 0
 
 
 def test_an_emptied_document_has_not_the_font(docs):

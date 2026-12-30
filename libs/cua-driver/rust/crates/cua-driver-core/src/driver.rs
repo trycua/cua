@@ -671,15 +671,16 @@ impl<O: Os> Session<O> {
             } else {
                 crate::screen_lock::LockScope::Capture
             };
-            if locked_window_input {
-                // The macOS adapter gate validates locked_input against the
-                // target window before sending keys.
-            } else if let Some(check) = &self.driver.services.lock_probe {
-                check(&scope).map_err(ToolResult::from)?
+            let lock_check = if let Some(check) = &self.driver.services.lock_probe {
+                check(&scope)
             } else {
                 crate::screen_lock::admit(scope, &self.os.lock_state(), None)
                     .map_err(crate::os::Refusal::from)
-                    .map_err(ToolResult::from)?;
+            };
+            if let Err(refusal) = lock_check {
+                if !(locked_window_input && refusal.is(crate::os::RefusalCode::ScreenLocked)) {
+                    return Err(ToolResult::from(refusal).into());
+                }
             }
         }
         if physical && self.mode != PermissionMode::Unrestricted {
@@ -925,6 +926,7 @@ fn locked_window_keyboard<O: Os, T>(input: &Input<O, T>) -> bool {
     !input.desktop
         && !input.call.desktop_scope
         && !input.call.desktop_frame
+        && input.call.explicit_window_id
         && input.pid > 0
         && input.window_id.is_some_and(|window| window > 0)
         && input.point.is_none()
@@ -1443,100 +1445,263 @@ resources:
 
     #[tokio::test]
     async fn locked_window_input_reaches_the_macos_adapter_gate() {
-        fn locked_driver<O: Os>(os: O) -> Arc<Driver<O>> {
+        const PID: u32 = 8_675_433;
+        const WINDOW: u64 = 8_675_433;
+
+        fn driver_with_lock<O: Os>(os: O, state: crate::screen_lock::LockState) -> Arc<Driver<O>> {
             let mut driver = Driver::new(os, Default::default());
-            driver.services.lock_probe = Some(Arc::new(|scope: &crate::screen_lock::LockScope| {
-                crate::screen_lock::admit(
-                    *scope,
-                    &crate::screen_lock::LockState::Locked("fixture locked".into()),
-                    None,
-                )
-                .map_err(crate::os::Refusal::from)
-            }));
+            driver.services.lock_probe =
+                Some(Arc::new(move |scope: &crate::screen_lock::LockScope| {
+                    crate::screen_lock::admit(*scope, &state, None)
+                        .map_err(crate::os::Refusal::from)
+                }));
             Arc::new(driver)
         }
-        fn is_screen_locked(result: &Result<Outcome, Refusal>) -> bool {
-            matches!(
-                result,
-                Err(Refusal::Failed(result))
-                    if result
-                        .structured_content
-                        .as_ref()
-                        .and_then(|fields| fields["code"].as_str())
-                        == Some("screen_locked")
-            )
+        fn refusal_code(result: &Result<Outcome, Refusal>) -> Option<&str> {
+            match result {
+                Err(Refusal::Failed(result)) => result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|fields| fields["code"].as_str()),
+                _ => None,
+            }
         }
 
+        let locked = crate::screen_lock::LockState::Locked("fixture locked".into());
         type Mac = crate::engine::observe::window::tests::Fake<'m'>;
-        let session = locked_driver(Mac::default()).session(Default::default());
+        let session = driver_with_lock(Mac::default(), locked.clone()).session(Default::default());
         let text = session
             .run(decoded(
                 &session.os,
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true}),
             ))
             .await;
-        assert!(!is_screen_locked(&text));
+        assert!(text.is_ok(), "expected text dispatch, got {:?}", text.err());
         let key = session
             .run(decoded(
                 &session.os,
                 Operation::PressKey,
-                json!({"pid": 7, "window_id": 9, "key": "return", "locked_input": true}),
+                json!({"pid": PID, "window_id": WINDOW, "key": "return", "locked_input": true}),
             ))
             .await;
-        assert!(!is_screen_locked(&key));
+        assert!(key.is_ok(), "expected key dispatch, got {:?}", key.err());
 
         let token = crate::element_token::token_for(
-            session
-                .snapshots
-                .rows
-                .publish(7, 9, crate::snapshot_test_support::Payload(vec![1])),
+            session.snapshots.rows.publish(
+                PID as i32,
+                WINDOW,
+                crate::snapshot_test_support::Payload(vec![1]),
+            ),
             0,
         );
         for (op, args) in [
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello"}),
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello"}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true, "x": 10, "y": 20}),
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true, "x": 10, "y": 20}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true, "delivery_mode": "foreground"}),
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true, "delivery_mode": "foreground"}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "text": "hello", "locked_input": true}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "scope": "desktop", "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "window_id": WINDOW, "scope": "desktop", "text": "hello", "locked_input": true}),
             ),
             (
                 Operation::TypeText,
-                json!({"pid": 7, "element_token": token, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "window_id": WINDOW, "coordinate_frame": "desktop", "text": "hello", "locked_input": true}),
+            ),
+            (
+                Operation::TypeText,
+                json!({"pid": PID, "element_token": token, "text": "hello", "locked_input": true}),
             ),
             (
                 Operation::PressKey,
-                json!({"pid": 7, "window_id": 9, "key": "return", "locked_input": true, "x": 10, "y": 20}),
+                json!({"pid": PID, "window_id": WINDOW, "key": "return", "locked_input": true, "x": 10, "y": 20}),
             ),
         ] {
             let result = session.run(decoded(&session.os, op, args.clone())).await;
-            assert!(is_screen_locked(&result), "{} {args}", op.name());
+            assert_eq!(
+                refusal_code(&result),
+                Some("screen_locked"),
+                "{} {args}",
+                op.name()
+            );
+        }
+
+        let unknown = crate::screen_lock::LockState::Unknown("probe stalled".into());
+        let unknown_session = driver_with_lock(Mac::default(), unknown).session(Default::default());
+        for (op, args) in [
+            (
+                Operation::TypeText,
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true}),
+            ),
+            (
+                Operation::PressKey,
+                json!({"pid": PID, "window_id": WINDOW, "key": "return", "locked_input": true}),
+            ),
+        ] {
+            let result = unknown_session
+                .run(decoded(&unknown_session.os, op, args.clone()))
+                .await;
+            assert_eq!(
+                refusal_code(&result),
+                Some("foreground_unavailable"),
+                "{} {args}",
+                op.name()
+            );
         }
 
         type Linux = crate::engine::observe::window::tests::Fake<'l'>;
-        let linux = locked_driver(Linux::default()).session(Default::default());
+        let linux = driver_with_lock(Linux::default(), locked.clone()).session(Default::default());
         let refused = linux
             .run(decoded(
                 &linux.os,
                 Operation::TypeText,
-                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true}),
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true}),
             ))
             .await;
-        assert!(is_screen_locked(&refused));
+        assert_eq!(refusal_code(&refused), Some("screen_locked"));
+
+        type Windows = crate::engine::observe::window::tests::Fake<'w'>;
+        let windows = driver_with_lock(Windows::default(), locked).session(Default::default());
+        let refused = windows
+            .run(decoded(
+                &windows.os,
+                Operation::TypeText,
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true}),
+            ))
+            .await;
+        assert_eq!(refusal_code(&refused), Some("screen_locked"));
+    }
+
+    #[tokio::test]
+    async fn wire_locked_window_input_requires_explicit_window_and_preserves_unknown_lock() {
+        const PID: u32 = 8_675_434;
+        const WINDOW: u64 = 8_675_434;
+
+        type MacWithTargets = crate::engine::observe::window::tests::Fake<'M'>;
+
+        fn wire_with_lock(state: crate::screen_lock::LockState) -> crate::wire::Wire {
+            let mut wire = crate::wire::Wire::build(MacWithTargets::default());
+            wire.register_session_tools();
+            for op in [Operation::TypeText, Operation::PressKey] {
+                wire.operations.insert(op.name().into(), op);
+                wire.describe(op.definition(cua_driver_contract::Platform::Macos));
+            }
+            wire.lock_probe = Some(Arc::new(move |scope: &crate::screen_lock::LockScope| {
+                crate::screen_lock::admit(*scope, &state, None).map_err(crate::os::Refusal::from)
+            }));
+            wire
+        }
+
+        let wire = wire_with_lock(crate::screen_lock::LockState::Locked(
+            "fixture locked".into(),
+        ));
+        for (tool, args) in [
+            (
+                "type_text",
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true}),
+            ),
+            (
+                "press_key",
+                json!({"pid": PID, "window_id": WINDOW, "key": "return", "locked_input": true}),
+            ),
+            (
+                "type_text",
+                json!({
+                    "target": {"kind": "window", "pid": PID, "window_id": WINDOW},
+                    "text": "hello",
+                    "locked_input": true,
+                }),
+            ),
+            (
+                "run_steps",
+                json!({
+                    "pid": PID,
+                    "window_id": WINDOW,
+                    "steps": [
+                        {"tool": "type_text", "args": {"text": "hello", "locked_input": true}},
+                        {"tool": "press_key", "args": {"key": "return", "locked_input": true}},
+                    ],
+                }),
+            ),
+        ] {
+            let reply = wire.invoke(tool, args.clone()).await;
+            assert_ne!(reply.is_error, Some(true), "{tool} {args}: {reply:?}");
+        }
+
+        // PID-only calls must stay refused even when TARGETS resolves the sole window.
+        for (tool, args) in [
+            (
+                "type_text",
+                json!({"pid": PID, "text": "hello", "locked_input": true}),
+            ),
+            (
+                "press_key",
+                json!({"pid": PID, "key": "return", "locked_input": true}),
+            ),
+        ] {
+            let reply = wire.invoke(tool, args.clone()).await;
+            assert_eq!(reply.is_error, Some(true), "{tool} {args}: {reply:?}");
+            assert_eq!(
+                reply
+                    .structured_content
+                    .as_ref()
+                    .and_then(|v| v["code"].as_str()),
+                Some("screen_locked"),
+                "{tool} {args}: {reply:?}"
+            );
+        }
+        for step in [
+            json!({"tool": "type_text", "args": {"text": "hello", "locked_input": true}}),
+            json!({"tool": "press_key", "args": {"key": "return", "locked_input": true}}),
+        ] {
+            let reply = wire
+                .invoke("run_steps", json!({"pid": PID, "steps": [step.clone()]}))
+                .await;
+            assert_eq!(reply.is_error, Some(true), "run_steps {step}: {reply:?}");
+            let structured = reply.structured_content.as_ref().unwrap();
+            assert_eq!(
+                structured["steps"][0]["code"].as_str(),
+                Some("screen_locked"),
+                "run_steps {step}: {reply:?}"
+            );
+        }
+
+        let unknown_wire = wire_with_lock(crate::screen_lock::LockState::Unknown(
+            "probe stalled".into(),
+        ));
+        for (tool, args) in [
+            (
+                "type_text",
+                json!({"pid": PID, "window_id": WINDOW, "text": "hello", "locked_input": true}),
+            ),
+            (
+                "press_key",
+                json!({"pid": PID, "window_id": WINDOW, "key": "return", "locked_input": true}),
+            ),
+        ] {
+            let reply = unknown_wire.invoke(tool, args.clone()).await;
+            assert_eq!(reply.is_error, Some(true), "{tool} {args}: {reply:?}");
+            assert_eq!(
+                reply
+                    .structured_content
+                    .as_ref()
+                    .and_then(|v| v["code"].as_str()),
+                Some("foreground_unavailable"),
+                "{tool} {args}: {reply:?}"
+            );
+        }
     }
 
     #[tokio::test]

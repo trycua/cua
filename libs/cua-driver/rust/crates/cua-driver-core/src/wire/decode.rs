@@ -292,6 +292,7 @@ impl Call {
             delivery: DeliveryMode::from_args(args),
             desktop_scope,
             desktop_frame: desktop_scope || args["coordinate_frame"] == "desktop",
+            explicit_window_id: args.opt_u64("window_id").is_some_and(|window| window > 0),
             display_id: text("display_id"),
             capture_id: text("capture_id"),
         }

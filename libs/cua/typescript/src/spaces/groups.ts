@@ -249,14 +249,19 @@ export class GroupChatStore {
     this.changed()
   }
 
-  /** Sends one message to every member; returns each member's delivery. */
+  /**
+   * Sends one message to everyone who is a member now; returns each member's
+   * delivery. A Bot removed while the others are being told does not get it.
+   */
   async send(text: string, chatID: string): Promise<GroupDelivery[]> {
     const chat = this.chat(chatID)
     if (!chat) return []
     this.line(chat, { kind: "human" }, text)
     this.changed()
     const out: GroupDelivery[] = []
-    for (const botID of chat.memberIDs) {
+    for (const botID of [...chat.memberIDs]) {
+      if (this.chat(chatID) !== chat) break
+      if (!chat.memberIDs.includes(botID)) continue
       const framed = frameGroupMessage(text, botID, chat, (id) => this.displayName(id))
       let d: GroupDelivery
       if (!this.messenger) d = { botID, accepted: false, reason: "not connected to a Space" }

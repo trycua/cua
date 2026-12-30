@@ -209,8 +209,8 @@ install_homebrew() {
     fi
 
     if ! confirm "Install Homebrew?"; then
-        echo -e "${YELLOW}Skipping Homebrew. Later steps will fail.${NC}"
-        return 1
+        echo -e "${YELLOW}Skipping Homebrew. Steps that install packages with it will fail.${NC}"
+        return 0
     fi
 
     setup_sudo
@@ -241,7 +241,7 @@ install_python() {
     else
         if ! confirm "Install Python 3.13 via Homebrew?"; then
             echo -e "${YELLOW}Skipping Python 3.13.${NC}"
-            return 1
+            return 0
         fi
         brew install python@3.13
         echo -e "${GREEN}Python 3.13 installed${NC}"
@@ -280,16 +280,12 @@ install_system_deps() {
 setup_spacesd() {
     print_phase "Phase 4: cua-spacesd"
 
-    ensure_brew
-    export PATH="/opt/homebrew/opt/python@3.13/bin:$PATH"
-
     if ! confirm "Install cua-spacesd $CUA_SPACESD_VERSION?"; then
         echo -e "${YELLOW}Skipping cua-spacesd setup.${NC}"
-        return 1
+        return 0
     fi
 
     mkdir -p "$CUA_DIR/bin"
-    chmod 700 "$CUA_DIR"
 
     local arch
     case "$(uname -m)" in
@@ -323,13 +319,6 @@ setup_spacesd() {
         (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$token_file")
     fi
 
-    # websockify (for noVNC) lives in a small venv
-    if [ ! -d "$CUA_DIR/venv" ]; then
-        echo "Creating Python 3.13 virtual environment for websockify..."
-        /opt/homebrew/opt/python@3.13/bin/python3.13 -m venv "$CUA_DIR/venv"
-    fi
-    "$CUA_DIR/venv/bin/pip" install --upgrade pip "websockify==$WEBSOCKIFY_VERSION"
-
     echo -e "${GREEN}cua-spacesd installed at $CUA_DIR/bin/cua-spacesd${NC}"
     echo "  Token: $token_file"
 }
@@ -347,6 +336,14 @@ setup_novnc() {
     fi
 
     ensure_brew
+    export PATH="/opt/homebrew/opt/python@3.13/bin:$PATH"
+
+    # websockify (for noVNC) lives in a small venv
+    if [ ! -d "$CUA_DIR/venv" ]; then
+        echo "Creating Python 3.13 virtual environment for websockify..."
+        /opt/homebrew/opt/python@3.13/bin/python3.13 -m venv "$CUA_DIR/venv"
+    fi
+    "$CUA_DIR/venv/bin/pip" install --upgrade pip "websockify==$WEBSOCKIFY_VERSION"
 
     local NOVNC_DIR="/usr/local/share/novnc"
 
@@ -436,7 +433,7 @@ create_startup_script() {
 
     if ! confirm "Create cua-spacesd startup script and LaunchAgent?"; then
         echo -e "${YELLOW}Skipping LaunchAgent setup.${NC}"
-        return 1
+        return 0
     fi
 
     local STARTUP_SCRIPT="$CUA_DIR/start_spacesd.sh"
@@ -725,6 +722,11 @@ echo -e " ⠀⠀⠀⠀⠀⠉⠛⠁⠈⠿⣿⣿⣿⣷⣄⣠⡼⠟⠁${NC}  ${BLUE
 echo -e "${BLUE}           Make a Lume VM cua-compatible${NC}"
 echo ""
 
+# Every step keeps something in it, and each step can be declined.
+(umask 077; mkdir -p "$CUA_DIR")
+chmod 700 "$CUA_DIR"
+
+# A step the user declines returns 0: the others still run.
 install_homebrew
 install_python
 install_system_deps

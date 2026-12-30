@@ -2205,8 +2205,13 @@ fn harness_appkit_counter() {
             );
             println!("click resp: {}", click_resp.text());
 
-            // Let the AppKit run-loop process the press and refresh the label.
-            std::thread::sleep(Duration::from_millis(200));
+            // The button stays unchanged. Only its sibling label advances.
+            assert_eq!(
+                click_resp.action_effect(),
+                Some("confirmed"),
+                "{}",
+                click_resp.raw
+            );
 
             let snap_post = snapshot_elements(driver, pid, wid);
             let post_text = snap_post.tree_text().to_owned();
@@ -2214,6 +2219,24 @@ fn harness_appkit_counter() {
                 post_text.contains("counter=1"),
                 "counter did not advance to 1 after press; post snapshot:\n{post_text}"
             );
+
+            // Reset writes the same label both times. The second write may
+            // post a notification but does not change its value.
+            let mut snapshot = snap_post;
+            for expected in ["confirmed", "unverifiable"] {
+                let reset = driver.call(
+                    "click",
+                    serde_json::json!({
+                        "pid": pid,
+                        "window_id": wid,
+                        "element_token": element_token_by_id(&snapshot, "btn-reset"),
+                        "delivery_mode": "background"
+                    }),
+                );
+                assert_eq!(reset.action_effect(), Some(expected), "{}", reset.raw);
+                snapshot = snapshot_elements(driver, pid, wid);
+                assert!(snapshot.tree_text().contains("counter=0"));
+            }
         },
     );
 }
@@ -2969,7 +2992,12 @@ fn harness_appkit_counter_px_background() {
                 "AppKit PX background click failed: {}",
                 response.text()
             );
-            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                response.action_effect(),
+                Some("confirmed"),
+                "{}",
+                response.raw
+            );
             assert!(
                 snapshot_elements(driver, pid, wid)
                     .tree_text()

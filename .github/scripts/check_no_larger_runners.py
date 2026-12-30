@@ -27,7 +27,7 @@ from pathlib import Path
 
 try:
     import yaml
-except ImportError:  # e.g. a host whose system Python has no PyYAML (g17-4)
+except ImportError:  # e.g. a host whose system Python has no PyYAML
     import os
 
     if os.environ.get("CUA_LARGER_RUNNERS_REEXEC") or not shutil.which("uv"):

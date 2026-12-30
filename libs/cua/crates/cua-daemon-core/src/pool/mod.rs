@@ -712,6 +712,7 @@ pub fn shape_key(spec: &StartSpec, backend: BackendKind, spacesd: bool) -> Optio
         && !spec.pool_member
         // A fork source's RAM is a shared file; a member's is not.
         && !spec.forkable
+        && network_pools(spec)
         // A member's runtime is fixed when it is prepared, with this
         // machine's default for whether a container keeps its files: a
         // Space that asks for the other way does not claim one.
@@ -736,6 +737,35 @@ pub fn shape_key(spec: &StartSpec, backend: BackendKind, spacesd: bool) -> Optio
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(canonical.to_string().as_bytes());
     Some(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Whether a member can have the network `spec` asks for before it is
+/// claimed. It is on a network of its own from its start, so it never joins
+/// another Space's tree; and its rules are in force already, so lists are
+/// only added ([`lists_of`]) to the plain default.
+fn network_pools(spec: &StartSpec) -> bool {
+    let own_tree = format!("local:{}", spec.name);
+    spec.tree.as_ref().is_none_or(|t| *t == own_tree)
+        && (lists_of(spec).is_empty()
+            || network_of(spec).preset == cua_vmm::network::NetworkPreset::Internet)
+}
+
+/// The egress lists of `spec`, which a claimed member gets once claimed.
+pub(crate) fn lists_of(spec: &StartSpec) -> cua_vmm::egress::EgressPolicy {
+    if spec.egress.is_empty() {
+        cua_vmm::network::spec_settings(spec).custom
+    } else {
+        spec.egress.clone()
+    }
+}
+
+/// The network settings of `spec` without its lists: what a member of its
+/// shape runs with.
+fn network_of(spec: &StartSpec) -> cua_vmm::network::NetworkSettings {
+    cua_vmm::network::NetworkSettings::with_lists(
+        Some(cua_vmm::network::spec_settings(spec)),
+        &Default::default(),
+    )
 }
 
 /// The environment variables a headless Space adds to a desktop one's.
@@ -772,6 +802,7 @@ fn canonical_of(
         "env": env,
         "probes": (!loose).then_some(&t.probes),
         "restrict_network": t.restrict_network,
+        "network": network_of(t),
         "labels": t.labels,
         "container_runtime": t.container_runtime,
         "command": (!loose).then_some(&t.command),
@@ -852,11 +883,15 @@ fn has_desktop(spec: &StartSpec) -> bool {
     spec.env.get("CUA_HEADLESS").map(String::as_str) != Some("1")
 }
 
-/// `spec` without what is particular to one Space: its name, token, the
-/// ephemeral, pool and create-id labels, pull details and credentials.
+/// `spec` without what is particular to one Space: its name, token, tree and
+/// egress lists, the ephemeral, pool and create-id labels, pull details and
+/// credentials.
 fn template_of(spec: &StartSpec) -> StartSpec {
     let mut t = spec.clone();
     t.name = String::new();
+    t.tree = None;
+    t.network = Some(network_of(spec));
+    t.egress = Default::default();
     for k in TOKEN_ENV {
         t.env.remove(k);
     }
@@ -3380,6 +3415,83 @@ mod tests {
         let mut img = spec("a", "t");
         img.image = ImageSource::oci("ghcr.io/trycua/linux@sha256:fedcba9876543210");
         assert_ne!(k(&a), k(&img), "another digest is another shape");
+    }
+
+    /// A create runs with the network it asked for: a member that started with
+    /// more access is never handed to it, in either direction.
+    #[tokio::test]
+    async fn a_member_is_claimed_only_with_the_network_it_runs_with() {
+        use cua_vmm::egress::EgressPolicy;
+        use cua_vmm::network::{NetworkPreset, NetworkSettings};
+        let with = |name: &str, network: NetworkSettings| {
+            let mut s = spec(name, "t");
+            s.network = Some(network);
+            s
+        };
+        let open = with("open", NetworkSettings::preset(NetworkPreset::Unprotected));
+        let plain = with("plain", NetworkSettings::internet());
+        // Nothing but one address: from `none`, not from the internet.
+        let only = EgressPolicy {
+            allow: vec!["203.0.113.7/32".into()],
+            ..Default::default()
+        };
+        let mut closed = with(
+            "closed",
+            NetworkSettings {
+                preset: NetworkPreset::Custom,
+                custom_base: NetworkPreset::None,
+                custom: only.clone(),
+                ..Default::default()
+            },
+        );
+        closed.egress = only;
+        for (warm_for, create) in [(&open, &plain), (&plain, &closed), (&plain, &open)] {
+            let f = fixture(PoolSettings::default(), FakeRuntime::default());
+            warm(&f, warm_for).await;
+            assert_eq!(f.rt.members().len(), 1);
+            let got = f.pool.claim(create, BackendKind::Container, true).await;
+            assert!(
+                got.is_none(),
+                "{} took a member started for {}",
+                create.name,
+                warm_for.name
+            );
+        }
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        warm(&f, &plain).await;
+        let same = with("same", NetworkSettings::internet());
+        let got = f.pool.claim(&same, BackendKind::Container, true).await;
+        assert!(got.is_some(), "the same network is the same shape");
+    }
+
+    /// Members kept ready because of one Space's creates are nobody's yet:
+    /// they are not on its network and do not have its lists, and a Space of
+    /// another tree does not take one.
+    #[tokio::test]
+    async fn a_member_is_not_in_the_tree_of_the_space_it_was_made_for() {
+        use cua_vmm::egress::EgressPolicy;
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        let mut first = spec("first", "t");
+        first.tree = Some("local:first".into());
+        first.egress = EgressPolicy {
+            deny: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        };
+        warm(&f, &first).await;
+        let member = f.rt.members()[0].clone();
+        {
+            let running = f.rt.instances.lock().unwrap();
+            assert_eq!(running[&member].tree, None);
+            assert!(running[&member].egress.is_empty());
+        }
+        let mut child = spec("child", "t");
+        child.tree = Some("local:parent".into());
+        let got = f.pool.claim(&child, BackendKind::Container, true).await;
+        assert!(got.is_none(), "a child starts on its parent's network");
+        let mut other = spec("other", "t");
+        other.tree = Some("local:other".into());
+        let got = f.pool.claim(&other, BackendKind::Container, true).await;
+        assert!(got.is_some(), "a Space with a tree of its own takes it");
     }
 
     #[test]

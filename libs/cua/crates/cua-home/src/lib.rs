@@ -384,6 +384,19 @@ pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// Creates `dir` itself, 0700 on Unix; an error when something is already
+/// there (`AlreadyExists`) or its parent is not.
+pub fn create_new_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Whether the Unix socket at `path`, which refused a connection with `err`,
 /// is a leftover nobody serves: only then may a new server remove it. Any
 /// other failure (no permission, a full backlog, no free descriptor) says

@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.75](https://github.com/trycua/cua/compare/bench-v0.4.74...bench-v0.4.75) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.90 ([#11462](https://github.com/trycua/cua/issues/11462)) ([564702a](https://github.com/trycua/cua/commit/564702a0630be32824c68b8dea4c6c8e7b6df196))
+
+## [0.4.74](https://github.com/trycua/cua/compare/bench-v0.4.73...bench-v0.4.74) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-sandbox:** run commands once, keep keys on one server and find directories ([#11451](https://github.com/trycua/cua/issues/11451)) ([2492289](https://github.com/trycua/cua/commit/2492289c3df31da6c82e25c0b167af60a1b0e0e5))
+
+## [0.4.73](https://github.com/trycua/cua/compare/bench-v0.4.72...bench-v0.4.73) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench:** keep registry credentials private and one bad input from ending a run ([#11401](https://github.com/trycua/cua/issues/11401)) ([abd063b](https://github.com/trycua/cua/commit/abd063bfc1bab35bd52d8d76e760bc66746fb4f7))
+
 ## [0.4.72](https://github.com/trycua/cua/compare/bench-v0.4.71...bench-v0.4.72) (2026-12-30)
 
 

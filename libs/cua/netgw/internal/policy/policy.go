@@ -300,7 +300,12 @@ var (
 	metadataNets = []netip.Prefix{
 		netip.MustParsePrefix("169.254.169.254/32"),
 		netip.MustParsePrefix("169.254.170.2/32"),
+		// The EKS Pod Identity Agent: hands out the pod's AWS credentials.
+		netip.MustParsePrefix("169.254.170.23/32"),
+		netip.MustParsePrefix("fd00:ec2::23/128"),
 		netip.MustParsePrefix("fd00:ec2::254/128"),
+		// Google Cloud's metadata server on IPv6-only instances.
+		netip.MustParsePrefix("fd20:ce::254/128"),
 		netip.MustParsePrefix("168.63.129.16/32"),
 		netip.MustParsePrefix("100.100.100.200/32"),
 	}

@@ -289,6 +289,17 @@ async def test_listing_limits_order_and_tokens(backend):
         await paginator.next_items()
 
 
+async def test_a_page_size_is_a_whole_number_in_both_lists(backend):
+    made = [await _sb() for _ in range(3)]
+    for sb in made:
+        await sb.create_snapshot(f"snap-{sb.sandbox_id}")
+    assert len(await AsyncSandbox.list(limit=2.0).next_items()) == 2
+    assert len(await AsyncSandbox.list_snapshots(limit=2.0).next_items()) == 2
+    for limit in (-1, 101, 1.5):
+        with pytest.raises(SandboxException, match='parameter "limit" in query'):
+            await AsyncSandbox.list_snapshots(limit=limit).next_items()
+
+
 async def test_a_listed_sandbox_reports_what_get_info_does(backend):
     sb = await _sb(timeout=600, metadata={"a": "b"}, network={"deny_out": ["10.0.0.0/8"]})
     backend.records[sb.sandbox_id]["started_at"] = "2026-01-01T00:00:00+00:00"

@@ -665,14 +665,12 @@ impl ServiceManager {
             0 => DEFAULT_TAIL,
             n => n.min(MAX_TAIL),
         };
-        let (current, truncated) =
+        let (current, mut truncated) =
             read_private_tail(&self.log_path(name), tail).unwrap_or_default();
         let need = tail - current.len() as u64;
-        let mut data = Vec::new();
-        if need > 0 {
-            let older = self.dir.join(format!("{name}.log.1"));
-            data = read_private_tail(&older, need).unwrap_or_default().0;
-        }
+        let older = self.dir.join(format!("{name}.log.1"));
+        let (mut data, older_truncated) = read_private_tail(&older, need).unwrap_or_default();
+        truncated |= older_truncated;
         data.extend_from_slice(&current);
         Ok((data, truncated))
     }
@@ -1607,6 +1605,22 @@ mod tests {
             })
             .await;
             m.delete("web").await.unwrap();
+        }
+
+        #[test]
+        fn output_left_out_of_the_older_log_is_reported() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _guard = runtime.enter();
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.insert(sleeper("web"));
+            private_dir(&m.dir).unwrap();
+            std::fs::write(m.dir.join("web.log.1"), b"older").unwrap();
+            std::fs::write(m.log_path("web"), b"new").unwrap();
+            assert_eq!(m.logs("web", 8).unwrap(), (b"oldernew".to_vec(), false));
+            assert_eq!(m.logs("web", 5).unwrap(), (b"ernew".to_vec(), true));
+            // The current log alone fills the request.
+            assert_eq!(m.logs("web", 3).unwrap(), (b"new".to_vec(), true));
         }
 
         #[test]

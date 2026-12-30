@@ -303,7 +303,7 @@ impl Action {
 
     /// The points that must still look as they did in the view. None have to
     /// for a scroll, whose content may move under the pointer. `None` means
-    /// the action names no point, so nothing short of the whole frame will do.
+    /// the action does not depend on pixels, so it adds no point checks.
     pub fn check_points(&self) -> Option<Vec<[u32; 2]>> {
         match self {
             Self::Click(Control::Pixel(p))

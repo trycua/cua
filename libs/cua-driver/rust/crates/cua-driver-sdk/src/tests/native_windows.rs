@@ -225,6 +225,22 @@ async fn typed_discovery_requests_use_the_existing_daemon_transport() {
     assert_eq!(request["args"], json!({}));
 
     let (_directory, socket, server) = serve_once(
+        json!({"ok":true,"result":{"structuredContent":{"apps":[],"default_apps":{
+            "terminal":{"name":"Ghostty","identifier":"com.mitchellh.ghostty","source":"running"}
+        }},"content":[],"isError":false}}),
+    );
+    let driver = CuaDriver::connect(Some(socket)).unwrap();
+    let defaults = driver.default_apps().await.unwrap();
+    assert_eq!(
+        defaults.terminal.unwrap().source,
+        PreferredAppSource::Running
+    );
+    assert!(defaults.browser.is_none());
+    let request = server.join().unwrap();
+    assert_eq!(request["name"], "list_apps");
+    assert_eq!(request["args"], json!({"defaults_only":true}));
+
+    let (_directory, socket, server) = serve_once(
         json!({"ok":true,"result":{"structuredContent":{"windows":[]},"content":[],"isError":false}}),
     );
     let driver = CuaDriver::connect(Some(socket)).unwrap();

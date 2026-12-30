@@ -124,9 +124,9 @@ public indirect enum JSONUINode: Sendable, Equatable {
         case (.null, .null): return true
         case (.array(let a), .array(let b)): return a == b
         case (.object(let a), .object(let b)):
-            guard a.count == b.count else { return false }
-            let left = Dictionary(uniqueKeysWithValues: a.map { ($0.0, $0.1) })
-            let right = Dictionary(uniqueKeysWithValues: b.map { ($0.0, $0.1) })
+            // The last of a repeated key wins, as it does when encoded.
+            let left = Dictionary(a.map { ($0.0, $0.1) }, uniquingKeysWith: { $1 })
+            let right = Dictionary(b.map { ($0.0, $0.1) }, uniquingKeysWith: { $1 })
             return left == right
         default: return false
         }

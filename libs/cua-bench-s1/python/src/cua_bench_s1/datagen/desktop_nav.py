@@ -45,6 +45,7 @@ Design choices, stated:
 from __future__ import annotations
 
 import difflib
+import itertools
 import random
 from dataclasses import dataclass, field
 
@@ -286,6 +287,7 @@ _REQUEST_FRAMES = (
 _COLUMNS = ("A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "O", "P",
             "AA", "AB", "AC", "AD")
 
+_SEEDS = 1_000_000  # how many different tasks an app has
 _MAX_ELEMENTS = 16
 
 
@@ -386,11 +388,22 @@ def generate_dataset(n_per_app: int, seed: int = 0) -> list[CuaTask]:
     Seeds are derived from the app id with a fixed, process-independent hash
     (`task.stable_digest`, not the built-in `hash()`, which is salted per
     process for strings) so the same arguments always produce the same tasks.
+    An index whose seed an earlier one of the app has drawn draws again: the
+    seed is the task, and its id.
     """
     from ..task import stable_digest
 
+    if n_per_app > _SEEDS:
+        raise ValueError(f"an app has {_SEEDS} different tasks, not {n_per_app}")
     tasks = []
     for app in DESKTOP_APPS:
+        drawn: set[int] = set()
         for i in range(n_per_app):
-            tasks.append(generate_task(app, seed + stable_digest(app.app_id, i) % 1_000_000))
+            offset = stable_digest(app.app_id, i) % _SEEDS
+            for attempt in itertools.count(1):
+                if offset not in drawn:
+                    break
+                offset = stable_digest(app.app_id, i, attempt) % _SEEDS
+            drawn.add(offset)
+            tasks.append(generate_task(app, seed + offset))
     return tasks

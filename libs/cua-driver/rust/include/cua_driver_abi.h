@@ -23,7 +23,7 @@
 
 #define CUA_DRIVER_ABI_MAJOR 1
 
-#define CUA_DRIVER_ABI_MINOR 1
+#define CUA_DRIVER_ABI_MINOR 2
 
 #define CUA_DRIVER_ABI_PATCH 0
 
@@ -177,6 +177,17 @@ CuaDriverStatus cua_driver_invoke_v1(CuaDriverHandle *handle,
                                      void *context,
                                      CuaDriverOperation **out_operation,
                                      CuaDriverBuffer *out_error);
+
+/**
+ * Read the permitted default_apps summary in the list_apps result envelope.
+ * Uses the completion and buffer ownership rules of cua_driver_invoke_v1.
+ */
+CUA_DRIVER_API
+CuaDriverStatus cua_driver_default_apps_v1(CuaDriverHandle *handle,
+                                           CuaDriverCompletionV1 callback,
+                                           void *context,
+                                           CuaDriverOperation **out_operation,
+                                           CuaDriverBuffer *out_error);
 
 /**
  * Read the foreground context. Uses the same completion and ownership

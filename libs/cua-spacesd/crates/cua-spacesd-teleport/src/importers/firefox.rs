@@ -15,12 +15,12 @@ use std::sync::Arc;
 
 use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 use cua_teleport_bundle::layout::firefox::{
-    default_profiles_ini, launch_program_for, root_for, BUNDLE_PREFIX, DEST_PROFILE, DISPLAY, ID,
+    default_profiles_ini, launch_program_for, root_for, within_profile, DEST_PROFILE, DISPLAY, ID,
     ONBOARDING_USER_JS, TABS_JSON,
 };
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::{tab_urls, write_entry};
+use super::{note_left_out, tab_urls, write_entry};
 use crate::host::{default_host, HostEffects};
 use crate::{ImportProvider, ImportRecord, Result};
 
@@ -92,6 +92,7 @@ impl ImportProvider for FirefoxImporter {
 
         let mut tabs: Vec<String> = Vec::new();
         let (mut cookies, mut local_storage, mut logins) = (None, None, None);
+        let mut left_out = 0;
         while let Some(entry) = reader.next_entry()? {
             // Items from the Keyvault go into the profile's own stores below.
             match entry.rel_path.as_str() {
@@ -114,12 +115,13 @@ impl ImportProvider for FirefoxImporter {
                 continue;
             }
             // Firefox keeps its own key database (key4.db); a keychain entry
-            // or anything outside the profile prefix is ignored.
-            let Some(within) = entry.rel_path.strip_prefix(&format!("{BUNDLE_PREFIX}/")) else {
-                continue;
-            };
-            write_entry(&profile_dir.join(within), &entry, record)?;
+            // or anything that is not a session file of the profile is left out.
+            match within_profile(&entry.rel_path) {
+                Some(within) => write_entry(&profile_dir.join(within), &entry, record)?,
+                None => left_out += 1,
+            }
         }
+        note_left_out(left_out, record);
 
         if let Some(b) = cookies {
             crate::firefox_items::install_cookies(

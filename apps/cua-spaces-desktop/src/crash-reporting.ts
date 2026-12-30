@@ -254,7 +254,8 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function scrubString(value: string, home?: string): string {
   let out = scrubSecrets(value).replace(HOME_WIN, "~");
   for (const h of new Set([home, home?.replace(/\\/g, "/")])) {
-    if (h && h.length > 1) out = out.replace(new RegExp(escapeRegExp(h.replace(/[\\/]+$/, "")), "gi"), "~");
+    // With the rest of that folder's name: another person's can start the same.
+    if (h && h.length > 1) out = out.replace(new RegExp(`${escapeRegExp(h.replace(/[\\/]+$/, ""))}[^/\\\\\\s"'\`:;,)\\]}]*`, "gi"), "~");
   }
   return out.replace(HOME_UNIX, "~").replace(EMAIL, "[email]");
 }
@@ -264,13 +265,14 @@ export function stripUrl(url: string): string {
   return url.replace(/[?#].*$/, "");
 }
 
-/** Strings that name no one: keys and values that are URLs lose their query and fragment. */
+/** Strings that name no one: values that are URLs lose their query and fragment, and what is nested too deep to follow goes. */
 function scrubDeep(value: unknown, home: string | undefined, depth = 0): unknown {
   if (typeof value === "string") {
     const s = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? stripUrl(value) : value;
     return scrubString(s, home);
   }
-  if (depth > 12 || value === null || typeof value !== "object") return value;
+  if (value === null || typeof value !== "object") return value;
+  if (depth > 12) return REDACTED;
   if (Array.isArray(value)) return value.map((v) => scrubDeep(v, home, depth + 1));
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) out[k] = scrubDeep(v, home, depth + 1);
@@ -281,7 +283,7 @@ function scrubDeep(value: unknown, home: string | undefined, depth = 0): unknown
 export interface ScrubbableEvent {
   message?: string;
   logentry?: unknown;
-  exception?: { values?: { type?: string; value?: string; module?: string; stacktrace?: { frames?: Record<string, unknown>[] } }[] };
+  exception?: { values?: { type?: string; value?: string; module?: string; mechanism?: unknown; stacktrace?: { frames?: Record<string, unknown>[] } }[] };
   [key: string]: unknown;
 }
 
@@ -308,6 +310,9 @@ export function scrubEvent<T extends ScrubbableEvent>(event: T, home?: string): 
       ...e.exception,
       values: e.exception.values.map((v) => ({
         ...v,
+        ...(typeof v.type === "string" ? { type: scrubString(v.type, home) } : {}),
+        ...(typeof v.module === "string" ? { module: scrubString(v.module, home) } : {}),
+        ...(v.mechanism ? { mechanism: scrubDeep(v.mechanism, home) } : {}),
         value: "",
         ...(v.stacktrace?.frames ? { stacktrace: { ...v.stacktrace, frames: v.stacktrace.frames.map((f) => scrubFrame(f, home)) } } : {}),
       })),

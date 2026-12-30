@@ -41,21 +41,16 @@ async fn host_jobs(dir: &std::path::Path) -> std::net::SocketAddr {
     addr
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_coordinator_reaches_its_host_over_the_mesh() {
-    let dir = tempfile::tempdir().unwrap();
-    let local = host_jobs(dir.path()).await;
-    let coord = FakeCoordinator::start(Mode::Static).await;
-
-    // The host's mesh node: accepts the env token "env-t", splices spacesd
-    // streams to its (job) service.
+/// The host's mesh node: accepts the env token "env-t", splices spacesd
+/// streams to its (job) service at `local`.
+async fn host_node(coord: &FakeCoordinator, dir: &std::path::Path, local: std::net::SocketAddr) {
     let mut cfg = MeshConfig::new(
         coord.url.clone(),
         NodeKind::Machine,
-        Some(dir.path().join("host.json")),
+        Some(dir.join("host.json")),
         cua_mesh::static_auth(vec![("x-cua-machine-id".into(), "host-0001".into())]),
     );
-    cfg.approved_path = Some(dir.path().join("approved.json"));
+    cfg.approved_path = Some(dir.join("approved.json"));
     cfg.pair_verifier = Some(Arc::new(|client, ts, proof| {
         cua_mesh::proto::verify_pair_proof(
             "env-t",
@@ -79,6 +74,15 @@ async fn a_coordinator_reaches_its_host_over_the_mesh() {
             });
         }
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coordinator_reaches_its_host_over_the_mesh() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = host_jobs(dir.path()).await;
+    let coord = FakeCoordinator::start(Mode::Static).await;
+
+    host_node(&coord, dir.path(), local).await;
 
     let link = GrpcLink::new(
         Target::Mesh {
@@ -132,4 +136,57 @@ async fn a_relay_without_a_mesh_fails_over_to_the_next_way() {
     link.list(pb::ListHostJobsRequest::default())
         .await
         .expect("the next way answers");
+}
+
+fn mesh_link(url: &str) -> GrpcLink {
+    GrpcLink::new(
+        Target::Mesh {
+            url: url.into(),
+            machine: "host-0001".into(),
+        },
+        "env-t",
+    )
+    .without_probe()
+}
+
+/// A relay that was down when it was first asked is no relay without a mesh:
+/// its hosts are reached over the mesh soon after it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_is_back_is_joined_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = host_jobs(dir.path()).await;
+    let coord = FakeCoordinator::start(Mode::Static).await;
+    coord.stop();
+    let link = mesh_link(&coord.url);
+    link.list(pb::ListHostJobsRequest::default())
+        .await
+        .expect_err("the relay is down");
+    coord.restart().await;
+    host_node(&coord, dir.path(), local).await;
+    let back = std::time::Instant::now();
+    while let Err(e) = link.list(pb::ListHostJobsRequest::default()).await {
+        assert!(back.elapsed() < Duration::from_secs(40), "{e}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A relay that takes the connection and never answers holds up only the
+/// links that go through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_relay_does_not_hold_up_the_links_through_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = host_jobs(dir.path()).await;
+    let coord = FakeCoordinator::start(Mode::Static).await;
+    host_node(&coord, dir.path(), local).await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stuck = mesh_link(&format!("http://{}", silent.local_addr().unwrap()));
+    let waiting = tokio::spawn(async move { stuck.list(pb::ListHostJobsRequest::default()).await });
+    // It is being joined.
+    let _held = silent.accept().await.unwrap();
+    mesh_link(&coord.url)
+        .list(pb::ListHostJobsRequest::default())
+        .await
+        .expect("jobs through the other relay");
+    assert!(!waiting.is_finished(), "it waited for the silent relay");
+    waiting.await.unwrap().expect_err("nothing answers there");
 }

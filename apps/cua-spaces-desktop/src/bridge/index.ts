@@ -136,10 +136,25 @@ function followModel(ctx: BridgeContext): () => void {
       model.creates.deleting.map((d) => d.id),
       model.rosterError,
       model.daemonNotice,
+      // How far the list got, and what other computers are creating: they change with the same rows.
+      model.listIncomplete,
+      model.listReaching,
+      model.listStale,
+      model.creatingElsewhere,
     ],
     "session.changed": () => sessionState(model),
-    "settings.changed": () => [encode(model.settings), model.lumeSource, model.linuxSource],
-    "machines.changed": () => [hostStatus(model), model.devices.snapshot === null ? null : encode(model.devices.view)],
+    // The runtimes and the teams are read in the background, after the page was answered.
+    "settings.changed": () => [encode(model.settings), model.lumeSource, model.linuxSource, encode(model.runtimesInput()), encode(model.teams.input())],
+    "machines.changed": () => [
+      hostStatus(model),
+      model.devices.snapshot === null ? null : encode(model.devices.view),
+      // What the rows and each machine's page are made from besides: who is connected, whose each machine is, and its health.
+      model.devices.relayOnline,
+      model.devices.deviceStates,
+      (model.devices.snapshot?.machines ?? []).map((m) => [m.id, m.role, m.team, m.ownerEmail, m.providesSpaces]),
+      model.relayHostnames,
+      encode(model.machineHealth),
+    ],
     "agents.changed": () => agentsSignature(model),
     // The broker's overview, whether an action is running, and the copies dismissed from the notch.
     "keyvault.changed": () => [encode(model.keyvault.overview), model.keyvault.busy, model.keyvault.dismissed],

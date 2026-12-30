@@ -390,20 +390,6 @@ fn only_key(text: &str, source: &str) -> Result<String, CuaError> {
     Ok(key.into())
 }
 
-/// The client for captioning requests. It follows no redirect: one would send
-/// the provider's key (`x-api-key` is not dropped for another host) and the
-/// screenshot wherever the answer points.
-fn caption_http() -> reqwest::Client {
-    cua_spacesd_client::transport::ensure_crypto_provider();
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(format!("cua-cli/{}", cua_sdk::VERSION))
-        .build()
-        .expect("http client")
-}
-
 impl Captioner {
     /// From flags and the environment.
     pub fn resolve(provider: &str, model: Option<String>, key: &KeyArgs) -> Result<Self, CuaError> {
@@ -443,7 +429,7 @@ impl Captioner {
             event.get("data").cloned().unwrap_or(serde_json::json!({}))
         );
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
-        let http = caption_http();
+        let http = util::model_http();
         let base = |var: &str, d: &str| {
             std::env::var(var)
                 .ok()
@@ -500,11 +486,7 @@ impl Captioner {
             }
         };
         let Some(text) = text else { return fallback };
-        let Some(json) = text
-            .find('{')
-            .and_then(|a| text.rfind('}').map(|b| &text[a..=b]))
-            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
-        else {
+        let Some(json) = util::json_object_in(&text) else {
             return fallback;
         };
         let pick = |a: &str, b: &str| {
@@ -1114,7 +1096,7 @@ mod tests {
             post(move || async move { (StatusCode::TEMPORARY_REDIRECT, [("location", to)]) }),
         ))
         .await;
-        let r = caption_http()
+        let r = util::model_http()
             .post(format!("{gateway}/v1/messages"))
             .header("x-api-key", "test-key")
             .body("screenshot")

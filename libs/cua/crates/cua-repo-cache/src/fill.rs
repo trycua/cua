@@ -24,6 +24,8 @@ const FILL_FAILED_FOR: Duration = Duration::from_secs(5 * 60);
 const CONFIRMED_FOR_SECS: u64 = 5;
 /// Packs a mirror may hold before it is repacked into one.
 const MAX_PACKS: usize = 8;
+/// How often a fill looks whether another process is done with the cache.
+const LOCK_POLL: Duration = Duration::from_millis(200);
 /// Free disk the cache leaves alone.
 pub(crate) const KEEP_FREE_BYTES: u64 = 1 << 30;
 /// A partial download not written to for this long belongs to no running git.
@@ -196,10 +198,22 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
     if let Some(reason) = refused() {
         return skip(c, reason);
     }
-    if c.prepare().is_err() {
+    if c.make_ready().is_err() {
         return skip(c, Reason::DiskFull);
     }
     let _gate = state().gate.lock().await;
+    // The gate is this process's; other processes fill the same root.
+    let _lock = loop {
+        match store::try_lock(&c.root) {
+            Ok(Some(lock)) => break lock,
+            Ok(None) => tokio::time::sleep(LOCK_POLL).await,
+            Err(_) => return skip(c, Reason::DiskFull),
+        }
+    };
+    // Turned off while this waited.
+    if store::is_off(&c.root) {
+        return skip(c, Reason::Disabled);
+    }
     // Found so by the one that had the gate before.
     if let Some(reason) = refused() {
         return skip(c, reason);

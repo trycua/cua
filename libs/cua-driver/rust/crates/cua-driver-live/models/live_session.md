@@ -62,10 +62,15 @@ The model's window set excludes macOS sharing indicators and proven passive
 popups. Unclassified windows and dialogs remain in the set.
 
 The model's `pixels` represents the areas checked by the plan. Clicks,
-point-targeted typing and hovers check a 65×65 square centered on each
-target, clipped to the image. Scrolling requires matching image dimensions
-and a fresh surface. Drags and mixed coordinate plans check the whole
-frame. A repaint outside the checked areas leaves `pixels` unchanged.
+point-targeted typing, hovers, and both ends of a drag check a 65×65 square
+centered on each named point, clipped to the image, whether alone or mixed
+with row, name, menu, or key actions. Scrolling checks matching image
+dimensions and a fresh surface; a plan with no named points (such as scroll
+alone, or scroll mixed with non-pixel actions) checks only image dimensions.
+With `--features experimental-realtime`, push clients still require a
+whole-frame match before any coordinate plan except scroll-only plans (scroll
+and optional `expect`). A repaint outside the checked areas leaves `pixels`
+unchanged.
 When a static point crop differs only by a single narrow, vertically
 contiguous caret-shaped bar, verification waits up to 1.2 s for the exact
 original crop pixels to return before sending input; any other change or

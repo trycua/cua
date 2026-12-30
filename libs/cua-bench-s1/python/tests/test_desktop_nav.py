@@ -3,6 +3,9 @@ conformance, exactly one gold click, a hard distractor that is a real
 alternative, and a goal that states an outcome without naming the answer."""
 from __future__ import annotations
 
+import pytest
+
+from cua_bench_s1.datagen import desktop_nav
 from cua_bench_s1.datagen.desktop_nav import DESKTOP_APPS, generate_dataset, generate_task
 from cua_bench_s1.eval.adapter import OracleAdapter
 from cua_bench_s1.eval.runner import run
@@ -64,3 +67,13 @@ def test_dataset_is_stable_across_calls_and_scores_perfectly_under_oracle():
     # `stable_digest`, not the salted built-in hash: same arguments, same ids.
     assert [t.id for t in tasks] == [t.id for t in generate_dataset(n_per_app=2, seed=0)]
     assert accuracy(run(tasks, OracleAdapter(), "text")) == 1.0
+
+
+def test_a_large_dataset_has_no_task_twice(monkeypatch):
+    # Two indices of an app that draw the same seed are the same task.
+    app = DESKTOP_APPS[0]
+    monkeypatch.setattr(desktop_nav, "DESKTOP_APPS", [app])
+    ids = [t.id for t in generate_dataset(n_per_app=1900)]
+    assert len(ids) == 1900 and len(set(ids)) == 1900
+    with pytest.raises(ValueError, match="different tasks"):
+        generate_dataset(n_per_app=1_000_001)

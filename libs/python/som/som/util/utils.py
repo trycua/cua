@@ -1,5 +1,6 @@
 import logging
 import time
+from numbers import Real
 from typing import Any, List, Optional, Sequence, Tuple, Union, cast
 
 import cv2
@@ -7,6 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
+from ..models import clip_box
 from ..ocr import TimeoutException, load_reader, run_with_timeout
 
 logger = logging.getLogger(__name__)
@@ -63,7 +65,8 @@ def check_ocr_box(
     if image_source.mode != "RGB":
         logger.info(f"Converting {image_source.mode} image to RGB")
         image_source = image_source.convert("RGB")
-    image_np = np.array(image_source)
+    # EasyOCR takes arrays in BGR channel order
+    image_np = cv2.cvtColor(np.array(image_source), cv2.COLOR_RGB2BGR)
     w, h = image_source.size
     logger.info(f"Image size: {w}x{h}")
 
@@ -93,8 +96,14 @@ def check_ocr_box(
         # EasyOCR's readtext returns a list of tuples, where each tuple is (bbox, text, confidence)
         raw_result = run_with_timeout(lambda: reader.readtext(image_np, **default_args), 5)
         result = cast(Sequence[Tuple[List[Tuple[float, float]], str, float]], raw_result)
-        coord = [item[0] for item in result]  # item[0] is the bbox coordinates
-        text = [item[1] for item in result]  # item[1] is the text content
+        coord = []
+        text = []
+        for item in result:  # item[0] is the bbox coordinates, item[1] the text content
+            # The margin around slanted text reaches past the edge of the image
+            box = clip_box(*get_xyxy(item[0]), w, h)
+            if box is not None:
+                coord.append([box[:2], box[2:]])
+                text.append(item[1])
         logger.info(f"OCR completed successfully. Found {len(text)} text regions")
 
     except TimeoutException:
@@ -111,7 +120,7 @@ def check_ocr_box(
 
     if display_img:
         logger.info("Creating visualization of OCR results...")
-        opencv_img = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)
+        opencv_img = image_np.copy()
         for item in coord:
             x, y, a, b = get_xywh(item)
             # Convert float coordinates to integers for cv2.rectangle
@@ -155,7 +164,7 @@ def get_xywh(box):
     """
     # Handle different input formats
     if len(box) == 4:
-        if isinstance(box[0], (int, float)) and isinstance(box[2], (int, float)):
+        if isinstance(box[0], Real) and isinstance(box[2], Real):
             # Already in xywh format
             return box
     elif len(box) == 2:

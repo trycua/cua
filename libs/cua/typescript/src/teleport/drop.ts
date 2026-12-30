@@ -111,7 +111,7 @@ export function parseDrop(items: readonly string[]): DropPayload {
 export interface BrowserDrop {
   /** `text/uri-list`, when present. */
   uriList?: string
-  /** `text/plain`, when present. */
+  /** `text/plain`, when present. Any page can write it, so it only ever names URLs. */
   text?: string
   /** Dropped file names (no paths in a browser). */
   fileNames?: string[]
@@ -148,10 +148,12 @@ export function entryForAppName(catalog: readonly CatalogEntry[], nameOrPath: st
 
 /**
  * Classifies a browser drop: URIs first (a Dock or Finder drag in Chromium
- * carries `file://` URIs), then file names (`X.app` is an app).
+ * carries `file://` URIs), then file names (`X.app` is an app). Dragged text
+ * is never read as a path: a web page chooses it, not the user.
  */
 export function classifyBrowserDrop(drop: BrowserDrop, catalog: readonly CatalogEntry[]): BrowserDropResult {
-  const parsed = parseDrop([drop.uriList ?? "", drop.text ?? ""].filter(Boolean))
+  const parsed = parseDrop([drop.uriList ?? ""])
+  const urls = [...new Set([...parsed.urls, ...parseDrop([drop.text ?? ""]).urls])]
   if (parsed.kind === "app") {
     const path = parsed.apps[0]!
     return { kind: "app", entry: entryForAppName(catalog, path), name: path, path }
@@ -161,6 +163,6 @@ export function classifyBrowserDrop(drop: BrowserDrop, catalog: readonly Catalog
   if (parsed.kind === "files" || (drop.fileNames ?? []).length > 0) {
     return { kind: "files", names: drop.fileNames ?? [], paths: parsed.files }
   }
-  if (parsed.kind === "url") return { kind: "url", urls: parsed.urls }
+  if (urls.length > 0) return { kind: "url", urls }
   return { kind: "empty" }
 }

@@ -65,11 +65,14 @@ class OSWorldTransport(Transport):
             # onto the OSWorld server's /execute (shell=true), which every
             # OSWorld server generation exposes (the golden image predates
             # /run_bash_script).
-            timeout = float(params.get("timeout", 30))
+            limits = httpx.Timeout(self._timeout)
+            timeout = params.get("timeout", 30)
+            # None: no limit on the command, only on reaching the server.
+            limits.read = None if timeout is None else max(self._timeout, float(timeout) + 5)
             resp = await self._client.post(
                 "/execute",
                 json={"command": params["command"], "shell": True},
-                timeout=max(self._timeout, timeout + 5),
+                timeout=limits,
             )
             resp.raise_for_status()
             return normalize_execute_result(resp.json())

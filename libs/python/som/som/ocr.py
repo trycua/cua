@@ -5,10 +5,13 @@ from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, Callable, Dict, List, TypeVar
 
+import cv2
 import easyocr
 import numpy as np
 import torch
 from PIL import Image
+
+from .models import clip_box
 
 logger = logging.getLogger(__name__)
 
@@ -146,8 +149,8 @@ class OCRProcessor:
                 logger.error("OCR reader is None after initialization")
                 return []
 
-            # Convert PIL Image to numpy array
-            image_np = np.array(image)
+            # EasyOCR takes arrays in BGR channel order
+            image_np = cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
             try:
                 reader = self.reader
@@ -170,20 +173,23 @@ class OCRProcessor:
             for box, text, conf in results:
                 # Ensure conf is float
                 conf_float = float(conf)
-                if conf_float < confidence_threshold:
+                if not conf_float >= confidence_threshold:  # also NaN
                     continue
 
                 # Convert box format to [x1, y1, x2, y2]
                 # Ensure box points are properly typed as float
-                x1 = min(float(point[0]) for point in box) / img_width
-                y1 = min(float(point[1]) for point in box) / img_height
-                x2 = max(float(point[0]) for point in box) / img_width
-                y2 = max(float(point[1]) for point in box) / img_height
+                xs = [float(point[0]) for point in box]
+                ys = [float(point[1]) for point in box]
+                # The margin around slanted text reaches past the edge of the image
+                clipped = clip_box(min(xs), min(ys), max(xs), max(ys), img_width, img_height)
+                if clipped is None:
+                    continue
+                x1, y1, x2, y2 = clipped
 
                 detections.append(
                     {
                         "type": "text",
-                        "bbox": [x1, y1, x2, y2],
+                        "bbox": [x1 / img_width, y1 / img_height, x2 / img_width, y2 / img_height],
                         "content": text,
                         "confidence": conf,
                         "interactivity": False,  # Text is typically non-interactive

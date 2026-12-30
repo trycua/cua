@@ -191,4 +191,12 @@ import Testing
         let screen = try render(String(repeating: "\n", count: 1000) + "x", columns: 4096, rows: 128)
         #expect(screen.line(127) == "x")
     }
+
+    /// Nodes are public and hold pairs, so a key can be there twice.
+    @Test func testNodesWithARepeatedKeyCompareAsTheyEncode() {
+        let twice = JSONUINode.object([("a", .int(1)), ("a", .int(2))])
+        #expect(twice == twice)
+        #expect(twice == .object([("a", .int(2))]))
+        #expect(twice != .object([("a", .int(1))]))
+    }
 }

@@ -32,7 +32,8 @@ mod target;
 mod transport;
 
 pub use cua_driver_sdk::{
-    ActiveContext, CaptureFilter, ExcludedAppsPolicy, ScreenLockState, ScreenLockStatus,
+    ActiveContext, CaptureFilter, DefaultApps, ExcludedAppsPolicy, PreferredApp,
+    PreferredAppSource, ScreenLockState, ScreenLockStatus,
 };
 pub use direct::serve_registry;
 pub use dispatch::invoke_daemon_tool;
@@ -42,7 +43,7 @@ pub use sdk_adapter::SdkAdapter;
 use cua_driver_core::ipc::lanes::{self, Surface};
 
 use anyhow::{ensure, Context, Result};
-use camera::{Camera, FrameCheck};
+use camera::{Camera, Capture, FrameCheck};
 use cua_driver_contract::ActionEffect;
 use cua_driver_core::desktop_state::{DesktopMode, FocusCleanupError};
 use cua_driver_sdk::{CuaDriver, ToolResult};
@@ -465,16 +466,30 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
         && actions.iter().any(Action::uses_pixels)
     {
         // Check every planned point, even if the plan starts with a scroll.
-        // A plan that also types or uses rows needs the full frame.
-        let points = actions
-            .iter()
-            .map(Action::check_points)
-            .collect::<Option<Vec<_>>>();
-        Some(points.map_or(FrameCheck::Anchor, |p| FrameCheck::Points(p.concat())))
+        // Rows and keys in the same plan do not depend on the pixels.
+        let points = actions.iter().filter_map(Action::check_points);
+        Some(FrameCheck::Points(points.flatten().collect()))
     } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
         None
+    }
+}
+
+#[cfg(feature = "experimental-realtime")]
+fn push_frame_check(actions: &[program::Action], i: usize) -> FrameCheck {
+    use program::Action;
+    match frame_check(actions, i) {
+        Some(FrameCheck::Points(points))
+            if points.is_empty()
+                && actions
+                    .iter()
+                    .all(|a| matches!(a, Action::Scroll(_) | Action::Expect(_))) =>
+        {
+            FrameCheck::Points(points)
+        }
+        Some(FrameCheck::Points(_)) => FrameCheck::WaitForAnchor,
+        _ => FrameCheck::Surface,
     }
 }
 
@@ -853,9 +868,9 @@ impl Live {
             .as_ref()
             .filter(|c| c.media.retry_ready())
             .map(|c| c.window);
-        if let Some(old) = camera.take_if(|c| {
-            Some(c.window) != next || c.ended() || retry.is_some() || c.settings != capture
-        }) {
+        if let Some(old) =
+            camera.take_if(|c| !c.matches(next, capture) || c.ended() || retry.is_some())
+        {
             old.close().await;
         }
         // AX and capture can straddle a dialog appearing. Reconcile once
@@ -926,7 +941,7 @@ impl Live {
                     );
                     continue;
                 }
-                observation = Some((id, result));
+                observation = Some(result);
                 break;
             }
             next = select(&self.windows, &after, Some(id));
@@ -941,7 +956,7 @@ impl Live {
             observation.is_none() || current.is_none(),
             log,
         );
-        let Some((id, result)) = observation else {
+        let Some(result) = observation else {
             if next.is_some() {
                 log.fail("Windows are still changing. Observe again before continuing.");
             } else {
@@ -951,7 +966,7 @@ impl Live {
         };
         let mut camera = camera.take().context("window watch closed")?;
         match self
-            .observe(id, result, &mut camera, turn.image_only, log)
+            .observe(result, &mut camera, capture, turn.image_only, log)
             .await
         {
             Ok(view) => Ok(Some((view, camera))),
@@ -1017,19 +1032,14 @@ impl Live {
         for (i, mut step) in steps.into_iter().enumerate() {
             let action = &actions[i];
             let n = i + 1;
-            let check = frame_check(actions, i);
             #[cfg(feature = "experimental-realtime")]
             let check = if self.push {
-                Some(match check {
-                    Some(FrameCheck::Points(points)) if points.is_empty() => {
-                        FrameCheck::Points(points)
-                    }
-                    Some(FrameCheck::Anchor | FrameCheck::Points(_)) => FrameCheck::WaitForAnchor,
-                    _ => FrameCheck::Surface,
-                })
+                Some(push_frame_check(actions, i))
             } else {
-                check
+                frame_check(actions, i)
             };
+            #[cfg(not(feature = "experimental-realtime"))]
+            let check = frame_check(actions, i);
             // Every check of models/live_session.tla before this input.
             let refusal = 'checks: {
                 if let Some(index) = action.row().filter(|_| i > 0) {
@@ -1220,12 +1230,13 @@ impl Live {
 
     async fn observe(
         &mut self,
-        id: u64,
         r: frame::WindowRead,
         camera: &mut Camera,
+        capture: Capture,
         image_only: bool,
         log: &mut Journal,
     ) -> Result<View> {
+        let id = camera.window;
         let data = r.data;
         let frame = window_image(id, r.frame.as_ref(), &data, self.driver.foreground)?;
         self.views += 1;
@@ -1277,7 +1288,7 @@ impl Live {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
         camera.renew(&frame);
-        log.image(camera.settings.encode(frame.pixels).await?);
+        log.image(capture.encode(frame.pixels).await?);
         Ok(view)
     }
 }
@@ -1486,7 +1497,7 @@ mod tests {
 
     #[test]
     fn pixel_plans_check_drift_before_input_then_only_require_safe_frames() {
-        use FrameCheck::{Anchor, Surface};
+        use FrameCheck::{Points, Surface};
         let turn: Turn = serde_json::from_value(json!({"actions":[
             {"expect":"Ready"}, {"key":"tab"}, {"click":[8,9]},
             {"type":{"point":[10,20],"value":"hello"}}, {"insert":"a\nb"}
@@ -1498,7 +1509,7 @@ mod tests {
             checks(&turn.actions),
             [
                 None,
-                Some(Anchor),
+                Some(Points(vec![[8, 9], [10, 20]])),
                 Some(Surface),
                 Some(Surface),
                 Some(Surface)
@@ -1506,16 +1517,13 @@ mod tests {
         );
         assert_eq!(
             checks(&turn.actions[2..4]),
-            [
-                Some(FrameCheck::Points(vec![[8, 9], [10, 20]])),
-                Some(Surface)
-            ]
+            [Some(Points(vec![[8, 9], [10, 20]])), Some(Surface)]
         );
         assert_eq!(checks(&turn.actions[..2]), [None, None]);
     }
 
     #[test]
-    fn only_point_inputs_can_ignore_unrelated_repaints() {
+    fn coordinate_plans_check_only_named_points_before_input() {
         let turn: Turn = serde_json::from_value(json!({"actions":[
             {"expect":"Ready"}, {"right_click":[1,2]}, {"double_click":{"point":[3,4]}},
             {"scroll":{"x":5,"y":6,"direction":"up","amount":1}}, {"hover":[7,8]},
@@ -1534,7 +1542,7 @@ mod tests {
             frame_check(&turn.actions[3..5], 0),
             Some(FrameCheck::Points(vec![[7, 8]]))
         );
-        // A drag is checked at both ends, alone or among other points.
+        // A drag is checked at both ends, alone or among other points or keys.
         assert_eq!(
             frame_check(&turn.actions[5..6], 0),
             Some(FrameCheck::Points(vec![[1, 2], [3, 4]]))
@@ -1543,7 +1551,82 @@ mod tests {
             frame_check(&turn.actions[4..6], 0),
             Some(FrameCheck::Points(vec![[7, 8], [1, 2], [3, 4]]))
         );
-        assert_eq!(frame_check(&turn.actions[5..], 0), Some(FrameCheck::Anchor));
+        assert_eq!(
+            frame_check(&turn.actions[5..], 0),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4]]))
+        );
+        let mixed_scroll: Turn = serde_json::from_value(json!({"actions":[
+            {"scroll":{"x":5,"y":6,"direction":"down","amount":1}}, {"key":"tab"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            frame_check(&mixed_scroll.actions, 0),
+            Some(FrameCheck::Points(vec![]))
+        );
+        assert_eq!(frame_check(&mixed_scroll.actions, 1), None);
+        let row_and_point: Turn = serde_json::from_value(json!({"actions":[
+            {"click":{"row":0}}, {"click":[1,2]}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            frame_check(&row_and_point.actions, 0),
+            Some(FrameCheck::Points(vec![[1, 2]]))
+        );
+        assert_eq!(
+            frame_check(&row_and_point.actions, 1),
+            Some(FrameCheck::Surface)
+        );
+    }
+
+    #[cfg(feature = "experimental-realtime")]
+    #[test]
+    fn push_mode_checks_whole_frame_except_scroll_only_plans() {
+        use FrameCheck::{Points, Surface, WaitForAnchor};
+        let checks = |actions: Value| {
+            let turn: Turn = serde_json::from_value(json!({"actions": actions})).unwrap();
+            (0..turn.actions.len())
+                .map(|i| push_frame_check(&turn.actions, i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            checks(json!([{"scroll":{"x":5,"y":6,"direction":"down","amount":1}}])),
+            [Points(vec![])]
+        );
+        assert_eq!(
+            checks(json!([
+                {"expect":"Ready"},
+                {"scroll":{"x":5,"y":6,"direction":"down","amount":1}},
+                {"scroll":{"x":5,"y":6,"direction":"down","amount":1}}
+            ])),
+            [Surface, Points(vec![]), Surface]
+        );
+        assert_eq!(
+            checks(json!([
+                {"scroll":{"x":5,"y":6,"direction":"down","amount":1}},
+                {"key":"tab"}
+            ])),
+            [WaitForAnchor, Surface]
+        );
+        assert_eq!(
+            checks(json!([
+                {"expect":"Ready"},
+                {"key":"tab"},
+                {"scroll":{"x":5,"y":6,"direction":"down","amount":1}}
+            ])),
+            [Surface, WaitForAnchor, Surface]
+        );
+        assert_eq!(
+            checks(json!([
+                {"scroll":{"x":5,"y":6,"direction":"down","amount":1}},
+                {"hover":[7,8]}
+            ])),
+            [WaitForAnchor, Surface]
+        );
+        assert_eq!(
+            checks(json!([{"click":[8,9]}, {"key":"tab"}])),
+            [WaitForAnchor, Surface]
+        );
+        assert_eq!(checks(json!([{"key":"tab"}])), [Surface]);
     }
 
     #[test]

@@ -176,6 +176,8 @@ describe("the live backend against a fake relay and a fake host daemon", () => {
       case: "press",
       value: { key: { key: { case: "character", value: "c" } }, modifiers: [Key.CONTROL] },
     });
+    await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "backspace" });
+    expect(fake.seen.at(-1)!.keyboard!.action).toMatchObject({ case: "press", value: { key: { key: { case: "named", value: Key.BACKSPACE } } } });
     const calls = fake.seen.length;
     await backend.sendInput("relay:space-aaaa1111", { type: "key", key: "no-such-key" });
     expect(fake.seen.length).toBe(calls);

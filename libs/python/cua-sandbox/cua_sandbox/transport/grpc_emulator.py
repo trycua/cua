@@ -167,7 +167,9 @@ class GRPCEmulatorTransport(Transport):
             self._stub = None
         await self._forwards.close_all()
 
-    def _adb_cmd(self, *args: str, timeout: float = _ADB_TIMEOUT) -> subprocess.CompletedProcess:
+    def _adb_cmd(
+        self, *args: str, timeout: Optional[float] = _ADB_TIMEOUT
+    ) -> subprocess.CompletedProcess:
         assert self._adb is not None, "Transport not connected"
         return run_adb([self._adb, "-s", self._serial, *args], timeout=timeout)
 
@@ -253,7 +255,7 @@ class GRPCEmulatorTransport(Transport):
 
         if action in ("shell", "execute", "run_command"):
             cmd = with_image_env(params.get("command", ""))
-            timeout = float(params.get("timeout", 15))
+            timeout = params.get("timeout", 15)  # None: no limit
             result = await asyncio.to_thread(self._adb_cmd, "shell", cmd, timeout=timeout)
             return {
                 "stdout": result.stdout.decode(errors="replace"),

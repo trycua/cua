@@ -118,19 +118,23 @@ impl Exclusions {
             }
             Outcome::Apps(apps) => {
                 self.verify()?;
-                apps.retain_mut(|(app, windows)| {
-                    if let Some(windows) = windows {
-                        windows.retain(visible);
-                    }
-                    !self.filter.excludes(
-                        Some(app.pid),
-                        app.bundle_id.iter().chain([&app.name]).map(String::as_str),
-                    ) && (!app.running || !self.filter.excludes_target(os, app.pid, None))
-                });
+                self.filter_apps(os, apps);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    pub(crate) fn filter_apps<B: Os>(&self, os: &B, apps: &mut crate::os::AppList) {
+        apps.retain_mut(|(app, windows)| {
+            if let Some(windows) = windows {
+                windows.retain(|w| self.filter.visible_record(os, w));
+            }
+            !self.filter.excludes(
+                Some(app.pid),
+                app.bundle_id.iter().chain([&app.name]).map(String::as_str),
+            ) && (!app.running || !self.filter.excludes_target(os, app.pid, None))
+        });
     }
 }
 

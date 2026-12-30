@@ -214,8 +214,50 @@ impl ApnsProvider {
         jwt
     }
 
-    fn forget_token(&self) {
-        *self.token.lock().expect("apns token") = None;
+    /// Drops `used` from the cache after Apple refused it. A newer token that
+    /// another send made meanwhile stays: Apple refuses a provider that makes
+    /// them too often.
+    fn forget_token(&self, used: &str) {
+        let mut slot = self.token.lock().expect("apns token");
+        if slot.as_ref().is_some_and(|(t, _)| t == used) {
+            *slot = None;
+        }
+    }
+
+    /// Sends one request with the provider token `token`; the status and the
+    /// `reason` of Apple's answer.
+    async fn post(
+        &self,
+        url: &str,
+        token: &str,
+        payload: &Payload,
+    ) -> Result<(u16, String), ProviderError> {
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            + EXPIRES_IN_SECS;
+        let r = self
+            .http
+            .post(url)
+            .header("authorization", format!("bearer {token}"))
+            .header("apns-topic", &self.cfg.topic)
+            .header("apns-push-type", "alert")
+            .header("apns-priority", if payload.urgent { "10" } else { "5" })
+            .header("apns-expiration", expires.to_string())
+            .header("apns-collapse-id", &payload.collapse)
+            .json(&payload.apns_json())
+            .send()
+            .await
+            // The URL holds the phone's token, and the error is logged.
+            .map_err(|e| ProviderError::Transient(e.without_url().to_string()))?;
+        let status = r.status().as_u16();
+        let reason = if status == 200 {
+            String::new()
+        } else {
+            reason_of(r).await
+        };
+        Ok((status, reason))
     }
 
     fn base(&self, reg: &Registration) -> String {
@@ -278,32 +320,16 @@ impl PushProvider for ApnsProvider {
             return Err(ProviderError::InvalidToken);
         }
         let url = format!("{}/3/device/{}", self.base(reg), reg.token);
-        let expires = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-            + EXPIRES_IN_SECS;
-        let r = self
-            .http
-            .post(url)
-            .header("authorization", format!("bearer {}", self.provider_token()))
-            .header("apns-topic", &self.cfg.topic)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", if payload.urgent { "10" } else { "5" })
-            .header("apns-expiration", expires.to_string())
-            .header("apns-collapse-id", &payload.collapse)
-            .json(&payload.apns_json())
-            .send()
-            .await
-            // The URL holds the phone's token, and the error is logged.
-            .map_err(|e| ProviderError::Transient(e.without_url().to_string()))?;
-        let status = r.status().as_u16();
-        if status == 200 {
-            return Ok(());
-        }
-        let reason = reason_of(r).await;
+        let token = self.provider_token();
+        let (mut status, mut reason) = self.post(&url, &token, payload).await?;
         if reason == "ExpiredProviderToken" || reason == "InvalidProviderToken" {
-            self.forget_token();
+            self.forget_token(&token);
+        }
+        // The cached token outlived its hour (a machine that slept does not
+        // count that time). Nobody reports the event again, so the alert goes
+        // out now, with a new token.
+        if reason == "ExpiredProviderToken" {
+            (status, reason) = self.post(&url, &self.provider_token(), payload).await?;
         }
         classify(status, &reason)
     }
@@ -653,7 +679,12 @@ mod tests {
 
     /// Serves `answer` for every request over HTTP/2 and counts them.
     async fn apple_that_answers(
-        answer: fn(&str) -> hyper::Response<http_body_util::Full<bytes::Bytes>>,
+        answer: impl Fn(
+            &hyper::Request<hyper::body::Incoming>,
+        ) -> hyper::Response<http_body_util::Full<bytes::Bytes>>
+        + Clone
+        + Send
+        + 'static,
     ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         use hyper::{Request, body::Incoming, service::service_fn};
         use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -666,10 +697,11 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let served = served.clone();
+                let answer = answer.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: Request<Incoming>| {
                         served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let response = answer(req.uri().path());
+                        let response = answer(&req);
                         async move { Ok::<_, std::convert::Infallible>(response) }
                     });
                     let _ = Builder::new(TokioExecutor::new())
@@ -718,8 +750,8 @@ mod tests {
     async fn a_redirect_is_not_followed_and_is_not_a_sent_alert() {
         use bytes::Bytes;
         use http_body_util::Full;
-        let (addr, served) = apple_that_answers(|path| {
-            let moved = path.starts_with("/3/device/");
+        let (addr, served) = apple_that_answers(|req| {
+            let moved = req.uri().path().starts_with("/3/device/");
             let mut r = hyper::Response::builder().status(if moved { 302 } else { 200 });
             if moved {
                 r = r.header("location", "/elsewhere");
@@ -747,12 +779,69 @@ mod tests {
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    /// An event is reported once: when Apple says the provider token expired,
+    /// the alerts must still go out, and with one new token between them.
+    #[tokio::test]
+    async fn alerts_refused_for_an_expired_provider_token_go_out_with_one_new_token() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        let tokens: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = tokens.clone();
+        let (addr, _) = apple_that_answers(move |req| {
+            let token = req.headers()["authorization"].to_str().unwrap().to_string();
+            let mut seen = seen.lock().unwrap();
+            if !seen.contains(&token) {
+                seen.push(token.clone());
+            }
+            let (status, body) = if seen[0] == token {
+                (403, r#"{"reason":"ExpiredProviderToken"}"#)
+            } else {
+                (200, "")
+            };
+            hyper::Response::builder()
+                .status(status)
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        })
+        .await;
+        let (pem, _) = test_key();
+        let p = ApnsProvider::new(cfg(pem, Some(format!("http://{addr}")))).unwrap();
+        let (reg, alert) = (registration(&"ab".repeat(32)), an_alert());
+        let sent = tokio::join!(
+            p.send(&reg, &alert),
+            p.send(&reg, &alert),
+            p.send(&reg, &alert),
+            p.send(&reg, &alert),
+        );
+        assert_eq!(sent, (Ok(()), Ok(()), Ok(()), Ok(())));
+        assert_eq!(tokens.lock().unwrap().len(), 2, "the old one and one new");
+    }
+
+    /// A key Apple never accepts is not tried without end.
+    #[tokio::test]
+    async fn a_provider_token_that_stays_expired_is_tried_once_more() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        let (addr, served) = apple_that_answers(|_| {
+            hyper::Response::builder()
+                .status(403)
+                .body(Full::new(Bytes::from(
+                    r#"{"reason":"ExpiredProviderToken"}"#,
+                )))
+                .unwrap()
+        })
+        .await;
+        let got = send_to(addr, &"ab".repeat(32)).await;
+        assert!(matches!(got, Err(ProviderError::Transient(_))), "{got:?}");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn a_huge_error_answer_is_not_taken_in() {
         use bytes::Bytes;
         use http_body_util::Full;
-        let (addr, _) = apple_that_answers(|path| {
-            let n = if path.ends_with("big") {
+        let (addr, _) = apple_that_answers(|req| {
+            let n = if req.uri().path().ends_with("big") {
                 1 << 20
             } else {
                 1_000

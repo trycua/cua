@@ -403,7 +403,8 @@ pub fn validate_grant(principal: &str, prefix: &str, mode: Mode) -> Result<(Prin
     let ctx = match &who {
         Principal::Agent(a) => Context::agent(a, None),
         Principal::Space(s) => Context::space(s),
-        Principal::Tree(r) => Context::space(r).with_tree(r),
+        // What every Space of the tree has: the root's own folder is not it.
+        Principal::Tree(r) => Context::space(r).with_tree(r).without_own_folder(),
         Principal::User => unreachable!(),
     }
     .isolated();
@@ -633,6 +634,10 @@ mod tests {
         assert!(validate_grant("agent:ada", "public/", Mode::ReadWrite).is_ok());
         assert!(validate_grant("tree:local:work--0a1b2c3d", "public/", Mode::Read).is_ok());
         assert!(validate_grant("tree:", "public/", Mode::Read).is_err());
+        // The root's folder is its own, not yet its children's.
+        let (tree, folder) = ("tree:local:work", "spaces/local-work/out/");
+        assert!(validate_grant(tree, folder, Mode::ReadWrite).is_ok());
+        assert!(validate_grant("space:local:work", folder, Mode::ReadWrite).is_err());
         assert!(validate_grant("agent:ada", "agents/bob/", Mode::Read).is_ok());
         assert!(validate_grant("user", "agents/bob/", Mode::Read).is_err());
         assert!(validate_grant("agent:ada", "agents/../x", Mode::Read).is_err());

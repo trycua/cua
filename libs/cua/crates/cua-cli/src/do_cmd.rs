@@ -1297,7 +1297,7 @@ async fn snapshot_summary(
             ],
         }],
     });
-    let r = util::http()
+    let r = util::model_http()
         .post(format!("{}/v1/messages", base.trim_end_matches('/')))
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
@@ -1323,11 +1323,7 @@ async fn snapshot_summary(
         .unwrap_or_default()
         .trim()
         .to_string();
-    let json_part = raw
-        .find('{')
-        .and_then(|a| raw.rfind('}').map(|b| &raw[a..=b]))
-        .unwrap_or(&raw);
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_part) else {
+    let Some(parsed) = util::json_object_in(&raw) else {
         return Ok(raw);
     };
     let mut s = parsed["summary"].as_str().unwrap_or_default().to_string();
@@ -1363,6 +1359,63 @@ mod tests {
         assert_eq!(mode(&shot), 0o600);
         State::default().save().unwrap();
         assert_eq!(mode(&state_path()), 0o600);
+    }
+
+    /// Serves `app` on a port of this machine and points the summary at it.
+    async fn serve_model(app: axum::Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        // SAFETY: the caller holds `test_env`'s lock.
+        unsafe {
+            std::env::set_var("ANTHROPIC_API_KEY", "test-key");
+            std::env::set_var("ANTHROPIC_BASE_URL", &url);
+        }
+        url
+    }
+
+    /// A model endpoint that redirects gets no second request out of the
+    /// client: the key and the screenshot never reach another host.
+    #[test]
+    fn a_redirect_never_carries_the_snapshot_key() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let _env = util::test_env::isolated();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = calls.clone();
+            let other = serve_model(Router::new().fallback(move || async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                "{}"
+            }))
+            .await;
+            serve_model(Router::new().route(
+                "/v1/messages",
+                post(
+                    move || async move { (StatusCode::TEMPORARY_REDIRECT, [("location", other)]) },
+                ),
+            ))
+            .await;
+            snapshot_summary(b"png", "", None).await.unwrap_err();
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        });
+    }
+
+    /// Braces in the wrong order are an answer without JSON, shown as it is.
+    #[test]
+    fn a_model_answer_with_stray_braces_is_shown_as_it_is() {
+        let _env = util::test_env::isolated();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            serve_model(axum::Router::new().fallback(|| async {
+                axum::Json(serde_json::json!({
+                    "content": [{"type": "text", "text": "} sorry {"}],
+                }))
+            }))
+            .await;
+            let text = snapshot_summary(b"png", "", None).await.unwrap();
+            assert_eq!(text, "} sorry {");
+        });
     }
 
     /// `cua do switch host` reaches this machine's spacesd on the channel's

@@ -285,6 +285,14 @@ impl<const OS: char> Os for Fake<OS> {
     fn applications(&self) -> AppList {
         unimplemented!()
     }
+    fn preferred_app_candidates(&self) -> Arc<[crate::default_apps::Candidate]> {
+        use crate::default_apps::{Candidate, Category};
+        let mut private = Candidate::new("Private editor".into(), "org.example.Editor".into());
+        private.handlers.push(Category::Editor);
+        private.pids.push(4);
+        let public = Candidate::new("TextEdit".into(), "com.apple.TextEdit".into());
+        Arc::from([private, public])
+    }
     async fn launch(&self, _: Launch) -> Result<Launched, Refusal> {
         Ok(Launched {
             pid: Some(42),
@@ -1691,6 +1699,7 @@ mod exclusion {
         let mut driver = Driver::new(os.clone(), restrictions);
         for op in [
             Operation::Desktop,
+            Operation::ListApps,
             Operation::Window,
             Operation::Click,
             Operation::TypeText,
@@ -1749,6 +1758,44 @@ mod exclusion {
     }
 
     #[tokio::test]
+    async fn default_apps_checks_live_aliases_and_never_reads_the_full_inventory() {
+        let os = Fixture::default();
+        let unrestricted = session(&os, Restrictions::default());
+        let app = unrestricted.default_apps().await.unwrap().editor.unwrap();
+        assert_eq!(app.source, crate::PreferredAppSource::OsDefault);
+        assert_eq!(app.name, "Private editor");
+        for rule in [
+            "password_managers: true",
+            "exclude_bundle_ids: [org.example.Editor]",
+            "exclude_bundle_ids: [org.keepassxc]",
+            "exclude_pids: [4]",
+        ] {
+            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
+            let restricted = session(&os, restrictions);
+            let defaults = restricted.default_apps().await.unwrap();
+            if rule.starts_with("exclude_pids") {
+                // Installed entries have no PID with which to prove admission.
+                assert!(defaults.editor.is_none());
+            } else {
+                assert_eq!(defaults.editor.as_ref().unwrap().name, "TextEdit");
+            }
+            let reply = call(&restricted, "list_apps", json!({"defaults_only":true})).await;
+            assert!(!serde_json::to_string(&reply)
+                .unwrap()
+                .contains("Private editor"));
+            assert_eq!(
+                reply.structured_content.unwrap(),
+                json!({
+                    "apps":[], "processes":[], "default_apps":defaults
+                })
+            );
+        }
+        let denied = session(&os, Restrictions::parse("default_decision: deny").unwrap());
+        assert!(denied.default_apps().await.is_err());
+        untouched(&os);
+    }
+
+    #[tokio::test]
     async fn protected_context_redacts_both_projections_and_never_walks_or_sends() {
         for rule in [
             "password_managers: true",
@@ -1802,6 +1849,7 @@ mod exclusion {
             } else {
                 std::fs::remove_file(&file).unwrap();
             }
+            assert!(session.default_apps().await.is_err());
             refused(
                 &session,
                 "get_desktop_state",

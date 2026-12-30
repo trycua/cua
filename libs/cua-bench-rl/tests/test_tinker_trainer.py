@@ -361,6 +361,23 @@ class TestRolloutTimeout:
             with pytest.raises(RuntimeError, match="(?s)code 1 before run 0123abcd.*no provider"):
                 run()
 
+    def test_cb_gets_only_options_it_still_uses(self, cb, tmp_path):
+        """`--with <path>` is obsolete: agents come from the Python environment of ``cb``."""
+        from cua_bench.cli.main import build_parser
+        from cua_bench_rl.trainer.off_policy.tinker import rollout
+
+        argv_file = tmp_path / "argv.json"
+        cb(
+            "import json, pathlib, sys\n"
+            f"pathlib.Path({str(argv_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        )
+        with pytest.raises(RuntimeError, match="Could not parse run_id"):
+            rollout.run_rollouts("tasks", "opencua", "openai/opencua", 5, timeout=20)
+        args = build_parser().parse_args(json.loads(argv_file.read_text()))
+        assert (args.dataset_path, args.agent, args.model) == ("tasks", "opencua", "openai/opencua")
+        assert args.max_steps == 5
+        assert args.dev_paths is None
+
     def test_cb_that_ignores_the_stop_is_killed(self, cb, monkeypatch):
         from cua_bench_rl.trainer.off_policy.tinker import rollout
 

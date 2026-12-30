@@ -433,7 +433,7 @@ setup_background_service() {
     <string>$SERVICE_NAME</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$LOCAL_BIN</string>
+        <string>$(xml_escape "$LOCAL_BIN")</string>
         <string>serve</string>
         <string>--port</string>
         <string>$LUME_PORT</string>
@@ -443,22 +443,22 @@ setup_background_service() {
     <key>KeepAlive</key>
     <true/>
     <key>WorkingDirectory</key>
-    <string>$HOME</string>
+    <string>$(xml_escape "$HOME")</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin</string>
+        <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$(xml_escape "$HOME")/.local/bin</string>
         <key>HOME</key>
-        <string>$HOME</string>
+        <string>$(xml_escape "$HOME")</string>
         <key>LUME_HOME</key>
-        <string>$LUME_LOCAL_HOME</string>
+        <string>$(xml_escape "$LUME_LOCAL_HOME")</string>
         <key>LUME_LOCAL_LOG_DIR</key>
-        <string>$LOG_DIR</string>
+        <string>$(xml_escape "$LOG_DIR")</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>$LOG_FILE</string>
+    <string>$(xml_escape "$LOG_FILE")</string>
     <key>StandardErrorPath</key>
-    <string>$ERROR_LOG_FILE</string>
+    <string>$(xml_escape "$ERROR_LOG_FILE")</string>
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>SessionType</key>

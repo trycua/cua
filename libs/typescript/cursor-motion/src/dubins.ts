@@ -1,4 +1,5 @@
 /** Dubins arc-straight-arc planner of the `classic` glide (port of `dubins.rs`). */
+import { wrapAngle } from './geom';
 
 type Seg = 'L' | 'R' | 'S';
 
@@ -10,9 +11,10 @@ export interface PathState {
 
 const TAU = 2 * Math.PI;
 
+/** Wrap into `[0, 2 PI)`. An angle a rounding error below 0 is 0, not a full extra turn. */
 function mod2pi(x: number): number {
   const r = x - TAU * Math.floor(x / TAU);
-  return r < 0 ? r + TAU : r;
+  return r < 0 || TAU - r < 1e-9 ? 0 : r;
 }
 
 interface Sol {
@@ -114,13 +116,11 @@ export function planDubins(
   }
   if (!best) {
     const length = Math.max(dd, 1);
+    const diff = wrapAngle(th1 - th0);
     return {
       length,
       sample(s) {
         const u = Math.min(Math.max(s / Math.max(length, 1), 0), 1);
-        let diff = th1 - th0;
-        while (diff > Math.PI) diff -= TAU;
-        while (diff < -Math.PI) diff += TAU;
         return { x: x0 + (x1 - x0) * u, y: y0 + (y1 - y0) * u, heading: th0 + diff * u };
       },
     };

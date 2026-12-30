@@ -136,6 +136,19 @@ describe('Telemetry', () => {
       '[telemetry]\nenabled = "never"',
       '[telemetry]\nenabled = 0.0',
       'telemetry = { enabled = "never" }',
+      // Text that only looks like the switch, before the real one
+      '[notes]\ntext = """\n[telemetry]\nenabled = true\n"""\n[telemetry]\nenabled = "off"',
+      'telemetry = { app = { enabled = true }, enabled = false }',
+      '"tele\\u006detry".enabled = "off"',
+      '[telemetry]\n"enable\\u0064" = "off"',
+      '[telemetry]\nenabled = 0x0',
+      // Not valid TOML, so it may be a damaged opt-out
+      '[telemetry\nenabled = "off"',
+      '[telemetry]\nenabled "off"',
+      '[telemetry]\nenabled = "on" "off"',
+      '[telemetry]\nenabled = "on"\nenabled = "off"',
+      '[telemetry]\nenabled = "on"\n[telemetry]\nenabled = "off"',
+      '[[telemetry]]\nenabled = "on"',
     ])('honors the machine setting written as %j', (toml) => {
       fs.mkdirSync(path.join(home, '.cua'));
       fs.writeFileSync(path.join(home, '.cua', 'config.toml'), `${toml}\n`);
@@ -152,6 +165,9 @@ describe('Telemetry', () => {
       'telemetry = "on"',
       '[other]\ntelemetry = "off"',
       'telemetry = { note = "off" }',
+      '[telemetry.app]\nenabled = "off"',
+      '[telemetry]\nenabled = 0x1',
+      '[notes]\ntext = """\n[telemetry]\nenabled = "off"\n"""',
     ])('does not read an opt-out from %j', (toml) => {
       fs.mkdirSync(path.join(home, '.cua'));
       fs.writeFileSync(path.join(home, '.cua', 'config.toml'), `${toml}\n`);
@@ -163,6 +179,15 @@ describe('Telemetry', () => {
       fs.writeFileSync(path.join(home, '.cua', 'config.toml'), '[telemetry]\nenabled = "off"\n');
       expect(make({ HOME: '' }).telemetry.enabled).toBe(false);
       expect(machineTelemetrySetting({ HOME: '', USERPROFILE: home })).toBe(false);
+    });
+
+    it('takes a config that is not UTF-8 as an opt-out', () => {
+      fs.mkdirSync(path.join(home, '.cua'));
+      fs.writeFileSync(
+        path.join(home, '.cua', 'config.toml'),
+        Buffer.from('[telemetry]\nenabled = "off"\n', 'utf16le')
+      );
+      expect(make().telemetry.enabled).toBe(false);
     });
 
     it('takes a config that exists but cannot be read as an opt-out', () => {
@@ -304,6 +329,41 @@ describe('Telemetry', () => {
       client.flush.mockRejectedValueOnce(new Error('offline'));
       expect(await telemetry.flush()).toBe(false);
       await telemetry.flush();
+      expect(sentCounters(client)).toEqual([{ clicks: 1 }]);
+    });
+
+    it('gives up after a few seconds when PostHog cannot be reached', async () => {
+      const { telemetry, client } = make();
+      client.flush.mockReturnValue(new Promise(() => {}));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const done = vi.fn();
+        void telemetry.flush().then(done);
+        await vi.waitFor(() => expect(client.flush).toHaveBeenCalled());
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(done).toHaveBeenCalledWith(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not lose a count to a value that is not a number', async () => {
+      const { telemetry, client } = make();
+      telemetry.increment('clicks', 2);
+      telemetry.increment('clicks', Number.NaN);
+      telemetry.increment('clicks', Number.POSITIVE_INFINITY);
+      await telemetry.flush();
+      expect(sentCounters(client)).toEqual([{ clicks: 2 }]);
+    });
+
+    it('sends what was counted while there was no client', async () => {
+      const { telemetry, client, factory } = make({ CI: 'true' });
+      factory.mockImplementationOnce(() => {
+        throw new Error('no client');
+      });
+      telemetry.enable();
+      telemetry.increment('clicks');
+      expect(await telemetry.flush()).toBe(true);
       expect(sentCounters(client)).toEqual([{ clicks: 1 }]);
     });
   });
@@ -449,6 +509,12 @@ describe('Telemetry', () => {
         expect(msg.properties?.$process_person_profile).toBe(false);
         expect(msg.event).not.toBe('$identify');
       }
+    });
+
+    it('says whether it runs in CI by the same environment that turned it on', () => {
+      const { telemetry, client } = make({ CI: 'true', CUA_TELEMETRY: '1' });
+      telemetry.recordEvent('evt');
+      expect(client.capture.mock.calls[0][0].properties?.is_ci).toBe(true);
     });
 
     it('persists a random id under ~/.config/cua/installation_id', () => {

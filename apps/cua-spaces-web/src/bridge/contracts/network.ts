@@ -119,8 +119,9 @@ export interface NetworkPreview {
   answerVolume(id: string): void;
   clipboardOffer(spaceId: string): ClipboardOffer | null;
   answerClipboard(spaceId: string): void;
-  /** Sets a Space's clipboard or Volume setting (a host that keeps them). */
-  setAccess?(spaceId: string, access: { clipboard?: ClipboardMode; volume?: VolumeScope }): void;
+  /** Sets a Space's clipboard or Volume setting (a host that keeps them). Settles
+   * once `get` says what holds now; rejects when the host refused the change. */
+  setAccess?(spaceId: string, access: { clipboard?: ClipboardMode; volume?: VolumeScope }): Promise<void>;
   /** The one-time notice about the new network default was shown. */
   ackNotice?(spaceId: string): void;
   /** The last change to a Space's network the host refused, in its words. */

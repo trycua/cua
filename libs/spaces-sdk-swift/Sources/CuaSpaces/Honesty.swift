@@ -238,9 +238,8 @@ public actor Scheduler {
             guard let last = schedule.lastFired else { return true }
             return now.timeIntervalSince(last) >= seconds
         case let .dailyAt(hour, minute), let .weekdaysAt(hour, minute):
-            let parts = calendar.dateComponents([.hour, .minute, .weekday], from: now)
-            if case .weekdaysAt = schedule.cadence,
-               let weekday = parts.weekday, weekday == 1 || weekday == 7 { return false }
+            let parts = calendar.dateComponents([.hour, .minute], from: now)
+            guard runs(schedule.cadence, on: now, calendar: calendar) else { return false }
             // The latest slot since the last firing, however late: a Mac that
             // slept through the whole hour still runs it, once.
             if let since = schedule.lastFired ?? schedule.addedAt,
@@ -259,10 +258,16 @@ public actor Scheduler {
             guard let day = calendar.date(byAdding: .day, value: -back, to: now),
                   let slot = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day)
             else { return nil }
-            if case .weekdaysAt = cadence, calendar.isDateInWeekend(slot) { continue }
-            if slot <= now { return slot }
+            if slot <= now, runs(cadence, on: slot, calendar: calendar) { return slot }
         }
         return nil
+    }
+
+    /// Whether the cadence runs on the day of `date`. Weekdays are Monday to
+    /// Friday wherever the Mac is: `isDateInWeekend` follows its region.
+    private static func runs(_ cadence: Cadence, on date: Date, calendar: Calendar) -> Bool {
+        guard case .weekdaysAt = cadence else { return true }
+        return (2...6).contains(calendar.component(.weekday, from: date))
     }
 }
 

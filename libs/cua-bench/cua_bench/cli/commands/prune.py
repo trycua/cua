@@ -93,7 +93,10 @@ def cmd_prune(args) -> int:
     keep = getattr(args, "keep", None)
     older_than = getattr(args, "older_than", None)
     if prune_runs and (keep is not None or older_than is not None):
-        return _prune_runs_retained(keep, older_than, dry_run)
+        code = _prune_runs_retained(keep, older_than, dry_run)
+        if code or not any([prune_images, prune_overlays, prune_docker]):
+            return code
+        prune_runs = False
 
     if not any([prune_images, prune_overlays, prune_docker, prune_runs]):
         return _interactive_prune(args)

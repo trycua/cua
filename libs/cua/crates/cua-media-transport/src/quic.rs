@@ -324,6 +324,13 @@ impl MediaQuic {
             return Ok(QuicItem::Binary(packet));
         }
         loop {
+            let deadline = self.reassembler.deadline();
+            let expired = async move {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 message = self.reliable.recv() => {
                     return match message.flatten() {
@@ -359,6 +366,15 @@ impl MediaQuic {
                     }
                     if let Some(packet) = self.pending.pop_front() {
                         return Ok(QuicItem::Binary(packet));
+                    }
+                }
+                () = expired, if !self.datagrams_ended => {
+                    let update = self.reassembler.expire(Instant::now());
+                    if update.dropped_incomplete > 0 {
+                        return Ok(QuicItem::Loss {
+                            incomplete_frames: update.dropped_incomplete,
+                            lost_keyframe: update.lost_keyframe,
+                        });
                     }
                 }
             }
@@ -583,6 +599,27 @@ mod tests {
             );
         }
         assert_eq!(client.next().await.unwrap(), QuicItem::Closed(Some(4410)));
+    }
+
+    /// The last frame before the screen goes still: nothing follows it.
+    #[tokio::test]
+    async fn a_frame_cut_short_is_reported_without_another_datagram() {
+        let (connection, _send, mut client) = attached().await;
+        let fragments = crate::fragment_video_packet_v2(1, true, &[7; 3_000], 1_000).unwrap();
+        connection
+            .send_datagram(fragments[0].clone().into())
+            .unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("the loss is reported on its own")
+            .unwrap();
+        assert_eq!(
+            item,
+            QuicItem::Loss {
+                incomplete_frames: 1,
+                lost_keyframe: true
+            }
+        );
     }
 
     #[tokio::test]

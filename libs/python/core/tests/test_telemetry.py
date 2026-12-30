@@ -329,6 +329,10 @@ class TestOtelEnabled:
             ("huggingface-local/alice/private-model", "huggingface-local/custom"),
             ("x" * 65, "custom"),
             ("model with spaces", "custom"),
+            ("ft:gpt-4o-mini-2024-07-18:acme::a1b2c3", "custom"),
+            ("openai/ft:gpt-4o:acme:support:a1b2c3", "openai/custom"),
+            ("omniparser+openai/ft:gpt-4o:acme::a1", "omniparser+openai/custom"),
+            ("bedrock/arn:aws:bedrock:us-east-1:123456789012:m", "bedrock/custom"),
         ],
     )
     def test_model_label_sanitized(self, model, expected):
@@ -632,6 +636,70 @@ class TestOtelExport:
         assert b"typed-secret" not in trace
         assert b"Traceback" not in trace
 
+    def test_the_applications_certificate_authority_is_not_used(self, collector, monkeypatch):
+        """It is for the application's collector, and fails the TLS check of ours."""
+        import requests
+        from cua_core.telemetry import otel
+
+        for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "/host/ca.pem")
+        verify = []
+        send = requests.Session.send
+
+        def spy(self, request, **kwargs):
+            verify.append(kwargs["verify"])
+            return send(self, request, **kwargs)
+
+        monkeypatch.setattr(requests.Session, "send", spy)
+        with otel.create_span("op"):
+            otel.record_operation("op", 0.1)
+        otel._shutdown_otel()
+        assert verify == [True, True]
+
+    def test_an_endpoint_may_end_with_a_slash(self, collector, monkeypatch):
+        """Many servers redirect or refuse "//v1/traces" (this collector does not)."""
+        import os
+
+        import requests
+        from cua_core.telemetry import otel
+
+        paths = []
+        send = requests.Session.send
+
+        def spy(self, request, **kwargs):
+            paths.append(request.path_url)
+            return send(self, request, **kwargs)
+
+        monkeypatch.setattr(requests.Session, "send", spy)
+        monkeypatch.setenv("CUA_OTEL_ENDPOINT", os.environ["CUA_OTEL_ENDPOINT"] + "/")
+        with otel.create_span("op"):
+            otel.record_operation("op", 0.1)
+        otel._shutdown_otel()
+        assert sorted(paths) == ["/v1/metrics", "/v1/traces"]
+
+    def test_the_applications_traces_stay_apart(self, collector):
+        from cua_core.telemetry import otel
+        from opentelemetry.sdk.trace import TracerProvider
+
+        application = TracerProvider().get_tracer("application")
+        with application.start_as_current_span("request") as request:
+            with otel.create_span("outer") as outer:
+                otel.record_operation("op", 0.1)
+                with application.start_as_current_span("query") as query:
+                    pass
+                with otel.create_span("inner") as inner:
+                    pass
+        otel._shutdown_otel()
+
+        # The application's own span stays under its request, not under ours.
+        assert query.parent.span_id == request.context.span_id
+        assert outer.parent is None
+        assert inner.parent.span_id == outer.context.span_id
+        assert {path for path, _, _ in collector} == {"/v1/metrics", "/v1/traces"}
+        trace_id = request.context.trace_id.to_bytes(16, "big")
+        assert not [path for path, _, body in collector if trace_id in body]
+
     def test_a_metrics_failure_does_not_lose_the_spans(self, collector, monkeypatch):
         from cua_core.telemetry import otel
 
@@ -687,14 +755,14 @@ class TestInterruptedCalls:
 
         span = MagicMock()
         tracer = MagicMock()
-        tracer.start_as_current_span.return_value.__enter__.return_value = span
-        tracer.start_as_current_span.return_value.__exit__.return_value = False
+        tracer.start_span.return_value = span
         monkeypatch.setattr(otel, "_initialize_otel", lambda: True)
         monkeypatch.setattr(otel, "_tracer", tracer)
         with pytest.raises(KeyboardInterrupt):
             with otel.create_span("op"):
                 raise KeyboardInterrupt
         span.set_status.assert_called_once_with(trace.StatusCode.ERROR)
+        span.end.assert_called_once_with()
 
 
 class TestPostHogQueue:
@@ -733,6 +801,82 @@ class TestPostHogQueue:
         client.record_event("fourth")
         assert sent == ["first", "third", "fourth"]
         assert factory.call_count == 1
+
+    @staticmethod
+    def _record_while_the_client_is_created(monkeypatch, factory, instance, count):
+        """`count` threads record; the client is ready only after all of them began."""
+        import threading
+
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        monkeypatch.setenv("CUA_TELEMETRY", "0")
+        client = PostHogTelemetryClient()
+        monkeypatch.setenv("CUA_TELEMETRY", "1")
+        creating, release = threading.Event(), threading.Event()
+
+        def create(*_args, **_kwargs):
+            creating.set()
+            release.wait(10)
+            return instance
+
+        factory.side_effect = create
+        threads = [
+            threading.Thread(target=client.record_event, args=(f"event-{index}",))
+            for index in range(count)
+        ]
+        threads[0].start()
+        assert creating.wait(10)
+        for thread in threads[1:]:
+            thread.start()
+        for thread in threads[1:]:
+            thread.join(0.3)
+        release.set()
+        for thread in threads:
+            thread.join(10)
+        return client
+
+    def test_threads_that_record_first_share_one_client(
+        self, clean_env, mock_posthog_client, monkeypatch
+    ):
+        """A second client would never be stopped, nor drop its events at an opt-out."""
+        factory, instance = mock_posthog_client
+        self._record_while_the_client_is_created(monkeypatch, factory, instance, 3)
+        assert factory.call_count == 1
+        sent = sorted(call.kwargs["event"] for call in instance.capture.call_args_list)
+        assert sent == ["event-0", "event-1", "event-2"]
+
+
+class TestInstallationId:
+    def test_processes_that_start_together_share_one_id(
+        self, clean_env, mock_posthog_client, monkeypatch
+    ):
+        import uuid
+
+        from cua_core.telemetry import posthog as ph_mod
+
+        id_file = clean_env / ".config" / "cua" / "installation_id"
+
+        def other_process_is_first():
+            id_file.parent.mkdir(parents=True, exist_ok=True)
+            id_file.write_text("id-of-the-other-process")
+            return uuid.UUID(int=1)
+
+        monkeypatch.setattr(ph_mod.uuid, "uuid4", other_process_is_first)
+        client = ph_mod.PostHogTelemetryClient()
+        assert client.installation_id == "id-of-the-other-process"
+        assert id_file.read_text() == "id-of-the-other-process"
+        assert list(id_file.parent.iterdir()) == [id_file]
+
+    @pytest.mark.parametrize("content", [b"", b"\xff\xfe"])
+    def test_a_file_without_an_id_is_replaced(self, clean_env, mock_posthog_client, content):
+        from cua_core.telemetry.posthog import PostHogTelemetryClient
+
+        id_file = clean_env / ".config" / "cua" / "installation_id"
+        id_file.parent.mkdir(parents=True)
+        id_file.write_bytes(content)
+        client = PostHogTelemetryClient()
+        assert id_file.read_text() == client.installation_id
+        assert list(id_file.parent.iterdir()) == [id_file]
 
 
 class TestPostHogDelivery:

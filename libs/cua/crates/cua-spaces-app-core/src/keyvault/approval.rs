@@ -262,7 +262,8 @@ pub fn view(o: &KeyvaultOverview, state: &ApprovalState) -> ApprovalView {
             .map(|r| r.items)
             .sum::<u32>()
         {
-            0 if ticked == 0 => "Approve".into(),
+            // Nothing ticked, or only things not saved yet (no count).
+            0 => "Approve".into(),
             1 => "Approve 1 item".into(),
             n => format!("Approve {n} items"),
         },
@@ -308,6 +309,32 @@ pub fn deny_command(state: &ApprovalState) -> KvCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Approving things the Keyvault does not hold yet saves and sends them:
+    /// the button never says "Approve 0 items".
+    #[test]
+    fn approving_only_unsaved_things_does_not_say_zero_items() {
+        let pending = serde_json::json!([{
+            "id": "req-1",
+            "caller": {
+                "pid": 1, "uid": 501, "signing": {"kind": "unsigned"},
+                "first_party": false, "os_verified": false,
+            },
+            "caller_fp": "fp", "caller_display": "an app",
+            "request": {"selectors": [], "targets": ["dev-1"]},
+            "items": [],
+            "needs_import": [KvSelector::Login { site: "github.com".into() }],
+            "created_ms": 1,
+        }]);
+        let o = KeyvaultOverview {
+            availability: "ready".into(),
+            pending: serde_json::from_value(pending).unwrap(),
+            ..Default::default()
+        };
+        let all = reduce(&o, &open("req-1"), &ApprovalAction::SelectAll);
+        assert!(approve_command(&o, &all).is_some());
+        assert_eq!(view(&o, &all).approve_label, "Approve");
+    }
 
     /// A site can be a bare host named `files`: it and the app's files stay
     /// two rows, so ticking one never approves the other.

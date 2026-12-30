@@ -75,6 +75,12 @@ def _norm(path: str) -> str:
     return "/".join(parts)
 
 
+def _is_marker(path: str) -> bool:
+    """A path at or below one of the marker objects, which are no files of the
+    volume."""
+    return any(part in _HIDDEN for part in _norm(path).split("/"))
+
+
 def _ts(ms: Optional[int]) -> datetime.datetime:
     if not ms:
         return _EPOCH
@@ -278,7 +284,9 @@ class AsyncVolume(ClientFactory):
                 marker = latest
 
     async def _row(self, path: str):
-        """The listing row of `path` (None: the volume root or missing)."""
+        """The listing row of `path` (None: the volume root, a marker or missing)."""
+        if _is_marker(path):
+            return None
         p = _norm(path)
         parent, _, leaf = p.rpartition("/")
         try:
@@ -419,6 +427,8 @@ class AsyncVolume(ClientFactory):
         p = _norm(path)
         if not p:
             return await self._stat_of("")
+        if _is_marker(p):
+            raise InvalidArgumentException(f"{path!r} is not a directory path")
         row = await self._row(p)
         if row is not None and not row.folder:
             raise VolumeException(f"Path {path} already exists and is a file")
@@ -490,6 +500,8 @@ class AsyncVolume(ClientFactory):
         async def fetch() -> bytes:
             if await self._is_dir(path):
                 raise VolumeException(f"Path {path} is a directory")
+            if _is_marker(path):
+                raise _not_found(path)
             s = await _client()
             try:
                 f = await s.volume_read(self._key(path), None, None)
@@ -532,7 +544,7 @@ class AsyncVolume(ClientFactory):
         """
         self._get_volume_config(**opts)
         p = _norm(path)
-        if not p or p.rsplit("/", 1)[-1] in _HIDDEN:
+        if not p or _is_marker(p):
             raise InvalidArgumentException(f"{path!r} is not a file path")
         if isinstance(data, str):
             raw = data.encode("utf-8")

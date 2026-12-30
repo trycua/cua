@@ -2871,10 +2871,8 @@ impl LocalRuntime for VmmLocal {
         let budget = spec
             .timeout
             .unwrap_or(cua_image::build::DEFAULT_BUILD_TIMEOUT);
-        let built = tokio::time::timeout(budget, build).await;
-        // The build directory is scratch either way.
-        let _ = std::fs::remove_dir_all(&out);
-        let timings = built
+        let timings = tokio::time::timeout(budget, build)
+            .await
             .map_err(|_| RuntimeError::Other(format!("image build {tag} timed out")))?
             .map_err(|e| match e {
                 cua_image::ImageError::Vmm(v @ VmmError::InsufficientDisk(_)) => rt_err(v),
@@ -2946,6 +2944,7 @@ impl LocalRuntime for VmmLocal {
         } = self.prepare(spec).await?;
         let resolved_ms = started.elapsed().as_millis() as u64;
         let spacesd = image.as_ref().and_then(|i| i.spacesd) == Some(true);
+        let lists = crate::pool::lists_of(&s);
         // A warm pool keeps members of images that carry cua-spacesd: an
         // injected one is started for its Space. A warm member ran before
         // this Space had a policy: one that takes a policy at once (bound to
@@ -2955,15 +2954,15 @@ impl LocalRuntime for VmmLocal {
             .pool
             .get()
             .filter(|_| spec.warm != Some(false) && !injected)
-            .filter(|_| s.egress.is_empty() || backend != BackendKind::Qemu);
+            .filter(|_| lists.is_empty() || backend != BackendKind::Qemu);
         if self.pool.get().is_some() && pool.is_none() {
             tracing::debug!(name = spec.name, warm = ?spec.warm, injected, "warm pool: not asked for this create");
         }
         if let Some(pool) = pool
             && let Some(inst) = pool.claim(&s, backend, spacesd).await
         {
-            if !s.egress.is_empty()
-                && let Err(e) = rt.set_egress(&inst.name, &s.egress).await
+            if !lists.is_empty()
+                && let Err(e) = rt.set_egress(&inst.name, &lists).await
             {
                 // Never hand out a Space without its policy.
                 if let Some(cid) = s

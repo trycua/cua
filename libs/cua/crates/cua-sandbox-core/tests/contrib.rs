@@ -8,9 +8,9 @@
 use async_trait::async_trait;
 use cua_image::testing::FakeRegistry;
 use cua_sandbox_core::{
-    CreateOptions, Error, ImageMode, PortExposure, Provider, ProviderCapabilities, ProviderCreate,
-    ProviderInstance, ProviderKind, Result, RunKind, SandboxRef, Sandboxes, ServiceEndpoint,
-    Status,
+    CreateOptions, Error, ImageMode, LocalState, PortExposure, Provider, ProviderCapabilities,
+    ProviderCreate, ProviderInstance, ProviderKind, Result, RunKind, SandboxRef, SandboxState,
+    Sandboxes, ServiceEndpoint, Status,
 };
 use cua_spacesd_client::testing::{MockAuth, MockServer};
 use serde_json::json;
@@ -489,4 +489,28 @@ async fn a_provider_forward_lends_its_token_to_local_programs_only() {
     assert_eq!(reached.len(), 1);
     assert!(reached[0].contains("x-access-token: secret"), "{reached:?}");
     fwd.close().await.unwrap();
+}
+
+/// `local:box` and `e2b:box` would share one state file, so the second one
+/// is refused before anything is made: the first one's record (its token, its
+/// network settings) is all that leads to it.
+#[tokio::test]
+async fn a_name_recorded_somewhere_else_is_not_taken_over() {
+    let e = env(false).await;
+    let local = SandboxState::Local(LocalState {
+        name: "box".into(),
+        runtime_type: "qemu".into(),
+        host: "127.0.0.1".into(),
+        api_port: 1,
+        status: "running".into(),
+        ..Default::default()
+    });
+    e.sbx.state().save(&local).unwrap();
+    let made = e
+        .sbx
+        .create(opts("ghcr.io/trycua/linux:24.04").name("box"))
+        .await;
+    assert!(matches!(&made, Err(Error::InvalidArgument(m)) if m.contains("local:box")));
+    assert!(e.fake.created.lock().unwrap().is_empty());
+    assert_eq!(e.sbx.state().load("box"), Some(local));
 }

@@ -399,6 +399,26 @@ async fn hosts_are_audited_and_a_sweep_that_deletes_one_forgets_its_relay_machin
 }
 
 #[tokio::test]
+async fn a_sweep_that_cannot_read_the_state_keeps_the_hosts_on_the_relay() {
+    let w = world(true).await;
+    let machine = joined_host(&w).await;
+    // The state stops being readable while the sweep runs.
+    let state = Store::new(w._dir.path()).path().to_path_buf();
+    w.fake.on_list(Arc::new(move || {
+        std::fs::write(&state, b"{ not json").unwrap();
+    }));
+    let _ = clouds(&w).auto_sweep().await;
+    assert!(
+        !w.fake.account.lock().unwrap().resources.is_empty(),
+        "the host's machine is still there"
+    );
+    assert!(
+        w.relay.machine(&machine).is_some(),
+        "a live host lost its relay machine"
+    );
+}
+
+#[tokio::test]
 async fn a_host_whose_record_cannot_be_saved_fails_stays_listed_and_can_be_removed() {
     let w = world(false).await;
     let store = Store::new(w._dir.path());

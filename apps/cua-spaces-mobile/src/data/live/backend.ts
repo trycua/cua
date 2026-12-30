@@ -71,6 +71,7 @@ const KEYS: Record<string, Key> = {
   escape: Key.ESCAPE,
   tab: Key.TAB,
   return: Key.ENTER,
+  backspace: Key.BACKSPACE,
   up: Key.ARROW_UP,
   down: Key.ARROW_DOWN,
   left: Key.ARROW_LEFT,

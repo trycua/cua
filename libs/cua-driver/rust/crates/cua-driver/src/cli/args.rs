@@ -120,6 +120,8 @@ Examples:
 Examples:
   # Call a tool with no arguments
   cua-driver call list_apps
+  # Read preferred apps without the full inventory
+  cua-driver call list_apps '{\"defaults_only\":true}'
   # Click at window coordinates
   cua-driver call click '{\"pid\":844,\"x\":100,\"y\":200}'
   # Save the screenshot from a tool response

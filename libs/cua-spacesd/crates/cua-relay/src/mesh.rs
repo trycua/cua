@@ -3178,7 +3178,8 @@ fn control(
                 return;
             };
             if accept {
-                mesh.pairs
+                let added = mesh
+                    .pairs
                     .lock()
                     .expect("pairs")
                     .insert((id.clone(), p.client));
@@ -3189,7 +3190,8 @@ fn control(
                 tokio::spawn(async move {
                     let mesh = &relay.mesh;
                     let saved = mesh.persist().await;
-                    if !saved {
+                    // One it already had is on disk, and stands.
+                    if !saved && added {
                         mesh.pairs
                             .lock()
                             .expect("pairs")
@@ -4592,6 +4594,67 @@ mod tests {
             },
         );
         assert!(!mesh.stale.load(Ordering::Relaxed));
+    }
+
+    /// A client pairs again (it reinstalled, or lost the answer) while the
+    /// registry cannot be written.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_save_keeps_the_pairing_a_client_already_had() {
+        let dir = tempfile::tempdir().unwrap();
+        // No saver runs: every save times out.
+        let relay = Relay::new(crate::server::RelayConfig {
+            state_file: Some(dir.path().join("state.json")),
+            ..crate::server::RelayConfig::default()
+        });
+        let mesh = relay.mesh.clone();
+        let owner = Owner::Machine {
+            id: "m-1".into(),
+            registrant: "static:0".into(),
+        };
+        let machine = SecretKey::generate().public();
+        let (tx, _rx) = mpsc::channel(4);
+        for had in [true, false] {
+            let client = SecretKey::generate().public();
+            let pair = ("m-1".to_owned(), client);
+            if had {
+                mesh.pairs.lock().unwrap().insert(pair.clone());
+            }
+            let (client_tx, mut answers) = mpsc::channel(4);
+            mesh.conns
+                .lock()
+                .unwrap()
+                .insert(client, test_conn(client_tx, 1, Arc::default()));
+            let now = Instant::now();
+            let request_id = mesh
+                .hold_pair(
+                    PendingPair {
+                        client,
+                        source: PairSource::Node(client),
+                        machine_id: "m-1".into(),
+                        machine_key: machine,
+                        expires: now + PAIR_ANSWER_WITHIN,
+                    },
+                    now,
+                )
+                .unwrap();
+            control(
+                &relay,
+                &machine,
+                &owner,
+                &PairSource::Node(machine),
+                &tx,
+                ClientMsg::PairReply {
+                    request_id,
+                    accept: true,
+                    reason: String::new(),
+                },
+            );
+            let Some(Message::Text(answer)) = answers.recv().await else {
+                panic!("no answer");
+            };
+            assert!(answer.contains("could not save"), "{answer}");
+            assert_eq!(mesh.pairs.lock().unwrap().contains(&pair), had);
+        }
     }
 
     #[test]

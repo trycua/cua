@@ -434,7 +434,9 @@ class WindowsBuild(ScriptCase):
         self.work = self.tmp / "work"
         self.work.mkdir()
 
-    def extract(self, digest: str, **env: str) -> subprocess.CompletedProcess[str]:
+    def extract(
+        self, digest: str, base: str = "example.com/windows:2022", **env: str
+    ) -> subprocess.CompletedProcess[str]:
         block = re.search(r'(?ms)^BASE_DIGEST=.*?^fi$', self.text)
         assert block
         self.stub(
@@ -443,7 +445,7 @@ class WindowsBuild(ScriptCase):
             '  export) d="$(mktemp -d)"; mkdir "$d/disk"; echo "disk of $4" >"$d/disk/disk.img"\n'
             '    tar -c -C "$d" disk/disk.img; [ -z "${CUT_OFF:-}" ] || exit 1 ;;\nesac\n',
         )
-        code = "set -euo pipefail\nBASE=example.com/windows:2022\n" + block.group(0)
+        code = f"set -euo pipefail\nBASE={base}\n" + block.group(0)
         return self.run_cmd("bash", "-c", code, WORK=str(self.work), DIGEST=digest, **env)
 
     def disk(self) -> str:
@@ -454,6 +456,14 @@ class WindowsBuild(ScriptCase):
             res = self.extract(digest)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(self.disk(), f"disk of example.com/windows@{digest}")
+
+    def test_the_port_of_the_registry_is_not_taken_for_the_tag(self) -> None:
+        for base in ("localhost:5000/a/windows:2022", "localhost:5000/a/windows"):
+            res = self.extract("sha256:one", base)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(self.disk(), "disk of localhost:5000/a/windows@sha256:one")
+        self.extract("sha256:one", "windows:2022")
+        self.assertEqual(self.disk(), "disk of windows@sha256:one")
 
     def test_a_base_that_was_cut_off_is_not_reused(self) -> None:
         self.assertNotEqual(self.extract("sha256:one", CUT_OFF="1").returncode, 0)
@@ -565,6 +575,42 @@ class BootQemu(ScriptCase):
         found = re.search(r"(?m)path: /etc/cua/env-token, .*content: (.*)\}$", text)
         assert found
         self.assertEqual(json.loads(found.group(1)), token)
+
+    def test_a_check_whose_port_is_not_forwarded_is_refused(self) -> None:
+        # Ends the script where it would go on to boot
+        self.stub("qemu-img", "exit 9\n")
+        disk = self.tmp / "disk.img"
+        disk.touch()
+
+        def status(*args: str) -> int:
+            script = str(IMAGES / "common/boot-qemu.sh")
+            return self.run_cmd("bash", script, str(disk), *args).returncode
+
+        for args in (("--ssh",), ("--ssh-cmd", "true"), ("--rfb", "x.png"), ("--probe", "80,3211")):
+            with self.subTest(args):
+                self.assertEqual(status("--fwd", "80,2222", *args), 2)
+                self.assertEqual(status("--fwd", "80,22,3211,5901", *args), 9)
+
+
+class Fixtures(ScriptCase):
+    def test_an_unknown_name_stops_no_other_program(self) -> None:
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        # Finds the other program like a python3 of the user: by a pattern without a script
+        self.stub("pgrep", f'[ "$4" != "python3 " ] || echo {other.pid}\n')
+        for command in ("stop", "start"):
+            res = self.run_cmd(
+                "bash",
+                str(IMAGES / "linux/fixtures/bin/cua-fixtures"),
+                command,
+                "typo",
+                CUA_DESKTOP_RUNTIME_DIR=str(self.tmp),
+                CUA_FIXTURE_LOG_DIR=str(self.tmp / "logs"),
+            )
+            self.assertEqual((res.returncode, res.stdout), (2, ""))
+            self.assertIn("unknown fixture: typo", res.stderr)
+            self.assertIsNone(other.poll())
 
 
 class FirefoxRepo(ScriptCase):
@@ -717,7 +763,9 @@ class BenchWebOrigin(unittest.TestCase):
 class BenchWebNavigate(unittest.TestCase):
     """/navigate says whether the page loaded, as soon as that is known."""
 
-    def navigate(self, reply: dict, events: tuple[str, ...] = ()) -> dict:
+    def navigate(
+        self, reply: dict, events: tuple[str, ...] = (), early: tuple[str, ...] = ()
+    ) -> dict:
         class Socket:
             def __init__(self) -> None:
                 self.inbox: list[dict] = []
@@ -725,6 +773,7 @@ class BenchWebNavigate(unittest.TestCase):
             def send(self, text: str) -> None:
                 msg = json.loads(text)
                 if msg["method"] == "Page.navigate":
+                    self.inbox.extend({"method": event} for event in early)
                     self.inbox.append({"id": msg["id"], "result": reply})
                     self.inbox.extend({"method": event} for event in events)
 
@@ -749,6 +798,13 @@ class BenchWebNavigate(unittest.TestCase):
     def test_a_page_that_loads(self) -> None:
         reply = {"frameId": "f", "loaderId": "l"}
         self.assertEqual(self.navigate(reply, ("Page.loadEventFired",))["title"], "t")
+
+    def test_the_load_of_the_page_before_does_not_count(self) -> None:
+        reply = {"frameId": "f", "loaderId": "l"}
+        load = ("Page.loadEventFired",)
+        with self.assertRaisesRegex(TimeoutError, "timed out"):
+            self.navigate(reply, early=load)
+        self.assertEqual(self.navigate(reply, load, early=load)["title"], "t")
 
     def test_a_move_within_the_page_has_no_load_event(self) -> None:
         self.assertEqual(self.navigate({"frameId": "f"})["title"], "t")

@@ -114,6 +114,26 @@ private final class RecordingProvider: SpaceStreamSourceProviding, @unchecked Se
         controller?.popIn()
     }
 
+    /// One controller asked for another window shows that window, and stops
+    /// the first one's stream.
+    @Test func testAPopOutGivenAnotherSourceMovesToIt() async throws {
+        let provider = RecordingProvider()
+        let editor = StreamWindow(id: "w-9", app: "Editor", title: "notes.txt", epoch: 1)
+        let controller = StreamPiPController()
+        controller.popOut(provider: provider, source: .window(terminal))
+        let first = try #require(controller.session)
+        controller.popOut(provider: provider, source: .window(terminal))
+        XCTAssertTrue(controller.session === first, "the same window keeps its panel")
+
+        controller.popOut(provider: provider, source: .window(editor))
+        XCTAssertEqual(controller.source, .window(editor))
+        XCTAssertEqual(controller.window?.title, "notes.txt")
+        XCTAssertFalse(controller.session === first)
+        XCTAssertFalse(first.isPoppedOut)
+        controller.popIn()
+        XCTAssertFalse(controller.isOpen)
+    }
+
     /// Closing the panel with its close button is the same as popping in.
     @Test func testClosingThePanelPopsIn() throws {
         let pips = StreamPiPSet(provider: RecordingProvider())

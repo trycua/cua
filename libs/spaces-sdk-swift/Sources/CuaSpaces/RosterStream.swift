@@ -146,6 +146,7 @@ public final class RosterStream: AsyncSequence, Sendable {
             let task = Task { [space, interval, tail, state, rotateUnwatched,
                                includesForeignRuns] in
                 var previous: [RunID: RunSnapshot] = [:]
+                var published: [RunSnapshot] = []
                 var rotationCursor = 0
                 while !Task.isCancelled {
                     var trips = 0
@@ -193,24 +194,31 @@ public final class RosterStream: AsyncSequence, Sendable {
                         }
                         var changed: Set<RunID> = []
                         for snapshot in snapshots {
-                            if let old = previous[snapshot.id] {
-                                if snapshot.differsVisibly(from: old) { changed.insert(snapshot.id) }
-                            } else {
+                            guard let old = previous[snapshot.id] else {
                                 changed.insert(snapshot.id)
+                                previous[snapshot.id] = snapshot
+                                continue
                             }
-                            previous[snapshot.id] = snapshot
+                            // A row from `agent_list` carries no output. That
+                            // is not a change of the output last seen, which
+                            // the next refresh is compared with.
+                            let known = snapshot.keepingOutput(of: old)
+                            if known.differsVisibly(from: old) { changed.insert(snapshot.id) }
+                            previous[snapshot.id] = known
                         }
                         for gone in Set(previous.keys).subtracting(snapshots.map(\.id)) {
                             previous[gone] = nil
                             changed.insert(gone)
                         }
+                        published = snapshots
                         continuation.yield(RosterUpdate(runs: snapshots, changed: changed,
                                                         roundTrips: trips, rotated: rotated))
                     } catch {
-                        // A failed roster read is reported as an empty tick
-                        // rather than ending the subscription: a Space that
-                        // blips should not make every consumer re-subscribe.
-                        continuation.yield(RosterUpdate(runs: Array(previous.values),
+                        // A failed roster read repeats the last roster, in its
+                        // order, with nothing changed, rather than ending the
+                        // subscription: a Space that blips should not make
+                        // every consumer re-subscribe.
+                        continuation.yield(RosterUpdate(runs: published,
                                                         changed: [], roundTrips: trips))
                     }
                     try? await Task.sleep(for: interval)

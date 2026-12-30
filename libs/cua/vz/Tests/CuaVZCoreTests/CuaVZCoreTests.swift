@@ -220,3 +220,26 @@ func readAll(_ fd: Int32) -> Data {
     #expect(stat(older, &st) == 0)
     #expect(st.st_mode & 0o777 == 0o600)
 }
+
+@Test func aSavedMachineIdentifierIsNeverReplaced() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cua-vz-id-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("machine-id")
+    let fresh = { Data("new".utf8) }
+
+    // A restore needs the identifier its checkpoint was taken with.
+    #expect(throws: (any Error).self) { _ = try MachineID.load(file, restoring: true, create: fresh) }
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+
+    // The first boot makes one; later boots and restores read it.
+    #expect(try MachineID.load(file, restoring: false) { Data("saved".utf8) } == Data("saved".utf8))
+    #expect(try MachineID.load(file, restoring: false, create: fresh) == Data("saved".utf8))
+    #expect(try MachineID.load(file, restoring: true, create: fresh) == Data("saved".utf8))
+
+    // One that cannot be read is an error, not a missing one.
+    try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+    #expect(throws: (any Error).self) { _ = try MachineID.load(file, restoring: false, create: fresh) }
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    #expect(try Data(contentsOf: file) == Data("saved".utf8))
+}

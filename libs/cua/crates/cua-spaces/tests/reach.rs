@@ -123,7 +123,7 @@ async fn world() -> World {
             "tok",
             &cua_host::relay::RegisterRequest {
                 id: MACHINE.into(),
-                name: "j17-2".into(),
+                name: "mac-mini-01".into(),
                 allow: vec![],
                 host: None,
                 meta: Default::default(),

@@ -100,18 +100,27 @@ impl XdgAutostart {
     }
 }
 
-/// An `Exec` argument, quoted as the Desktop Entry spec asks.
+/// An `Exec` argument, quoted as the Desktop Entry spec asks: escaped for the
+/// quotes, then again as every string value in the file is.
 pub fn desktop_quote(arg: &str) -> String {
     let mut out = String::from("\"");
     for c in arg.chars() {
-        if matches!(c, '"' | '`' | '$' | '\\') {
-            out.push('\\');
+        match c {
+            '\\' => out.push_str(r"\\\\"),
+            '"' | '`' | '$' => {
+                out.push_str(r"\\");
+                out.push(c);
+            }
+            // A literal percent sign is doubled (field codes).
+            '%' => out.push_str("%%"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            _ => out.push(c),
         }
-        out.push(c);
     }
     out.push('"');
-    // A literal percent sign is doubled (field codes).
-    out.replace('%', "%%")
+    out
 }
 
 impl LoginItemService for XdgAutostart {
@@ -414,9 +423,60 @@ mod tests {
         assert!(unknown.set(true).is_err());
     }
 
+    /// The program an entry starts, read as a desktop does (Desktop Entry
+    /// spec): the string's escapes, then the quotes, then the field codes.
+    fn program(entry: &str) -> String {
+        let value = entry
+            .lines()
+            .find_map(|l| l.strip_prefix("Exec="))
+            .expect("an Exec line");
+        let mut line = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            line.push(match c {
+                '\\' => match chars.next() {
+                    Some('s') => ' ',
+                    Some('n') => '\n',
+                    Some('t') => '\t',
+                    Some('r') => '\r',
+                    Some('\\') => '\\',
+                    other => panic!("bad escape {other:?} in {value}"),
+                },
+                c => c,
+            });
+        }
+        let mut out = String::new();
+        let mut chars = line.strip_prefix('"').expect("quoted").chars();
+        loop {
+            match chars.next().expect("a closing quote") {
+                '"' => break,
+                '\\' => out.push(chars.next().expect("an escaped character")),
+                c @ ('$' | '`') => panic!("unescaped {c} in {line}"),
+                '%' => {
+                    assert_eq!(chars.next(), Some('%'), "a field code in {line}");
+                    out.push('%');
+                }
+                c => out.push(c),
+            }
+        }
+        assert_eq!(chars.as_str(), format!(" {AUTOSTART_ARG}"));
+        out
+    }
+
     #[test]
-    fn desktop_exec_quoting() {
-        assert_eq!(desktop_quote(r#"/a "b"/$c\d%"#), r#""/a \"b\"/\$c\\d%%""#);
+    fn a_desktop_starts_the_path_whatever_its_characters() {
+        for path in [
+            "/opt/Cua Spaces/app",
+            "/opt/100%free/app",
+            "/opt/a$HOME/app",
+            "/opt/back`tick/app",
+            r#"/opt/"q"/app"#,
+            r"/opt/back\slash/app",
+            "/opt/tab\there/app",
+            "/opt/line\nExec=other/app",
+        ] {
+            assert_eq!(program(&XdgAutostart::entry(Path::new(path))), path);
+        }
     }
 
     #[test]

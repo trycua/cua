@@ -121,19 +121,17 @@ fn try_tags(home: &Path) -> Result<BTreeMap<String, String>> {
     }
 }
 
-/// Changes the tags under a lock, so builds that end together keep each
-/// other's. Tags that can't be read are left as they are.
+/// Changes the tags under a lock, so builds that end together, in this
+/// process or another, keep each other's. Tags that can't be read are left as
+/// they are.
 fn update_tags<T>(home: &Path, f: impl FnOnce(&mut BTreeMap<String, String>) -> T) -> Result<T> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir(home).join("tags.json");
+    let _lock = crate::state_file::lock(&path)?;
     let before = try_tags(home)?;
     let mut t = before.clone();
     let out = f(&mut t);
     if t != before {
-        write_atomic(
-            &dir(home).join("tags.json"),
-            &serde_json::to_vec_pretty(&t)?,
-        )?;
+        write_atomic(&path, &serde_json::to_vec_pretty(&t)?)?;
     }
     Ok(out)
 }
@@ -285,6 +283,20 @@ mod tests {
         std::fs::write(&file, "{\"t0\": ").unwrap();
         assert!(set_tag(d.path(), "new", "bbbbbbbbbbbb").is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"{\"t0\": ");
+    }
+
+    /// The daemon and the CLI build in processes of their own.
+    #[test]
+    fn a_tag_waits_for_another_process_changing_them() {
+        let d = tempfile::tempdir().unwrap();
+        let file = dir(d.path()).join("tags.json");
+        crate::state_file::tests::changed_beside(&file, br#"{"theirs": "aaaaaaaaaaaa"}"#, || {
+            set_tag(d.path(), "ours", "bbbbbbbbbbbb").unwrap()
+        });
+        assert_eq!(
+            tags(d.path()).into_keys().collect::<Vec<_>>(),
+            ["ours", "theirs"]
+        );
     }
 
     #[test]

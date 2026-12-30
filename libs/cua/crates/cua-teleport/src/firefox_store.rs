@@ -163,6 +163,8 @@ fn percent_decode(s: &str) -> String {
     while i < b.len() {
         if b[i] == b'%'
             && let Some(hex) = s.get(i + 1..i + 3)
+            // `from_str_radix` alone takes a sign: `%+f` is no escape.
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
             && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
@@ -845,6 +847,7 @@ mod tests {
         assert_eq!(percent_decode("%a\u{e9}%28"), "%a\u{e9}(");
         assert_eq!(percent_decode("%28"), "(");
         assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("%+f"), "%+f");
         let p = tempfile::tempdir().unwrap();
         write_cookies(p.path(), &[("a.test", "sid", "v", "/", i64::MAX, "")]);
         assert_eq!(read_cookies(p.path()).unwrap()[0].expires_utc, i64::MAX);

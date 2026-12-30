@@ -187,8 +187,12 @@ fn keyframe_and_epoch_behaviour(backend: Backend) {
     next.bitrate_kbps = 400;
     assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
     assert_eq!(encode(&mut enc, 320, 240, 11).codec_epoch, 1);
+    // Raising it above what the encoder opened with does too.
+    next.bitrate_kbps = 3_000;
+    assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+    assert_eq!(encode(&mut enc, 320, 240, 12).codec_epoch, 1);
     // A size change restarts: new epoch, keyframe with parameter sets.
-    let resized = encode(&mut enc, 160, 120, 12);
+    let resized = encode(&mut enc, 160, 120, 13);
     assert!(resized.keyframe && has_parameter_sets(VideoCodec::H264, &resized.data));
     assert_eq!((resized.codec_epoch, resized.width), (2, 160));
 }
@@ -378,6 +382,94 @@ fn fallback_engages_on_injected_runtime_error_with_new_epoch_and_keyframe() {
     assert_eq!(enc.backend(), Backend::OpenH264);
     assert_eq!(epochs, vec![1, 2], "one switch, monotonic epochs");
     assert_eq!(enc.failed.len(), 2, "{:?}", enc.failed);
+}
+
+fn openh264_only() -> FallbackEncoder {
+    let choice = select(
+        &[usable(Backend::OpenH264, LatencyClass::SoftwareRealtime)],
+        &[ClientDecoder::new(
+            DecoderKind::OpenH264,
+            &[VideoCodec::H264],
+            false,
+        )],
+        &SelectionPrefs::default(),
+    )
+    .unwrap();
+    let cfg = EncoderConfig::new(VideoCodec::H264, 320, 240, 30).with_bitrate_kbps(800);
+    FallbackEncoder::open(&choice, &cfg).unwrap()
+}
+
+fn encode_one(enc: &mut FallbackEncoder, index: u32) -> AccessUnit {
+    let px = motion(320, 240, index);
+    enc.encode(&VideoFrame::bgra(320, 240, u64::from(index) * 33_333, &px))
+        .unwrap()
+        .remove(0)
+}
+
+/// A backend that fails to change its rate is given up; with no other left,
+/// the stream would end here.
+#[test]
+fn a_higher_bitrate_keeps_the_only_encoder() {
+    let mut enc = openh264_only();
+    encode_one(&mut enc, 0);
+    for (index, kbps) in (1..).zip([2_500, 600, 8_000]) {
+        let next = enc.config().clone().with_bitrate_kbps(kbps);
+        assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+        assert_eq!(encode_one(&mut enc, index).codec_epoch, 1);
+    }
+    assert!(enc.failed.is_empty(), "{:?}", enc.failed);
+}
+
+#[test]
+fn the_rate_can_change_before_the_first_frame() {
+    let mut enc = openh264_only();
+    let mut next = enc.config().clone().with_bitrate_kbps(400);
+    next.fps = 15;
+    assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+    let unit = encode_one(&mut enc, 0);
+    assert!(unit.keyframe && unit.codec_epoch == 1);
+    assert!(enc.failed.is_empty(), "{:?}", enc.failed);
+}
+
+/// OpenH264 takes at most 3840x2160. A window dragged past that and back must
+/// not cost the stream its only encoder.
+#[test]
+fn a_size_the_only_encoder_refuses_does_not_end_it() {
+    let mut enc = openh264_only();
+    encode_one(&mut enc, 0);
+    let (width, height) = (3_842, 2_162);
+    let large = vec![0u8; width as usize * height as usize * 4];
+    let before = enc.config().clone();
+
+    let refused = enc.encode(&VideoFrame::bgra(width, height, 33_333, &large));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(encode_one(&mut enc, 2).codec_epoch, 1);
+
+    let mut next = before.clone();
+    (next.width, next.height) = (width, height);
+    let refused = enc.reconfigure(&next);
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(enc.config(), &before);
+    assert_eq!(encode_one(&mut enc, 3).codec_epoch, 1);
+    assert!(enc.failed.is_empty(), "{:?}", enc.failed);
+}
+
+/// Callers change the rate on a copy of `config()`.
+#[test]
+fn a_rate_change_after_a_resize_does_not_restart_the_encoder() {
+    let mut enc = openh264_only();
+    let px = motion(160, 120, 0);
+    let resized = enc.encode(&VideoFrame::bgra(160, 120, 0, &px)).unwrap();
+    assert_eq!((enc.config().width, enc.config().height), (160, 120));
+    let next = enc.config().clone().with_bitrate_kbps(400);
+    assert_eq!(enc.reconfigure(&next).unwrap(), Reconfigured::InPlace);
+    let px = motion(160, 120, 1);
+    let unit = enc
+        .encode(&VideoFrame::bgra(160, 120, 33_333, &px))
+        .unwrap()
+        .remove(0);
+    assert!(!unit.keyframe);
+    assert_eq!(unit.codec_epoch, resized[0].codec_epoch);
 }
 
 #[test]

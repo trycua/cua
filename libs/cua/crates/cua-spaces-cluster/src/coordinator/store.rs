@@ -772,6 +772,11 @@ fn refuse_submit(tx: &Connection, op: &Op) -> StoreResult<Option<String>> {
 
 /// Inserts jobs [`refuse_submit`] let pass; a key seen before returns the
 /// existing job instead. Returns (id, existed) per job.
+///
+/// A submit whose every key was seen before writes nothing at all: it is not
+/// in the pool log, and an insert that finds its key taken still uses up a
+/// job id. This database would number the next jobs past the ones a machine
+/// that takes over gives them from the log.
 fn submit_in(
     tx: &Connection,
     run: &str,
@@ -780,14 +785,28 @@ fn submit_in(
 ) -> StoreResult<Vec<(i64, bool)>> {
     let mut out = Vec::with_capacity(jobs.len());
     {
+        let mut find = tx
+            .prepare_cached("SELECT id FROM jobs WHERE key=?1")
+            .map_err(e)?;
+        for j in jobs {
+            match find
+                .query_row([&j.key], |r| r.get(0))
+                .optional()
+                .map_err(e)?
+            {
+                Some(id) => out.push((id, true)),
+                None => break,
+            }
+        }
+        if out.len() == jobs.len() {
+            return Ok(out);
+        }
+        out.clear();
         let mut ins = tx
             .prepare_cached(
                 "INSERT INTO jobs(key, run, spec, state, max_attempts, submitted_ms)
                  VALUES(?1,?2,?3,'queued',?4,?5) ON CONFLICT(key) DO NOTHING",
             )
-            .map_err(e)?;
-        let mut find = tx
-            .prepare_cached("SELECT id FROM jobs WHERE key=?1")
             .map_err(e)?;
         for j in jobs {
             let spec = serde_json::to_string(&j.spec).map_err(|err| err.to_string())?;

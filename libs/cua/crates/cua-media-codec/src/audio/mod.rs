@@ -246,9 +246,18 @@ pub fn platform_capture() -> Result<Box<dyn AudioCapture>> {
     ))
 }
 
+/// Most the timeline may run ahead of the capture clock: the A/V skew budget
+/// (MEDIA.md §12.5).
+const MAX_AHEAD_US: u64 = 40_000;
+
 /// Cuts arbitrary capture buffers into fixed-size frames with contiguous
 /// timestamps (MEDIA.md §12.1: `pts_us` advances by exactly the frame
 /// duration and only jumps after a gap).
+///
+/// More samples than time passed (a device clock faster than the media clock,
+/// or a backlog delivered after a stall) put the timeline ahead of the capture
+/// clock. Timestamps never go back, so past [`MAX_AHEAD_US`] the surplus
+/// samples are dropped instead.
 #[derive(Debug)]
 pub struct FrameChunker {
     format: AudioFormat,
@@ -280,6 +289,7 @@ impl FrameChunker {
     /// Feeds captured samples; returns complete frames.
     pub fn push(&mut self, frame: &AudioFrame) -> Vec<AudioFrame> {
         let ch = usize::from(self.format.channels);
+        let mut samples = frame.samples.as_slice();
         // Timeline for the first pending sample.
         let buffered_us = self.format.duration_us(self.pending.len() / ch);
         match self.next_pts_us {
@@ -291,10 +301,13 @@ impl FrameChunker {
                     // partial frame padded with silence and re-anchor.
                     self.pending.clear();
                     self.next_pts_us = Some(frame.pts_us);
+                } else if expected > frame.pts_us + MAX_AHEAD_US {
+                    let surplus = self.format.samples_for_us(expected - frame.pts_us) * ch;
+                    samples = &samples[surplus.min(samples.len())..];
                 }
             }
         }
-        self.pending.extend_from_slice(&frame.samples);
+        self.pending.extend_from_slice(samples);
         let per = self.frame_samples * ch;
         let mut out = Vec::new();
         while self.pending.len() >= per {
@@ -339,6 +352,62 @@ mod tests {
             assert_eq!(f.pts_us, i as u64 * 20_000);
             assert_eq!(f.frames(), 960);
         }
+    }
+
+    /// Pushes `count` 10 ms buffers captured at `pts(index)` and returns how
+    /// far the timestamps end up ahead of the capture clock, in microseconds.
+    fn ahead_after(count: u64, pts: impl Fn(u64) -> u64) -> i64 {
+        let format = AudioFormat::STEREO_48K;
+        let mut chunker = FrameChunker::new(format, 20_000);
+        let mut last = None;
+        for index in 0..count {
+            for frame in chunker.push(&AudioFrame {
+                pts_us: pts(index),
+                format,
+                samples: vec![1; 480 * 2],
+            }) {
+                assert_eq!(frame.frames(), 960);
+                assert!(last.is_none_or(|last| frame.pts_us >= last + 20_000));
+                last = Some(frame.pts_us);
+            }
+        }
+        // The last frame ends with the last buffer.
+        last.unwrap() as i64 + 20_000 - (pts(count - 1) as i64 + 10_000)
+    }
+
+    #[test]
+    fn a_fast_capture_clock_does_not_carry_the_timestamps_away() {
+        // 0.1 % fast for ten minutes: 600 ms more sound than time.
+        let ahead = ahead_after(60_000, |index| index * 9_990);
+        assert!(ahead <= 40_000, "{ahead} us ahead");
+    }
+
+    #[test]
+    fn a_backlog_after_a_stall_does_not_leave_the_timestamps_ahead() {
+        // Buffers 100..120 arrive together at the end of a 200 ms stall, each
+        // stamped with its delivery.
+        let ahead = ahead_after(400, |index| match index {
+            100..120 => 1_190_000,
+            _ => index * 10_000,
+        });
+        assert!(ahead <= 40_000, "{ahead} us ahead");
+    }
+
+    #[test]
+    fn delivery_jitter_within_the_budget_drops_nothing() {
+        let format = AudioFormat::MONO_48K;
+        let mut chunker = FrameChunker::new(format, 10_000);
+        let frames: usize = (0..200u64)
+            .map(|index| {
+                let frame = AudioFrame {
+                    pts_us: index * 10_000 + (index % 3) * 5_000,
+                    format,
+                    samples: vec![1; 480],
+                };
+                chunker.push(&frame).len()
+            })
+            .sum();
+        assert_eq!(frames, 200);
     }
 
     #[test]

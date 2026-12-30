@@ -490,4 +490,20 @@ describe('Playground', () => {
       user('open the calculator'),
     ]);
   });
+
+  it('sends that message, not the chat opened while it was being saved', async () => {
+    const past = [user('delete the old backups'), reply as AgentMessage];
+    let finishSave!: () => void;
+    const adapters = makeAdapters([chat('A', past)], {
+      saveChat: (c) => new Promise((resolve) => (finishSave = () => resolve(c))),
+    });
+    fetchMock.mockImplementation(async () => ok(reply));
+    await act(async () => root.render(<Playground adapters={adapters} showVNCViewer={false} />));
+    await typeAndSubmit('open the calculator');
+    await click(button('A'));
+    await act(async () => finishSave());
+
+    const sent = agentCalls().map(([, init]) => JSON.parse(String(init!.body)).input);
+    expect(sent).toEqual([[user('open the calculator')]]);
+  });
 });

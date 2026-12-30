@@ -147,7 +147,7 @@ impl SandboxState {
     /// Sets `status`. A recorded [`STOP_REASON`] belonged to the stop
     /// before: any lifecycle change clears it. Leaving `running` counts as a
     /// stop ([`STOPS_KEY`]).
-    fn set_status(&mut self, status: &str) {
+    pub(crate) fn set_status(&mut self, status: &str) {
         let stops = self.stops();
         match self {
             SandboxState::Local(l) => {
@@ -346,6 +346,14 @@ pub fn registry_image_dict(reference: &str, os_type: &str, kind: Option<&str>) -
     })
 }
 
+/// Why the name of `other` cannot be given to a sandbox somewhere else.
+pub(crate) fn name_taken(other: &SandboxState) -> Error {
+    let (name, other) = (other.name(), other.sandbox_ref());
+    Error::InvalidArgument(format!(
+        "the name {name:?} is taken by {other}: pick another name, or delete {other} first"
+    ))
+}
+
 /// Writes `data` to a uniquely named sibling temp file created `0600` (Unix),
 /// returning its path.
 fn write_private_tmp(path: &Path, data: &[u8]) -> Result<PathBuf> {
@@ -502,6 +510,27 @@ impl StateStore {
     pub fn save(&self, state: &SandboxState) -> Result<()> {
         let _lock = self.exclusive()?;
         self.write(state)
+    }
+
+    /// [`Self::save`], unless the file of that name records a sandbox
+    /// somewhere else ([`SandboxState::shares_place`]): names are one per
+    /// machine, and writing over it would lose the only record of a sandbox
+    /// that still exists.
+    pub(crate) fn save_in_place(&self, state: &SandboxState) -> Result<()> {
+        let _lock = self.exclusive()?;
+        if let Some(other) = self.load(state.name()).filter(|o| !o.shares_place(state)) {
+            return Err(name_taken(&other));
+        }
+        self.write(state)
+    }
+
+    /// Removes the record of the sandbox `r`; one of the same name that
+    /// records another sandbox stays.
+    pub(crate) fn delete_ref(&self, r: &crate::SandboxRef) -> Result<()> {
+        match self.load(r.name()) {
+            Some(s) if s.sandbox_ref() != *r => Ok(()),
+            _ => self.delete(r.name()),
+        }
     }
 
     /// [`Self::save`] with the lock held.

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import Network
@@ -256,6 +257,66 @@ struct VNCClientTests {
         let image = try await client.captureFramebuffer()
         #expect(image.width == 2 && image.height == 2)
         #expect(image.dataProvider?.data as Data? == pixels)
+        await client.disconnect()
+    }
+
+    @Test("Messages the server sends before the update are passed over")
+    func otherMessagesBeforeUpdate() async throws {
+        let pixels = Data(repeating: 5, count: 2 * 2 * 4)
+        let bell = Data([2])
+        let cutText = Data([3, 0, 0, 0]) + be32(5) + Data("hello".utf8)
+        let colourMap = Data([1, 0]) + be16(0) + be16(2) + Data(repeating: 0, count: 12)
+        let port = try fakeServer { fd in
+            serveHandshake(fd, width: 2, height: 2)
+            skip(fd, 20 + 10)
+            VsockForwarder.writeAll(
+                fd,
+                bell + cutText + colourMap + Data([0, 0]) + be16(1)
+                    + rectangle(2, 2, encoding: 0) + pixels)
+            holdOpen(fd)
+        }
+        let client = client(port)
+        try await client.connect()
+        try await client.handshake()
+        let image = try await client.captureFramebuffer()
+        #expect(image.dataProvider?.data as Data? == pixels)
+        await client.disconnect()
+    }
+
+    @Test("Clipboard text beyond the limit is refused")
+    func oversizedCutText() async throws {
+        let port = try fakeServer { fd in
+            serveHandshake(fd, width: 2, height: 2)
+            skip(fd, 20 + 10)
+            VsockForwarder.writeAll(fd, Data([3, 0, 0, 0]) + be32(.max))
+            holdOpen(fd)
+        }
+        let client = client(port)
+        try await client.connect()
+        try await client.handshake()
+        let message = await failure { _ = try await client.captureFramebuffer() }
+        #expect(message.contains("exceeds the limit"))
+    }
+
+    @Test("A captured screen has the colours the server sent")
+    func colours() async throws {
+        // Blue, green, red, unused: the pixel format of `serveHandshake`.
+        let red = Data([0, 0, 255, 0])
+        let client = client(
+            try updateServer(
+                width: 1, height: 1, rectangles: 1, rectangle(1, 1, encoding: 0) + red))
+        try await client.connect()
+        try await client.handshake()
+        let image = try await client.captureFramebuffer()
+
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let context = try #require(
+            CGContext(
+                data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        #expect(Array(pixel.prefix(3)) == [255, 0, 0])
         await client.disconnect()
     }
 

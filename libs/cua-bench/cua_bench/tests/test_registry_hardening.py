@@ -349,3 +349,53 @@ def test_failed_download_leaves_no_partial_copy(monkeypatch, tmp_path):
     with pytest.raises(RegistryError, match="network down"):
         registry.fetch_pinned(URL, COMMIT, ["t"], tmp_path / "repo")
     assert [p.name for p in tmp_path.iterdir()] == [".repo.lock"]
+
+
+def test_a_download_from_a_git_hook_leaves_the_users_repository_alone(
+    upstream, monkeypatch, tmp_path
+):
+    """Git sets GIT_DIR and others for its hooks; they name the user's repository."""
+    commit = upstream({"t/main.py": "x = 1"})
+    mine = tmp_path / "mine"
+    mine.mkdir()
+
+    def git(*args) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=mine, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def state() -> tuple:
+        return (
+            git("symbolic-ref", "HEAD"),
+            git("rev-parse", "HEAD"),
+            (mine / ".git" / "config").read_text(),
+            git("ls-files", "--stage", "-v"),
+            sorted(p.name for p in mine.iterdir()),
+        )
+
+    git("init", "-q")
+    (mine / "work.txt").write_text("mine")
+    git("add", "-A")
+    git("commit", "-qm", "mine")
+    before = state()
+
+    with monkeypatch.context() as hook:
+        hook.setenv("GIT_DIR", str(mine / ".git"))
+        hook.setenv("GIT_WORK_TREE", str(mine))
+        hook.setenv("GIT_INDEX_FILE", str(mine / ".git" / "index"))
+        hook.setenv("GIT_PREFIX", "")
+        try:
+            repo = registry.fetch_pinned(URL, commit, ["t"], tmp_path / "cache" / "repo")
+        except RegistryError as error:
+            repo = error
+
+    assert state() == before
+    assert isinstance(repo, Path), repo
+    assert (repo / "t" / "main.py").read_text() == "x = 1"
+
+
+def test_git_keeps_the_settings_that_ci_passes_in_the_environment(monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "cua.test")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "kept")
+    assert registry._git(["config", "--get", "cua.test"]) == "kept"

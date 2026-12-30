@@ -461,31 +461,52 @@ fn hide_names(s: &str, names: &[String]) -> String {
     out
 }
 
-/// `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` (any case, either
-/// slash, or doubled as JSON writes it) become `~`. A Windows name may hold
-/// spaces: it ends at the next slash when only the name can be before it.
+/// Where home folders are, and whether Windows names them (after a drive
+/// letter). A prefix that contains another comes before it.
+const HOME_PREFIXES: &[(&str, bool)] = &[
+    (":\\users\\", true),
+    (":\\\\users\\\\", true),
+    (":/users/", true),
+    ("/var/home/", false),
+    ("/users/", false),
+    ("/home/", false),
+];
+
+/// Where the drive letter before the `:` at `colon` starts. With forward
+/// slashes only a letter on its own is a drive: `file:/Users/x` has none.
+fn drive_start(s: &str, colon: usize) -> Option<usize> {
+    let before = s[..colon].strip_suffix(|c: char| c.is_ascii_alphabetic())?;
+    let alone = !before.ends_with(|c: char| c.is_alphanumeric());
+    (alone || !s[colon..].starts_with(":/")).then_some(before.len())
+}
+
+/// `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` (any case and drive,
+/// either slash, or doubled as JSON writes it) become `~`. A Windows name may
+/// hold spaces: it ends at the next slash when only the name can be before it.
 fn home_paths(s: &str) -> String {
     let mut out = s.to_string();
-    for prefix in [
-        "/Users/",
-        "/home/",
-        "C:\\Users\\",
-        "C:\\\\Users\\\\",
-        "C:/Users/",
-        "/var/home/",
-    ] {
+    for &(prefix, windows) in HOME_PREFIXES {
         let mut result = String::with_capacity(out.len());
         let lower = out.to_ascii_lowercase();
-        let p = prefix.to_ascii_lowercase();
         let mut i = 0;
-        while let Some(off) = lower[i..].find(&p) {
-            let at = i + off;
-            let name_start = at + p.len();
+        while let Some(off) = lower[i..].find(prefix) {
+            let found = i + off;
+            let name_start = found + prefix.len();
+            let at = if windows {
+                drive_start(&out, found).filter(|&at| at >= i)
+            } else {
+                Some(found)
+            };
+            let Some(at) = at else {
+                result.push_str(&out[i..name_start]);
+                i = name_start;
+                continue;
+            };
             let rest = &out[name_start..];
             let ends = ['/', '\\', '\'', '"', ')', ':', ',', '\n'];
             let name_len = rest
                 .find(ends)
-                .filter(|&e| prefix.starts_with("C:") && rest[e..].starts_with(['/', '\\']))
+                .filter(|&e| windows && rest[e..].starts_with(['/', '\\']))
                 .or_else(|| rest.find(|c| c == ' ' || ends.contains(&c)))
                 .unwrap_or(rest.len());
             let name_end = name_start + name_len;
@@ -931,10 +952,19 @@ fn is_private_host(h: &str) -> bool {
         return false;
     }
     let tld = labels[labels.len() - 1];
-    if !TLDS.contains(&tld) {
-        return false;
-    }
-    !PUBLIC_HOSTS
+    TLDS.contains(&tld) && !is_public_host(&h)
+}
+
+/// A host of a web address to hide: any name, whatever it ends in, that is
+/// not a public registry or service. Numeric addresses are not names.
+fn is_private_url_host(h: &str) -> bool {
+    let h = h.trim_end_matches('.').to_ascii_lowercase();
+    h.chars().any(char::is_alphabetic) && !is_public_host(&h)
+}
+
+/// Whether the lowercase `h` is one of [`PUBLIC_HOSTS`] or under one.
+fn is_public_host(h: &str) -> bool {
+    PUBLIC_HOSTS
         .iter()
         .any(|p| h == *p || h.ends_with(&format!(".{p}")))
 }
@@ -997,14 +1027,19 @@ fn redact_core(core: &str) -> String {
         Some((_, h)) => ("<redacted>@", h),
         None => ("", authority),
     };
+    let l = scheme.to_ascii_lowercase();
+    let web = ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|s| l.ends_with(s));
     let host = if is_public_ipv6(host) {
         "<ip>".to_string()
     } else {
         host.split(':')
-            .map(|part| {
+            .enumerate()
+            .map(|(i, part)| {
                 if is_public_ipv4(part) {
                     "<ip>"
-                } else if is_private_host(part) {
+                } else if is_private_host(part) || (web && i == 0 && is_private_url_host(part)) {
                     "<host>"
                 } else if looks_like_token(part) {
                     REDACTED
@@ -1134,6 +1169,47 @@ mod tests {
             redact("registry: Not authorized: ghcr.io/trycua/macos:26 from api.cua.ai"),
             "registry: Not authorized: ghcr.io/trycua/macos:26 from api.cua.ai"
         );
+    }
+
+    /// A Windows name may hold spaces, whichever way its slashes lean, and a
+    /// profile may be on any drive: no part of the name may stay.
+    #[test]
+    fn hides_windows_home_folders_with_either_slash_and_on_any_drive() {
+        for (raw, want) in [
+            ("open C:/Users/Maya Lee/x.log failed", "open ~/x.log failed"),
+            (
+                r"open D:\Users\Maya Lee\x.log failed",
+                r"open ~\x.log failed",
+            ),
+            ("open d:/users/Maya Lee/x.log failed", "open ~/x.log failed"),
+            (r"D:\\Users\\Maya Lee\\x.log", r"~\\x.log"),
+            ("/var/home/maya/.cua", "~/.cua"),
+            // Not a drive: the letter before the colon ends a word.
+            ("file:/Users/maya/x y/z", "file:~/x y/z"),
+            ("C:/Users/Shared/cua", "C:/Users/Shared/cua"),
+        ] {
+            assert_eq!(redact(raw), want, "{raw}");
+        }
+    }
+
+    /// In a web address the host is a hostname whatever it ends in.
+    #[test]
+    fn hides_every_private_host_of_a_web_address() {
+        for (raw, want) in [
+            (
+                "GET https://registry.physics.uni.edu/v2/ failed",
+                "GET https://<host>/v2/ failed",
+            ),
+            ("http://build-box:5000/v2/", "http://<host>:5000/v2/"),
+            ("WSS://box.acme.app:8443", "WSS://<host>:8443"),
+            ("https://ghcr.io/v2/", "https://ghcr.io/v2/"),
+            ("http://localhost:3211/x", "http://localhost:3211/x"),
+            ("http://192.168.64.45:3211/x", "http://192.168.64.45:3211/x"),
+            ("docker://ubuntu:24.04", "docker://ubuntu:24.04"),
+        ] {
+            assert_eq!(redact(raw), want, "{raw}");
+            assert_eq!(redact(want), want, "again: {want}");
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! them into the allow-list that means the same:
 //!
 //! - the **internet** default is the public IPv4 space minus the platform
-//!   and default denies ([`PLATFORM_DENIES`], [`DEFAULT_DENIES`]), as the
+//!   and default denies ([`METADATA_V4`], [`DEFAULT_DENIES`]), as the
 //!   smallest list of CIDRs that covers exactly that ([`internet_cidrs`]);
 //! - **none** allows nothing but the relay (the Space's own channel: the
 //!   guest dials out to it, so blocking it outright would leave a Space that
@@ -25,17 +25,9 @@
 
 use cua_sandbox_core::Error;
 use cua_vmm::egress::{EgressPolicy, Net, Rules};
+use cua_vmm::network::METADATA_V4;
 
 use crate::api::Result;
-
-/// Never reachable from a Space, whatever it asks: cloud metadata and
-/// credential endpoints.
-pub const PLATFORM_DENIES: &[&str] = &[
-    "169.254.169.254/32",
-    "169.254.170.2/32",
-    "168.63.129.16/32",
-    "100.100.100.200/32",
-];
 
 /// Not the public internet: blocked unless the Space lifts them.
 pub const DEFAULT_DENIES: &[&str] = &[
@@ -148,7 +140,7 @@ pub fn outbound(req: &NetworkRequest) -> Result<Outbound> {
     set = subtract(&set, &denies);
     let allows = v4_ranges(&listed(true), true)?;
     set = union(&set, &allows);
-    set = subtract(&set, &ranges(PLATFORM_DENIES));
+    set = subtract(&set, &ranges(&METADATA_V4));
     Ok(Outbound::Allowlist {
         cidrs: cidrs_of(&set),
         domains: vec![req.relay_host.clone()],
@@ -160,7 +152,7 @@ pub fn outbound(req: &NetworkRequest) -> Result<Outbound> {
 pub fn internet_cidrs() -> Vec<String> {
     let all = vec![(0u64, 1u64 << 32)];
     let mut denied = ranges(DEFAULT_DENIES);
-    denied.extend(ranges(PLATFORM_DENIES));
+    denied.extend(ranges(&METADATA_V4));
     cidrs_of(&subtract(&all, &normalize(denied)))
 }
 
@@ -293,7 +285,7 @@ mod tests {
     fn the_internet_list_covers_every_public_address_and_no_denied_one() {
         let cidrs = internet_cidrs();
         let mut denied = ranges(DEFAULT_DENIES);
-        denied.extend(ranges(PLATFORM_DENIES));
+        denied.extend(ranges(&METADATA_V4));
         let denied = normalize(denied);
         let denied_total: u64 = denied.iter().map(|(s, e)| e - s).sum();
         // Exact: the list is the whole space minus the denies, no more, no less.
@@ -310,6 +302,7 @@ mod tests {
             "127.0.0.1",
             "169.254.169.254",
             "169.254.170.2",
+            "169.254.170.23",
             "168.63.129.16",
             "100.100.100.200",
             // The shared-address block (tailnets, carrier NAT) is blocked whole.
@@ -431,6 +424,8 @@ mod tests {
         assert!(covered(&c, "169.254.1.1".parse().unwrap()));
         assert!(!covered(&c, "169.254.169.254".parse().unwrap()));
         assert!(!covered(&c, "169.254.170.2".parse().unwrap()));
+        assert!(!covered(&c, "169.254.170.23".parse().unwrap()));
+        assert!(covered(&c, "169.254.170.22".parse().unwrap()));
     }
 
     #[test]

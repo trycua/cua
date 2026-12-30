@@ -567,6 +567,11 @@ pub mod opus {
             self.format
         }
         fn decode(&mut self, packet: &[u8]) -> Result<Vec<i16>> {
+            // libopus takes an empty packet for a lost one, and would make up
+            // the longest frame there is.
+            if packet.is_empty() {
+                return Err(CodecError::InvalidArgument("empty Opus packet".into()));
+            }
             self.run(Some(packet), 0, false)
         }
         fn decode_fec(&mut self, next_packet: &[u8], frame_samples: usize) -> Result<Vec<i16>> {

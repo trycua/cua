@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 
 import pytest
 
@@ -67,3 +68,17 @@ def test_listing_and_lookup_use_refs(tmp_path):
             await sbx.get("moon:x")
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("name", ["Sandbox", "Image", "Shell"])
+def test_a_broken_cua_sandbox_is_reported_not_hidden(monkeypatch, tmp_path, name):
+    """An installed cua-sandbox that fails to import is not "not installed"."""
+    package = tmp_path / "cua_sandbox"
+    package.mkdir()
+    (package / "__init__.py").write_text("import a_dependency_that_is_missing\n")
+    for module in [m for m in sys.modules if m.split(".")[0] == "cua_sandbox"]:
+        monkeypatch.delitem(sys.modules, module)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with pytest.raises(ModuleNotFoundError) as error:
+        getattr(cua, name)
+    assert error.value.name == "a_dependency_that_is_missing"

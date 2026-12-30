@@ -140,6 +140,28 @@ nonempty `capture_filter` in the desktop arguments. For a session or window
 capture, use the existing invoke functions with the corresponding tool name
 and the same JSON arguments. See [the public header](include/cua_driver_abi.h).
 
+## Default and preferred apps
+
+Call `driver.default_apps().await?` or `session.default_apps().await?` when
+choosing an app. The returned `DefaultApps` has optional `browser`, `mail`,
+`editor`, `pdf`, `terminal`, `music`, `chat`, and `notes` fields. Each
+`PreferredApp` gives the display name, native identifier and source. Python
+exposes `await driver.default_apps()` and TypeScript exposes
+`await driver.defaultApps()`.
+
+The driver checks native URL and file handlers first (`os_default`). For
+categories without a permitted handler, it prefers a running third-party app
+(`running`), then an installed one (`installed`). A stock app is the fallback.
+The driver uses LaunchServices on macOS, XDG MIME associations on Linux and
+Windows shell associations on Windows. It caches native candidates for two
+seconds and applies the current host and session exclusions on each read.
+A missing category means there is no verified, permitted choice.
+
+`cua-driver list_apps` and the MCP `list_apps` tool include `default_apps`
+alongside the inventory. Pass `{"defaults_only":true}` to skip that inventory.
+The compact `apps` tool includes just the preferred names when the session has
+`list_apps` access. Reading `active_context` does no app discovery.
+
 ## Permission Policies
 
 Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce restrictions on all

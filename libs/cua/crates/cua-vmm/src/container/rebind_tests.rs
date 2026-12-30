@@ -131,7 +131,17 @@ impl Engine {
                 self.volumes.remove(*v);
                 (204, String::new())
             }
-            ("GET", "containers", ["json"]) => ok(json!([])),
+            // The forks of a checkpoint; no list is asked for in full here.
+            ("GET", "containers", ["json"]) => {
+                let forks = self.boxes.iter().filter(|b| {
+                    b.body["Labels"]["cua.vmm.source"]
+                        .as_str()
+                        .is_some_and(|s| query.contains(&format!("cua.vmm.source%3D{s}%22")))
+                });
+                ok(forks
+                    .map(|b| json!({"Id": b.id, "Names": [format!("/{}", b.name)]}))
+                    .collect())
+            }
             ("POST", "containers", ["create"]) => self.create(&q("name"), sent),
             (_, "containers", [wanted, verb @ ..]) => {
                 if *wanted == snapshot::HELPER_NAME {
@@ -496,7 +506,7 @@ async fn a_port_taken_while_stopped_moves_without_losing_files() {
     assert_eq!(new.files, old.files);
     assert_eq!(new.volumes, old.volumes);
     // It is this home's sandbox, with rules of its own.
-    let kept = egress::kept("rb-moves").unwrap();
+    let kept = egress::kept("rb-moves").unwrap().unwrap();
     assert_eq!(kept.mac, Some(mac(&new)));
     assert_eq!(kept.table, Some(table(&new)));
     assert_ne!(mac(&new), mac(&old));
@@ -536,14 +546,14 @@ async fn a_failed_replacement_leaves_the_stopped_container_as_it_was() {
         let l = lab();
         let name = format!("rb-fails-{n}");
         let old = l.stopped(&name).await;
-        let kept = egress::kept(&name).unwrap();
+        let kept = egress::kept(&name).unwrap().unwrap();
         l.fail("start", 0, TAKEN);
         l.fail(verb, after, "no space left on device");
         let what = format!("{verb} {after}");
         let e = l.rt.start(&again(&name)).await.unwrap_err();
         assert!(e.to_string().contains("no space left"), "{what}: {e}");
         l.assert_untouched(&old, &what);
-        assert_eq!(egress::kept(&name), Some(kept), "{what}");
+        assert_eq!(egress::kept(&name).unwrap(), Some(kept), "{what}");
         // And it starts once the engine is well again.
         l.rt.start(&again(&name)).await.unwrap();
         l.assert_untouched(&old, &what);
@@ -566,7 +576,7 @@ async fn ports_that_stay_taken_leave_the_stopped_container_as_it_was() {
 async fn a_container_started_meanwhile_is_not_replaced() {
     let l = lab();
     let old = l.stopped("rb-races").await;
-    let kept = egress::kept("rb-races").unwrap();
+    let kept = egress::kept("rb-races").unwrap().unwrap();
     assert_eq!(
         (kept.mac.clone(), kept.table.clone()),
         (Some(mac(&old)), Some(table(&old)))
@@ -584,7 +594,7 @@ async fn a_container_started_meanwhile_is_not_replaced() {
     assert!(e.contains("left as it is"), "{e}");
     l.assert_untouched(&old, "races");
     // It runs, so its rules were never gone, not even for a moment.
-    assert_eq!(egress::kept("rb-races"), Some(kept));
+    assert_eq!(egress::kept("rb-races").unwrap(), Some(kept));
     let e = l.engine.lock().unwrap();
     assert_eq!(e.named("rb-races").state, "running");
     let host = e.host[before..].join("\n");
@@ -606,7 +616,7 @@ async fn the_old_rules_go_after_the_old_container() {
     l.rt.start(&again("rb-swaps").port(9090)).await.unwrap();
     let new = l.engine.lock().unwrap().named("rb-swaps");
     assert_ne!(new.id, old.id);
-    let kept = egress::kept("rb-swaps").unwrap();
+    let kept = egress::kept("rb-swaps").unwrap().unwrap();
     assert_eq!(kept.mac, Some(mac(&new)));
     assert_eq!(kept.table, Some(table(&new)));
     assert_eq!(l.tables(), BTreeSet::from([table(&new)]));
@@ -624,7 +634,7 @@ async fn a_policy_set_during_a_replacement_is_kept_and_applied() {
         deny: vec!["192.0.2.0/24".into()],
         ..Default::default()
     };
-    let was = egress::kept("rb-policy").unwrap();
+    let was = egress::kept("rb-policy").unwrap().unwrap();
     let set = egress::Kept {
         policy: policy.clone(),
         network: Some(crate::network::NetworkSettings::with_lists(
@@ -636,7 +646,7 @@ async fn a_policy_set_during_a_replacement_is_kept_and_applied() {
     l.engine.lock().unwrap().policy_set = Some(("rb-policy".into(), set.clone()));
     l.rt.start(&again("rb-policy").port(9090)).await.unwrap();
     let new = l.engine.lock().unwrap().named("rb-policy");
-    let now = egress::kept("rb-policy").unwrap();
+    let now = egress::kept("rb-policy").unwrap().unwrap();
     assert_eq!((&now.policy, &now.network), (&set.policy, &set.network));
     assert_eq!(now.mac, Some(mac(&new)));
     assert_eq!(now.table, Some(table(&new)));
@@ -695,7 +705,7 @@ async fn containers_that_had_one_name_have_rules_of_their_own() {
         (e.named("eg-claimed"), e.named(member))
     };
     assert_ne!(mac(&claimed), mac(&second));
-    let record = |n: &str| egress::kept(n).unwrap();
+    let record = |n: &str| egress::kept(n).unwrap().unwrap();
     assert_eq!(record("eg-claimed").table, Some(table(&claimed)));
     assert_eq!(record(member).table, Some(table(&second)));
 
@@ -707,8 +717,8 @@ async fn containers_that_had_one_name_have_rules_of_their_own() {
     let removed = |t: &str| host.contains(&format!("delete table inet {t}"));
     assert!(removed(&table(&claimed)), "{host}");
     assert!(!host.contains(&table(&second)), "{host}");
-    assert_eq!(egress::kept(member), Some(kept));
-    assert_eq!(egress::kept("eg-claimed"), None);
+    assert_eq!(egress::kept(member).unwrap(), Some(kept));
+    assert_eq!(egress::kept("eg-claimed").unwrap(), None);
 }
 
 #[tokio::test]
@@ -734,7 +744,7 @@ async fn a_delete_spares_the_rules_of_the_next_container_of_its_name() {
     let host = l.engine.lock().unwrap().host.join("\n");
     assert!(host.contains(&table(&old)), "{host}");
     assert!(!host.contains("cua_egress_next"), "{host}");
-    assert_eq!(egress::kept("eg-reused"), Some(next));
+    assert_eq!(egress::kept("eg-reused").unwrap(), Some(next));
     egress::forget("eg-reused");
 }
 
@@ -754,7 +764,7 @@ async fn a_fork_that_loses_its_name_leaves_the_winners_record() {
         .push(("create", 0, 409, "name in use"));
     let r = l.rt.fork("eg-source", "eg-fork").await;
     assert!(matches!(r, Err(VmmError::AlreadyExists(_))), "{r:?}");
-    assert_eq!(egress::kept("eg-fork"), Some(winner));
+    assert_eq!(egress::kept("eg-fork").unwrap(), Some(winner));
     egress::forget("eg-fork");
 }
 
@@ -863,7 +873,7 @@ async fn a_golden_container_runs_under_the_spaces_network_rules() {
     let rules = format!("table inet {}", table(&made));
     let removed = format!("delete {rules}");
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !l.tables().is_empty() || egress::kept(name).is_some() {
+        while !l.tables().is_empty() || egress::kept(name).unwrap().is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -909,4 +919,129 @@ fn a_golden_checkpoint_is_keyed_by_the_network_rules() {
     assert_ne!(key(&open, None), key(&deny, None));
     assert_ne!(key(&open, None), key(&open, Some(none.clone())));
     assert_eq!(key(&open, Some(none)), key(&open, Some(widened)));
+}
+
+/// Where the egress record of sandbox `name` is.
+fn record_file(name: &str) -> std::path::PathBuf {
+    crate::host::cua_home()
+        .join("docker/egress")
+        .join(format!("{name}.json"))
+}
+
+/// Cuts the egress record of `name` off, as a power loss may. Returns what is
+/// left of it.
+fn cut_record(name: &str) -> Vec<u8> {
+    let whole = std::fs::read(record_file(name)).unwrap();
+    let cut = whole[..whole.len() / 2].to_vec();
+    std::fs::write(record_file(name), &cut).unwrap();
+    cut
+}
+
+#[tokio::test]
+async fn a_damaged_network_record_never_opens_the_network() {
+    let l = lab();
+    let name = "eg-damaged";
+    l.stopped(name).await;
+    let none = crate::network::NetworkSettings::none();
+    l.rt.set_network(name, &none).await.unwrap();
+    let cut = cut_record(name);
+    let runs = l.engine.lock().unwrap().named(name).runs;
+    for what in ["cut off", "empty"] {
+        if what == "empty" {
+            std::fs::write(record_file(name), b"").unwrap();
+        }
+        let left = std::fs::read(record_file(name)).unwrap();
+        let e = l.rt.start(&again(name)).await.expect_err(what).to_string();
+        assert!(e.contains("eg-damaged.json"), "{what}: {e}");
+        l.rt.resume(name).await.expect_err(what);
+        let policy = EgressPolicy::default();
+        l.rt.set_egress(name, &policy).await.expect_err(what);
+        assert_eq!(l.engine.lock().unwrap().named(name).runs, runs, "{what}");
+        assert_eq!(std::fs::read(record_file(name)).unwrap(), left, "{what}");
+    }
+    // Neither do its copies.
+    std::fs::write(record_file(name), &cut).unwrap();
+    l.rt.fork(name, "eg-damaged-fork").await.unwrap_err();
+    l.rt.checkpoint(name, "eg-damaged-ck").await.unwrap_err();
+    assert_eq!(l.engine.lock().unwrap().boxes.len(), 1);
+    // Given its settings again, it starts with them.
+    l.rt.set_network(name, &none).await.unwrap();
+    l.rt.start(&again(name)).await.unwrap();
+    let kept: Value = serde_json::from_slice(&std::fs::read(record_file(name)).unwrap()).unwrap();
+    assert_eq!(kept["network"], serde_json::to_value(&none).unwrap());
+}
+
+#[tokio::test]
+async fn a_checkpoint_whose_network_record_is_damaged_is_not_forked() {
+    let l = lab();
+    l.stopped("eg-ck-box").await;
+    l.rt.checkpoint("eg-ck-box", "eg-ck").await.unwrap();
+    std::fs::write(record_file("checkpoints/eg-ck"), b"{").unwrap();
+    l.rt.fork("eg-ck", "eg-ck-fork").await.unwrap_err();
+    assert_eq!(l.engine.lock().unwrap().boxes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_member_with_a_damaged_network_record_is_not_claimed() {
+    let l = lab();
+    let member = "cua-pool-damaged";
+    let pooled = spec(member).label(LABEL_POOL, "true");
+    l.rt.start(&pooled).await.unwrap();
+    cut_record(member);
+    let who = ClaimIdentity::default();
+    l.rt.claim(member, "eg-not-claimed", &who)
+        .await
+        .unwrap_err();
+    assert!(l.engine.lock().unwrap().at("eg-not-claimed").is_none());
+    assert!(l.engine.lock().unwrap().at(member).is_some());
+}
+
+#[tokio::test]
+async fn a_damaged_network_record_goes_with_its_container() {
+    let l = lab();
+    l.stopped("eg-damaged-gone").await;
+    cut_record("eg-damaged-gone");
+    l.rt.delete("eg-damaged-gone").await.unwrap();
+    assert!(!record_file("eg-damaged-gone").exists());
+    assert!(l.engine.lock().unwrap().boxes.is_empty());
+    assert_eq!(l.tables(), BTreeSet::new());
+}
+
+#[tokio::test]
+async fn a_memory_checkpoint_outlives_its_forks_that_have_not_started() {
+    let l = lab();
+    *l.rt.oci_runtime.lock().await = Some("runsc".into());
+    let gvisor = snapshot::Support {
+        memory: Ok(()),
+        store: "/var/lib/cua/ckpt".into(),
+        runsc: "runsc".into(),
+    };
+    l.rt.snap.set(gvisor).unwrap();
+    let dir = "/var/lib/cua/ckpt/pf-ck";
+    let rec: snapshot::SnapRecord = serde_json::from_value(json!({
+        "name": "pf-ck", "dir": dir, "engine": l.rt.endpoint.uri,
+        "image_id": "sha256:image", "env": [], "cpus": 1, "memory_mb": 512, "created": 0,
+    }))
+    .unwrap();
+    snapshot::write_record("checkpoints", &rec).unwrap();
+    l.rt.fork("pf-ck", "pf-fork").await.unwrap();
+    let removed = || {
+        let e = l.engine.lock().unwrap();
+        e.host
+            .iter()
+            .any(|c| c.contains("cua rm") && c.contains(dir))
+    };
+    let e = l.rt.delete_checkpoint("pf-ck").await.unwrap_err();
+    assert!(e.to_string().contains("pf-fork"), "{e}");
+    assert!(!removed());
+    assert!(snapshot::read_record("checkpoints", "pf-ck").is_some());
+    // Started, it has its own memory and files: the checkpoint may go.
+    {
+        let mut e = l.engine.lock().unwrap();
+        let at = e.at("pf-fork").unwrap();
+        e.boxes[at].runs = 1;
+    }
+    l.rt.delete_checkpoint("pf-ck").await.unwrap();
+    assert!(removed());
+    assert!(snapshot::read_record("checkpoints", "pf-ck").is_none());
 }

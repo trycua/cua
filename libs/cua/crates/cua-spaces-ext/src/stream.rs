@@ -29,15 +29,23 @@ use cua_spaces::stream::{
 };
 use cua_spaces::{Error, Result};
 use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, protocol::WebSocketConfig};
 
 /// How long a QUIC attach may take, through the server's first message,
 /// before the session attaches by its WebSocket instead.
 pub const QUIC_ATTACH: Duration = Duration::from_secs(3);
 
+/// How long the media WebSocket may take to connect and answer its upgrade.
+const WS_ATTACH: Duration = Duration::from_secs(30);
+
 /// Media held while the session opens: QUIC datagrams can overtake the
 /// greeting on the reliable stream.
 const MAX_EARLY_MEDIA: usize = 256;
+
+/// The largest media packet: payload, header and their two lengths. It is
+/// also the most bytes of [`MAX_EARLY_MEDIA`].
+const MAX_PACKET_BYTES: usize =
+    cua_media_transport::MAX_PAYLOAD_BYTES + cua_media_transport::MAX_HEADER_BYTES + 8;
 
 /// The Cua Spaces streaming client ([`StreamClient`]).
 #[derive(Debug, Default, Clone, Copy)]
@@ -231,8 +239,15 @@ async fn attach_ws(ticket: &StreamTicket, headers: &[(String, String)]) -> Resul
         }
     }
     cua_spacesd_client::transport::ensure_crypto_provider();
-    let (ws, _) = tokio_tungstenite::connect_async(request)
+    // A packet is one frame, and the default frame limit (16 MiB) is less
+    // than one uncompressed picture of a large display.
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_PACKET_BYTES))
+        .max_frame_size(Some(MAX_PACKET_BYTES));
+    let connect = tokio_tungstenite::connect_async_with_config(request, Some(config), false);
+    let (ws, _) = tokio::time::timeout(WS_ATTACH, connect)
         .await
+        .map_err(|_| Error::Timeout("media socket: no answer from the Space".into()))?
         .map_err(|e| match e {
             tungstenite::Error::Http(r) => {
                 Error::Stream(format!("media socket refused: HTTP {}", r.status()))
@@ -328,6 +343,7 @@ impl MediaStream {
             tokio::spawn(async move {
                 let mut client = MediaClient::new(1);
                 let mut early: VecDeque<Incoming> = VecDeque::new();
+                let mut early_bytes = 0;
                 let mut early_overflowed = false;
                 let mut replay: VecDeque<Incoming> = VecDeque::new();
                 let mut close = (1006u16, "socket ended".to_string());
@@ -379,7 +395,14 @@ impl MediaStream {
                                     MediaPhase::Attaching | MediaPhase::Greeted
                                 ) =>
                             {
-                                if early.len() < MAX_EARLY_MEDIA {
+                                let bytes = match &held {
+                                    Incoming::Binary(packet) => packet.len(),
+                                    _ => 0,
+                                };
+                                if early.len() < MAX_EARLY_MEDIA
+                                    && early_bytes + bytes <= MAX_PACKET_BYTES
+                                {
+                                    early_bytes += bytes;
                                     early.push_back(held);
                                 } else {
                                     early_overflowed = true;
@@ -485,6 +508,7 @@ impl MediaStream {
                     }
                     if !early.is_empty() && client.phase() == MediaPhase::Open {
                         replay.append(&mut early);
+                        early_bytes = 0;
                         // Media dropped past the cap: resync on a keyframe.
                         if std::mem::take(&mut early_overflowed) {
                             replay.push_back(Incoming::Loss);
@@ -846,5 +870,96 @@ mod tests {
         let (mut stream, frame) = first_frame(&ticket(serve_ws().await, Some(quic))).await;
         assert!(frame.keyframe);
         stream.close(Duration::from_secs(1)).await;
+    }
+
+    /// A `/media` WebSocket that sends `messages`, then waits for the client.
+    async fn serve_ws_messages(messages: Vec<tungstenite::Message>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for message in messages {
+                if ws.send(message).await.is_err() {
+                    return;
+                }
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        format!("ws://{address}/media?ticket={TICKET}")
+    }
+
+    /// A keyframe of `width_px` x `height_px` uncompressed pixels.
+    fn picture(sequence: u64, width_px: u32, height_px: u32) -> tungstenite::Message {
+        let pixels = vec![7u8; width_px as usize * height_px as usize * 4];
+        cua_media_transport::encode_packet(
+            &WireHeader::Video(VideoFrameDescriptor {
+                session_id: WindowSessionId("media-1".into()),
+                sequence: FrameSequence(sequence),
+                geometry_epoch: GeometryEpoch(1),
+                codec_epoch: CodecEpoch(1),
+                width_px,
+                height_px,
+                capture_timestamp_us: 1,
+                encode_duration_us: None,
+                codec: VideoCodec::Bgra,
+                keyframe: true,
+            }),
+            &pixels,
+        )
+        .unwrap()
+        .into()
+    }
+
+    #[tokio::test]
+    async fn an_uncompressed_picture_of_a_large_display_arrives_over_the_websocket() {
+        let mut messages: Vec<tungstenite::Message> =
+            greeting().into_iter().map(|t| t.into()).collect();
+        // 20 MB: over the 16 MiB a WebSocket frame may have by default.
+        messages.push(picture(1, 2560, 2000));
+        let (mut stream, frame) =
+            first_frame(&ticket(serve_ws_messages(messages).await, None)).await;
+        assert_eq!(frame.data.len(), 2560 * 2000 * 4);
+        assert!(stream.is_open());
+        stream.close(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn media_before_the_greeting_is_held_up_to_a_size() {
+        // Three pictures of 32 MB each before the session opens: two fit.
+        let mut messages: Vec<tungstenite::Message> =
+            (1..=3).map(|n| picture(n, 4000, 2000)).collect();
+        messages.extend(greeting().into_iter().map(tungstenite::Message::from));
+        messages.push(keyframe(4).into());
+        let (sender, mut frames) = tokio::sync::mpsc::unbounded_channel();
+        let ticket = ticket(serve_ws_messages(messages).await, None);
+        let mut stream = MediaStream::connect(&ticket, &[], Arc::new(Frames(sender)), None)
+            .await
+            .unwrap();
+        let mut seen = vec![];
+        while seen.last() != Some(&4) {
+            let frame = tokio::time::timeout(Duration::from_secs(10), frames.recv())
+                .await
+                .expect("a frame within 10 s")
+                .expect("the session stays open");
+            seen.push(frame.sequence);
+        }
+        assert_eq!(seen, [1, 2, 4]);
+        stream.close(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_websocket_that_never_answers_fails_the_attach() {
+        // Takes the connection and never answers the upgrade.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ticket = ticket(format!("ws://{}/media", silent.local_addr().unwrap()), None);
+        let (sender, _frames) = tokio::sync::mpsc::unbounded_channel();
+        let attached = tokio::time::timeout(
+            Duration::from_secs(600),
+            MediaStream::connect(&ticket, &[], Arc::new(Frames(sender)), None),
+        )
+        .await
+        .expect("the attach ends on its own");
+        assert!(matches!(attached.err(), Some(Error::Timeout(_))));
     }
 }

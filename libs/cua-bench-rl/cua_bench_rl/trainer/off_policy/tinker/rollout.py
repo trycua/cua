@@ -90,8 +90,6 @@ def _run_single_rollout(
         model,
         "--max-steps",
         str(max_steps),
-        "--with",
-        "libs/python/agent/agent",
     ]
 
     print(f"[rollout] Launching: {' '.join(cmd)}")

@@ -109,7 +109,7 @@ export function glow(traj: Trajectory, t: number, pos: [number, number]): Glow |
 /** Comet trail at `t`, tail first, following the arrow's body. */
 export function trail(traj: Trajectory, t: number): TrailSeg[] {
   const spec = traj.trail;
-  const steps = Math.max(spec.steps, 1);
+  const steps = Math.max(Math.round(spec.steps), 1);
   const pts: [number, number][] = [];
   for (let i = 0; i <= steps; i++) {
     const s = traj.sampleAt(t - spec.secs + spec.secs * (i / steps));

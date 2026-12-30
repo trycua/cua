@@ -83,8 +83,8 @@ export const useProviderSheetOpen = () => useConnectState((s) => s.sheet !== nul
 export const useImporting = () => useConnectState((s) => s.importing);
 
 /** What a Connect that opened the import sheet is waiting for: it settles once the sheet is done with. */
-let pendingImport: ((outcome: "connected" | "sheet") => void) | null = null;
-const settleImport = (outcome: "connected" | "sheet") => {
+let pendingImport: ((outcome: ConnectOutcome) => void) | null = null;
+const settleImport = (outcome: ConnectOutcome) => {
   const done = pendingImport;
   pendingImport = null;
   done?.(outcome);
@@ -312,6 +312,7 @@ export function useConnectors(): Connectors {
       if (result && plan?.tools && !result.tools_ok) {
         set({ importing: null });
         fail(id, result.tools_line ?? "Couldn't add Cua to it.");
+        settleImport("failed");
         return false;
       }
       if (!result?.sign_in?.imported) {

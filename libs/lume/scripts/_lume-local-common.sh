@@ -50,6 +50,11 @@ lume_local_canon() {
   printf '%s\n' "${resolved:-/}"
 }
 
+# Print $1 as XML text: a path may contain `&` or `<`.
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
 # lume_local_no_edge_space LABEL VALUE: refuse a value that starts or ends with
 # whitespace. The Swift runtime uses LUME_HOME exactly as given, but a path such
 # as "$HOME/.lume " is one typo away from the released Lume's home and no one

@@ -2,6 +2,8 @@
 scoring must produce the expected accuracy/ECE/validity."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from cua_bench_s1.eval.adapter import OracleAdapter, RandomAdapter, option_key
@@ -152,3 +154,21 @@ def test_a_model_under_test_never_sees_the_gold(modality):
     assert seen[0].goal == task.goal
     assert results[0].correct
     assert task.expected == {"el_0": "click"}
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"options": []}, "no options"),
+        ({"expected": {}}, "no expected answer"),
+        ({"expected": {"el_0": "fill"}}, "is none of its options"),
+    ],
+)
+@pytest.mark.parametrize("usable", [True, False])
+def test_a_malformed_task_is_an_error_whatever_the_adapter_says(change, message, usable):
+    """It is a fault of the dataset: no score of a model may come from it. A
+    task without options counted as solved."""
+    task = replace(_make_task("t1", "click"), **change)
+    probs = {option_key(o.element_id, o.action): 1 / len(task.options) for o in task.options}
+    with pytest.raises((KeyError, ValueError), match=message):
+        score_task(task, probs if usable else {"other": 1.0})

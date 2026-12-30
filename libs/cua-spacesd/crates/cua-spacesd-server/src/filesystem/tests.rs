@@ -355,40 +355,46 @@ async fn directories_and_watches_leave_the_worker_free() {
     fs.stat(request).await.unwrap();
 }
 
-/// Arming a watch walks the tree; other requests go on meanwhile.
+/// Arming a watch walks the tree, which can take long; other requests go on
+/// meanwhile, on the only worker there is.
 #[tokio::test]
-async fn arming_a_watch_on_a_large_tree_holds_up_nobody() {
+async fn arming_a_watch_holds_up_nobody() {
     let dir = tempfile::tempdir().unwrap();
-    for d in 0..100 {
-        let sub = dir.path().join(d.to_string());
-        std::fs::create_dir(&sub).unwrap();
-        for f in 0..200 {
-            std::fs::write(sub.join(f.to_string()), b"").unwrap();
-        }
-    }
+    let path = dir.path().display().to_string();
     let fs = service(ServerConfig {
         force_poll_watcher: true,
         ..Default::default()
     });
-    let others = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let ran = others.clone();
-    let other = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-    tokio::task::yield_now().await;
-    let before = others.load(std::sync::atomic::Ordering::SeqCst);
-    let started = Instant::now();
+    let limit = Duration::from_secs(30);
+
+    let other = offworker::testing::runs_while_arming(dir.path());
     fs.create_watcher(Request::new(CreateWatcherRequest {
-        path: dir.path().display().to_string(),
+        path: path.clone(),
         recursive: true,
         ..Default::default()
     }))
     .await
     .unwrap();
-    let ran = others.load(std::sync::atomic::Ordering::SeqCst) - before;
-    other.abort();
-    assert!(ran >= 5, "{ran} turns in {:?}", started.elapsed());
+    tokio::time::timeout(limit, other).await.unwrap().unwrap();
+
+    let other = offworker::testing::runs_while_arming(dir.path());
+    let watched = fs.watch_dir(Request::new(WatchDirRequest {
+        path,
+        recursive: true,
+        ..Default::default()
+    }));
+    watched.await.unwrap();
+    tokio::time::timeout(limit, other).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_file_with_the_longest_name_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("n".repeat(255));
+    let target = write::WriteTarget::new(dest.clone(), WriteMode::Overwrite, 0, false);
+    let mut writer = write::AtomicWriter::create(target).await.unwrap();
+    writer.write(b"content").await.unwrap();
+    writer.finish(0, "").await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"content");
+    assert_eq!(parts(dir.path()), 0);
 }

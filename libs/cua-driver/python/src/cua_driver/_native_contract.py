@@ -2776,6 +2776,199 @@ class _UniffiFfiConverterTypeCursorPointOutput(_UniffiConverterRustBuffer):
         _UniffiFfiConverterFloat64.write(value.x, buf)
         _UniffiFfiConverterFloat64.write(value.y, buf)
 
+
+
+
+
+
+class PreferredAppSource(enum.Enum):
+
+    OS_DEFAULT = 0
+
+    RUNNING = 1
+
+    INSTALLED = 2
+
+
+
+class _UniffiFfiConverterTypePreferredAppSource(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        variant = buf.read_i32()
+        if variant == 1:
+            return PreferredAppSource.OS_DEFAULT
+        if variant == 2:
+            return PreferredAppSource.RUNNING
+        if variant == 3:
+            return PreferredAppSource.INSTALLED
+        raise InternalError("Raw enum value doesn't match any cases")
+
+    @staticmethod
+    def check_lower(value):
+        if value == PreferredAppSource.OS_DEFAULT:
+            return
+        if value == PreferredAppSource.RUNNING:
+            return
+        if value == PreferredAppSource.INSTALLED:
+            return
+        raise ValueError(value)
+
+    @staticmethod
+    def write(value, buf):
+        if value == PreferredAppSource.OS_DEFAULT:
+            buf.write_i32(1)
+        if value == PreferredAppSource.RUNNING:
+            buf.write_i32(2)
+        if value == PreferredAppSource.INSTALLED:
+            buf.write_i32(3)
+
+
+
+@dataclass
+class PreferredApp:
+    """
+    An application identity, without command lines, file paths or window titles.
+"""
+    def __init__(self, *, name:str, identifier:str, source:PreferredAppSource):
+        self.name = name
+        self.identifier = identifier
+        self.source = source
+
+
+
+
+    def __str__(self):
+        return "PreferredApp(name={}, identifier={}, source={})".format(self.name, self.identifier, self.source)
+    def __eq__(self, other):
+        if self.name != other.name:
+            return False
+        if self.identifier != other.identifier:
+            return False
+        if self.source != other.source:
+            return False
+        return True
+
+class _UniffiFfiConverterTypePreferredApp(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return PreferredApp(
+            name=_UniffiFfiConverterString.read(buf),
+            identifier=_UniffiFfiConverterString.read(buf),
+            source=_UniffiFfiConverterTypePreferredAppSource.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterString.check_lower(value.name)
+        _UniffiFfiConverterString.check_lower(value.identifier)
+        _UniffiFfiConverterTypePreferredAppSource.check_lower(value.source)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterString.write(value.name, buf)
+        _UniffiFfiConverterString.write(value.identifier, buf)
+        _UniffiFfiConverterTypePreferredAppSource.write(value.source, buf)
+
+class _UniffiFfiConverterOptionalTypePreferredApp(_UniffiConverterRustBuffer):
+    @classmethod
+    def check_lower(cls, value):
+        if value is not None:
+            _UniffiFfiConverterTypePreferredApp.check_lower(value)
+
+    @classmethod
+    def write(cls, value, buf):
+        if value is None:
+            buf.write_u8(0)
+            return
+
+        buf.write_u8(1)
+        _UniffiFfiConverterTypePreferredApp.write(value, buf)
+
+    @classmethod
+    def read(cls, buf):
+        flag = buf.read_u8()
+        if flag == 0:
+            return None
+        elif flag == 1:
+            return _UniffiFfiConverterTypePreferredApp.read(buf)
+        else:
+            raise InternalError("Unexpected flag byte for optional type")
+
+@dataclass
+class DefaultApps:
+    """
+    Each category is omitted when no permitted candidate is known.
+"""
+    def __init__(self, *, browser:typing.Optional[PreferredApp], mail:typing.Optional[PreferredApp], editor:typing.Optional[PreferredApp], pdf:typing.Optional[PreferredApp], terminal:typing.Optional[PreferredApp], music:typing.Optional[PreferredApp], chat:typing.Optional[PreferredApp], notes:typing.Optional[PreferredApp]):
+        self.browser = browser
+        self.mail = mail
+        self.editor = editor
+        self.pdf = pdf
+        self.terminal = terminal
+        self.music = music
+        self.chat = chat
+        self.notes = notes
+
+
+
+
+    def __str__(self):
+        return "DefaultApps(browser={}, mail={}, editor={}, pdf={}, terminal={}, music={}, chat={}, notes={})".format(self.browser, self.mail, self.editor, self.pdf, self.terminal, self.music, self.chat, self.notes)
+    def __eq__(self, other):
+        if self.browser != other.browser:
+            return False
+        if self.mail != other.mail:
+            return False
+        if self.editor != other.editor:
+            return False
+        if self.pdf != other.pdf:
+            return False
+        if self.terminal != other.terminal:
+            return False
+        if self.music != other.music:
+            return False
+        if self.chat != other.chat:
+            return False
+        if self.notes != other.notes:
+            return False
+        return True
+
+class _UniffiFfiConverterTypeDefaultApps(_UniffiConverterRustBuffer):
+    @staticmethod
+    def read(buf):
+        return DefaultApps(
+            browser=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            mail=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            editor=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            pdf=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            terminal=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            music=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            chat=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+            notes=_UniffiFfiConverterOptionalTypePreferredApp.read(buf),
+        )
+
+    @staticmethod
+    def check_lower(value):
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.browser)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.mail)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.editor)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.pdf)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.terminal)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.music)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.chat)
+        _UniffiFfiConverterOptionalTypePreferredApp.check_lower(value.notes)
+
+    @staticmethod
+    def write(value, buf):
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.browser, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.mail, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.editor, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.pdf, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.terminal, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.music, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.chat, buf)
+        _UniffiFfiConverterOptionalTypePreferredApp.write(value.notes, buf)
+
 class _UniffiFfiConverterOptionalTypeActionTarget(_UniffiConverterRustBuffer):
     @classmethod
     def check_lower(cls, value):
@@ -7438,6 +7631,7 @@ __all__ = [
     "ClickPosition",
     "InputDeliveryMode",
     "ClickButton",
+    "PreferredAppSource",
     "DesktopMetadata",
     "SessionLifecycleState",
     "SessionClientKindOutput",
@@ -7469,6 +7663,8 @@ __all__ = [
     "CursorBadgeOutput",
     "CursorBadgeSelection",
     "CursorPointOutput",
+    "PreferredApp",
+    "DefaultApps",
     "DragInput",
     "ElementCustomAction",
     "ElementFrame",

@@ -85,6 +85,18 @@ struct HTTPConnectionTests {
         #expect(client.isOpen)
     }
 
+    @Test("The answer to HEAD has no body, so the next response is read right")
+    func headHasNoBody() async throws {
+        let client = try await Client()
+        try await client.send("HEAD /lume/config HTTP/1.1\r\nHost: localhost\r\n\r\n" + Self.get)
+        let responses = try await client.response()
+        let parts = responses.components(separatedBy: "\r\n\r\n")
+        #expect(parts.count == 3)
+        #expect(parts[0].contains("Content-Length: 4"))
+        #expect(parts[1].hasPrefix("HTTP/1.1 200 OK\r\n"), "\(responses)")
+        #expect(parts.last == "done")
+    }
+
     @Test("Connection: close and HTTP/1.0 end the connection after the response")
     func closesWhenAsked() async throws {
         for request in [

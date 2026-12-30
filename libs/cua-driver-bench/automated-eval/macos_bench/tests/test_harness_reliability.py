@@ -26,6 +26,7 @@ for folder in (BENCH / "tools", BENCH / "launch", BENCH):
     sys.path.insert(0, str(folder))
 import claude_events  # noqa: E402
 import codex_events  # noqa: E402
+import fixture  # noqa: E402
 import hyprland_session as HS  # noqa: E402
 import install_cua_driver as installer  # noqa: E402
 import mcp_preflight  # noqa: E402
@@ -263,6 +264,94 @@ class RunvTest(TempDirTest):
                 subprocess.run(["bash", str(self.SCRIPT), *given], env=env, check=True, timeout=30)
                 argv = (self.tmp / "argv").read_text().split("\n")[:-1]
                 self.assertEqual(argv[argv.index("--claude-bin") + 2 :], extra)
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class ProvisionTest(TempDirTest):
+    """The provisioning scripts run nothing from an archive that is not the published one."""
+
+    def run_script(self, name: str) -> tuple[int, str]:
+        payload = self.tmp / "payload"
+        for member in (
+            "cua-driver-rs-0.38.0-linux-x86_64/cua-driver",
+            "LibreOffice_26.2.7_deb/DEBS/a.deb",
+        ):
+            (payload / member).parent.mkdir(parents=True)
+            (payload / member).write_text("#!/bin/sh\n")
+            (payload / member).chmod(0o755)
+        archive = self.tmp / "other.tgz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for folder in payload.iterdir():
+                tar.add(folder, folder.name)
+        stubs, calls = self.tmp / "bin", self.tmp / "calls"
+        stubs.mkdir()
+        check = (
+            "import hashlib, sys\n"
+            "want, name = sys.stdin.read().split()\n"
+            "sys.exit(hashlib.sha256(open(name, 'rb').read()).hexdigest() != want)\n"
+        )
+        for command, body in {
+            "curl": f'while [ "$1" != -o ]; do shift; done; cp "{archive}" "$2"',
+            # Installing the archive's packages ends the script: nothing after it may run here.
+            "apt-get": f'echo "$*" >> "{calls}"; case "$*" in */DEBS/*) exit 9 ;; esac',
+            "npm": f'echo "npm $*" >> "{calls}"; exit 9',
+            "ln": "exit 9",
+            "sha256sum": f"exec '{sys.executable}' -c \"{check}\"",
+        }.items():
+            (stubs / command).write_text(f"#!/bin/sh\n{body}\n")
+            (stubs / command).chmod(0o755)
+        env = {
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "HOME": str(self.tmp),
+            "CDB_HOME": str(self.tmp / "cdb"),
+        }
+        done = subprocess.run(
+            ["bash", str(BENCH / "launch/xfce" / name), str(self.tmp)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return done.returncode, calls.read_text() if calls.exists() else ""
+
+    def test_driver_archive(self) -> None:
+        code, calls = self.run_script("provision-user.sh")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(calls, "")
+        self.assertFalse((self.tmp / "cdb/cua-driver-rs-0.38.0-linux-x86_64").exists())
+
+    @unittest.skipIf(Path("/opt/libreoffice26.2").exists(), "LibreOffice is installed here")
+    def test_packages_installed_as_root(self) -> None:
+        code, calls = self.run_script("provision-root.sh")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("DEBS", calls)
+        self.assertNotIn("purge", calls)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX processes")
+class FixtureResetTest(TempDirTest):
+    def reset(self, *extra: str) -> bool:
+        """Reset with a process under the recorded pid; True when it survived."""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", *extra, "--events", "e"]
+        )
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        fixture.paths(self.tmp)["pid"].write_text(str(proc.pid))
+        with (
+            mock.patch.object(fixture, "sweep"),
+            mock.patch.object(fixture.desktop, "detect_platform", return_value="macos"),
+        ):
+            fixture.reset("MB-09", self.tmp)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1)
+        return proc.returncode is None
+
+    def test_a_reused_pid_is_not_killed(self) -> None:
+        self.assertTrue(self.reset())
+
+    def test_the_lab_is_killed(self) -> None:
+        self.assertFalse(self.reset("--state", str(fixture.paths(self.tmp)["state"])))
 
 
 if __name__ == "__main__":

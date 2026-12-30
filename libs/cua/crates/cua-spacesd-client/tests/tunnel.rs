@@ -159,6 +159,17 @@ async fn open_connections_end_when_the_forward_closes() {
 }
 
 #[tokio::test]
+async fn a_port_taken_here_leaves_no_forward_in_the_guest() {
+    let (srv, env) = direct().await;
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut options = ForwardOptions::new(80);
+    options.bind = taken.local_addr().unwrap();
+    let e = env.forward_tcp(options).await.unwrap_err();
+    assert!(e.to_string().contains("cannot listen"), "{e}");
+    assert!(srv.state.open_forwards().is_empty());
+}
+
+#[tokio::test]
 async fn revoked_ticket_is_renewed() {
     let echo = echo_server().await;
     let (srv, env) = direct().await;

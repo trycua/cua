@@ -17,16 +17,22 @@
 //! The peer address comes from [`PEER_HEADER`], which the server sets on
 //! every request from the TCP connection (and strips from what clients
 //! send), so a caller cannot claim another address.
+//!
+//! An address is not something the caller presents: every web page open in a
+//! teammate's browser sends from it too. So a request a browser makes for a
+//! page of another origin is not identified by it ([`from_untrusted_page`]),
+//! and needs a credential of its own (the env token, a ticket).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use cua_proto::env::v1::{Principal, PrincipalKind};
 
 use crate::auth::{ExternalAuthenticator, ExternalGrant, RelayCaller};
+use crate::browser_guard::is_trusted_origin;
 use crate::relay_account::{color_for, HostPolicy};
 
 /// The request header the server sets to the TCP peer (`ip:port`).
@@ -173,8 +179,10 @@ struct Cached {
     who: Option<WhoIs>,
 }
 
+#[derive(Default)]
 struct CachedPolicy {
-    modified: Option<(SystemTime, u64)>,
+    /// The file the policy was read from, as it was then.
+    raw: Option<Vec<u8>>,
     policy: HostPolicy,
 }
 
@@ -201,24 +209,22 @@ impl TailnetAuth {
         Self {
             policy_file,
             cache: Mutex::new(HashMap::new()),
-            policy: Mutex::new(CachedPolicy {
-                modified: None,
-                policy: HostPolicy::default(),
-            }),
+            policy: Mutex::default(),
             lookup: Box::new(lookup),
         }
     }
 
     fn policy(&self) -> Result<HostPolicy, String> {
         let path = &self.policy_file;
-        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let modified = meta.modified().ok().map(|m| (m, meta.len()));
+        // Compared by content, as `RelayAssertionAuth::policy` does: a
+        // rewrite of the same size within one timestamp tick must not keep
+        // the old policy.
+        let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut cache = self.policy.lock().expect("policy");
-        if cache.modified.is_none() || cache.modified != modified {
-            let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if cache.raw.as_deref() != Some(raw.as_slice()) {
             cache.policy =
                 serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
-            cache.modified = modified;
+            cache.raw = Some(raw);
         }
         Ok(cache.policy.clone())
     }
@@ -246,6 +252,19 @@ impl TailnetAuth {
         );
         who
     }
+}
+
+/// Whether a browser sent this request for a page that may not act as the
+/// person in front of it. Browsers name the page in `Origin` on every
+/// WebSocket and every request that is not a plain GET, and pages cannot
+/// change it; other clients send none. Only this computer's own pages and the
+/// app's are trusted. The host's own origin is not: it also serves the apps
+/// people share (`/share/*`, which lets those reach themselves).
+fn from_untrusted_page(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::ORIGIN)
+        .iter()
+        .any(|origin| !origin.to_str().is_ok_and(is_trusted_origin))
 }
 
 /// What the tailnet user `login` may do under `policy`.
@@ -291,7 +310,7 @@ impl ExternalAuthenticator for TailnetAuth {
 
     fn authenticate(&self, headers: &http::HeaderMap) -> Option<Result<ExternalGrant, String>> {
         let peer: SocketAddr = headers.get(PEER_HEADER)?.to_str().ok()?.parse().ok()?;
-        if !is_tailnet(peer.ip()) {
+        if !is_tailnet(peer.ip()) || from_untrusted_page(headers) {
             return None;
         }
         // A tagged node acts for no user; it can still use the env token.
@@ -424,6 +443,61 @@ mod tests {
         assert!(a.authenticate(&headers("100.101.1.1:5000")).is_none());
         let (a, _d) = auth(r#"{"owner_email":"alice@example.com"}"#);
         assert!(a.authenticate(&headers("100.101.1.2:5000")).is_none());
+    }
+
+    /// Alice's laptop, as [`auth`] knows it.
+    fn alice() -> String {
+        SocketAddr::from((std::net::Ipv4Addr::new(100, 101, 1, 1), 5000)).to_string()
+    }
+
+    /// The address is the credential, and every page open in Alice's browser
+    /// sends from it.
+    #[test]
+    fn a_web_page_does_not_act_as_the_person_who_opened_it() {
+        let (a, _d) = auth(r#"{"owner_email":"alice@example.com"}"#);
+        let from = |origins: &[&str]| {
+            let mut h = headers(&alice());
+            h.insert(http::header::HOST, "mini:3211".parse().unwrap());
+            for origin in origins {
+                h.append(http::header::ORIGIN, origin.parse().unwrap());
+            }
+            a.authenticate(&h).is_some()
+        };
+        for refused in [
+            &["https://evil.example"][..],
+            &["null"],
+            // The host's own origin serves shared apps next to the API.
+            &["http://mini:3211"],
+            &["http://localhost:1420", "https://evil.example"],
+        ] {
+            assert!(!from(refused), "{refused:?}");
+        }
+        // The CLI and SDKs (no origin), the app, and a local viewer.
+        for kept in [&[][..], &["tauri://localhost"], &["http://localhost:1420"]] {
+            assert!(from(kept), "{kept:?}");
+        }
+    }
+
+    /// Same length, same modification time: still a new policy.
+    #[test]
+    fn a_policy_rewritten_in_place_applies_at_once() {
+        let (a, dir) = auth(r#"{"owner_email":"alice@example.com","sharing": true}"#);
+        let path = dir.path().join("host.json");
+        assert!(a.authenticate(&headers(&alice())).is_some());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(
+            &path,
+            r#"{"owner_email":"alice@example.com","sharing":false}"#,
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(a.authenticate(&headers(&alice())).is_none());
+        assert!(a.share_gateway().is_err());
     }
 
     /// A tailnet client that hangs holds up a request for a moment, not for

@@ -284,9 +284,12 @@ fn rand_u64() -> u64 {
 }
 
 fn parse_signal(name: &str) -> Result<pb::Signal> {
-    let upper = name.trim().trim_start_matches("SIG").to_ascii_uppercase();
-    let upper = upper.trim_start_matches("SIGNAL_");
-    pb::Signal::from_str_name(&format!("SIGNAL_{upper}"))
+    let upper = name.trim().to_ascii_uppercase();
+    let short = upper
+        .strip_prefix("SIGNAL_")
+        .or_else(|| upper.strip_prefix("SIG"))
+        .unwrap_or(&upper);
+    pb::Signal::from_str_name(&format!("SIGNAL_{short}"))
         .filter(|s| *s != pb::Signal::Unspecified)
         .ok_or_else(|| CuaError::InvalidArgument(format!("unknown signal {name:?}")))
 }
@@ -1325,6 +1328,28 @@ pub(crate) fn screenshot_reply(s: cua_spacesd_client::Screenshot) -> Screenshot 
         height: s.height,
         scale: s.scale,
         screenshot_id: s.screenshot_id,
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+
+    #[test]
+    fn a_signal_is_read_in_every_usual_spelling() {
+        for name in [
+            "TERM",
+            "term",
+            "SIGTERM",
+            "sigterm",
+            "SIGNAL_TERM",
+            " SigTerm ",
+        ] {
+            assert_eq!(parse_signal(name).ok(), Some(pb::Signal::Term), "{name}");
+        }
+        for name in ["", "SIG", "SIGSIGTERM", "UNSPECIFIED", "nope"] {
+            assert!(parse_signal(name).is_err(), "{name}");
+        }
     }
 }
 

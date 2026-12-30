@@ -40,11 +40,7 @@ impl Drop for DiagnosticsGuard {
 
 pub fn init(component: &str) -> Result<DiagnosticsGuard, Box<dyn Error + Send + Sync>> {
     let directory = log_directory();
-    if directory == shared_log_directory() {
-        create_shared_log_directory(&directory)?;
-    } else {
-        create_log_directory(&directory)?;
-    }
+    make_log_directory(&directory)?;
     archive_legacy_log(&directory, component)?;
     restrict_existing_logs(&directory, component)?;
     let path = directory.join(format!("{component}.panic.log"));
@@ -103,7 +99,9 @@ impl Write for ComponentLog {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         let day = today();
         if day != self.day || self.bytes >= MAX_LOG_FILE_BYTES {
-            (self.file, self.bytes) = open_component_file(&self.directory, &self.component, day)?;
+            (self.file, self.bytes) = with_log_directory(&self.directory, || {
+                open_component_file(&self.directory, &self.component, day)
+            })?;
             self.day = day;
         }
         let written = self.file.write(buffer)?;
@@ -163,6 +161,28 @@ fn date(day: u64) -> String {
     };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     format!("{year:04}-{month:02}-{day_of_month:02}")
+}
+
+/// Makes `directory` ready for logs.
+fn make_log_directory(directory: &Path) -> io::Result<()> {
+    if directory == shared_log_directory() {
+        create_shared_log_directory(directory)
+    } else {
+        create_log_directory(directory)
+    }
+}
+
+/// `open`, which opens a file in `directory`, once more with the directory
+/// made again when it is gone: something that tidies up removed it under a
+/// running process, which would log nothing from then on.
+fn with_log_directory<T>(directory: &Path, open: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    match open() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            make_log_directory(directory)?;
+            open()
+        }
+        result => result,
+    }
 }
 
 /// Creates the log directory; the ones it has to make are the user's only.
@@ -415,7 +435,9 @@ fn install_panic_hook(path: PathBuf) {
             .unwrap_or(0);
         let backtrace = Backtrace::force_capture();
         let writing = PANIC_LOG.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Ok(mut file) = open_private(OpenOptions::new().create(true).append(true), &path) {
+        let open = || open_private(OpenOptions::new().create(true).append(true), &path);
+        let directory = path.parent().unwrap_or(Path::new("."));
+        if let Ok(mut file) = with_log_directory(directory, open) {
             let _ = writeln!(
                 file,
                 "{timestamp_ms} ERROR panic pid={} location={location} payload={payload:?}\n{backtrace}",
@@ -454,6 +476,24 @@ mod tests {
             std::fs::metadata(&p).unwrap().len(),
             super::MAX_PANIC_LOG_BYTES / 2
         );
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+
+    /// Something that tidies up removes the log directory while a process
+    /// runs: its next log file must bring the directory back.
+    #[test]
+    fn logging_goes_on_after_the_directory_was_removed() {
+        use std::io::Write as _;
+        let temporary =
+            std::env::temp_dir().join(format!("rcdp-log-removed-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let mut log = super::ComponentLog::open(temporary.clone(), "client").unwrap();
+        log.write_all(b"before\n").unwrap();
+        std::fs::remove_dir_all(&temporary).unwrap();
+        log.bytes = super::MAX_LOG_FILE_BYTES;
+        log.write_all(b"after\n").unwrap();
+        let file = temporary.join(format!("client.log.{}", date(super::today())));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "after\n");
         let _ = std::fs::remove_dir_all(&temporary);
     }
 

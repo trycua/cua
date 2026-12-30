@@ -57,6 +57,30 @@ pub struct CheckpointRecord {
 /// one checkpoint start and end concurrently).
 static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The name of a fork being made, until this drops. A hold is a name, so a
+/// second fork under it that failed would release the first one's checkpoint.
+struct ForkName<'a> {
+    taken: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+    name: &'a str,
+}
+
+impl<'a> ForkName<'a> {
+    /// `None` while another fork is being made under `name`.
+    fn take(
+        taken: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+        name: &'a str,
+    ) -> Option<Self> {
+        let new = taken.lock().unwrap().insert(name.to_owned());
+        new.then_some(Self { taken, name })
+    }
+}
+
+impl Drop for ForkName<'_> {
+    fn drop(&mut self) {
+        self.taken.lock().unwrap().remove(self.name);
+    }
+}
+
 /// State-file keys a fork takes from its source. Any other key stays with the
 /// source (its lifetime, its create attempt, its stop reason, its host files),
 /// also one this build does not know: a new key is inherited only when it is
@@ -595,7 +619,11 @@ impl Sandboxes {
 
     async fn fork_with(&self, source: &str, new_name: &str, apart: bool) -> Result<Sandbox> {
         valid_name(new_name)?;
-        if self.inner.state.load(new_name).is_some() || self.local_name_in_use(new_name).await {
+        let name = ForkName::take(&self.inner.forking, new_name);
+        if name.is_none()
+            || self.inner.state.load(new_name).is_some()
+            || self.local_name_in_use(new_name).await
+        {
             return Err(Error::InvalidArgument(format!(
                 "a sandbox named {new_name:?} already exists"
             )));

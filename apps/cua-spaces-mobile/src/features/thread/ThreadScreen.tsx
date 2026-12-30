@@ -10,6 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { ensureUnlocked } from "../../auth/lock";
 import { approvalsView, cacheLine, diffLabels, type PendingApproval } from "../../core/phone";
+import { firstMention } from "../../data/thread/mentions";
 import type { AgentMember, SpaceSummary } from "../../data/types";
 import { useBackend, useSpaceList, useThread, useToolRows } from "../../state/backend";
 import { usePrefs } from "../../state/prefs";
@@ -163,7 +164,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
     async (text: string, how: SendHow = "send", withScreen = false) => {
       let t = text;
       // One agent in the room and no mention: the message is for it (an asleep agent wakes on it).
-      if (defaultTo && !/@[a-z0-9._-]+/i.test(t)) t = `@${defaultTo.name} ${t}`;
+      if (defaultTo && firstMention(t) === null) t = `@${defaultTo.name} ${t}`;
       await thread.post(t, {
         replyTo: replyTo?.seq ?? null,
         view: withScreen ? { kind: "desktop", app: null, title: null, windowId: null } : null,

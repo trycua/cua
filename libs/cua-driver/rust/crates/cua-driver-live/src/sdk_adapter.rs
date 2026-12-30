@@ -125,6 +125,13 @@ impl SdkAdapter {
         Ok(frame)
     }
 
+    pub async fn default_apps(&self) -> anyhow::Result<crate::DefaultApps> {
+        self.check_active()?;
+        let apps = self.driver.default_apps().await?;
+        self.check_active()?;
+        Ok(apps)
+    }
+
     pub async fn active_context(&self) -> anyhow::Result<crate::ActiveContext> {
         self.check_active()?;
         let context = self.driver.active_context().await?;

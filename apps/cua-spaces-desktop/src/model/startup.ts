@@ -55,6 +55,8 @@ export function parseKeychainCheck(text: string): KeychainCheckResult {
 /** The bundled `cua`'s `auth keychain`: a process of its own, so a prompt still up goes away when the check is cancelled. */
 export class BundledCuaKeychain implements KeychainAccessChecking {
   private running: ChildProcess | null = null;
+  /** The latest run asked for; a cancel ends its turn too. */
+  private turn = 0;
 
   constructor(
     readonly cua: string,
@@ -72,6 +74,7 @@ export class BundledCuaKeychain implements KeychainAccessChecking {
   }
 
   cancel(): void {
+    this.turn += 1;
     const p = this.running;
     if (p && p.exitCode === null) this.stop(p);
   }
@@ -93,7 +96,10 @@ export class BundledCuaKeychain implements KeychainAccessChecking {
   }
 
   private async run(args: string[], timeoutMs: number | null, interactive: boolean): Promise<KeychainCheckResult> {
+    const mine = ++this.turn;
     await this.stopPrevious();
+    // Cancelled, or asked again, while the one before went away: nobody would stop this one's prompt.
+    if (mine !== this.turn) return { kind: "failed", why: "stopped" };
     const env: NodeJS.ProcessEnv = { ...this.env, CUA_DAEMON_STARTED_BY: "app" };
     // Only the explicit, clicked prompt may show one.
     if (interactive) delete env[KEYCHAIN_NONINTERACTIVE_ENV];

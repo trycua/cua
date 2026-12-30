@@ -876,6 +876,14 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
         ]
     }
 
+    /// A page's number as one of the SDK's counts: whole, and at most what the
+    /// field holds. Nil for a negative one and for anything else.
+    static func count<T: FixedWidthInteger & UnsignedInteger>(_ value: Any?) -> T? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              n.doubleValue.isFinite, n.doubleValue >= 0 else { return nil }
+        return T(exactly: n.doubleValue.rounded(.down)) ?? .max
+    }
+
     /// The page's `SpaceCreateConfig` (the core's `CreateSpaceArgs`) as
     /// the FFI record.
     static func createArgs(_ c: [String: Any], defaultOn: String) throws -> AppCreateSpaceArgs {
@@ -887,11 +895,10 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             "config.runtime: auto | gvisor | runc | qemu | lume | firecracker | vz | containerization")
         case let known: runtime = known
         }
-        func count(_ key: String) -> UInt32? { (c[key] as? NSNumber).map { $0.uint32Value } }
         let text = { (key: String) in (c[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         return AppCreateSpaceArgs(
             image: image, on: text("on") ?? defaultOn, kind: kind, runtime: runtime, name: text("name"),
-            cpus: count("cpus"), memoryMb: count("memoryMb"), diskGb: count("diskGb"),
+            cpus: count(c["cpus"]), memoryMb: count(c["memoryMb"]), diskGb: count(c["diskGb"]),
             spacesd: c["spacesd"] as? Bool ?? true, gpu: text("gpu"))
     }
 
@@ -917,8 +924,8 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             }
         case "agents.events":
             guard persistent.canCallTools else { throw Failure.unsupported(serviceDownMessage) }
-            let cursor = (args["cursor"] as? NSNumber)?.uint64Value ?? 0
-            let max = (args["max"] as? NSNumber)?.uint32Value
+            let cursor: UInt64 = Self.count(args["cursor"]) ?? 0
+            let max: UInt32? = Self.count(args["max"])
             return try await persistent.runEvents(space: try string(args, "spaceId"), runId: try string(args, "runId"),
                                                   cursor: cursor, max: max)
         case "agents.start":
@@ -1048,7 +1055,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             return .restore(path: try string(args, "path"), version: try string(args, "version"))
         case "agents.addRoutine":
             return .addRoutine(agent: try string(args, "agent"), title: try string(args, "title"), prompt: try string(args, "prompt"),
-                               everyMinutes: (args["everyMinutes"] as? NSNumber)?.uint32Value,
+                               everyMinutes: Self.count(args["everyMinutes"]),
                                dailyAt: text("dailyAt"), weeklyOn: text("weeklyOn"))
         case "agents.setRoutine":
             guard let enabled = args["enabled"] as? Bool else { throw Failure.badArgs("enabled: boolean") }

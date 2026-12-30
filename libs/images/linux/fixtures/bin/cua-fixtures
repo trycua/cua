@@ -60,6 +60,9 @@ stop_one() {
 }
 
 cmd="${1:-status}"; shift || true
+# Checked here: in the substitutions above, the exit of script_for ends only
+# those, and pid_of would go on to match any python3.
+case "$cmd" in start|stop) [ "${1:-all}" = all ] || script_for "$1" >/dev/null ;; esac
 case "$cmd" in
     start) for n in $(names "${1:-all}"); do start_one "$n"; done ;;
     stop) for n in $(names "${1:-all}"); do stop_one "$n"; done ;;

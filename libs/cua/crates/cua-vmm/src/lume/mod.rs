@@ -4128,7 +4128,7 @@ impl Runtime for LumeRuntime {
         let hand_over = {
             let (from, to) = (member.to_string(), new_name.to_string());
             let (root, create_id) = (self.cfg.root.clone(), identity.create_id.clone());
-            move || -> std::io::Result<()> {
+            move || -> Result<()> {
                 let owned = OwnedVms::default();
                 let source = owned.get(&from).and_then(|r| r.source);
                 owned.forget(&from);
@@ -4140,7 +4140,10 @@ impl Runtime for LumeRuntime {
                 );
                 let dir = root.join(&from);
                 if dir.exists() {
-                    std::fs::rename(dir, root.join(&to))?;
+                    let moved = root.join(&to);
+                    crate::tree::rename(&tree_key(&from), &tree_key(&to), &moved, || {
+                        Ok(std::fs::rename(&dir, &moved)?)
+                    })?;
                 }
                 Ok(())
             }
@@ -5490,6 +5493,28 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, VmmError::Unsupported { .. }), "{err}");
+    }
+
+    /// A claimed member keeps the tree address it runs with.
+    #[tokio::test]
+    async fn a_claim_keeps_the_members_tree_address() {
+        own("tree-pool-1");
+        crate::tree::force_enabled_in_this_test();
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("tree-pool-1");
+        std::fs::create_dir_all(&member).unwrap();
+        let had = crate::tree::join(&tree_key("tree-pool-1"), None, &member, true).unwrap();
+        let (url, _) = fake_lume_vms(
+            vec![mac_vm("tree-pool-1", "running", false, "aa:00:00:00:00:01")],
+            &[],
+        )
+        .await;
+        // The fake never shows the new name: the lookup after the move fails.
+        let who = ClaimIdentity::default();
+        let _ = Runtime::claim(&rt_at(url, dir.path()), "tree-pool-1", "tree-mac", &who).await;
+        let next = crate::tree::assign(&tree_key("tree-mac-next"), None).unwrap();
+        assert_ne!(next, had.addr);
+        assert_eq!(crate::tree::address_by_name("tree-mac"), Some(had.addr));
     }
 
     #[test]

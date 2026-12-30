@@ -12,9 +12,10 @@
 //!
 //! A host is asked with a read grant, so [`HttpSource`] sends it only where
 //! it was meant to go: over `https`, or over plain `http` to an address of
-//! your own network, and never on to where a redirect points.
+//! your own network (which a cloud's metadata service is not, wherever it
+//! answers), and never on to where a redirect points.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,10 +47,39 @@ pub trait BlobSource: Send + Sync {
     ) -> Result<()>;
 }
 
+/// Whether `ip` is a cloud's metadata service at an address that otherwise
+/// looks like one of your own network. The link-local ones
+/// (`169.254.169.254`, ...) and Azure's public `168.63.129.16` never do.
+fn is_cloud_metadata(ip: IpAddr) -> bool {
+    match ip {
+        // Alibaba Cloud, in a block Tailscale gives to no machine.
+        IpAddr::V4(v4) => v4 == Ipv4Addr::new(100, 100, 100, 200),
+        IpAddr::V6(v6) => {
+            // All of AWS's fd00:ec2::/32: instance metadata (::254), EKS
+            // credentials (::23), DNS and time.
+            v6.segments()[..2] == [0xfd00, 0xec2]
+                || [
+                    // Google Cloud
+                    Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),
+                    // Oracle Cloud
+                    Ipv6Addr::new(0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+                    // Scaleway
+                    Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42),
+                ]
+                .contains(&v6)
+        }
+    }
+}
+
 /// Whether plain HTTP may carry a read grant to `ip`: loopback, a private LAN
-/// address or a Tailscale one, the peers a host serves its files to.
+/// address or a Tailscale one, the peers a host serves its files to, and
+/// never a cloud's metadata service.
 fn is_own_network(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
+    let ip = ip.to_canonical();
+    if is_cloud_metadata(ip) {
+        return false;
+    }
+    match ip {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
             // RFC 6598 shared address space (Tailscale's range).
@@ -1276,6 +1306,10 @@ mod tests {
             "http://{}:3211/v1/snapshots",
             std::net::Ipv4Addr::new(100, 64, 0, 9)
         );
+        let next_to_alibaba = format!(
+            "http://{}:3211/v1/snapshots",
+            Ipv4Addr::new(100, 100, 100, 201)
+        );
         for ok in [
             "https://203.0.113.7/v1/snapshots",
             "https://mac.example.com/v1/snapshots",
@@ -1286,6 +1320,10 @@ mod tests {
             "http://172.16.4.4:3211/v1/snapshots",
             ts.as_str(),
             "http://[fd7a:115c:a1e0::1]:3211/v1/snapshots",
+            "http://[fd12:3456:789a::1]:3211/v1/snapshots",
+            // Next to a metadata address, but not one.
+            "http://[fd20:ce::255]:3211/v1/snapshots",
+            next_to_alibaba.as_str(),
             // Checked when it is looked up.
             "http://studio.local:3211/v1/snapshots",
         ] {
@@ -1305,6 +1343,60 @@ mod tests {
         ] {
             assert!(refusal(bad).is_some(), "{bad}");
         }
+    }
+
+    /// A cloud's metadata service hands out the machine's credentials, and
+    /// some answer at private addresses: neither a URL nor a name leads there.
+    #[tokio::test]
+    async fn a_metadata_service_is_not_your_own_network() {
+        use reqwest::dns::Resolve as _;
+        let alibaba = Ipv4Addr::new(100, 100, 100, 200);
+        let alibaba_ip = alibaba.to_string();
+        let alibaba_mapped = format!("::ffff:{alibaba}");
+        let alibaba_dot = format!("http://{alibaba}./v1/snapshots");
+        let mut allowed = vec![];
+        for ip in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.170.23",
+            "168.63.129.16",
+            alibaba_ip.as_str(),
+            "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd00:ec2::253",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:42::42",
+            "fe80::a9fe:a9fe",
+            "::ffff:169.254.169.254",
+            alibaba_mapped.as_str(),
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let addr: IpAddr = ip.parse().unwrap();
+            let url = format!("http://{}/v1/snapshots", SocketAddr::new(addr, 80));
+            if refusal(&url).is_none() {
+                allowed.push(url);
+            }
+            // An address in a name's place resolves to itself.
+            let name = ip.parse::<reqwest::dns::Name>().unwrap();
+            if OwnNetworkOnly.resolve(name).await.is_ok() {
+                allowed.push(format!("a name for {ip}"));
+            }
+        }
+        // Other ways to write the same addresses.
+        for url in [
+            "http://1684301000/v1/snapshots",
+            "http://0x64.0x64.0x64.0xc8/v1/snapshots",
+            alibaba_dot.as_str(),
+            "http://[fd00:0ec2:0:0:0:0:0:254]/v1/snapshots",
+            "http://[FD20:CE::254]:80/v1/snapshots",
+        ] {
+            if refusal(url).is_none() {
+                allowed.push(url.into());
+            }
+        }
+        assert!(allowed.is_empty(), "{allowed:#?}");
     }
 
     #[tokio::test]

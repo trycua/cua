@@ -219,8 +219,13 @@ final class ImageCacheLock: Sendable {
 
     /// The lock for `entry`, or nil while another pull holds it.
     static func tryAcquire(entry: URL, in cache: URL) throws -> ImageCacheLock? {
-        let locks = cache.appendingPathComponent(directoryName)
-            .appendingPathComponent(entry.deletingLastPathComponent().lastPathComponent)
+        // The whole path below the cache names the lock: an organization can have
+        // several parts, and `a/team` and `b/team` are not the same one.
+        let organization = entry.deletingLastPathComponent().pathComponents
+            .dropFirst(cache.pathComponents.count)
+        let locks = organization.reduce(cache.appendingPathComponent(directoryName)) {
+            $0.appendingPathComponent($1)
+        }
         try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true)
         let path = locks.appendingPathComponent(entry.lastPathComponent + ".lock").path
         let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -259,6 +264,40 @@ final class ImageCacheLock: Sendable {
 /// Removes every cached image that no pull is using. Returns how many it kept.
 func pruneImageCache(at cache: URL) throws -> Int {
     let fm = FileManager.default
+
+    // Does not follow a symbolic link. A pull may remove its own files meanwhile.
+    func isDirectory(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+    }
+
+    /// Prunes one part of an organization's name, which can hold entries and
+    /// further parts. Entries hold files only.
+    func prune(_ directory: URL) throws -> Int {
+        var kept = 0
+        for name in try fm.contentsOfDirectory(atPath: directory.path) {
+            let entry = directory.appendingPathComponent(name)
+            let contents = isDirectory(entry) ? try? fm.contentsOfDirectory(atPath: entry.path) : nil
+            if contents?.contains(where: { isDirectory(entry.appendingPathComponent($0)) }) == true {
+                kept += try prune(entry)
+                continue
+            }
+            guard let lock = try ImageCacheLock.tryAcquire(entry: entry, in: cache) else {
+                kept += 1
+                continue
+            }
+            try withExtendedLifetime(lock) {
+                if contents?.isEmpty == true {
+                    // Perhaps a part of a name, in which a pull may have made its
+                    // entry by now: then this fails and leaves it.
+                    _ = rmdir(entry.path)
+                } else {
+                    try fm.removeItem(at: entry)
+                }
+            }
+        }
+        return kept
+    }
+
     var kept = 0
     for organization in try fm.contentsOfDirectory(atPath: cache.path)
     where organization != ImageCacheLock.directoryName {
@@ -269,14 +308,7 @@ func pruneImageCache(at cache: URL) throws -> Int {
             try fm.removeItem(at: directory)
             continue
         }
-        for name in try fm.contentsOfDirectory(atPath: directory.path) {
-            let entry = directory.appendingPathComponent(name)
-            guard let lock = try ImageCacheLock.tryAcquire(entry: entry, in: cache) else {
-                kept += 1
-                continue
-            }
-            try withExtendedLifetime(lock) { try fm.removeItem(at: entry) }
-        }
+        kept += try prune(directory)
     }
     return kept
 }

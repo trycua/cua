@@ -4,7 +4,7 @@ Agents should configure the bundled ``cua-driver mcp`` executable directly
 through their runtime's MCP client instead of importing a language MCP facade.
 """
 
-__version__ = "0.88.2"  # x-release-please-version
+__version__ = "0.89.0"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
@@ -70,6 +70,9 @@ from ._native import (
 from ._native_contract import (
     ActiveContext,
     ActiveContextInput,
+    DefaultApps,
+    PreferredApp,
+    PreferredAppSource,
     ScreenLockInput,
     ScreenLockState,
     ScreenLockStatus,
@@ -222,6 +225,9 @@ CuaDriver = _NativeCuaDriver
 __all__ = [
     "ActiveContext",
     "ActiveContextInput",
+    "DefaultApps",
+    "PreferredApp",
+    "PreferredAppSource",
     "CaptureFilter",
     "ExcludedAppsPolicy",
     "ScreenLockInput",

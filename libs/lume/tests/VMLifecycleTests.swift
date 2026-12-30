@@ -310,6 +310,43 @@ struct VMLifecycleTests {
         try await finish(runOne)
     }
 
+    /// A controller whose settings are in the fixture and whose only location is `home`.
+    private func isolatedController(home: String) -> LumeController {
+        let base = fixture.base
+        let settings = SettingsManager(layout: {
+            LumeLayout.resolve(channel: .local, environment: ["LUME_HOME": home], userHome: base)
+        })
+        return LumeController(home: Home(settingsManager: settings), vmFactory: factory)
+    }
+
+    @Test("a VM that runs outside the configured locations is counted once as running")
+    func runningOutsideLocations() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        let run = try await start(vm, in: fixture.first)
+
+        // Other tests run VMs in this process, too.
+        let outside = isolatedController(home: fixture.second)
+        #expect(try outside.list().isEmpty)
+        let found = try outside.runningVMs().filter { $0.name == name }
+        #expect(found.map(\.locationName) == [fixture.first])
+        let inside = isolatedController(home: fixture.first)
+        #expect(try inside.runningVMs().filter { $0.name == name }.count == 1)
+
+        try await controller.stopVM(name: name, storage: fixture.first)
+        try await finish(run)
+        #expect(try outside.runningVMs().filter { $0.name == name }.isEmpty)
+    }
+
+    @Test("ephemeral storage is listed when it is asked for")
+    func ephemeralStorageIsListed() throws {
+        let place = try Home().getVMDirectory(name, storage: "ephemeral").dir.url
+        let vm = try fixture.makeVM(
+            name, in: place.deletingLastPathComponent().path, mac: mac)
+        defer { try? FileManager.default.removeItem(at: vm.dir.url) }
+        let found = try controller.list(storage: "ephemeral").filter { $0.name == name }
+        #expect(found.map(\.locationName) == ["ephemeral"])
+    }
+
     @Test("a storage path reached through a link names the same VM")
     func linkedStorageIsTheSameVM() async throws {
         let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)

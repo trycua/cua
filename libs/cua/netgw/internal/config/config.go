@@ -157,9 +157,12 @@ func (c *Config) Check() error {
 		if err != nil || !sub.Contains(a) {
 			return fmt.Errorf("static lease %q: an address in %s", ip, c.Subnet)
 		}
-		if _, err := net.ParseMAC(mac); err != nil {
+		hw, err := net.ParseMAC(mac)
+		if err != nil {
 			return fmt.Errorf("static lease %q: %w", ip, err)
 		}
+		// The DHCP server looks a client up by this spelling.
+		c.StaticLeases[ip] = hw.String()
 	}
 	for _, f := range c.Forwards {
 		h, err := netip.ParseAddrPort(f.Host)

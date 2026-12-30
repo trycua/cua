@@ -246,7 +246,9 @@ async fn a_failed_start_keeps_the_rules_until_its_container_is_gone() {
                     Some((200, r#"{"ID":"e1","Running":false,"ExitCode":0}"#.into()))
                 }
                 "DELETE" if target.contains(&format!("/containers/{ID}")) => {
-                    seen.lock().unwrap().push(egress::kept(&n).is_some());
+                    seen.lock()
+                        .unwrap()
+                        .push(egress::kept(&n).unwrap().is_some());
                     if removes {
                         Some((204, String::new()))
                     } else {
@@ -268,7 +270,7 @@ async fn a_failed_start_keeps_the_rules_until_its_container_is_gone() {
             "{name}: {e} {:?}",
             sent.lock().unwrap()
         );
-        assert_eq!(egress::kept(&name).is_some(), !removes, "{name}");
+        assert_eq!(egress::kept(&name).unwrap().is_some(), !removes, "{name}");
     }
 }
 

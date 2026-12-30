@@ -265,6 +265,19 @@ async fn a_throttled_device_sign_in_goes_on() {
     assert_eq!(timed_out.unwrap().access_token, "at");
 }
 
+/// A Wi-Fi sign-in page answers in the provider's place.
+#[tokio::test]
+async fn a_device_sign_in_goes_on_after_a_captive_portal() {
+    let page = || "<html>accept the terms</html>".to_string();
+    let to = "location: https://portal.test/\r\n".to_string();
+    let (page, redirect) = tokio::join!(
+        device_sign_in_after((200, String::new(), page())),
+        device_sign_in_after((302, to, page())),
+    );
+    assert_eq!(page.unwrap().access_token, "at");
+    assert_eq!(redirect.unwrap().access_token, "at");
+}
+
 #[tokio::test]
 async fn a_device_sign_in_goes_on_after_an_answer_cut_short() {
     // The server closes the connection before the last chunk.

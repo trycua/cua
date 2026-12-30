@@ -340,7 +340,16 @@ impl RelayClient {
                 .unwrap_or(0)
         };
         let (machine, name) = loop {
-            let codes = self.pairing_codes(token).await?;
+            let codes = match self.pairing_codes(token).await {
+                // The relay is away for a moment (a deploy): the code may
+                // still be used, so the wait goes on.
+                Err(e) if e.is_transient() && now() < until => {
+                    tracing::debug!("pairing codes not read; asked again: {e}");
+                    tokio::time::sleep(poll).await;
+                    continue;
+                }
+                codes => codes?,
+            };
             let c = codes.into_iter().find(|c| c.id == code_id);
             match c {
                 Some(c) if c.state == "used" && c.machine.is_some() => {

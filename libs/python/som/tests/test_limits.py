@@ -227,7 +227,7 @@ def test_readers_never_load_at_the_same_time(
     for thread in threads:
         thread.join(20)
     assert not overlap.is_set()
-    assert len(loads) == 2  # the shared reader once, and the one of process_text_box
+    assert len(loads) == 1  # everything uses the shared reader
     assert [found[0]["content"] for found in results] == ["Save"] * 3
 
 
@@ -292,3 +292,115 @@ def test_the_ocr_helper_shows_only_the_last_image(helper) -> None:
         assert [image.get_array().shape for image in axes.images[1:]] == [(30, 90, 3)]
     finally:
         helper.plt.close(figure)
+
+
+NAN = float("nan")
+# EasyOCR adds a margin around slanted text and does not clip it to the image.
+EDGE_RESULTS = [
+    ([[-4.5, -2.0], [30.0, 1.0], [29.0, 15.0], [-5.5, 12.0]], "edge", 0.9),
+    ([[50.0, 20.0], [74.0, 21.0], [73.0, 33.0], [49.0, 32.0]], "corner", 0.9),
+    ([[NAN, NAN], [30.0, 5.0], [30.0, 15.0], [NAN, NAN]], "nowhere", 0.9),
+    ([[80.0, 5.0], [90.0, 5.0], [90.0, 15.0], [80.0, 15.0]], "outside", 0.9),
+]
+
+
+def test_text_boxes_stay_inside_the_image(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unsure = ([[1, 1], [9, 1], [9, 9], [1, 9]], "no confidence", NAN)
+    monkeypatch.setattr(reader, "readtext", lambda *_args, **_kwargs: [*EDGE_RESULTS, unsure])
+    found = ocr_module.OCRProcessor().detect_text(IMAGE)
+    assert [text["content"] for text in found] == ["edge", "corner"]
+    assert found[0]["bbox"] == pytest.approx([0, 0, 30 / 70, 15 / 30])
+    assert found[1]["bbox"] == pytest.approx([49 / 70, 20 / 30, 1, 1])
+
+
+def test_the_ocr_helper_keeps_its_boxes_inside_the_image(
+    helper, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(helper.reader, "readtext", lambda *_a, **_k: EDGE_RESULTS, raising=False)
+    (texts, boxes), _ = helper.check_ocr_box(IMAGE, output_bb_format="xyxy")
+    assert texts == ["edge", "corner"]
+    assert boxes == [(0, 0, 30, 15), (49, 20, 70, 30)]
+
+
+@pytest.mark.parametrize("mode", ["RGB", "RGBA", "P"])
+def test_the_reader_gets_the_channel_order_it_expects(
+    helper, reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """EasyOCR reads arrays as BGR; in RGB order its grey image has the wrong contrast."""
+    seen = []
+    monkeypatch.setattr(
+        reader, "readtext", lambda _self, image, **_kwargs: seen.append(image) or RESULTS
+    )
+    red = Image.new("RGB", (70, 30), (255, 0, 0)).convert(mode)
+    ocr_module.OCRProcessor().detect_text(red)
+    helper.check_ocr_box(red)
+    assert [image[0, 0].tolist() for image in seen] == [[0, 0, 255]] * 2
+
+
+def test_the_ocr_helper_shows_the_colours_of_the_image(helper) -> None:
+    figure, axes = helper.plt.subplots()
+    try:
+        helper.check_ocr_box(Image.new("RGB", (70, 30), (255, 0, 0)))
+        assert axes.images[0].get_array()[29, 69].tolist() == [255, 0, 0]
+    finally:
+        helper.plt.close(figure)
+
+
+def test_a_text_box_outside_the_image_reads_nothing(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    regions = []
+    monkeypatch.setattr(
+        reader, "readtext", lambda _self, region, **_kwargs: regions.append(region) or RESULTS
+    )
+    image = detect.np.zeros((30, 70, 3), dtype="uint8")
+    left = [[-20, 5], [-10, 5], [-10, 15], [-20, 15]]
+    above = [[5, -20], [15, -20], [15, -10], [5, -10]]
+    assert [detect.process_text_box(box, image) for box in (left, above)] == [None, None]
+    assert regions == []
+
+
+def test_text_boxes_share_one_reader(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loads = []
+    monkeypatch.setattr(reader, "__init__", lambda self, *_args, **_kwargs: loads.append(self))
+    image = detect.np.zeros((30, 70, 3), dtype="uint8")
+    box = [[10, 5], [30, 5], [30, 15], [10, 15]]
+    for _ in range(3):
+        assert detect.process_text_box(box, image) == ("Save", [8, 3, 32, 17], 0.9)
+    assert len(loads) == 1
+
+
+def test_a_box_of_numpy_numbers_is_x_y_width_height(helper) -> None:
+    for dtype in ("int32", "float32"):
+        box = detect.np.array([10, 20, 30, 40], dtype=dtype)
+        assert tuple(helper.get_xywh(box)) == (10, 20, 30, 40)
+        assert helper.get_xyxy(box) == (10, 20, 40, 60)
+
+
+def test_a_result_takes_the_dump_options_of_pydantic() -> None:
+    result = ParseResult(
+        elements=[],
+        annotated_image_base64="cGl4ZWxz",
+        metadata=ParserMetadata(
+            image_size=(2, 1), num_icons=0, num_text=0, device="cpu", ocr_enabled=True, latency=0
+        ),
+    )
+    image = {"base64": "cGl4ZWxz", "width": 2, "height": 1}
+    assert result.model_dump()["image"] == image
+    dumped = result.model_dump(mode="json")
+    assert dumped["metadata"]["image_size"] == [2, 1] and dumped["image"] == image
+    small = result.model_dump(exclude={"annotated_image_base64", "image"})
+    assert "cGl4ZWxz" not in str(small) and "metadata" in small
+    assert result.model_dump(include={"elements"}) == {"elements": []}
+
+
+def test_the_package_reports_its_own_version() -> None:
+    from importlib.metadata import version
+
+    import som
+
+    assert som.__version__ == version("cua-som")

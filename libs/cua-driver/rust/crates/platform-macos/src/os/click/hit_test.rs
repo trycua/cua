@@ -5,6 +5,7 @@
 //! accessibility when that element takes a press.
 
 use super::element::{in_web_area, suspected, watches_page_after_press, NoopSuspicion};
+use super::press::{Change, PressProbe};
 use crate::{
     ax::{
         bindings::{
@@ -12,6 +13,7 @@ use crate::{
         },
         exact_target::{sheet_target, SheetTarget},
     },
+    events::{AxSignal, AxWait},
     os::{
         guarded::{act_guarded, changes_since},
         menu,
@@ -104,10 +106,14 @@ pub(super) async fn press_under_point(
         // An AXPress or AXFocused write can make a background app self-activate or
         // open a window, so it is guarded and watched like a token press.
         let pressed = target.map(|target| {
+            let probe = match &target {
+                HitTestTarget::Element(el) if !focus_only => PressProbe::before(el, wid),
+                _ => None,
+            };
             let prior_front = read.prior_front();
             let press = || {
                 Ok(dispatch_hit_test_target(
-                    pid, target, focus_only, watch_page,
+                    pid, target, focus_only, watch_page, probe,
                 ))
             };
             let origin = "click.px_hit_test";
@@ -194,6 +200,7 @@ pub(super) fn dispatch_hit_test_target(
     target: HitTestTarget,
     focus_only: bool,
     watch_page: bool,
+    probe: Option<PressProbe>,
 ) -> Option<HitTestPress> {
     match target {
         HitTestTarget::WebPopupItem { item, role } => {
@@ -213,12 +220,21 @@ pub(super) fn dispatch_hit_test_target(
             Some(HitTestPress::WebPopupItem { role, unchanged })
         }
         HitTestTarget::Element(element) => {
-            let delivered = if focus_only {
-                crate::input::ax_actions::focus_element(*element as usize).is_ok()
-            } else {
-                unsafe { perform_action(*element, "AXPress") == kAXErrorSuccess }
-            };
-            delivered.then_some(HitTestPress::Acted)
+            if focus_only {
+                return crate::input::ax_actions::focus_element(*element as usize)
+                    .ok()
+                    .map(|_| HitTestPress::Acted(None));
+            }
+            let wait = AxWait::arm(
+                pid,
+                &[AxSignal::ValueChanged, AxSignal::Title, AxSignal::Selection],
+            );
+            if unsafe { perform_action(*element, "AXPress") } != kAXErrorSuccess {
+                return None;
+            }
+            Some(HitTestPress::Acted(
+                probe.and_then(|p| p.after(&wait, watch_page)),
+            ))
         }
     }
 }
@@ -234,7 +250,8 @@ pub(super) fn hit_test_press(
     let sent = DeliveryOutcome::sent(ActionTransport::MacosAxAction, ActualDelivery::Background)
         .by(action);
     let (sent, suspicion) = match outcome {
-        HitTestPress::Acted => (sent, None),
+        HitTestPress::Acted(Some(change)) => (change.confirm(sent), None),
+        HitTestPress::Acted(None) => (sent, None),
         // A background pointer click would close the popup without choosing.
         HitTestPress::WebPopupItem { role, unchanged } => (
             sent.detail(format!(
@@ -249,7 +266,7 @@ pub(super) fn hit_test_press(
 /// What the background PX hit-test did with the element under the point.
 pub(super) enum HitTestPress {
     /// Pressed or focused the element under the point.
-    Acted,
+    Acted(Option<Change>),
     /// Pressed an item of an open web popup (#7696), and whether the page looked `unchanged` after
     /// it.
     WebPopupItem { role: String, unchanged: bool },

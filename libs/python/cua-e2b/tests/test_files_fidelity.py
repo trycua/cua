@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 import types
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -22,6 +22,7 @@ import pytest
 from e2b import (
     AsyncSandbox,
     FileNotFoundException,
+    FileType,
     InvalidArgumentException,
     SandboxException,
 )
@@ -886,3 +887,22 @@ async def test_a_cancelled_upload_leaves_no_local_copy(backend, monkeypatch, tmp
             break
         await asyncio.sleep(0.01)
     assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_link_to_nothing_has_info_and_can_be_renamed(backend):
+    """`stat` of what it names fails: the link itself is there."""
+    backend.features = frozenset({"fs.run_as", "fs.xattr", "process.run_as"})
+    sb = await AsyncSandbox.create("w")
+    m = backend.machines[sb.sandbox_id]
+    m.files["/tmp/ln"] = b""
+    real = m.stat
+
+    async def stat(path, user=None, *, follow=False):
+        if follow:
+            raise NotFound(f"{path}: no such file")
+        return replace(await real(path, user), type="symlink", symlink_target="gone")
+
+    m.stat = stat
+    assert (await sb.files.get_info("/tmp/ln")).type == FileType.SYMLINK
+    assert (await sb.files.rename("/tmp/ln", "/tmp/moved")).path == "/tmp/moved"
+    assert list(m.files) == ["/tmp/moved"]

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from cua_bench.agents import BaseAgent, AgentResult, FailureMode
 
 if TYPE_CHECKING:
-    from cua_bench.sessions import DesktopSession
+    from cua_bench.computers import DesktopSession
 
 
 class {{class_name}}(BaseAgent):
@@ -39,6 +39,7 @@ class {{class_name}}(BaseAgent):
         task_description: str,
         session: "DesktopSession",
         logging_dir: Path | None = None,
+        tracer=None,
     ) -> AgentResult:
         """Execute the task.
 
@@ -52,6 +53,7 @@ class {{class_name}}(BaseAgent):
             task_description: What the agent should accomplish
             session: Desktop session for computer control
             logging_dir: Optional directory for saving logs/screenshots
+            tracer: Optional trace recorder: tracer.record(event_name, data, [screenshot])
 
         Returns:
             AgentResult with token counts and failure mode

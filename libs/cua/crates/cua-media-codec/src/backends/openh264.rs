@@ -104,10 +104,18 @@ fn native_config(cfg: &EncoderConfig) -> OhConfig {
         .vui(VuiConfig::bt709())
 }
 
+fn open_native(cfg: &EncoderConfig) -> Result<Encoder> {
+    Encoder::with_api_config(api()?, native_config(cfg))
+        .map_err(|e| CodecError::backend(BACKEND, e.to_string()))
+}
+
 /// OpenH264 encoder session.
 pub struct OpenH264Encoder {
     config: EncoderConfig,
     inner: Encoder,
+    /// The library sets itself up on the first frame, and takes no options
+    /// before that.
+    started: bool,
     epoch: EpochState,
     scratch: I420Buffer,
 }
@@ -130,11 +138,10 @@ impl OpenH264Encoder {
                 config.width, config.height
             )));
         }
-        let inner = Encoder::with_api_config(api()?, native_config(config))
-            .map_err(|e| CodecError::backend(BACKEND, e.to_string()))?;
         Ok(Self {
             config: config.clone(),
-            inner,
+            inner: open_native(config)?,
+            started: false,
             epoch: EpochState::new(),
             scratch: I420Buffer::new(config.width, config.height),
         })
@@ -143,22 +150,36 @@ impl OpenH264Encoder {
     fn restart(&mut self, config: &EncoderConfig) -> Result<u64> {
         let fresh = Self::new(config)?;
         self.inner = fresh.inner;
+        self.started = false;
         self.config = config.clone();
         self.scratch = fresh.scratch;
         Ok(self.epoch.restart())
     }
 
     fn set_bitrate_in_place(&mut self, kbps: u32) -> Result<()> {
-        let mut info = openh264_sys2::SBitrateInfo {
-            iLayer: openh264_sys2::SPATIAL_LAYER_ALL,
-            iBitrate: i32::try_from(kbps.saturating_mul(1000)).unwrap_or(i32::MAX),
-        };
-        for option in [
+        let target = (
             openh264_sys2::ENCODER_OPTION_BITRATE,
+            openh264_sys2::SPATIAL_LAYER_ALL,
+        );
+        // The limit that is enforced belongs to the layer; the one for all
+        // layers is only stored.
+        let limit = (
             openh264_sys2::ENCODER_OPTION_MAX_BITRATE,
-        ] {
-            // SAFETY: the encoder is initialized (constructed) and the option
-            // pointer is a live SBitrateInfo for the duration of the call.
+            openh264_sys2::SPATIAL_LAYER_0,
+        );
+        // OpenH264 refuses a target above the limit, also between the calls.
+        let options = if kbps > self.config.bitrate_kbps {
+            [limit, target]
+        } else {
+            [target, limit]
+        };
+        for (option, layer) in options {
+            let mut info = openh264_sys2::SBitrateInfo {
+                iLayer: layer,
+                iBitrate: i32::try_from(kbps.saturating_mul(1000)).unwrap_or(i32::MAX),
+            };
+            // SAFETY: the encoder is constructed and the option pointer is a
+            // live SBitrateInfo for the duration of the call.
             let rc = unsafe {
                 self.inner.raw_api().set_option(
                     option,
@@ -212,6 +233,11 @@ impl VideoEncoder for OpenH264Encoder {
         if config.needs_restart(&self.config) || config.rate_control != self.config.rate_control {
             let epoch = self.restart(config)?;
             return Ok(Reconfigured::Restarted { codec_epoch: epoch });
+        }
+        if !self.started {
+            self.inner = open_native(config)?;
+            self.config = config.clone();
+            return Ok(Reconfigured::InPlace);
         }
         if config.bitrate_kbps != self.config.bitrate_kbps {
             self.set_bitrate_in_place(config.bitrate_kbps)?;
@@ -285,6 +311,7 @@ impl VideoEncoder for OpenH264Encoder {
             .inner
             .encode_at(&slices, ts)
             .map_err(|e| CodecError::backend(BACKEND, e.to_string()))?;
+        self.started = true;
         let frame_type = stream.frame_type();
         if matches!(frame_type, FrameType::Skip | FrameType::Invalid) {
             return Ok(Vec::new());

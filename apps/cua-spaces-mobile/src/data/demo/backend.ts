@@ -22,6 +22,7 @@ import {
   toolRowsFromTool,
   type ToolGroup,
 } from "../thread/phone-protocol";
+import { firstMention } from "../thread/mentions";
 import type { AgentMember, Backend, InputAction, SpaceList, StreamTicket, TaskResult, ThreadEntry, ThreadPage } from "../types";
 import * as D from "./data";
 
@@ -274,14 +275,14 @@ export function createDemoBackend(opts: DemoOptions = {}): Backend & { inputs: I
     // The machine adds the `Repo:` line to the job it posts.
     const text = req.repo ? `${req.message}\n\nRepo: ${req.repo.url}` : req.message;
     const e = D.entry(nextSeq(spaceId), now(), D.ME, text, { clientId: req.client_id });
-    const mention = /@([a-z0-9._-]+)/i.exec(req.message);
+    const mention = firstMention(req.message);
     if (mention) {
-      e.mentions = [mention[1]!];
-      e.task = { to: mention[1]!, session: null };
+      e.mentions = [mention];
+      e.task = { to: mention, session: null };
     }
     st.entries.get(spaceId)!.push(e);
-    if (mention) enqueueReply(spaceId, mention[1]!, e);
-    const r = taskResultFromTool({ space: spaceId, created: !target, entry_seq: e.seq, state: "ready", agent: mention?.[1] ?? null });
+    if (mention) enqueueReply(spaceId, mention, e);
+    const r = taskResultFromTool({ space: spaceId, created: !target, entry_seq: e.seq, state: "ready", agent: mention });
     st.tasks.set(req.client_id, r);
     pendingReq.delete(req.client_id);
     return r;
@@ -367,10 +368,10 @@ export function createDemoBackend(opts: DemoOptions = {}): Backend & { inputs: I
         e.clientId = o.clientId;
         st.posted.set(o.clientId, e);
       }
-      const mention = /@([a-z0-9._-]+)/i.exec(text);
+      const mention = firstMention(text);
       if (mention) {
-        e.mentions = [mention[1]!];
-        e.task = { to: mention[1]!, session: null };
+        e.mentions = [mention];
+        e.task = { to: mention, session: null };
       }
       // Steer: the turn in progress is cut short and this message goes now.
       if (o?.mode === "steer") {
@@ -380,7 +381,7 @@ export function createDemoBackend(opts: DemoOptions = {}): Backend & { inputs: I
         st.live.set(spaceId, []);
       }
       st.entries.get(spaceId)!.push(e);
-      if (mention && !st.controlled.has(spaceId)) enqueueReply(spaceId, mention[1]!, e);
+      if (mention && !st.controlled.has(spaceId)) enqueueReply(spaceId, mention, e);
       return e;
     },
     async answer(spaceId, approval, approve, o) {

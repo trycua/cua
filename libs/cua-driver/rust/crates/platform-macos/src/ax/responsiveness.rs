@@ -136,6 +136,29 @@ impl MessagingTimeout for Ax {
     }
 }
 
+impl Ax {
+    /// One optional read during an action's remaining observation budget.
+    /// A late reply cannot shorten a wait or confirm an effect. Unlike the
+    /// tree walker these short probes have no minimum time slice.
+    pub(crate) fn read_until<T>(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce(AXUIElementRef) -> Option<T>,
+    ) -> Option<T> {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        // Setting a zero timeout would restore the system default.
+        if left.is_zero()
+            || unsafe { AXUIElementSetMessagingTimeout(**self, left.as_secs_f32()) }
+                != kAXErrorSuccess
+        {
+            return None;
+        }
+        let _reset = ElementTimeoutReset::new(self);
+        let value = read(**self)?;
+        (Instant::now() < deadline).then_some(value)
+    }
+}
+
 /// Restores an element's AX messaging timeout to `0.0` on drop so a clamped
 /// per-element timeout never leaks onto a handle retained past this scope.
 /// When [`install_default_messaging_timeout`] has run, `0.0` restores the

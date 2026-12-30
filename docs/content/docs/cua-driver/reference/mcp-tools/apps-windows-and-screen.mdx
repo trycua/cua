@@ -69,6 +69,8 @@ Standalone running entries include only apps with NSApplicationActivationPolicyR
 
 Use this for "is X installed?" as well as "is X running?"; the list includes every installed app. To get an open app's pid and window_id, call list_windows(&#123;app: "Name"&#125;) instead, which also gives per-window state (on-screen, on-current-Space, minimized, window titles). For just opening an app, running or not, call launch_app(&#123;bundle_id: ...&#125;) directly; list_apps is not a prerequisite.
 
+The default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).
+
 </Tab>
 <Tab value="Linux">
 
@@ -85,6 +87,8 @@ List Linux apps, both currently running and installed-but-not-running, with per-
 Running apps come from `/proc`. Installed apps come from XDG Desktop Entry files in $XDG_DATA_HOME/applications and each $XDG_DATA_DIRS entry's applications/ subdir. Entries with `NoDisplay=true` or `Hidden=true` are filtered. A `.desktop` file whose launcher matches a running process (by basename), or whose WM_CLASS a top-level window carries, is merged into a single entry with `running: true`.
 
 Use this for "is X installed?" as well as "is X running?". For per-window state, visibility, geometry, titles, call list_windows instead.
+
+The default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).
 
 </Tab>
 <Tab value="Windows">
@@ -103,6 +107,8 @@ Running apps are derived from visible top-level windows + the foreground pid (mi
 
 Use this for "is X installed?" as well as "is X running?". For per-window state, on-screen, minimized, window titles, call list_windows instead. For just opening an app, running or not, call launch_app(&#123;path: ...&#125;) directly; list_apps is not a prerequisite.
 
+The default_apps summary lists permitted OS handlers and preferred apps by category. Each entry includes name, identifier and source (os_default, running or installed).
+
 </Tab>
 </Tabs>
 
@@ -110,6 +116,7 @@ Use this for "is X installed?" as well as "is X running?". For per-window state,
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="list_apps--defaults_only"></span>`defaults_only` | `boolean` |  | Return only default_apps, skipping the process and window inventory. The apps and processes arrays will be empty. |
 | <span id="list_apps--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
 ### `list_windows`

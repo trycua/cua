@@ -711,8 +711,8 @@ pub(crate) struct KnownSize {
 
 /// What a capture of `window` would measure. An error says why it has to be
 /// taken: the size is not certain, or the capture would be refused. Returns
-/// [`Bounded::TimedOut`] if a single-flight display or parent lookup reaches
-/// `deadline`.
+/// [`Bounded::TimedOut`] if a single-flight display, parent, or panel lookup
+/// reaches `deadline`.
 pub(crate) fn known_window_size_within(
     window: &WindowDescription,
     deadline: Option<Instant>,
@@ -748,7 +748,10 @@ pub(crate) fn known_window_size_within(
     if parent != Some(None) {
         return Bounded::Ready(Err("it has a parent, or none could be read"));
     }
-    if windows::is_open_save_panel(window) {
+    let Bounded::Ready(is_panel) = windows::is_open_save_panel_within(window, deadline) else {
+        return Bounded::TimedOut;
+    };
+    if is_panel {
         return Bounded::Ready(Err("it is an Open or Save panel"));
     }
     if refuse_without_direct_capture_consent().is_err() {

@@ -31,6 +31,8 @@ export class TeleportPickerController {
   #state: PickerState
   #listeners = new Set<() => void>()
   #generation = 0
+  /** The plan or run whose answers count; another app or a newer one ends it. */
+  #flow = 0
   readonly host: TeleportHost
 
   constructor(host: TeleportHost, options: ControllerOptions) {
@@ -56,6 +58,7 @@ export class TeleportPickerController {
   }
 
   dispatch = (event: PickerEvent): void => {
+    if (event.type === "preselect") this.#flow++
     const next = reduce(this.#state, event)
     if (next === this.#state) return
     this.#state = next
@@ -104,21 +107,29 @@ export class TeleportPickerController {
     }
   }
 
+  /** Starts a plan or run; the result says whether its answers are still for what is shown. */
+  #startFlow(step: "planning" | "running"): () => boolean {
+    const flow = ++this.#flow
+    return () => this.#flow === flow && this.#state.step === step
+  }
+
   /** Builds the plan (sizes, installs, consent items). */
   async plan(): Promise<void> {
     const s = this.#state
     if (s.step !== "options" || !canPlan(s) || !s.entry || !s.move) return
+    const current = this.#startFlow("planning")
     this.dispatch({ type: "plan" })
     try {
       const groups = planSensitive(s)
       const plan = await this.host.plan(s.entry, {
         moves: s.move,
-        files: s.files,
+        // The core takes files only with this move; the others leave them behind.
+        files: s.move === "app_with_files" ? s.files : [],
         ...(groups.length ? { sensitiveGroups: groups } : {}),
       })
-      this.dispatch({ type: "planned", plan })
+      if (current()) this.dispatch({ type: "planned", plan })
     } catch (e) {
-      this.dispatch({ type: "failed", message: message(e), cause: e })
+      if (current()) this.dispatch({ type: "failed", message: message(e), cause: e })
     }
   }
 
@@ -127,6 +138,7 @@ export class TeleportPickerController {
     const s = this.#state
     if (s.step !== "consent" || !canConfirm(s) || !s.plan) return
     const plan = s.plan
+    const current = this.#startFlow("running")
     this.dispatch({ type: "confirm" })
     try {
       const report = await this.host.run(
@@ -137,11 +149,13 @@ export class TeleportPickerController {
           saveToKeyvault: s.saveToKeyvault,
           acknowledgeRelayPlaintext: s.acknowledgedRelayPlaintext,
         },
-        (event) => this.dispatch({ type: "progress", event }),
+        (event) => {
+          if (current()) this.dispatch({ type: "progress", event })
+        },
       )
-      this.dispatch({ type: "finished", report })
+      if (current()) this.dispatch({ type: "finished", report })
     } catch (e) {
-      this.dispatch({ type: "failed", message: message(e), cause: e })
+      if (current()) this.dispatch({ type: "failed", message: message(e), cause: e })
     }
   }
 }

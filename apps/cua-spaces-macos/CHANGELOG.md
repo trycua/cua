@@ -1,5 +1,87 @@
 # Changelog
 
+## [0.46.55](https://github.com/trycua/cua/compare/cua-spaces-v0.46.54...cua-spaces-v0.46.55) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-byoc:** keep live hosts on a failed sweep read, serve the AWS share edge's real name ([#11458](https://github.com/trycua/cua/issues/11458)) ([65f0f11](https://github.com/trycua/cua/commit/65f0f115d3c17d72f5d07c9e95c1586d5438479f))
+* **cua-host,cua-cli,cua-sdk:** keep relay tokens on their relay and settings from being lost ([#11442](https://github.com/trycua/cua/issues/11442)) ([d5efda7](https://github.com/trycua/cua/commit/d5efda7a2b561990c9fbc9d4325d6e0f89934708))
+* **media:** keep audio in sync, slow keyframes and the last encoder ([#11456](https://github.com/trycua/cua/issues/11456)) ([9712216](https://github.com/trycua/cua/commit/9712216cfb86d3b8fbb788cf3b09b091eda2b516))
+* **spaces-macos:** bundle cua 0.36.25 in Cua Spaces ([#11457](https://github.com/trycua/cua/issues/11457)) ([b7fed24](https://github.com/trycua/cua/commit/b7fed24832d8da499b17cc15a359251498ac9e61))
+* **spaces:** stop duplicated appends, mixed downloads and lost shared state ([#11444](https://github.com/trycua/cua/issues/11444)) ([6acd1c2](https://github.com/trycua/cua/commit/6acd1c2f3563dbbe9d404926132eb82be3dc8235))
+* **teleport:** ask before every credential export and send complete databases ([#11455](https://github.com/trycua/cua/issues/11455)) ([d7b3434](https://github.com/trycua/cua/commit/d7b3434713468806618c3951b4773a44bc38b7e3))
+
+## [0.46.54](https://github.com/trycua/cua/compare/cua-spaces-v0.46.53...cua-spaces-v0.46.54) (2026-12-30)
+
+
+### Bug Fixes
+
+* **agents:** keep Codex config comments, refresh every skill copy, name finished tool calls ([#11436](https://github.com/trycua/cua/issues/11436)) ([7fb2097](https://github.com/trycua/cua/commit/7fb209746d6d612fcbcd1a0d0e391489ff68276e))
+* **cua-image,cua-disk,cua-daemon-core:** keep image values, build containers and VM consoles intact ([#11430](https://github.com/trycua/cua/issues/11430)) ([ee40e50](https://github.com/trycua/cua/commit/ee40e50748aed59c0900646afcb7716031d9b875))
+* **cua-repo-cache,cua-push,cua-logging,cua-icon-cache:** keep downloads, alerts and logs when processes overlap or state goes stale ([#11438](https://github.com/trycua/cua/issues/11438)) ([7dbeb66](https://github.com/trycua/cua/commit/7dbeb6676a321e5c6bb11dc94304d706dbc8f169))
+* **cua:** recover mesh links and pool takeovers after restarts and repeated submits ([#11437](https://github.com/trycua/cua/issues/11437)) ([c8b7259](https://github.com/trycua/cua/commit/c8b72598cdc880a9cfb36c1b6a6d28bdfa817762))
+* **spaces-macos:** bundle Cua Driver 0.89.0 in Cua Spaces ([#11243](https://github.com/trycua/cua/issues/11243)) ([0ef6e44](https://github.com/trycua/cua/commit/0ef6e44f7da7fdd233d4f2caf1605c7199cda3cb))
+* **spaces:** keep viewer input, presence and media streams working ([#11433](https://github.com/trycua/cua/issues/11433)) ([433d1a6](https://github.com/trycua/cua/commit/433d1a6b75afa2bd1e9744e673d55f12f5ef2060))
+
+## [0.46.53](https://github.com/trycua/cua/compare/cua-spaces-v0.46.52...cua-spaces-v0.46.53) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-auth,cua-keyvault:** end the whole session on sign-out and keep a cut audit log reported ([#11421](https://github.com/trycua/cua/issues/11421)) ([eaf07e9](https://github.com/trycua/cua/commit/eaf07e903d95f98e095f146641f185d91b7ce82e))
+* **cua-volume:** keep names, order and access straight in mounts, sync and replicas ([#11424](https://github.com/trycua/cua/issues/11424)) ([e55257b](https://github.com/trycua/cua/commit/e55257b739e835126484c93089a58e3d7decfbeb))
+* **spaces-macos:** bundle cua 0.36.23 in Cua Spaces ([#11426](https://github.com/trycua/cua/issues/11426)) ([ce60781](https://github.com/trycua/cua/commit/ce60781260ba4df538f9619a7275a1ba8493af7e))
+
+## [0.46.52](https://github.com/trycua/cua/compare/cua-spaces-v0.46.51...cua-spaces-v0.46.52) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua:** keep media streams going through rate changes, losses and bad packets ([#11422](https://github.com/trycua/cua/issues/11422)) ([8465444](https://github.com/trycua/cua/commit/84654444deb2792c12fb804f4586c8edc305119b))
+* **teleport:** only let a bundle write its own app's session files ([#11418](https://github.com/trycua/cua/issues/11418)) ([a91c8e4](https://github.com/trycua/cua/commit/a91c8e41929af303ab6006a82df51f70a5f3ea31))
+
+## [0.46.51](https://github.com/trycua/cua/compare/cua-spaces-v0.46.50...cua-spaces-v0.46.51) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-sdk:** keep teleport consent, transcripts and previews with what they belong to ([#11405](https://github.com/trycua/cua/issues/11405)) ([a8e9029](https://github.com/trycua/cua/commit/a8e9029ffdf9214ce6210b82457f097ddc6164f0))
+* **cua-snapshot-sync:** never ask a cloud metadata service for snapshot files ([#11413](https://github.com/trycua/cua/issues/11413)) ([bd0b64e](https://github.com/trycua/cua/commit/bd0b64ee9e34ccdf97f194d6c51a323d53655320))
+* **cua-vmm,cua-byoc:** block every cloud's metadata endpoints from one list ([#11414](https://github.com/trycua/cua/issues/11414)) ([f3d32d8](https://github.com/trycua/cua/commit/f3d32d8f9114e356d5411b2e64bdcb3cad8774c3))
+
+## [0.46.50](https://github.com/trycua/cua/compare/cua-spaces-v0.46.49...cua-spaces-v0.46.50) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-python:** stop `import cua` downloading the CLI, and close CLI and SDK error gaps ([#11403](https://github.com/trycua/cua/issues/11403)) ([6de6d18](https://github.com/trycua/cua/commit/6de6d186c57cb49d90ed5ab139db5259b2916c12))
+* **netgw,vz,bench:** block more metadata endpoints, keep VM identities and make the bench tools safe to run ([#11408](https://github.com/trycua/cua/issues/11408)) ([9ac7ad9](https://github.com/trycua/cua/commit/9ac7ad9dcd2b87e3ed0351e77e55fbead967023e))
+* **spaces-macos:** bundle cua 0.36.22 in Cua Spaces ([#11410](https://github.com/trycua/cua/issues/11410)) ([29ec108](https://github.com/trycua/cua/commit/29ec1086c480faa2c56ad57d3b34c3749d579f50))
+* **spaces:** harden the desktop apps' processes, crash reports, launch entries and bridge arguments ([#11404](https://github.com/trycua/cua/issues/11404)) ([d5c4c91](https://github.com/trycua/cua/commit/d5c4c9107e88b7d07cb87762b6179a61a26fdb2d))
+
+## [0.46.49](https://github.com/trycua/cua/compare/cua-spaces-v0.46.48...cua-spaces-v0.46.49) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-daemon,cua-volume:** keep warm Spaces, sandbox names and volume access apart ([#11386](https://github.com/trycua/cua/issues/11386)) ([2b18147](https://github.com/trycua/cua/commit/2b181474c5e4bc318468a4a0e1b100f77140ce07))
+* **cua:** keep stopped sandboxes, volume commits and sites apart ([#11391](https://github.com/trycua/cua/issues/11391)) ([03b632a](https://github.com/trycua/cua/commit/03b632a07dba1acac4c27b5eab370857be073945))
+* **spaces:** keep push tokens out of debug output and fix seven app bugs ([#11390](https://github.com/trycua/cua/issues/11390)) ([8f97ea8](https://github.com/trycua/cua/commit/8f97ea8f805a6fcc37e5e079da38c8df2982978b))
+
+## [0.46.48](https://github.com/trycua/cua/compare/cua-spaces-v0.46.47...cua-spaces-v0.46.48) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-auth,cua-keyvault:** keep good sessions and every saved value ([#11383](https://github.com/trycua/cua/issues/11383)) ([a16d0bb](https://github.com/trycua/cua/commit/a16d0bba6e6a6a3ed687b715db8a3b3e1234dd87))
+* **cua-sdk:** keep agent results, placement and network settings right ([#11374](https://github.com/trycua/cua/issues/11374)) ([4fca68f](https://github.com/trycua/cua/commit/4fca68f9b3a6c8693a18619f7c2e0b5d9a4607ec))
+* **cua:** carry exact Keychain secrets and complete browser copies in teleport, keep device names and git references ([#11377](https://github.com/trycua/cua/issues/11377)) ([361a6ac](https://github.com/trycua/cua/commit/361a6acc72c5b1a97a742caa751099dd92213edf))
+* **cua:** recover stream quality after a network change and keep web audio in step ([#11382](https://github.com/trycua/cua/issues/11382)) ([a0a3863](https://github.com/trycua/cua/commit/a0a3863eaa712766cdbd41986bb753bfd2dea110))
+* **spaces-macos:** bundle cua 0.36.21 in Cua Spaces ([#11385](https://github.com/trycua/cua/issues/11385)) ([8fa3b12](https://github.com/trycua/cua/commit/8fa3b1286cd9711b095a48529753dc7d5c66e5f9))
+* **spaces:** bound batch, submit and tool-list requests, and stop hiding threads and Volume errors ([#11378](https://github.com/trycua/cua/issues/11378)) ([4d1b360](https://github.com/trycua/cua/commit/4d1b360de3b70dca0f005f0a88e12163df21195f))
+* **spaces:** stop trusting what a guest says, and never lose a failure ([#11369](https://github.com/trycua/cua/issues/11369)) ([422da54](https://github.com/trycua/cua/commit/422da5467d8f3035aa4b1138bfc7d924d1914c3f))
+
 ## [0.46.47](https://github.com/trycua/cua/compare/cua-spaces-v0.46.46...cua-spaces-v0.46.47) (2026-12-30)
 
 

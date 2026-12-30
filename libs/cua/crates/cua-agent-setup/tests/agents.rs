@@ -999,6 +999,42 @@ fn update_refreshes_outdated_copies_cua_wrote() {
 }
 
 #[test]
+fn update_refreshes_a_copy_its_agent_would_now_be_served_elsewhere() {
+    let t = T::new();
+    let s = t.setup();
+    let skill = ids(&["cua-sandboxes"]);
+    // Cursor alone gets its own folder; Claude Code, set up later, gets one
+    // that Cursor reads too.
+    s.install_skills(&ids(&["cursor"]), &skill, false).unwrap();
+    s.install_skills(&ids(&["claude-code"]), &skill, false)
+        .unwrap();
+    let dest = common::native(t.home.join(".agents/skills/cua-sandboxes"));
+    let old = "---\nname: cua-sandboxes\ndescription: old\n---\n";
+    std::fs::write(dest.join("SKILL.md"), old).unwrap();
+    let state_path = s.state_path().to_path_buf();
+    let mut state: Value = serde_json::from_str(&t.read(&state_path)).unwrap();
+    state["skills"][dest.display().to_string()]["hash"] =
+        json!(cua_agent_setup::hash_dir(&dest).unwrap());
+    std::fs::write(&state_path, state.to_string()).unwrap();
+
+    let out = s.update(None).unwrap();
+    assert!(!t.read(&dest.join("SKILL.md")).contains("description: old"));
+    let row = |dir: &str| {
+        let dir = t.home.join(dir);
+        let o = out.iter().find(|o| o.path.starts_with(&dir)).unwrap();
+        (o.change, o.agents.clone())
+    };
+    assert_eq!(out.len(), 2, "{out:#?}");
+    assert_eq!(row(".agents/skills"), (Change::Updated, ids(&["cursor"])));
+    assert_eq!(
+        row(".claude/skills"),
+        (Change::Unchanged, ids(&["claude-code"]))
+    );
+    let st = s.detect().into_iter().find(|a| a.id == "cursor").unwrap();
+    assert!(st.skills_outdated.is_empty(), "{st:?}");
+}
+
+#[test]
 fn a_skill_the_user_installed_another_way_is_not_outdated() {
     let t = T::new();
     let s = t.setup();

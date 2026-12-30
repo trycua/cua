@@ -97,6 +97,10 @@ def fetch_url(
     try:
         with opener.open(req, timeout=timeout) as r, open(tmp_path, "wb") as f:
             shutil.copyfileobj(r, f, 1 << 20)
+            # read() reports a connection lost halfway as the end of the file.
+            expected = r.headers.get("Content-Length")
+            if expected is not None and f.tell() != int(expected):
+                raise RuntimeError(f"{url}: got {f.tell()} of {expected} bytes")
         _verify(tmp_path, sha256)
         tmp_path.replace(dest)
     except BaseException:

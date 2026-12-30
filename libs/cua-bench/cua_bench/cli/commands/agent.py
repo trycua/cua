@@ -189,8 +189,10 @@ def create_agent_scaffold(name: str, output_dir: str | None = None) -> int:
     print(f"  2. Edit {BOLD}agent.py{RESET} to implement your agent logic")
     print(f"  3. Add dependencies to {BOLD}requirements.txt{RESET}")
     print()
-    print(f"{BOLD}Build and run locally:{RESET}")
-    print(f"  {CYAN}cb agent build ./{name}{RESET}")
-    print(f"  {CYAN}cb run <task> --agent-import-path ./{name}{RESET}")
+    print(f"{BOLD}Run it from {agent_dir.parent}:{RESET}")
+    print(
+        f"  {CYAN}PYTHONPATH=. cb run <task> --agent-import-path "
+        f"{agent_dir.name}.agent:{class_name}{RESET}"
+    )
 
     return 0

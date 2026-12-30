@@ -695,6 +695,8 @@ struct Inner {
     /// their own undo (such as `Spaces::undo`) can still report accurately that
     /// the instance was removed without deleting another create's registry entry.
     discarded_creates: std::sync::Mutex<std::collections::VecDeque<String>>,
+    /// Names forks are being made under now ([`Sandboxes::fork`]).
+    forking: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Creates, finds and manages sandboxes across providers. Cheap to clone.
@@ -752,6 +754,7 @@ impl SandboxesBuilder {
                 state: self.state_dir.map(StateStore::new).unwrap_or_default(),
                 http: HttpClient::new(),
                 discarded_creates: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                forking: Default::default(),
             }),
         }
     }
@@ -885,6 +888,26 @@ impl Sandboxes {
         self.create_inner(options, None).await
     }
 
+    /// Refuses a create whose name is recorded for a sandbox somewhere else
+    /// (`local:box` when `aws:box` exists): both would share one state file,
+    /// and the one recorded last would leave the other running unrecorded.
+    fn check_name_free_elsewhere(&self, o: &CreateOptions) -> Result<()> {
+        let Some(other) = o.name.as_deref().and_then(|n| self.inner.state.load(n)) else {
+            return Ok(());
+        };
+        let same = match o.provider {
+            ProviderKind::Contrib => {
+                contrib::contrib_of(&other).map(|(word, _)| word) == o.contrib.as_deref()
+            }
+            kind => provider_of(&other) == kind,
+        };
+        if same {
+            Ok(())
+        } else {
+            Err(crate::state::name_taken(&other))
+        }
+    }
+
     async fn create_inner(
         &self,
         mut options: CreateOptions,
@@ -899,6 +922,7 @@ impl Sandboxes {
         }
         report(Progress::phase(Phase::Preparing).detail(&options.image));
         options.apply_placement()?;
+        self.check_name_free_elsewhere(&options)?;
         options.validate_sidecars()?;
         if options.disk_gb.is_some_and(|g| g > 0) && options.provider != ProviderKind::Local {
             return Err(Error::InvalidArgument(
@@ -1268,7 +1292,10 @@ impl Sandboxes {
                 let word = plan.contrib.clone().unwrap_or_default();
                 let removed = match self.contrib_provider(&word) {
                     Ok(p) => p.abort_create(&name).await.map(|()| {
-                        let _ = self.inner.state.delete(&name);
+                        let _ = self.inner.state.delete_ref(&SandboxRef::Contrib {
+                            provider: word.clone(),
+                            name: name.clone(),
+                        });
                         true
                     }),
                     Err(e) => Err(e),
@@ -1659,7 +1686,7 @@ impl Sandboxes {
         if only_if_absent {
             self.inner.state.save_if_absent(&state)
         } else {
-            self.inner.state.save(&state).map(|()| true)
+            self.inner.state.save_in_place(&state).map(|()| true)
         }
     }
 
@@ -2395,7 +2422,7 @@ impl Sandboxes {
                 let rt = self.local()?;
                 let inst = rt.resume(name).await?;
                 self.record_or_fetch_endpoints(rt, name, &inst).await?;
-                self.inner.state.set_status(name, "running")?;
+                self.record_running(name)?;
                 // A resumed VM reports running once it has an address; what
                 // its create waited for (a Space's cua-spacesd: 20 to 40 s
                 // later in a macOS guest) comes after. Resume waits for the
@@ -2647,7 +2674,7 @@ impl Sandboxes {
                 rt.stop(name).await?;
                 let inst = rt.resume(name).await?;
                 self.record_or_fetch_endpoints(rt, name, &inst).await?;
-                self.inner.state.set_status(name, "running")?;
+                self.record_running(name)?;
                 // Restarted means answering, as a resume and a resize are
                 // waited for: a VM's resume returns while its guest boots.
                 self.wait_recorded_probes(name).await
@@ -2679,7 +2706,7 @@ impl Sandboxes {
                     }
                     Ok(())
                 })?;
-                self.inner.state.set_status(name, "running")?;
+                self.record_running(name)?;
                 self.wait_recorded_probes(name).await
             }
             (kind, s) => Err(Error::Unsupported {
@@ -2795,7 +2822,7 @@ impl Sandboxes {
                     if let Ok(ep) = rt.endpoints(name).await {
                         self.record_endpoints_map(name, &ep)?;
                     }
-                    return self.inner.state.set_status(name, "running");
+                    return self.record_running(name);
                 }
                 self.resume(name).await
             }
@@ -2859,6 +2886,27 @@ impl Sandboxes {
         self.inner.state.delete(name)
     }
 
+    /// Deletes the sandbox `r` names. Unlike [`Self::delete`] it never
+    /// touches another one whose record has the same name: a local instance
+    /// with no record of its own beside `aws:box` is `local:box`, and only
+    /// that instance goes.
+    pub async fn delete_ref(&self, r: &SandboxRef) -> Result<()> {
+        match (self.inner.state.load(r.name()), r) {
+            (Some(s), _) if state_ref(&s) == *r => self.delete(r.name()).await,
+            (Some(_), SandboxRef::Local { name }) => {
+                self.local()?.delete(name).await.map_err(|e| match e {
+                    crate::RuntimeError::NotFound(_) => Error::NotFound(r.to_string()),
+                    e => e.into(),
+                })?;
+                self.inner.state.remove_lease(name)?;
+                self.release_holds(name).await;
+                Ok(())
+            }
+            (None, SandboxRef::Local { name }) => self.delete(name).await,
+            _ => Err(Error::NotFound(r.to_string())),
+        }
+    }
+
     /// Extends a provider sandbox's lifetime.
     pub async fn keep_alive(&self, name: &str, duration: Duration) -> Result<()> {
         match self.kind_of(name)? {
@@ -2914,22 +2962,12 @@ impl Sandboxes {
     /// When a local sandbox expires ([`Self::set_local_expiry`]), if it has
     /// a lifetime. One recorded past the year 9999 never ends: none.
     pub fn local_expiry(&self, name: &str) -> Option<(std::time::SystemTime, LocalExpiry)> {
-        let raw = self.inner.state.load_raw(name)?;
-        let at = raw
-            .get(EXPIRES_AT_FIELD)?
-            .as_u64()
-            .filter(|at| *at <= MAX_EXPIRES_AT)?;
-        let action = raw
-            .get(ON_EXPIRE_FIELD)
-            .and_then(Value::as_str)
-            .and_then(LocalExpiry::parse)
-            .unwrap_or_default();
-        Some((std::time::UNIX_EPOCH + Duration::from_secs(at), action))
+        expiry_in(&self.inner.state.load_raw(name)?)
     }
 
     /// Local sandboxes whose lifetime ended at or before `now` and that are
-    /// not handled yet (a suspended one whose action was `suspend` is
-    /// done), with what to do to each.
+    /// not handled yet (one that is off already and whose action is `suspend`
+    /// is done), with what to do to each.
     pub fn expired_local(&self, now: std::time::SystemTime) -> Vec<(String, LocalExpiry)> {
         self.inner
             .state
@@ -2938,14 +2976,32 @@ impl Sandboxes {
             .filter(|s| provider_of(s) == ProviderKind::Local)
             .filter_map(|s| {
                 let (at, action) = self.local_expiry(s.name())?;
-                let done = action == LocalExpiry::Suspend && s.status() == "suspended";
+                let done = action == LocalExpiry::Suspend && is_off(&s);
                 (at <= now && !done).then(|| (s.name().to_string(), action))
             })
             .collect()
     }
 
-    /// Clears a local sandbox's lifetime (after a `suspend` expiry was
-    /// resumed, for example).
+    /// Records that `name` was turned on. A lifetime that turned it off
+    /// ([`LocalExpiry::Suspend`]) has done its work and goes: kept, it would
+    /// turn the sandbox off again at once.
+    fn record_running(&self, name: &str) -> Result<()> {
+        self.inner.state.modify(name, |s| {
+            let was_off = is_off(s);
+            s.set_status("running");
+            let SandboxState::Local(l) = s;
+            if was_off
+                && let Some((at, LocalExpiry::Suspend)) = expiry_in(&l.extra)
+                && at <= std::time::SystemTime::now()
+            {
+                l.extra.remove(EXPIRES_AT_FIELD);
+                l.extra.remove(ON_EXPIRE_FIELD);
+            }
+            Ok(())
+        })
+    }
+
+    /// Clears a local sandbox's lifetime.
     pub fn clear_local_expiry(&self, name: &str) -> Result<()> {
         self.inner.state.modify(name, |s| {
             let SandboxState::Local(l) = s;
@@ -2969,6 +3025,25 @@ const EXPIRES_AT_FIELD: &str = "expires_at_unix";
 /// The latest [`EXPIRES_AT_FIELD`]: 9999-12-31T23:59:59Z, the last second RFC
 /// 3339 can write and one every system clock can hold.
 const MAX_EXPIRES_AT: u64 = 253_402_300_799;
+/// The lifetime the fields of a state file record, if any.
+fn expiry_in(raw: &Map<String, Value>) -> Option<(std::time::SystemTime, LocalExpiry)> {
+    let at = raw
+        .get(EXPIRES_AT_FIELD)?
+        .as_u64()
+        .filter(|at| *at <= MAX_EXPIRES_AT)?;
+    let action = raw
+        .get(ON_EXPIRE_FIELD)
+        .and_then(Value::as_str)
+        .and_then(LocalExpiry::parse)
+        .unwrap_or_default();
+    Some((std::time::UNIX_EPOCH + Duration::from_secs(at), action))
+}
+
+/// Whether the record says it is suspended or stopped.
+fn is_off(s: &SandboxState) -> bool {
+    crate::PowerState::parse(s.status()).is_some_and(crate::PowerState::is_off)
+}
+
 /// State-file field: what happens then (`delete` or `suspend`).
 const ON_EXPIRE_FIELD: &str = "on_expire";
 
@@ -3013,6 +3088,14 @@ impl SandboxState {
     /// or `direct:<host:port>` for a remembered connection).
     pub fn sandbox_ref(&self) -> SandboxRef {
         state_ref(self)
+    }
+
+    /// Whether `other` records a sandbox in the same place: this machine,
+    /// the same provider, or by address.
+    pub(crate) fn shares_place(&self, other: &SandboxState) -> bool {
+        provider_of(self) == provider_of(other)
+            && contrib::contrib_of(self).map(|(word, _)| word)
+                == contrib::contrib_of(other).map(|(word, _)| word)
     }
 }
 
@@ -4108,25 +4191,26 @@ impl Sandbox {
 
     /// Deletes: removes the instance, and the state file.
     pub async fn delete(self) -> Result<()> {
+        let state = &self.mgr.inner.state;
         match &self.target {
             Target::Local { .. } => {
                 match self.mgr.local()?.delete(&self.name).await {
                     Ok(()) | Err(crate::RuntimeError::NotFound(_)) => {}
                     Err(e) => return Err(e.into()),
                 }
-                self.mgr.inner.state.delete(&self.name)?;
-                self.mgr.inner.state.remove_lease(&self.name)?;
+                state.delete_ref(&self.sandbox_ref())?;
+                state.remove_lease(&self.name)?;
                 self.mgr.release_holds(&self.name).await;
             }
             Target::Direct { .. } => {
                 if !self.ephemeral {
-                    self.mgr.inner.state.delete(&self.name)?;
+                    state.delete_ref(&self.sandbox_ref())?;
                 }
             }
             Target::Contrib { provider, instance } => {
                 provider.0.delete(&instance.id).await?;
                 if !self.ephemeral {
-                    self.mgr.inner.state.delete(&self.name)?;
+                    state.delete_ref(&self.sandbox_ref())?;
                 }
             }
         }

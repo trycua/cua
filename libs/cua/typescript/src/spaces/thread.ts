@@ -14,7 +14,8 @@
 // and it never needs more than the handles it is given).
 import type { SpaceCreateOptions, SpaceLike, SpacesLike } from "../native/index.js"
 import { SpacesError, type SpacesErrorOptions, toSpacesError, wrapErrors } from "./errors.js"
-import { type AgentStatus, type StateEvent, type ThreadEvent, type ThreadStatus, TranscriptAdapter } from "./events.js"
+import { type AgentStatus, type ThreadEvent, type ThreadStatus, TranscriptAdapter } from "./events.js"
+import { timerDelay } from "./timer.js"
 
 /** Agent CLIs the Spaces runtime can start (the contract's `AGENT_IDS`). */
 export type AgentId =
@@ -393,22 +394,13 @@ export class Thread {
     const maxPolls = options.maxPolls ?? 600
     const interval = options.intervalMs ?? 1000
     let last: AgentStatus | undefined
-    let seq = 0
     for (let poll = 0; poll < maxPolls; poll++) {
       if (options.signal?.aborted) return
       const s = await this.status(options.tail ?? 200)
       for (const event of this.adapter.ingest(s.transcript)) yield event
       if (s.status !== last) {
         last = s.status
-        const state: StateEvent = {
-          kind: "state",
-          state: s.status,
-          reason: s.reason,
-          seq: 1_000_000 + seq++,
-          observedAt: new Date().toISOString(),
-          derived: false,
-        }
-        yield state
+        yield this.adapter.state(s.status, s.reason)
       }
       if (SETTLED.has(s.status)) return
       await pause(interval, options.signal)
@@ -446,7 +438,7 @@ function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
       signal?.removeEventListener("abort", done)
       resolve()
     }
-    const timer = setTimeout(done, ms)
+    const timer = setTimeout(done, timerDelay(ms))
     if (signal?.aborted) done()
     else signal?.addEventListener("abort", done, { once: true })
   })

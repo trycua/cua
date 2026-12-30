@@ -78,7 +78,10 @@ enum DetachedVMRunner {
   /// environment, because other local users can read process arguments.
   static func childArguments(from arguments: [String]) -> [String] {
     var childArguments: [String] = []
-    var iterator = Array(arguments.dropFirst()).makeIterator()
+    // Everything from `--` on is positional, whatever it looks like.
+    let passed = arguments.dropFirst()
+    let options = passed.prefix { $0 != "--" }
+    var iterator = options.makeIterator()
     while let argument = iterator.next() {
       switch argument {
       case "--detach":
@@ -99,7 +102,7 @@ enum DetachedVMRunner {
       childArguments += ["--display", "none"]
     }
 
-    return childArguments
+    return childArguments + passed.dropFirst(options.count)
   }
 
   /// `<vm>.log` in `~/Library/Logs/lume`, or `~/Library/Logs/lume-local` for

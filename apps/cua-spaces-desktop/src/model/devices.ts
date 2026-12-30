@@ -40,9 +40,9 @@ export function computerName(platform: NodeJS.Platform = process.platform): stri
 
 /**
  * A computer name as a person reads it, the cua service's rule (`cua_host` `person_name`): kept when it has spaces or
- * no dots ("Dana's MacBook Pro", "studio"); a network host name keeps its first part ("j17-2.example-host.com" ->
- * "j17-2", "Mac.localdomain" -> "Mac"); an IP address stays whole. A hosted Mac's Computer Name is often its full host
- * name, which the lists cut off. The person can rename the computer afterwards.
+ * no dots ("Dana's MacBook Pro", "studio"); a network host name keeps its first part ("mac-mini-01.example.com" ->
+ * "mac-mini-01", "Mac.localdomain" -> "Mac"); an IP address stays whole. A hosted Mac's Computer Name is often its full
+ * host name, which the lists cut off. The person can rename the computer afterwards.
  */
 export function personName(raw: string): string {
   let name = raw.trim();

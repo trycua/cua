@@ -3980,7 +3980,9 @@ impl Runtime for QemuRuntime {
         // A scan for golden snapshots in use must not miss the member while
         // its directory moves.
         let hold = self.hold_goldens().await?;
-        std::fs::rename(&from, &to)?;
+        crate::tree::rename(&tree_key(member), &tree_key(new_name), &to, || {
+            Ok(std::fs::rename(&from, &to)?)
+        })?;
         // The member's QEMU re-opens its images through the alias.
         self.point_alias(member, &to)?;
         let moved = |p: &Path| match p.strip_prefix(&from) {

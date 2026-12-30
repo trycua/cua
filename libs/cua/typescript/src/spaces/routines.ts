@@ -713,7 +713,7 @@ export class RoutineStore {
           this.ticking = false
         }
       }
-      if (current()) this.timer = setTimeout(loop, intervalMs)
+      if (current()) this.timer = setTimeout(loop, timerDelay(intervalMs))
     }
     this.timer = setTimeout(loop, 0)
   }

@@ -1445,10 +1445,10 @@ impl Runtime {
             // A local record whose VM or container is gone, or a local
             // instance with no state file: the manager removes what is left.
             Err(e) => {
-                let state_name = Self::state_name(&key);
                 if self.owns_state(&key) || key.starts_with("local:") {
                     self.forget(&key).await;
-                    return match self.inner.sandboxes.delete(&state_name).await {
+                    let r = SandboxRef::parse(&key)?;
+                    return match self.inner.sandboxes.delete_ref(&r).await {
                         Err(cua_sandbox_core::Error::NotFound(_)) => Err(e),
                         r => Ok(r?),
                     };

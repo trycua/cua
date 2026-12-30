@@ -259,7 +259,13 @@ public final class LiveStreamInputView: NSView {
 
     public override func mouseDown(with event: NSEvent) { beginDrag(event, button: .left) }
     public override func rightMouseDown(with event: NSEvent) { beginDrag(event, button: .right) }
-    public override func otherMouseDown(with event: NSEvent) { beginDrag(event, button: .middle) }
+    public override func otherMouseDown(with event: NSEvent) {
+        if Self.isMiddle(event) { beginDrag(event, button: .middle) }
+    }
+
+    /// The wire has no back or forward button (3 and 4), and one sent as the
+    /// middle button pastes or closes a tab. The HTML5 viewer drops them too.
+    private static func isMiddle(_ event: NSEvent) -> Bool { event.buttonNumber == 2 }
 
     private func beginDrag(with event: NSEvent, button: PointerButton) { beginDrag(event, button: button) }
 
@@ -292,7 +298,9 @@ public final class LiveStreamInputView: NSView {
 
     public override func mouseUp(with event: NSEvent) { endDrag(event, button: .left) }
     public override func rightMouseUp(with event: NSEvent) { endDrag(event, button: .right) }
-    public override func otherMouseUp(with event: NSEvent) { endDrag(event, button: .middle) }
+    public override func otherMouseUp(with event: NSEvent) {
+        if Self.isMiddle(event) { endDrag(event, button: .middle) }
+    }
 
     private func endDrag(_ event: NSEvent, button: PointerButton) {
         guard isInteractive, let index = heldButtons.firstIndex(of: button) else { return }

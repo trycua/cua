@@ -1027,7 +1027,7 @@ class AsyncSandbox(SandboxApi):
         _wire.metrics_window(start, end)
         if self._killed or (self._paused and not await self._refresh_paused()):
             return []
-        if end is not None and _aware(end) < self._started_at:
+        if end is not None and end.astimezone() < self._started_at:
             return []
         try:
             return [await self._sample()]
@@ -1134,7 +1134,9 @@ class AsyncSandbox(SandboxApi):
         return self._lifecycle.get("on_timeout", "kill") == "kill" and self._ended()
 
     async def _resume_if_paused(self) -> None:
-        if self._paused:
+        # The daemon pauses a sandbox whose lifetime has passed, and tells no handle.
+        over = self._end_at is not None and _aware(self._end_at) <= datetime.now(timezone.utc)
+        if (self._paused or over) and not await self._refresh_paused() and self._paused:
             await self.connect()
 
     async def _home_of(self, user: Optional[str]) -> str:

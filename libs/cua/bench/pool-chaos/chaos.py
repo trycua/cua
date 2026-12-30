@@ -83,6 +83,11 @@ DAEMON = '"$(command -v cua) daemon start"'
 DAEMON_PID = """$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$CUA_HOME/daemon.json" 2>/dev/null)"""
 
 
+# A pattern for `pgrep -f` / `pkill -f` starts with a bracket ("[c]ua"): the
+# shell that runs the command has the pattern on its own command line, and
+# would otherwise stop or kill itself first.
+
+
 def daemon_up(n):
     # The host's cua-spacesd also starts the daemon on its next request.
     n.sh(f"kill -0 {DAEMON_PID} 2>/dev/null || (cd {n.w} && (nohup \"$(command -v cua)\" daemon start --foreground >> {n.w}/daemon.log 2>&1 &))")
@@ -96,10 +101,10 @@ def fault(n, kind, rng):
         n.sh(f"kill -9 {DAEMON_PID}; true")
         return "kill -9 the cua daemon", lambda: daemon_up(n)
     if kind == "kill_spacesd":
-        n.sh(f"pkill -9 -f 'cua-spacesd.*{w}' ; true")
+        n.sh(f"pkill -9 -f '[c]ua-spacesd.*{w}' ; true")
         return "kill -9 the host's cua-spacesd", lambda: n.sh(f"bash {w}/host-again.sh")
     if kind == "stop":
-        pids = f"{DAEMON_PID} $(pgrep -f 'cua-spacesd.*{w}' | tr '\\n' ' ')"
+        pids = f"{DAEMON_PID} $(pgrep -f '[c]ua-spacesd.*{w}' | tr '\\n' ' ')"
         n.sh(f"kill -STOP {pids}")
         return "SIGSTOP the whole stack (asleep)", lambda: n.sh(f"kill -CONT {pids}")
     if kind == "stale":
@@ -114,8 +119,8 @@ def fault(n, kind, rng):
         return "Provide Spaces off mid-job", lambda: n.sh("cua host config --provide-spaces on")
     if kind == "tunnel":
         # The path to the relay drops and comes back on a new port.
-        n.sh(f"pkill -STOP -f 'tunnel.sh' ; pkill -f 'ssh .*-L 127.0.0.1:8080' ; true")
-        return "path to the relay lost, back on a new port", lambda: n.sh("pkill -CONT -f 'tunnel.sh'; true")
+        n.sh("pkill -STOP -f '[t]unnel.sh' ; pkill -f '[s]sh .*-L 127.0.0.1:8080' ; true")
+        return "path to the relay lost, back on a new port", lambda: n.sh("pkill -CONT -f '[t]unnel.sh'; true")
     if kind == "partition":
         oneway = rng.random() < 0.5
         n.sh(f"sudo iptables -I OUTPUT -d {relay_ip} -j DROP" + ("" if oneway else f" && sudo iptables -I INPUT -s {relay_ip} -j DROP"))
@@ -134,8 +139,8 @@ def fault(n, kind, rng):
         n.sh(f"fallocate -l $(( $(df --output=avail -B1 {w} | tail -1) - 50*1024*1024 )) {w}/fill.bin")
         return "disk full", lambda: n.sh(f"rm -f {w}/fill.bin")
     if kind == "mem":
-        n.sh(f"(nohup stress-ng --vm 2 --vm-bytes 85% --timeout 600s > /dev/null 2>&1 &)")
-        return "memory pressure", lambda: n.sh("pkill -f stress-ng; true")
+        n.sh("(nohup stress-ng --vm 2 --vm-bytes 85% --timeout 600s > /dev/null 2>&1 &)")
+        return "memory pressure", lambda: n.sh("pkill -f '[s]tress-ng'; true")
     if kind == "kill_relay":
         n.sh("sudo systemctl kill -s KILL sp-relay")
         return "kill -9 the relay (restarts itself)", lambda: None
@@ -302,14 +307,16 @@ def main():
             except Exception as e:  # a fault that could not be injected
                 hist.add("fault_error", node=n.name, fault=f, error=str(e)[-300:])
         dur = rng.uniform(15, 90)
-        time.sleep(dur)
-        for n, f, heal in heals:
-            try:
-                if heal:
-                    heal()
-                hist.add("heal", node=n.name, fault=f, after_s=round(dur))
-            except Exception as e:
-                hist.add("heal_error", node=n.name, fault=f, error=str(e)[-300:])
+        try:
+            time.sleep(dur)
+        finally:  # also when the run is interrupted: no machine stays broken
+            for n, f, heal in heals:
+                try:
+                    if heal:
+                        heal()
+                    hist.add("heal", node=n.name, fault=f, after_s=round(dur))
+                except Exception as e:
+                    hist.add("heal_error", node=n.name, fault=f, error=str(e)[-300:])
         time.sleep(rng.uniform(20, 60))
     stop.set()
     hist.add("workload_stopped")

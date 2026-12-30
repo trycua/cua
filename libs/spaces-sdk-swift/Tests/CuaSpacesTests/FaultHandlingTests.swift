@@ -375,6 +375,21 @@ private func eventually(_ what: String, _ check: () async -> Bool) async {
         }
     }
 
+    /// 2026-12-04 is a Friday, which is the weekend in Israel's region
+    /// settings. A weekday schedule runs Monday to Friday on every Mac.
+    @Test(arguments: ["en_US", "he_IL"])
+    func aWeekdayScheduleRunsOnFridayInEveryRegion(_ region: String) {
+        var calendar = Self.utc
+        calendar.locale = Locale(identifier: region)
+        var schedule = ScheduledAgent(title: "t", prompt: "p", cadence: .weekdaysAt(hour: 9, minute: 0))
+        schedule.lastFired = Self.at("2026-12-03T09:00:10Z")
+        #expect(Scheduler.isDue(schedule, at: Self.at("2026-12-04T09:00:30Z"), calendar: calendar))
+        schedule.lastFired = Self.at("2026-12-04T09:00:30Z")
+        for weekend in ["2026-12-05T09:00:30Z", "2026-12-06T09:00:30Z"] {
+            #expect(!Scheduler.isDue(schedule, at: Self.at(weekend), calendar: calendar))
+        }
+    }
+
     @Test func aStoppedSchedulerStartsNoMoreRuns() async throws {
         let gate = Flag()
         let script = Script { tool, _ in

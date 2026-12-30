@@ -546,6 +546,40 @@ struct ImageCacheLockTests {
         #expect(!FileManager.default.fileExists(atPath: used.path))
     }
 
+    /// `ghcr.io/org/team/image` belongs to the organization `org/team`.
+    @Test("prune keeps an entry in use of an organization with several parts")
+    func prunesNestedOrganizations() throws {
+        let workspace = try Workspace()
+        let hex = String(repeating: "a", count: 64)
+        let used = try makeEntry("team/sha256_\(hex)", in: workspace)
+        let old = try makeEntry("team/sha256_old", in: workspace)
+        let direct = try makeEntry("sha256_direct", in: workspace)
+        var lock = try ImageCacheLock.tryAcquire(entry: used, in: workspace.cache)
+        #expect(lock != nil)
+
+        #expect(try pruneImageCache(at: workspace.cache) == 1)
+        #expect(FileManager.default.fileExists(atPath: used.appendingPathComponent("metadata.json").path))
+        #expect(!FileManager.default.fileExists(atPath: old.path))
+        #expect(!FileManager.default.fileExists(atPath: direct.path))
+
+        lock = nil
+        #expect(try pruneImageCache(at: workspace.cache) == 0)
+        #expect(!FileManager.default.fileExists(atPath: used.path))
+    }
+
+    @Test("organizations that share their last part do not wait for each other")
+    func locksAreSeparate() throws {
+        let workspace = try Workspace()
+        let entries = ["a/team", "b/team", "team"].map {
+            workspace.cache.appendingPathComponent("\($0)/sha256_e")
+        }
+        let locks = try entries.map { try ImageCacheLock.tryAcquire(entry: $0, in: workspace.cache) }
+        #expect(locks.allSatisfy { $0 != nil })
+        let second = try entries.map { try ImageCacheLock.tryAcquire(entry: $0, in: workspace.cache) }
+        #expect(second.allSatisfy { $0 == nil })
+        withExtendedLifetime(locks) {}
+    }
+
     @Test("a second pull waits for the entry, and cancelling ends the wait")
     func waiting() async throws {
         let workspace = try Workspace()

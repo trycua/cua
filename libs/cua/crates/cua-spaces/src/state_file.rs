@@ -37,3 +37,25 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(e) => Err(e.into()),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Runs `change` while another process (its lock on `path` is all this one
+    /// sees of it) writes `theirs` there: `change` has to wait for it.
+    pub(crate) fn changed_beside(path: &Path, theirs: &[u8], change: impl FnOnce() + Send) {
+        let other = super::lock(path).unwrap();
+        std::thread::scope(|s| {
+            let ours = s.spawn(change);
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            while !ours.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!ours.is_finished(), "it did not wait for the other process");
+            std::fs::write(path, theirs).unwrap();
+            drop(other);
+        });
+    }
+}

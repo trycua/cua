@@ -163,6 +163,10 @@ impl VideoDecoder {
                         frame.height
                     ));
                 }
+                // The whole picture is here, so no keyframe is missing. H.264
+                // after it starts over from one.
+                self.keyframe_arrived();
+                self.codec_epoch = None;
                 Ok(VideoOutcome::Frame(decoded(
                     &frame,
                     frame.width,
@@ -265,7 +269,8 @@ pub struct PcmFrame {
     pub channels: u16,
     /// Media-clock time of the first sample (µs).
     pub pts_us: u64,
-    /// The frame was synthesized by packet-loss concealment.
+    /// The packet was lost: the frame was rebuilt from FEC data or
+    /// synthesized by packet-loss concealment.
     pub concealed: bool,
     pub samples: Vec<i16>,
 }
@@ -285,6 +290,9 @@ pub struct EncodedAudio<'a> {
 
 struct Track {
     decoder: Box<dyn AudioDecoder>,
+    codec: AudioCodecKind,
+    /// Packets carry a copy of the frame before them.
+    fec: bool,
     config_epoch: u8,
     format: AudioFormat,
     last_sequence: Option<u32>,
@@ -336,6 +344,8 @@ impl AudioDecoders {
             config.track_id,
             Track {
                 decoder,
+                codec,
+                fec: config.fec,
                 config_epoch: config.config_epoch,
                 format,
                 last_sequence: None,
@@ -355,8 +365,9 @@ impl AudioDecoders {
         self.configure(&config)
     }
 
-    /// Decode one packet. Unknown tracks and stale config epochs yield
-    /// nothing; short gaps are concealed first.
+    /// Decode one packet. Unknown tracks, stale config epochs and PCM of the
+    /// wrong length yield nothing; short gaps are filled first, from the
+    /// packet's FEC data where it has some and by concealment otherwise.
     pub fn decode(&mut self, packet: EncodedAudio<'_>) -> Vec<PcmFrame> {
         let Some(track) = self.tracks.get_mut(&packet.track_id) else {
             return Vec::new();
@@ -366,6 +377,11 @@ impl AudioDecoders {
         }
         let mut out = Vec::new();
         let frame_samples = usize::from(packet.frame_samples);
+        if track.codec == AudioCodecKind::PcmS16le
+            && packet.data.len() != frame_samples * usize::from(track.format.channels) * 2
+        {
+            return out;
+        }
         let frame_us = u64::from(packet.frame_samples) * 1_000_000
             / u64::from(track.format.sample_rate.max(1));
         let restarted = track_restarted(packet.discontinuity, packet.pts_us, track.last_pts_us);
@@ -376,8 +392,15 @@ impl AudioDecoders {
                 return out;
             }
             if !packet.discontinuity && (1..=MAX_CONCEALED_FRAMES).contains(&gap) {
+                let has_fec = track.fec && !packet.dtx && !packet.data.is_empty();
                 for index in 0..gap {
-                    if let Ok(samples) = track.decoder.conceal(frame_samples) {
+                    // FEC data covers only the frame right before the packet.
+                    let rebuilt = if has_fec && index == gap - 1 {
+                        track.decoder.decode_fec(packet.data, frame_samples)
+                    } else {
+                        track.decoder.conceal(frame_samples)
+                    };
+                    if let Ok(samples) = rebuilt {
                         out.push(PcmFrame {
                             track_id: packet.track_id,
                             sample_rate: track.format.sample_rate,
@@ -414,7 +437,7 @@ impl AudioDecoders {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_media_codec::audio::codec::open_audio_encoder;
+    use cua_media_codec::audio::codec::{open_audio_encoder, OpusApplication};
     use cua_media_codec::types::{EncoderConfig, VideoCodec, VideoFrame};
 
     fn h264_stream(frames: usize) -> Vec<(bool, Vec<u8>)> {
@@ -606,6 +629,26 @@ mod tests {
     }
 
     #[test]
+    fn a_bgra_stream_asks_for_no_keyframe_and_h264_after_it_does() {
+        let mut decoder = VideoDecoder::new();
+        let pixels = vec![1u8; 64 * 48 * 4];
+        let bgra = |sequence| EncodedVideo {
+            codec: "bgra",
+            ..encoded(sequence, true, &pixels)
+        };
+        decoder.decode(bgra(0)).unwrap();
+        assert!(!decoder.poll_keyframe_request(Instant::now()));
+        // The same epoch number, and no reference picture yet.
+        let stream = h264_stream(2);
+        assert_eq!(
+            decoder.decode(encoded(1, false, &stream[1].1)).unwrap(),
+            VideoOutcome::NeedKeyframe
+        );
+        decoder.decode(bgra(2)).unwrap();
+        assert!(!decoder.poll_keyframe_request(Instant::now()));
+    }
+
+    #[test]
     fn a_bgra_size_that_overflows_or_is_zero_is_an_error() {
         for (width, height) in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (0, 0), (0, 5)] {
             let frame = EncodedVideo {
@@ -707,6 +750,110 @@ mod tests {
         assert_eq!(packet(false, 6, 2_020_000), 1);
         // A reordered packet from before the restart stays dropped.
         assert_eq!(packet(true, 4, 1_980_000), 0);
+    }
+
+    #[test]
+    fn a_pcm_packet_of_the_wrong_length_is_dropped() {
+        let mut decoders = AudioDecoders::new();
+        decoders
+            .configure(&AudioConfig {
+                codec: AudioCodecName::PcmS16le,
+                ..opus_track(1)
+            })
+            .unwrap();
+        let mut packet = |sequence, bytes: usize| {
+            decoders.decode(EncodedAudio {
+                track_id: 1,
+                sequence,
+                pts_us: u64::from(sequence) * 20_000,
+                frame_samples: 960,
+                config_epoch: 0,
+                discontinuity: false,
+                dtx: false,
+                data: &vec![0; bytes],
+            })
+        };
+        assert_eq!(packet(1, 960 * 4).len(), 1);
+        assert!(packet(2, 960 * 4 * 3).is_empty());
+        assert!(packet(2, 4).is_empty());
+        // What was dropped counts as lost, so playback stays on the clock.
+        let frames = packet(3, 960 * 4);
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].concealed && !frames[1].concealed);
+    }
+
+    #[test]
+    fn a_lost_opus_packet_is_rebuilt_from_the_next_ones_fec_data() {
+        const LOST: usize = 20;
+        let config = AudioEncodingConfig {
+            format: AudioFormat::MONO_48K,
+            bitrate_kbps: 24,
+            fec: true,
+            dtx: false,
+            expected_loss_percent: 10,
+            application: OpusApplication::Voip,
+            ..AudioEncodingConfig::downlink()
+        };
+        let samples = config.frame_samples();
+        let mut encoder = open_audio_encoder(&config).unwrap();
+        // The pitch rises, so the lost frame cannot be guessed.
+        let packets: Vec<Vec<u8>> = (0..=LOST + 1)
+            .map(|frame| {
+                let pcm: Vec<i16> = (0..samples)
+                    .map(|n| {
+                        let t = (frame * samples + n) as f64 / 48_000.0;
+                        (12_000.0 * (std::f64::consts::TAU * (200.0 + 600.0 * t) * t).sin()) as i16
+                    })
+                    .collect();
+                encoder.encode(&pcm).unwrap().data
+            })
+            .collect();
+        let lossy = |fec| {
+            let mut decoders = AudioDecoders::new();
+            decoders
+                .configure(&AudioConfig {
+                    channels: 1,
+                    bitrate_kbps: 24,
+                    fec,
+                    dtx: false,
+                    ..opus_track(1)
+                })
+                .unwrap();
+            let mut last = Vec::new();
+            for (sequence, data) in packets.iter().enumerate().filter(|(n, _)| *n != LOST) {
+                last = decoders.decode(EncodedAudio {
+                    track_id: 1,
+                    sequence: sequence as u32,
+                    pts_us: sequence as u64 * 20_000,
+                    frame_samples: samples as u16,
+                    config_epoch: 0,
+                    discontinuity: false,
+                    dtx: false,
+                    data,
+                });
+            }
+            assert_eq!(last.len(), 2);
+            assert!(last[0].concealed && !last[1].concealed);
+            last.swap_remove(0).samples
+        };
+        // What the codec itself makes of the lost frame, both ways.
+        let reference = |fec| {
+            let mut decoder = open_audio_decoder(&config).unwrap();
+            for data in &packets[..LOST] {
+                decoder.decode(data).unwrap();
+            }
+            if fec {
+                decoder.decode_fec(&packets[LOST + 1], samples).unwrap()
+            } else {
+                decoder.conceal(samples).unwrap()
+            }
+        };
+        assert!(
+            reference(true) != reference(false),
+            "the packet has FEC data"
+        );
+        assert!(lossy(true) == reference(true), "FEC data was not used");
+        assert!(lossy(false) == reference(false), "a track without FEC");
     }
 
     #[test]

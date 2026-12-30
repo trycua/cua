@@ -500,6 +500,10 @@ function LiveDesktop({ spaceId, scene, mode, embedded, controlled, onClose, onEx
           ref={hiddenInput}
           value=""
           onChangeText={typeText}
+          // The box is always empty, so deleting in it changes no text: the key itself is what goes to the desktop.
+          onKeyPress={(e) => {
+            if (e.nativeEvent.key === "Backspace") pressKey("backspace");
+          }}
           onSubmitEditing={() => pressKey("return")}
           onBlur={() => setTyping(false)}
           autoCapitalize="none"

@@ -327,6 +327,29 @@ private func eventually(_ what: String, _ check: () async -> Bool) async {
         let agreed = try manifest.approving([unflagged], into: space, acknowledgingSensitiveItems: true)
         #expect(agreed.acknowledgedSensitive, "the server is told it is sensitive")
     }
+
+    // MARK: - Uploads and saved routines
+
+    /// An upload sends what a symlink points at, and says so.
+    @Test func anUploadedLinkReportsTheBytesItSent() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("report.txt")
+        try Data(repeating: 65, count: 5_000).write(to: file)
+        let link = folder.appendingPathComponent("latest.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let sent = try await space().upload([file, link], to: .collisionSafeDefault)
+        #expect(sent.map(\.byteCount) == [5_000, 5_000])
+        #expect(sent.map(\.name) == ["report.txt", "latest.txt"])
+    }
+
+    /// A routine file edited by hand can hold any weekday.
+    @Test(arguments: [(1, "Sunday"), (7, "Saturday"), (8, "Sunday"), (0, "Sunday"), (-3, "Sunday"),
+                      (Int.min, "Sunday")])
+    func aSavedWeekdayAlwaysHasAName(_ weekday: Int, _ name: String) {
+        #expect(RoutineSchedule.weekdayName(weekday) == name)
+    }
 }
 
 private extension JSONValue {

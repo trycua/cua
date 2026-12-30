@@ -23,16 +23,20 @@ export interface MentionCandidate {
   disabled?: boolean;
 }
 
-/** `@` starts a mention at the start or after a space or an opening
- * bracket, never inside a word (`ada@example.com` is not one). */
-const BEFORE = /[\s([{"']/;
+/** What comes before an `@` inside a word (`ada@example.com`): that `@` starts
+ * no mention. After anything else it does (`**@codex**`, `hey,@codex`), as in
+ * the daemon's `parse_mentions`: the page must not miss an agent it will wake. */
+const WORD = /[\p{Alphabetic}\p{N}_]/u;
+/** The whole character before `at` (one outside the BMP is two units long). */
+const charBefore = (text: string, at: number) => [...text.slice(Math.max(0, at - 2), at)].pop() ?? "";
+const startsMention = (text: string, at: number) => !WORD.test(charBefore(text, at));
 const HANDLE = /^[\w.-]*$/;
 
 /** The mention the caret is in: where its `@` is and what follows it. */
 export function activeMention(text: string, caret: number): { start: number; query: string } | null {
   const at = text.lastIndexOf("@", Math.max(0, caret - 1));
   if (at < 0 || caret <= at) return null;
-  if (at > 0 && !BEFORE.test(text[at - 1]!)) return null;
+  if (!startsMention(text, at)) return null;
   const query = text.slice(at + 1, caret);
   return HANDLE.test(query) ? { start: at, query } : null;
 }
@@ -71,7 +75,7 @@ export function mentionSegments(text: string, handles?: ReadonlySet<string>): Me
   let last = 0;
   for (const m of text.matchAll(MENTION)) {
     const at = m.index!;
-    if (at > 0 && !BEFORE.test(text[at - 1]!)) continue;
+    if (!startsMention(text, at)) continue;
     const handle = m[1]!.replace(/[.-]+$/, "");
     if (handles && !handles.has(handle.toLowerCase())) continue;
     if (at > last) out.push({ text: text.slice(last, at), mention: false });

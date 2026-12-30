@@ -542,9 +542,9 @@ async fn an_address_written_as_a_name_is_seen_as_an_address() {
     }
     // Names that only look like it stay names, in one spelling for the policy.
     for (spelling, rule) in [
-        (&b"1.2.3.4.5"[..], "1.2.3.4.5"),
-        (b"256.1.1.1", "256.1.1.1"),
-        (b"08.example", "08.example"),
+        (&b"08.example"[..], "08.example"),
+        (b"1.2.3.4.example", "1.2.3.4.example"),
+        (b"0xg", "0xg"),
         (b"Git.Corp.Example.", "git.corp.example"),
     ] {
         let _client = send(at, &name(spelling)).await;
@@ -553,6 +553,38 @@ async fn an_address_written_as_a_name_is_seen_as_an_address() {
         };
         assert_eq!(host.as_bytes(), spelling);
         assert_eq!(seen.lock().unwrap().pop().unwrap(), rule);
+    }
+}
+
+/// Some resolvers read these as addresses (`6425673729` as 127.0.0.1), so a
+/// rule about addresses would not see where the connection goes.
+#[tokio::test]
+async fn a_number_that_is_no_address_is_refused_before_the_policy() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let policy: Policy = Arc::new(move |host, _| {
+        log.lock().unwrap().push(host.to_owned());
+        Route::Peer
+    });
+    let hub = Hub::new();
+    let (at, _server) = socks(&hub, policy).await;
+    let _peer = Peer::attach(&hub).await;
+    for spelling in [
+        "6425673729",
+        "0x17f000001",
+        "0x100000000",
+        "127.0x.0x.1",
+        "127.0.0.08",
+        "0127.0.0.09",
+        "0x.1",
+        "127.0.0.08.",
+        "256.1.1.1",
+        "1.2.3.4.5",
+    ] {
+        let mut client = send(at, &name(spelling.as_bytes())).await;
+        let code = timeout(SOON, reply(&mut client)).await;
+        assert_eq!(seen.lock().unwrap().pop(), None, "{spelling}");
+        assert_eq!(code, Ok(1), "{spelling}");
     }
 }
 

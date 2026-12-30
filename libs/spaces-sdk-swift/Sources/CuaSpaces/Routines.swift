@@ -166,8 +166,7 @@ public enum RoutineSchedule: Codable, Hashable, Sendable {
     public static func weekdayName(_ weekday: Int) -> String {
         let names = ["Sunday", "Monday", "Tuesday", "Wednesday",
                      "Thursday", "Friday", "Saturday"]
-        let i = (weekday - 1) % 7
-        return names[i < 0 ? 0 : i]
+        return names[weekday < 1 ? 0 : (weekday - 1) % 7]
     }
 
     // MARK: Codable

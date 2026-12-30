@@ -180,6 +180,21 @@ let safari = fixtureEntry("com.apple.Safari", "Safari", .unsupported, moves: [],
         #expect(host.consents == [TeleportConsent(approved: true, acknowledgeSensitive: false)])
     }
 
+    /// A file was dropped with the app, then "app only" chosen: the core
+    /// refuses a plan that names files it would not send.
+    @Test func aPlanNamesFilesOnlyWhenItSendsThem() async throws {
+        let host = FakeTeleportHost(entries: [vscode])
+        let m = TeleportPickerModel(host: host, spaceName: "Dev")
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        m.setMove(.appOnly)
+        await m.makePlan()
+        #expect(host.planned.last?.1.moves == .appOnly)
+        #expect(host.planned.last?.1.files == [])
+        m.preselect(vscode, files: ["/tmp/note.txt"])
+        await m.makePlan()
+        #expect(host.planned.last?.1.files == ["/tmp/note.txt"])
+    }
+
     @Test func secretsNeedAcknowledgementAndErrorsGoBack() async throws {
         let host = FakeTeleportHost(entries: [firefox])
         host.planResult = fixturePlan(firefox, sensitive: true)

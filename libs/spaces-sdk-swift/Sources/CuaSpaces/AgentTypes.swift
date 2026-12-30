@@ -108,6 +108,18 @@ public struct RunSnapshot: Sendable, Hashable, Identifiable {
             || summary != other.summary || outputTail != other.outputTail
     }
 
+    /// This snapshot with the output and exit code of `known` when it came
+    /// from a call that carries neither (`outputTail` is nil).
+    func keepingOutput(of known: RunSnapshot) -> RunSnapshot {
+        guard outputTail == nil, let tail = known.outputTail else { return self }
+        return RunSnapshot(
+            id: id, space: space, agent: agent, state: state, reason: reason,
+            acceptsMessage: acceptsMessage, exitCode: exitCode ?? known.exitCode,
+            summary: summary, outputTail: tail, outputTruncated: known.outputTruncated,
+            createdAt: createdAt, reasonIsCarriedForward: reasonIsCarriedForward,
+            rawPrompt: rawPrompt)
+    }
+
     static func decode(_ d: [String: JSONValue], id: RunID, space: SpaceID,
                        requestedTail: Int?, carryingReasonFrom previous: RunSnapshot?) -> RunSnapshot {
         let tail = d["output_tail"]?.stringValue

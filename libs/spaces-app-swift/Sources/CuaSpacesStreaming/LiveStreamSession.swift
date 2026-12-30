@@ -343,6 +343,7 @@ public final class LiveStreamSession: ObservableObject {
     private func begin() async -> Bool {
         generation &+= 1
         let generation = generation
+        targetClosed = false
         status = .connecting
         frame = nil
         let carried = openClock
@@ -399,6 +400,12 @@ public final class LiveStreamSession: ObservableObject {
             lostWhileReopening = nil
             await begin()
             if Task.isCancelled { return }
+            if targetClosed {
+                // The window is gone: another try cannot bring it back.
+                reconnecting = nil
+                isReconnecting = false
+                return
+            }
             if let lost = lostWhileReopening {
                 why = lost
                 continue
@@ -537,6 +544,9 @@ public final class LiveStreamSession: ObservableObject {
                 fail("the server selected \(media.codec()); this client decodes h264")
                 return
             }
+            // The window closed while this was opening: the stream has failed,
+            // and nothing more comes on it.
+            guard !targetClosed else { return }
             status = .streaming
             // A session joined mid-GOP sees only P-frames until the next
             // natural keyframe. The SDK gates on a keyframe; ask for one now.

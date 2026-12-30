@@ -88,7 +88,9 @@ public struct AgentRun: Sendable, Identifiable {
                             id: id, space: space.id, agent: agent, state: .unknown,
                             reason: "\(error)", acceptsMessage: false, exitCode: nil,
                             summary: previous?.summary ?? "", outputTail: previous?.outputTail)
-                        continuation.yield(snapshot)
+                        if previous.map({ snapshot.differsVisibly(from: $0) }) ?? true {
+                            continuation.yield(snapshot)
+                        }
                         previous = snapshot
                         backoff = min(backoff * 2, interval * 8)
                     }

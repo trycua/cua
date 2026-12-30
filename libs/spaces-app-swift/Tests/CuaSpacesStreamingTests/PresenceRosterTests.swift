@@ -42,6 +42,24 @@ import Testing
         XCTAssertTrue(roster.others.isEmpty)
     }
 
+    /// A participant that joins again under another name or colour is a roster
+    /// change, for this client too; the same one again is not.
+    @Test func testARenameIsARosterChange() {
+        func joined(_ id: String, _ name: String, _ color: String) -> CuaSDK.PresenceEvent {
+            CuaSDK.PresenceEvent(kind: "joined", participant: PresenceParticipant(
+                participantId: id, principalId: "u-\(id)", displayName: name, color: color, kind: "human"),
+                                 participantId: nil, cursor: nil)
+        }
+        var roster = PresenceRoster()
+        _ = roster.apply(me: p("me"), members: [PresenceMember(participant: p("me"), cursor: nil)])
+        _ = roster.apply(event: joined("k", "Koala", "#111111"))
+        XCTAssertTrue(roster.apply(event: joined("k", "Koala", "#111111")).isEmpty)
+        XCTAssertEqual(roster.apply(event: joined("k", "Kiki", "#222222")), [.rosterChanged(roster.ordered)])
+        XCTAssertEqual(roster.apply(event: joined("me", "Me 2", "#333333")), [.rosterChanged(roster.ordered)])
+        XCTAssertEqual(roster.me?.name, "Me 2")
+        XCTAssertEqual(roster.me?.color, "#333333")
+    }
+
     final class ScriptedPresence: SpacePresenceProtocol, @unchecked Sendable {
         var queue: [CuaSDK.PresenceEvent]
         /// Out of events, the SDK's call times out rather than answer nil.

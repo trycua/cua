@@ -294,7 +294,9 @@ public struct Space: Sendable, Identifiable {
             _ = try await connection.callTool("upload", args([
                 "path": .string(url.path), "dest": .string(dest),
             ]))
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+            // The upload follows a symlink; `fileSizeKey` alone does not.
+            let size = (try? url.resolvingSymlinksInPath()
+                .resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
             written.append(RemoteFile(path: dest, name: url.lastPathComponent, byteCount: size))
         }
         return written

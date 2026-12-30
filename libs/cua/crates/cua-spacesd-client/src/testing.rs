@@ -730,6 +730,24 @@ impl MockState {
                 return Err(Status::invalid_argument("metadata outside the limits"));
             }
         }
+        // Like the real server: append adds to the file (the digest covers
+        // the bytes of this write), create-new refuses an existing file.
+        let existing = self.files.lock().unwrap().get(&header.path).cloned();
+        let data = match (pb::WriteMode::try_from(header.mode), existing) {
+            (Ok(pb::WriteMode::Append), Some(mut before)) => {
+                before.extend_from_slice(&data);
+                before
+            }
+            (Ok(pb::WriteMode::CreateNew), Some(_)) => {
+                return Err(fs_err(
+                    pb::ErrorReason::PathExists,
+                    tonic::Code::AlreadyExists,
+                    "exists",
+                    &[],
+                ));
+            }
+            _ => data,
+        };
         self.put_file(&header.path, data);
         let mut attrs = FileAttrs {
             owner: if header.run_as.is_empty() {
@@ -2519,24 +2537,6 @@ impl FilesystemService for Svc {
             ));
         }
         let size = data.len() as u64;
-        // Like the real server: append adds to the file (the digest covers
-        // the bytes of this write), create-new refuses an existing file.
-        let existing = self.0.files.lock().unwrap().get(&header.path).cloned();
-        let data = match (pb::WriteMode::try_from(header.mode), existing) {
-            (Ok(pb::WriteMode::Append), Some(mut before)) => {
-                before.extend_from_slice(&data);
-                before
-            }
-            (Ok(pb::WriteMode::CreateNew), Some(_)) => {
-                return Err(fs_err(
-                    pb::ErrorReason::PathExists,
-                    tonic::Code::AlreadyExists,
-                    "exists",
-                    &[],
-                ));
-            }
-            _ => data,
-        };
         self.0.write_as(&header, data)?;
         Ok(tonic::Response::new(pb::WriteFileResponse {
             entry: Some(self.0.entry_for(

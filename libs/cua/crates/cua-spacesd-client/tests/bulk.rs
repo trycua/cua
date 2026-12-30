@@ -6,7 +6,7 @@
 
 use bytes::Bytes;
 use cua_spacesd_client::{
-    ConnectOptions, DownloadOptions, SpacesdClient, TransportPreference, UploadOptions,
+    ConnectOptions, DownloadOptions, SpacesdClient, TransportPreference, UploadOptions, pb,
     testing::{MockAuth, MockServer},
 };
 use sha2::{Digest, Sha256};
@@ -173,6 +173,26 @@ async fn a_large_upload_moves_through_the_slots_and_verifies() {
     assert_eq!(
         srv.state.observed.bulk_chunks.load(Ordering::Relaxed),
         before
+    );
+}
+
+/// What the lane fails to carry is sent again whole, which would add an
+/// append's first windows twice.
+#[tokio::test]
+async fn an_append_stays_off_the_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let (srv, env, _) = with_lane(dir.path()).await;
+    srv.state.put_file("/log", b"before".to_vec());
+    let body = data(20 * 1024 * 1024, 11);
+    let append = UploadOptions {
+        mode: pb::WriteMode::Append,
+        ..Default::default()
+    };
+    env.upload("/log", body.clone(), append).await.unwrap();
+    assert_eq!(srv.state.observed.bulk_chunks.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        srv.state.file("/log").unwrap(),
+        [b"before", &body[..]].concat()
     );
 }
 

@@ -6,6 +6,12 @@
 //! stream breaks). Resumable uploads derive a deterministic upload id from
 //! the destination and content hash, so an interrupted transfer — even from
 //! a new process — continues from the server's `received_bytes`.
+//!
+//! An append reaches the file as it is sent, so nothing of it may be sent
+//! twice: it uses the resumable protocol on either transport, under an id of
+//! its own, and an interrupted chunk is repeated at its offset, which the
+//! guest takes at most once. Never started over, it fails when the guest no
+//! longer knows it.
 
 use crate::{
     client::SpacesdClient,
@@ -190,10 +196,12 @@ pub struct UploadOptions {
     /// Chunk size (0 = server preferred, else 1 MiB).
     pub chunk_size: usize,
     /// Force (`Some(true)`) or forbid (`Some(false)`) the resumable protocol.
-    /// `None` picks `WriteFile` on native gRPC and resumable on gRPC-Web.
+    /// `None` picks `WriteFile` on native gRPC and resumable on gRPC-Web
+    /// and for an append.
     pub resumable: Option<bool>,
     /// Explicit upload id (resumable protocol). Default: derived from the
-    /// path and SHA-256.
+    /// path and SHA-256, or random for an append (two of the same bytes are
+    /// two appends).
     pub upload_id: Option<String>,
     /// Partial-upload TTL on the server.
     pub ttl: Option<Duration>,
@@ -287,9 +295,12 @@ impl SpacesdClient {
             n => n.min(max),
         }
         .max(1);
+        let append = options.mode == pb::WriteMode::Append;
         #[cfg(unix)]
         if size >= cua_proto::bulk::MIN_BYTES
             && options.resumable != Some(true)
+            // What the lane leaves undone is sent again from the start.
+            && !append
             // The bulk lane writes as cua-spacesd's own user: not for a
             // write as another user.
             && options.run_as.as_deref().is_none_or(str::is_empty)
@@ -303,7 +314,7 @@ impl SpacesdClient {
         }
         let resumable = options
             .resumable
-            .unwrap_or(self.transport() == Transport::GrpcWeb);
+            .unwrap_or(append || self.transport() == Transport::GrpcWeb);
         if resumable || self.transport() == Transport::GrpcWeb {
             return self
                 .upload_resumable(path, &source, size, &sha, chunk, &options, 0)
@@ -459,10 +470,14 @@ impl SpacesdClient {
         options: &UploadOptions,
         mut resumes: u32,
     ) -> Result<UploadResult> {
-        let upload_id = options
-            .upload_id
-            .clone()
-            .unwrap_or_else(|| resumable_id(path, sha));
+        let append = options.mode == pb::WriteMode::Append;
+        let upload_id = options.upload_id.clone().unwrap_or_else(|| {
+            if append {
+                format!("cua-{:032x}", rand::random::<u128>())
+            } else {
+                resumable_id(path, sha)
+            }
+        });
         let policy = self.retry_policy();
         let begin_req = pb::BeginUploadRequest {
             header: Some(Self::upload_header(path, size, sha, options)),
@@ -516,8 +531,12 @@ impl SpacesdClient {
                     resumes += 1;
                     tracing::debug!(offset, error = %e, "upload interrupted; resuming");
                     tokio::time::sleep(policy.backoff(failures)).await;
-                    // Ask the server where it is.
-                    offset = begin(begin_req.clone()).await?.received_bytes;
+                    // Ask the server where it is. One that lost the upload
+                    // begins it anew, which must not happen to an append: its
+                    // chunk is repeated instead.
+                    if !append {
+                        offset = begin(begin_req.clone()).await?.received_bytes;
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -638,7 +657,8 @@ impl SpacesdClient {
 
     /// Streams `path` into `sink`. On a dropped stream the download resumes
     /// at the next offset; each segment's SHA-256 is checked against the
-    /// server's.
+    /// server's. A file that was replaced or cut short before the download
+    /// resumed is an error: the parts would be of different contents.
     pub async fn download_with<S: DownloadSink>(
         &self,
         path: &str,
@@ -654,6 +674,7 @@ impl SpacesdClient {
         let mut total = Sha256::new();
         let mut received = 0u64;
         let mut sized = false;
+        let mut version = FileVersion::default();
         let mut resumes = 0u32;
         let mut failures = 0u32;
         let end_limit = range_end(&options)?;
@@ -698,6 +719,7 @@ impl SpacesdClient {
                 while let Some(msg) = next_message(&mut stream, idle).await? {
                     match msg.message {
                         Some(ReadMsg::Entry(e)) => {
+                            version.check(&e)?;
                             let rest = e.size.saturating_sub(options.offset);
                             let want = end_limit.map_or(rest, |_| options.length.min(rest));
                             #[cfg(unix)]
@@ -764,8 +786,8 @@ impl SpacesdClient {
             #[cfg(unix)]
             if to_lane {
                 let taken = lane.take().expect("the lane was seen");
-                // An error is the sink's: a chunk is lost, so nothing may
-                // continue after it.
+                // An error is final: the sink lost a chunk, or the file is
+                // no longer the one the download began with.
                 if self
                     .bulk_pull(
                         &taken,
@@ -775,6 +797,7 @@ impl SpacesdClient {
                         &mut total,
                         &mut received,
                         &mut sized,
+                        &mut version,
                     )
                     .await?
                 {
@@ -1091,6 +1114,27 @@ impl DownloadSink for Vec<u8> {
 impl DownloadSink for tokio::fs::File {
     async fn write(&mut self, chunk: Bytes) -> Result<()> {
         self.write_all(&chunk).await?;
+        Ok(())
+    }
+}
+
+/// The file a download began with, to tell whether the path still holds it
+/// when it is opened again.
+#[derive(Default)]
+pub(crate) struct FileVersion(Option<(u64, Option<pbjson_types::Timestamp>)>);
+
+impl FileVersion {
+    /// Fails when `now` is not the file seen first: it is shorter, or as long
+    /// but written since. One that grew (a log) still begins with the same
+    /// bytes. A size of 0 says nothing: files the kernel makes up have none.
+    pub(crate) fn check(&mut self, now: &pb::EntryInfo) -> Result<()> {
+        let (size, modified_at) = self.0.get_or_insert((now.size, now.modified_at));
+        if now.size < *size || (now.size == *size && *size > 0 && now.modified_at != *modified_at) {
+            return Err(Error::Protocol(format!(
+                "{} changed while it was being downloaded; download it again",
+                now.path
+            )));
+        }
         Ok(())
     }
 }

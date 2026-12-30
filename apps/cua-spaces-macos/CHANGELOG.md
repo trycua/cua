@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.53](https://github.com/trycua/cua/compare/cua-spaces-v0.46.52...cua-spaces-v0.46.53) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-auth,cua-keyvault:** end the whole session on sign-out and keep a cut audit log reported ([#11421](https://github.com/trycua/cua/issues/11421)) ([eaf07e9](https://github.com/trycua/cua/commit/eaf07e903d95f98e095f146641f185d91b7ce82e))
+* **cua-volume:** keep names, order and access straight in mounts, sync and replicas ([#11424](https://github.com/trycua/cua/issues/11424)) ([e55257b](https://github.com/trycua/cua/commit/e55257b739e835126484c93089a58e3d7decfbeb))
+* **spaces-macos:** bundle cua 0.36.23 in Cua Spaces ([#11426](https://github.com/trycua/cua/issues/11426)) ([ce60781](https://github.com/trycua/cua/commit/ce60781260ba4df538f9619a7275a1ba8493af7e))
+
 ## [0.46.52](https://github.com/trycua/cua/compare/cua-spaces-v0.46.51...cua-spaces-v0.46.52) (2026-12-30)
 
 

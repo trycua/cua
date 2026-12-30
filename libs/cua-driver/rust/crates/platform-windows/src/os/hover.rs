@@ -28,7 +28,7 @@ impl Native {
             .call
             .desktop_pixel(input.point.unwrap_or_default(), f64::trunc);
         crate::input::mouse::move_cursor_desktop(x, y)?;
-        let route = ActionTransport::WindowsSetCursorPos;
+        let route = ActionTransport::WindowsSendInput;
         Ok(DeliveryOutcome::untargeted(route))
     }
 

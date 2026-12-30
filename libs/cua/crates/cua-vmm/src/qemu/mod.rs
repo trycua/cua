@@ -829,7 +829,14 @@ impl QemuRuntime {
         })
     }
 
+    /// Makes the state root, for its owner only: below it are guests' memory
+    /// and disks.
+    fn make_root(&self) -> Result<()> {
+        Ok(host::private_dir(&self.cfg.root)?)
+    }
+
     fn save(&self, st: &QemuState) -> Result<()> {
+        self.make_root()?;
         std::fs::create_dir_all(self.dir(&st.name))?;
         host::write_private(&self.state_path(&st.name), &serde_json::to_vec_pretty(st)?)?;
         Ok(())
@@ -1180,10 +1187,8 @@ impl QemuRuntime {
             backing.map_or(crate::disk::VM_CREATE_ESTIMATE, |_| crate::disk::GIB),
             &format!("create VM {name}"),
         )?;
+        self.make_root()?;
         let dir = self.dir(name);
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         // Atomic creation so a concurrent process creating the same VM name
         // cannot collide with or have its directory deleted by `DirGuard`.
         match std::fs::create_dir(&dir) {

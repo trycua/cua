@@ -296,6 +296,21 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic_with_mode(path, data, true, true)
 }
 
+/// Makes `dir` (and its missing parents) for its owner only, and takes other
+/// users' access to one that is already there: what is below it need not
+/// each be private. On Windows the user's profile already is.
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    cua_home::create_private_dirs(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 /// A shared temp `CUA_HOME` for unit tests in this crate (set once so tests
 /// never write under the user's real `~/.cua` or race on `set_var`).
 #[cfg(test)]

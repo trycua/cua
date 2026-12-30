@@ -24,6 +24,26 @@ fn vm(r: &QemuRuntime, name: &str) -> QemuState {
     st
 }
 
+/// Guests' memory and disks are below the root: other users get no way in,
+/// also not to one an earlier version made.
+#[test]
+fn the_state_root_is_for_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let new = d.path().join("vmm/qemu");
+    rt(&new).make_root().unwrap();
+    assert_eq!(mode(&new), 0o700);
+    assert_eq!(mode(&d.path().join("vmm")), 0o700);
+    let old = d.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = rt(&old);
+    r.save(&test_instance_state("a", &r.dir("a"), false))
+        .unwrap();
+    assert_eq!(mode(&old), 0o700);
+}
+
 /// A process that waits, ended when dropped.
 struct Waiting(std::process::Child);
 

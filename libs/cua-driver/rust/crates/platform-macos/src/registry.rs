@@ -70,10 +70,7 @@ pub(crate) fn register_all_with_overlay_reason(
     }));
     registry.prompt_probe = Some(Arc::new(|target| {
         if let Some(pid) = target.pid.and_then(|n| i32::try_from(n).ok()) {
-            crate::security_prompt::refuse_pid(
-                cua_driver_core::security_prompt::PromptInput::Refuse,
-                pid,
-            )?;
+            crate::security_prompt::refuse_pid(target.prompt, pid)?;
         }
         Ok(())
     }));
@@ -123,7 +120,7 @@ mod security_prompt_target_tests {
             (
                 "click",
                 Box::new(state.tool(Operation::Click)),
-                serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
+                serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5, "button": "right"}),
             ),
             (
                 "hover",
@@ -191,6 +188,20 @@ mod security_prompt_target_tests {
                 "{name}: {result:?}"
             );
         }
+    }
+
+    /// Escape can only dismiss, so it passes the guard and fails later: the
+    /// fixture pid is not a real process.
+    #[tokio::test]
+    async fn escape_passes_the_prompt_guard() {
+        let _prompt = PromptShown::start();
+        let tool = State::new(false, false, None);
+        let tool = Arc::new(tool).tool(Operation::PressKey);
+        let key = |key: &str| serde_json::json!({"pid": PROMPT_PID, "window_id": 1, "key": key});
+        let escape = tool.invoke(key("escape")).await;
+        assert_ne!(code(&escape).as_deref(), Some(SECURITY_PROMPT_PROTECTED));
+        let enter = tool.invoke(key("return")).await;
+        assert_eq!(code(&enter).as_deref(), Some(SECURITY_PROMPT_PROTECTED));
     }
 
     #[tokio::test]

@@ -311,10 +311,12 @@ impl<B: Os> Session<B> {
                     _ => return Err(ToolResult::error("Unsupported operation")),
                 }
             };
+            let mut target = Target::from_args(&args);
+            target.prompt = body.prompt();
             Ok(Command {
                 name: name.into(),
                 body,
-                target: Target::from_args(&args),
+                target,
                 prompts_os_permission: name == "check_permissions" && args["prompt"] == true,
                 expected_ui_tree_revision: crate::ui_tree_revision::parse(name, &args)
                     .map_err(Box::new)

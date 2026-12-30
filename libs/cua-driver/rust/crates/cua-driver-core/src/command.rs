@@ -225,6 +225,8 @@ pub struct Target {
     pub pid: Option<i64>,
     pub window_id: Option<u64>,
     pub drag_windows: Vec<u64>,
+    /// Whether the input may reach a security prompt.
+    pub prompt: PromptInput,
     pub(crate) snapshot: Option<u32>,
     pub(crate) scope: crate::screen_lock::LockScope,
     pub(crate) delivery: Option<RequestedDelivery>,

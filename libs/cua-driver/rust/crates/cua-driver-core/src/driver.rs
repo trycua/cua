@@ -12,6 +12,7 @@ use crate::{
     protocol::ToolResult,
     recording::{DispatchClick, StopBy},
     restrictions::{Arguments, Decision, Evidence, PermissionMode, Restrictions},
+    security_prompt::PromptInput,
     session::{self, SessionEndReason},
     wire::{self, protected_refusal, ConsentRequest, Operation, Services},
 };
@@ -303,6 +304,16 @@ pub(crate) enum Body<O: Os> {
     Recording,
     Steps(crate::batch_tools::Plan),
     Host(Call, wire::HostBrowser),
+}
+impl<O: Os> Body<O> {
+    /// Whether its input may reach a security prompt.
+    pub(crate) fn prompt(&self) -> PromptInput {
+        match self {
+            Self::Native(NativeCommand::Click(input)) => input.call.prompt,
+            Self::Native(NativeCommand::Key(input)) => input.call.prompt,
+            _ => PromptInput::Refuse,
+        }
+    }
 }
 impl<O: Os> Request<O> for Command<O> {
     type Output = Outcome;
@@ -680,6 +691,12 @@ impl<O: Os> Session<O> {
         if physical && self.mode != PermissionMode::Unrestricted {
             if let Some(check) = &self.driver.services.prompt_probe {
                 check(&command.target).map_err(ToolResult::from)?
+            }
+            if let Body::Native(NativeCommand::Click(press)) = &command.body {
+                if press.call.prompt == PromptInput::Decline {
+                    let admitted = self.os.admit_press(press).await;
+                    admitted.map_err(ToolResult::from)?
+                }
             }
         }
         if let Some(expected) = command.expected_ui_tree_revision.take() {
@@ -1137,6 +1154,61 @@ mod tests {
         }
     }
     type Native = crate::engine::observe::window::tests::Fake<'m'>;
+
+    #[test]
+    fn only_input_that_can_dismiss_a_prompt_passes_its_guard() {
+        use crate::security_prompt::PromptInput::{Allow, Decline, Refuse};
+        for (op, more, expected) in [
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "escape"}),
+                Allow,
+            ),
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "return"}),
+                Refuse,
+            ),
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "escape", "modifiers": ["cmd"]}),
+                Refuse,
+            ),
+            // The key would follow a click at the point.
+            (
+                Operation::PressKey,
+                serde_json::json!({"key": "escape", "x": 5, "y": 5}),
+                Refuse,
+            ),
+            (
+                Operation::Click,
+                serde_json::json!({"x": 5, "y": 5}),
+                Decline,
+            ),
+            (
+                Operation::Click,
+                serde_json::json!({"x": 5, "y": 5, "button": "right"}),
+                Refuse,
+            ),
+            (
+                Operation::Click,
+                serde_json::json!({"x": 5, "y": 5, "count": 2}),
+                Refuse,
+            ),
+            (
+                Operation::TypeText,
+                serde_json::json!({"text": "\u{1b}"}),
+                Refuse,
+            ),
+        ] {
+            let mut args = serde_json::json!({"pid": 42, "window_id": 7});
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let decided = decoded(&Fake::default(), op, args).body.prompt();
+            assert_eq!(decided, expected, "{} {more}", op.name());
+        }
+    }
 
     #[tokio::test]
     async fn direct_requests_use_their_typed_target_and_permission_fields() {

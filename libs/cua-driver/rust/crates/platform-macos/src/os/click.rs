@@ -45,6 +45,7 @@ use cua_driver_core::{
     element_token::ResolvedElement,
     interactive_input::PointerButton,
     os::{Aimed, Attempt, Click, DeliveryOutcome, Input, Refusal},
+    security_prompt::PromptInput,
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use element::{
@@ -424,6 +425,12 @@ impl Native {
         let (aim, mut snapshot) = self
             .aim_at_pixel(&input.call, pid, window_id, point, debug_image, steps)
             .await?;
+        if input.call.prompt == PromptInput::Decline {
+            let (x, y) = aim.screen;
+            spawn_blocking(move || crate::security_prompt::prove_press_at(pid, window_id, x, y))
+                .await
+                .map_err(Refusal::task)??;
+        }
         let mut under_point = None;
         if let Some(wid) = window_id.filter(|_| !foreground) {
             if snapshot.on_screen().as_deref().is_none() {

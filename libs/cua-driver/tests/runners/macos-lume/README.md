@@ -245,8 +245,8 @@ read `AXFocusedWindow` through System Events UI scripting, which needs it. The
 switch is saved only after the admin-password dialog accepts the account
 password; until then the runner's `AXRole` probe still fails. A driver can
 answer that dialog only when its daemon runs in unrestricted mode; any other
-mode refuses input to system security and consent prompts with
-`security_prompt_protected`. The
+mode can only dismiss system security and consent prompts, and refuses other
+input to them with `security_prompt_protected`. The
 runner checks both Terminal grants before it builds. CuaDriverLocal app enumeration must not ask for System
 Events. Target-specific Automation prompts may still appear later when a user
 explicitly requests an Apple Events-backed browser or app operation; do not

@@ -5,7 +5,7 @@
 //!
 //! `LAContext` renders its Touch ID / password sheet inside `coreautha`
 //! (`com.apple.LocalAuthentication.UIAgent`), which is already blocked from
-//! synthetic input in `cua_driver_core::security_prompt`. When local
+//! synthetic approval in `cua_driver_core::security_prompt`. When local
 //! authentication is unavailable (headless SSH, CI, or a VM without a login
 //! passcode), callers fall back to the daemon's single-use TTY challenge.
 

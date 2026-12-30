@@ -1,23 +1,31 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Operating-system security and consent prompts are the user's to answer.
+//! An agent may turn down an operating-system security or consent prompt, but
+//! only the user may agree to one.
 //!
 //! "HoloWork would like to access data from other apps", a password or
 //! Touch ID sheet, an accessibility-control request and a Gatekeeper warning
-//! each grant or refuse access on the user's behalf. An agent clicked Allow
-//! on the first one. Input whose target window, or whose screen point,
-//! belongs to such a prompt is refused with [`SECURITY_PROMPT_PROTECTED`]
-//! before any event is sent. Reading the prompt (window state, screenshots)
-//! stays allowed.
+//! each ask for something on the user's behalf. An agent clicked Allow on the
+//! first one. Input whose target window, or whose screen point, belongs to
+//! such a prompt is refused with [`SECURITY_PROMPT_PROTECTED`] before any
+//! event is sent, unless it can only dismiss the prompt:
+//!
+//! - Escape without modifiers ([`is_dismissal_key`]).
+//! - One plain left press of a button that says no or closes the window
+//!   ([`PromptControl::declines`]), as the platform reads that button right
+//!   before the press. A button that can't be read, or whose label isn't
+//!   known to decline, counts as one that agrees.
+//!
+//! Reading the prompt (window state, screenshots) stays allowed.
 //!
 //! The refusal is the `os_security_prompt` enforcement adapter in
 //! [`crate::restrictions`]. It holds in every permission mode except
 //! `unrestricted`, which a trusted host enables at launch for a disposable
 //! machine; there input may answer the prompt (an unattended VM seed, say).
-//! The dispatch boundary decides once per call ([`PromptInput::for_mode`])
-//! and hands the platform the decision as a reserved argument that callers
-//! cannot set.
+//! The dispatch boundary decides once per call ([`PromptInput::for_mode`],
+//! then [`PromptInput::for_key`] or [`PromptInput::for_press`]) and hands the
+//! platform the decision as a reserved argument that callers cannot set.
 //!
 //! The platform supplies the owner's identity; this module decides.
 //!
@@ -36,7 +44,7 @@
 //!   are therefore not detected by this guard.
 
 use crate::{
-    os::{Refusal, RefusalCode},
+    os::{Click, Refusal, RefusalCode},
     restrictions::PermissionMode,
 };
 /// The enforcement adapter that owns this refusal.
@@ -50,6 +58,10 @@ pub const SECURITY_PROMPT_PROTECTED: &str = "security_prompt_protected";
 pub enum PromptInput {
     #[default]
     Refuse,
+    /// Only to press a control that [declines](PromptControl::declines). The
+    /// platform proves the control before the press, and refuses without
+    /// proof.
+    Decline,
     Allow,
 }
 
@@ -61,6 +73,110 @@ impl PromptInput {
         } else {
             Self::Refuse
         }
+    }
+
+    /// The decision for one press of `key` with `modifiers`.
+    pub(crate) fn for_key(self, key: &str, modifiers: &[String]) -> Self {
+        if is_dismissal_key(key, modifiers) {
+            Self::Allow
+        } else {
+            self
+        }
+    }
+
+    /// The decision for `click`. Only one plain left press can decline.
+    pub(crate) fn for_press(self, click: &Click) -> Self {
+        let plain = click.button == "left"
+            && click.count == 1
+            && click.action == "press"
+            && click.modifiers.is_empty()
+            && click.hold.is_none();
+        match self {
+            Self::Refuse if plain => Self::Decline,
+            decided => decided,
+        }
+    }
+}
+
+/// Whether the key can only dismiss a prompt. Escape stands for a dialog's
+/// Cancel, and never for its default button.
+pub fn is_dismissal_key(key: &str, modifiers: &[String]) -> bool {
+    modifiers.is_empty()
+        && ["escape", "esc"]
+            .iter()
+            .any(|name| key.trim().eq_ignore_ascii_case(name))
+}
+
+/// Button labels that turn a prompt down or close it, in lowercase. The
+/// platform adds what it knows (macOS: its own prompts' labels in every
+/// language). OK, Ignore and Continue are left out on purpose: they can let
+/// the prompt's request go ahead.
+const DECLINING_LABELS: &[&str] = &[
+    // English. Done closes Gatekeeper's "Not Opened" warning.
+    "cancel",
+    "close",
+    "dismiss",
+    "deny",
+    "decline",
+    "don't allow",
+    "do not allow",
+    "not now",
+    "later",
+    "no",
+    "done",
+    // Spanish, Portuguese
+    "cancelar",
+    "cerrar",
+    "fechar",
+    // French
+    "annuler",
+    "fermer",
+    // German
+    "abbrechen",
+    "schließen",
+    // Italian
+    "annulla",
+    "chiudi",
+    // Dutch
+    "annuleer",
+    "annuleren",
+    "sluit",
+    "sluiten",
+    // Japanese
+    "キャンセル",
+    "閉じる",
+    // Chinese
+    "取消",
+    "关闭",
+    "關閉",
+    // Korean
+    "취소",
+    "닫기",
+];
+
+/// One control of a prompt, as the platform reads it at the time of the press.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptControl {
+    pub is_button: bool,
+    /// The window's own close button, which has no label.
+    pub closes_window: bool,
+    /// Its title, else its description.
+    pub label: Option<String>,
+}
+
+impl PromptControl {
+    /// Whether pressing this control can only turn the prompt down or close
+    /// it. The whole label must match, so "Don't Allow" declines and "Cancel
+    /// and Allow" does not. `system_labels` are more labels that decline.
+    pub fn declines(&self, system_labels: &[String]) -> bool {
+        let normalized = |label: &str| label.trim().replace('\u{2019}', "'").to_lowercase();
+        self.is_button
+            && (self.closes_window
+                || self.label.as_deref().is_some_and(|label| {
+                    let label = normalized(label);
+                    DECLINING_LABELS.contains(&label.as_str())
+                        || system_labels.iter().any(|known| normalized(known) == label)
+                }))
     }
 }
 /// The macOS processes that draw security and consent prompts: bundle id and
@@ -291,7 +407,9 @@ pub fn refusal(owner: &str) -> Refusal {
     Refusal::new(
         RefusalCode::SecurityPromptProtected,
         format!(
-            "a system prompt of {owner} asks the user for access, so only the user may answer it"
+            "a system prompt of {owner} asks the user for access, so only the user may agree to \
+             it. To dismiss it, press escape or click its Cancel, Close or Don't Allow button by \
+             element_token"
         ),
     )
 }
@@ -528,6 +646,113 @@ mod tests {
             PromptInput::Allow
         );
     }
+
+    #[test]
+    fn escape_alone_dismisses_a_prompt() {
+        for key in ["escape", "Esc", "ESCAPE"] {
+            assert_eq!(PromptInput::Refuse.for_key(key, &[]), PromptInput::Allow);
+        }
+        for key in ["return", "enter", "space", "tab", "y", "", "escape+return"] {
+            assert_eq!(PromptInput::Refuse.for_key(key, &[]), PromptInput::Refuse);
+        }
+        let held = ["cmd".to_owned()];
+        assert_eq!(
+            PromptInput::Refuse.for_key("escape", &held),
+            PromptInput::Refuse
+        );
+    }
+
+    #[test]
+    fn only_one_plain_left_press_may_try_to_decline() {
+        let click = |change: fn(&mut Click)| {
+            let mut click = Click {
+                button: "left".into(),
+                count: 1,
+                modifiers: Vec::new(),
+                action: "press".into(),
+                debug_image_out: None,
+                recorded: None,
+                hold: None,
+            };
+            change(&mut click);
+            click
+        };
+        let plain = click(|_| {});
+        assert_eq!(PromptInput::Refuse.for_press(&plain), PromptInput::Decline);
+        assert_eq!(PromptInput::Allow.for_press(&plain), PromptInput::Allow);
+        for other in [
+            click(|c| c.button = "right".into()),
+            click(|c| c.count = 2),
+            click(|c| c.modifiers = vec!["cmd".into()]),
+            click(|c| c.action = "show_menu".into()),
+            click(|c| c.hold = Some(crate::os::Hold::Down)),
+        ] {
+            assert_eq!(PromptInput::Refuse.for_press(&other), PromptInput::Refuse);
+        }
+    }
+
+    #[test]
+    fn a_control_declines_only_by_a_whole_known_label_or_as_the_close_button() {
+        let button = |label: &str| PromptControl {
+            is_button: true,
+            closes_window: false,
+            label: Some(label.to_owned()),
+        };
+        let system = ["Nicht erlauben".to_owned()];
+        for label in [
+            "Cancel",
+            " cancel ",
+            "Close",
+            "Dismiss",
+            "Deny",
+            "Don’t Allow",
+            "Don't Allow",
+            "Not Now",
+            "No",
+            "Done",
+            "Nicht erlauben",
+        ] {
+            assert!(button(label).declines(&system), "{label}");
+        }
+        for label in [
+            "",
+            "Allow",
+            "OK",
+            "Open",
+            "Open Anyway",
+            "Always Allow",
+            "Authenticate",
+            "Unlock",
+            "Install",
+            "Continue",
+            "Ignore",
+            "Open System Settings",
+            "Move to Trash",
+            "Cancel and Allow",
+            "Now",
+        ] {
+            assert!(!button(label).declines(&system), "{label}");
+        }
+        let unnamed = PromptControl {
+            label: None,
+            ..button("")
+        };
+        assert!(!unnamed.declines(&system));
+        assert!(PromptControl {
+            closes_window: true,
+            ..unnamed
+        }
+        .declines(&[]));
+        assert!(
+            !PromptControl {
+                is_button: false,
+                ..button("Cancel")
+            }
+            .declines(&[]),
+            "text that reads Cancel is not a button"
+        );
+    }
+
     #[test]
     fn the_refusal_uses_the_authorization_shape() {
         let result = refusal("SecurityAgent");

@@ -23,7 +23,7 @@ exclusive: a change that touches two areas runs both.
 | `apps/cua-spaces-desktop/**` | CI: Cua Spaces web UI and Electron shell |
 | `docs/**` | CI: Check Docs Links, Docs: compile lanes, Docs page tests |
 | `libs/python/**` | CI: Test Python, per-package Python workflows |
-| `libs/cua-bench/**`, `libs/cua-bench-rl/**`, `libs/cua-bench-s1/**` | CI: cua-bench |
+| `libs/cua-bench/**` | CI: cua-bench |
 | `libs/lumier/**`, `libs/qemu-docker/**`, `tests/integration/sandbox_cli/**`, `examples/agents-in-sandboxes/**` | CI: Test Scripts (its `offline-suites` job) |
 | `libs/images/**`, `scripts/images/**` | CD: Image linux / omarchy (PR builds gate, nothing is pushed), Check Image Refs |
 | `.github/workflows/<x>.yml` | that workflow, plus CI: Lint workflows |

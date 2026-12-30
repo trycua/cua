@@ -47,8 +47,6 @@ on:
       - "CI: Cua Perception release contract"
       - "CI: cua proto contract"
       - "CI: cua-relay image"
-      - "CI: cua-s1 weights"
-      - "CI: cua-s1"
       - "CI: cua-sandbox action lint"
       - "CI: Image doctor with the driver and daemon under test"
       - "CI: cua SDK"

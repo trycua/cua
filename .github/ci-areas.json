@@ -63,7 +63,6 @@
     "ci-cua-driver-quick.yml",
     "ci-cua-driver-valgrind.yml",
     "ci-cua-perception-release.yml",
-    "ci-cua-s1-weights.yml",
     "ci-cua-sandbox-doctor.yml",
     "ci-cua-spacesd.yml",
     "ci-nix-linux.yml",
@@ -97,7 +96,6 @@
     "ci-cua-driver-quick.yml",
     "ci-cua-driver-valgrind.yml",
     "ci-cua-perception-release.yml",
-    "ci-cua-s1-weights.yml",
     "ci-cua-sandbox-doctor.yml",
     "ci-cua-spaces-macos.yml",
     "ci-cua-spacesd.yml",
@@ -254,9 +252,7 @@
   "python": {
    "paths": [
     "libs/python/**",
-    "libs/cua-bench/**",
-    "libs/cua-bench-rl/**",
-    "libs/cua-s1/**"
+    "libs/cua-bench/**"
    ],
    "workflows": [
     "ci-bench-ale-compat.yml",
@@ -265,8 +261,6 @@
     "ci-check-docs.yml",
     "ci-cua-contrib.yml",
     "ci-cua-driver-contract-clients.yml",
-    "ci-cua-s1-weights.yml",
-    "ci-cua-s1.yml",
     "ci-cua-sdk.yml",
     "ci-py-bench.yml",
     "ci-test-python.yml",

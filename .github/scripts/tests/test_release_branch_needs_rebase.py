@@ -181,7 +181,7 @@ def test_excluded_paths_and_unrelated_scripts_keep_branch(tmp_path, monkeypatch)
     commit(tmp_path, "libs/cua-spacesd/README.md", "readme\n")
     commit(tmp_path, ".github/scripts/ci_weekly_report.py", "report\n")
     commit(tmp_path, ".github/scripts/tests/test_unrelated.py", "test\n")
-    commit(tmp_path, "libs/cua-bench-rl/a.py", "sibling\n")
+    commit(tmp_path, "libs/cua-bench-sibling/a.py", "sibling\n")
     commit(tmp_path, "libs/parent/child/x.rs", "child\n")
     monkeypatch.chdir(tmp_path)
     assert mod.decide(cfg, mod.COMPONENT_PREFIX + "cua-spacesd", "main", "release")[0] == "keep"

@@ -28,9 +28,8 @@ dataset -> task -> variant -> session -> trajectory -> evaluator -> reward
 The registry tasksets are listed at [cua.ai/cuabench/registry](https://cua.ai/cuabench/registry).
 To write your own, see [Write a task](/cua-bench/guides/write-a-task).
 
-For training, the `cua-bench-rl` package in the repository adds parallel
-environment workers (one server per environment), a multi-turn dataloader and
-replay buffer, and a Tinker GRPO trainer.
+Cua Bench does not include a trainer. For training, feed its trajectories and
+rewards to the RL framework you already use.
 
 ## Jobs on your pool
 
@@ -75,9 +74,9 @@ resumes from its newest saved adapter.
   state.
 - **Linux and macOS Spaces only for `space_job`.** Windows environments run in
   Cua Bench, but jobs inside a Windows Space are not supported yet.
-- **The environments, jobs and trainer are separate pieces.** There is no single
-  command that takes a Cua Bench task through to a trained model. You connect
-  them with the packages above.
+- **The environments, jobs and your trainer are separate pieces.** There is no
+  single command that takes a Cua Bench task through to a trained model. You
+  connect them yourself.
 - **Scale numbers are not published yet.** We have not published results for
   large numbers of parallel environments, so measure on your hardware first.
 

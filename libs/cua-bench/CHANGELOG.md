@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.68](https://github.com/trycua/cua/compare/bench-v0.4.67...bench-v0.4.68) (2026-12-30)
+
+
+### Bug Fixes
+
+* **security:** bump pyarrow to &gt;=26.0.1 for GHSA-9v8h-qqgm-4m35 ([#11328](https://github.com/trycua/cua/issues/11328)) ([4d56e9b](https://github.com/trycua/cua/commit/4d56e9b66aaeb6da40c49728ef0396e742a3cfa6))
+
 ## [0.4.67](https://github.com/trycua/cua/compare/bench-v0.4.66...bench-v0.4.67) (2026-12-30)
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import tempfile
 import threading
 import uuid
 from collections import deque
@@ -57,6 +58,41 @@ def _run_bounded(call: Callable[[], Any]) -> bool:
     return done.is_set()
 
 
+def _read_id(id_file: Path) -> Optional[str]:
+    """The installation id in `id_file`, or None if there is none to read."""
+    try:
+        return id_file.read_text().strip() or None
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        logger.debug(f"Error reading installation id file: {type(e).__name__}")
+        return None
+
+
+def _publish_id(id_file: Path, new_id: str) -> str:
+    """Write `new_id` to `id_file` and return the id that the file holds.
+
+    Processes that start together all find no file. The first complete id stays,
+    and the others use it. A file without a readable id is replaced.
+    """
+    fd, name = tempfile.mkstemp(dir=id_file.parent, prefix=".installation_id.")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(new_id)
+        try:
+            os.link(temp, id_file)
+            return new_id
+        except OSError:  # it exists, or the file system has no hard links
+            stored_id = _read_id(id_file)
+            if stored_id:
+                return stored_id
+        os.replace(temp, id_file)
+        return new_id
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _discard_pending(client: Any) -> None:
     """Stops `client` and drops the events it has not sent."""
     try:
@@ -96,6 +132,8 @@ class PostHogTelemetryClient:
         self.initialized = False
         self.queued_events: Deque[Dict[str, Any]] = deque(maxlen=_MAX_QUEUED_EVENTS)
         self._client: Optional[Any] = None
+        # Guards the switch between queueing events and having a client.
+        self._client_lock = threading.RLock()
 
         if self.is_telemetry_enabled():
             logger.debug("Telemetry enabled")
@@ -121,19 +159,13 @@ class PostHogTelemetryClient:
             config_dir = Path.home() / ".config" / "cua"
             id_file = config_dir / "installation_id"
 
-            if id_file.exists():
-                try:
-                    stored_id = id_file.read_text().strip()
-                    if stored_id:
-                        return stored_id
-                except Exception as e:
-                    logger.debug(f"Error reading installation id file: {type(e).__name__}")
+            stored_id = _read_id(id_file)
+            if stored_id:
+                return stored_id
 
-            new_id = str(uuid.uuid4())
             try:
                 config_dir.mkdir(parents=True, exist_ok=True)
-                id_file.write_text(new_id)
-                return new_id
+                return _publish_id(id_file, str(uuid.uuid4()))
             except Exception as e:
                 logger.debug(f"Could not write installation id: {type(e).__name__}")
         except Exception as e:
@@ -175,9 +207,10 @@ class PostHogTelemetryClient:
 
     def _discard(self) -> None:
         """Drops every event not sent yet: telemetry was turned off."""
-        client, self._client = self._client, None
-        self.initialized = False
-        self.queued_events.clear()
+        with self._client_lock:
+            client, self._client = self._client, None
+            self.initialized = False
+            self.queued_events.clear()
         if client is not None:
             _discard_pending(client)
 
@@ -187,24 +220,25 @@ class PostHogTelemetryClient:
         Returns:
             bool: True if initialized successfully, False otherwise
         """
-        if self.initialized:
+        with self._client_lock:
+            if self.initialized:
+                return True
+            if not self.is_telemetry_enabled():
+                return False
+
+            try:
+                if self.installation_id is None:
+                    self.installation_id = self._get_or_create_installation_id()
+                self._client = self._create_client()
+            except Exception as e:
+                logger.debug(f"Failed to initialize PostHog: {type(e).__name__}")
+                return False
+
+            self.initialized = True
+            while self.queued_events:
+                event = self.queued_events.popleft()
+                self._capture(event["event"], event["properties"])
             return True
-        if not self.is_telemetry_enabled():
-            return False
-
-        try:
-            if self.installation_id is None:
-                self.installation_id = self._get_or_create_installation_id()
-            self._client = self._create_client()
-        except Exception as e:
-            logger.debug(f"Failed to initialize PostHog: {type(e).__name__}")
-            return False
-
-        self.initialized = True
-        while self.queued_events:
-            event = self.queued_events.popleft()
-            self._capture(event["event"], event["properties"])
-        return True
 
     def record_event(self, event_name: str, properties: Optional[Dict[str, Any]] = None) -> None:
         """Record an event with optional properties.
@@ -225,11 +259,12 @@ class PostHogTelemetryClient:
         }
         logger.debug(f"Recording telemetry event: {event_name}")
 
-        if self.initialized:
-            self._capture(event_name, event_properties)
-        else:
-            self.queued_events.append({"event": event_name, "properties": event_properties})
-            self._initialize_posthog()
+        with self._client_lock:
+            if not self.initialized:
+                self.queued_events.append({"event": event_name, "properties": event_properties})
+                self._initialize_posthog()
+                return
+        self._capture(event_name, event_properties)
 
     def flush(self) -> bool:
         """Flush any pending events to PostHog, for a few seconds at most.

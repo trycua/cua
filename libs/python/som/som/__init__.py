@@ -1,6 +1,11 @@
 """SOM - Computer Vision and OCR library for detecting and analyzing UI elements."""
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("cua-som")
+except PackageNotFoundError:  # run from a source tree that is not installed
+    __version__ = "unknown"
 
 from .detect import OmniParser
 from .models import (

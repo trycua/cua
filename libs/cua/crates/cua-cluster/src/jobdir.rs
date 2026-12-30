@@ -471,6 +471,7 @@ pub fn unpack(bundle: &[u8], dir: &Path) -> Result<(), String> {
     let gz = flate2::read::GzDecoder::new(bundle);
     let mut ar = tar::Archive::new(gz.take(MAX_UNPACKED + 1));
     let mut total = 0u64;
+    let mut dirs = Vec::new();
     let entries = ar.entries().map_err(|e| format!("the bundle: {e}"))?;
     for (n, entry) in entries.enumerate() {
         if n >= MAX_ENTRIES {
@@ -485,15 +486,29 @@ pub fn unpack(bundle: &[u8], dir: &Path) -> Result<(), String> {
         if total > MAX_UNPACKED {
             return Err(format!("the bundle unpacks to over {MAX_UNPACKED} bytes"));
         }
-        // `unpack_in` refuses paths out of `dir` (`..`, absolute).
-        let ok = entry
-            .unpack_in(dir)
-            .map_err(|e| format!("the bundle: {e}"))?;
-        if !ok {
-            return Err("the bundle has a path outside its directory".into());
+        if kind.is_dir() {
+            dirs.push(entry);
+        } else {
+            unpack_entry(&mut entry, dir)?;
         }
     }
+    // Directories last, the deepest first: a read-only one takes no files
+    // once it has its mode.
+    dirs.sort_by(|a, b| b.path_bytes().cmp(&a.path_bytes()));
+    for mut d in dirs {
+        unpack_entry(&mut d, dir)?;
+    }
     Ok(())
+}
+
+/// Unpacks one entry of a bundle into `dir`, never out of it.
+fn unpack_entry<R: std::io::Read>(e: &mut tar::Entry<'_, R>, dir: &Path) -> Result<(), String> {
+    // `unpack_in` refuses paths out of `dir` (`..`, absolute).
+    match e.unpack_in(dir) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("the bundle has a path outside its directory".into()),
+        Err(e) => Err(format!("the bundle: {e}")),
+    }
 }
 
 /// The bytes of `path` from `from`, at most `max`, and its size.
@@ -590,6 +605,37 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         std::io::Write::write_all(&mut gz, &raw).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bundle_with_a_read_only_directory_unpacks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, kind, mode, body) in [
+            ("ro", tar::EntryType::Directory, 0o555, ""),
+            ("ro/sub", tar::EntryType::Directory, 0o555, ""),
+            ("ro/sub/a.txt", tar::EntryType::Regular, 0o444, "a"),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_size(body.len() as u64);
+            h.set_mode(mode);
+            h.set_cksum();
+            tar.append_data(&mut h, name, body.as_bytes()).unwrap();
+        }
+        let raw = tar.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &raw).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let unpacked = unpack(&gz.finish().unwrap(), home.path());
+        let read = std::fs::read_to_string(home.path().join("ro/sub/a.txt"));
+        let mode =
+            std::fs::metadata(home.path().join("ro/sub")).map(|m| m.permissions().mode() & 0o777);
+        let _ = open_tree(home.path());
+        assert_eq!(unpacked, Ok(()));
+        assert_eq!(read.unwrap(), "a");
+        assert_eq!(mode.unwrap(), 0o555);
     }
 
     #[test]

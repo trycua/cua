@@ -108,11 +108,16 @@ fn rows(c: &Connection, extra: &str, limit: usize, id: Option<&str>) -> Vec<Row>
     got.map(|rows| rows.flatten().collect()).unwrap_or_default()
 }
 
-/// The text of a message's `content`: plain, or a JSON list of parts.
+/// The text of a message's `content`: plain, or a JSON list of parts (objects
+/// with a `type` or a `text`; any other JSON is what somebody wrote).
 fn content_text(raw: &str) -> String {
     let t = raw.trim_start();
     if t.starts_with('[')
         && let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(t)
+        && !parts.is_empty()
+        && parts
+            .iter()
+            .all(|p| p["type"].is_string() || p["text"].is_string())
     {
         return parts
             .iter()
@@ -254,4 +259,19 @@ pub(crate) fn history(
     };
     messages.reverse();
     Ok(Some((thread, messages, more)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_somebody_wrote_is_a_message_and_a_list_of_parts_is_its_text() {
+        for typed in ["[1, 2, 3]", "[]", r#"["a", "b"]"#, r#"[{"id": 7}]"#] {
+            assert_eq!(content_text(typed), typed);
+        }
+        let parts = r#"[{"type":"text","text":"look"},{"type":"image_url","image_url":{}},{"text":"here"}]"#;
+        assert_eq!(content_text(parts), "look\n\nhere");
+        assert_eq!(content_text(r#"[{"type":"image_url"}]"#), "");
+    }
 }

@@ -68,6 +68,56 @@ async fn the_result_of_a_long_run_is_its_last_turns() {
     assert_eq!((r.turn, r.text.as_str()), (2, "the answer"));
 }
 
+/// The script the computer is sent, run here: Linux and macOS have different
+/// `find`s.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_artifacts_script_lists_changed_files_on_this_system() {
+    let server = MockServer::start(MockAuth::default()).await;
+    let agents = agents(&server).await;
+    let dir = agents.run_dir("run-1");
+    let here = tempfile::tempdir().unwrap();
+    let (cwd, run) = (here.path().join("work dir"), here.path().join("run"));
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let meta = json!({"run_id": "run-1", "harness": "goose", "prompt": "hi", "cwd": cwd,
+        "created_at": 1.0})
+    .to_string();
+    server
+        .state
+        .put_file(&format!("{dir}/meta.json"), meta.clone().into());
+    server.state.put_file(
+        &format!("{dir}/state.json"),
+        br#"{"status":"idle","turn":1}"#.to_vec(),
+    );
+    // The mock computer runs nothing; it keeps what it was asked to run.
+    let _ = agents.artifacts("run-1").await;
+    let script = server
+        .state
+        .started_processes()
+        .into_iter()
+        .filter_map(|p| p.config)
+        .flat_map(|c| c.args)
+        .find(|a| a.contains("-newer"))
+        .expect("the script")
+        .replace(&dir, run.to_str().unwrap());
+    let meta_file = std::fs::File::create(run.join("meta.json")).unwrap();
+    meta_file
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+    std::fs::write(cwd.join("a b.txt"), "hello").unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    let row: Vec<&str> = out.trim_end().split('\t').collect();
+    assert_eq!(row.len(), 3, "size, time and path: {out:?}");
+    assert_eq!(row[0], "5");
+    assert!(row[1].parse::<f64>().unwrap() > 1e9, "{out:?}");
+    assert_eq!(row[2], cwd.join("a b.txt").to_str().unwrap());
+}
+
 #[tokio::test]
 async fn files_of_the_same_name_are_all_kept() {
     let server = MockServer::start(MockAuth::default()).await;

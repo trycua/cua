@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.23](https://github.com/trycua/cua/compare/lume-v0.11.22...lume-v0.11.23) (2026-12-30)
+
+
+### Bug Fixes
+
+* **lume,lumier:** keep image pulls safe from prune and clean up failed starts ([#11402](https://github.com/trycua/cua/issues/11402)) ([b67c3d1](https://github.com/trycua/cua/commit/b67c3d1a9c69d341dd6bf84a88981a82535f646d))
+* **lume:** keep VMs alive when a socket peer hangs up, and repair clipboard, status and suspend ([#11334](https://github.com/trycua/cua/issues/11334)) ([9ffe672](https://github.com/trycua/cua/commit/9ffe672ce3eb714cc2a96c57a5d6eadd82d592ec))
+* **lume:** verify dry runs, refuse unusable VMs and clean up after registry transfers ([#11360](https://github.com/trycua/cua/issues/11360)) ([ebaf48c](https://github.com/trycua/cua/commit/ebaf48c57559acdd734554fb5c87242bfa4a0102))
+
 ## [0.11.22](https://github.com/trycua/cua/compare/lume-v0.11.21...lume-v0.11.22) (2026-12-29)
 
 

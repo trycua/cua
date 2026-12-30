@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.70](https://github.com/trycua/cua/compare/bench-v0.4.69...bench-v0.4.70) (2026-12-30)
+
+
+### Bug Fixes
+
+* **python,bench:** repair template copies, upload ownership checks, telemetry, grading and app launches ([#11347](https://github.com/trycua/cua/issues/11347)) ([0c6b7c9](https://github.com/trycua/cua/commit/0c6b7c9527747fda42bbd6f8a96f8726583dc28c))
+
 ## [0.4.69](https://github.com/trycua/cua/compare/bench-v0.4.68...bench-v0.4.69) (2026-12-30)
 
 

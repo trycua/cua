@@ -40,6 +40,9 @@ use cua_byoc::{CloudApi, Clouds, Store};
 use cua_sandbox_core::byoc::{CloudManager, CloudTarget, ConnectRequest};
 use serde_json::{Value, json};
 
+#[path = "support/redirect.rs"]
+mod redirect;
+
 const ACCT: &str = "a1b2c3d4e5f6";
 const PROJECT: &str = "cua-test-1";
 const NUMBER: &str = "123456789012";
@@ -1536,4 +1539,24 @@ async fn an_azure_delete_that_ended_half_way_is_finished_by_the_next() {
     az.delete(&conn, &made[0], "owner-1").await.unwrap();
     let left: Vec<String> = f.z.lock().unwrap().resources.keys().cloned().collect();
     assert!(left.iter().all(|k| !k.contains("cua-space-1")), "{left:?}");
+}
+
+/// A create's body holds the new machine's token: a redirect of it is a
+/// refusal, never followed.
+#[tokio::test]
+async fn an_azure_create_never_follows_a_redirect() {
+    let z: Z = Arc::new(Mutex::new(Arm {
+        lifetime: 3600,
+        ..Default::default()
+    }));
+    let cloud = axum::Router::new().fallback(azure).with_state(z.clone());
+    let (url, redirected, got) =
+        redirect::redirecting(cloud, Method::PUT, "/virtualMachines/").await;
+    let made = AzureFake { url, z }
+        .azure(Arc::new(FakeIssuer::default()), None)
+        .provision(&azure_conn(), &spec("owner-1", "cua-space-1"))
+        .await;
+    assert!(made.is_err());
+    assert!(*redirected.lock().unwrap() > 0);
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
 }

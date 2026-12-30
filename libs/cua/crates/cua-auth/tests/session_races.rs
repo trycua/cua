@@ -377,3 +377,19 @@ async fn the_keep_alive_leaves_a_session_without_a_refresh_token() {
     assert_eq!(store(d.path()).load().unwrap(), Some(only_access));
     assert_eq!(within(session.access_token(false)).await.unwrap(), "at-a");
 }
+
+/// Asking for a new token does not sign the user out either: the provider was
+/// never asked, so it refused nothing.
+#[tokio::test]
+async fn a_forced_refresh_keeps_a_good_session_without_a_refresh_token() {
+    let issuer = Issuer::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let mut only_access = account("a", 30);
+    only_access.refresh_token = None;
+    store(d.path()).save(&only_access).unwrap();
+    let session = issuer.session(d.path());
+    let refused = within(session.access_token(true)).await.unwrap_err();
+    assert!(matches!(refused, Error::Unauthenticated(_)), "{refused}");
+    assert_eq!(store(d.path()).load().unwrap(), Some(only_access));
+    assert_eq!(within(session.access_token(false)).await.unwrap(), "at-a");
+}

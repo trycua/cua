@@ -2120,7 +2120,11 @@ impl Broker {
             Ok(())
         })?;
         if disabled {
-            st.pending.clear();
+            for (id, p) in std::mem::take(&mut st.pending) {
+                let reason = Error::Disabled.to_string();
+                st.decide(&id, &p.view.caller_fp, Decision::Denied { reason });
+            }
+            self.decided.notify_waiters();
             st.withdraw_in_flight(|_| Some(Withdrawal::Disabled));
         }
         Self::audit(

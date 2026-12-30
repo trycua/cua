@@ -39,13 +39,15 @@ def _alive(session: Dict[str, Any], processes: Dict[Path, Tuple[State, Any]]) ->
 
 
 def read_result(session: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The variant's ``result.json``; None if it is missing or damaged."""
     output_dir = session.get("output_dir")
     if not output_dir:
         return None
     try:
-        return json.loads((Path(output_dir) / "result.json").read_text())
+        result = json.loads((Path(output_dir) / "result.json").read_text())
     except (OSError, ValueError):
         return None
+    return result if isinstance(result, dict) else None
 
 
 def session_status(

@@ -24,7 +24,10 @@ class _Router(io.TextIOBase):
         self._fallback = fallback
 
     def _target(self) -> TextIO:
-        return _current.get() or self._fallback
+        # A background task keeps the log of the variant that started it, also
+        # after that variant has ended and closed it.
+        handle = _current.get()
+        return self._fallback if handle is None or handle.closed else handle
 
     def write(self, s: str) -> int:  # type: ignore[override]
         self._target().write(s)

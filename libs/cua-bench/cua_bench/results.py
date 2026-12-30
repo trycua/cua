@@ -187,7 +187,8 @@ def _tool_calls(output: Any, step: int) -> tuple[list[dict], str]:
             continue
         kind = item.get("type")
         if kind == "message":
-            for part in item.get("content") or []:
+            content = item.get("content") or []
+            for part in [{"text": content}] if isinstance(content, str) else content:
                 if isinstance(part, dict) and part.get("text"):
                     texts.append(str(part["text"]))
         elif kind in ("computer_call", "function_call"):

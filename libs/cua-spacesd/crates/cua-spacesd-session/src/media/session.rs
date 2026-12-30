@@ -46,6 +46,7 @@ use super::audio::{
 use super::leases::InputLeases;
 use super::rate::{CongestionSample, RateController, RATE_WINDOW};
 use super::viewer::{Viewer, ViewerShared};
+use crate::held_sink::HeldSink;
 
 /// Default H.264 bitrate when the client leaves it to the server.
 pub const DEFAULT_BITRATE_KBPS: u32 = 4_000;
@@ -850,37 +851,22 @@ impl MediaSession {
             .providers()
             .ok_or_else(|| MediaError::Unavailable("driver is shutting down".into()))?;
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let previous_generation = self.capture_generation.swap(generation, Ordering::AcqRel);
-        self.video
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .capture_generation = generation;
-        let sink = Arc::new(SessionCaptureSink {
+        // The capture that runs, if any, goes on until this one has started.
+        let sink = HeldSink::new(SessionCaptureSink {
             session: Arc::downgrade(self),
             generation,
             active_generation: self.capture_generation.clone(),
         });
-        let started =
-            providers
-                .captures
-                .start(&self.target.id, &self.capture_config(formats), sink);
-        let lease = match started {
-            Ok(lease) => lease,
-            Err(error) => {
-                // The capture that runs, if any, goes on.
-                self.video
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .capture_generation = previous_generation;
-                let _ = self.capture_generation.compare_exchange(
-                    generation,
-                    previous_generation,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                return Err(error.into());
-            }
-        };
+        let lease = providers.captures.start(
+            &self.target.id,
+            &self.capture_config(formats),
+            sink.clone(),
+        )?;
+        self.video
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capture_generation = generation;
+        self.capture_generation.store(generation, Ordering::Release);
         let previous = {
             let paused = self
                 .capture_paused
@@ -896,6 +882,7 @@ impl MediaSession {
             }
             capture.replace(lease)
         };
+        sink.release();
         if let Some(previous) = previous {
             previous.stop();
         }

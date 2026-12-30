@@ -44,6 +44,7 @@ use objc2_v5::runtime::ProtocolObject;
 #[cfg(target_os = "macos")]
 use sha2::{Digest as _, Sha256};
 
+use crate::held_sink::HeldSink;
 use crate::{
     ActionDispatch, ActionSequence, FramePayload, RuntimeLifecycleEvent, SessionEvent,
     SessionFrame, WindowSessionHub, WindowSessionSubscriber,
@@ -2101,53 +2102,70 @@ impl Connection {
         }
         let target = session.target.id.clone();
         let format = session.capture_format;
-        // The window may have moved to a display of another scale since it was
-        // opened, and the new capture only reports the next change.
-        let geometry = self
-            .hub
-            .target_snapshot(&target)
-            .and_then(|snapshot| snapshot.geometry)
-            .unwrap_or_else(|| session.opened.geometry.clone());
         let generation_state = session.capture_generation.clone();
-        let (old_generation, new_generation) = {
-            let mut generation = generation_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let old_generation = *generation;
-            let Some(new_generation) = old_generation.checked_add(1) else {
-                return Err((
-                    ServerErrorCode::Internal,
-                    "capture generation exhausted".into(),
-                ));
-            };
-            *generation = new_generation;
-            (old_generation, new_generation)
+        let old_generation = *generation_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(new_generation) = old_generation.checked_add(1) else {
+            return Err((
+                ServerErrorCode::Internal,
+                "capture generation exhausted".into(),
+            ));
         };
-        let sink = Arc::new(HubCaptureSink::new(
+        // The running capture goes on until the replacement has started.
+        let sink = HeldSink::new(HubCaptureSink::new(
             target.clone(),
             self.hub.clone(),
-            geometry,
+            session.opened.geometry.clone(),
             generation_state.clone(),
             new_generation,
         ));
-        let replacement = match self.runtime.captures.start(
-            &target,
-            &CaptureConfig {
-                max_fps: preferences.max_fps,
-                max_dimension: preferences.max_dimension,
-                target_bitrate_kbps: preferences.target_bitrate_kbps,
-                accepted_formats: vec![format],
-            },
-            sink,
-        ) {
-            Ok(capture) => capture,
-            Err(error) => {
-                *generation_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = old_generation;
-                return Err(server_error(error));
+        let replacement = self
+            .runtime
+            .captures
+            .start(
+                &target,
+                &CaptureConfig {
+                    max_fps: preferences.max_fps,
+                    max_dimension: preferences.max_dimension,
+                    target_bitrate_kbps: preferences.target_bitrate_kbps,
+                    accepted_formats: vec![format],
+                },
+                sink.clone(),
+            )
+            .map_err(server_error)?;
+        let replaced = {
+            let mut generation = generation_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The running capture retires itself when its window closes.
+            let running = *generation == old_generation;
+            if running {
+                // The window may have moved to a display of another scale since
+                // it was opened, and the new capture only reports the next
+                // change.
+                if let Some(geometry) = self
+                    .hub
+                    .target_snapshot(&target)
+                    .and_then(|snapshot| snapshot.geometry)
+                {
+                    *sink
+                        .sink()
+                        .geometry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = geometry;
+                }
+                *generation = new_generation;
             }
+            running
         };
+        if !replaced {
+            replacement.stop();
+            return Err(server_error(ProviderError::new(
+                ProviderErrorCode::TargetUnavailable,
+                "the window closed while its stream was changing",
+            )));
+        }
 
         let session = self
             .sessions
@@ -2166,6 +2184,7 @@ impl Connection {
                 .max(session.codec_epoch_offset.saturating_add(1));
             session.awaiting_keyframe = true;
         }
+        sink.release();
         retired.stop();
         Ok(ServerMessage::StreamPreferencesApplied(preferences))
     }
@@ -2482,6 +2501,14 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct StartHook {
+        /// Runs inside the next `start`, before it registers its sink.
+        run: Option<Box<dyn FnOnce() + Send>>,
+        /// That `start` then fails.
+        refuse: bool,
+    }
+
     struct MockProvider {
         target: Mutex<ProviderTarget>,
         sinks: Mutex<Vec<Arc<dyn CaptureSink>>>,
@@ -2493,6 +2520,8 @@ mod tests {
         last_coordinate_space: Mutex<Option<SurfaceGeometry>>,
         geometry_requests: Mutex<Vec<(u32, u32)>>,
         input_batches: Arc<Mutex<Vec<InteractiveInputBatch>>>,
+        start_hook: Mutex<StartHook>,
+        leases: Mutex<Vec<Arc<MockLease>>>,
     }
 
     impl MockProvider {
@@ -2527,6 +2556,8 @@ mod tests {
                 last_coordinate_space: Mutex::new(None),
                 geometry_requests: Mutex::new(Vec::new()),
                 input_batches: Arc::new(Mutex::new(Vec::new())),
+                start_hook: Mutex::default(),
+                leases: Mutex::default(),
             }
         }
 
@@ -2632,12 +2663,21 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(config.clone());
+            let hook = std::mem::take(&mut *self.start_hook.lock().unwrap());
+            if let Some(run) = hook.run {
+                run();
+            }
+            if hook.refuse {
+                return Err(ProviderError::new(ProviderErrorCode::Internal, "refused"));
+            }
             self.sinks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(sink);
             self.emit_frame(1);
-            Ok(Arc::new(MockLease(AtomicBool::new(false))))
+            let lease = Arc::new(MockLease(AtomicBool::new(false)));
+            self.leases.lock().unwrap().push(lease.clone());
+            Ok(lease)
         }
     }
 
@@ -3378,6 +3418,55 @@ mod tests {
                 ..
             })))
         ));
+    }
+
+    /// The window goes away while the replacement capture starts. Only the
+    /// running capture reports it, and only once.
+    #[tokio::test]
+    async fn a_window_that_closes_while_its_capture_is_replaced_ends_its_session() {
+        for refuse in [true, false] {
+            let provider = Arc::new(MockProvider::new());
+            let mut connection = runtime(provider.clone()).connect();
+            hello(&mut connection).await;
+            let session_id = open(&mut connection, SessionPolicy::BackgroundOnly).await;
+            let target = connection.sessions[&session_id].target.id.clone();
+            let running = provider.sinks.lock().unwrap()[0].clone();
+            *provider.start_hook.lock().unwrap() = StartHook {
+                run: Some(Box::new(move || running.on_event(CaptureEvent::Closed))),
+                refuse,
+            };
+            let mut packets = connection
+                .handle(ClientMessage::SetStreamPreferences(StreamPreferences {
+                    session_id,
+                    max_fps: 30,
+                    max_dimension: 640,
+                    target_bitrate_kbps: None,
+                }))
+                .await;
+            // The hub delivers from its own thread.
+            for _ in 0..200 {
+                packets.extend(connection.drain_outbound());
+                if connection.sessions.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                connection.sessions.is_empty(),
+                "refuse={refuse}: the session outlived its window"
+            );
+            assert!(packets.iter().any(|packet| matches!(
+                packet,
+                OutboundPacket::Control(ServerMessage::Lifecycle {
+                    event: WindowLifecycleEvent::Closed,
+                    ..
+                })
+            )));
+            assert!(!connection.hub.is_live_source(&target));
+            for lease in provider.leases.lock().unwrap().iter() {
+                assert!(lease.0.load(Ordering::Acquire), "a capture still runs");
+            }
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.1...cua-spacesd-v0.28.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** release ended terminals and fix file, log and token edge cases ([#11384](https://github.com/trycua/cua/issues/11384)) ([00f0900](https://github.com/trycua/cua/commit/00f0900b1f31d4b13b740e489f3cda348630d8d7))
+
 ## [0.28.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.0...cua-spacesd-v0.28.1) (2026-12-30)
 
 

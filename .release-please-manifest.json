@@ -4,7 +4,7 @@
   "libs/lume": "0.11.22",
   "libs/python/cua-sandbox": "0.11.18",
   "libs/cua": "0.36.22",
-  "libs/cua-spacesd": "0.28.1",
+  "libs/cua-spacesd": "0.28.2",
   "apps/cua-spaces-macos": "0.46.49",
   "libs/cua-bench": "0.4.73"
 }

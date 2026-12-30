@@ -60,6 +60,9 @@ const MAX_GOP_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1_500);
 /// The capture generation of a session that captures nothing.
 const NO_CAPTURE: u64 = 0;
+/// The least time between two IDRs that clients ask for. The encoder is shared,
+/// so one client must not make it send every viewer nothing but keyframes.
+const CLIENT_KEYFRAME_INTERVAL: Duration = Duration::from_millis(250);
 /// Session maintenance cadence (correlation deadlines, stall probes, reaping).
 const TICK: Duration = Duration::from_millis(100);
 /// Default idle refresh: a video session that sent no frame for this long
@@ -509,6 +512,7 @@ impl MediaRuntime {
             uplink: Mutex::new(None),
             first_frame_signal: (Mutex::new(false), std::sync::Condvar::new()),
             last_keyframe_request: Mutex::new(None),
+            keyframe_owed: AtomicBool::new(false),
             geometry_revision: AtomicU64::new(0),
             capture_paused: Mutex::new(false),
             idle_keyframe: *self
@@ -702,6 +706,8 @@ pub struct MediaSession {
     pub(crate) uplink: Mutex<Option<Arc<UplinkRuntime>>>,
     first_frame_signal: (Mutex<bool>, std::sync::Condvar),
     last_keyframe_request: Mutex<Option<Instant>>,
+    /// A client asked for a keyframe too soon after the last one.
+    keyframe_owed: AtomicBool,
     pub(crate) geometry_revision: AtomicU64,
     /// Idle refresh interval (None: off).
     idle_keyframe: Option<Duration>,
@@ -1026,6 +1032,11 @@ impl MediaSession {
                 self.codec.clone(),
                 self.bitrate_kbps.load(Ordering::Relaxed),
             ));
+            // The capture thread sees the viewer from here on: until the
+            // replay below, it may only queue a keyframe.
+            if self.video_enabled && self.codec == VideoCodec::H264 {
+                shared.set_awaiting_keyframe();
+            }
             viewers.push(shared.clone());
             shared
         };
@@ -1066,10 +1077,7 @@ impl MediaSession {
                         shared.push_video(&packet, true);
                     }
                 }
-                _ => {
-                    shared.set_awaiting_keyframe();
-                    self.request_keyframe_now();
-                }
+                _ => self.force_keyframe(),
             }
         }
         Ok(Viewer::new(self.clone(), shared))
@@ -1113,9 +1121,36 @@ impl MediaSession {
         was_paused
     }
 
-    /// Ask the encoder for an IDR (used by `RequestKeyframe`, attach and
-    /// viewer recovery).
+    /// Ask the encoder for an IDR on behalf of a client (`RequestKeyframe`).
+    /// One asked for within [`CLIENT_KEYFRAME_INTERVAL`] of the last waits for
+    /// the maintenance tick, and any number that wait together are one.
     pub fn request_keyframe_now(&self) {
+        if self.claim_keyframe(CLIENT_KEYFRAME_INTERVAL) {
+            self.force_keyframe();
+        } else {
+            self.keyframe_owed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether the last keyframe was asked for at least `interval` ago. If so
+    /// the next one is the caller's to ask for: concurrent callers (clients,
+    /// maintenance tick, frame overflow) cannot both pass.
+    fn claim_keyframe(&self, interval: Duration) -> bool {
+        let mut last = self
+            .last_keyframe_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|at| at.elapsed() < interval) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    /// Ask the encoder for an IDR at once (attach, and what the callers above
+    /// and below let through).
+    pub(crate) fn force_keyframe(&self) {
+        self.keyframe_owed.store(false, Ordering::Release);
         {
             let mut video = self
                 .video
@@ -1190,19 +1225,9 @@ impl MediaSession {
     /// most one per second per session, so one bad client cannot flood a
     /// shared stream with IDRs.
     pub(crate) fn request_keyframe_limited(&self) {
-        {
-            let mut last = self
-                .last_keyframe_request
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
-                return;
-            }
-            // Claim the slot before releasing the lock so concurrent callers
-            // (maintenance tick, frame overflow) cannot both pass the check.
-            *last = Some(Instant::now());
+        if self.claim_keyframe(Duration::from_secs(1)) {
+            self.force_keyframe();
         }
-        self.request_keyframe_now();
     }
 
     pub(crate) fn broadcast_control(&self, message: ServerMessage) {
@@ -1843,7 +1868,9 @@ impl MediaSession {
                 for viewer in &viewers {
                     needs_keyframe |= viewer.tick();
                 }
-                if needs_keyframe {
+                if session.keyframe_owed.load(Ordering::Acquire) {
+                    session.request_keyframe_now();
+                } else if needs_keyframe {
                     session.request_keyframe_limited();
                 } else if !viewers.is_empty() {
                     session.refresh_if_idle();

@@ -159,6 +159,8 @@ struct Queues {
     video: VecDeque<Arc<VideoPacket>>,
     video_bytes: usize,
     awaiting_keyframe: bool,
+    /// Sequence of the last frame queued for this viewer.
+    last_queued: Option<u64>,
     close: Option<u16>,
     /// Set once `Close` has been handed out. A terminated viewer yields
     /// nothing more, so a polling loop always ends.
@@ -215,6 +217,7 @@ impl ViewerShared {
                 video: VecDeque::new(),
                 video_bytes: 0,
                 awaiting_keyframe: false,
+                last_queued: None,
                 close: None,
                 terminated: false,
                 bitrate_kbps,
@@ -262,12 +265,20 @@ impl ViewerShared {
     }
 
     /// Queue a frame. Returns true when this viewer needs a keyframe from
-    /// the encoder (it just dropped its queue).
+    /// the encoder (it just dropped its queue, or missed a frame).
+    ///
+    /// The replay on attach and the capture thread queue frames at the same
+    /// time, so a frame can come twice, late, or not at all. Only one that
+    /// directly follows the last queued frame can be decoded after it.
     pub(crate) fn push_video(&self, packet: &Arc<VideoPacket>, replay: bool) -> bool {
         let mut needs_keyframe = false;
         {
             let mut queues = self.lock();
             if queues.close.is_some() || queues.terminated {
+                return false;
+            }
+            let last_queued = queues.last_queued;
+            if last_queued.is_some_and(|last| packet.sequence() <= last) {
                 return false;
             }
             // Action-to-frame ordering.
@@ -301,6 +312,7 @@ impl ViewerShared {
                 queues.video_bytes = 0;
                 queues.video_bytes += packet.payload.len();
                 queues.video.push_back(packet.clone());
+                queues.last_queued = Some(packet.sequence());
             } else if packet.keyframe {
                 // A keyframe supersedes everything queued before it.
                 let superseded = queues.video.len() as u64;
@@ -308,13 +320,20 @@ impl ViewerShared {
                 queues.video.clear();
                 queues.video_bytes = packet.payload.len();
                 queues.video.push_back(packet.clone());
+                queues.last_queued = Some(packet.sequence());
                 queues.awaiting_keyframe = false;
                 queues.ack.stalled_since = None;
             } else if queues.awaiting_keyframe {
                 // Dependent frame without its keyframe: undecodable here.
+            } else if last_queued.is_some_and(|last| packet.sequence() - last > 1) {
+                // What is queued still decodes; nothing after the gap does.
+                queues.frames_dropped += 1;
+                queues.awaiting_keyframe = true;
+                needs_keyframe = true;
             } else {
                 queues.video_bytes += packet.payload.len();
                 queues.video.push_back(packet.clone());
+                queues.last_queued = Some(packet.sequence());
                 let budget = queue_budget(queues.bitrate_kbps);
                 let too_old = queues
                     .video
@@ -849,6 +868,11 @@ impl Viewer {
     /// Handle one control message from the client. Replies are queued and
     /// come out of [`Viewer::next_outbound`].
     pub async fn handle(&mut self, message: ClientMessage) {
+        // Closed or revoked: the socket may still read what its client sent
+        // before it gets to write the close.
+        if self.session.is_closed() {
+            return;
+        }
         match message {
             ClientMessage::Ticket { .. } => self.reply(ServerMessage::error(
                 ErrorCode::InvalidMessage,

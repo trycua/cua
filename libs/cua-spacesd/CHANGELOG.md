@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.28.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.2...cua-spacesd-v0.28.3) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** web pages no longer act as a tailnet host's visitor ([#11431](https://github.com/trycua/cua/issues/11431)) ([728becb](https://github.com/trycua/cua/commit/728becbae8d947f174b67b9055ab0b7ecee9581c))
+* **cua-spacesd:** close SOCKS address, relay host and pool snapshot gaps ([#11425](https://github.com/trycua/cua/issues/11425)) ([b75ec97](https://github.com/trycua/cua/commit/b75ec97ad3b9eb52a1a79de30d1c9762ab1d8745))
+* **teleport:** only let a bundle write its own app's session files ([#11418](https://github.com/trycua/cua/issues/11418)) ([a91c8e4](https://github.com/trycua/cua/commit/a91c8e41929af303ab6006a82df51f70a5f3ea31))
+
 ## [0.28.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.1...cua-spacesd-v0.28.2) (2026-12-30)
 
 

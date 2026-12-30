@@ -856,6 +856,48 @@ fn nudge_point(
     }
 }
 
+fn confirm_popup_pointer_move<E>(
+    target: (i32, i32),
+    nudge: Option<(i32, i32)>,
+    mut move_and_confirm: impl FnMut((i32, i32)) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if let Some(point) = nudge {
+        if !move_and_confirm(point)? {
+            return Ok(false);
+        }
+    }
+    move_and_confirm(target)
+}
+
+fn send_and_confirm_pointer_move(
+    target: (i32, i32),
+    start: Instant,
+    deadline: Instant,
+) -> Result<bool> {
+    if !insert(&[at_point(target, MOUSEEVENTF_MOVE)]) {
+        return Ok(false);
+    }
+    // GetCursorPos can lag SendInput. Yield first to avoid paying a full
+    // Windows timer tick for a move that is already in the input queue.
+    confirm_pointer_position(
+        target,
+        || Dispatch::current().check(),
+        pointer_position,
+        || {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if now.saturating_duration_since(start) < POINTER_MOVE_YIELD_WINDOW {
+                std::thread::yield_now();
+            } else {
+                sleep(POINTER_MOVE_POLL_STEP.min(deadline - now));
+            }
+            true
+        },
+    )
+}
+
 /// Reopened WinUI menus need motion in the pointer input stream (#11230).
 /// SetCursorPos bypasses that stream, and Windows can drop zero-delta moves.
 fn move_pointer_for_winui_popup(at: (i32, i32)) -> Result<bool> {
@@ -872,36 +914,11 @@ fn move_pointer_for_winui_popup(at: (i32, i32)) -> Result<bool> {
     } else {
         None
     };
-    let target = at_point(at, MOUSEEVENTF_MOVE);
-    let inserted = match nudge {
-        Some(point) => insert(&[at_point(point, MOUSEEVENTF_MOVE), target]),
-        None => insert(&[target]),
-    };
-    if !inserted {
-        return Ok(false);
-    }
-
-    // GetCursorPos can lag SendInput. Yield first to avoid paying a full
-    // Windows timer tick for a move that is already in the input queue.
     let start = Instant::now();
     let deadline = Dispatch::current().limit(start + POINTER_MOVE_CONFIRM_TIMEOUT);
-    confirm_pointer_position(
-        at,
-        || Dispatch::current().check(),
-        pointer_position,
-        || {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            if now.saturating_duration_since(start) < POINTER_MOVE_YIELD_WINDOW {
-                std::thread::yield_now();
-            } else {
-                sleep(POINTER_MOVE_POLL_STEP.min(deadline - now));
-            }
-            true
-        },
-    )
+    confirm_popup_pointer_move(at, nudge, |point| {
+        send_and_confirm_pointer_move(point, start, deadline)
+    })
 }
 
 fn button_flags(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
@@ -1333,29 +1350,10 @@ pub fn hover_dwell() -> Duration {
     Duration::from_millis(if result.is_ok() { u64::from(ms) } else { 400 })
 }
 
-pub(crate) enum DesktopPointerMove {
-    SetCursorPos,
-    SendInput,
-    SetCursorPosFallback,
-}
-
-pub(crate) fn is_winui_popup_at_point(x: i32, y: i32) -> bool {
-    is_winui_popup_hwnd(root_at_point(x, y))
-}
-
-pub(crate) fn set_cursor_pos_desktop(x: i32, y: i32) -> Result<()> {
+/// Move the real OS pointer to a desktop coordinate.
+pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
     unsafe { SetCursorPos(x, y) }
         .map_err(|error| anyhow::anyhow!("SetCursorPos({x}, {y}) failed: {error}"))
-}
-
-/// Move the pointer onto a WinUI popup for a desktop hover, falling back to
-/// `SetCursorPos` when the injected move does not reach `(x, y)`.
-pub(crate) fn move_cursor_desktop_popup(x: i32, y: i32) -> Result<DesktopPointerMove> {
-    if move_pointer_for_winui_popup((x, y))? {
-        return Ok(DesktopPointerMove::SendInput);
-    }
-    set_cursor_pos_desktop(x, y)?;
-    Ok(DesktopPointerMove::SetCursorPosFallback)
 }
 
 /// Classify a `WM_NCHITTEST` result into the non-client regions where a
@@ -1418,10 +1416,50 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
 #[cfg(test)]
 mod pointer_move_tests {
     use super::{
-        confirm_pointer_position, is_winui_popup_class, is_winui_popup_class_utf16, nudge_point,
+        confirm_pointer_position, confirm_popup_pointer_move, is_winui_popup_class,
+        is_winui_popup_class_utf16, nudge_point,
     };
 
     const TARGET: (i32, i32) = (-80, 300);
+
+    #[test]
+    fn popup_move_confirms_nudge_before_returning_to_target() {
+        let nudge = (-81, 300);
+        let mut steps = Vec::new();
+        let ok = confirm_popup_pointer_move::<()>(TARGET, Some(nudge), |point| {
+            steps.push(point);
+            Ok(true)
+        });
+        assert_eq!(ok, Ok(true));
+        assert_eq!(steps, vec![nudge, TARGET]);
+
+        let mut blocked_outbound = Vec::new();
+        let blocked = confirm_popup_pointer_move::<()>(TARGET, Some(nudge), |point| {
+            blocked_outbound.push(point);
+            Ok(false)
+        });
+        assert_eq!(blocked, Ok(false));
+        assert_eq!(blocked_outbound, vec![nudge]);
+
+        let mut blocked_return = Vec::new();
+        let ret = confirm_popup_pointer_move::<()>(TARGET, Some(nudge), |point| {
+            blocked_return.push(point);
+            Ok(point == nudge)
+        });
+        assert_eq!(ret, Ok(false));
+        assert_eq!(blocked_return, vec![nudge, TARGET]);
+
+        let cancelled = confirm_popup_pointer_move(TARGET, Some(nudge), |_| Err("cancelled"));
+        assert_eq!(cancelled, Err("cancelled"));
+
+        let mut direct = Vec::new();
+        let no_nudge = confirm_popup_pointer_move::<()>(TARGET, None, |point| {
+            direct.push(point);
+            Ok(true)
+        });
+        assert_eq!(no_nudge, Ok(true));
+        assert_eq!(direct, vec![TARGET]);
+    }
 
     #[test]
     fn only_the_winui_popup_class_needs_pointer_input() {

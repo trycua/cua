@@ -506,6 +506,12 @@ def _computer_dict(computer: Any) -> dict:
     }
 
 
+def _reject_pool(image: Any) -> None:
+    """``pool:<name>`` named a Cua Cloud pool; Cua Cloud has ended."""
+    if isinstance(image, str) and image.startswith("pool:") and "/" not in image:
+        raise CloudEnded()
+
+
 def _simulated_to_native(
     setup: Mapping[str, Any],
     target: Target,
@@ -523,7 +529,14 @@ def _simulated_to_native(
 
     global _warned_simulated
     env = os.environ if environ is None else environ
-    image = target.image or setup.get("image") or default_image or _bench_ui_image()
+    image = target.image or setup.get("image") or default_image
+    _reject_pool(image)
+    alias = parse_image_alias(image)
+    if alias is not None and alias[0] != "linux":
+        raise TargetError(f"a simulated task needs a Linux desktop with bench-ui, not {image!r}")
+    if not image or (alias is not None and alias[1] is None):
+        # The Linux desktop of these tasks is the one that ships bench-ui.
+        image, alias = _bench_ui_image(), None
     message = SIMULATED_REMOVED.format(image=image)
     if str(env.get("CUA_BENCH_STRICT", "")).strip().lower() in ("1", "true", "yes", "on"):
         raise TargetError(message)
@@ -535,9 +548,11 @@ def _simulated_to_native(
         provider="native",
         os_type="linux",
         kind=kind,
-        image=image,
+        image=None if alias else image,
+        os_version=alias[1] if alias else None,
         width=setup.get("width"),
         height=setup.get("height"),
+        requires=_task_requires(setup),
         simulated=True,
         runtime=_engine_for(target, kind),
     )
@@ -608,9 +623,7 @@ def resolve_env_spec(
         raise TargetError(f"unsupported os_type {setup.get('os_type')!r}")
 
     image = target.image or setup.get("image") or default_image or None
-    if isinstance(image, str) and image.startswith("pool:") and "/" not in image:
-        # `pool:<name>` named a Cua Cloud pool; Cua Cloud has ended.
-        raise CloudEnded()
+    _reject_pool(image)
     os_version = None
     alias = parse_image_alias(image)
     if alias is not None:

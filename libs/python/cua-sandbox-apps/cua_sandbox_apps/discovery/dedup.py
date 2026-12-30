@@ -29,6 +29,15 @@ def _normalize_name(name: str) -> str:
     return name.replace("+", " plus ").replace("#", " sharp ").strip()
 
 
+def _quality(entry: dict) -> tuple[bool, int]:
+    """Orders duplicates: an app that was found to exist, then populated fields.
+
+    A ``hallucinated`` entry is skipped by the pipeline, so it must not replace
+    the entry that describes the real app.
+    """
+    return not entry.get("hallucinated"), sum(1 for value in entry.values() if value)
+
+
 def deduplicate(
     input_path: Path,
     output_path: Path,
@@ -60,10 +69,7 @@ def deduplicate(
         for seen_norm, seen_entry in seen.items():
             score = fuzz.token_sort_ratio(norm, seen_norm)
             if score >= similarity_threshold:
-                # Merge: keep the entry with more fields populated
-                existing_fields = sum(1 for v in seen_entry.values() if v)
-                new_fields = sum(1 for v in entry.values() if v)
-                if new_fields > existing_fields:
+                if _quality(entry) > _quality(seen_entry):
                     seen[seen_norm] = entry
                 duplicates += 1
                 matched = True

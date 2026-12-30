@@ -153,8 +153,10 @@ class ConfigLoader:
         if config and config.defaults:
             if config.defaults.model:
                 effective["model"] = config.defaults.model
-            effective["max_steps"] = config.defaults.max_steps
-            effective["output_dir"] = config.defaults.output_dir
+            if config.defaults.max_steps is not None:
+                effective["max_steps"] = config.defaults.max_steps
+            if config.defaults.output_dir:
+                effective["output_dir"] = config.defaults.output_dir
 
         # 2. Apply agent config from config.yaml
         env_overrides: dict[str, Any] = {}
@@ -165,7 +167,7 @@ class ConfigLoader:
                 effective["agent_import_path"] = config.agent.import_path
             if config.agent.model:
                 effective["model"] = config.agent.model
-            if config.agent.max_steps:
+            if config.agent.max_steps is not None:
                 effective["max_steps"] = config.agent.max_steps
 
             if env_type and config.agent.environments:

@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Union
 from . import run_files
 from .commands import command_line
 from .downloads import cached_reference
+from .evaluators.getters_async.base import ps_quote, run_powershell
 
 logger = logging.getLogger("winarena.setup")
 
@@ -27,6 +28,48 @@ logger = logging.getLogger("winarena.setup")
 UNTIL_TIMEOUT_S = 300.0
 #: How many failed attempts in a row it gets.
 UNTIL_ATTEMPTS = 5
+
+#: Minimizing and restoring a window makes it the foreground window, which
+#: Windows refuses to a background process that asks for it directly.
+_ACTIVATE_WINDOW = """\
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Windows {
+    delegate bool Callback(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr state);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    public static IntPtr Find(string name) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((window, state) => {
+            StringBuilder title = new StringBuilder(1024);
+            GetWindowText(window, title, title.Capacity);
+            if (!IsWindowVisible(window) ||
+                title.ToString().IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)
+                return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+$window = [Windows]::Find(__NAME__)
+if ($window -eq [IntPtr]::Zero) { [Console]::Error.WriteLine('no such window'); exit 1 }
+[void][Windows]::ShowWindow($window, 6)
+Start-Sleep -Seconds 1
+[void][Windows]::ShowWindow($window, 9)
+Start-Sleep -Seconds 1
+if ([Windows]::GetForegroundWindow() -ne $window) {
+    [Console]::Error.WriteLine('the window did not come to the front'); exit 1
+}
+"""
 
 
 class WAASetupController:
@@ -206,20 +249,33 @@ class WAASetupController:
     async def _activate_window_setup(
         self, window_name: str, strict: bool = False, by_class: bool = False
     ):
-        """Activate a window by name.
+        """Bring the first window with ``window_name`` in its title to the front.
+
+        As in WAA's server, the title only has to contain the name, whatever its
+        case and ``strict``. A window that is not there (the agent closed it) is
+        not an error: the task is graded as it was left.
 
         Args:
-            window_name: Window title or class name
-            strict: Exact match required
-            by_class: Match by class instead of title
+            window_name: Part of the window title
+            strict: Accepted for the task files; see above
+            by_class: Match by class instead of title (not supported on Windows)
         """
         if not window_name:
             raise Exception(f"Invalid window name: {window_name}")
+        if by_class:
+            raise NotImplementedError("activate_window by class is not supported on Windows")
 
-        # Use PowerShell to activate window (Windows-specific)
-        cmd = f"powershell -Command \"(Get-Process | Where-Object {{$_.MainWindowTitle -like '*{window_name}*'}}).MainWindowHandle | ForEach-Object {{ $null = [Microsoft.VisualBasic.Interaction]::AppActivate($_) }}\""
-        await self._run(cmd)
-        logger.info("Activated window: %s", window_name)
+        result = await run_powershell(
+            self.session, _ACTIVATE_WINDOW.replace("__NAME__", ps_quote(window_name))
+        )
+        if result["exit_code"] == 0:
+            logger.info("Activated window: %s", window_name)
+        else:
+            logger.warning(
+                "Could not activate window %r: %s",
+                window_name,
+                (result["stderr"] or result["stdout"]).strip()[:500],
+            )
 
     async def _close_window_setup(
         self, window_name: str, strict: bool = False, by_class: bool = False

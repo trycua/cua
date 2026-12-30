@@ -44,6 +44,10 @@ def _get_runs_dir() -> Path:
     return Path(xdg_data) / "cua-bench" / "runs"
 
 
+#: The step limit when neither --max-steps nor the project's config sets one.
+DEFAULT_MAX_STEPS = 100
+
+
 def _get_run_output_dir(run_id: str) -> Path:
     return _get_runs_dir() / run_id
 
@@ -945,9 +949,14 @@ def _apply_config_defaults_for_task(args):
     effective = config_loader.get_effective_config(
         {k: getattr(args, k, None) for k in keys}, env_type
     )
+    if getattr(args, "noop", False):
+        # A project's default agent is not one the user asked for.
+        keys = tuple(key for key in keys if key not in ("agent", "agent_import_path"))
     for key in keys:
-        if not getattr(args, key, None) and effective.get(key):
+        if getattr(args, key, None) in (None, "") and effective.get(key) is not None:
             setattr(args, key, effective[key])
+    if getattr(args, "max_steps", None) is None:
+        args.max_steps = DEFAULT_MAX_STEPS
     args._config_loader = config_loader
     return args
 

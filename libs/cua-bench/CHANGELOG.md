@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.74](https://github.com/trycua/cua/compare/bench-v0.4.73...bench-v0.4.74) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-sandbox:** run commands once, keep keys on one server and find directories ([#11451](https://github.com/trycua/cua/issues/11451)) ([2492289](https://github.com/trycua/cua/commit/2492289c3df31da6c82e25c0b167af60a1b0e0e5))
+
 ## [0.4.73](https://github.com/trycua/cua/compare/bench-v0.4.72...bench-v0.4.73) (2026-12-30)
 
 

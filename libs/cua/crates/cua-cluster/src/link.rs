@@ -134,12 +134,23 @@ impl Target {
 /// One mesh client node per relay, shared by every link of this process.
 #[derive(Default)]
 struct Dialers {
-    by_relay: tokio::sync::Mutex<
-        std::collections::HashMap<
-            String,
-            Result<Arc<cua_mesh::dialer::Dialer>, std::time::Instant>,
-        >,
-    >,
+    by_relay: std::sync::Mutex<std::collections::HashMap<String, Arc<RelayDialer>>>,
+}
+
+/// The node on one relay's mesh. Its lock is held while the node starts, so
+/// the links to that relay share one start, and those to others never wait
+/// for it.
+type RelayDialer = tokio::sync::Mutex<DialerState>;
+
+#[derive(Default)]
+enum DialerState {
+    #[default]
+    New,
+    Up(Arc<cua_mesh::dialer::Dialer>),
+    /// The relay says it has no mesh (when it did).
+    NoMesh(std::time::Instant),
+    /// It could not be joined (when, and why).
+    Failed(std::time::Instant, String),
 }
 
 static DIALERS: std::sync::LazyLock<Dialers> = std::sync::LazyLock::new(Dialers::default);
@@ -147,13 +158,24 @@ static DIALERS: std::sync::LazyLock<Dialers> = std::sync::LazyLock::new(Dialers:
 /// How long a relay without a mesh is not asked again.
 const NO_MESH_RECHECK: Duration = Duration::from_secs(600);
 
+/// How long a start that failed (the relay restarts, or the network is down)
+/// answers the links that ask next, among them those that waited for it.
+const FAILED_RECHECK: Duration = Duration::from_secs(5);
+
 impl Dialers {
     async fn get(&self, relay: &str) -> Result<Arc<cua_mesh::dialer::Dialer>, LinkError> {
-        let mut map = self.by_relay.lock().await;
-        match map.get(relay) {
-            Some(Ok(d)) => return Ok(d.clone()),
-            Some(Err(at)) if at.elapsed() < NO_MESH_RECHECK => {
+        let slot = {
+            let mut map = self.by_relay.lock().expect("dialers");
+            map.entry(relay.to_owned()).or_default().clone()
+        };
+        let mut state = slot.lock().await;
+        match &*state {
+            DialerState::Up(d) => return Ok(d.clone()),
+            DialerState::NoMesh(at) if at.elapsed() < NO_MESH_RECHECK => {
                 return Err(LinkError::Unreachable(format!("{relay} has no mesh")));
+            }
+            DialerState::Failed(at, why) if at.elapsed() < FAILED_RECHECK => {
+                return Err(LinkError::Unreachable(why.clone()));
             }
             _ => {}
         }
@@ -167,12 +189,17 @@ impl Dialers {
         {
             Ok(d) => {
                 let d = Arc::new(d);
-                map.insert(relay.to_owned(), Ok(d.clone()));
+                *state = DialerState::Up(d.clone());
                 Ok(d)
             }
             Err(e) => {
-                map.insert(relay.to_owned(), Err(std::time::Instant::now()));
-                Err(LinkError::Unreachable(format!("mesh {relay}: {e}")))
+                let why = format!("mesh {relay}: {e}");
+                let now = std::time::Instant::now();
+                *state = match e {
+                    cua_mesh::Error::Unsupported(_) => DialerState::NoMesh(now),
+                    _ => DialerState::Failed(now, why.clone()),
+                };
+                Err(LinkError::Unreachable(why))
             }
         }
     }

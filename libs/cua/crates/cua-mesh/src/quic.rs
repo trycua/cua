@@ -15,6 +15,8 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac as _};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
@@ -81,6 +83,72 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// The key of the endpoint's stateless resets.
+struct ResetKey([u8; 32]);
+
+impl ResetKey {
+    fn mac(&self, data: &[u8]) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
+        mac.update(data);
+        mac
+    }
+}
+
+impl quinn::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
+        signature_out.copy_from_slice(&self.mac(data).finalize().into_bytes());
+    }
+
+    fn signature_len(&self) -> usize {
+        32
+    }
+
+    fn verify(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+    ) -> std::result::Result<(), quinn::crypto::CryptoError> {
+        self.mac(data)
+            .verify_slice(signature)
+            .map_err(|_| quinn::crypto::CryptoError)
+    }
+}
+
+/// Random connection ids. Any id may be one that this node gave out before a
+/// restart, so none is refused: a packet for a connection that is not there is
+/// answered with a stateless reset (which the endpoint paces, and which is
+/// shorter than the packet, so that no two nodes keep answering each other).
+struct ConnectionIds;
+
+impl quinn::ConnectionIdGenerator for ConnectionIds {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        quinn::ConnectionId::new(&crate::key::os_random::<8>())
+    }
+
+    fn cid_len(&self) -> usize {
+        8
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// The key of the endpoint's stateless resets is the same each time a node
+/// with this identity starts: a peer that still holds a connection to the node
+/// before a restart is told that it is gone and dials again. With a new key
+/// (and ids it only knows itself) every time, the peer's packets are dropped,
+/// and its streams hang until the idle timeout.
+fn endpoint_config(identity: &NodeIdentity) -> quinn::EndpointConfig {
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(b"cua-mesh-quic-v1"), &identity.cert_key_der)
+        .expand(b"stateless reset", &mut key)
+        .expect("a valid length");
+    let mut cfg = quinn::EndpointConfig::new(Arc::new(ResetKey(key)));
+    cfg.cid_generator(|| Box::new(ConnectionIds));
+    cfg
+}
+
 /// A QUIC endpoint on the mesh.
 pub(crate) fn endpoint(identity: &NodeIdentity, socket: Arc<VSocket>) -> Result<quinn::Endpoint> {
     let cert = CertificateDer::from(identity.cert_der.clone());
@@ -98,7 +166,7 @@ pub(crate) fn endpoint(identity: &NodeIdentity, socket: Arc<VSocket>) -> Result<
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server.transport_config(Arc::new(transport()));
     quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_config(identity),
         Some(server),
         socket,
         Arc::new(quinn::TokioRuntime),

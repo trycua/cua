@@ -319,7 +319,12 @@ async fn hits_reported_by_a_space_show_in_the_week() {
 /// A clone made the way a Space makes it: the cache's system git config, the
 /// helper on PATH, the mirror under the cache root.
 fn clone_like_a_space(root: &Path, url: &str, dest: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new("git")
+    space_clone(root, url, dest, extra).output().unwrap()
+}
+
+fn space_clone(root: &Path, url: &str, dest: &Path, extra: &[&str]) -> Command {
+    let mut clone = Command::new("git");
+    clone
         .args(["clone", "-q"])
         .args(extra)
         .arg(url)
@@ -335,9 +340,57 @@ fn clone_like_a_space(root: &Path, url: &str, dest: &Path, extra: &[&str]) -> st
                 root.join("bin").display(),
                 std::env::var("PATH").unwrap()
             ),
-        )
-        .output()
-        .unwrap()
+        );
+    clone
+}
+
+/// `git clone --reference` names a repository to borrow objects from: the
+/// clone keeps borrowing from it, whatever the cache holds.
+#[tokio::test]
+async fn a_clone_that_borrows_from_another_repository_keeps_what_it_borrows() {
+    let (t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    // The user's own copy has a commit the mirror does not.
+    add_commit(&src.join("a"), 75, 16);
+    git(&src, &["clone", "-q", "a", "mine"]);
+    // Git finds its transports here first: this `https` one serves the test's
+    // local repository.
+    let bin = t.path().join("exec");
+    std::fs::create_dir(&bin).unwrap();
+    let https = bin.join("git-remote-https");
+    std::fs::write(
+        &https,
+        "#!/bin/sh\nread -r _\nprintf 'connect\\n\\n'\nread -r _\nprintf '\\n'\n\
+         exec git upload-pack \"${2#file://}\"\n",
+    )
+    .unwrap();
+    store::set_mode(&https, 0o755).unwrap();
+    let mine = src.join("mine");
+    // Past the lease (the remote is asked), then within it.
+    for fresh in [1, store::now_ms() / 1000] {
+        std::fs::write(store::side(&root, &repo.key, "fresh"), format!("{fresh}\n")).unwrap();
+        let dest = t.path().join(format!("clone-{fresh}"));
+        let borrow = ["--reference", mine.to_str().unwrap()];
+        let out = space_clone(&root, &repo.url, &dest, &borrow)
+            .env("GIT_EXEC_PATH", &bin)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(git(&dest, &["fsck", "--connectivity-only"]), "");
+        assert_eq!(
+            git(&dest, &["rev-parse", "HEAD"]),
+            git(&src.join("a"), &["rev-parse", "HEAD"])
+        );
+        let borrowed = std::fs::read_to_string(dest.join(".git/objects/info/alternates"));
+        assert!(
+            borrowed
+                .as_ref()
+                .is_ok_and(|b| b.contains("mine/.git/objects")),
+            "{borrowed:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -596,6 +649,22 @@ async fn turning_the_cache_off_stops_spaces_using_what_it_holds() {
         !std::fs::read_to_string(root.join("gitconfig"))
             .unwrap()
             .contains(&repo.key)
+    );
+    // A Space may still report a damaged mirror: that one goes, the rest stay
+    // unused.
+    let other = source(&src, "b", 2, 16);
+    assert!(matches!(on.ensure(&other).await, Outcome::Filled { .. }));
+    off.sync_config();
+    let packs = store::mirror_dir(&root, &other.key).join("objects/pack");
+    let damaged = packs.join(&store::entry(&root, &other.key).unwrap().packs[0].name);
+    std::fs::remove_file(damaged).unwrap();
+    off.ingest_guest_log(&format!("1700000000 skipped {} 0\n", other.key));
+    assert!(store::entry(&root, &other.key).is_none());
+    assert!(
+        !std::fs::read_to_string(root.join("gitconfig"))
+            .unwrap()
+            .contains(&repo.key),
+        "the cache is on again"
     );
     // The mirrors stay until they are cleared, and come back when it is on again.
     assert_eq!(on.entries().len(), 1);

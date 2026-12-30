@@ -484,7 +484,8 @@ impl RepoCache {
         });
         if !intact {
             store::drop_entry(&self.root, key);
-            let _ = shim::write_config(&self.root);
+            // Spaces report what they logged with the cache off, too.
+            self.sync_config();
         }
     }
 

@@ -17,6 +17,7 @@ import { validate, type Schema } from "../../cua-spaces-web/src/bridge/contracts
 import { OP_SHAPES, SHAPE_DEFS } from "../../cua-spaces-web/src/bridge/contracts/shapes";
 import type { OpArgs, OpName } from "../../cua-spaces-web/src/bridge/protocol";
 import { createBridge, type Bridge } from "../src/bridge";
+import { fileOffers } from "../src/bridge/files";
 import type { BridgeEvent } from "../src/bridge/host";
 import { AppModel } from "../src/model/app-model";
 import { feedNotch } from "../src/notch-feed";
@@ -668,6 +669,7 @@ describe.skipIf(!built)("Teleport and the Keyvault on the app core", () => {
     describe("plan and run", () => {
       const choose = async (id = "slack") => {
         await call("teleport.catalog", { spaceId: aurora });
+        fileOffers(model).offer(["/tmp/a.txt"]);
         return (await call("teleport.plan", {
           spaceId: aurora,
           entry: { id },

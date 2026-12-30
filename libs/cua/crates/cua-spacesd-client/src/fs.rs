@@ -15,7 +15,7 @@
 
 use crate::{
     client::SpacesdClient,
-    error::{Error, ErrorDetails, Result},
+    error::{Error, ErrorDetails, Result, printable},
     host_path::{new_host_file_under, publish_new},
     process::duration_pb,
     transport::Transport,
@@ -858,11 +858,11 @@ impl SpacesdClient {
         let capabilities = self.capabilities().await?;
         let message = match capabilities.features.iter().find(|f| f.name == feature) {
             Some(f) if f.supported => return Ok(()),
-            Some(f) if !f.limitation.is_empty() => f.limitation.clone(),
+            Some(f) if !f.limitation.is_empty() => printable(&f.limitation),
             Some(_) => format!("{feature} is not supported on this guest"),
             None => format!(
                 "{older} (this guest runs cua-spacesd {}); use an image with a newer agent",
-                capabilities.version
+                printable(&capabilities.version)
             ),
         };
         Err(Error::FeatureUnsupported {
@@ -1132,7 +1132,7 @@ impl FileVersion {
         if now.size < *size || (now.size == *size && *size > 0 && now.modified_at != *modified_at) {
             return Err(Error::Protocol(format!(
                 "{} changed while it was being downloaded; download it again",
-                now.path
+                printable(&now.path)
             )));
         }
         Ok(())

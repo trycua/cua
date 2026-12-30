@@ -66,22 +66,23 @@ impl Endpoint {
         };
         let mut url = Url::parse(&with_scheme)
             .map_err(|e| Error::InvalidEndpoint(format!("{}: {e}", shown(input))))?;
-        match url.scheme() {
-            "http" | "https" => {}
-            "grpc" | "h2c" => {
-                url = Url::parse(&with_scheme.replacen(url.scheme(), "http", 1))
-                    .map_err(|e| Error::InvalidEndpoint(format!("{}: {e}", shown(input))))?;
-            }
-            "grpcs" => {
-                url = Url::parse(&with_scheme.replacen("grpcs", "https", 1))
-                    .map_err(|e| Error::InvalidEndpoint(format!("{}: {e}", shown(input))))?;
-            }
+        let http = match url.scheme() {
+            "http" | "https" => None,
+            "grpc" | "h2c" => Some("http"),
+            "grpcs" => Some("https"),
             other => {
                 return Err(Error::InvalidEndpoint(format!(
                     "{}: unsupported scheme {other:?} (use http or https)",
                     shown(input)
                 )));
             }
+        };
+        if let Some(http) = http {
+            // Everything before the separator is the scheme, however it was
+            // spelled (`GRPCS`): one left in place would connect without TLS.
+            let rest = with_scheme.split_once("://").map_or("", |(_, rest)| rest);
+            url = Url::parse(&format!("{http}://{rest}"))
+                .map_err(|e| Error::InvalidEndpoint(format!("{}: {e}", shown(input))))?;
         }
         if url.host_str().is_none_or(str::is_empty) {
             return Err(Error::InvalidEndpoint(format!(
@@ -341,6 +342,34 @@ mod tests {
     fn rejects_garbage() {
         assert!(Endpoint::parse("").is_err());
         assert!(Endpoint::parse("ftp://x").is_err());
+    }
+
+    #[test]
+    fn a_grpc_scheme_keeps_its_security_however_it_is_spelled() {
+        for (input, url) in [
+            (
+                "grpcs://env.example.com:8443/p",
+                "https://env.example.com:8443/p",
+            ),
+            (
+                "GRPCS://env.example.com:8443/p",
+                "https://env.example.com:8443/p",
+            ),
+            ("Grpcs://grpcs.example.com", "https://grpcs.example.com/"),
+            ("gr\tpcs://env.example.com", "https://env.example.com/"),
+            (
+                "GRPC://grpc.example.com:50051",
+                "http://grpc.example.com:50051/",
+            ),
+            (
+                "H2C://h2c.example.com:50051",
+                "http://h2c.example.com:50051/",
+            ),
+        ] {
+            let e = Endpoint::parse(input).unwrap();
+            assert_eq!(e.base_url().as_str(), url, "{input:?}");
+            assert_eq!(e.is_tls(), url.starts_with("https"), "{input:?}");
+        }
     }
 
     #[test]

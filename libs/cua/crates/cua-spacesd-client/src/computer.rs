@@ -3,7 +3,7 @@
 
 use crate::{
     client::SpacesdClient,
-    error::{Error, Result},
+    error::{Error, Result, printable},
     process::duration_pb,
 };
 use bytes::Bytes;
@@ -127,7 +127,7 @@ fn point(x: f64, y: f64) -> Option<pb::Point> {
 }
 
 /// A media session ready for the rcdp wire.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MediaSession {
     /// Session id.
     pub session_id: String,
@@ -138,6 +138,19 @@ pub struct MediaSession {
     pub ws_url: String,
     /// Full response (codec, geometry, QUIC endpoint).
     pub raw: pb::OpenMediaResponse,
+}
+
+/// Without the ticket (also in `ws_url` and `raw`): it opens the media socket
+/// until it expires.
+impl std::fmt::Debug for MediaSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = &self.ws_url;
+        f.debug_struct("MediaSession")
+            .field("session_id", &self.session_id)
+            .field("ticket", &"<redacted>")
+            .field("ws_url", &url.split_once('?').map_or(&**url, |(u, _)| u))
+            .finish_non_exhaustive()
+    }
 }
 
 /// Options for [`SpacesdClient::open_media`].
@@ -407,7 +420,7 @@ impl SpacesdClient {
         {
             return Ok(DesktopReadiness {
                 ready: c.status == pb::HealthStatus::Serving as i32,
-                detail: c.detail.clone(),
+                detail: printable(&c.detail),
                 reported: true,
             });
         }
@@ -536,7 +549,7 @@ pub(crate) fn check_pointer_delivered(report: Option<&pb::DeliveryReport>) -> Re
         let detail = if r.detail.is_empty() {
             String::new()
         } else {
-            format!(" ({})", r.detail)
+            format!(" ({})", printable(&r.detail))
         };
         return Err(Error::DeliveryFailed(crate::error::ErrorDetails {
             code: tonic::Code::FailedPrecondition as i32,
@@ -570,5 +583,35 @@ mod tests {
         );
         assert_eq!(KeySpec::parse("é").unwrap(), KeySpec::Char("é".into()));
         assert!(KeySpec::parse("notakey").is_err());
+    }
+
+    #[test]
+    fn a_media_session_never_shows_its_ticket() {
+        let session = MediaSession {
+            session_id: "m1".into(),
+            ticket: "s3cret".into(),
+            ws_url: "wss://relay.example/m/a/media?ticket=s3cret".into(),
+            raw: pb::OpenMediaResponse {
+                ticket: "s3cret".into(),
+                ws_path: "/media?ticket=s3cret".into(),
+                ..Default::default()
+            },
+        };
+        let shown = format!("{session:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("wss://relay.example/m/a/media"), "{shown}");
+    }
+
+    #[test]
+    fn a_delivery_report_cannot_drive_the_terminal() {
+        let report = pb::DeliveryReport {
+            delivery: pb::Delivery::Foreground as i32,
+            detail: "gone\u{1b}]52;c;cm0=\u{7}".into(),
+            ..Default::default()
+        };
+        let e = check_pointer_delivered(Some(&report)).unwrap_err();
+        let shown = e.to_string();
+        assert!(shown.contains("gone"), "{shown}");
+        assert!(!shown.contains(char::is_control), "{shown:?}");
     }
 }

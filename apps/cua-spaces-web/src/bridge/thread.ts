@@ -428,7 +428,8 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
       }
       while (alive) {
         try {
-          const page = await data.call("thread.read", { spaceId, after: cursor, followMs: THREAD_FOLLOW_MAX_MS, markRead: visible(), liveAfter: liveKey });
+          // Never `markRead` here: the daemon marks when it answers, and the page may have been hidden since it was asked.
+          const page = await data.call("thread.read", { spaceId, after: cursor, followMs: THREAD_FOLLOW_MAX_MS, liveAfter: liveKey });
           if (!alive) return;
           setStatus("ready");
           setError(null);
@@ -443,6 +444,7 @@ export function useSpaceThread(spaceId: string | null): SpaceThread {
           // The stages ride the follow (not the members poll), so a row shows as it changes.
           pushLive(page.live.agents);
           merge(page.entries);
+          if (page.entries.length) markRead();
           if (page.entries.some((e) => e.kind !== "message") || stageMoved) membersDue.current();
           // A daemon that answers a follow at once (no long poll) is read every 2 s.
           if (!page.entries.length && !keyMoved) await sleep(2_000);

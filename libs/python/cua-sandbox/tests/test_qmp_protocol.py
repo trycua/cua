@@ -199,6 +199,29 @@ async def test_the_screen_size_is_the_one_of_the_guest(server, qmp):
     assert await qmp.get_screen_size() == {"width": 800, "height": 600}
 
 
+@pytest.mark.parametrize("refuse_release", [False, True])
+async def test_cancelled_drag_finishes_queued_mouse_up(server, qmp, monkeypatch, refuse_release):
+    queued = asyncio.Event()
+    mouse_up = qmp._mouse_up
+
+    async def queued_up(*args):
+        # Another command is still waiting for its reply when the drag ends.
+        await qmp._lock.acquire()
+        queued.set()
+        await mouse_up(*args)
+
+    monkeypatch.setattr(qmp, "_mouse_up", queued_up)
+    drag = asyncio.create_task(qmp.send("drag", path=[[1, 1], [2, 2]], button="right"))
+    await asyncio.wait_for(queued.wait(), 5)
+    if refuse_release:
+        server.refuse.add("input-send-event")
+    drag.cancel()
+    qmp._lock.release()
+    with pytest.raises(asyncio.CancelledError):
+        await drag
+    assert [down for button, down in _events(server) if button == "right"] == [True, False]
+
+
 @pytest.mark.parametrize("action", ["left_click", "mouse_down", "mouse_up", "drag"])
 async def test_an_unknown_button_is_refused_and_not_clicked_as_left(server, qmp, action):
     where = {"path": [[1, 1], [2, 2]]} if action == "drag" else {"x": 1, "y": 1}

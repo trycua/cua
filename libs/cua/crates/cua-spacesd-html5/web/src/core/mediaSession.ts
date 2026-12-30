@@ -26,15 +26,14 @@ export type { AudioConfigMessage };
 import { avcCodecFromAnnexB } from "./h264";
 import {
   closeAction,
-  coalesceText,
   CommandSides,
   decodeControl,
   encodeControl,
   HeldButtons,
   HeldKeys,
+  inputBatches,
   InputSequencer,
   keyEventToInput,
-  MAX_INPUT_BATCH,
   modifiersOf,
   normalizePoint,
   parseBinary,
@@ -204,6 +203,11 @@ export class MediaSession {
   // input
   private readonly sequencer = new InputSequencer();
   private pending: InteractiveInputEvent[] = [];
+  /** Keys and buttons whose press was sent and whose release was not. */
+  private readonly sentDown = new Set<string>();
+  /** Releases of sent presses made while detached. The server keeps them
+   * held across a reattach, so they go out first on the next socket. */
+  private owed: InteractiveInputEvent[] = [];
   private flushScheduled = false;
   private lastMove = 0;
   private readonly detachInput: Array<() => void> = [];
@@ -298,11 +302,10 @@ export class MediaSession {
     this.flushInput();
     this.releaseHeldKeys();
     for (const off of this.detachInput.splice(0)) off();
-    this.discardDecoder();
-    this.nextPng = null;
-    this.audioPlayer?.close();
+    this.releaseMedia();
     const socket = this.socket;
     this.socket = null;
+    this.sessionId = "";
     if (socket) {
       socket.onclose = null;
       try {
@@ -352,6 +355,8 @@ export class MediaSession {
     socket.binaryType = "arraybuffer";
     this.socket = socket;
     socket.onmessage = (event: MessageEvent) => {
+      // After the end, a late packet would open the decoders again.
+      if (this.stopped || this.socket !== socket) return;
       try {
         if (typeof event.data === "string") this.handleControl(event.data);
         else this.handleBinary(event.data as ArrayBuffer);
@@ -367,7 +372,9 @@ export class MediaSession {
 
   private onClose(code: number): void {
     this.socket = null;
+    this.sessionId = "";
     this.dropHeldInput();
+    this.flushInput();
     if (this.stopped) return;
     // A fresh attach resends a keyframe; drop decoder state tied to this socket.
     this.discardDecoder();
@@ -375,11 +382,13 @@ export class MediaSession {
     const valid = ticketValid(this.ticket.ticketExpiresAt, Date.now());
     const action = closeAction(code, valid);
     if (action === "stop") {
+      this.releaseMedia();
       this.options.onStatus?.("ended");
       return;
     }
     if (action === "gone") {
       this.stopped = true;
+      this.releaseMedia();
       this.options.onStatus?.("ended", closeReason(code));
       this.options.onGone?.(closeReason(code));
       return;
@@ -391,6 +400,7 @@ export class MediaSession {
     if (this.stopped || this.reconnectTimer !== null) return;
     this.failures += 1;
     if (this.failures > MAX_ATTACH_FAILURES) {
+      this.releaseMedia();
       this.options.onStatus?.("failed", "the stream could not be re-attached");
       return;
     }
@@ -404,6 +414,7 @@ export class MediaSession {
       }
       if (!this.options.reopen) {
         this.stopped = true;
+        this.releaseMedia();
         this.options.onStatus?.("ended", "the stream ticket expired");
         this.options.onGone?.("ticket expired");
         return;
@@ -440,6 +451,8 @@ export class MediaSession {
         this.opened = opened;
         this.sessionId = String(opened.session_id ?? "");
         this.failures = 0;
+        // One batch each: a guest stops a batch at its first failed event.
+        for (const release of this.owed.splice(0)) this.sendInput([release]);
         this.lastSequence = null;
         this.awaitingKeyframe = true;
         this.options.onStatus?.("streaming");
@@ -499,6 +512,7 @@ export class MediaSession {
       case "closed":
         // The target is gone; the server closes with 4410 next.
         this.stopped = true;
+        this.releaseMedia();
         this.options.onStatus?.("ended", "target closed");
         this.options.onGone?.("target closed");
         break;
@@ -550,7 +564,8 @@ export class MediaSession {
       canvas.height = d.height_px;
       this.imageData = null;
     }
-    if (!this.imageData) this.imageData = ctx.createImageData(d.width_px, d.height_px);
+    // The other codecs resize the canvas too.
+    if (this.imageData?.width !== d.width_px || this.imageData.height !== d.height_px) this.imageData = ctx.createImageData(d.width_px, d.height_px);
     const rgba = this.imageData.data;
     for (let i = 0; i < payload.length; i += 4) {
       rgba[i] = payload[i + 2] ?? 0;
@@ -705,6 +720,14 @@ export class MediaSession {
     }
   }
 
+  /** The stream is over: lets go of what decodes and plays it. */
+  private releaseMedia(): void {
+    this.discardDecoder();
+    this.nextPng = null;
+    this.imageData = null;
+    this.audioPlayer?.close();
+  }
+
   private discardDecoder(): void {
     try {
       if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
@@ -831,20 +854,30 @@ export class MediaSession {
   }
 
   private flushInput(): void {
-    if (!this.sessionId || this.opened?.policy === "view_only") {
-      this.pending = [];
+    const events = this.pending;
+    this.pending = [];
+    if (!this.attached) {
+      for (const event of events) {
+        const change = pressOrRelease(event);
+        if (change && !change.down && this.sentDown.delete(change.name)) this.owed.push(event);
+      }
       return;
     }
-    const events = coalesceText(this.pending);
-    this.pending = [];
-    for (let i = 0; i < events.length; i += MAX_INPUT_BATCH) {
-      const batch = events.slice(i, i + MAX_INPUT_BATCH);
-      this.send("interactive_input", {
-        session_id: this.sessionId,
-        first_sequence: this.sequencer.take(batch.length),
-        events: batch,
-      });
+    if (this.opened?.policy === "view_only") return;
+    for (const batch of inputBatches(events)) this.sendInput(batch);
+  }
+
+  private sendInput(events: InteractiveInputEvent[]): void {
+    for (const event of events) {
+      const change = pressOrRelease(event);
+      if (change?.down) this.sentDown.add(change.name);
+      else if (change) this.sentDown.delete(change.name);
     }
+    this.send("interactive_input", {
+      session_id: this.sessionId,
+      first_sequence: this.sequencer.take(events.length),
+      events,
+    });
   }
 
   private wireInput(): void {
@@ -960,6 +993,13 @@ export class MediaSession {
       this.flushInput();
     }
   }
+}
+
+/** The key or button `event` presses or releases, if it does. */
+function pressOrRelease(event: InteractiveInputEvent): { name: string; down: boolean } | null {
+  if (event.kind === "key") return { name: `key ${event.key}`, down: event.state === "down" };
+  if (event.kind !== "pointer" || event.phase === "move" || !event.button) return null;
+  return { name: `button ${event.button}`, down: event.phase === "down" };
 }
 
 /** Keys that only change the modifiers. */

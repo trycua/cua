@@ -146,6 +146,8 @@ describe("InputSequencer (§6)", () => {
     expect(s.take(1)).toBe(7);
     s.resync(undefined);
     s.resync(Number.NaN);
+    s.resync(7.5);
+    s.resync(Number.MAX_SAFE_INTEGER); // cannot be counted up from
     expect(s.peek()).toBe(8);
   });
 

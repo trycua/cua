@@ -143,6 +143,77 @@ describe("AudioPlayer with WebAudio", () => {
   });
 });
 
+describe("AudioPlayer Opus decoder", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it.each(["reports an error", "throws"])("plays on after the decoder %s", (how) => {
+    vi.useFakeTimers();
+    const decoders: Array<{ decoded: number; closed: boolean; fail: () => void; broken: boolean }> = [];
+    vi.stubGlobal("AudioContext", class {
+      audioWorklet = { addModule: () => new Promise(() => {}) };
+      close = async () => {};
+    });
+    vi.stubGlobal("AudioWorkletNode", class {});
+    vi.stubGlobal("EncodedAudioChunk", class {});
+    vi.stubGlobal(
+      "AudioDecoder",
+      class {
+        decoded = 0;
+        closed = false;
+        broken = false;
+        fail: () => void;
+        constructor(init: { error: () => void }) {
+          this.fail = init.error;
+          decoders.push(this);
+        }
+        configure() {}
+        decode() {
+          if (this.broken) throw new Error("broken");
+          this.decoded += 1;
+        }
+        close() {
+          this.closed = true;
+        }
+      },
+    );
+    const player = new AudioPlayer();
+    player.configure({ track_id: 3, config_epoch: 1, direction: "down", codec: "opus", sample_rate_hz: 48_000, channels: 2, frame_ms: 20 });
+    let sequence = 0;
+    const packets = (count: number) => {
+      for (let i = 0; i < count; i++) {
+        vi.advanceTimersByTime(20);
+        sequence += 1;
+        player.packet(
+          { flags: 0, discontinuity: false, dtx: false, trackId: 3, sequence, ptsUs: sequence * 20_000, frameSamples: 960, configEpoch: 1 },
+          new Uint8Array(8),
+        );
+      }
+    };
+    packets(5);
+    expect(decoders.map((d) => d.decoded)).toEqual([5]);
+    if (how === "throws") {
+      decoders[0]!.broken = true;
+      packets(1);
+      expect(decoders[0]!.closed).toBe(true);
+    } else {
+      decoders[0]!.fail();
+    }
+    packets(60);
+    expect(decoders).toHaveLength(2);
+    expect(decoders[1]!.decoded).toBeGreaterThan(0);
+    // One that fails every time is not reopened for every packet.
+    for (let i = 0; i < 100; i++) {
+      decoders.at(-1)!.fail();
+      packets(1);
+    }
+    expect(decoders.length).toBeLessThanOrEqual(4);
+    player.close();
+  });
+});
+
 describe("AudioPlayer channel count", () => {
   it.each([0, -1, 1.5, 9, 4_000_000_000, undefined])("ignores a track of %s channels", (channels) => {
     const player = new AudioPlayer();

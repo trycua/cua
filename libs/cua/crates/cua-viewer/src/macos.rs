@@ -28,7 +28,7 @@ use cua_media_protocol::{
     InputPointerButton, InputPointerPhase, InteractiveInputBatch, InteractiveInputEvent,
     OpenSession, ServerMessage, SessionPolicy, StreamPreferences, SurfaceGeometry, VideoCodec,
     VideoFrameDescriptor, WindowGeometryControl, WindowGeometryRequest, WindowLifecycleEvent,
-    WireHeader, MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_NAME,
+    WireHeader, MAX_CLIPBOARD_TEXT_BYTES, MAX_INTERACTIVE_INPUT_TEXT_BYTES, PROTOCOL_NAME,
 };
 #[cfg(target_os = "macos")]
 use cua_media_protocol::{
@@ -4469,9 +4469,9 @@ fn send_interactive_text(sender: &UnboundedSender<InputCommand>, text: &str) {
         text_chars = text.chars().count(),
         "queued client text commit"
     );
-    let _ = sender.send(InputCommand::Interactive(
-        InteractiveInputEvent::TextCommit { text: text.into() },
-    ));
+    for event in InteractiveInputEvent::text_commits(text) {
+        let _ = sender.send(InputCommand::Interactive(event));
+    }
 }
 
 fn interactive_event_summary(events: &[InteractiveInputEvent]) -> String {
@@ -4536,10 +4536,16 @@ fn coalesce_interactive_input(
     receiver: &mut UnboundedReceiver<InputCommand>,
     deferred: &mut Option<InputCommand>,
 ) -> Vec<InteractiveInputEvent> {
+    let mut text_bytes = first.text_bytes();
     let mut events = vec![first];
     while let Ok(next) = receiver.try_recv() {
         match next {
             InputCommand::Interactive(event) => {
+                text_bytes += event.text_bytes();
+                if text_bytes > MAX_INTERACTIVE_INPUT_TEXT_BYTES {
+                    *deferred = Some(InputCommand::Interactive(event));
+                    break;
+                }
                 if coalesce_latest_interactive_sample(&mut events, event.clone()) {
                     continue;
                 }
@@ -5771,6 +5777,39 @@ pub(super) mod tests {
             vec![InteractiveInputEvent::TextCommit { text: "rc".into() }]
         );
         assert!(matches!(deferred, Some(InputCommand::Resize { .. })));
+    }
+
+    #[test]
+    fn long_interactive_text_goes_out_in_batches_the_server_accepts() {
+        let (sender, mut receiver) = unbounded_channel();
+        let texts = [
+            "\u{20ac}".repeat(50_000),
+            "a".repeat(40_000),
+            "b".repeat(40_000),
+        ];
+        for text in &texts {
+            send_interactive_text(&sender, text);
+        }
+        let mut deferred = None;
+        let mut received = String::new();
+        while let Some(command) = deferred.take().or_else(|| receiver.try_recv().ok()) {
+            let InputCommand::Interactive(first) = command else {
+                panic!("expected interactive input");
+            };
+            let batch = InteractiveInputBatch {
+                session_id: cua_media_protocol::WindowSessionId("text".into()),
+                first_sequence: 1,
+                events: coalesce_interactive_input(first, &mut receiver, &mut deferred),
+            };
+            batch.validate().unwrap();
+            for event in batch.events {
+                let InteractiveInputEvent::TextCommit { text } = event else {
+                    panic!("expected a text commit");
+                };
+                received.push_str(&text);
+            }
+        }
+        assert!(received == texts.concat());
     }
 
     #[test]

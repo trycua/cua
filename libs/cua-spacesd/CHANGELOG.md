@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.10](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.9...cua-spacesd-v0.28.10) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd-session:** keep the running capture live until its replacement starts ([#11532](https://github.com/trycua/cua/issues/11532)) ([cc1ffca](https://github.com/trycua/cua/commit/cc1ffca18555673beadd363b0fbb454544c68a6a))
+
 ## [0.28.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.8...cua-spacesd-v0.28.9) (2026-12-30)
 
 

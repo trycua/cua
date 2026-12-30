@@ -55,14 +55,16 @@ pub fn rotate_all_with(layout: &Layout, lume_daemon_logs: &[PathBuf]) -> Vec<Pat
     // truncated by every launch and written at QEMU's own offset, so a
     // running instance's console is only cut when it is far over the cap
     // (the file becomes sparse: little disk, a hole for readers); a stopped
-    // instance's console is cut to its tail.
+    // instance's console is cut to its tail, in a new file. One whose state
+    // cannot be read may be running: never replace its file.
     if let Ok(rd) = std::fs::read_dir(layout.qemu()) {
         for e in rd.flatten() {
             let dir = e.path();
-            let running = std::fs::read(dir.join("state.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<cua_vmm::qemu::QemuState>(&b).ok())
-                .is_some_and(|s| s.process(&layout.qemu()) != Found::Gone);
+            let running = match std::fs::read(dir.join("state.json")) {
+                Ok(b) => serde_json::from_slice::<cua_vmm::qemu::QemuState>(&b)
+                    .map_or(true, |s| s.process(&layout.qemu()) != Found::Gone),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
             let q = dir.join("qemu.log");
             if logs::copy_truncate(&q, MAX_BYTES, 1).unwrap_or(false) {
                 done.push(q);
@@ -164,6 +166,24 @@ mod tests {
             CONSOLE_TAIL
         );
         assert_eq!(std::fs::read(vm.join("qemu.log")).unwrap(), b"small");
+    }
+
+    /// QEMU writes to the console it opened: a new file in its place would
+    /// get none of what a VM that still runs says.
+    #[test]
+    fn the_console_of_a_vm_whose_state_cannot_be_read_is_not_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout::new(d.path());
+        let vm = l.qemu().join("box");
+        std::fs::create_dir_all(&vm).unwrap();
+        std::fs::write(vm.join("state.json"), b"{\"name\": \"bo").unwrap();
+        let console = vm.join("serial.log");
+        let size = MAX_BYTES + 10;
+        std::fs::write(&console, vec![b's'; size as usize]).unwrap();
+        let held = std::fs::File::open(&console).unwrap();
+        assert!(rotate_all_with(&l, &[]).is_empty());
+        assert_eq!(std::fs::metadata(&console).unwrap().len(), size);
+        assert_eq!(held.metadata().unwrap().len(), size);
     }
 
     #[test]

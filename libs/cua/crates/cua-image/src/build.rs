@@ -156,8 +156,23 @@ pub fn build_recipe(
     }
 }
 
+/// The permission bits a local build gives a copied file: its source's.
+pub(crate) fn file_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0o644
+    }
+}
+
 /// A local build's content-addressed reference for a `copy` file (its
-/// sha256 and size), for [`build_recipe`].
+/// sha256, size and permissions, which are all of it that the image gets),
+/// for [`build_recipe`].
 pub fn local_build_file(f: &BuildFile) -> Result<ImageFile, InvalidArgument> {
     let meta = std::fs::metadata(&f.source)
         .map_err(|e| InvalidArgument(format!("copy {}: {e}", f.source.display())))?;
@@ -172,7 +187,7 @@ pub fn local_build_file(f: &BuildFile) -> Result<ImageFile, InvalidArgument> {
     let digest = hex::encode(Sha256::digest(&bytes));
     Ok(ImageFile {
         source: ImageFileReference {
-            reference: format!("uploads/local/{}", &digest[..32]),
+            reference: format!("uploads/local/{}-{:o}", &digest[..32], file_mode(&meta)),
             digest: format!("sha256:{digest}"),
             size_bytes: meta.len(),
         },
@@ -240,6 +255,31 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// A script made executable after a build is not the image built before.
+    #[cfg(unix)]
+    #[test]
+    fn a_files_permissions_are_part_of_the_build() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sh");
+        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+        let name = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let file = local_build_file(&BuildFile {
+                source: path.clone(),
+                destination: "/run.sh".into(),
+            });
+            build_name(&build_recipe(
+                &BuildSpec::default(),
+                "b@sha256:ab",
+                vec![file.unwrap()],
+                None,
+            ))
+        };
+        assert_ne!(name(0o644), name(0o755));
+        assert_eq!(name(0o755), name(0o755));
     }
 
     #[test]

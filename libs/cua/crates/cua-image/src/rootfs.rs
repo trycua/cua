@@ -31,9 +31,11 @@ const ROOM_STEP: u64 = 64 << 20;
 /// Container config applied to a packed rootfs.
 #[derive(Clone, Debug, Default)]
 pub struct RootfsConfig {
+    pub entrypoint: Option<Vec<String>>,
     pub cmd: Option<Vec<String>>,
     pub env: Vec<String>,
-    pub exposed_ports: Vec<u16>,
+    /// `port/protocol` (`53/udp`).
+    pub exposed_ports: Vec<String>,
     pub working_dir: Option<String>,
     pub user: Option<String>,
 }
@@ -71,6 +73,9 @@ pub fn pack_tar(
         "rootfs # cua-image",
         cfg.cmd.clone(),
     );
+    if let Some(e) = &cfg.entrypoint {
+        config["config"]["Entrypoint"] = serde_json::json!(e);
+    }
     if !cfg.env.is_empty() {
         config["config"]["Env"] = serde_json::json!(cfg.env);
     }
@@ -78,7 +83,7 @@ pub fn pack_tar(
         let ports: serde_json::Map<String, serde_json::Value> = cfg
             .exposed_ports
             .iter()
-            .map(|p| (format!("{p}/tcp"), serde_json::json!({})))
+            .map(|p| (p.clone(), serde_json::json!({})))
             .collect();
         config["config"]["ExposedPorts"] = serde_json::Value::Object(ports);
     }
@@ -1757,7 +1762,7 @@ mod tests {
         let cfg = RootfsConfig {
             cmd: Some(vec!["/bin/hello".into()]),
             env: vec!["A=b".into()],
-            exposed_ports: vec![8080],
+            exposed_ports: vec!["8080/tcp".into()],
             ..Default::default()
         };
         let img = pack_dir(&src, "amd64", &cfg, &d.path().join("out")).unwrap();

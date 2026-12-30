@@ -2871,10 +2871,8 @@ impl LocalRuntime for VmmLocal {
         let budget = spec
             .timeout
             .unwrap_or(cua_image::build::DEFAULT_BUILD_TIMEOUT);
-        let built = tokio::time::timeout(budget, build).await;
-        // The build directory is scratch either way.
-        let _ = std::fs::remove_dir_all(&out);
-        let timings = built
+        let timings = tokio::time::timeout(budget, build)
+            .await
             .map_err(|_| RuntimeError::Other(format!("image build {tag} timed out")))?
             .map_err(|e| match e {
                 cua_image::ImageError::Vmm(v @ VmmError::InsufficientDisk(_)) => rt_err(v),

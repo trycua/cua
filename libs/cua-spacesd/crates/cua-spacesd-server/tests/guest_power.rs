@@ -91,3 +91,92 @@ async fn stopping_only_the_driver_leaves_the_guest_up() {
         .0
         .is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_the_driver_stops_its_services() {
+    let data = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        data_dir: data.path().to_path_buf(),
+        allow_guest_power: true,
+        ..ServerConfig::default()
+    };
+    let ctx = ServerContext::new(config, Some("t0ken".into()));
+    let server = ServerBuilder::new(ctx.clone()).build();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = tokio::spawn(server.serve(listener));
+    let client = SpacesdClient::connect(
+        ConnectOptions::parse(&url)
+            .unwrap()
+            .transport(TransportPreference::Native)
+            .probe(false)
+            .token("t0ken"),
+    )
+    .await
+    .unwrap();
+    let pidfile = data.path().join("web.pid");
+    client
+        .process()
+        .put_service(PutServiceRequest {
+            spec: Some(ServiceSpec {
+                name: "web".into(),
+                config: Some(ProcessConfig {
+                    command: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "echo $$ > \"$1\"; exec sleep 600".into(),
+                        "web".into(),
+                        pidfile.display().to_string(),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "service did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "service {pid} not running"
+    );
+    client
+        .system()
+        .shutdown(ShutdownRequest {
+            mode: ShutdownMode::DriverExit as i32,
+            grace_period: Some(cua_proto::wkt::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), serving)
+        .await
+        .expect("the server stops")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "service process {pid} survived shutdown"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+}

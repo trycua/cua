@@ -102,12 +102,8 @@ async fn read<'a>(
         let role = accessible_role_name(&acc).await?.ok()?.to_ascii_lowercase();
         if is_document_role(&role) {
             if matches!(role.as_str(), "document web" | "document frame") {
-                if let Some(doc) = interface_of::<DocumentProxy<'_>>(&acc).await {
-                    if let Some(Ok(uri)) = call(doc.get_attribute_value("URI")).await {
-                        if !uri.is_empty() {
-                            strip.document(uri);
-                        }
-                    }
+                if let Some(uri) = showing_document_url(&acc).await {
+                    strip.document(uri);
                 }
             }
             continue;
@@ -178,6 +174,25 @@ async fn read<'a>(
     Some(strip)
 }
 
+async fn showing_document_url(acc: &AccessibleProxy<'_>) -> Option<String> {
+    // Firefox keeps a document per tab in the frame. Even hidden documents
+    // can have Visible set, but only the displayed one is Showing.
+    let state = call(acc.get_state()).await?.ok()?;
+    if !state.contains(State::Showing) || state.contains(State::Defunct) {
+        return None;
+    }
+    let doc = interface_of::<DocumentProxy<'_>>(acc).await?;
+    // Chromium and Gecko use different AT-SPI Document attribute names.
+    for attr in ["URI", "DocURL"] {
+        if let Some(Ok(uri)) = call(doc.get_attribute_value(attr)).await {
+            if !uri.is_empty() {
+                return Some(uri);
+            }
+        }
+    }
+    None
+}
+
 async fn select<'a>(
     conn: &'a AccessibilityConnection,
     query: &BrowserQuery<'_>,
@@ -197,7 +212,7 @@ async fn select<'a>(
         };
         if matches!(
             normalized_action_verb(&name).as_str(),
-            "dodefault" | "activate" | "press" | "click" | "select"
+            "dodefault" | "activate" | "press" | "click" | "select" | "switch"
         ) {
             index = Some(i);
             break;

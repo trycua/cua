@@ -28,15 +28,30 @@ pub fn default_local_state(profile_dir: &std::path::Path) -> Option<std::path::P
     above.is_file().then_some(above)
 }
 
+/// The `application` attribute under which the browser with Safe Storage name
+/// `service` keeps its key in libsecret. Each has its own, and another's key
+/// decrypts nothing: Google's builds use `chrome`, Chromium and Brave theirs,
+/// and an Electron app its own name, the one in `service`.
+fn libsecret_application(service: &str) -> &str {
+    match service.strip_suffix(" Safe Storage").unwrap_or(service) {
+        "Chromium" => "chromium",
+        "Brave" => "brave",
+        // Edge's own attribute is not documented; it is asked for as Chrome's.
+        "Chrome" | "Microsoft Edge" | "Arc" => "chrome",
+        app => app,
+    }
+}
+
 /// Lazily resolves and caches a Chromium-family browser's Safe Storage
 /// key(s) on this host. One instance per (browser, profile) read.
 pub struct SafeStorageKeys<'a> {
     host: &'a dyn HostEffects,
     platform: Platform,
-    /// The macOS Keychain service name for this browser ("Chrome Safe
-    /// Storage", "Brave Safe Storage", …); see
+    /// This browser's Safe Storage name ("Chrome Safe Storage", "Slack Safe
+    /// Storage", …): the macOS Keychain service, and what names its libsecret
+    /// item ([`libsecret_application`]). See
     /// [`chromium_crypto::macos_safe_storage_service`].
-    macos_service: &'static str,
+    service: &'static str,
     /// The macOS Keychain secret both keys come from, read once so the user
     /// sees one prompt.
     macos_secret: Option<Zeroizing<Vec<u8>>>,
@@ -50,13 +65,13 @@ pub struct SafeStorageKeys<'a> {
 }
 
 impl<'a> SafeStorageKeys<'a> {
-    /// A resolver for `macos_service` (e.g. `"Chrome Safe Storage"`) on
+    /// A resolver for `service` (e.g. `"Chrome Safe Storage"`) on
     /// `platform`, reading through `host`.
-    pub fn new(host: &'a dyn HostEffects, platform: Platform, macos_service: &'static str) -> Self {
+    pub fn new(host: &'a dyn HostEffects, platform: Platform, service: &'static str) -> Self {
         Self {
             host,
             platform,
-            macos_service,
+            service,
             macos_secret: None,
             v10: None,
             v11: None,
@@ -102,12 +117,12 @@ impl<'a> SafeStorageKeys<'a> {
     /// like any other Keychain read).
     fn macos_secret(&mut self) -> Result<&[u8], TeleportError> {
         if self.macos_secret.is_none() {
-            let item = crate::keychain::read_generic(self.host, self.macos_service, None)
-                .ok_or_else(|| {
+            let item =
+                crate::keychain::read_generic(self.host, self.service, None).ok_or_else(|| {
                     TeleportError::Provider(format!(
                         "the {} Keychain item could not be read, so this browser's \
                          Safe-Storage-encrypted values cannot be decrypted",
-                        self.macos_service
+                        self.service
                     ))
                 })?;
             self.macos_secret = Some(Zeroizing::new(item.secret));
@@ -159,10 +174,8 @@ impl<'a> SafeStorageKeys<'a> {
     }
 
     fn linux_v11(&self) -> Result<Zeroizing<[u8; 16]>, TeleportError> {
-        // Chromium's libsecret schema stores one secret per application,
-        // labeled "chrome" regardless of the channel/brand.
         let cmd = HostCommand::new(EffectKind::KeychainRead, "secret-tool")
-            .args(["lookup", "application", "chrome"])
+            .args(["lookup", "application", libsecret_application(self.service)])
             .timeout(std::time::Duration::from_secs(20));
         let out = self.host.run(&cmd).map_err(|e| {
             TeleportError::Provider(format!(
@@ -300,6 +313,27 @@ mod tests {
             .filter(|c| c.args.iter().any(|a| a == "-w"))
             .count();
         assert_eq!(secret_reads, 1, "one Keychain prompt, not two");
+    }
+
+    /// The key asked for is this browser's own, never Chrome's for another.
+    #[test]
+    fn linux_v11_reads_the_browsers_own_libsecret_item() {
+        for (service, application) in [
+            ("Chrome Safe Storage", "chrome"),
+            ("Chromium Safe Storage", "chromium"),
+            ("Brave Safe Storage", "brave"),
+            ("Slack Safe Storage", "Slack"),
+            ("discord Safe Storage", "discord"),
+        ] {
+            let host = FakeHost::new()
+                .with_responder(|c| Ok(HostOutput::ok(format!("key of {}", c.args[2]))));
+            let mut keys = SafeStorageKeys::new(&host, Platform::Linux, service);
+            let want = chromium_crypto::derive_key(
+                format!("key of {application}").as_bytes(),
+                chromium_crypto::LINUX_V11_PBKDF2_ROUNDS,
+            );
+            assert_eq!(keys.v11().unwrap(), &*want, "{service}");
+        }
     }
 
     #[test]

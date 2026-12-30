@@ -1230,11 +1230,12 @@ mod tests {
         }
     }
 
-    fn bundle(tag: &str) -> Vec<u8> {
+    /// A Chrome bundle that holds the profile file `name`.
+    fn bundle(name: &str) -> Vec<u8> {
         let mut w = BundleWriter::new(Vec::new(), "chrome", "Chrome", TransferScope::FullProfile);
         w.add_bytes("tabs.json", 0o644, b"[]").unwrap();
         w.add_bytes(
-            format!(".config/google-chrome/{tag}/Cookies"),
+            format!(".config/google-chrome/Default/{name}"),
             0o600,
             b"cookie-bytes",
         )
@@ -1242,8 +1243,8 @@ mod tests {
         w.finish().unwrap()
     }
 
-    async fn import(h: &Harness, id: &str, tag: &str, expires_at_ms: u64) -> ImportResult {
-        import_with_grant(h, id, tag, expires_at_ms, "").await
+    async fn import(h: &Harness, id: &str, name: &str, expires_at_ms: u64) -> ImportResult {
+        import_with_grant(h, id, name, expires_at_ms, "").await
     }
 
     /// Session deliveries are counted by grant state on arrival (opt-in
@@ -1252,8 +1253,8 @@ mod tests {
     async fn deliveries_are_counted_by_broker_grant_presence() {
         let h = harness();
         let before = crate::telemetry::counters().peek();
-        import_with_grant(&h, "imp-absent", "a", 0, "").await;
-        import_with_grant(&h, "imp-present", "b", 0, "keyvault").await;
+        import_with_grant(&h, "imp-absent", "Sessions/a", 0, "").await;
+        import_with_grant(&h, "imp-present", "Sessions/b", 0, "keyvault").await;
         let after = crate::telemetry::counters().peek();
         assert!(after.grant_absent > before.grant_absent);
         assert!(after.grant_present > before.grant_present);
@@ -1262,11 +1263,11 @@ mod tests {
     async fn import_with_grant(
         h: &Harness,
         id: &str,
-        tag: &str,
+        name: &str,
         expires_at_ms: u64,
         broker_grant: &str,
     ) -> ImportResult {
-        let bytes = bundle(tag);
+        let bytes = bundle(name);
         let sha = hex_digest(Sha256::digest(&bytes));
         let half = bytes.len() / 2;
         let chunk = |offset: usize, end: usize, commit: bool| ImportSessionRequest {
@@ -1326,7 +1327,7 @@ mod tests {
     async fn wipe_removes_exactly_what_the_import_wrote() {
         let h = harness();
         std::fs::write(h.home.join("preexisting"), b"keep").unwrap();
-        import(&h, "imp-1", "Default", 0).await;
+        import(&h, "imp-1", "Cookies", 0).await;
         let store = h.service.ledger_store().clone();
         let ledger = store.read("imp-1").unwrap().expect("ledger written");
         assert_eq!(ledger.provider, "chrome");
@@ -1387,8 +1388,8 @@ mod tests {
     #[tokio::test]
     async fn wipe_all_wipes_every_ledger() {
         let h = harness();
-        import(&h, "a", "A", 0).await;
-        import(&h, "b", "B", 0).await;
+        import(&h, "a", "Sessions/A", 0).await;
+        import(&h, "b", "Sessions/B", 0).await;
         let mut response = h
             .service
             .wipe_import(Request::new(WipeImportRequest {
@@ -1408,15 +1409,15 @@ mod tests {
     async fn ttl_sweep_wipes_expired_but_not_live_imports() {
         let h = harness();
         let now = now_ms();
-        import(&h, "old", "Old", now + 1_000).await;
-        import(&h, "live", "Live", now + 3_600_000).await;
-        import(&h, "forever", "Forever", 0).await;
+        import(&h, "old", "Sessions/Old", now + 1_000).await;
+        import(&h, "live", "Sessions/Live", now + 3_600_000).await;
+        import(&h, "forever", "Sessions/Forever", 0).await;
         let wiped = h.service.sweep_ledgers(now + 2_000).await;
         assert_eq!(wiped, ["old"]);
         let files = home_files(&h.home);
-        // Two cookie files, and the note the live imports still stand behind.
+        // Two session files, and the note the live imports still stand behind.
         assert_eq!(files.len(), 3, "{files:?}");
-        assert!(files.iter().all(|f| !f.to_string_lossy().contains("/Old/")));
+        assert!(files.iter().all(|f| !f.ends_with("Sessions/Old")));
         let store = h.service.ledger_store();
         assert!(store.read("old").unwrap().is_none());
         assert!(store.read("live").unwrap().is_some());
@@ -1427,7 +1428,7 @@ mod tests {
     #[tokio::test]
     async fn staging_is_private_and_exclusive() {
         let h = harness();
-        let bytes = bundle("Default");
+        let bytes = bundle("Cookies");
         h.service
             .import_session(Request::new(ImportSessionRequest {
                 import_id: "s".into(),
@@ -1481,7 +1482,7 @@ mod tests {
     async fn a_sealed_import_is_unsealed_before_parsing() {
         let h = harness();
         let keypair = h.ctx.machine_seal().expect("guest generated a key");
-        let bytes = bundle("Default");
+        let bytes = bundle("Cookies");
         let envelope = cua_machine_seal::seal(
             keypair.public(),
             "sealed-1",
@@ -1505,7 +1506,7 @@ mod tests {
         let h = harness();
         // Sealed to a key this guest did not generate: it cannot open it.
         let other = cua_machine_seal::MachineKeypair::generate();
-        let bytes = bundle("Default");
+        let bytes = bundle("Cookies");
         let envelope = cua_machine_seal::seal(
             other.public(),
             "sealed-2",
@@ -1530,7 +1531,7 @@ mod tests {
     async fn a_tampered_sealed_import_is_refused() {
         let h = harness();
         let keypair = h.ctx.machine_seal().expect("guest generated a key");
-        let bytes = bundle("Default");
+        let bytes = bundle("Cookies");
         let mut envelope = cua_machine_seal::seal(
             keypair.public(),
             "sealed-3",
@@ -1678,7 +1679,7 @@ mod tests {
     #[tokio::test]
     async fn finished_and_refused_imports_leave_nothing_staged() {
         let h = harness();
-        import(&h, "good", "Default", 0).await;
+        import(&h, "good", "Cookies", 0).await;
         let sealed = [&cua_machine_seal::MAGIC[..], b"garbage"].concat();
         for (id, bytes) in [("bad", &b"not a bundle"[..]), ("bad-seal", &sealed)] {
             let sha = hex_digest(Sha256::digest(bytes));
@@ -1698,7 +1699,7 @@ mod tests {
     #[tokio::test]
     async fn leftovers_of_a_cancelled_chunk_are_overwritten() {
         let h = harness();
-        let bytes = bundle("Default");
+        let bytes = bundle("Cookies");
         let sha = hex_digest(Sha256::digest(&bytes));
         send_chunk(&h, "c", 0, &bytes[..100], None).await.unwrap();
         let entry = h.service.imports.lock().unwrap()["c"].clone();
@@ -1728,7 +1729,7 @@ mod tests {
     #[tokio::test]
     async fn startup_removes_uploads_a_crash_left_behind() {
         let mut h = harness();
-        import(&h, "kept", "Default", 0).await;
+        import(&h, "kept", "Cookies", 0).await;
         let dir = h.data.join("teleport");
         std::fs::create_dir_all(dir.join("ledger")).unwrap();
         std::fs::write(dir.join("ledger").join("x.json"), b"{}").unwrap();

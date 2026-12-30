@@ -12,7 +12,7 @@ use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 use cua_teleport_bundle::layout::whatsapp::{launch_spec, remap, DISPLAY, ID};
 use cua_teleport_bundle::{LaunchSpec, Platform};
 
-use super::write_entry;
+use super::{note_left_out, write_entry};
 use crate::host::{default_host, HostEffects};
 use crate::{ImportProvider, ImportRecord, Result};
 
@@ -73,11 +73,14 @@ impl ImportProvider for WhatsAppImporter {
         super::terminate_running(&*self.host, dest_home, &|p| {
             is_whatsapp(platform, p.executable)
         });
+        let mut left_out = 0;
         while let Some(entry) = reader.next_entry()? {
-            if let Some(rel) = remap(&entry.rel_path) {
-                write_entry(&dest_home.join(rel), &entry, record)?;
+            match remap(&entry.rel_path) {
+                Some(rel) => write_entry(&dest_home.join(rel), &entry, record)?,
+                None => left_out += 1,
             }
         }
+        note_left_out(left_out, record);
         Ok(launch_spec())
     }
 }

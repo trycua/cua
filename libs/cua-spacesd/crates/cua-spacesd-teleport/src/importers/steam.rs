@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Steam import: the login files and Steam Guard sentries land in the
-//! destination platform's Steam root, so Steam auto-logs-in on launch.
+//! destination platform's Steam root (on Linux the auto-login account beside
+//! it), so Steam auto-logs-in on launch.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
 use cua_teleport_bundle::layout::steam::{launch_spec_for, remap, root_for, DISPLAY, ID};
 use cua_teleport_bundle::{LaunchSpec, Platform};
 
-use super::write_entry;
+use super::{note_left_out, write_entry};
 use crate::host::{default_host, HostEffects};
 use crate::{ImportProvider, ImportRecord, Result};
 
@@ -44,18 +45,18 @@ impl SteamImporter {
     }
 }
 
-/// Steam's root under `dest_home`. On Linux a Steam that ran once makes
-/// `~/.steam/steam` a symlink to its real directory; that directory is used
-/// when it is in the home too, since imports never write through a symlink.
-fn steam_root(dest_home: &Path, platform: Platform) -> PathBuf {
-    let root = dest_home.join(root_for(platform));
+/// Steam's directory `rel` under `dest_home`. On Linux a Steam that ran once
+/// makes `~/.steam/steam` a symlink to its real directory; that directory is
+/// used when it is in the home too, since imports never write through a symlink.
+fn steam_dir(dest_home: &Path, rel: &Path) -> PathBuf {
+    let dir = dest_home.join(rel);
     let real = || {
         let home = dest_home.canonicalize().ok()?;
-        let real = root.canonicalize().ok()?;
+        let real = dir.canonicalize().ok()?;
         let within = real.strip_prefix(home).ok()?;
         (!within.as_os_str().is_empty()).then(|| dest_home.join(within))
     };
-    real().unwrap_or(root)
+    real().unwrap_or(dir)
 }
 
 /// Whether `executable`, as `ps` names it, is Steam. On macOS it runs from the
@@ -94,16 +95,27 @@ impl ImportProvider for SteamImporter {
         super::terminate_running(&*self.host, dest_home, &|p| {
             is_steam(platform, p.executable)
         });
-        let root = steam_root(dest_home, platform);
-        record.create_dir_all(&root)?;
+        let root = Path::new(root_for(platform));
+        record.create_dir_all(&steam_dir(dest_home, root))?;
+        let mut left_out = 0;
         while let Some(entry) = reader.next_entry()? {
             let Some(rel) = remap(&entry.rel_path, platform) else {
+                left_out += 1;
                 continue;
             };
-            if let Ok(within) = Path::new(&rel).strip_prefix(root_for(platform)) {
-                write_entry(&root.join(within), &entry, record)?;
+            // In the root, or on Linux beside it: where the link is, not where
+            // it leads.
+            let rel = Path::new(&rel);
+            let dir = if rel.starts_with(root) {
+                root
+            } else {
+                rel.parent().unwrap_or(root)
+            };
+            if let Ok(within) = rel.strip_prefix(dir) {
+                write_entry(&steam_dir(dest_home, dir).join(within), &entry, record)?;
             }
         }
+        note_left_out(left_out, record);
         Ok(launch_spec_for(platform))
     }
 }
@@ -140,12 +152,21 @@ mod tests {
 
     #[test]
     fn import_uses_the_linux_steam_root() {
-        let bytes = bundle("steam", &[("steam/registry.vdf", 0o600, b"reg")]);
+        let bytes = bundle(
+            "steam",
+            &[
+                ("steam/registry.vdf", 0o600, b"reg"),
+                ("steam/config/config.vdf", 0o600, b"cfg"),
+            ],
+        );
         let dest = tempfile::tempdir().unwrap();
         let spec = SteamImporter::new()
             .import_to(&mut Cursor::new(bytes), dest.path(), Platform::Linux)
             .unwrap();
-        assert!(dest.path().join(".steam/steam/registry.vdf").is_file());
+        // Linux Steam reads the auto-login account beside its root.
+        assert!(dest.path().join(".steam/registry.vdf").is_file());
+        assert!(!dest.path().join(".steam/steam/registry.vdf").exists());
+        assert!(dest.path().join(".steam/steam/config/config.vdf").is_file());
         assert_eq!(spec.program, "steam");
     }
 
@@ -173,7 +194,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linux_steam_that_ran_once_is_reached_without_its_symlink() {
-        let bytes = bundle("steam", &[("steam/registry.vdf", 0o600, b"reg")]);
+        let bytes = bundle(
+            "steam",
+            &[
+                ("steam/registry.vdf", 0o600, b"reg"),
+                ("steam/config/config.vdf", 0o600, b"cfg"),
+            ],
+        );
         let dest = tempfile::tempdir().unwrap();
         let real = dest.path().join(".local/share/Steam");
         std::fs::create_dir_all(&real).unwrap();
@@ -188,7 +215,11 @@ mod tests {
                 &mut record,
             )
             .unwrap();
-        assert!(real.join("registry.vdf").is_file());
-        assert!(record.wrote(&real.join("registry.vdf")));
+        let config = real.join("config/config.vdf");
+        assert!(config.is_file() && record.wrote(&config));
+        // Beside the link, not beside the directory it leads to.
+        let registry = dest.path().join(".steam/registry.vdf");
+        assert!(registry.is_file() && record.wrote(&registry));
+        assert!(!real.join("registry.vdf").exists());
     }
 }

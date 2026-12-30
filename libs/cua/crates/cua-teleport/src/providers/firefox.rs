@@ -21,7 +21,10 @@ use crate::host::{HostEffects, default_host};
 use crate::layout::firefox::{
     APP_IDS as FIREFOX_APP_IDS, BUNDLE_PREFIX, PROFILE_DIRS, PROFILE_FILES, TABS_JSON,
 };
-use crate::providers::util::{add_dir_recursive, add_file_best_effort, dir_len, file_len};
+use crate::providers::util::{
+    add_database_best_effort, add_dir_recursive, add_file_best_effort, count_sqlite_rows, dir_len,
+    file_len,
+};
 use crate::{
     AppRef, ExportProvider, ManifestItem, Platform, Result, TeleportError, TransferManifest,
     TransferScope,
@@ -256,7 +259,7 @@ impl ExportProvider for FirefoxProvider {
                 }
                 let disk = profile.join(name);
                 if disk.is_file() {
-                    add_file_best_effort(&mut writer, &disk, &rel)?;
+                    add_database_best_effort(&mut writer, &disk, &rel)?;
                 }
             }
             for (name, _sensitive) in PROFILE_DIRS {
@@ -664,24 +667,6 @@ fn count_logins(path: &Path) -> Option<(u64, &'static str)> {
     Some((n, "logins"))
 }
 
-/// Count rows of a table in a SQLite DB opened read-only. `None` on any failure
-/// (locked, absent, unexpected schema).
-fn count_sqlite_rows(path: &Path, table: &str) -> Option<u64> {
-    use rusqlite::OpenFlags;
-    let conn = rusqlite::Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    // Table name can't be bound; it comes from our own constant list, never input.
-    let count: i64 = conn
-        .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .ok()?;
-    Some(count.max(0) as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,6 +756,80 @@ mod tests {
             .unwrap();
         assert!(logins.sensitive);
         assert_eq!(logins.count, Some(2));
+    }
+
+    /// A running Firefox holds its databases locked. The preview still counts
+    /// them, without waiting for the lock.
+    #[test]
+    fn a_locked_database_is_counted_without_waiting() {
+        let dir = fake_profile();
+        let provider = provider_for(dir.path());
+        let db = dir
+            .path()
+            .join("Profiles/abc.default-release/places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        let firefox = rusqlite::Connection::open(&db).unwrap();
+        firefox
+            .execute_batch(
+                "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+                 INSERT INTO moz_places (url) VALUES ('https://a'), ('https://b');
+                 BEGIN EXCLUSIVE;",
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        let manifest = provider
+            .manifest(&app(Platform::MacOS), None, TransferScope::FullProfile)
+            .unwrap();
+        let places = manifest
+            .items
+            .iter()
+            .find(|i| i.rel_path == "firefox/places.sqlite")
+            .unwrap();
+        assert_eq!(places.count, Some(2));
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    /// Firefox keeps its latest commits in the write-ahead log while it runs.
+    #[test]
+    fn rows_only_in_the_log_of_a_running_firefox_are_exported() {
+        let dir = fake_profile();
+        let provider = provider_for(dir.path());
+        let db = dir
+            .path()
+            .join("Profiles/abc.default-release/places.sqlite");
+        std::fs::remove_file(&db).unwrap();
+        let firefox = rusqlite::Connection::open(&db).unwrap();
+        firefox
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
+                 INSERT INTO moz_places (url) VALUES ('https://a');
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 INSERT INTO moz_places (url) VALUES ('https://b'), ('https://c');",
+            )
+            .unwrap();
+        let include: HashSet<String> = ["firefox/places.sqlite".to_string()].into();
+        let mut bundle = Vec::new();
+        provider
+            .capture_selected(
+                &app(Platform::MacOS),
+                TransferScope::FullProfile,
+                Some(&include),
+                &mut bundle,
+            )
+            .unwrap();
+        let entries = BundleReader::open(Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let out = dir.path().join("exported.sqlite");
+        std::fs::write(&out, &entries[0].bytes).unwrap();
+        let n: i64 = rusqlite::Connection::open(&out)
+            .unwrap()
+            .query_row("SELECT count(*) FROM moz_places", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3);
     }
 
     /// Nothing credential-shaped moves by default, and every withheld item

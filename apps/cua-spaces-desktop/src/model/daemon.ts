@@ -18,6 +18,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, readlinkSync, realpathSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { onFinished } from "./child-output";
 import { words } from "./errors";
 import { daemonLacksDockerGroup } from "./linux-runtime";
 import { sleep } from "./time";
@@ -27,6 +28,9 @@ export const KEYCHAIN_NONINTERACTIVE_ENV = "CUA_KEYCHAIN_NONINTERACTIVE";
 
 /** `CUA_DAEMON_KEEP` (cua-daemon's `identity::KEEP_ENV`): other apps' daemon executables this app replaced once. */
 export const DAEMON_KEEP_ENV = "CUA_DAEMON_KEEP";
+
+/** How long a `cua` command that ran out of time gets to end on SIGTERM. */
+const KILL_AFTER_MS = 2_000;
 
 /** The cua home the daemon uses (`CUA_HOME`, else `~/.cua`, or `~/.cua/envs/staging` for `CUA_ENV=staging`, as cua-home resolves it). */
 export function cuaHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -285,10 +289,13 @@ export class DaemonSupervisor {
         return;
       }
       let output = "";
-      child.stdout?.on("data", (d: Buffer) => (output += d.toString()));
-      child.stderr?.on("data", (d: Buffer) => (output += d.toString()));
+      child.stdout?.setEncoding("utf8").on("data", (d: string) => (output += d));
+      child.stderr?.setEncoding("utf8").on("data", (d: string) => (output += d));
       const timer = setTimeout(() => {
         child.kill();
+        setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        }, KILL_AFTER_MS).unref();
         resolve(`\`cua ${args.join(" ")}\` did not finish in ${Math.round(timeoutMs / 1000)} s`);
       }, timeoutMs);
       child.on("error", (error) => {
@@ -298,13 +305,14 @@ export class DaemonSupervisor {
       // On exit, not close: the daemon it starts may hold the pipes open.
       child.on("exit", (code) => {
         clearTimeout(timer);
+        if (code !== 0) return;
         const text = output.trim();
-        if (code === 0) {
-          if (text) console.log(`[cua-spaces] ${text}`);
-          resolve(null);
-        } else {
-          resolve(text || `\`cua ${args.join(" ")}\` exited with ${code}`);
-        }
+        if (text) console.log(`[cua-spaces] ${text}`);
+        resolve(null);
+      });
+      // Why it failed is what it printed: wait (bounded) for the last of it.
+      onFinished(child, (code, signal) => {
+        if (code !== 0) resolve(output.trim() || `\`cua ${args.join(" ")}\` ${signal ? `was stopped by ${signal}` : `exited with ${code}`}`);
       });
     });
   }

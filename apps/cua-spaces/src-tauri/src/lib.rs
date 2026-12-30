@@ -340,7 +340,18 @@ fn open_with_os(url: &str) -> std::io::Result<()> {
         c.arg(url);
         c
     };
-    command.spawn().map(|_| ())
+    spawn_and_reap(&mut command)
+}
+
+/// Starts `command` without waiting for it here. A thread collects its exit
+/// status, or each one that ends would stay a zombie until this app quits.
+pub(crate) fn spawn_and_reap(command: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    // The program has started: no thread for it is not a failure to open.
+    let _ = std::thread::Builder::new()
+        .name("opener".into())
+        .spawn(move || child.wait());
+    Ok(())
 }
 
 /// The first character of `url` that a real URL percent-encodes: anything but
@@ -938,6 +949,66 @@ mod open_web_url_tests {
             "https://a.test/\u{e9}",
         ] {
             assert!(checked_web_url(bad).is_err(), "{bad:?}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod opener_tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    /// Names the folder of the stand-in openers in the process that runs them.
+    const OPENERS: &str = "CUA_SPACES_TEST_OPENERS";
+
+    /// Every link, settings pane and folder opened starts a process that ends
+    /// at once. Checked in a process of its own, whose `PATH` has stand-ins
+    /// for `open` and `xdg-open`: nothing opens on this machine.
+    #[test]
+    fn a_finished_opener_leaves_no_zombie() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Some(dir) = std::env::var_os(OPENERS) else {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["open", "xdg-open"] {
+                let file = dir.path().join(name);
+                let script = format!("#!/bin/sh\necho $$ >> \"${OPENERS}/pids\"\n");
+                std::fs::write(&file, script).unwrap();
+                let mode = std::fs::Permissions::from_mode(0o755);
+                std::fs::set_permissions(&file, mode).unwrap();
+            }
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "opener_tests::a_finished_opener_leaves_no_zombie",
+                ])
+                .env(OPENERS, dir.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}");
+            assert!(dir.path().join("pids").exists(), "nothing ran: {said}");
+            return;
+        };
+        super::open_web_url("https://example.com/").unwrap();
+        crate::host::open_settings_url("ms-settings:privacy").unwrap();
+        let pids = std::path::Path::new(&dir).join("pids");
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let started = std::fs::read_to_string(&pids).unwrap_or_default();
+            let left: Vec<String> = started
+                .lines()
+                .filter_map(|pid| {
+                    let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+                    let state = String::from_utf8(ps.unwrap().stdout).unwrap();
+                    (!state.trim().is_empty()).then(|| format!("{pid}: {}", state.trim()))
+                })
+                .collect();
+            if started.lines().count() == 2 && left.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < until, "{started:?} left {left:?}");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

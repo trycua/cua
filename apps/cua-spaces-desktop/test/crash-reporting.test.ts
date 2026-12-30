@@ -226,6 +226,31 @@ describe("scrubbing", () => {
     expect(scrubString("/Volumes/data/me/x", "/Volumes/data/me/")).toBe("~/x");
   });
 
+  it("leaves no part of a name that starts like this user's", () => {
+    expect(scrubString(`${HOME}t/x`, HOME)).toBe("~/x");
+    expect(scrubString("/srv/al-old/x and /srv/al", "/srv/al")).toBe("~/x and ~");
+  });
+
+  it("scrubs an exception's type, module and mechanism", () => {
+    const e = {
+      exception: { values: [{ type: "Error at /home/bob/x", module: "/home/bob/m", mechanism: { type: "generic", data: { file: "/home/bob/y" } } }] },
+    };
+    expect(scrubEvent(e, HOME).exception!.values![0]).toEqual({
+      type: "Error at ~/x",
+      module: "~/m",
+      value: "",
+      mechanism: { type: "generic", data: { file: "~/y" } },
+    });
+  });
+
+  it("sends nothing it did not scrub, however deep", () => {
+    let deep: unknown = "/home/bob/taxes for a@b.co";
+    for (let i = 0; i < 20; i++) deep = { deep };
+    const text = JSON.stringify(scrubEvent({ extra: { deep } }, HOME));
+    expect(text).not.toContain("bob");
+    expect(text).not.toContain("@");
+  });
+
   const event = () => ({
     message: "could not open Space 'Jane's Secret'",
     logentry: { message: "x %s", params: ["a@b.co"] },

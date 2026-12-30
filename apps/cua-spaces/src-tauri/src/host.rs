@@ -490,10 +490,7 @@ pub fn open_settings_url(url: &str) -> Result<(), String> {
         c.arg(url);
         c
     };
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("failed to open {url}: {e}"))
+    crate::spawn_and_reap(&mut command).map_err(|e| format!("failed to open {url}: {e}"))
 }
 
 #[cfg(test)]

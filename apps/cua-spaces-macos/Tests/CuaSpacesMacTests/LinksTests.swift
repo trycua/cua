@@ -17,6 +17,17 @@ struct LinksTests {
         return WebUIBridge(model: m, allowedOrigins: [])
     }
 
+    /// The page's numbers as the SDK's: a negative one is absent and one past
+    /// the field is the most it holds (never wrapped around), as in the
+    /// Electron app.
+    @Test func numbersNeverWrapAround() throws {
+        let args = try WebUIBridge.createArgs(
+            ["image": "ubuntu", "kind": "container", "cpus": -1, "memoryMb": 4_294_967_297.0, "diskGb": 20.9], defaultOn: "local")
+        #expect(args.cpus == nil)
+        #expect(args.memoryMb == .max)
+        #expect(args.diskGb == 20)
+    }
+
     @Test func createListAndStop() async throws {
         let b = bridge(FixtureSpacesBackend())
         let made = try await b.handle("links.create", ["target": "space:dev:3000", "access": "team", "ttlSeconds": 600]) as? [String: Any]

@@ -133,6 +133,22 @@ export class LoginItemModel {
   }
 }
 
+/** A desktop entry value of type string: its backslashes and control characters escaped. */
+function desktopString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r");
+}
+
+/**
+ * One argument of an `Exec` line, before `desktopString`: quoted when it has
+ * a character the Desktop Entry spec reserves, and a literal `%` doubled (it
+ * starts a field code). The quoting's own backslashes are escaped again with
+ * the rest of the string, as the spec asks.
+ */
+function execArgument(arg: string): string {
+  const quoted = /[\s"'\\><~|&;$*?#()`]/.test(arg) ? `"${arg.replace(/(["\\$`])/g, "\\$1")}"` : arg;
+  return quoted.replace(/%/g, "%%");
+}
+
 /** Linux: an XDG autostart entry (`~/.config/autostart/cua-spaces.desktop`), which every desktop that autostarts reads. */
 export class LinuxAutostart implements LoginItemControlling {
   constructor(
@@ -156,13 +172,12 @@ export class LinuxAutostart implements LoginItemControlling {
    * behind, inert.
    */
   static entry(exec: string): string {
-    const quoted = /[\s"'\\$`]/.test(exec) ? `"${exec.replace(/(["\\$`])/g, "\\$1")}"` : exec;
     return [
       "[Desktop Entry]",
       "Type=Application",
       "Name=Cua Spaces",
-      `TryExec=${exec.replace(/\\/g, "\\\\")}`,
-      `Exec=${quoted} --hidden`,
+      `TryExec=${desktopString(exec)}`,
+      `Exec=${desktopString(execArgument(exec))} --hidden`,
       "Icon=cua-spaces",
       "Terminal=false",
       "X-GNOME-Autostart-enabled=true",

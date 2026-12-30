@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CUA_BLUE,
   defaultSpec,
+  drawEffectsOver,
   MOTION_STYLES,
   MotionPlayer,
   type MotionParams,
@@ -8,6 +10,7 @@ import {
   planMove,
   planSpec,
 } from '../src/index';
+import { emptyFrame } from '../src/effects';
 
 let frames: Map<number, FrameRequestCallback>;
 let now: number;
@@ -173,5 +176,45 @@ describe('planSpec', () => {
     expect(() => planSpec(spec, { from: { x: 0, y: 0 }, to: { x: 500, y: 300 } })).toThrow(
       RangeError
     );
+  });
+});
+
+describe('the colour of the effects', () => {
+  // What a canvas reads back for the colours below
+  const READS: Record<string, string> = {
+    '#f00': '#ff0000',
+    '#ff0000': '#ff0000',
+    '#ff000080': 'rgba(255, 0, 0, 0.5)',
+    red: '#ff0000',
+    'rgb(255 0 0)': '#ff0000',
+  };
+  const ripple = { ...emptyFrame(), ripple: { x: 0, y: 0, r: 1, width: 1, alpha: 1 } };
+
+  function rippleColor(fill: string) {
+    let style = '#000000';
+    const context = {
+      set fillStyle(value: string) {
+        style = READS[value] ?? (/^#[0-9a-f]{6}$/.test(value) ? value : style);
+      },
+      get fillStyle() {
+        return style;
+      },
+      strokeStyle: '',
+      save() {},
+      restore() {},
+      beginPath() {},
+      arc() {},
+      stroke() {},
+    };
+    drawEffectsOver(context as unknown as CanvasRenderingContext2D, ripple, fill);
+    return context.strokeStyle;
+  }
+
+  it.each(Object.keys(READS))('follows a cursor filled with %s', (fill) => {
+    expect(rippleColor(fill)).toBe('rgba(255,115,115,1)');
+  });
+
+  it('is Cua blue for a colour that is not valid', () => {
+    expect(rippleColor('no such colour')).toBe(rippleColor(CUA_BLUE));
   });
 });

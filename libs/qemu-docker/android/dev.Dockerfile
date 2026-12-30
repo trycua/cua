@@ -50,9 +50,10 @@ COPY --from=builder /build/wallpaper-manager/app/build/outputs/apk/debug/app-deb
 COPY qemu-docker/android/src/entry.sh /usr/local/bin/entry.sh
 RUN chmod +x /usr/local/bin/entry.sh
 
-# No in-guest daemon on Android: clients drive the emulator over ADB.
+# No in-guest daemon on Android: clients drive the emulator over ADB. adb also
+# lists an emulator it cannot use, as "offline" or "unauthorized".
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
-    CMD adb devices | grep -q "emulator" || exit 1
+    CMD adb devices | grep -Eq '^emulator-[0-9]+[[:space:]]+device$' || exit 1
 
 # Switch back to androidusr user (as per base image)
 USER 1300:1301

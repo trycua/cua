@@ -163,6 +163,25 @@ describe('AddSandboxModal', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
+  it('does not fail when the browser has no clipboard for the command', async () => {
+    const onError = vi.fn((event: Event) => event.preventDefault());
+    window.addEventListener('error', onError);
+    vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue(undefined as unknown as Clipboard);
+    await render(
+      <PlaygroundProvider adapters={adapters}>
+        <AddSandboxModal isOpen onClose={() => {}} />
+      </PlaygroundProvider>
+    );
+    await click('Local (Docker)');
+    await click('Linux (XFCE)');
+    const copy = document.querySelector<HTMLButtonElement>('button[title="Copy command"]')!;
+    const before = copy.innerHTML;
+    await act(async () => copy.click());
+    window.removeEventListener('error', onError);
+    expect(onError).not.toHaveBeenCalled();
+    expect(copy.innerHTML).toBe(before);
+  });
+
   it('does not report another address as connected', async () => {
     await render(
       <PlaygroundProvider adapters={adapters}>
@@ -255,6 +274,33 @@ describe('TrajectoryViewer', () => {
     expect([...live]).toEqual(['blob:test/1']);
     await render(null);
     expect(live.size).toBe(0);
+  });
+
+  it('stays at the turn the user picks while the next one is being animated', async () => {
+    const turn = (name: string) => [
+      file(`run/${name}/screenshot.png`, name),
+      file(
+        `run/${name}/${name}_agent_response.json`,
+        JSON.stringify({
+          response: { output: [{ type: 'computer_call', action: { type: 'move', x: 5, y: 5 } }] },
+        })
+      ),
+    ];
+    const files = ['turn_001', 'turn_002', 'turn_003', 'turn_004'].flatMap(turn);
+    await render(<TrajectoryViewer files={files} />);
+    await settle();
+    const shown = () =>
+      container.querySelector('img[alt^="Screenshot from"]')!.getAttribute('alt')!.split(' ')[2];
+    const wait = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+    // The turns were read in real time. Reopening the player starts the playback on fake timers.
+    vi.useFakeTimers();
+    await render(<TrajectoryViewer files={files} isActive={false} />);
+    await render(<TrajectoryViewer files={files} />);
+    await wait(1100); // The move to turn 2 starts after 1000 ms and takes 500
+    expect(shown()).toBe('turn_001');
+    await click('Turn 004');
+    await wait(900);
+    expect(shown()).toBe('turn_004');
   });
 
   it('is not replaced by a previous trajectory that was still being read', async () => {

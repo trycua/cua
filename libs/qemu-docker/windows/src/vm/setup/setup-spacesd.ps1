@@ -83,6 +83,8 @@ New-Item -ItemType File -Path $TokenFile -Force -ErrorAction Stop | Out-Null
 icacls $TokenFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "${Username}:R" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Could not restrict access to $TokenFile" }
 Set-Content -Path $TokenFile -Value $token -NoNewline -Encoding ASCII -ErrorAction Stop
+# The copy next to the setup scripts is still open to every local user.
+if (Test-Path $oemToken) { Remove-Item $oemToken -Force -ErrorAction Stop }
 Write-Log -LogFile $script:LogFile -Message "Token stored at $TokenFile"
 
 try {

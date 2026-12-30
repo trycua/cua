@@ -11,6 +11,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { usePlayground } from '../../hooks/usePlayground';
 import type { ComputerInfo } from '../../adapters/types';
+import { copyText } from '../../utils/clipboard';
 import { cn } from '../../utils/cn';
 import { buildAgentUrl, parseHttpUrl, requireSecureAgentUrl } from '../../utils/endpointUrl';
 import { getErrorMessage } from '../../utils/errors';
@@ -137,11 +138,10 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
     [resetTest]
   );
 
-  const handleCopyCommand = useCallback((command: string) => {
-    navigator.clipboard.writeText(command).then(() => {
-      setCopiedCommand(true);
-      setTimeout(() => setCopiedCommand(false), 2000);
-    });
+  const handleCopyCommand = useCallback(async (command: string) => {
+    if (!(await copyText(command))) return;
+    setCopiedCommand(true);
+    setTimeout(() => setCopiedCommand(false), 2000);
   }, []);
 
   const handleTestConnection = useCallback(async (agentUrl: string) => {

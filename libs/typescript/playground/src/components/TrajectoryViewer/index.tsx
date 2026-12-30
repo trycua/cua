@@ -191,6 +191,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   const animationRef = useRef<number | null>(null);
   const clickAnimationRef = useRef<number | null>(null);
   const dragAnimationRef = useRef<number | null>(null);
+  const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Control bar dragging state - x is percentage from left, bottom is percentage from bottom
   const [controlBarPosition, setControlBarPosition] = useState<{
@@ -698,6 +699,17 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     }
   }, []);
 
+  // Drop a move to the next turn that is still being animated: it would end by selecting that turn
+  const cancelAdvance = useCallback(() => {
+    clearTimeout(advanceTimerRef.current);
+    if (clickAnimationRef.current !== null) cancelAnimationFrame(clickAnimationRef.current);
+    if (dragAnimationRef.current !== null) cancelAnimationFrame(dragAnimationRef.current);
+    setIsAnimating(false);
+    setIsClicking(false);
+    setIsDragging(false);
+    setCursorScale(1);
+  }, []);
+
   const goToNextFolder = useCallback(() => {
     if (!selectedFolder || folders.length === 0) return;
 
@@ -737,7 +749,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         const dragStartPos: [number, number] = [dragAction.start_x, dragAction.start_y];
         const dragEndPos: [number, number] = [dragAction.end_x, dragAction.end_y];
         // After cursor reaches start position, begin drag animation
-        setTimeout(() => {
+        advanceTimerRef.current = setTimeout(() => {
           // Start drag animation
           setDragStart(dragStartPos);
           setDragEnd(dragEndPos);
@@ -765,7 +777,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       else if (hasClickAction) {
         // First animate cursor to position
         // After cursor movement completes, do click animation
-        setTimeout(() => {
+        advanceTimerRef.current = setTimeout(() => {
           animateClick(() => {
             // After click animation completes, reveal next frame
             setSelectedFolder(nextFolder);
@@ -779,7 +791,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         }, 500); // Give time for cursor to move to position
       } else {
         // After animation completes (transition is 500ms), update selected folder
-        setTimeout(() => {
+        advanceTimerRef.current = setTimeout(() => {
           setSelectedFolder(nextFolder);
           setIsAnimating(false);
 
@@ -1221,10 +1233,11 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     processRef.current.processMP4Json(mp4Url, jsonUrl, load);
     return () => {
       load.end();
+      cancelAdvance();
       videoRef.current = null;
       videoLoadRef.current = null;
     };
-  }, [mp4Url, jsonUrl]);
+  }, [mp4Url, jsonUrl, cancelAdvance]);
 
   // Lazy load frame when selected folder changes
   useEffect(() => {
@@ -1241,16 +1254,22 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     if (!files || files.length === 0) return;
     const load = new TrajectoryLoad();
     processRef.current.processFiles(files, load);
-    return () => load.end();
-  }, [files]);
+    return () => {
+      load.end();
+      cancelAdvance();
+    };
+  }, [files, cancelAdvance]);
 
   // Process zip URL when provided
   useEffect(() => {
     if (!zipUrl) return;
     const load = new TrajectoryLoad();
     processRef.current.processZipUrl(zipUrl, load);
-    return () => load.end();
-  }, [zipUrl]);
+    return () => {
+      load.end();
+      cancelAdvance();
+    };
+  }, [zipUrl, cancelAdvance]);
 
   return (
     <div className={'flex aspect-auto h-full flex-col overflow-hidden'}>
@@ -1388,7 +1407,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                       ref={(el) => {
                         folderRefs.current[folder.name] = el;
                       }}
-                      onClick={() => setSelectedFolder(folder.name)}
+                      onClick={() => {
+                        cancelAdvance();
+                        setSelectedFolder(folder.name);
+                      }}
                       type="button"
                     >
                       {/* Chat message bubble */}

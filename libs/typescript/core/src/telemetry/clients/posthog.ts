@@ -89,6 +89,22 @@ function optedOutByEnv(env: Env): boolean {
   );
 }
 
+/** The percentage of events to send. A value that is not a number may mean "off", so send none. */
+function parseSampleRate(value: string | undefined): number {
+  if (!value) return TELEMETRY_SAMPLE_RATE;
+  const rate = Number.parseFloat(value);
+  return Number.isNaN(rate) ? 0 : rate;
+}
+
+/** The home directory, or '' for a user without one, for which Node throws. */
+function findHomeDir(): string {
+  try {
+    return os.homedir();
+  } catch {
+    return '';
+  }
+}
+
 const TOML_STRING = String.raw`"(?:[^"\\]|\\.)*"|'[^']*'`;
 const TOML_KEY = String.raw`(?:${TOML_STRING}|[A-Za-z0-9_-]+)`;
 const TOML_KEY_PATH = String.raw`${TOML_KEY}(?:\s*\.\s*${TOML_KEY})*`;
@@ -219,10 +235,10 @@ export class PostHogTelemetryClient {
     const env = options.env ?? process.env;
     this.env = env;
     this.clientFactory = options.clientFactory ?? defaultFactory;
-    this.homeDir = options.homeDir ?? os.homedir();
+    this.homeDir = options.homeDir ?? findHomeDir();
     this.config = {
       enabled: isTelemetryEnabledFromEnv(env, this.homeDir),
-      sampleRate: Number.parseFloat(env.CUA_TELEMETRY_SAMPLE_RATE || String(TELEMETRY_SAMPLE_RATE)),
+      sampleRate: parseSampleRate(env.CUA_TELEMETRY_SAMPLE_RATE),
       posthog: { apiKey: PUBLIC_POSTHOG_API_KEY, host: PUBLIC_POSTHOG_HOST },
     };
     this.startTime = Date.now() / 1000;
@@ -241,6 +257,9 @@ export class PostHogTelemetryClient {
    * The id is a random UUID, not derived from any personal information.
    */
   private _getOrCreateInstallationId(): string {
+    // Without a home the paths below would be relative to the current directory
+    if (this.homeDir === '') return uuidv4();
+
     const idFile = path.join(this.homeDir, '.config', 'cua', 'installation_id');
     const legacyFile = path.join(this.homeDir, '.cua', 'installation_id');
 

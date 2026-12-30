@@ -165,8 +165,9 @@ export function ChatSidebar({
   };
 
   const handleNewChatClick = () => {
-    // Don't create a new chat if the current chat is already blank
-    if (activeChat && (!activeChat.messages || activeChat.messages.length === 0)) {
+    // Don't create a new chat if the current chat is already blank. One whose messages have not
+    // loaded only looks blank.
+    if (activeChat && !activeChat.messages?.length && !agentRuns.isUnloaded(activeChat)) {
       return;
     }
     createChat();

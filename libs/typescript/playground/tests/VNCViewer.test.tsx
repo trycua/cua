@@ -1,8 +1,10 @@
+import { MotionGlobalConfig } from 'motion/react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import VNCIframe from '../src/components/primitives/VNCIframe';
+import { VNCOverlayPanel } from '../src/components/primitives/VNCOverlayPanel';
 import { VNCViewer } from '../src/components/primitives/VNCViewer';
 
 const SRC = 'http://localhost:6901/vnc.html';
@@ -105,6 +107,37 @@ describe('VNCViewer', () => {
     await act(async () => button().click());
     expect(frame()?.getAttribute('allow')).toBe(blocked);
   });
+});
+
+describe('VNCOverlayPanel', () => {
+  it.each(['pointerup', 'pointercancel'])(
+    'keeps the pointer out of the screen until the resize ends with %s',
+    async (end) => {
+      vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+      MotionGlobalConfig.skipAnimations = true;
+      const container = document.createElement('div');
+      const root = createRoot(container);
+      try {
+        await act(async () =>
+          root.render(<VNCOverlayPanel vncUrl={SRC} isOpen onToggle={() => {}} />)
+        );
+        const blocked = () => !!container.querySelector('iframe')!.closest('.pointer-events-none');
+        expect(blocked()).toBe(false);
+        await act(async () =>
+          container
+            .querySelector('.cursor-se-resize')!
+            .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+        );
+        expect(blocked()).toBe(true);
+        await act(async () => document.dispatchEvent(new PointerEvent(end)));
+        expect(blocked()).toBe(false);
+      } finally {
+        await act(async () => root.unmount());
+        MotionGlobalConfig.skipAnimations = false;
+        vi.unstubAllGlobals();
+      }
+    }
+  );
 });
 
 describe('VNCViewer SSR', () => {

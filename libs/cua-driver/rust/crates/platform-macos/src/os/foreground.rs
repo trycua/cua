@@ -12,7 +12,10 @@ use super::{
 use crate::{
     apps,
     ax::{
-        bindings::{copy_range_attr, set_range_attr, Ax},
+        bindings::{
+            ax_get_window_id, copy_bool_attr, copy_element_attr, copy_range_attr, set_range_attr,
+            Ax,
+        },
         exact_target::focused_element_in_window,
     },
     events::{AxSignal, AxWait},
@@ -25,7 +28,10 @@ use crate::{
     windows::OnScreenWindows,
 };
 use cua_driver_core::os::{AfterRelease, Refusal, RefusalCode};
-use std::{cell::Cell, thread::sleep, time::Duration};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 /// What an action takes to the front.
 pub(crate) enum Front {
@@ -111,16 +117,52 @@ pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
     })
 }
 
-/// An app that is in front already announces only the focus, and gets a short
-/// settle; one that is not needs its first responder installed again.
+/// Arm before activation. The window and its first responder can arrive in
+/// either order, or already be ready without another notification.
 fn await_typing(pid: i32, front: Option<i32>) -> (AxWait<'static>, Duration) {
-    if front == Some(pid) {
-        let wait = AxWait::arm(pid, &[AxSignal::FocusedElement]);
-        (wait, Duration::from_millis(20))
-    } else {
-        let wait = AxWait::arm(pid, &[AxSignal::Activated]);
-        (wait, Duration::from_millis(200))
+    let wait = AxWait::arm(
+        pid,
+        &[
+            AxSignal::Activated,
+            AxSignal::KeyWindow,
+            AxSignal::FocusedElement,
+        ],
+    );
+    let cap = if front == Some(pid) { 20 } else { 200 };
+    (wait, Duration::from_millis(cap))
+}
+
+/// A key window alone can precede the renderer's focus. Require a focused
+/// responder in this exact window, and the named field when there is one.
+fn typing_focus(pid: i32, window: u32, field: Option<&Ax>, until: Instant) -> Option<Ax> {
+    let app = Ax::app(pid)?;
+    if !app.read_until(until, |app| unsafe { copy_bool_attr(app, "AXFrontmost") })? {
+        return None;
     }
+    let focused = app.read_until(until, |app| unsafe {
+        copy_element_attr(app, "AXFocusedUIElement")
+    })?;
+    if field.is_some_and(|field| field != &focused)
+        || !focused.read_until(until, |el| unsafe { copy_bool_attr(el, "AXFocused") })?
+    {
+        return None;
+    }
+    let owner = focused.read_until(until, |el| unsafe { copy_element_attr(el, "AXWindow") })?;
+    (owner.read_until(until, |win| unsafe { ax_get_window_id(win) })? == window).then_some(focused)
+}
+
+/// Each read crosses the app's main thread. A notice only wakes this check.
+fn wait_for_responder<T: PartialEq>(
+    wait: &AxWait<'_>,
+    cap: Duration,
+    mut read: impl FnMut(Instant) -> Option<T>,
+) -> bool {
+    let until = cua_driver_core::desktop_state::Dispatch::current().limit(Instant::now() + cap);
+    wait.until(until.saturating_duration_since(Instant::now()), |_| {
+        let first = read(until)?;
+        (read(until).as_ref() == Some(&first)).then_some(())
+    })
+    .is_some()
 }
 
 /// The refusal in `error`, or that the front could not be used. No input
@@ -157,14 +199,11 @@ impl Guard {
         self.browser.is_some()
     }
 
-    /// Until the app takes keys: as soon as it is `ready`, when it can say so.
-    pub(super) fn settle(&self, ready: Option<&dyn Fn() -> bool>) {
-        match (&self.fronting, ready) {
-            (Some((wait, settle)), Some(ready)) => {
-                wait.until_held(*settle, *settle, ready);
-            }
-            (Some((_, settle)), None) => sleep(*settle),
-            (None, _) => {}
+    /// An unobservable responder gets the previous maximum grace period.
+    /// The final focus check and guarded send still decide delivery.
+    pub(super) fn settle(&self, pid: i32, window: u32, field: Option<&Ax>) {
+        if let Some((wait, cap)) = &self.fronting {
+            wait_for_responder(wait, *cap, |until| typing_focus(pid, window, field, until));
         }
     }
 
@@ -285,6 +324,19 @@ mod tests {
         let settle = |front| await_typing(42, front).1;
         assert!(settle(Some(42)) < settle(Some(7)));
         assert_eq!(settle(None), settle(Some(7)));
+    }
+
+    #[test]
+    fn typing_can_start_on_two_matching_reads_even_without_an_activation_notice() {
+        let signals = crate::events::AxSignals::new();
+        let wait = signals.arm(42, &[AxSignal::Activated]);
+        let mut reads = [Some(7), Some(8), Some(8), Some(8)].into_iter();
+        assert!(wait_for_responder(&wait, Duration::from_secs(1), |_| reads
+            .next()
+            .unwrap()));
+        assert_eq!(reads.len(), 0);
+        signals.notify(42, AxSignal::Activated);
+        assert!(!wait_for_responder(&wait, Duration::ZERO, |_| None::<u32>));
     }
 
     /// Refuse the exact closed window before a caller can send input.

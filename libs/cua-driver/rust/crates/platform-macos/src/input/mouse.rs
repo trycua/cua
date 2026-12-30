@@ -26,6 +26,11 @@ use super::keyboard::{modifier_flags, with_global_modifier_keys};
 use super::skylight::{set_integer_field, set_window_location};
 use super::source::agent_event_source;
 use super::strict_timer;
+use crate::{
+    ax::bindings::{copy_bool_attr, Ax},
+    events::{AxSignal, AxWait},
+    hid_activity::{session_button_down, session_event_count},
+};
 
 /// Bounds on the wait between a desktop click's warp and its press.
 const WARP_SETTLE_CAP: Duration = Duration::from_millis(40);
@@ -37,6 +42,71 @@ const WARP_MOVE_GAP: Duration = Duration::from_millis(6);
 /// Between wheel notches: the rate at which a trackpad reports. An app that
 /// falls behind adds the queued deltas up, so a shorter gap loses no distance.
 const WHEEL_GAP: Duration = Duration::from_millis(8);
+
+/// Before restoring the user's pointer or app, wait for Quartz to consume
+/// the final up and, for a targeted gesture, for the app's main thread to
+/// answer. These signals only pace cleanup and never confirm an action.
+struct Release {
+    button: PointerButton,
+    count: u32,
+    pid: i32,
+    wait: AxWait<'static>,
+}
+
+impl Release {
+    fn arm(button: PointerButton) -> Self {
+        let pid = Dispatch::current().target().pid as i32;
+        let wait = AxWait::arm(
+            pid,
+            &[
+                AxSignal::FocusedElement,
+                AxSignal::ValueChanged,
+                AxSignal::Selection,
+                AxSignal::KeyWindow,
+            ],
+        );
+        let count = session_event_count(event_type(button, PointerKind::Up) as u32);
+        Self {
+            button,
+            count,
+            pid,
+            wait,
+        }
+    }
+
+    fn settle(self, cap: Duration) {
+        let until = Instant::now() + cap;
+        let kind = event_type(self.button, PointerKind::Up) as u32;
+        wait_for_release(
+            &self.wait,
+            cap,
+            self.count,
+            || session_event_count(kind),
+            || session_button_down(cg_button(self.button) as u32),
+            || {
+                self.pid <= 0
+                    || Ax::app(self.pid).is_some_and(|app| {
+                        app.read_until(until, |app| unsafe { copy_bool_attr(app, "AXFrontmost") })
+                            .is_some()
+                    })
+            },
+        );
+    }
+}
+
+fn wait_for_release(
+    wait: &AxWait<'_>,
+    cap: Duration,
+    armed: u32,
+    count: impl Fn() -> u32,
+    down: impl Fn() -> bool,
+    responded: impl Fn() -> bool,
+) -> bool {
+    wait.until(cap, |_| {
+        (count() != armed && !down() && responded()).then_some(())
+    })
+    .is_some()
+}
 
 /// The button a tool argument names.
 pub fn button_named(name: &str) -> Option<PointerButton> {
@@ -271,6 +341,7 @@ pub(crate) fn click_desktop_with_windows(
         );
     }
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
+    let mut release = None;
     let result = with_global_modifier_keys(modifiers, |flags| {
         // The warp posts no mouse event, so a view that arms a control on
         // pointer movement (Blender's buttons, other hover-gated custom views)
@@ -301,6 +372,10 @@ pub(crate) fn click_desktop_with_windows(
             Dispatch::current().admit()?;
             dispatch_mouse_event(PostRoute::Hid, 0, &down);
             strict_timer::wait(pacing::click_gap());
+            // This can be the last admitted click even in a multi-click.
+            if prior.is_some() {
+                release = Some(Release::arm(button));
+            }
             dispatch_mouse_event(PostRoute::Hid, 0, &up);
             if click_state < count {
                 strict_timer::wait(pacing::multi_click_gap());
@@ -312,7 +387,9 @@ pub(crate) fn click_desktop_with_windows(
     // Let AppKit consume the up event before the pointer is restored. The
     // exact foreground guard remains active around this entire helper.
     if let Some(prior) = prior {
-        strict_timer::wait(Duration::from_millis(40));
+        if let Some(release) = release {
+            release.settle(Duration::from_millis(40));
+        }
         let _ = warp_cursor(prior);
     }
     result
@@ -1116,6 +1193,7 @@ pub fn drag_foreground(
     let step_delay = path.pause(Duration::from_millis(drag.duration_ms));
 
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
+    let mut release = None;
     with_global_modifier_keys(drag.modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
@@ -1137,6 +1215,8 @@ pub fn drag_foreground(
                 if spec.kind == PointerKind::Dragged {
                     event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, spec.delta.0);
                     event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, spec.delta.1);
+                } else if spec.kind == PointerKind::Up {
+                    release = Some(Release::arm(button));
                 }
                 dispatch_mouse_event(PostRoute::Hid, 0, &event);
                 Ok(())
@@ -1160,7 +1240,9 @@ pub fn drag_foreground(
     // The foreground wrapper restores the previous app immediately after this
     // function returns. Let the target's run loop consume the queued HID
     // gesture, including pointer-capture release, before that restore happens.
-    sleep(Duration::from_millis(100));
+    if let Some(release) = release {
+        release.settle(Duration::from_millis(100));
+    }
     Ok(())
 }
 
@@ -1532,6 +1614,28 @@ mod tests {
     use super::*;
 
     const AT: (f64, f64) = (100.0, 100.0);
+
+    #[test]
+    fn release_requires_a_new_up_a_released_button_and_an_app_reply() {
+        let signals = crate::events::AxSignals::new();
+        let wait = signals.arm(42, &[AxSignal::ValueChanged]);
+        signals.notify(42, AxSignal::ValueChanged);
+        let ready = |count, down, replied| {
+            wait_for_release(
+                &wait,
+                Duration::ZERO,
+                u32::MAX,
+                || count,
+                || down,
+                || replied,
+            )
+        };
+        assert!(!ready(u32::MAX, false, true));
+        assert!(!ready(0, true, true));
+        assert!(!ready(0, false, false));
+        // A wrapped Quartz counter is still a new event.
+        assert!(ready(0, false, true));
+    }
 
     fn in_window() -> Aim {
         Aim::in_window(7, AT, (10.0, 10.0))

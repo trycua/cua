@@ -308,10 +308,16 @@ fn a_gate_covers_the_pointer_only_when_read_at_once_unchanged_and_visible() {
 fn a_hit_test_press_says_what_it_acted_on() {
     let quiet = Changes::no_change();
     let press = |outcome, focus| hit_test_press(outcome, focus, &quiet);
-    let pressed = press(HitTestPress::Acted, false);
+    let pressed = press(HitTestPress::Acted(None), false);
     assert_eq!(pressed.action.as_deref(), Some("AXPress"));
     assert_eq!(pressed.record.effect, ActionEffect::Unverifiable);
-    let focused = press(HitTestPress::Acted, true);
+    let witnessed = press(HitTestPress::Acted(Some(press::Change::Sibling)), false);
+    assert_eq!(witnessed.record.effect, ActionEffect::Confirmed);
+    assert_eq!(
+        witnessed.record.evidence[0].kind,
+        EvidenceKind::AccessibilityReadback
+    );
+    let focused = press(HitTestPress::Acted(None), true);
     assert_eq!(focused.action.as_deref(), Some("AXFocused"));
 
     let popup = HitTestPress::WebPopupItem {

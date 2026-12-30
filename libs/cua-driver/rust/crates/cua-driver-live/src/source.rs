@@ -78,8 +78,8 @@ impl Source {
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let media = {
-            super::camera::preview(driver, window).await?;
             let mut changes = changes.clone();
+            super::camera::authorize_preview(driver, window, &mut changes).await?;
             match stream::WindowWatch::open(pid, window, pulse.clone(), &mut changes).await {
                 Ok(feed) => {
                     return Ok(Self {

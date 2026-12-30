@@ -9,6 +9,7 @@ use super::link::{
     link_label, pixel_target_window_id, resolve_live_link_point, should_route_link_click_to_pixel,
     PixelElementOrigin,
 };
+use super::press::PressProbe;
 use crate::{
     apps,
     ax::{
@@ -1161,6 +1162,12 @@ pub(super) fn perform_ax_click(
     // The windows this press can close: the addressed one and, when that is
     // only the parent, the sheet the element is in (#10318).
     let own_sheet = host.sheet_window_id().filter(|own| *own != window_id);
+    let native = press && !unadvertised && host.web_window.is_none() && PressProbe::supports(role);
+    let readback = click
+        .element
+        .ax()
+        .filter(|_| native)
+        .and_then(|el| PressProbe::before(el, own_sheet.unwrap_or(window_id)));
     let page = host
         .web_window
         .filter(|_| probe)
@@ -1170,11 +1177,11 @@ pub(super) fn perform_ax_click(
         let deadline = Instant::now() + MENU_OPEN_TIMEOUT;
         unsafe { !menu_beside(element, deadline) }
     };
-    // A page scan or menu lookup may have yielded to a newly opened sheet.
-    if probe || menu_wait {
+    // A readback, page scan or menu lookup may have yielded to a newly opened sheet.
+    if native || probe || menu_wait {
         ensure_sheet_target(&click.element)?;
     }
-    let time_passed = (press && unadvertised) || primed || probe || menu_wait;
+    let time_passed = (press && unadvertised) || primed || native || probe || menu_wait;
     if time_passed || role == "AXMenuButton" || desktop_changed() {
         ensure_observed_identity(&click.element)?;
         ensure_ax_action_enabled(element_ptr, ax_action)?;
@@ -1190,7 +1197,10 @@ pub(super) fn perform_ax_click(
         open_windows.retain(|id| !window_closed(*id));
     }
     Dispatch::current().admit()?;
-    let wait = AxWait::arm(pid, &[AxSignal::ValueChanged, AxSignal::Title]);
+    let wait = AxWait::arm(
+        pid,
+        &[AxSignal::ValueChanged, AxSignal::Title, AxSignal::Selection],
+    );
     let pressed_at = Instant::now();
     let err = unsafe { perform_action(element, ax_action) };
     if err != kAXErrorSuccess {
@@ -1207,6 +1217,9 @@ pub(super) fn perform_ax_click(
     }
 
     let mut sent = click.performed(ax_action);
+    if let Some(change) = readback.and_then(|probe| probe.after(&wait, watch_page)) {
+        sent = change.confirm(sent);
+    }
     // The app publishes the menu after the press returns; wait so a snapshot
     // taken right after this call finds its items.
     let menu_opened = menu_wait.then(|| {

@@ -2,8 +2,9 @@
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE live_session ----
 \* The `cua-driver mcp` live layer for one authorized process: State,
-\* Live::run_turn and Live::run_plan in src/live/mod.rs, and the window
-\* watch and on-demand capture in src/live/camera.rs.
+\* Live::run_turn and Live::run_plan in src/lib.rs, and the window
+\* watch and on-demand capture in src/camera.rs. live_capture checks
+\* request freshness and coalescing inside the capture step.
 \*
 \* The SDK below this layer owns OS permissions, input delivery and its own
 \* target checks. This model covers only what the live layer decides: when a
@@ -106,6 +107,7 @@ Observe(w) ==
             /\ view' = [win |-> w, members |-> open, bounds |-> bounds[w],
                         title |-> title[w], anchor |-> pixels]
             \* A new window tears down the old watch and its preview.
+            \* Wire format and quality do not affect the raw pixel watch.
             /\ watch' = w
             /\ shown' = IF (watch = w) \/ ("teardown" \notin Guards) THEN shown ELSE 0
             /\ UNCHANGED wrong
@@ -171,14 +173,14 @@ Stop == /\ phase # "Stopped" /\ Stopped
         /\ UNCHANGED <<app, viewer, used, drift, turns, changes, bad, wrong>>
 
 \* The watch captures only on demand: an actor check or a preview client.
-\* A failed capture publishes nothing and leaves the view intact.
+\* A failed capture clears the published preview and leaves the view intact.
 Capture ==
     /\ watch # 0 /\ (viewer \/ phase = "Executing")
     /\ IF (modal \/ fault) /\ FaultEndsWatch
        THEN /\ watch' = 0 /\ shown' = 0
             \* Only a modal justifies losing the view.
             /\ wrong' = IF phase = "Ready" /\ ~modal THEN wrong \cup {"expired"} ELSE wrong
-       ELSE /\ shown' = IF modal \/ fault THEN shown ELSE watch
+       ELSE /\ shown' = IF modal \/ fault THEN 0 ELSE watch
             /\ UNCHANGED <<watch, wrong>>
     /\ UNCHANGED <<app, viewer, phase, view, used, sent, drift, turns, changes, bad>>
 \* resources/subscribe never touches the actor.

@@ -6,5 +6,5 @@
   "libs/cua": "0.36.22",
   "libs/cua-spacesd": "0.28.1",
   "apps/cua-spaces-macos": "0.46.49",
-  "libs/cua-bench": "0.4.72"
+  "libs/cua-bench": "0.4.73"
 }

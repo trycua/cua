@@ -32,50 +32,15 @@
 //! is therefore gated on `is_xaml_host_hwnd || is_chromium_target_window` and is
 //! a no-op for other hosts.
 
+use crate::window_shield::{Shield, Shields};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
-/// RAII guard that disables a window on construction and restores its
-/// previous enabled-state on Drop. Always re-arms on Drop even if the
-/// wrapped action panics.
-pub struct DisabledHwndGuard {
-    hwnd: HWND,
-    was_enabled: bool,
-    armed: bool,
-}
-
-impl DisabledHwndGuard {
-    /// Disable `hwnd` for the lifetime of the guard. No-op for null HWND.
-    pub fn disable(hwnd: HWND) -> Self {
-        if hwnd.0.is_null() {
-            return Self {
-                hwnd,
-                was_enabled: false,
-                armed: false,
-            };
-        }
-        // `EnableWindow` returns nonzero iff the window was *previously
-        // disabled* — invert to get the "was enabled" state we want to
-        // restore at Drop time.
-        let was_disabled = unsafe { EnableWindow(hwnd, false).as_bool() };
-        Self {
-            hwnd,
-            was_enabled: !was_disabled,
-            armed: true,
-        }
-    }
-}
-
-impl Drop for DisabledHwndGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            unsafe {
-                let _ = EnableWindow(self.hwnd, self.was_enabled);
-            }
-        }
-    }
-}
+/// `EnableWindow` returns nonzero iff the window was *previously disabled*.
+static SHIELDS: Shields = Shields::new(|window, enabled| {
+    !unsafe { EnableWindow(HWND(window as *mut _), enabled) }.as_bool()
+});
 
 /// Wrap an activation closure (Invoke / Expand / Toggle / SelectionItem.Select)
 /// in a UWP foreground-steal bypass.
@@ -111,9 +76,9 @@ pub fn run_with_uwp_bypass<T>(host_hwnd: isize, action: impl FnOnce() -> T) -> T
 /// foreground window even though the frame itself is disabled. A disabled
 /// window cannot be activated, so disabling just those hidden helpers (never a
 /// visible window the user could type into) closes that path. Every window is
-/// re-enabled on drop.
+/// re-enabled on drop, unless another shield still covers it.
 pub struct HiddenChromiumGuard {
-    windows: Vec<HWND>,
+    _windows: Vec<Shield>,
     // Also marked WS_EX_NOACTIVATE for the same window, so a helper that
     // Chromium shows during the call still cannot take the foreground.
     _no_activate: Vec<crate::input::NoActivateGuard>,
@@ -132,7 +97,6 @@ impl HiddenChromiumGuard {
             found: Vec<HWND>,
         }
         fn consider(scan: &mut Scan, window: HWND) {
-            use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
             let mut buf = [0u16; 64];
             let n = unsafe { GetClassNameW(window, &mut buf) };
             if n <= 0 {
@@ -141,10 +105,7 @@ impl HiddenChromiumGuard {
             let class = String::from_utf16_lossy(&buf[..n as usize]);
             let chromium_helper =
                 class.starts_with("Chrome_WidgetWin_") || class == "Chrome_RenderWidgetHostHWND";
-            if chromium_helper
-                && !unsafe { IsWindowVisible(window) }.as_bool()
-                && unsafe { IsWindowEnabled(window) }.as_bool()
-            {
+            if chromium_helper && !unsafe { IsWindowVisible(window) }.as_bool() {
                 scan.found.push(window);
             }
         }
@@ -179,24 +140,10 @@ impl HiddenChromiumGuard {
             .iter()
             .map(|window| crate::input::NoActivateGuard::arm(*window))
             .collect();
-        for window in &scan.found {
-            unsafe {
-                let _ = EnableWindow(*window, false);
-            }
-        }
+        let hold = |window: &HWND| SHIELDS.hold(window.0 as isize);
         Self {
-            windows: scan.found,
+            _windows: scan.found.iter().map(hold).collect(),
             _no_activate: no_activate,
-        }
-    }
-}
-
-impl Drop for HiddenChromiumGuard {
-    fn drop(&mut self) {
-        for window in &self.windows {
-            unsafe {
-                let _ = EnableWindow(*window, true);
-            }
         }
     }
 }
@@ -204,7 +151,7 @@ impl Drop for HiddenChromiumGuard {
 /// The shield held around a UIA activation call.
 pub struct ShieldGuard {
     _hidden: Option<HiddenChromiumGuard>,
-    _top: DisabledHwndGuard,
+    _top: Shield,
 }
 
 fn make_guard(host_hwnd: isize) -> Option<ShieldGuard> {
@@ -238,6 +185,6 @@ fn make_guard(host_hwnd: isize) -> Option<ShieldGuard> {
         .then(|| HiddenChromiumGuard::disable_for(target));
     Some(ShieldGuard {
         _hidden: hidden,
-        _top: DisabledHwndGuard::disable(target),
+        _top: SHIELDS.hold(target.0 as isize),
     })
 }

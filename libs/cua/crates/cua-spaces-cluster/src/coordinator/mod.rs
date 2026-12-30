@@ -1306,7 +1306,7 @@ impl Coordinator {
     // ---- submitting -------------------------------------------------------
 
     /// Puts back the limit run `run` was recorded with: a submit that is
-    /// refused leaves none of its own on somebody else's run.
+    /// refused or not recorded leaves none of its own on the run.
     async fn restore_run_limit(&self, run: &str) {
         let r = run.to_string();
         let recorded = self.store.call(move |c| store::run_limit(c, &r)).await;
@@ -1356,17 +1356,19 @@ impl Coordinator {
                 now_ms: now_ms(),
                 jobs,
             }])
-            .await
-            .map_err(CoordError::Store)?;
-        let out = match outs.into_iter().next() {
-            Some(OpOut::Submitted(v)) => v,
-            Some(OpOut::Refused(why)) => {
+            .await;
+        let out = match outs.map(|o| o.into_iter().next()) {
+            Ok(Some(OpOut::Submitted(v))) => v,
+            other => {
                 if concurrency > 0 {
                     self.restore_run_limit(run).await;
                 }
-                return Err(CoordError::Conflict(why));
+                return Err(match other {
+                    Ok(Some(OpOut::Refused(why))) => CoordError::Conflict(why),
+                    Ok(_) => CoordError::Store("the submit was not recorded".into()),
+                    Err(e) => CoordError::Store(e),
+                });
             }
-            _ => return Err(CoordError::Store("the submit was not recorded".into())),
         };
         if let Some(top) = out.iter().map(|(id, _)| *id).max() {
             self.max_job
@@ -3862,6 +3864,48 @@ mod tests {
             let g = c.sched.lock().unwrap();
             assert_eq!(g.run_limits.get(run).copied().unwrap_or(0), own, "{run}");
         }
+    }
+
+    /// A submit the pool log does not take leaves no limit behind either: the
+    /// run is submitted again with another one.
+    #[tokio::test]
+    async fn a_submit_that_is_not_recorded_leaves_no_limit_on_the_run() {
+        struct NoRoom;
+        #[async_trait::async_trait]
+        impl Journal for NoRoom {
+            fn replicated(&self) -> bool {
+                true
+            }
+            async fn append(
+                &self,
+                from: u64,
+                entries: Vec<journal::LogEntry>,
+            ) -> Result<u64, JournalError> {
+                if entries.iter().any(|e| e.kind == "submit") {
+                    return Err(JournalError::TooLarge("over the limit".into()));
+                }
+                Ok(from + entries.len() as u64)
+            }
+            async fn snapshot(&self, _: u64, _: Vec<u8>) -> Result<(), JournalError> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = Coordinator::start_with(Config::new(dir.path()), None, Arc::new(NoRoom))
+            .await
+            .unwrap();
+        let job = NewJob {
+            key: "r/0".into(),
+            spec: JobSpec {
+                argv: vec!["true".into()],
+                ..Default::default()
+            },
+            max_attempts: 1,
+        };
+        let e = c.submit("r", 1, vec![job]).await;
+        assert!(matches!(e, Err(CoordError::Store(_))), "{e:?}");
+        assert_eq!(c.sched.lock().unwrap().run_limits.get("r"), None);
+        c.stop();
     }
 
     /// A removed host that is added again while it is still out of reach has

@@ -687,6 +687,19 @@ pub struct Meta {
     pub favicons: BTreeMap<String, String>,
     /// The audit chain head this metadata vouches for.
     pub audit_head: Head,
+    /// Set for good once an unlock finds that the log no longer holds what
+    /// `audit_head` vouched for: later writes vouch for the log as it is then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_loss: Option<AuditLoss>,
+}
+
+/// Entries the audit log lost behind the vault's back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLoss {
+    /// The entry the log had to reach.
+    pub anchored: u64,
+    /// The last intact entry it still had.
+    pub intact: u64,
 }
 
 impl Meta {

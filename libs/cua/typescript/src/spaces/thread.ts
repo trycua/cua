@@ -126,6 +126,8 @@ export interface Turn {
 export class SpaceTurnLock {
   private tail: Promise<void> = Promise.resolve()
   private activeTurn: string | null = null
+  /** The last turn queued, until it releases the Space. */
+  private lastTurn: { id: string } | null = null
 
   /** The turn currently holding the Space, or null. */
   get active(): string | null {
@@ -134,7 +136,9 @@ export class SpaceTurnLock {
 
   /** Queues `turnId` now (call order, not scheduling order). */
   enqueue(turnId: string): { waitingBehind: string | null; acquired: Promise<() => void> } {
-    const waitingBehind = this.activeTurn
+    const waitingBehind = this.lastTurn?.id ?? null
+    const turn = { id: turnId }
+    this.lastTurn = turn
     let open!: () => void
     const gate = new Promise<void>((resolve) => {
       open = resolve
@@ -146,19 +150,20 @@ export class SpaceTurnLock {
       () => gate,
     )
     const acquired = previous.then(
-      () => this.take(turnId, open),
-      () => this.take(turnId, open),
+      () => this.take(turn, open),
+      () => this.take(turn, open),
     )
     return { waitingBehind, acquired }
   }
 
-  private take(turnId: string, open: () => void): () => void {
-    this.activeTurn = turnId
+  private take(turn: { id: string }, open: () => void): () => void {
+    this.activeTurn = turn.id
     let released = false
     return () => {
       if (released) return
       released = true
-      if (this.activeTurn === turnId) this.activeTurn = null
+      this.activeTurn = null
+      if (this.lastTurn === turn) this.lastTurn = null
       open()
     }
   }
@@ -280,7 +285,8 @@ export async function adoptThread(spaces: SpacesLike, spaceId: string, runId: st
       agent: status.agent as AgentId,
       space,
       spaces,
-      isolation: "space",
+      // The run record does not say whether other threads use the Space too.
+      isolation: "none",
       deleteOnClose: false,
     })
   })
@@ -301,7 +307,7 @@ export class Thread {
   readonly runId: string
   readonly agent: AgentId
   readonly space: SpaceLike
-  /** `space` when the thread has its Space to itself, `none` when shared. */
+  /** `space` when the thread has its Space to itself, `none` when shared or, for an adopted run, not known. */
   readonly isolation: "space" | "none"
   readonly label: string | undefined
   /** Preparation steps the runtime could not complete, named. */

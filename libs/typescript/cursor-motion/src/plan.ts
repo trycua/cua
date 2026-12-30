@@ -1,6 +1,6 @@
 import { planDubins } from './dubins';
 import { bumpProfile, easeFn, inOutSine, minJerk, wobbleProfile } from './ease';
-import { DEFAULT_TRAIL, type TrailSpec } from './effects';
+import { checkTrail, DEFAULT_TRAIL, type TrailSpec } from './effects';
 import {
   anchorForPointer,
   dist,
@@ -33,6 +33,8 @@ export const DEFAULT_TARGET_PT = 24;
 export const REST_HEADING = Math.PI / 4;
 const ARRIVAL_TOLERANCE_PT = 1;
 const REDUCED_MOTION_MS = 120;
+/** Most samples of a timed move: 10 min at `DT_MS`. A longer one is sampled more coarsely. */
+const MAX_TIMED_SAMPLES = 72_000;
 /** `classic` never goes slower, pt/s: near 0 it would take minutes to leave or to arrive. */
 const MIN_CLASSIC_SPEED = 50;
 
@@ -68,7 +70,8 @@ export interface MoveRequest {
 }
 
 function sampleTimed(pos: (tau: number) => Pt, ms: number): Raw[] {
-  const c = Math.ceil(ms / DT_MS);
+  if (ms < 0) throw new RangeError(`duration must be 0 or more, got ${ms} ms`);
+  const c = Math.min(Math.ceil(ms / DT_MS), MAX_TIMED_SAMPLES);
   const n = Math.max(Number.isFinite(c) && c > 0 ? c : 0, 2);
   const out: Raw[] = [];
   for (let i = 0; i <= n; i++) {
@@ -309,6 +312,7 @@ export class Trajectory {
   ) {
     // The request is checked before planning; this catches a param or a spec value.
     for (const s of samples) requireFinite('planned motion', s.t, s.x, s.y, s.heading);
+    checkTrail(trail);
   }
 
   duration(): number {

@@ -93,8 +93,15 @@ export class TeleportPickerController {
   /** Opens the native chooser and adds what the user picked. */
   async chooseFiles(): Promise<void> {
     if (!this.host.chooseFiles) return
-    const files = await this.host.chooseFiles()
-    if (files.length) this.dispatch({ type: "files", files })
+    const { entry } = this.#state
+    // The chooser stays open while the person goes on: its answer is for this app only.
+    const current = () => this.#state.step === "options" && this.#state.entry === entry
+    try {
+      const files = await this.host.chooseFiles()
+      if (files.length && current()) this.dispatch({ type: "files", files })
+    } catch (e) {
+      if (current()) this.dispatch({ type: "failed", message: message(e), cause: e })
+    }
   }
 
   /** Builds the plan (sizes, installs, consent items). */

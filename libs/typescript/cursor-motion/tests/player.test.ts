@@ -109,6 +109,32 @@ describe('MotionPlayer', () => {
     expect(player.pos).toEqual({ x: 300, y: 200 });
   });
 
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, -1])(
+    'refuses a playback speed of %d',
+    async (speed) => {
+      const player = createPlayer();
+      const move = player.moveTo({ x: 300, y: 200 }, { click: true });
+      expect(() => {
+        player.timeScale = speed;
+      }).toThrow(RangeError);
+      expect(player.timeScale).toBe(1);
+      runFrames(60);
+      expect(await isSettled(move)).toBe(true);
+      expect(player.pos).toEqual({ x: 300, y: 200 });
+    }
+  );
+
+  it('pauses at a playback speed of 0', async () => {
+    const player = createPlayer();
+    const move = player.moveTo({ x: 300, y: 200 });
+    player.timeScale = 0;
+    runFrames(60);
+    expect(player.pos).toEqual({ x: 0, y: 0 });
+    player.timeScale = 2;
+    runFrames(60);
+    expect(await isSettled(move)).toBe(true);
+  });
+
   it('reaches the target of a move that takes no time', async () => {
     const player = createPlayer();
     const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: 0 } };
@@ -176,6 +202,35 @@ describe('planSpec', () => {
     expect(() => planSpec(spec, { from: { x: 0, y: 0 }, to: { x: 500, y: 300 } })).toThrow(
       RangeError
     );
+  });
+});
+
+describe('planSpec limits', () => {
+  const request = { from: { x: 0, y: 0 }, to: { x: 500, y: 300 } };
+
+  it.each([
+    { secs: Number.NaN },
+    { secs: -5 }, // the move would be dropped before it arrives
+    { steps: Number.POSITIVE_INFINITY },
+    { steps: 1e9 },
+    { anchorOffset: Number.NaN },
+  ])('refuses a trail with %o', (trail) => {
+    const spec = { ...defaultSpec(), trail: { ...defaultSpec().trail, ...trail } };
+    expect(() => planSpec(spec, request)).toThrow(RangeError);
+  });
+
+  it('refuses a duration below zero', () => {
+    const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: -1000 } };
+    expect(() => planSpec(spec, request)).toThrow(RangeError);
+  });
+
+  it('plans a very long move without a sample for every 1/120 s', () => {
+    const day = 24 * 3600;
+    const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: day * 1000 } };
+    const trajectory = planSpec(spec, request);
+    expect(trajectory.duration()).toBeGreaterThanOrEqual(day);
+    expect(trajectory.samples.length).toBeLessThan(200_000);
+    expect(trajectory.end()).toMatchObject(request.to);
   });
 });
 

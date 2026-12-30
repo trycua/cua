@@ -59,6 +59,11 @@ extension BuildImageConfig: CustomStringConvertible, CustomDebugStringConvertibl
     public var debugDescription: String { description }
 }
 
+extension BuildOptions: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { redacted(self, ["buildArgs"]) }
+    public var debugDescription: String { description }
+}
+
 extension BuildStep: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String { redacted(self, ["vars"]) }
     public var debugDescription: String { description }
@@ -71,6 +76,11 @@ extension CloudTarget: CustomStringConvertible, CustomDebugStringConvertible {
 
 extension Container: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String { redacted(self, ["env"]) }
+    public var debugDescription: String { description }
+}
+
+extension DeviceEnrollment: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { redacted(self, ["code"]) }
     public var debugDescription: String { description }
 }
 
@@ -94,6 +104,11 @@ extension MediaBridge: CustomStringConvertible, CustomDebugStringConvertible {
     public var debugDescription: String { description }
 }
 
+extension PairingCode: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { redacted(self, ["code", "url", "installSh", "installPowershell"]) }
+    public var debugDescription: String { description }
+}
+
 extension PersistentAgentOptions: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String { redacted(self, ["env"]) }
     public var debugDescription: String { description }
@@ -101,6 +116,11 @@ extension PersistentAgentOptions: CustomStringConvertible, CustomDebugStringConv
 
 extension PoolCreateOptions: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String { redacted(self, ["env"]) }
+    public var debugDescription: String { description }
+}
+
+extension PublicUrl: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { redacted(self, ["url"]) }
     public var debugDescription: String { description }
 }
 
@@ -141,5 +161,10 @@ extension SpacesdCommand: CustomStringConvertible, CustomDebugStringConvertible 
 
 extension SpacesdHttpHeader: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String { redacted(self, ["value"]) }
+    public var debugDescription: String { description }
+}
+
+extension ViewerLink: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String { redacted(self, ["url"]) }
     public var debugDescription: String { description }
 }

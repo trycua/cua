@@ -171,7 +171,7 @@ export class PresenceRoster {
 
 /**
  * Reads `session` until an event matches, folding every event into `roster`
- * when given. Throws after `timeoutMs` or `maxEvents` events.
+ * when given. Throws after `timeoutMs` (`Infinity`: no limit) or `maxEvents` events.
  */
 export async function waitForPresence(
   session: PresenceEventSource,
@@ -184,7 +184,7 @@ export async function waitForPresence(
   for (let i = 0; i < maxEvents; i++) {
     const left = deadline - Date.now()
     if (left <= 0) break
-    const e = await session.nextEvent(BigInt(left))
+    const e = await session.nextEvent(BigInt(Math.min(Math.ceil(left), Number.MAX_SAFE_INTEGER)))
     if (!e) break
     roster?.apply(e)
     if (match(e)) return e

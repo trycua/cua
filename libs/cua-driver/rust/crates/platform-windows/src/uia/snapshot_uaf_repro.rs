@@ -48,6 +48,10 @@ struct FakeVtbl {
         unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
+    /// The `IUIAutomationElement` slots before `GetCurrentPattern`. No test
+    /// calls them.
+    unused: [usize; 13],
+    get_current_pattern: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT,
 }
 
 #[repr(C)]
@@ -90,10 +94,22 @@ unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
     (prev - 1).max(0) as u32
 }
 
+/// As UIA answers for an element without the pattern: success, and no pattern.
+unsafe extern "system" fn fake_get_current_pattern(
+    _this: *mut c_void,
+    _pattern: i32,
+    pattern: *mut *mut c_void,
+) -> HRESULT {
+    *pattern = std::ptr::null_mut();
+    HRESULT(0)
+}
+
 static VTBL: FakeVtbl = FakeVtbl {
     query_interface: fake_query_interface,
     add_ref: fake_add_ref,
     release: fake_release,
+    unused: [0; 13],
+    get_current_pattern: fake_get_current_pattern,
 };
 
 /// Allocate a fake COM object with refcount 1 (the single ref the cache "owns",
@@ -506,5 +522,22 @@ fn snapshot_handoff_releases_content_only_walker_references() {
     assert_eq!(snapshot.elements[0].as_ptr(), indexed);
     drop(snapshot);
     assert_eq!(refcount(indexed), 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// A scroll of an element without a ScrollPattern fails and falls back to
+/// another route. It only borrows the element, so the snapshot's reference must
+/// survive the failure.
+#[test]
+fn a_scroll_the_element_does_not_support_keeps_its_reference() {
+    let hits = Box::leak(Box::new(AtomicUsize::new(0)));
+    let ptr = make_fake(hits);
+    let snapshot = snapshot_with(vec![ptr]);
+    let scrolled =
+        unsafe { crate::uia::scroll::scroll_element(ptr, "down", 1, 0, std::time::Duration::ZERO) };
+    assert!(scrolled.is_err());
+    assert_eq!(refcount(ptr), 1);
+    drop(snapshot);
+    assert_eq!(refcount(ptr), 0);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }

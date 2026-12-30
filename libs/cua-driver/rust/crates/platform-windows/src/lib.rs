@@ -109,6 +109,11 @@ mod unfocused_text;
 #[cfg(any(target_os = "windows", test))]
 mod value_focus;
 
+// Which foreground-steal shield enables a window again; cfg-independent so its
+// tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod window_shield;
+
 #[cfg(target_os = "windows")]
 pub mod win32;
 

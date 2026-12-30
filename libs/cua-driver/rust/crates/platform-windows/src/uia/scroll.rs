@@ -36,6 +36,7 @@
 //! path (XAML hosts can self-foreground on UIA-driven layout changes); the
 //! bypass is a no-op for classic Win32 hosts.
 
+use std::mem::ManuallyDrop;
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -47,6 +48,12 @@ use windows::Win32::UI::Accessibility::{
     ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ScrollItemPatternId,
     UIA_ScrollPatternId,
 };
+
+/// View an element the caller retains. The reference stays the caller's, so the
+/// view must not release it on any path out of a function, early ones included.
+unsafe fn borrow(element_ptr: usize) -> ManuallyDrop<IUIAutomationElement> {
+    ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _))
+}
 
 /// Return UIA's live IsOffscreen state for a retained element pointer.
 ///
@@ -62,10 +69,8 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
         return None;
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
-    let result = elem.CurrentIsOffscreen().ok().map(|value| value.as_bool());
-    std::mem::forget(elem);
-    result
+    let elem = borrow(element_ptr);
+    elem.CurrentIsOffscreen().ok().map(|value| value.as_bool())
 }
 
 /// Ask the UIA element behind `element_ptr` to scroll itself into view, then
@@ -83,7 +88,7 @@ pub unsafe fn element_is_offscreen(element_ptr: usize) -> Option<bool> {
 /// `element_ptr` must be a live `IUIAutomationElement` vtable pointer. Callers
 /// hold it alive through a `RetainedElement` guard (its COM `AddRef`) for the
 /// duration of this call. We borrow the pointer without consuming the cache's
-/// refcount (the constructed handle is `forget`-ten before return).
+/// refcount.
 pub unsafe fn scroll_into_view_and_recenter(
     host_hwnd: u64,
     element_ptr: usize,
@@ -99,7 +104,7 @@ pub unsafe fn scroll_into_view_and_recenter(
     // RPC_E_CHANGED_MODE, which the `let _ =` swallows.
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let elem = borrow(element_ptr);
 
     // A recentred point only counts if it actually lands inside the host window
     // - otherwise the coordinate tap would still miss. This mirrors the caller's
@@ -117,13 +122,9 @@ pub unsafe fn scroll_into_view_and_recenter(
         }
     };
 
-    let result = scroll_item_into_view(host_hwnd, &elem)
+    scroll_item_into_view(host_hwnd, &elem)
         .and_then(actionable)
-        .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable));
-
-    // Don't Release the cache's ref - the RetainedElement guard owns it.
-    std::mem::forget(elem);
-    result
+        .or_else(|| scroll_ancestors_into_view(host_hwnd, &elem).and_then(actionable))
 }
 
 /// Scroll a cached UIA scroll container in the requested direction.
@@ -155,7 +156,7 @@ pub unsafe fn scroll_element(
         anyhow::bail!("cached UIA scroll element is null");
     }
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    let elem: IUIAutomationElement = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let elem = borrow(element_ptr);
     let pattern = elem
         .GetCurrentPattern(UIA_ScrollPatternId)
         .map_err(|e| anyhow::anyhow!("UIA ScrollPattern unavailable: {e}"))?;
@@ -170,7 +171,7 @@ pub unsafe fn scroll_element(
         other => anyhow::bail!("unknown scroll direction {other:?}"),
     };
     let horizontal = matches!(direction, "left" | "right");
-    let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(shield_hwnd, || {
+    crate::uia::fg_bypass::run_with_uwp_bypass(shield_hwnd, || {
         for _ in 0..amount.max(1) {
             let result = if horizontal {
                 scroll.Scroll(vertical, ScrollAmount_NoAmount)
@@ -182,9 +183,7 @@ pub unsafe fn scroll_element(
         // Keep the shield up while the host handles the queued scroll.
         sleep(settle);
         Ok(())
-    });
-    std::mem::forget(elem);
-    outcome
+    })
 }
 
 /// Strategy 1: `ScrollItemPattern::ScrollIntoView` on the element itself.

@@ -119,6 +119,17 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def canonical_ip(host: str) -> str:
+    """One spelling per client: loopback is 127.0.0.1, an IPv4 client of an IPv6 socket is IPv4."""
+    if is_loopback(host):
+        return "127.0.0.1"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
 def is_wildcard(host: str) -> bool:
     try:
         return ipaddress.ip_address(host).is_unspecified

@@ -124,6 +124,20 @@ function withDragEnds(action: Action & { path?: unknown[] }): Action {
   return { ...action, start_x, start_y, end_x, end_y };
 }
 
+type Point = [number, number];
+
+/** Where the cursor is at a turn: at its first action, or where the turns before it left it. */
+function cursorPositionAt(turns: TurnFolder[], name: string): Point | null {
+  const index = turns.findIndex((turn) => turn.name === name);
+  const own = turns[index]?.agentResponse?.cursorPositions[0];
+  if (own) return own;
+  for (let i = index - 1; i >= 0; i--) {
+    const positions = turns[i].agentResponse?.cursorPositions ?? [];
+    if (positions.length > 0) return positions[positions.length - 1];
+  }
+  return null;
+}
+
 /** Turn names come from the trajectory, so `__proto__` must be a key like any other. */
 const createTurnFolders = (): Record<string, TurnFolder> => Object.create(null);
 
@@ -171,7 +185,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     height: 1080,
   });
   // Add state for cursor animation
-  const [cursorPosition, setCursorPosition] = useState<[number, number]>([0, 0]);
+  // Null while no turn has given a position: the cursor is then shown in the middle
+  const [cursorPosition, setCursorPosition] = useState<Point | null>(null);
   const [cursorTarget, setCursorTarget] = useState<[number, number]>([0, 0]);
   const [isAnimating, setIsAnimating] = useState<boolean>(false);
   const [isClicking, setIsClicking] = useState<boolean>(false);
@@ -385,20 +400,17 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
               } as unknown as Action);
               result.actions.push(action);
               // Extract cursor position if available
-              if (
-                action.type === 'drag' &&
-                action.start_x !== undefined &&
-                action.start_y !== undefined &&
-                action.end_x !== undefined &&
-                action.end_y !== undefined
-              ) {
-                // For drag actions, store both start and end positions
-                const startPosition: [number, number] = [action.start_x, action.start_y];
-                const endPosition: [number, number] = [action.end_x, action.end_y];
-                result.cursorPositions.push(startPosition, endPosition);
-              } else if (action.x !== undefined && action.y !== undefined) {
-                const position: [number, number] = [action.x, action.y];
-                result.cursorPositions.push(position);
+              const points: unknown[][] =
+                action.type === 'drag' && action.start_x !== undefined
+                  ? [
+                      [action.start_x, action.start_y],
+                      [action.end_x, action.end_y],
+                    ]
+                  : [[action.x, action.y]];
+              if (points.flat().every((value) => value != null && Number.isFinite(Number(value)))) {
+                result.cursorPositions.push(
+                  ...points.map(([x, y]): Point => [Number(x), Number(y)])
+                );
               }
 
               // // Determine action type
@@ -432,36 +444,12 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     []
   );
 
-  const getCursorPosition = useCallback(
-    (selectedFolder: string | null): [number, number] | null => {
-      if (!selectedFolder || folders.length === 0) return [50, 50]; // Default to middle
-
-      // Find the index of the current folder
-      const currentIndex = folders.findIndex((folder) => folder.name === selectedFolder);
-      if (currentIndex === -1) return [50, 50]; // Default if folder not found
-
-      // Check current folder first
-      const currentFolder = folders[currentIndex];
-      if ((currentFolder.agentResponse?.cursorPositions?.length ?? 0) > 0) {
-        return currentFolder.agentResponse!.cursorPositions[0];
-      }
-
-      // Search backwards through previous folders
-      for (let i = currentIndex - 1; i >= 0; i--) {
-        const prevFolder = folders[i];
-        if ((prevFolder.agentResponse?.cursorPositions?.length ?? 0) > 0) {
-          // Get the last position from the array
-          return prevFolder.agentResponse!.cursorPositions[
-            prevFolder.agentResponse!.cursorPositions.length - 1
-          ];
-        }
-      }
-
-      // No position found, default to middle
-      return [originalDimensions.width / 2, originalDimensions.height / 2];
-    },
-    [folders, originalDimensions.width, originalDimensions.height]
-  );
+  const showTurn = useCallback((turns: TurnFolder[], name: string) => {
+    setSelectedFolder(name);
+    const position = cursorPositionAt(turns, name);
+    setCursorPosition(position);
+    if (position) setCursorTarget(position);
+  }, []);
 
   const processFiles = useCallback(
     (files: File[], load: TrajectoryLoad) => {
@@ -502,13 +490,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         );
         setFolders(sortedFolders);
         if (sortedFolders.length > 0) {
-          setSelectedFolder(sortedFolders[0].name);
-          // Initialize cursor position with the first folder's cursor position
-          const initialPosition = getCursorPosition(sortedFolders[0].name);
-          if (initialPosition) {
-            setCursorPosition(initialPosition);
-            setCursorTarget(initialPosition);
-          }
+          showTurn(sortedFolders, sortedFolders[0].name);
         }
 
         // Set loading to false once processing is complete
@@ -578,7 +560,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       updateFolders();
       setIsLoading(false);
     },
-    [parseAgentResponse, getCursorPosition]
+    [parseAgentResponse, showTurn]
   );
 
   // Function to animate the click action
@@ -720,7 +702,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     // If at the last folder and autoLoop is enabled, go back to the first folder
     if (currentIndex >= folders.length - 1) {
       if (autoLoop) {
-        setSelectedFolder(folders[0].name);
+        showTurn(folders, folders[0].name);
       }
       return;
     }
@@ -810,7 +792,16 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         scrollFolderIntoView(nextFolder);
       }
     }
-  }, [folders, selectedFolder, scroll, animateClick, animateDrag, scrollFolderIntoView, autoLoop]);
+  }, [
+    folders,
+    selectedFolder,
+    scroll,
+    animateClick,
+    animateDrag,
+    scrollFolderIntoView,
+    autoLoop,
+    showTurn,
+  ]);
 
   const togglePlayback = () => {
     setIsPlaying(!isPlaying);
@@ -890,8 +881,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     // Only animate if not at target already
     if (
       isAnimating &&
-      (cursorPosition[0] !== cursorTarget[0] || cursorPosition[1] !== cursorTarget[1])
+      (cursorPosition?.[0] !== cursorTarget[0] || cursorPosition[1] !== cursorTarget[1])
     ) {
+      const from = cursorPosition ?? [originalDimensions.width / 2, originalDimensions.height / 2];
       // Calculate step sizes for smooth animation
       const startTime = performance.now();
       const duration = 100; // 100ms animation for movement
@@ -904,8 +896,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         const easeProgress = 1 - (1 - progress) ** 3;
 
         // Calculate new position
-        const newX = cursorPosition[0] + (cursorTarget[0] - cursorPosition[0]) * easeProgress;
-        const newY = cursorPosition[1] + (cursorTarget[1] - cursorPosition[1]) * easeProgress;
+        const newX = from[0] + (cursorTarget[0] - from[0]) * easeProgress;
+        const newY = from[1] + (cursorTarget[1] - from[1]) * easeProgress;
 
         setCursorPosition([newX, newY]);
 
@@ -924,7 +916,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         }
       };
     }
-  }, [isAnimating, cursorPosition, cursorTarget]);
+  }, [isAnimating, cursorPosition, cursorTarget, originalDimensions]);
 
   // Get cursor position for the selected folder, checking previous folders if needed
   // Get previous screenshot for the selected folder if current folder has none
@@ -1201,17 +1193,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           });
 
         setFolders(sortedFolders);
-        setSelectedFolder(sortedFolders[0]?.name || null);
+        if (sortedFolders.length > 0) showTurn(sortedFolders, sortedFolders[0].name);
+        else setSelectedFolder(null);
         setIsLoading(false);
-
-        // Initialize cursor position
-        if (sortedFolders.length > 0) {
-          const initialPosition = getCursorPosition(sortedFolders[0].name);
-          if (initialPosition) {
-            setCursorPosition(initialPosition);
-            setCursorTarget(initialPosition);
-          }
-        }
       } catch (error) {
         if (signal.aborted) return;
         console.error('[Trajectory Viewer] Error processing MP4 and JSON files:', error);
@@ -1219,7 +1203,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         setIsLoading(false);
       }
     },
-    [parseAgentResponse, getCursorPosition]
+    [parseAgentResponse, showTurn]
   );
 
   // The processing functions change as folders load, which must not start the same load again
@@ -1409,7 +1393,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                       }}
                       onClick={() => {
                         cancelAdvance();
-                        setSelectedFolder(folder.name);
+                        showTurn(folders, folder.name);
                       }}
                       type="button"
                     >
@@ -1567,8 +1551,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                     <div
                       className="pointer-events-none absolute"
                       style={{
-                        left: `${((cursorPosition[0] || originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
-                        top: `${((cursorPosition[1] || originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
+                        left: `${((cursorPosition?.[0] ?? originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
+                        top: `${((cursorPosition?.[1] ?? originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
                         transform: `translate(-25%, -5%) scale(${cursorScale})`,
                         zIndex: 10,
                       }}
@@ -1653,8 +1637,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                           <div
                             className="pointer-events-none absolute"
                             style={{
-                              left: `${((cursorPosition[0] || originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
-                              top: `${((cursorPosition[1] || originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
+                              left: `${((cursorPosition?.[0] ?? originalDimensions.width / 2) / originalDimensions.width) * 100}%`,
+                              top: `${((cursorPosition?.[1] ?? originalDimensions.height / 2) / originalDimensions.height) * 100}%`,
                               transform: `translate(-50%, -25%) scale(${cursorScale})`,
                               zIndex: 10,
                               transition: isAnimating

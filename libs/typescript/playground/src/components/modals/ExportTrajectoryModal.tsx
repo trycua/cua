@@ -9,6 +9,12 @@ const MIB = 1024 * 1024;
 // The server builds the archive before it answers
 const EXPORT_IDLE_TIMEOUT_MS = 120_000;
 
+/** The `filename` of a Content-Disposition header: quoted or not, and other parameters may follow. */
+function attachmentName(header: string | null): string | undefined {
+  const match = header?.match(/;\s*filename=(?:"([^"]*)"|([^\s;"]+))/i);
+  return match?.[1] ?? match?.[2];
+}
+
 interface RunSummary {
   index: number;
   userPromptPreview: string;
@@ -135,8 +141,7 @@ function ExportTrajectory({ isOpen, onClose, sessionId }: ExportTrajectoryModalP
       const a = document.createElement('a');
       a.href = url;
       a.download =
-        response.headers.get('Content-Disposition')?.split('filename="')[1]?.replace('"', '') ||
-        'trajectory_export.zip';
+        attachmentName(response.headers.get('Content-Disposition')) || 'trajectory_export.zip';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);

@@ -97,6 +97,30 @@ describe('exporting more than ten runs', () => {
   });
 });
 
+describe('the file name of an export', () => {
+  it.each([
+    [`attachment; filename="chat.zip"`, 'chat.zip'],
+    [`attachment; filename="chat.zip"; filename*=UTF-8''chat.zip`, 'chat.zip'],
+    [`attachment; filename=chat.zip; size=3`, 'chat.zip'],
+    [`attachment; filename*=UTF-8''chat.zip`, 'trajectory_export.zip'],
+    [undefined, 'trajectory_export.zip'],
+  ])('of %s', async (header, name) => {
+    const names: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement
+    ) {
+      names.push(this.download);
+    });
+    await render(<ExportTrajectoryModal isOpen onClose={() => {}} sessionId={1} />);
+    const runs = [{ index: 0, userPromptPreview: 'p' }];
+    await answer(pending[0], json({ success: true, chatTitle: 'Chat', runs }));
+    await click('Export ZIP');
+    const headers = header ? { 'Content-Disposition': header } : undefined;
+    await answer(pending[1], new Response('zip', { headers }));
+    expect(names).toEqual([name]);
+  });
+});
+
 describe('ReplayTrajectoryModal', () => {
   const messages = [
     { type: 'message', role: 'user', content: 'go' },
@@ -301,6 +325,67 @@ describe('TrajectoryViewer', () => {
     await click('Turn 004');
     await wait(900);
     expect(shown()).toBe('turn_004');
+  });
+
+  describe('the cursor', () => {
+    const turn = (name: string, action?: unknown) => [
+      file(`run/${name}/screenshot.png`, name),
+      file(
+        `run/${name}/${name}_agent_response.json`,
+        JSON.stringify({
+          response: { output: action ? [{ type: 'computer_call', action }] : [] },
+        })
+      ),
+    ];
+    // Screenshots are taken to be 1920x1080 until one has loaded
+    const at = () => {
+      const { left, top } = container.querySelector('img[alt="Cursor"]')!.parentElement!.style;
+      return [left, top].map((part) => Number.parseFloat(part));
+    };
+    const show = async (files: File[]) => {
+      await render(<TrajectoryViewer files={files} isActive={false} />);
+      await settle();
+    };
+
+    it('starts where the first turn acts', async () => {
+      await show(turn('turn_001', { type: 'click', x: 480, y: 810 }));
+      expect(at()).toEqual([25, 75]);
+    });
+
+    it('reaches the left and top edges of the screen', async () => {
+      await show(turn('turn_001', { type: 'move', x: 0, y: 0 }));
+      expect(at()).toEqual([0, 0]);
+    });
+
+    it('is in the middle while no turn gives a position', async () => {
+      await show([
+        ...turn('turn_001', { type: 'type', text: 'x' }),
+        ...turn('turn_002', { type: 'move', x: null, y: null }),
+      ]);
+      expect(at()).toEqual([50, 50]);
+      await click('Turn 002');
+      expect(at()).toEqual([50, 50]);
+    });
+
+    it('follows the turn the user picks', async () => {
+      await show([
+        ...turn('turn_001', { type: 'click', x: 480, y: 810 }),
+        ...turn('turn_002', {
+          type: 'drag',
+          path: [
+            [960, 540],
+            [1440, 270],
+          ],
+        }),
+        ...turn('turn_003'),
+      ]);
+      await click('Turn 002');
+      expect(at()).toEqual([50, 50]);
+      await click('Turn 003');
+      expect(at()).toEqual([75, 25]);
+      await click('Turn 001');
+      expect(at()).toEqual([25, 75]);
+    });
   });
 
   it('is not replaced by a previous trajectory that was still being read', async () => {

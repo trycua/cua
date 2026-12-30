@@ -155,6 +155,14 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
         "Accessibility.getFullAXTree" if b.pdf => {
             MockReply::ok(json!({"nodes":[{"role":{"value":"Iframe"}}]}))
         }
+        "Accessibility.getFullAXTree" if b.url.ends_with("/tooltips") => {
+            MockReply::ok(json!({"nodes":[
+                {"role":{"value":"RootWebArea"},"name":{"value":""},"nodeId":"1","childIds":["2"],"backendDOMNodeId":1},
+                {"role":{"value":"paragraph"},"name":{"value":""},"nodeId":"2","parentId":"1","childIds":["3"],"backendDOMNodeId":2},
+                {"role":{"value":"generic"},"name":{"value":""},"description":{"value":"18 November 2026, 09:20 UTC"},"nodeId":"3","parentId":"2","childIds":["4"],"backendDOMNodeId":3},
+                {"role":{"value":"StaticText"},"name":{"value":"1 month ago"},"nodeId":"4","parentId":"3","backendDOMNodeId":4}
+            ]}))
+        }
         "Accessibility.getFullAXTree" => MockReply::ok(json!({"nodes":[
             {"role":{"value":"Iframe"},"nodeId":"1","childIds":["2","3"]},
             {"role":{"value":"button"},"name":{"value":"Ignore"},"ignored":true,"nodeId":"2","childIds":["4"]},
@@ -2740,4 +2748,36 @@ async fn a_tab_image_maps_to_the_viewport_and_never_to_native_input() {
     assert!(read("unrelated").is_err());
     assert_eq!(captures.retire_session_id(&run), 1);
     assert!(read(&run).is_err());
+}
+
+#[tokio::test]
+async fn browser_snapshot_exposes_static_text_tooltips() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    f.browser.lock().unwrap().url = "https://a.test/tooltips".into();
+    let run = session("tooltips");
+    f.attach(&run).await;
+    let tool = Probe::new(Kind::State, f.engine.clone());
+
+    let full = data(
+        &tool
+            .invoke(json!({"session":run,"pid":PID,"window_id":7,"include_snapshot":true}))
+            .await,
+    );
+    assert_eq!(
+        full["snapshot"].as_str().unwrap(),
+        "[0] RootWebArea \"\" backendDOMNodeId=1\n  [1] paragraph \"\" backendDOMNodeId=2\n    [2] generic \"\" description=\"18 November 2026, 09:20 UTC\" backendDOMNodeId=3\n      [3] StaticText \"1 month ago\" backendDOMNodeId=4"
+    );
+
+    for query in ["1 month ago", "18 November 2026"] {
+        let filtered = data(
+            &tool
+                .invoke(json!({"session":run,"pid":PID,"window_id":7,"query":query}))
+                .await,
+        );
+        assert_eq!(
+            filtered["snapshot"].as_str().unwrap(),
+            "[0] generic \"\" description=\"18 November 2026, 09:20 UTC\" backendDOMNodeId=3\n  [1] StaticText \"1 month ago\" backendDOMNodeId=4",
+            "query={query}"
+        );
+    }
 }

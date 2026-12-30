@@ -372,7 +372,7 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | <span id="get_browser_state--include_screenshot"></span>`include_screenshot` | `boolean` | `false` | Capture the visible page via CDP and return a session capture_id and coordinate_space. |
 | <span id="get_browser_state--include_snapshot"></span>`include_snapshot` | `boolean` | `false` | Read the indexed Chrome accessibility tree, with viewport CSS bounds and DOM references when available. |
 | <span id="get_browser_state--pid"></span>`pid` | `integer` | required | Native browser process id. |
-| <span id="get_browser_state--query"></span>`query` | `string` |  | Filter accessible roles and names by case-insensitive text. Separate alternatives with \|. Implies include_snapshot. |
+| <span id="get_browser_state--query"></span>`query` | `string` |  | Filter accessible roles, names and descriptions by case-insensitive text. Separate alternatives with \|. Implies include_snapshot. |
 | <span id="get_browser_state--refresh_target_id"></span>`refresh_target_id` | `string` |  | Refresh this exact binding and retain ids for tabs still in the same window. |
 | <span id="get_browser_state--region"></span>`region` | `object` |  | Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot. |
 | <span id="get_browser_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |

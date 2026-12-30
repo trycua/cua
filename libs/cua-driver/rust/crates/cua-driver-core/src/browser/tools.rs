@@ -65,7 +65,7 @@ impl Kind {
                         "window_id": integer("Native window id owned by pid."),
                         "tab_id": string("Inspect this tab of the bound window. Defaults to the active tab."),
                         "include_snapshot":{"type":"boolean","default":false,"description":"Read the indexed Chrome accessibility tree, with viewport CSS bounds and DOM references when available."},
-                        "query":{"type":"string","maxLength":super::MAX_VIEW_QUERY_CHARS,"description":"Filter accessible roles and names by case-insensitive text. Separate alternatives with |. Implies include_snapshot."},
+                        "query":{"type":"string","maxLength":super::MAX_VIEW_QUERY_CHARS,"description":"Filter accessible roles, names and descriptions by case-insensitive text. Separate alternatives with |. Implies include_snapshot."},
                         "include_screenshot":{"type":"boolean","default":false,"description":"Capture the visible page via CDP and return a session capture_id and coordinate_space."},
                         "region":crate::wire::region_schema("Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot."),
                         "refresh_target_id": string("Refresh this exact binding and retain ids for tabs still in the same window."),

@@ -254,6 +254,31 @@ fn hierarchy(nodes: &[Value]) -> (Vec<Vec<usize>>, Vec<usize>) {
     (children, roots)
 }
 
+fn node_description<'a>(node: &'a Value, name: &str) -> &'a str {
+    node.get("description")
+        .and_then(|desc| desc.get("value"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|desc| !desc.is_empty() && *desc != name.trim())
+        .unwrap_or("")
+}
+
+fn eligible_node(node: &Value) -> Option<(&str, &str, &str)> {
+    if node["ignored"] == true {
+        return None;
+    }
+    let role = node["role"]["value"].as_str().unwrap_or("");
+    if matches!(role, "" | "none" | "InlineTextBox") {
+        return None;
+    }
+    let name = node["name"]["value"].as_str().unwrap_or("");
+    let desc = node_description(node, name);
+    if role == "generic" && name.is_empty() && desc.is_empty() {
+        return None;
+    }
+    Some((role, name, desc))
+}
+
 /// AX owns the order, roles, names and stable backend DOM references.
 /// The pinned renderer supplements unique role/name pairs with clipped
 /// viewport rectangles. Never guess between identically named controls.
@@ -289,23 +314,51 @@ fn format_tree(tree: &Value, view: &Value, query: Option<&str>) -> Result<String
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    let matches_text = |text: &str| {
+        if terms.is_empty() {
+            return true;
+        }
+        let hay = text.to_lowercase();
+        terms.iter().any(|term| hay.contains(term))
+    };
+    let matches_role_name = |role: &str, name: &str| {
+        if name.is_empty() {
+            matches_text(role)
+        } else {
+            matches_text(&format!("{role} {name}"))
+        }
+    };
     let (children, roots) = hierarchy(nodes);
-    let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, 0usize)).collect();
+    let mut stack: Vec<_> = roots
+        .into_iter()
+        .rev()
+        .map(|i| (i, 0usize, false))
+        .collect();
     let mut out = String::new();
     let mut index = 0;
-    while let Some((i, level)) = stack.pop() {
+    while let Some((i, level, parent_desc_matched)) = stack.pop() {
         let node = &nodes[i];
-        let role = node["role"]["value"].as_str().unwrap_or("");
-        let name = node["name"]["value"].as_str().unwrap_or("");
-        let display = node["ignored"] != true
-            && !matches!(role, "" | "none" | "InlineTextBox")
-            && !(role == "generic" && name.is_empty())
-            && (terms.is_empty() || {
-                let hay = format!("{role} {name}").to_lowercase();
-                terms.iter().any(|term| hay.contains(term))
-            });
+        let Some((role, name, desc)) = eligible_node(node) else {
+            stack.extend(children[i].iter().rev().map(|&child| (child, level, false)));
+            continue;
+        };
+        let desc_matched = !terms.is_empty() && !desc.is_empty() && matches_text(desc);
+        let display = terms.is_empty()
+            || desc_matched
+            || (parent_desc_matched && role == "StaticText" && !name.trim().is_empty())
+            || matches_role_name(role, name)
+            || (!desc.is_empty()
+                && children[i].iter().any(|&child| {
+                    eligible_node(&nodes[child])
+                        .is_some_and(|(c_role, c_name, _)| matches_role_name(c_role, c_name))
+                }));
         let depth = (level + usize::from(display)).min(12);
-        stack.extend(children[i].iter().rev().map(|&child| (child, depth)));
+        stack.extend(
+            children[i]
+                .iter()
+                .rev()
+                .map(|&child| (child, depth, desc_matched)),
+        );
         if !display {
             continue;
         }
@@ -315,6 +368,10 @@ fn format_tree(tree: &Value, view: &Value, query: Option<&str>) -> Result<String
         }
         let label: String = name.chars().take(256).collect();
         let _ = write!(out, "{}[{index}] {role} {label:?}", "  ".repeat(level));
+        if !desc.is_empty() {
+            let text: String = desc.chars().take(256).collect();
+            let _ = write!(out, " description={text:?}");
+        }
         if let Some(id) = node["backendDOMNodeId"].as_u64() {
             let _ = write!(out, " backendDOMNodeId={id}");
         }
@@ -326,4 +383,146 @@ fn format_tree(tree: &Value, view: &Value, query: Option<&str>) -> Result<String
     }
     out.pop();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Accessibility tree modeled directly on Chrome's `Accessibility.getFullAXTree`
+    /// output for titled static text, duplicate labels with distinct titles,
+    /// container titles, empty-title clearing (`<span title="">`), overridden
+    /// inner titles, buttons with titles, and duplicate name/description values.
+    fn tooltip_tree() -> Value {
+        json!({
+            "nodes": [
+                {"nodeId": "1", "ignored": false, "role": {"value": "RootWebArea"}, "name": {"value": ""}, "childIds": ["2"], "backendDOMNodeId": 1},
+                {"nodeId": "2", "ignored": true, "role": {"value": "none"}, "parentId": "1", "childIds": ["3", "6", "12", "20", "25", "28", "30"], "backendDOMNodeId": 2},
+                // <p><span title="18 November 2026, 09:20 UTC">1 month ago</span></p>
+                {"nodeId": "3", "ignored": false, "role": {"value": "paragraph"}, "name": {"value": ""}, "parentId": "2", "childIds": ["4"], "backendDOMNodeId": 3},
+                {"nodeId": "4", "ignored": false, "role": {"value": "generic"}, "name": {"value": ""}, "description": {"value": "18 November 2026, 09:20 UTC"}, "parentId": "3", "childIds": ["5"], "backendDOMNodeId": 4},
+                {"nodeId": "5", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "1 month ago"}, "parentId": "4", "backendDOMNodeId": 5},
+                // Duplicate visible labels with distinct tooltips
+                {"nodeId": "6", "ignored": false, "role": {"value": "list"}, "name": {"value": ""}, "parentId": "2", "childIds": ["7", "9"], "backendDOMNodeId": 6},
+                {"nodeId": "7", "ignored": false, "role": {"value": "generic"}, "name": {"value": ""}, "description": {"value": "2026-11-18 09:20 UTC"}, "parentId": "6", "childIds": ["8"], "backendDOMNodeId": 7},
+                {"nodeId": "8", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Dup"}, "parentId": "7", "backendDOMNodeId": 8},
+                {"nodeId": "9", "ignored": false, "role": {"value": "generic"}, "name": {"value": ""}, "description": {"value": "2026-11-17 14:05 UTC"}, "parentId": "6", "childIds": ["10"], "backendDOMNodeId": 9},
+                {"nodeId": "10", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Dup"}, "parentId": "9", "backendDOMNodeId": 10},
+                // <p title="Outer"><span title="">Cleared</span> <span>Inherited</span> <span title="Inner">Overridden</span></p>
+                {"nodeId": "12", "ignored": false, "role": {"value": "paragraph"}, "name": {"value": ""}, "description": {"value": "Outer"}, "parentId": "2", "childIds": ["13", "14", "15", "16", "17"], "backendDOMNodeId": 12},
+                {"nodeId": "13", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Cleared"}, "parentId": "12", "backendDOMNodeId": 13},
+                {"nodeId": "14", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": " "}, "parentId": "12", "backendDOMNodeId": 14},
+                {"nodeId": "15", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Inherited"}, "parentId": "12", "backendDOMNodeId": 15},
+                {"nodeId": "16", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": " "}, "parentId": "12", "backendDOMNodeId": 16},
+                {"nodeId": "17", "ignored": false, "role": {"value": "generic"}, "name": {"value": ""}, "description": {"value": "Inner"}, "parentId": "12", "childIds": ["18"], "backendDOMNodeId": 17},
+                {"nodeId": "18", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Overridden"}, "parentId": "17", "backendDOMNodeId": 18},
+                // <div title="BIG"><p>Para 1</p><p>Para 2</p></div>
+                {"nodeId": "20", "ignored": false, "role": {"value": "generic"}, "name": {"value": ""}, "description": {"value": "BIG"}, "parentId": "2", "childIds": ["21", "23"], "backendDOMNodeId": 20},
+                {"nodeId": "21", "ignored": false, "role": {"value": "paragraph"}, "name": {"value": ""}, "parentId": "20", "childIds": ["22"], "backendDOMNodeId": 21},
+                {"nodeId": "22", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Para 1"}, "parentId": "21", "backendDOMNodeId": 22},
+                {"nodeId": "23", "ignored": false, "role": {"value": "paragraph"}, "name": {"value": ""}, "parentId": "20", "childIds": ["24"], "backendDOMNodeId": 23},
+                {"nodeId": "24", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Para 2"}, "parentId": "23", "backendDOMNodeId": 24},
+                // <button title="Save draft">Save</button> and redundant description == name
+                {"nodeId": "25", "ignored": false, "role": {"value": "button"}, "name": {"value": "Save"}, "description": {"value": "Save draft"}, "parentId": "2", "childIds": ["26"], "backendDOMNodeId": 25},
+                {"nodeId": "26", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Save"}, "parentId": "25", "backendDOMNodeId": 26},
+                {"nodeId": "28", "ignored": false, "role": {"value": "button"}, "name": {"value": "Same"}, "description": {"value": "Same"}, "parentId": "2", "backendDOMNodeId": 28},
+                // <p title="Due date"><span title="Timestamp">1 month ago</span></p>
+                {"nodeId": "30", "ignored": false, "role": {"value": "paragraph"}, "name": {"value": ""}, "description": {"value": "Due date"}, "parentId": "2", "childIds": ["31"], "backendDOMNodeId": 30},
+                {"nodeId": "31", "ignored": false, "role": {"value": "generic"}, "name": {"value": ""}, "description": {"value": "Timestamp"}, "parentId": "30", "childIds": ["32"], "backendDOMNodeId": 31},
+                {"nodeId": "32", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "1 month ago"}, "parentId": "31", "backendDOMNodeId": 32}
+            ]
+        })
+    }
+
+    #[test]
+    fn format_tree_exposes_tooltips_unfiltered_and_filtered() {
+        let tree = tooltip_tree();
+        let empty_view = json!({});
+
+        // Unfiltered tree keeps nameless described generics and prints descriptions once.
+        let full = format_tree(&tree, &empty_view, None).unwrap();
+        assert!(
+            full.contains(
+                "generic \"\" description=\"18 November 2026, 09:20 UTC\" backendDOMNodeId=4\n      [3] StaticText \"1 month ago\" backendDOMNodeId=5"
+            ),
+            "{full}"
+        );
+        assert!(
+            full.contains("description=\"2026-11-18 09:20 UTC\""),
+            "{full}"
+        );
+        assert!(
+            full.contains("description=\"2026-11-17 14:05 UTC\""),
+            "{full}"
+        );
+        // Container title appears once on the wrapper, not repeated on nested paragraphs.
+        assert_eq!(full.matches("description=\"BIG\"").count(), 1, "{full}");
+        // Cleared text under <p title="Outer"> does not get a false description attribute.
+        assert!(
+            !full.lines().any(
+                |line| line.contains("StaticText \"Cleared\"") && line.contains("description=")
+            ),
+            "{full}"
+        );
+        assert!(
+            full.contains("button \"Save\" description=\"Save draft\" backendDOMNodeId=25"),
+            "{full}"
+        );
+        // Redundant description identical to accessible name is omitted.
+        assert!(
+            full.lines()
+                .any(|line| line.contains("button \"Same\" backendDOMNodeId=28")
+                    && !line.contains("description=")),
+            "{full}"
+        );
+
+        // Querying by visible static text returns its described parent row and nested text.
+        let by_label = format_tree(&tree, &empty_view, Some("1 month ago")).unwrap();
+        assert_eq!(
+            by_label,
+            "[0] generic \"\" description=\"18 November 2026, 09:20 UTC\" backendDOMNodeId=4\n  [1] StaticText \"1 month ago\" backendDOMNodeId=5\n[2] generic \"\" description=\"Timestamp\" backendDOMNodeId=31\n  [3] StaticText \"1 month ago\" backendDOMNodeId=32"
+        );
+
+        // Querying by tooltip text returns the described row and its direct static text.
+        let by_tip = format_tree(&tree, &empty_view, Some("18 November 2026")).unwrap();
+        assert_eq!(
+            by_tip,
+            "[0] generic \"\" description=\"18 November 2026, 09:20 UTC\" backendDOMNodeId=4\n  [1] StaticText \"1 month ago\" backendDOMNodeId=5"
+        );
+
+        // Duplicate visible labels each stay nested under their own distinct tooltip.
+        let by_dup = format_tree(&tree, &empty_view, Some("Dup")).unwrap();
+        assert_eq!(
+            by_dup,
+            "[0] generic \"\" description=\"2026-11-18 09:20 UTC\" backendDOMNodeId=7\n  [1] StaticText \"Dup\" backendDOMNodeId=8\n[2] generic \"\" description=\"2026-11-17 14:05 UTC\" backendDOMNodeId=9\n  [3] StaticText \"Dup\" backendDOMNodeId=10"
+        );
+
+        // Overridden inner title does not drag in the outer paragraph; outer tooltip query omits blank text and inner generic.
+        let by_overridden = format_tree(&tree, &empty_view, Some("Overridden")).unwrap();
+        assert_eq!(
+            by_overridden,
+            "[0] generic \"\" description=\"Inner\" backendDOMNodeId=17\n  [1] StaticText \"Overridden\" backendDOMNodeId=18"
+        );
+        let by_outer = format_tree(&tree, &empty_view, Some("Outer")).unwrap();
+        assert_eq!(
+            by_outer,
+            "[0] paragraph \"\" description=\"Outer\" backendDOMNodeId=12\n  [1] StaticText \"Cleared\" backendDOMNodeId=13\n  [2] StaticText \"Inherited\" backendDOMNodeId=15"
+        );
+
+        // Container tooltip query returns the wrapper without exploding into nested paragraphs.
+        let by_big = format_tree(&tree, &empty_view, Some("BIG")).unwrap();
+        assert_eq!(
+            by_big,
+            "[0] generic \"\" description=\"BIG\" backendDOMNodeId=20"
+        );
+
+        // Described parent sees its described nameless generic child as visible when querying by role.
+        let by_generic = format_tree(&tree, &empty_view, Some("generic")).unwrap();
+        assert!(
+            by_generic.contains("paragraph \"\" description=\"Due date\" backendDOMNodeId=30\n  [")
+                && by_generic
+                    .contains("generic \"\" description=\"Timestamp\" backendDOMNodeId=31"),
+            "{by_generic}"
+        );
+    }
 }

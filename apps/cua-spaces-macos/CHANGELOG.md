@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.47](https://github.com/trycua/cua/compare/cua-spaces-v0.46.46...cua-spaces-v0.46.47) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-sdk,cua-cli:** hide secrets in printed TypeScript records and exit 128 + n on any signal ([#11372](https://github.com/trycua/cua/issues/11372)) ([deb32cc](https://github.com/trycua/cua/commit/deb32ccc2873188920f8606d644b8f5208b7c048))
+* **sdk:** close secret leaks and edge-case failures in the language bindings ([#11366](https://github.com/trycua/cua/issues/11366)) ([0105046](https://github.com/trycua/cua/commit/0105046b98155cc6595da50de29a3d3adddc9a91))
+
 ## [0.46.46](https://github.com/trycua/cua/compare/cua-spaces-v0.46.45...cua-spaces-v0.46.46) (2026-12-30)
 
 

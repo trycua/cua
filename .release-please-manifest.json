@@ -5,6 +5,6 @@
   "libs/python/cua-sandbox": "0.11.18",
   "libs/cua": "0.36.21",
   "libs/cua-spacesd": "0.28.1",
-  "apps/cua-spaces-macos": "0.46.46",
+  "apps/cua-spaces-macos": "0.46.47",
   "libs/cua-bench": "0.4.72"
 }

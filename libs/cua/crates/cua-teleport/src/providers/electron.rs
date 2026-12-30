@@ -27,7 +27,9 @@ use crate::layout::electron::{
     DISCORD, NOTION, PROFILE_DIRS, PROFILE_FILES, SLACK, UNITY_HUB, VSCODE, app_support_root,
     home_rel, rel,
 };
-use crate::providers::util::{add_dir_recursive, add_file_best_effort, dir_len, file_len};
+use crate::providers::util::{
+    add_database_best_effort, add_dir_recursive, add_file_best_effort, dir_len, file_len,
+};
 use crate::{
     AppRef, ExportProvider, ManifestItem, Platform, Result, TeleportError, TransferManifest,
     TransferScope,
@@ -183,7 +185,7 @@ impl ExportProvider for ElectronProvider {
         if let Some(dir) = &dir {
             for (name, sensitive) in PROFILE_FILES {
                 let disk = dir.join(name);
-                if disk.is_file() {
+                if !is_database_log(name) && disk.is_file() {
                     let bytes = file_len(&disk);
                     total += bytes;
                     items.push(item(pretty(name), &rel(name), bytes, *sensitive, true));
@@ -202,7 +204,7 @@ impl ExportProvider for ElectronProvider {
             }
             for name in self.app.extra_files {
                 let disk = dir.join(name);
-                if disk.is_file() {
+                if !is_database_log(name) && disk.is_file() {
                     let bytes = file_len(&disk);
                     total += bytes;
                     let sensitive = holds_sign_in(name);
@@ -290,26 +292,17 @@ impl ExportProvider for ElectronProvider {
         let mut raw_skip: Vec<&str> = Vec::new();
         if self.structured {
             self.add_structured(&mut writer, app, &dir, &wants)?;
-            raw_skip = vec![
-                "Cookies",
-                "Cookies-journal",
-                "Cookies-wal",
-                "Cookies-shm",
-                "Network/Cookies",
-                "Network/Cookies-wal",
-                "Network/Cookies-shm",
-                "Local State",
-            ];
+            raw_skip = vec!["Cookies", "Network/Cookies", "Local State"];
         }
 
         for (name, _s) in PROFILE_FILES {
-            if raw_skip.contains(name) {
+            if raw_skip.contains(name) || is_database_log(name) {
                 continue;
             }
             if wants(&rel(name)) {
                 let disk = dir.join(name);
                 if disk.is_file() {
-                    add_file_best_effort(&mut writer, &disk, &rel(name))?;
+                    add_database_best_effort(&mut writer, &disk, &rel(name))?;
                 }
             }
         }
@@ -337,8 +330,8 @@ impl ExportProvider for ElectronProvider {
         }
         for name in self.app.extra_files {
             let disk = dir.join(name);
-            if wants(&rel(name)) && disk.is_file() {
-                add_file_best_effort(&mut writer, &disk, &rel(name))?;
+            if !is_database_log(name) && wants(&rel(name)) && disk.is_file() {
+                add_database_best_effort(&mut writer, &disk, &rel(name))?;
             }
         }
         for name in self.app.extra_dirs {
@@ -457,16 +450,24 @@ impl ElectronProvider {
     }
 }
 
+/// Whether a listed file is only the log of the SQLite database it is named
+/// after. It is applied to the copy of the database that travels
+/// ([`add_database_best_effort`]), so it is no item of its own.
+fn is_database_log(name: &str) -> bool {
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
 /// Whether an [`ElectronApp::extra`] file is a sign-in: Unity Hub's account
-/// database and its sidecars. Sensitive items need the user's authorization.
+/// database. Sensitive items need the user's authorization.
 fn holds_sign_in(extra: &str) -> bool {
-    extra.starts_with("accounts.db")
+    extra == "accounts.db"
 }
 
 fn pretty(name: &str) -> &str {
     match name {
         "Cookies" => "Cookies and session",
-        "Cookies-journal" => "Cookies journal",
         "Local State" => "Local state (encryption key ref)",
         "Local Storage" => "Local storage (auth token)",
         "Session Storage" => "Session storage",
@@ -736,6 +737,142 @@ mod tests {
             .expect_err("denied authorization must abort");
         assert!(error.to_string().contains("not authorized"), "{error}");
         assert!(bundle.is_empty());
+    }
+
+    /// Slack keeps its cookies in `Network/Cookies` here, and structured they
+    /// are read for either name: asking by the one the manifest does not offer
+    /// needs the user's authorization just the same.
+    #[test]
+    fn cookies_asked_for_by_their_other_path_need_authorization() {
+        use crate::host::FakeHost;
+        use cua_teleport_bundle::chromium_crypto as crypto;
+        let home = tempfile::tempdir().unwrap();
+        let user_data = home.path().join(".config/Slack");
+        std::fs::create_dir_all(&user_data).unwrap();
+        let key = crypto::derive_key(crypto::LINUX_V10_PASSWORD, crypto::LINUX_V10_PBKDF2_ROUNDS);
+        crate::browser_cookies::write_network_cookies_db_for_tests(
+            &user_data,
+            &[crate::browser_cookies::TestCookieRow {
+                host_key: ".slack.com",
+                name: "d",
+                encrypted_value: crypto::encrypt_v10(&key, b"xoxd-session"),
+                path: "/",
+                expires_utc: 0,
+                is_secure: true,
+                is_httponly: true,
+                samesite: 0,
+            }],
+        )
+        .unwrap();
+        let host = Arc::new(FakeHost::new().denying_authorization());
+        let provider = ElectronProvider::slack()
+            .structured()
+            .with_home(home.path())
+            .with_host(host.clone());
+        let app = AppRef {
+            app_id: "slack".into(),
+            display_name: "Slack".into(),
+            platform: Platform::Linux,
+        };
+        for path in ["Network/Cookies", "Cookies"] {
+            let include: HashSet<String> = [rel(path)].into();
+            let mut bundle = Vec::new();
+            let done = provider.export_selected(
+                &app,
+                TransferScope::FullProfile,
+                Some(&include),
+                &mut bundle,
+            );
+            assert!(done.is_err(), "{path} was exported without authorization");
+            assert!(bundle.is_empty(), "{path}");
+        }
+        assert_eq!(host.authorizations().len(), 2);
+    }
+
+    /// The values of `t` in the account database `bundle` carries, opened with
+    /// whatever of its files came along.
+    fn bundled_accounts(bundle: Vec<u8>) -> rusqlite::Result<Vec<i64>> {
+        let dir = tempfile::tempdir().unwrap();
+        for entry in BundleReader::open(Cursor::new(bundle))
+            .unwrap()
+            .read_all()
+            .unwrap()
+        {
+            if let Some(name) = entry.rel_path.strip_prefix("electron/accounts.db") {
+                let file = dir.path().join(format!("accounts.db{name}"));
+                std::fs::write(file, &entry.bytes).unwrap();
+            }
+        }
+        let conn = rusqlite::Connection::open(dir.path().join("accounts.db"))?;
+        let mut rows = conn.prepare("SELECT DISTINCT n FROM t ORDER BY n")?;
+        rows.query_map([], |r| r.get(0))?.collect()
+    }
+
+    /// Exports `selected` of a Unity Hub whose account database was caught
+    /// during (`DELETE`) or just after (`WAL`) a transaction that turns every
+    /// `n` from 1 to 2, with the log that belongs to it.
+    fn accounts_caught_live(
+        journal_mode: &str,
+        selected: Option<&HashSet<String>>,
+    ) -> rusqlite::Result<Vec<i64>> {
+        let home = fake_unity_home();
+        let live = home.path().join("live");
+        let mut conn = rusqlite::Connection::open(&live).unwrap();
+        conn.query_row(&format!("PRAGMA journal_mode={journal_mode}"), [], |_| {
+            Ok(())
+        })
+        .unwrap();
+        conn.execute_batch(
+            "PRAGMA cache_size=1; CREATE TABLE t (n INTEGER, pad BLOB);
+             WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 300)
+             INSERT INTO t SELECT 1, zeroblob(1000) FROM c;",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch("UPDATE t SET n = 2;").unwrap();
+        let mut open = Some(tx);
+        let log = if journal_mode == "WAL" {
+            open.take().unwrap().commit().unwrap();
+            "wal"
+        } else {
+            "journal"
+        };
+        let db = home
+            .path()
+            .join("Library/Application Support/UnityHub/accounts.db");
+        std::fs::copy(&live, &db).unwrap();
+        std::fs::copy(
+            home.path().join(format!("live-{log}")),
+            db.with_file_name(format!("accounts.db-{log}")),
+        )
+        .unwrap();
+        drop(open);
+        let mut bundle = Vec::new();
+        ElectronProvider::unity_hub()
+            .with_home(home.path())
+            .without_keychain()
+            .export_selected(
+                &app("Unity Hub"),
+                TransferScope::FullProfile,
+                selected,
+                &mut bundle,
+            )
+            .unwrap();
+        bundled_accounts(bundle)
+    }
+
+    /// A transaction caught half-way is undone, not sent.
+    #[test]
+    fn unity_hub_never_sends_a_half_written_account_database() {
+        assert_eq!(accounts_caught_live("DELETE", None), Ok(vec![1]));
+    }
+
+    /// The account database alone still holds what was only in its log.
+    #[test]
+    fn unity_hub_sends_the_commits_still_in_the_account_database_log() {
+        let only = [rel("accounts.db")].into();
+        assert_eq!(accounts_caught_live("WAL", Some(&only)), Ok(vec![2]));
+        assert_eq!(accounts_caught_live("WAL", None), Ok(vec![2]));
     }
 
     #[test]

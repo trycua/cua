@@ -40,7 +40,7 @@ use futures_util::StreamExt;
 use http::{Request, Response};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -400,6 +400,9 @@ pub struct MockState {
     /// In-progress teleport imports by id.
     teleport_uploads: Mutex<HashMap<String, TeleportUpload>>,
     teleport_imports: Mutex<Vec<TeleportImport>>,
+    /// The import offsets already refused once, while every chunk is
+    /// ([`MockState::interrupt_every_teleport_chunk_once`]).
+    teleport_interruptions: Mutex<Option<HashSet<u64>>>,
     /// In-progress file transfers by id.
     transfers: Mutex<HashMap<String, FileTransfer>>,
     /// `TeleportService.WipeImport` requests, in order.
@@ -596,6 +599,12 @@ impl MockState {
     /// and not wiped since.
     pub fn teleport_imports(&self) -> Vec<TeleportImport> {
         self.teleport_imports.lock().unwrap().clone()
+    }
+
+    /// From now on the first `ImportSession` call at each offset fails with
+    /// `Unavailable` and takes nothing, as over a link that keeps dropping.
+    pub fn interrupt_every_teleport_chunk_once(&self) {
+        *self.teleport_interruptions.lock().unwrap() = Some(HashSet::new());
     }
 
     /// `TeleportService.WipeImport` requests received, in order.
@@ -3368,6 +3377,11 @@ impl TeleportService for Svc {
         req: tonic::Request<pb::ImportSessionRequest>,
     ) -> Result<tonic::Response<pb::ImportSessionResponse>, Status> {
         let req = req.into_inner();
+        if let Some(refused) = &mut *self.0.teleport_interruptions.lock().unwrap()
+            && refused.insert(req.offset)
+        {
+            return Err(Status::unavailable("interrupted by the test"));
+        }
         let mut uploads = self.0.teleport_uploads.lock().unwrap();
         if req.offset == 0 {
             uploads

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.61](https://github.com/trycua/cua/compare/cua-spaces-v0.46.60...cua-spaces-v0.46.61) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-sdk:** close data-loss, secret-leak and hang bugs in the TypeScript SDK ([#11544](https://github.com/trycua/cua/issues/11544)) ([5de17e3](https://github.com/trycua/cua/commit/5de17e30af5b58101fbd4965d3d4e96fb0e82850))
+
 ## [0.46.60](https://github.com/trycua/cua/compare/cua-spaces-v0.46.59...cua-spaces-v0.46.60) (2026-12-30)
 
 

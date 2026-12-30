@@ -71,19 +71,9 @@ pub fn is_chromium(target: &str) -> bool {
         .or_else(|| lower.rsplit_once('/').map(|(_, b)| b))
         .unwrap_or(lower.as_str());
     let stem = basename.strip_suffix(".exe").unwrap_or(basename);
-    matches!(
-        stem,
-        "msedge"
-            | "chrome"
-            | "brave"
-            | "opera"
-            | "vivaldi"
-            | "chromium"
-            | "thorium"
-            | "iridium"
-            | "browser" // Yandex Browser's exe is browser.exe
-            | "arc"
-    )
+    // Yandex also installs as the generic browser.exe on Windows.
+    stem == "browser"
+        || crate::browser::BrowserProduct::identify(stem).is_some_and(|p| p.is_chromium())
 }
 
 /// Keep Chromium rendering in a window that never had the foreground.

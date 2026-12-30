@@ -443,6 +443,8 @@ impl Wire {
                 wire.contract("clipboard_read");
                 wire.contract("clipboard_write");
                 wire.contract("active_context");
+                wire.contract("browser_window_tabs");
+                wire.contract("select_browser_tab");
                 wire.contract("screen_lock")
             }
             for item in std::iter::once(op).chain((op == after).then_some(extension)) {

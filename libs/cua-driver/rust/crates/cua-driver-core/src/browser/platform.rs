@@ -135,14 +135,7 @@ pub struct BrowserProcess {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrowserEngineFamily {
-    Chromium,
-    Gecko,
-    Webkit,
-    Unknown,
-}
+pub use cua_driver_contract::BrowserEngineFamily;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,29 +224,6 @@ pub struct BrowserClassification {
     pub process_role: BrowserProcessRole,
 }
 
-/// The words that name a product, by precedence. A shell such as Electron
-/// comes before the browser its path may also mention.
-const PRODUCTS: &[(&[&str], BrowserProduct)] = &[
-    (&["electron"], BrowserProduct::Electron),
-    (&["helium"], BrowserProduct::Helium),
-    (&["firefox"], BrowserProduct::Firefox),
-    (&["safari"], BrowserProduct::Safari),
-    (&["msedge"], BrowserProduct::MicrosoftEdge),
-    (&["edgemac"], BrowserProduct::MicrosoftEdge),
-    (&["edge"], BrowserProduct::MicrosoftEdge),
-    (&["brave"], BrowserProduct::Brave),
-    (&["vivaldi"], BrowserProduct::Vivaldi),
-    (&["opera"], BrowserProduct::Opera),
-    (&["operasoftware"], BrowserProduct::Opera),
-    (&["thebrowser", "dia"], BrowserProduct::Dia),
-    (&["arc"], BrowserProduct::Arc),
-    (&["chromium"], BrowserProduct::Chromium),
-    (&["chrome"], BrowserProduct::GoogleChrome),
-];
-
-/// Chromium browsers without a product of their own here.
-const OTHER_CHROMIUM: [&str; 4] = ["thorium", "iridium", "yandex", "browserclaw"];
-
 impl BrowserClassification {
     /// Classify from process facts alone. `identity` is an executable path,
     /// or on macOS the app name and bundle id.
@@ -263,18 +233,12 @@ impl BrowserClassification {
         let words: Vec<_> = identity
             .split(|c: char| !c.is_ascii_alphanumeric())
             .collect();
-        let has = |word: &&str| words.contains(word);
-        let mut products = PRODUCTS.iter();
-        let product_kind = match products.find(|(names, _)| names.iter().all(has)) {
-            _ if electron_app => Electron,
-            Some((_, product)) => *product,
-            None => Other,
-        };
-        let engine = match product_kind {
-            Firefox => BrowserEngineFamily::Gecko,
-            Safari => BrowserEngineFamily::Webkit,
-            Other if !OTHER_CHROMIUM.iter().any(has) => BrowserEngineFamily::Unknown,
-            _ => BrowserEngineFamily::Chromium,
+        let (product_kind, engine) = if electron_app || words.contains(&"electron") {
+            (Electron, BrowserEngineFamily::Chromium)
+        } else if let Some(product) = super::products::from_process(&identity, &words) {
+            (product.kind, product.family)
+        } else {
+            (Other, BrowserEngineFamily::Unknown)
         };
         let process_role = match product_kind {
             _ if args.iter().any(|arg| arg.starts_with("--type=")) => BrowserProcessRole::Helper,

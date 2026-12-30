@@ -137,8 +137,12 @@ impl CursorSemantics {
 /// rather than inventing a misleading cue.
 pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSemantics> {
     let action = match name {
-        "get_desktop_state" | "get_window_state" | "get_ax_tree" | "screenshot"
-        | "get_browser_state" => CursorAction::Observe,
+        "get_desktop_state"
+        | "get_window_state"
+        | "get_ax_tree"
+        | "screenshot"
+        | "get_browser_state"
+        | "browser_window_tabs" => CursorAction::Observe,
         "click" => CursorAction::Click,
         "hover" => CursorAction::Navigate,
         "drag" => CursorAction::Drag,
@@ -161,8 +165,9 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
             _ => return None,
         },
 
-        "launch_app" | "activate_app" | "bring_to_front" | "set_window_frame" | "invoke_menu"
-        | "list_apps" | "list_windows" | "kill_app" | "agent_display" => CursorAction::App,
+        "select_browser_tab" | "launch_app" | "activate_app" | "bring_to_front"
+        | "set_window_frame" | "invoke_menu" | "list_apps" | "list_windows" | "kill_app"
+        | "agent_display" => CursorAction::App,
 
         "upload_file" | "download_file" | "copy_file" | "move_file" => CursorAction::Transfer,
 

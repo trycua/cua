@@ -186,8 +186,8 @@ fn command<B: Os, T: ToolInput + serde::Serialize>(input: &T, body: Body<B>) -> 
         name: T::TOOL_NAME.into(),
         body,
         cursor: crate::cursor_events::Activity::decode(T::TOOL_NAME, &args),
+        target: crate::command::Target::from_args(&args),
         source: Source::Wire(args),
-        target: Default::default(),
         prompts_os_permission: false,
         expected_ui_tree_revision: None,
         read_only: true,
@@ -204,6 +204,34 @@ fn output<T: serde::de::DeserializeOwned>(outcome: Outcome) -> Result<T, driver:
     }
     serde_json::from_value(reply.structured_content.take().unwrap_or_default())
         .map_err(|err| crate::protocol::ToolResult::error(err.to_string()).into())
+}
+
+impl<B: Os> Request<B> for crate::BrowserWindowTabsInput {
+    type Output = crate::BrowserWindowTabs;
+    fn command(self) -> Command<B> {
+        command(
+            &self,
+            Body::BrowserTabs(crate::browser::tabs::Command::Read(self)),
+        )
+    }
+    fn output(value: Outcome, _: &Session<B>) -> Result<Self::Output, driver::Refusal> {
+        output(value)
+    }
+}
+
+impl<B: Os> Request<B> for crate::SelectBrowserTabInput {
+    type Output = crate::BrowserTabSelection;
+    fn command(self) -> Command<B> {
+        let mut request = command(
+            &self,
+            Body::BrowserTabs(crate::browser::tabs::Command::Select(self.clone())),
+        );
+        request.read_only = false;
+        request
+    }
+    fn output(value: Outcome, _: &Session<B>) -> Result<Self::Output, driver::Refusal> {
+        output(value)
+    }
 }
 
 impl<B: Os> Request<B> for ActiveContextInput {

@@ -528,6 +528,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context() != 56372:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_browser_window_tabs() != 22913:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_call_tool() != 24493:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_click() != 22807:
@@ -584,6 +586,8 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_scroll() != 52290:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_select_browser_tab() != 58910:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor() != 21868:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_window_frame() != 6509:
@@ -599,6 +603,8 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriver_wait_for_screen_lock_change() != 42971:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_active_context() != 11855:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_browser_window_tabs() != 50175:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool() != 52859:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -645,6 +651,8 @@ def _uniffi_check_api_checksums(lib):
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_screen_lock() != 20641:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_scroll() != 8013:
+        raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_select_browser_tab() != 5350:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor() != 45114:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -1270,6 +1278,12 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_active_context.argtypes = (
     ctypes.c_uint64,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_active_context.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_browser_window_tabs.argtypes = (
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_browser_window_tabs.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_call_tool.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
@@ -1408,6 +1422,13 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_scroll.argtypes = (
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_scroll.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_select_browser_tab.argtypes = (
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_select_browser_tab.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_set_agent_cursor.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
@@ -1447,6 +1468,12 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_active_context.argty
     ctypes.c_uint64,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_active_context.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_browser_window_tabs.argtypes = (
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_browser_window_tabs.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_call_tool.argtypes = (
     ctypes.c_uint64,
     _UniffiRustBuffer,
@@ -1563,6 +1590,13 @@ _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_scroll.argtypes = (
     cua_driver._native_contract._UniffiRustBuffer,
 )
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_scroll.restype = ctypes.c_uint64
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_select_browser_tab.argtypes = (
+    ctypes.c_uint64,
+    ctypes.c_uint32,
+    ctypes.c_uint64,
+    _UniffiRustBuffer,
+)
+_UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_select_browser_tab.restype = ctypes.c_uint64
 _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_set_agent_cursor.argtypes = (
     ctypes.c_uint64,
     cua_driver._native_contract._UniffiRustBuffer,
@@ -1769,6 +1803,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_constructor_cuadriver_create_with_poli
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_active_context.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_browser_window_tabs.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_browser_window_tabs.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_call_tool.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_call_tool.restype = ctypes.c_uint16
@@ -1853,6 +1890,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_screen_lock.restype =
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_scroll.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_scroll.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_select_browser_tab.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_select_browser_tab.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_set_agent_cursor.restype = ctypes.c_uint16
@@ -1877,6 +1917,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriver_wait_for_screen_lock_
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_active_context.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_active_context.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_browser_window_tabs.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_browser_window_tabs.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_call_tool.restype = ctypes.c_uint16
@@ -1946,6 +1989,9 @@ _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_screen_lock.re
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_scroll.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_scroll.restype = ctypes.c_uint16
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_select_browser_tab.argtypes = (
+)
+_UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_select_browser_tab.restype = ctypes.c_uint16
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor.argtypes = (
 )
 _UniffiLib.uniffi_cua_driver_sdk_checksum_method_cuadriversession_set_agent_cursor.restype = ctypes.c_uint16
@@ -5694,11 +5740,20 @@ class _UniffiFfiConverterTypeSdkClientKind(_UniffiConverterRustBuffer):
 
 
 
+
+
+
+
 class CuaDriverProtocol(typing.Protocol):
 
     async def active_context(self, ) -> cua_driver._native_contract.ActiveContext:
         """
         Read a single foreground window without walking an accessibility tree.
+"""
+        raise NotImplementedError
+    async def browser_window_tabs(self, pid: int,window_id: int) -> cua_driver._native_contract.BrowserWindowTabs:
+        """
+        Read the tab strip and sanitized active page using native accessibility only.
 """
         raise NotImplementedError
     async def call_tool(self, name: str,arguments_json: str) -> ToolResult:
@@ -5776,6 +5831,11 @@ class CuaDriverProtocol(typing.Protocol):
     async def screen_lock(self, ) -> cua_driver._native_contract.ScreenLockStatus:
         raise NotImplementedError
     async def scroll(self, input: cua_driver._native_contract.ScrollInput) -> ToolResult:
+        raise NotImplementedError
+    async def select_browser_tab(self, pid: int,window_id: int,tab_ref: str) -> cua_driver._native_contract.BrowserTabSelection:
+        """
+        Select and verify a tab from this session's native window inspection.
+"""
         raise NotImplementedError
     async def set_agent_cursor(self, input: cua_driver._native_contract.SetAgentCursorInput) -> ToolResult:
         raise NotImplementedError
@@ -6190,6 +6250,29 @@ class CuaDriver(CuaDriverProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_active_context(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def browser_window_tabs(self, pid: int,window_id: int) -> cua_driver._native_contract.BrowserWindowTabs:
+        """
+        Read the tab strip and sanitized active page using native accessibility only.
+"""
+
+        _UniffiFfiConverterUInt32.check_lower(pid)
+
+        _UniffiFfiConverterUInt64.check_lower(window_id)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterUInt32.lower(pid),
+            _UniffiFfiConverterUInt64.lower(window_id),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeBrowserWindowTabs.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_browser_window_tabs(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -6671,6 +6754,32 @@ class CuaDriver(CuaDriverProtocol):
             _uniffi_lift_return,
             _uniffi_error_converter,
         )
+    async def select_browser_tab(self, pid: int,window_id: int,tab_ref: str) -> cua_driver._native_contract.BrowserTabSelection:
+        """
+        Select and verify a tab from this session's native window inspection.
+"""
+
+        _UniffiFfiConverterUInt32.check_lower(pid)
+
+        _UniffiFfiConverterUInt64.check_lower(window_id)
+
+        _UniffiFfiConverterString.check_lower(tab_ref)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterUInt32.lower(pid),
+            _UniffiFfiConverterUInt64.lower(window_id),
+            _UniffiFfiConverterString.lower(tab_ref),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeBrowserTabSelection.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriver_select_browser_tab(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
     async def set_agent_cursor(self, input: cua_driver._native_contract.SetAgentCursorInput) -> ToolResult:
 
         cua_driver._native_contract._UniffiFfiConverterTypeSetAgentCursorInput.check_lower(input)
@@ -6835,6 +6944,11 @@ class CuaDriverSessionProtocol(typing.Protocol):
         Read a single foreground window without walking an accessibility tree.
 """
         raise NotImplementedError
+    async def browser_window_tabs(self, pid: int,window_id: int) -> cua_driver._native_contract.BrowserWindowTabs:
+        """
+        Read the tab strip and sanitized active page using native accessibility only.
+"""
+        raise NotImplementedError
     async def call_tool(self, name: str,arguments_json: str) -> ToolResult:
         raise NotImplementedError
     async def click(self, input: cua_driver._native_contract.ClickInput) -> cua_driver._native_contract.ActionResult:
@@ -6894,6 +7008,11 @@ class CuaDriverSessionProtocol(typing.Protocol):
         raise NotImplementedError
     async def scroll(self, input: cua_driver._native_contract.ScrollInput) -> ToolResult:
         raise NotImplementedError
+    async def select_browser_tab(self, pid: int,window_id: int,tab_ref: str) -> cua_driver._native_contract.BrowserTabSelection:
+        """
+        Select and verify a tab from this session's native window inspection.
+"""
+        raise NotImplementedError
     async def set_agent_cursor(self, input: cua_driver._native_contract.SetAgentCursorInput) -> ToolResult:
         raise NotImplementedError
     async def set_window_frame(self, input: cua_driver._native_contract.SetWindowFrameInput) -> ToolResult:
@@ -6944,6 +7063,29 @@ class CuaDriverSession(CuaDriverSessionProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_active_context(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def browser_window_tabs(self, pid: int,window_id: int) -> cua_driver._native_contract.BrowserWindowTabs:
+        """
+        Read the tab strip and sanitized active page using native accessibility only.
+"""
+
+        _UniffiFfiConverterUInt32.check_lower(pid)
+
+        _UniffiFfiConverterUInt64.check_lower(window_id)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterUInt32.lower(pid),
+            _UniffiFfiConverterUInt64.lower(window_id),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeBrowserWindowTabs.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_browser_window_tabs(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
@@ -7346,6 +7488,32 @@ class CuaDriverSession(CuaDriverSessionProtocol):
         _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
         return await _uniffi_rust_call_async(
             _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_scroll(*_uniffi_lowered_args),
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
+            _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,
+            _uniffi_lift_return,
+            _uniffi_error_converter,
+        )
+    async def select_browser_tab(self, pid: int,window_id: int,tab_ref: str) -> cua_driver._native_contract.BrowserTabSelection:
+        """
+        Select and verify a tab from this session's native window inspection.
+"""
+
+        _UniffiFfiConverterUInt32.check_lower(pid)
+
+        _UniffiFfiConverterUInt64.check_lower(window_id)
+
+        _UniffiFfiConverterString.check_lower(tab_ref)
+        _uniffi_lowered_args = (
+            self._uniffi_clone_handle(),
+            _UniffiFfiConverterUInt32.lower(pid),
+            _UniffiFfiConverterUInt64.lower(window_id),
+            _UniffiFfiConverterString.lower(tab_ref),
+        )
+        _uniffi_lift_return = cua_driver._native_contract._UniffiFfiConverterTypeBrowserTabSelection.lift
+        _uniffi_error_converter = _UniffiFfiConverterTypeDriverError
+        return await _uniffi_rust_call_async(
+            _UniffiLib.uniffi_cua_driver_sdk_fn_method_cuadriversession_select_browser_tab(*_uniffi_lowered_args),
             _UniffiLib.ffi_cua_driver_sdk_rust_future_poll_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_complete_rust_buffer,
             _UniffiLib.ffi_cua_driver_sdk_rust_future_free_rust_buffer,

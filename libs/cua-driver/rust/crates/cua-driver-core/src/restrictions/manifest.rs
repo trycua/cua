@@ -117,6 +117,8 @@ impl Restrictions {
                 "run_steps",
                 "parallel_mouse_drag",
                 "get_window_state",
+                "browser_window_tabs",
+                "select_browser_tab",
                 "get_desktop_state",
             ]
             .iter()
@@ -375,6 +377,8 @@ impl CapabilityManifest {
             }
             "get_browser_state" => target() || entries(&b["existing_profiles"]).any(window),
             "get_window_state"
+            | "browser_window_tabs"
+            | "select_browser_tab"
             | "get_desktop_state"
             | "click"
             | "drag"

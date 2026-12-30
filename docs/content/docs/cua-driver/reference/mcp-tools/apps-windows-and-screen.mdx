@@ -186,7 +186,7 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 Launch a macOS app in the background: the target does NOT come to the foreground.
 
-Provide either `bundle_id` (preferred: unambiguous, e.g. `com.apple.calculator`) or `name` (e.g. "Calculator", or the absolute `.app` path from `list_apps` `launch_path`). If both are given, bundle_id wins.
+Provide either `bundle_id` (preferred: unambiguous, e.g. `com.apple.calculator`) or `name` (e.g. "Calculator", or the absolute `.app` path from `list_apps` `launch_path`). If both are given, bundle_id wins. Omit both for HTTP(S) `urls` alone to use the OS default browser. An excluded default is refused.
 
 Optional `urls` are handed to the app as open targets: for Finder, pass a folder path to open a backgrounded Finder window there.
 
@@ -208,13 +208,13 @@ Returns the launched app's pid, bundle_id, name, and a `windows` array (same sha
 | <span id="launch_app--macos--bundle_id"></span>`bundle_id` | `string` |  | App bundle identifier, e.g. com.apple.calculator. Preferred over name. |
 | <span id="launch_app--macos--creates_new_application_instance"></span>`creates_new_application_instance` | `boolean` |  | When true, force a new app instance even if already running (open -n). Use for concurrent multi-agent/multi-session work so each session gets an isolated instance + window instead of sharing one: on single-instance apps (e.g. Calculator) every caller otherwise gets the same window and the sessions clobber each other. |
 | <span id="launch_app--macos--name"></span>`name` | `string` |  | App display name, or absolute path to a .app bundle (e.g. launch_path from list_apps). Used only when bundle_id is absent. |
-| <span id="launch_app--macos--urls"></span>`urls` | `string[]` |  | Optional file paths or URLs to open with the app (e.g. a folder path for Finder). |
+| <span id="launch_app--macos--urls"></span>`urls` | `string[]` |  | HTTP(S) URLs alone open in the OS default browser. With an app, pass URLs or file paths (e.g. a folder for Finder). |
 | <span id="launch_app--macos--webkit_inspector_port"></span>`webkit_inspector_port` | `integer` |  | Open a WebKit inspector server on this port (sets WEBKIT_INSPECTOR_SERVER env var). |
 
 </Tab>
 <Tab value="Linux">
 
-Launch a Linux app in the background. Provide launch_path (preferred: round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of URLs to open). Resolution precedence: urls &gt; launch_path &gt; name. bundle_id is accepted but ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to nothing launchable.
+Launch a Linux app in the background. Provide launch_path (preferred: round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of URLs to open). For HTTP(S) URLs alone the driver resolves the OS default browser, checks exclusions, and opens its desktop entry. Resolution precedence: urls &gt; launch_path &gt; name. bundle_id is accepted but ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to nothing launchable.
 
 **Linux parameters**
 
@@ -224,14 +224,14 @@ Launch a Linux app in the background. Provide launch_path (preferred: round-trip
 | <span id="launch_app--linux--bundle_id"></span>`bundle_id` | `string` |  | Accepted but ignored on Linux (macOS/Windows concept); pass launch_path, name or urls to launch. |
 | <span id="launch_app--linux--launch_path"></span>`launch_path` | `string` |  | Round-trip the `launch_path` returned by `list_apps`: the Exec= command from the .desktop file with XDG field codes already stripped. Takes precedence over name (urls, when given, win); split on whitespace and spawned directly, without a shell. |
 | <span id="launch_app--linux--name"></span>`name` | `string` |  | App name or command to launch. Tried as a direct command first, then matched against installed .desktop applications (exact display name, desktop-file id, or Exec basename; else an unambiguous display-name substring). |
-| <span id="launch_app--linux--urls"></span>`urls` | `string[]` |  | URLs to open via xdg-open. |
+| <span id="launch_app--linux--urls"></span>`urls` | `string[]` |  | HTTP(S) URLs alone open in the OS default browser. Other targets use xdg-open. |
 
 </Tab>
 <Tab value="Windows">
 
 Launch a Windows app hidden: the driver never brings the target to the foreground, the target's window is launched with SW_SHOWNOACTIVATE so it does not steal focus from whatever is currently frontmost.
 
-Provide either `bundle_id` / `name` / `aumid` (resolved as below) or `path` (full path to an executable). If both `name` and `path` are given, `path` wins. `urls` opens each URL in the default browser without activating it.
+Provide either `bundle_id` / `name` / `aumid` (resolved as below) or `path` (full path to an executable). If both `name` and `path` are given, `path` wins. `urls` opens each URL in the default browser without activating it. For HTTP(S) URLs alone the driver checks the OS association against exclusions before dispatch.
 
 Routing order: explicit `aumid` (or a `bundle_id` containing `!`) activates the packaged app via `IApplicationActivationManager::ActivateApplication`, which captures the real packaged-process pid; required on Win11 for built-in apps like Notepad, Calculator, and Paint, which now ship as Microsoft Store packages where the legacy .exe in System32 is a ~7 KB stub that exits immediately. A plain `name` first attempts a `shell:AppsFolder` lookup; packaged matches use the activation manager while desktop registrations are launched through their shell parsing path. A miss falls back to ShellExecuteEx's PATH search.
 

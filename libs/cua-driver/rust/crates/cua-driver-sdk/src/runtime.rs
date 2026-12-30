@@ -492,7 +492,8 @@ mod tests {
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap())
                 .collect();
-            assert_eq!(names.len(), 39, "{names:?}");
+            assert_eq!(names.len(), 41, "{names:?}");
+            assert!(names.contains("browser_window_tabs") && names.contains("select_browser_tab"));
             assert!(names.contains("active_context") && names.contains("screen_lock"));
             assert_eq!(tools.len(), names.len());
         }

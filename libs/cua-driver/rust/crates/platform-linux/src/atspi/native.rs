@@ -47,6 +47,7 @@ use cua_driver_core::{
     walk_budget::RowBudget,
 };
 
+pub(crate) mod browser_tabs;
 pub mod hit;
 pub(crate) mod hit_test;
 
@@ -1522,6 +1523,20 @@ async fn resolve_app_for_pid<'a>(
     pid: u32,
     xid: u64,
 ) -> Result<Option<ResolvedApp<'a>>> {
+    resolve_application(conn, pid, xid, PidMatch::OrProcessName).await
+}
+
+enum PidMatch {
+    Exact,
+    OrProcessName,
+}
+
+async fn resolve_application<'a>(
+    conn: &'a AccessibilityConnection,
+    pid: u32,
+    xid: u64,
+    pid_match: PidMatch,
+) -> Result<Option<ResolvedApp<'a>>> {
     let zconn = conn.connection();
     // Every AT-SPI round-trip below can block on an app whose main loop isn't
     // servicing D-Bus — most commonly one holding a modal grab (an "Add/Edit/
@@ -1632,6 +1647,7 @@ async fn resolve_app_for_pid<'a>(
     }
     match selection.into_selected() {
         Ok(Some(app)) => Ok(Some(app)),
+        Ok(None) if matches!(pid_match, PidMatch::Exact) => Ok(None),
         Ok(None) => {
             dlog!("no application accessible matched pid {pid} by exact pid; trying WM_CLASS/process-name fallback");
             // Exact-pid match failed. Fall back to matching by process

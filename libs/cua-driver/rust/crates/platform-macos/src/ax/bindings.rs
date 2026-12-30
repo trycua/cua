@@ -1021,7 +1021,17 @@ pub unsafe fn copy_children_checked(element: AXUIElementRef) -> Result<Vec<Ax>, 
 ///
 /// `element` must be valid.
 pub unsafe fn copy_children_limited(element: AXUIElementRef, max: usize) -> Vec<Ax> {
-    let attr = CFStr::new("AXChildren");
+    copy_elements_limited(element, "AXChildren", max).unwrap_or_default()
+}
+
+/// As for `copy_children_limited`, preserving failures so a bounded, partial
+/// walk cannot be mistaken for a complete inventory of the browser chrome.
+pub(super) unsafe fn copy_elements_limited(
+    element: AXUIElementRef,
+    name: &str,
+    max: usize,
+) -> Result<Vec<Ax>, AXError> {
+    let attr = CFStr::new(name);
     let mut value: CFArrayRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValues(
         element,
@@ -1030,10 +1040,13 @@ pub unsafe fn copy_children_limited(element: AXUIElementRef, max: usize) -> Vec<
         CFIndex::try_from(max).unwrap_or(CFIndex::MAX),
         &mut value,
     );
-    if err != kAXErrorSuccess || value.is_null() {
-        return vec![];
+    if is_absent_value_error(err) {
+        return Ok(Vec::new());
     }
-    elements_of(&CFType::wrap_under_create_rule(value as CFTypeRef)).unwrap_or_default()
+    if err != kAXErrorSuccess || value.is_null() {
+        return Err(err);
+    }
+    elements_of(&CFType::wrap_under_create_rule(value as CFTypeRef)).ok_or(kAXErrorFailure)
 }
 
 /// The AX elements of an array; `None` when `value` is not one.

@@ -75,8 +75,10 @@ pub mod accessibility;
 pub mod active_context;
 pub mod default_apps;
 pub use cua_driver_contract::{
-    ActiveContext, ActiveContextInput, DefaultApps, PreferredApp, PreferredAppSource,
-    ScreenLockInput, ScreenLockState, ScreenLockStatus,
+    ActiveContext, ActiveContextInput, BrowserEngineFamily, BrowserPage, BrowserTab,
+    BrowserTabSelection, BrowserTabsStatus, BrowserWindowTabs, BrowserWindowTabsInput, DefaultApps,
+    PreferredApp, PreferredAppSource, ScreenLockInput, ScreenLockState, ScreenLockStatus,
+    SelectBrowserTabInput,
 };
 pub mod action_record;
 pub mod action_target;

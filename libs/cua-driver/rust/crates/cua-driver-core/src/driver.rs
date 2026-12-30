@@ -289,6 +289,7 @@ pub(crate) enum Source<A> {
 pub(crate) enum Body<O: Os> {
     Native(NativeCommand<O>),
     ActiveContext,
+    BrowserTabs(crate::browser::tabs::Command),
     ScreenLock(cua_driver_contract::ScreenLockInput),
     Read(cua_driver_contract::ClipboardReadInput),
     Write(cua_driver_contract::ClipboardWriteInput),
@@ -600,6 +601,30 @@ impl<O: Os> Session<O> {
             }
         }
         let mut ask = decision == Decision::Ask;
+        // The original request must pass all rules (including the manifest's
+        // URL restriction). The resolved app can add a denial or a prompt,
+        // never replace a denial or a prompt on the original URLs.
+        if let Body::Native(NativeCommand::Launch(launch, browser)) = &mut cmd.body {
+            *browser =
+                crate::default_apps::browser_for_launch(&self.os, launch, self.exclusions.as_ref())
+                    .await
+                    .map_err(ToolResult::from)?;
+            if let Some(app) = browser.clone() {
+                let mut resolved = cmd.arguments().json().into_owned();
+                resolved["bundle_id"] = Value::String(app.identifier);
+                resolved["name"] = Value::String(app.name);
+                ask |= self
+                    .restrictions
+                    .check_under(
+                        &self.driver.restrictions,
+                        name,
+                        Arguments::Wire(&resolved, cmd.target.delivery),
+                        &facts,
+                    )
+                    .map_err(Refusal::Denied)?
+                    == Decision::Ask;
+            }
+        }
         if attach && self.mode == PermissionMode::Standard && services.provider.is_some() {
             if let (Some(engine), Some(pid), Some(window)) =
                 (&services.browser, pid, cmd.target.window_id)
@@ -672,6 +697,7 @@ impl<O: Os> Session<O> {
                     | "start_recording"
                     | "browser_cdp"
                     | "get_browser_state"
+                    | "browser_window_tabs"
                     | "parse_visual_regions"
             )
         {
@@ -856,6 +882,7 @@ impl<O: Os> Session<O> {
                     }
                     return Ok(result);
                 }
+                Body::BrowserTabs(input) => input.run(self).await.map_err(ToolResult::from)?,
                 Body::ActiveContext => {
                     let context =
                         crate::active_context::context(self.os.clone(), self.exclusions.clone())
@@ -1020,7 +1047,7 @@ fn native<B: crate::os::Os>(action: crate::engine::NativeCommand<B>) -> Command<
     let (op, read_only, pid, prompts_os_permission) = match &action {
         N::Apps => (Operation::ListApps, true, None, false),
         N::Permissions(p) => (Operation::Permissions, true, None, p.prompt),
-        N::Launch(_) => (Operation::Launch, false, None, false),
+        N::Launch(..) => (Operation::Launch, false, None, false),
         N::Kill(pid) => (Operation::Kill, false, Some(i64::from(*pid)), false),
         _ => unreachable!("unsupported direct request"),
     };
@@ -1031,7 +1058,7 @@ fn native<B: crate::os::Os>(action: crate::engine::NativeCommand<B>) -> Command<
         source: Source::Native(|action| match action {
             N::Apps => Arguments::Apps,
             N::Permissions(p) => Arguments::Permissions(*p),
-            N::Launch(l) => Arguments::Launch(l),
+            N::Launch(l, _) => Arguments::Launch(l),
             N::Kill(pid) => Arguments::Kill(*pid),
             _ => unreachable!("unsupported direct request"),
         }),
@@ -1072,7 +1099,7 @@ impl<B: crate::os::Os> Request<B> for crate::os::PermissionRequest {
 impl<B: crate::os::Os> Request<B> for crate::os::Launch {
     type Output = Launched;
     fn command(self) -> Command<B> {
-        native(crate::engine::NativeCommand::Launch(self))
+        native(crate::engine::NativeCommand::Launch(self, None))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Launched(app) = outcome else {

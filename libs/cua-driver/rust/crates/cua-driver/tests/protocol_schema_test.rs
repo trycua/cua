@@ -146,12 +146,30 @@ fn tools_list_schema_shape() {
     let mut browser_names: Vec<_> = tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
-        .filter(|name| name.starts_with("browser_") || *name == "get_browser_state")
+        .filter(|name| {
+            name.starts_with("browser_")
+                || matches!(*name, "get_browser_state" | "select_browser_tab")
+        })
         .collect();
     browser_names.sort_unstable();
     assert_eq!(
         browser_names,
-        ["browser_cdp", "browser_prepare", "get_browser_state"]
+        [
+            "browser_cdp",
+            "browser_prepare",
+            "browser_window_tabs",
+            "get_browser_state",
+            "select_browser_tab",
+        ]
+    );
+    let native = tools
+        .iter()
+        .find(|tool| tool["name"] == "browser_window_tabs")
+        .unwrap();
+    assert_eq!(native["annotations"]["readOnlyHint"], true);
+    assert_eq!(
+        native["inputSchema"]["required"],
+        serde_json::json!(["pid", "window_id"])
     );
     let browser_state = tools
         .iter()
@@ -207,6 +225,7 @@ fn tools_list_schema_shape() {
     for (name, required) in [
         ("browser_prepare", &[][..]),
         ("browser_cdp", &["target_id", "tab_id", "method"][..]),
+        ("select_browser_tab", &["pid", "window_id", "tab_ref"][..]),
     ] {
         let tool = tools
             .iter()

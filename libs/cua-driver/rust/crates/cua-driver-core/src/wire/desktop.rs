@@ -422,14 +422,17 @@ impl Operation {
                 Linux => "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value \
                     from list_apps), name (tried as a direct command, then matched against installed .desktop \
                     applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of \
-                    URLs to open). Resolution precedence: urls > launch_path > name. bundle_id is accepted but \
+                    URLs to open). For HTTP(S) URLs alone the driver resolves the OS default browser, checks \
+                    exclusions, and opens its desktop entry. Resolution precedence: urls > launch_path > name. \
+                    bundle_id is accepted but \
                     ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to \
                     nothing launchable.",
                 Windows => "Launch a Windows app hidden — the driver never brings the target to the foreground, the \
                     target's window is launched with SW_SHOWNOACTIVATE so it does not steal focus from whatever is \
                     currently frontmost.\n\nProvide either `bundle_id` / `name` / `aumid` (resolved as below) or \
                     `path` (full path to an executable). If both `name` and `path` are given, `path` wins. `urls` \
-                    opens each URL in the default browser without activating it.\n\nRouting order: explicit `aumid` \
+                    opens each URL in the default browser without activating it. For HTTP(S) URLs alone the driver \
+                    checks the OS association against exclusions before dispatch.\n\nRouting order: explicit `aumid` \
                     (or a `bundle_id` containing `!`) activates the packaged app via \
                     `IApplicationActivationManager::ActivateApplication`, which captures the real packaged-process \
                     pid — required on Win11 for built-in apps like Notepad, Calculator, and Paint, which now ship as \
@@ -454,7 +457,8 @@ impl Operation {
                 Macos => "Launch a macOS app in the background — the target does NOT come to the foreground.\n\nProvide \
                     either `bundle_id` (preferred — unambiguous, e.g. `com.apple.calculator`) or `name` (e.g. \
                     \"Calculator\", or the absolute `.app` path from `list_apps` `launch_path`). If both are given, \
-                    bundle_id wins.\n\nOptional `urls` are handed to the app as open targets — for Finder, pass a \
+                    bundle_id wins. Omit both for HTTP(S) `urls` alone to use the OS default browser. An excluded \
+                    default is refused.\n\nOptional `urls` are handed to the app as open targets — for Finder, pass a \
                     folder path to open a backgrounded Finder window there.\n\nBrowser DevTools setup belongs to \
                     `browser_prepare`, which can prove that a separate isolated profile is driver-owned before \
                     enabling CDP.\n\nOptional `webkit_inspector_port`: opens a WebKit inspector server on the \
@@ -1044,12 +1048,12 @@ impl Operation {
                     Macos => "App bundle identifier, e.g. com.apple.calculator. Preferred over name.",
                 })},
                 "urls": (match platform {
-                    Linux => json!({"type": "array", "items": {"type": "string"}, "description": "URLs to open via xdg-open."}),
+                    Linux => json!({"type": "array", "items": {"type": "string"}, "description": "HTTP(S) URLs alone open in the OS default browser. Other targets use xdg-open."}),
                     Windows => json!({"type": "array", "items": {"type": "string"},
                         "description": "URLs to open in the default browser via ShellExecuteEx (no activation)."}),
                     Macos => json!({"type": "array", "items": {"type": "string"},
-                        "description": "Optional file paths or URLs to open with the app (e.g. a folder path \
-                        for Finder)."}),
+                        "description": "HTTP(S) URLs alone open in the OS default browser. With an app, pass URLs \
+                        or file paths (e.g. a folder for Finder)."}),
                 }),
                 "additional_arguments": (match platform {
                     Linux => json!({"type": "array", "items": {"type": "string"},

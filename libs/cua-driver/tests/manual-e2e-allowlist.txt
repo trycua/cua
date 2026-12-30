@@ -9,6 +9,9 @@
 #
 # Format: <test binary>::<test function> | <why it stays manual>
 
+native_browser_tabs::firefox_switches_tabs_and_only_reports_the_showing_document | Requires a private X11 and AT-SPI desktop with a native Firefox build that can open a clean profile without an onboarding dialog. The shared desktop lane only provisions Electron.
+native_browser_tabs::native_tab_inspection_and_selection_respect_window_privacy | Requires a private X11 and AT-SPI session with Google Chrome and both Incognito and Guest enabled. The shared desktop lane provides Electron, and the separate Chrome and Edge matrix runs driver binaries rather than in-process SDK tests.
+
 # Native Hyprland has no automated lane. The maintainer runs these in the
 # prepared native Hyprland desktop alongside `scripts/ci/linux/run-rust-e2e.sh`
 # (see libs/cua-driver/docs/test-harnesses-guide.md, Hyprland validation).

@@ -162,6 +162,53 @@ alongside the inventory. Pass `{"defaults_only":true}` to skip that inventory.
 The compact `apps` tool includes just the preferred names when the session has
 `list_apps` access. Reading `active_context` does no app discovery.
 
+For web navigation with no app specified, send
+`launch_app({"urls":["https://example.org/"]})`. The driver checks the
+original URLs and the OS default browser before opening them. A hidden
+default returns `app_excluded` even when `default_apps()` suggests another
+app. Changing the default invalidates approval for the previous recipient.
+On macOS, the usual background activation rules still apply. Explicit
+app targets and non-web file or protocol handlers keep their existing
+behavior.
+
+## Native browser tabs
+
+Use the PID and native window ID from `list_windows`. The driver reads
+browser controls with macOS Accessibility, Linux AT-SPI or Windows UI
+Automation. This works independently of browser debugging and requires
+no Apple Events permission. The host still needs access to the native
+accessibility service.
+
+```rust
+let report = driver.browser_window_tabs(pid, window_id).await?;
+if let Some(tab) = report.tabs.iter().find(|t| t.active == Some(false)) {
+    driver.select_browser_tab(pid, window_id, tab.tab_ref.clone()).await?;
+}
+```
+
+Both methods are also available on a driver session. Python exposes
+`await driver.browser_window_tabs(pid, window_id)` and
+`await driver.select_browser_tab(pid, window_id, tab_ref)`. TypeScript
+uses `await driver.browserWindowTabs(pid, windowId)` and
+`await driver.selectBrowserTab(pid, windowId, tabRef)`, with a `bigint`
+window ID. The full MCP registry and CLI accept the same snake_case names.
+
+The report identifies the product and engine family. Only `available`
+reports can include tabs or an active page. Private, incognito and guest
+windows return `private` with no tab references, titles or page. An
+unrecognized window mode, hidden controls or an incomplete walk returns
+`unknown` and withholds the same data.
+Other applications return `not_browser`. An excluded app refuses the whole
+operation. Tab state, titles, host and HTTP(S) origin are optional. A
+title containing URL syntax is withheld and the URL never includes a path,
+credentials, query or fragment.
+
+Keep the returned `tab_ref` in the same session and window. In the CLI,
+supply the same named `session` for both calls. Selection can
+activate that window. It succeeds only after the native provider confirms
+selection. For a stale reference or unconfirmed selection, read the strip
+again before retrying. A native reference cannot be used as a CDP target.
+
 ## Permission Policies
 
 Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce restrictions on all

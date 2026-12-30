@@ -262,8 +262,8 @@ impl Restrictions {
             Arguments::Wire(_, mode) => mode,
             _ => None,
         };
-        let foreground =
-            tool == "bring_to_front" || delivery == Some(RequestedDelivery::Foreground);
+        let foreground = matches!(tool, "bring_to_front" | "select_browser_tab")
+            || delivery == Some(RequestedDelivery::Foreground);
         if (self.delivery == DeliveryPolicy::BackgroundOnly && foreground)
             || (self.delivery == DeliveryPolicy::ForegroundOnly
                 && !foreground

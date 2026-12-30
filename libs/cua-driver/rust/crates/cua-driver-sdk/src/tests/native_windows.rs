@@ -373,3 +373,83 @@ async fn invalid_typed_click_is_rejected_before_transport() {
         assert!(matches!(error, DriverError::InvalidArguments { tool, .. } if tool == "click"));
     }
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn typed_browser_calls_preserve_window_and_reference_over_the_daemon() {
+    let (_dir, socket, server) = serve_once(json!({
+        "ok":true, "result":{"content":[], "isError":false, "structuredContent":{
+            "pid":42, "window_id":123, "is_browser":true, "product":"helium", "family":"chromium",
+            "status":"available", "is_private":false, "active_tab_ref":"native-tab",
+            "tabs":[{"tab_ref":"native-tab", "title":"Tab", "active":true}],
+            "page":{"title":"Tab","url":"https://example.org","host":"example.org"}
+        }}
+    }));
+    let driver = CuaDriver::connect(Some(socket)).unwrap();
+    let report = driver.browser_window_tabs(42, 123).await.unwrap();
+    let request = server.join().unwrap();
+    assert_eq!(request["name"], "browser_window_tabs");
+    assert_eq!(request["args"], json!({"pid":42,"window_id":123}));
+    assert_eq!(report.family, BrowserEngineFamily::Chromium);
+    assert_eq!(report.status, BrowserTabsStatus::Available);
+    assert_eq!(report.page.unwrap().host.as_deref(), Some("example.org"));
+    let (_dir, socket, server) = serve_once(json!({
+        "ok":true,"result":{"content":[],"isError":false,
+            "structuredContent":{"pid":42,"window_id":123,"tab_ref":"native-tab"}}
+    }));
+    let driver = CuaDriver::connect(Some(socket)).unwrap();
+    let selected = driver
+        .select_browser_tab(42, 123, report.tabs[0].tab_ref.clone())
+        .await
+        .unwrap();
+    let request = server.join().unwrap();
+    assert_eq!(request["name"], "select_browser_tab");
+    assert_eq!(
+        request["args"],
+        json!({"pid":42,"window_id":123,"tab_ref":"native-tab"})
+    );
+    assert_eq!(selected.tab_ref, "native-tab");
+}
+
+#[test]
+fn typed_browser_replies_reject_metadata_for_private_windows() {
+    let response = success(
+        "browser_window_tabs",
+        json!({
+            "pid":42, "window_id":123, "is_browser":true, "product":"firefox", "family":"gecko",
+            "status":"private", "is_private":true, "tabs":[], "page":{"title":"sensitive"}
+        }),
+    );
+    assert!(matches!(
+        response.typed_success::<BrowserWindowTabs>("browser_window_tabs"),
+        Err(DriverError::Protocol { .. })
+    ));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn typed_browser_calls_require_the_daemon_to_confirm_the_requested_target() {
+    let (_dir, socket, server) = serve_once(json!({
+        "ok":true, "result":{"content":[], "isError":false, "structuredContent":{
+            "pid":42, "window_id":456, "is_browser":false, "family":"unknown",
+            "status":"not_browser", "tabs":[]
+        }}
+    }));
+    let driver = CuaDriver::connect(Some(socket)).unwrap();
+    assert!(matches!(
+        driver.browser_window_tabs(42, 123).await,
+        Err(DriverError::Protocol { .. })
+    ));
+    server.join().unwrap();
+
+    let (_dir, socket, server) = serve_once(json!({
+        "ok":true, "result":{"content":[], "isError":false,
+            "structuredContent":{"pid":42,"window_id":123,"tab_ref":"different"}}
+    }));
+    let driver = CuaDriver::connect(Some(socket)).unwrap();
+    assert!(matches!(
+        driver.select_browser_tab(42, 123, "requested".into()).await,
+        Err(DriverError::Protocol { .. })
+    ));
+    server.join().unwrap();
+}

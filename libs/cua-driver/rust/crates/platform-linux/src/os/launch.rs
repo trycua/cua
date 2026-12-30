@@ -17,6 +17,7 @@ use cua_driver_core::{
         owner_of_launch, Launch, LaunchOwner, LaunchSearch, Launched, Refusal, WindowId,
         WindowRecord,
     },
+    PreferredApp,
 };
 use std::{
     collections::HashSet,
@@ -37,7 +38,10 @@ const HANDOFF_BUDGET: Duration = Duration::from_secs(8);
 /// closes.
 const FOCUS_WAIT: Duration = Duration::from_millis(1500);
 
-pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
+pub(crate) async fn launch(
+    launch: Launch,
+    browser: Option<PreferredApp>,
+) -> Result<Launched, Refusal> {
     // An X11 window manager activates a new window, which takes the user's
     // focus.
     let focus = match DesktopMode::foreground() || wayland::is_wayland() {
@@ -53,8 +57,8 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
             _ => HashSet::new(),
         };
         // Nothing ran, so nothing can have moved the focus.
-        let started =
-            start(launch).map_err(|error| Refusal::failed(error).reason("launch_failed"))?;
+        let started = start(launch, browser)
+            .map_err(|error| Refusal::failed(error).reason("launch_failed"))?;
         Ok::<_, Refusal>(follow(started, &before))
     })
     .await
@@ -100,14 +104,36 @@ enum Started {
         /// The desktop entry a name stood for.
         entry: Option<InstalledApp>,
     },
-    /// `xdg-open` runs for these targets. It may start a helper and exit, so
-    /// its pid is not the app's.
+    /// URL and desktop launchers may exit immediately. Their PIDs are
+    /// never evidence that this session started the browser process.
     Opening(String, Vec<(String, Child)>),
+    Browser(PreferredApp, Child),
 }
 
-/// URLs go to `xdg-open`, else a launch path or a name is a command line, a
-/// desktop entry or something `xdg-open` can open, in this order.
-fn start(launch: Launch) -> Result<Started, String> {
+/// Bound web URLs go to one desktop file. Other targets retain the
+/// existing xdg-open, command line and installed-app resolution order.
+fn start(launch: Launch, browser: Option<PreferredApp>) -> Result<Started, String> {
+    if let Some(browser) = browser {
+        let file = crate::installed_apps::defaults::launcher(&browser.identifier)
+            .ok_or("The authorized browser launcher is no longer available.")?;
+        let child = Command::new("gio")
+            .arg("launch")
+            .arg(file)
+            .args(&launch.urls)
+            .spawn()
+            .or_else(|error| {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error);
+                }
+                Command::new("gtk-launch")
+                    .arg("--")
+                    .arg(format!("{}.desktop", browser.identifier))
+                    .args(&launch.urls)
+                    .spawn()
+            })
+            .map_err(|error| error.to_string())?;
+        return Ok(Started::Browser(browser, child));
+    }
     if !launch.urls.is_empty() {
         let mut opening: Vec<(String, Child)> = Vec::new();
         for url in launch.urls {
@@ -226,6 +252,19 @@ fn installed_app<'a>(apps: &'a [InstalledApp], query: &str) -> Option<&'a Instal
 
 fn follow(started: Started, before: &HashSet<WindowId>) -> Result<Launched, Refusal> {
     let (launcher, command, entry) = match started {
+        Started::Browser(app, child) => {
+            if let Some(reason) = xdg_open_failure(child) {
+                return Err(Refusal::failed(format!(
+                    "Could not open the default browser: {reason}"
+                ))
+                .reason("launch_failed"));
+            }
+            return Ok(Launched {
+                name: app.name,
+                bundle_id: Some(app.identifier),
+                ..Launched::default()
+            });
+        }
         Started::Opening(name, opening) => {
             for (target, child) in opening {
                 if let Some(reason) = xdg_open_failure(child) {
@@ -371,14 +410,7 @@ pub(crate) fn exec_basename(s: &str) -> String {
 }
 
 fn chromium_family_program(program: &str) -> bool {
-    let basename = std::path::Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(program)
-        .to_ascii_lowercase();
-    ["chrome", "chromium", "electron", "brave", "edge"]
-        .iter()
-        .any(|needle| basename.contains(needle))
+    crate::chromium::is_chromium_identity(program)
 }
 
 #[cfg(test)]

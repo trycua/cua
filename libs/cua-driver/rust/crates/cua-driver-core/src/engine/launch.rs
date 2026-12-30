@@ -115,10 +115,30 @@ impl Launch {
     }
 }
 
-pub(crate) async fn launch<B: Os>(os: &B, launch: Launch) -> Result<Launched, Refusal> {
-    crate::desktop_state::desktop().note_activation();
+pub(crate) async fn launch<B: Os>(
+    os: &B,
+    session: Option<&crate::Session<B>>,
+    mut launch: Launch,
+    authorized: Option<crate::PreferredApp>,
+) -> Result<Launched, Refusal> {
+    let policy = session.and_then(|s| s.exclusions.as_ref());
+    let browser = crate::default_apps::browser_for_launch(os, &launch, policy).await?;
+    if session.is_some() && authorized != browser {
+        return Err(Refusal::new(
+            RefusalCode::PermissionDenied,
+            "The default browser changed during launch. Retry with the current association.",
+        )
+        .reason("default_browser_changed"));
+    }
+    if let Some(app) = &browser {
+        launch.bundle_id = Some(app.identifier.clone());
+    }
     let launch = launch.admit(os.capabilities().launch_by)?;
-    os.launch(launch).await
+    crate::desktop_state::desktop().note_activation();
+    match browser {
+        Some(app) => os.launch_default_browser(launch, app).await,
+        None => os.launch(launch).await,
+    }
 }
 
 /// What a launch the OS accepted came to.

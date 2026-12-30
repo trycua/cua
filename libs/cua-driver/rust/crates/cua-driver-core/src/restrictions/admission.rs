@@ -83,6 +83,8 @@ impl Exclusions {
                     "get_desktop_state"
                         | "get_window_state"
                         | "active_context"
+                        | "browser_window_tabs"
+                        | "select_browser_tab"
                         | "list_windows"
                         | "list_apps"
                 )

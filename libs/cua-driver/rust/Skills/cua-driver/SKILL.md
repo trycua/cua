@@ -57,6 +57,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 | Install, update, or grant macOS permissions | `update --apply`, `permissions status`; MDM, authorized VNC approval, or ask the user               | [macOS](MACOS.md#install-and-approve-permissions)     |
 | Find or open the requested app            | `list_apps`, `list_windows`, `launch_app`                                                             | Current platform guide below                          |
 | Choose an app when the user names none    | `list_apps({"defaults_only":true})` returns permitted defaults and preferences by category               | Current platform guide below                          |
+| Open a URL in the default browser         | Use `launch_app({"urls":["https://example.org/"]})` without an app name                                | [Browser](BROWSER.md)                                 |
 | View a local file in the GUI              | `launch_app({bundle_id, urls:["file:///…"]})` opens it in that app                                    | Current platform guide below                          |
 | Observe one window                        | `get_window_state({pid, window_id, query})`                                                           | [Workflow](WORKFLOW.md)                               |
 | Act on a control                          | `click` / `type_text` with a fresh `element_token` and exact window target                            | [Workflow](WORKFLOW.md)                               |

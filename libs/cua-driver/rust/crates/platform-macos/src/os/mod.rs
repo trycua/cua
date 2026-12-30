@@ -299,6 +299,12 @@ impl Os for Native {
     fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
         windows::frontmost().unwrap_or_default()
     }
+    fn browser_tabs(
+        &self,
+        query: &cua_driver_core::browser::tabs::BrowserQuery<'_>,
+    ) -> Result<cua_driver_core::browser::tabs::BrowserReport, Refusal> {
+        crate::ax::browser_tabs::inspect(query)
+    }
     fn frontmost_document(&self, pid: u32, window: u64) -> Option<String> {
         windows::document(pid.try_into().ok()?, window.try_into().ok()?)
     }
@@ -422,6 +428,9 @@ impl Os for Native {
     fn acquire_foreground(&self, front: Self::Front) -> Result<Self::ForegroundGuard, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         foreground::acquire(front)
+    }
+    fn launch_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::apps::defaults::fresh_candidates().into()
     }
     fn preferred_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
         crate::apps::defaults::candidates()

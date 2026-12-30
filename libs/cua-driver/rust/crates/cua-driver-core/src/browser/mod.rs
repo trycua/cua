@@ -8,7 +8,10 @@ pub mod cdp;
 pub mod grants;
 mod observe;
 pub mod platform;
+mod products;
+pub use products::BrowserIdentity;
 mod session;
+pub mod tabs;
 mod tools;
 mod view;
 

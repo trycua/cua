@@ -114,7 +114,7 @@ test(
           fixture.on("error", reject)
           fixture.on("message", (message) => {
             if (message.request) requests.push(message.request)
-            if (requests.length === 10) resolve(requests)
+            if (requests.length === 12) resolve(requests)
           })
         }),
     )
@@ -229,6 +229,13 @@ test(
           deliveryMode: InputDeliveryMode.Foreground,
         }),
       )
+      const tabs = await driver.browserWindowTabs(42, 123n)
+      assert.equal(tabs.family, sdk.BrowserEngineFamily.Chromium)
+      assert.equal(tabs.status, sdk.BrowserTabsStatus.Available)
+      assert.equal(tabs.page.host, "example.org")
+      const selected = await driver.selectBrowserTab(42, 123n, tabs.tabs[0].tabRef)
+      assert.equal(selected.tabRef, "native-tab")
+      assert.equal(selected.windowId, 123n)
       await requestsPromise
       driver.uniffiDestroy()
 
@@ -268,6 +275,10 @@ test(
         target: { kind: "desktop", display_id: "primary" },
         delivery_mode: "foreground",
       })
+      assert.equal(requests[10].name, "browser_window_tabs")
+      assert.deepEqual(requests[10].args, { pid: 42, window_id: 123 })
+      assert.equal(requests[11].name, "select_browser_tab")
+      assert.deepEqual(requests[11].args, { pid: 42, window_id: 123, tab_ref: "native-tab" })
       assert.equal(requests[0].name, "get_desktop_state")
       assert.deepEqual(requests[0].args, { session: "node-run", max_image_dimension: 1600 })
       assert.equal(requests[0].client_kind, "typescript_sdk")

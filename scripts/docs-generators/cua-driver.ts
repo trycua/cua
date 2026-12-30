@@ -221,8 +221,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'browser',
     title: 'Browser tools',
-    summary: 'Prepare a browser, bind a window and send CDP commands to a tab',
-    tools: ['get_browser_state', 'browser_prepare', 'browser_cdp'],
+    summary: 'Inspect and select native tabs, prepare a browser and send CDP commands',
+    tools: ['browser_window_tabs', 'select_browser_tab', 'get_browser_state', 'browser_prepare', 'browser_cdp'],
   },
   {
     slug: 'sessions',

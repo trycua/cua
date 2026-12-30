@@ -461,7 +461,8 @@ impl Drop for WindowCall {
 }
 
 pub(crate) fn is_physical_desktop_action(tool: &str) -> bool {
-    cua_driver_contract::is_desktop_action_result_tool(tool) || tool == "bring_to_front"
+    cua_driver_contract::is_desktop_action_result_tool(tool)
+        || matches!(tool, "bring_to_front" | "select_browser_tab")
 }
 
 pub(crate) fn requires_desktop_coordination(

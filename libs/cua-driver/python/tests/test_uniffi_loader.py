@@ -199,7 +199,7 @@ except FileNotFoundError:
             captured: list[dict[str, object]] = []
 
             def serve() -> None:
-                while len(captured) < 3:
+                while len(captured) < 5:
                     connection, _ = listener.accept()
                     with connection:
                         line = connection.makefile("r", encoding="utf-8").readline()
@@ -218,6 +218,17 @@ except FileNotFoundError:
                             captured.append(request)
                             if request["name"] == "get_desktop_state":
                                 structured = {"screenshot_width": 2, "screenshot_height": 2}
+                            elif request["name"] == "browser_window_tabs":
+                                structured = {
+                                    "pid": 42, "window_id": 123, "is_browser": True,
+                                    "product": "helium", "family": "chromium",
+                                    "status": "available", "is_private": False,
+                                    "tabs": [{"tab_ref": "native-tab", "title": "Tab", "active": True}],
+                                    "active_tab_ref": "native-tab",
+                                    "page": {"title": "Tab", "host": "example.org", "url": "https://example.org"},
+                                }
+                            elif request["name"] == "select_browser_tab":
+                                structured = request["args"]
                             elif request["name"] == "parse_visual_regions":
                                 structured = {
                                     "schema": "cua.visual_regions_v1",
@@ -316,6 +327,14 @@ except FileNotFoundError:
                     )
                 )
             )
+            tabs = asyncio.run(driver.browser_window_tabs(42, 123))
+            self.assertIsInstance(tabs, cua_driver.BrowserWindowTabs)
+            self.assertEqual(tabs.family, cua_driver.BrowserEngineFamily.CHROMIUM)
+            self.assertEqual(tabs.status, cua_driver.BrowserTabsStatus.AVAILABLE)
+            self.assertEqual(tabs.page.host, "example.org")
+            selected = asyncio.run(driver.select_browser_tab(42, 123, tabs.tabs[0].tab_ref))
+            self.assertIsInstance(selected, cua_driver.BrowserTabSelection)
+            self.assertEqual(selected.tab_ref, "native-tab")
             server.join(timeout=5)
             listener.close()
 
@@ -353,6 +372,11 @@ except FileNotFoundError:
             captured[2]["args"],
             {"capture_id": "capture-123", "options": {}},
         )
+
+        self.assertEqual(captured[3]["name"], "browser_window_tabs")
+        self.assertEqual(captured[3]["args"], {"pid": 42, "window_id": 123})
+        self.assertEqual(captured[4]["name"], "select_browser_tab")
+        self.assertEqual(captured[4]["args"], {"pid": 42, "window_id": 123, "tab_ref": "native-tab"})
 
     def test_embedded_exclusion_and_lock_surface(self) -> None:
         from cua_driver import (

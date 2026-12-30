@@ -14,6 +14,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+mod browser_tabs;
+pub use browser_tabs::*;
 mod ambient;
 pub use ambient::*;
 pub mod compatibility;
@@ -117,6 +119,8 @@ pub fn remote_tool(name: &str) -> bool {
     matches!(
         name,
         "active_context"
+            | "browser_window_tabs"
+            | "select_browser_tab"
             | "screen_lock"
             | "get_desktop_state"
             | "list_windows"

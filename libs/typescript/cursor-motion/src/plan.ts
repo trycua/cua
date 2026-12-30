@@ -33,10 +33,12 @@ export const DEFAULT_TARGET_PT = 24;
 export const REST_HEADING = Math.PI / 4;
 const ARRIVAL_TOLERANCE_PT = 1;
 const REDUCED_MOTION_MS = 120;
-/** Most samples of a timed move: 10 min at `DT_MS`. A longer one is sampled more coarsely. */
-const MAX_TIMED_SAMPLES = 72_000;
+/** Most samples of a move: 10 min at `DT_MS`. A longer one is sampled more coarsely. */
+const MAX_SAMPLES = 72_000;
 /** `classic` never goes slower, pt/s: near 0 it would take minutes to leave or to arrive. */
 const MIN_CLASSIC_SPEED = 50;
+/** Longest `magnetic` move at its usual speed, pt. A longer one is faster in proportion. */
+const MAGNETIC_CRUISE_PT = 4500;
 
 interface Raw {
   t: number;
@@ -71,7 +73,7 @@ export interface MoveRequest {
 
 function sampleTimed(pos: (tau: number) => Pt, ms: number): Raw[] {
   if (ms < 0) throw new RangeError(`duration must be 0 or more, got ${ms} ms`);
-  const c = Math.min(Math.ceil(ms / DT_MS), MAX_TIMED_SAMPLES);
+  const c = Math.min(Math.ceil(ms / DT_MS), MAX_SAMPLES);
   const n = Math.max(Number.isFinite(c) && c > 0 ? c : 0, 2);
   const out: Raw[] = [];
   for (let i = 0; i <= n; i++) {
@@ -164,6 +166,9 @@ function generateSpec(spec: MotionSpec, c: Ctx): Raw[] {
     case 'spring': {
       const amp = Math.min(st.amount, st.maxPt / Math.max(ctxD(c), 1));
       const glideEnd = st.glideEnd;
+      if (!(glideEnd >= 0 && glideEnd <= 1)) {
+        throw new RangeError(`settle.glideEnd must be from 0 to 1, got ${glideEnd}`);
+      }
       const profile = wobbleProfile(
         (t) => ease(Math.min(t / glideEnd, 1)),
         amp,
@@ -182,16 +187,17 @@ function magnetic(c: Ctx): [Raw[], number] {
   const radius = Math.min(40, len * 0.5);
   const pull = 0.45;
   const enterSpeed = 300;
+  const pace = Math.max(len / MAGNETIC_CRUISE_PT, 1);
   const out: Raw[] = [{ t: 0, x: c.from.x, y: c.from.y }];
   let s = 0;
   let v = 0;
   let t = 0;
   let snap: number | null = null;
   const dt = DT_MS / 1000;
-  while (s < len && t < 4) {
+  while (s < len && out.length < MAX_SAMPLES) {
     const rem = len - s;
     if (rem > radius) {
-      v = Math.min(1500, v + 7000 * dt, enterSpeed + 5.5 * (rem - radius));
+      v = Math.min(1500 * pace, v + 7000 * pace * dt, enterSpeed + 5.5 * (rem - radius));
     } else {
       if (snap === null) snap = t * 1000;
       v += 26000 * pull * (radius / Math.max(rem, 6)) * dt;
@@ -261,13 +267,6 @@ export function adaptivePick(c: Ctx): 'precise_click' | 'keynote_swoop' | 'fitts
   return 'fitts_minjerk';
 }
 
-function retime(samples: Raw[], targetMs: number) {
-  const total = samples.length ? samples[samples.length - 1]!.t : 0;
-  if (Number.isNaN(total) || total <= 0 || samples.length < 3) return;
-  const k = targetMs / total;
-  for (const s of samples) s.t *= k;
-}
-
 function applyTiming(
   samples: Raw[],
   events: number[],
@@ -290,7 +289,8 @@ function applyTiming(
     want = floor;
   }
   if (total > 0) {
-    retime(samples, want);
+    const k = want / total;
+    for (const s of samples) s.t *= k;
     for (let i = 0; i < events.length; i++) events[i] = (events[i]! * want) / total;
   }
 }
@@ -461,6 +461,8 @@ export function planMove(params: Partial<MotionParams>, req: MoveRequest): Traje
   const legacy = p.timing === 'native' || p.timing === DEFAULT_PARAMS.timing;
   const timing: MotionTiming = legacy && p.glideDurationMs > 0 ? 'fixed' : p.timing;
   if (req.reducedMotion) return reduced(q, p.style);
+  const knobs = Object.values(p).filter((v) => typeof v === 'number');
+  requireFinite('params', ...knobs);
   if (p.style === 'classic') return planClassic(p, q, timing, fixedMs);
   let spec = specForStyle(p.style, p);
   const floor = timingFloorMs(timing);
@@ -512,6 +514,7 @@ function planClassic(
 ): Trajectory {
   const K = 400;
   const OVERSHOOT = 0.8;
+  if (p.spring < 0) throw new RangeError(`spring must be 0 or more, got ${p.spring}`);
   const springC = (17 * p.spring) / 0.72;
   const dt = DT_MS / 1000;
   const [ax, ay] = anchorForPointer(q.from.x, q.from.y, q.fromHeading);
@@ -536,17 +539,17 @@ function planClassic(
   let d = 0;
   let t = 0;
   let speed = 0;
-  let guard = 0;
-  while (d < pathLen && guard < 20000) {
-    guard++;
+  const slowest = fixed ? fixedMs / 1000 : pathLen / MIN_CLASSIC_SPEED;
+  const step = Math.max(dt, slowest / MAX_SAMPLES);
+  while (d < pathLen) {
     const u = Math.min(d / pathLen, 1);
     const profile = (30 * u * u * (1 - u) * (1 - u)) / 1.875;
     const floor = u < 0.5 ? p.minStartSpeed : p.minEndSpeed;
     speed = fixed
       ? pathLen / (fixedMs / 1000)
       : Math.max(floor + (p.peakSpeed - floor) * profile, MIN_CLASSIC_SPEED);
-    d += speed * dt;
-    t += dt;
+    d += speed * step;
+    t += step;
     if (d >= pathLen) break;
     const s = path.sample(d);
     push(t, s.x, s.y, s.heading + Math.PI);

@@ -15,5 +15,9 @@ pip install "cua-bench-rl[tinker]"  # + the Tinker GRPO trainer
 python -m cua_bench_rl.workers.worker_server --port 8001
 ```
 
+Rollouts run `cb`, which loads the agent from the Python environment it is
+installed in. The trainer's default agent, `opencua`, needs `cua-agent` there:
+`pip install cua-agent`.
+
 Tests: `uv run --extra dev pytest` (hermetic; the torch dataloader tests run
 when torch is installed).

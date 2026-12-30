@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.5...cua-spacesd-v0.28.6) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** bound process scrollback and the phone log, keep state out of shared temp ([#11494](https://github.com/trycua/cua/issues/11494)) ([9f80b56](https://github.com/trycua/cua/commit/9f80b56b04994518299b38dd099fcb8e011dcd07))
+
 ## [0.28.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.4...cua-spacesd-v0.28.5) (2026-12-30)
 
 

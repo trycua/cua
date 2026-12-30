@@ -463,6 +463,15 @@ pub(crate) fn click_focused(
             let (x, y) = at.point;
             libei::wait_pointer_ready()?;
             if let Some(target) = req.target {
+                // The caller's guard already holds the window's input gate, and
+                // only one can be armed: take the front again inside it.
+                if req
+                    .gate
+                    .is_some_and(|gate| gate.window() == Some(target.id))
+                {
+                    activate_window_for_input(req, target.id)?;
+                    return libei_click(req, x, y, count, button);
+                }
                 let mode = crate::interaction::session_policy().click_of(button);
                 let options = crate::input::ForegroundOptions::pointer();
                 return crate::interaction::ForegroundGuard::acquire(req, target, options, mode)?

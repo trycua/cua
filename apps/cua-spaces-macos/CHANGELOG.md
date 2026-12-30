@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.58](https://github.com/trycua/cua/compare/cua-spaces-v0.46.57...cua-spaces-v0.46.58) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-auth:** keep deleted keys deleted, sessions alive on a 401 and local tokens local ([#11496](https://github.com/trycua/cua/issues/11496)) ([b7c44cd](https://github.com/trycua/cua/commit/b7c44cd4c5ca4c37797c811396bcff1de72e7d01))
+* **cua-spaces:** leave no host Space running unrecorded or undeletable ([#11495](https://github.com/trycua/cua/issues/11495)) ([2df6911](https://github.com/trycua/cua/commit/2df69119daa65a460bb7811beadd6b355bfc8ccc))
+* **spacesd-client:** bound gRPC-Web frames, keep TLS for any scheme spelling, hide secrets ([#11497](https://github.com/trycua/cua/issues/11497)) ([07e45da](https://github.com/trycua/cua/commit/07e45dac86c505b527e1f1be42723c3666a96f2e))
+
 ## [0.46.57](https://github.com/trycua/cua/compare/cua-spaces-v0.46.56...cua-spaces-v0.46.57) (2026-12-30)
 
 

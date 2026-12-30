@@ -536,7 +536,8 @@ impl Drive {
         Ok(())
     }
 
-    fn live_grants(&self) -> Vec<Grant> {
+    /// The grants that count now.
+    pub(crate) fn live_grants(&self) -> Vec<Grant> {
         let now = now_ms();
         self.grants()
             .unwrap_or_default()
@@ -1261,7 +1262,10 @@ impl Session {
                 "names starting with {INTERNAL_PREFIX} are reserved"
             )));
         }
-        if matches!(path::area(&folder), Area::Root) {
+        // In any spelling: on a disk that ignores case `Public/` is `public/`.
+        let areas = [path::PUBLIC, path::VOLUMES, path::AGENTS, path::SPACES];
+        let fold = format!("{}/", path::fold_component(folder.trim_end_matches('/')));
+        if folder.is_empty() || areas.contains(&fold.as_str()) {
             return Err(Error::Invalid(format!(
                 "{folder:?} is not a folder to remove"
             )));
@@ -2006,8 +2010,9 @@ mod tests {
         // The deleted file is restorable.
         assert!(!user.history("volumes/gone/a.txt").await.unwrap().is_empty());
         // The root and the areas are not a volume.
-        assert!(user.remove_tree("").await.is_err());
-        assert!(user.remove_tree("spaces/").await.is_err());
+        for area in ["", "spaces/", "agents/", "volumes/", "public", "Public/"] {
+            assert!(user.remove_tree(area).await.is_err(), "{area:?}");
+        }
         // A Space cannot remove a tree it only reads.
         let s = d.session(
             Context::space("local:w").with_mounts(vec![mount("volumes/kept/", Mode::Read)]),

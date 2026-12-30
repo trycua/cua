@@ -9,7 +9,7 @@
 //! says the end moved. A subscriber slower than the producer by more than the
 //! ring size loses the evicted bytes, and the gap is visible to its client
 //! through `ProcessData.offset`. Memory is bounded by the ring, never by the
-//! number or speed of subscribers.
+//! size of the writes (see [`BYTES_PER_CHUNK`]) or the number or speed of subscribers.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -17,6 +17,14 @@ use std::sync::Mutex;
 use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
+
+/// A chunk costs about this much (its slot and the smallest allocation)
+/// however few bytes it holds, so the ring keeps at most one per this many
+/// bytes of capacity: a program that writes a byte to each stream in turn
+/// would otherwise hold many times the capacity.
+const BYTES_PER_CHUNK: u64 = 64;
+/// Chunks a ring of any capacity may keep.
+const MIN_CHUNKS: u64 = 1024;
 
 /// Which stream a chunk came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +172,11 @@ impl Output {
                     state.start += excess;
                 }
             }
+            let max_chunks = (state.capacity / BYTES_PER_CHUNK).max(MIN_CHUNKS);
+            while state.chunks.len() as u64 > max_chunks {
+                let front = state.chunks.pop_front().expect("non-empty ring");
+                state.start += front.data.len() as u64;
+            }
             state.end
         };
         self.progress.send_modify(|p| p.end = end);
@@ -299,6 +312,31 @@ mod tests {
         assert_eq!(batch.chunks.len(), 2);
         assert_eq!(&batch.chunks[0].data[..], b"o1o2");
         assert_eq!(batch.chunks[1].offset, 4);
+    }
+
+    /// Alternating streams never coalesce, and each chunk costs its slot and
+    /// its allocation however few bytes it holds.
+    #[test]
+    fn tiny_alternating_writes_do_not_outgrow_the_ring() {
+        const CAPACITY: u64 = 256 * 1024;
+        let ring = Output::new(CAPACITY);
+        for i in 0..CAPACITY {
+            let kind = [OutKind::Stdout, OutKind::Stderr][(i % 2) as usize];
+            ring.push(kind, Bytes::copy_from_slice(b"x"));
+        }
+        let (slots, held) = {
+            let state = ring.state.lock().unwrap();
+            (state.chunks.capacity(), state.chunks.len())
+        };
+        let memory = slots * std::mem::size_of::<Chunk>() + held * 16;
+        assert!(memory as u64 <= 2 * CAPACITY, "{memory} bytes held");
+        // What was evicted shows as a gap, and the rest is intact.
+        let (start, end) = ring.bounds();
+        assert_eq!(end, CAPACITY);
+        let batch = ring.read_from(0, CAPACITY as usize);
+        assert_eq!(batch.chunks[0].offset, start);
+        assert_eq!(text(&batch).len() as u64, end - start);
+        assert_eq!(batch.next, end);
     }
 
     #[test]

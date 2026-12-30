@@ -26,7 +26,8 @@
 //! - **The audit log.** `audit.jsonl`: when a phone first looked at, or
 //!   touched, this computer (once a minute per phone and scope), every refusal
 //!   (rate limited), and every switch of the kill switch. Time, event,
-//!   account, device. No token, ticket or key is ever written.
+//!   account, device. No token, ticket or key is ever written. Past
+//!   [`access_log::MAX_BYTES`] it is rotated to `audit.jsonl.1`.
 //!
 //! The state is a folder, `0700`, of small files `0600`. The whole feature is
 //! the experiment `mobile` ([`mobile_enabled`]): while it is off, this
@@ -37,6 +38,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::access_log::{self, clip, rotated};
 
 /// A phone's use of this computer is logged no more often than this.
 const USE_LOG_SECS: u64 = 60;
@@ -146,8 +149,8 @@ impl PhoneControl {
 
     fn audit(&self, event: &str, account: &str, device: &str, detail: &str) {
         let line = serde_json::json!({
-            "t": now_secs(), "event": event, "account": account, "device": device,
-            "detail": detail,
+            "t": now_secs(), "event": event, "account": clip(account),
+            "device": clip(device), "detail": clip(detail),
         });
         let _ = (|| -> std::io::Result<()> {
             make_private_dir(&self.dir)?;
@@ -159,22 +162,16 @@ impl PhoneControl {
     /// Logs that a phone looked at, or touched, this computer (at most once a
     /// minute per phone and scope).
     pub fn note_use(&self, account: &str, device: &str, scope: Scope) {
-        let key = format!("{}:{device}", scope.event());
-        let mut used = self.used.lock().expect("phone use");
-        let now = Instant::now();
-        let due = used
-            .get(&key)
-            .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(USE_LOG_SECS));
-        if due {
-            used.insert(key, now);
-            drop(used);
-            self.audit(scope.event(), account, device, "");
-        }
+        self.note(scope.event(), account, device, "");
     }
 
     /// Logs a refused call (rate limited like a use).
     pub fn note_refused(&self, account: &str, device: &str, what: &str) {
-        let key = format!("refused:{device}");
+        self.note("phone_refused", account, device, what);
+    }
+
+    fn note(&self, event: &str, account: &str, device: &str, detail: &str) {
+        let key = format!("{event}:{device}");
         let mut used = self.used.lock().expect("phone use");
         let now = Instant::now();
         let due = used
@@ -182,14 +179,27 @@ impl PhoneControl {
             .is_none_or(|t| now.duration_since(*t) >= Duration::from_secs(USE_LOG_SECS));
         if due {
             used.insert(key, now);
-            drop(used);
-            self.audit("phone_refused", account, device, what);
+            // Still locked: two calls rotating at once would lose a file.
+            self.rotate();
+            self.audit(event, account, device, detail);
         }
     }
 
-    /// The last `n` audit lines.
+    fn rotate(&self) {
+        let path = self.audit_path();
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() >= access_log::MAX_BYTES) {
+            if let Err(e) = std::fs::rename(&path, rotated(&path)) {
+                tracing::warn!(path = %path.display(), error = %e, "phone log not rotated");
+            }
+        }
+    }
+
+    /// The last `n` audit lines (the rotated file's included).
     pub fn audit_tail(&self, n: usize) -> Vec<String> {
-        let text = std::fs::read_to_string(self.audit_path()).unwrap_or_default();
+        let path = self.audit_path();
+        let text = [rotated(&path), path]
+            .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+            .concat();
         let lines: Vec<&str> = text.lines().collect();
         lines[lines.len().saturating_sub(n)..]
             .iter()
@@ -348,6 +358,32 @@ mod tests {
         // Another phone is its own line.
         s.note_use("acct", "dev_2", Scope::View);
         assert_eq!(s.audit_tail(50).len(), 4);
+    }
+
+    #[test]
+    fn the_log_is_rotated_and_read_across_the_rotation() {
+        use crate::access_log::{rotated, MAX_BYTES};
+        let (_d, s) = store();
+        s.note_use("acct", "dev_old", Scope::View);
+        let line = std::fs::read_to_string(s.audit_path()).unwrap();
+        let full = line.repeat(MAX_BYTES as usize / line.len() + 1);
+        std::fs::write(s.audit_path(), full).unwrap();
+        s.note_use("acct", "dev_new", Scope::View);
+        let size = std::fs::metadata(s.audit_path()).unwrap().len();
+        assert!(size < MAX_BYTES, "the log grew to {size} bytes");
+        assert!(rotated(&s.audit_path()).exists());
+        let tail = s.audit_tail(2);
+        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert!(tail[0].contains("dev_old") && tail[1].contains("dev_new"));
+    }
+
+    /// The method comes from the request's path, which the phone writes.
+    #[test]
+    fn a_refused_call_cannot_write_a_long_line() {
+        let (_d, s) = store();
+        s.note_refused("acct", "dev_1", &"A".repeat(16 * 1024));
+        let log = s.audit_tail(1);
+        assert!(log[0].len() < 1024, "a line of {} bytes", log[0].len());
     }
 
     #[test]

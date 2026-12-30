@@ -63,16 +63,13 @@ pub fn is_platform_resolver(ip: IpAddr) -> bool {
         .any(|r| r == ip)
 }
 
-/// Whether `ip` is a cloud metadata endpoint ([`crate::network::METADATA`]).
+/// Whether `ip` is a cloud metadata endpoint ([`crate::network::metadata_nets`]).
 /// Those are denied to every Space before any resolver is allowed, so a
 /// resolver there would be written into the guest and never answer. It is
 /// the only resolver of a GitHub-hosted runner (Azure answers DNS at
 /// `168.63.129.16`, behind the `127.0.0.53` stub); see [`usable`].
 fn is_metadata(ip: IpAddr) -> bool {
-    crate::network::METADATA
-        .iter()
-        .filter_map(|n| crate::egress::Net::parse(n).ok())
-        .any(|n| n.contains(ip))
+    crate::network::metadata_nets().any(|n| n.contains(ip))
 }
 
 /// Whether a guest could send DNS to `ip`.
@@ -257,7 +254,10 @@ mod tests {
         // resolver, an IPv4-mapped form, loopback and link-local servers.
         for m in [
             "169.254.170.2",
+            "169.254.170.23",
+            "fd00:ec2::23",
             "fd00:ec2::254",
+            "fd20:ce::254",
             "100.100.100.200",
             "169.254.169.252",
             "::ffff:168.63.129.16",

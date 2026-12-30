@@ -110,6 +110,73 @@ fn internet_reaches_the_internet_and_its_tree_only() {
     );
 }
 
+/// Every cloud's metadata and credentials endpoint, as the Go gateway
+/// (`libs/cua/netgw`) lists them.
+fn metadata_endpoints() -> [String; 8] {
+    [
+        "169.254.169.254".to_string(),
+        "169.254.170.2".to_string(),
+        "169.254.170.23".to_string(),
+        "168.63.129.16".to_string(),
+        Ipv4Addr::new(100, 100, 100, 200).to_string(),
+        "fd00:ec2::23".to_string(),
+        "fd00:ec2::254".to_string(),
+        "fd20:ce::254".to_string(),
+    ]
+}
+
+/// `lan` opens link-local and unique local addresses, where most of these
+/// are, and a user can allow one by name: the metadata deny still wins.
+#[test]
+fn no_setting_opens_a_metadata_endpoint() {
+    let endpoints = metadata_endpoints();
+    let endpoint_refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
+    let mut all = vec![
+        NetworkSettings::internet(),
+        NetworkSettings::preset(NetworkPreset::Lan),
+        NetworkSettings::preset(NetworkPreset::Unprotected),
+        custom(
+            NetworkPreset::Internet,
+            &["all", "169.254.0.0/16", "fc00::/7"],
+            &[],
+        ),
+        custom(NetworkPreset::None, &endpoint_refs, &[]),
+    ];
+    all.push(NetworkSettings {
+        all_localhost_ports: true,
+        ..localhost(&[])
+    });
+    for s in &all {
+        let r = secure(s);
+        for &a in &endpoint_refs {
+            let mut forms = vec![ip(a)];
+            if let IpAddr::V4(v4) = ip(a) {
+                forms.push(IpAddr::V6(v4.to_ipv6_mapped()));
+            }
+            for form in forms {
+                for (proto, port) in [(Proto::Tcp, 80), (Proto::Tcp, 443), (Proto::Udp, 53)] {
+                    assert!(!r.allows_port(form, proto, port), "{s:?} {form} {port}");
+                }
+                assert_eq!(
+                    r.decide(form, Some(Proto::Tcp), Some(80)).map(|r| r.reason),
+                    Some(Reason::PlatformMetadata),
+                    "{s:?} {form}"
+                );
+            }
+        }
+    }
+    // The neighbours of the exact addresses stay open to `lan`.
+    let lan = secure(&NetworkSettings::preset(NetworkPreset::Lan));
+    for a in [
+        "169.254.170.22",
+        "169.254.170.24",
+        "fd00:ec2::24",
+        "fd20:ce::253",
+    ] {
+        assert!(lan.allows(ip(a)), "{a}");
+    }
+}
+
 #[test]
 fn platform_denies_beat_every_preset_and_user_rule() {
     let wide = custom(
@@ -377,12 +444,14 @@ fn rules_json_is_the_stable_contract() {
         json["rules"][0],
         serde_json::json!({"net": "169.254.169.254/32", "accept": false, "reason": "platform:metadata"})
     );
+    // After the metadata denies.
+    let next = metadata_endpoints().len();
     assert_eq!(
-        json["rules"][5],
+        json["rules"][next],
         serde_json::json!({"net": "10.0.2.3/32", "ports": [53], "accept": true, "reason": "allow:resolver"})
     );
     assert_eq!(
-        json["rules"][6],
+        json["rules"][next + 1],
         serde_json::json!({"net": "10.0.2.2/32", "ports": [5432], "accept": true, "reason": "preset:localhost"})
     );
     let back: Rules = serde_json::from_value(json.clone()).unwrap();
@@ -579,12 +648,15 @@ fn plan_fails_closed() {
 
 // ----------------------------------------------------------- properties
 
-const PROBES: [&str; 22] = [
+const PROBES: [&str; 25] = [
     "1.1.1.1",
     "8.8.8.8",
     "2606:4700::1111",
     "169.254.169.254",
+    "169.254.170.23",
+    "fd00:ec2::23",
     "fd00:ec2::254",
+    "fd20:ce::254",
     "10.0.2.2",
     "10.0.2.3",
     "10.0.2.50",
@@ -709,8 +781,11 @@ proptest! {
             }
         }
         // And whatever is asked, the platform denies hold.
-        for probe in ["169.254.169.254", "fd00:ec2::254", "172.30.1.9"] {
-            prop_assert!(!asked.allows_port(ip(probe), Proto::Tcp, 80));
+        for probe in metadata_endpoints()
+            .into_iter()
+            .chain(["172.30.1.9".to_string()])
+        {
+            prop_assert!(!asked.allows_port(ip(&probe), Proto::Tcp, 80));
         }
         for host in ["10.0.2.2", "192.168.1.20"] {
             prop_assert!(!asked.allows_port(ip(host), Proto::Tcp, 3200));

@@ -18,6 +18,8 @@
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
+use cua_vmm::network::{METADATA_V4, METADATA_V6};
+use cua_vmm::resolver::is_platform_resolver;
 
 use crate::relay::Join;
 
@@ -28,18 +30,41 @@ pub const CONTAINER: &str = "cua-sandbox";
 /// relay files are theirs, readable by nobody else.
 pub const GUEST_UID: u32 = 1000;
 
-/// The Docker drop-in that keeps containers from the metadata service
-/// (169.254.169.254) but lets DNS through (Compute Engine's resolver is that
-/// address). `-I` inserts at the top, so the DNS exceptions go in last.
+/// The Docker drop-in that keeps containers from every cloud's metadata
+/// service ([`METADATA_V4`], [`METADATA_V6`]) but lets DNS through to the two
+/// that are also their cloud's resolver (Compute Engine's and Azure's). `-I`
+/// inserts at the top, so the DNS exceptions go in last.
 ///
 /// They go in before Docker starts (it keeps the chain it finds): after a
 /// reboot it starts the sandbox's container as it comes up. Only making the
 /// chain may fail (it is there already); without the rules Docker stays down.
-pub const METADATA_RULES: &str = "[Service]\n\
-     ExecStartPre=-/sbin/iptables -w -N DOCKER-USER\n\
-     ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d 169.254.169.254 -j DROP\n\
-     ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d 169.254.169.254 -p udp --dport 53 -j RETURN\n\
-     ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d 169.254.169.254 -p tcp --dport 53 -j RETURN\n";
+/// A computer without `ip6tables` has no IPv6 rules, as with the network
+/// guard ([`crate::hostnet`]).
+pub fn metadata_rules() -> String {
+    let mut s = String::from("[Service]\nExecStartPre=-/sbin/iptables -w -N DOCKER-USER\n");
+    let v4 = "ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d";
+    for net in METADATA_V4 {
+        s.push_str(&format!("{v4} {net} -j DROP\n"));
+    }
+    for net in METADATA_V4 {
+        let ip = net.trim_end_matches("/32").parse();
+        if ip.is_ok_and(is_platform_resolver) {
+            for proto in ["udp", "tcp"] {
+                s.push_str(&format!("{v4} {net} -p {proto} --dport 53 -j RETURN\n"));
+            }
+        }
+    }
+    let have = "command -v ip6tables >/dev/null || exit 0";
+    s.push_str(&format!(
+        "ExecStartPre=-/bin/sh -c '{have}; ip6tables -w -N DOCKER-USER'\n"
+    ));
+    for net in METADATA_V6 {
+        s.push_str(&format!(
+            "ExecStartPre=/bin/sh -c '{have}; ip6tables -w -I DOCKER-USER -d {net} -j DROP'\n"
+        ));
+    }
+    s
+}
 
 /// The environment variables a Linux image's start script reads extra
 /// driver arguments from, newest spelling first.
@@ -315,13 +340,13 @@ pub fn cloud_init(boot: &VmBoot<'_>) -> String {
     y.push_str(&file("/etc/systemd/system/cua-expire.timer", "0644", timer));
     // Before every Docker start (reboots, stop and start): the sandbox cannot
     // read the cloud's metadata service (the user data holds its tokens),
-    // except DNS, which Compute Engine serves at the same address. (Under
+    // except DNS, which Compute Engine and Azure serve at the same address. (Under
     // Secure Spaces the computer's network guard does this, and more.)
     if !boot.net_guard {
         y.push_str(&file(
             "/etc/systemd/system/docker.service.d/cua-metadata.conf",
             "0644",
-            METADATA_RULES,
+            &metadata_rules(),
         ));
     }
     y.push_str(&file(
@@ -449,7 +474,44 @@ mod tests {
         let chain = rules.find("ExecStartPre=-/sbin/iptables -w -N DOCKER-USER");
         assert!(chain.unwrap() < drop, "{rules}");
         assert!(!rules.contains("ExecStartPost"), "{rules}");
-        assert_eq!(rules.matches("ExecStartPre=/sbin/iptables").count(), 3);
+        // Every cloud's endpoints, and DNS only at the two that serve it.
+        let of = |start: &str, end: &str| -> Vec<String> {
+            rules
+                .lines()
+                .filter_map(|l| l.strip_prefix(start)?.strip_suffix(end))
+                .map(str::to_string)
+                .collect()
+        };
+        let v4 = "ExecStartPre=/sbin/iptables -w -I DOCKER-USER -d ";
+        let alibaba_v4 = format!("{}/32", std::net::Ipv4Addr::new(100, 100, 100, 200));
+        assert_eq!(
+            of(v4, " -j DROP"),
+            [
+                "169.254.169.254/32",
+                "169.254.170.2/32",
+                "169.254.170.23/32",
+                "168.63.129.16/32",
+                alibaba_v4.as_str(),
+            ]
+        );
+        for proto in ["udp", "tcp"] {
+            assert_eq!(
+                of(v4, &format!(" -p {proto} --dport 53 -j RETURN")),
+                ["169.254.169.254/32", "168.63.129.16/32"]
+            );
+        }
+        // `-I` puts the last rule first: the DNS exceptions go in after
+        // every IPv4 drop.
+        assert!(
+            !rules[dns..]
+                .lines()
+                .any(|l| l.starts_with(v4) && l.ends_with("-j DROP"))
+        );
+        for net in ["fd00:ec2::23/128", "fd00:ec2::254/128", "fd20:ce::254/128"] {
+            let want = format!("ip6tables -w -I DOCKER-USER -d {net} -j DROP");
+            assert!(rules.contains(&want), "missing {want}: {rules}");
+        }
+        assert!(y.len() < 16 * 1024, "{}", y.len());
         let script = decode(&y, "/usr/local/sbin/cua-first-boot");
         assert!(!script.contains("cua-host-net"), "{script}");
         assert!(!script.contains("-p 26500-26515"), "{script}");

@@ -652,6 +652,8 @@ impl<O: Os> Session<O> {
         if let Some(policy) = policy.filter(|_| physical) {
             policy.admit(&self.os, &command).map_err(ToolResult::from)?;
         }
+        let locked_window_input = O::PLATFORM == cua_driver_contract::Platform::Macos
+            && command.admits_locked_window_input();
         if physical
             || matches!(
                 command.name.as_str(),
@@ -669,7 +671,10 @@ impl<O: Os> Session<O> {
             } else {
                 crate::screen_lock::LockScope::Capture
             };
-            if let Some(check) = &self.driver.services.lock_probe {
+            if locked_window_input {
+                // The macOS adapter gate validates locked_input against the
+                // target window before sending keys.
+            } else if let Some(check) = &self.driver.services.lock_probe {
                 check(&scope).map_err(ToolResult::from)?
             } else {
                 crate::screen_lock::admit(scope, &self.os.lock_state(), None)
@@ -916,6 +921,17 @@ impl<A> Source<A> {
         }
     }
 }
+fn locked_window_keyboard<O: Os, T>(input: &Input<O, T>) -> bool {
+    !input.desktop
+        && !input.call.desktop_scope
+        && !input.call.desktop_frame
+        && input.pid > 0
+        && input.window_id.is_some_and(|window| window > 0)
+        && input.point.is_none()
+        && matches!(input.element, crate::element_token::ResolvedElement::None)
+        && input.call.delivery.is_background()
+}
+
 impl<O: Os> Command<O> {
     /// The window this command acts on. A token names its element's window
     /// even when the call leaves `window_id` out.
@@ -948,6 +964,16 @@ impl<O: Os> Command<O> {
             _ => u32::try_from(self.target.pid?).ok()?,
         };
         (pid > 0).then_some(pid)
+    }
+
+    fn admits_locked_window_input(&self) -> bool {
+        use crate::engine::NativeCommand as N;
+        let keyboard = match &self.body {
+            Body::Native(N::Key(input)) => input.action.locked && locked_window_keyboard(input),
+            Body::Native(N::Text(input)) => input.action.locked && locked_window_keyboard(input),
+            _ => false,
+        };
+        keyboard && self.target.scope == crate::screen_lock::LockScope::TargetBoundInput
     }
 
     fn window_input(&self) -> Option<crate::os::WindowInput> {
@@ -1413,6 +1439,104 @@ resources:
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn locked_window_input_reaches_the_macos_adapter_gate() {
+        fn locked_driver<O: Os>(os: O) -> Arc<Driver<O>> {
+            let mut driver = Driver::new(os, Default::default());
+            driver.services.lock_probe = Some(Arc::new(|scope: &crate::screen_lock::LockScope| {
+                crate::screen_lock::admit(
+                    *scope,
+                    &crate::screen_lock::LockState::Locked("fixture locked".into()),
+                    None,
+                )
+                .map_err(crate::os::Refusal::from)
+            }));
+            Arc::new(driver)
+        }
+        fn is_screen_locked(result: &Result<Outcome, Refusal>) -> bool {
+            matches!(
+                result,
+                Err(Refusal::Failed(result))
+                    if result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|fields| fields["code"].as_str())
+                        == Some("screen_locked")
+            )
+        }
+
+        type Mac = crate::engine::observe::window::tests::Fake<'m'>;
+        let session = locked_driver(Mac::default()).session(Default::default());
+        let text = session
+            .run(decoded(
+                &session.os,
+                Operation::TypeText,
+                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true}),
+            ))
+            .await;
+        assert!(!is_screen_locked(&text));
+        let key = session
+            .run(decoded(
+                &session.os,
+                Operation::PressKey,
+                json!({"pid": 7, "window_id": 9, "key": "return", "locked_input": true}),
+            ))
+            .await;
+        assert!(!is_screen_locked(&key));
+
+        let token = crate::element_token::token_for(
+            session
+                .snapshots
+                .rows
+                .publish(7, 9, crate::snapshot_test_support::Payload(vec![1])),
+            0,
+        );
+        for (op, args) in [
+            (
+                Operation::TypeText,
+                json!({"pid": 7, "window_id": 9, "text": "hello"}),
+            ),
+            (
+                Operation::TypeText,
+                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true, "x": 10, "y": 20}),
+            ),
+            (
+                Operation::TypeText,
+                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true, "delivery_mode": "foreground"}),
+            ),
+            (
+                Operation::TypeText,
+                json!({"pid": 7, "text": "hello", "locked_input": true}),
+            ),
+            (
+                Operation::TypeText,
+                json!({"pid": 7, "window_id": 9, "scope": "desktop", "text": "hello", "locked_input": true}),
+            ),
+            (
+                Operation::TypeText,
+                json!({"pid": 7, "element_token": token, "text": "hello", "locked_input": true}),
+            ),
+            (
+                Operation::PressKey,
+                json!({"pid": 7, "window_id": 9, "key": "return", "locked_input": true, "x": 10, "y": 20}),
+            ),
+        ] {
+            let result = session.run(decoded(&session.os, op, args.clone())).await;
+            assert!(is_screen_locked(&result), "{} {args}", op.name());
+        }
+
+        type Linux = crate::engine::observe::window::tests::Fake<'l'>;
+        let linux = locked_driver(Linux::default()).session(Default::default());
+        let refused = linux
+            .run(decoded(
+                &linux.os,
+                Operation::TypeText,
+                json!({"pid": 7, "window_id": 9, "text": "hello", "locked_input": true}),
+            ))
+            .await;
+        assert!(is_screen_locked(&refused));
     }
 
     #[tokio::test]

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.44](https://github.com/trycua/cua/compare/cua-spaces-v0.46.43...cua-spaces-v0.46.44) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spaces-web, installers:** drop late answers and install, update and remove cleanly ([#11321](https://github.com/trycua/cua/issues/11321)) ([e77de4f](https://github.com/trycua/cua/commit/e77de4f9a7c54010d9d2ed3257c2cbf34a4de5f6))
+* **spaces-macos:** bundle cua 0.36.18 in Cua Spaces ([#11315](https://github.com/trycua/cua/issues/11315)) ([e8a1603](https://github.com/trycua/cua/commit/e8a16039a778f09789bb4965bd9a16c770332adf))
+* **spaces-swift:** keep replaced tokens, run metadata and printed secrets safe in the Swift packages ([#11318](https://github.com/trycua/cua/issues/11318)) ([48eebb9](https://github.com/trycua/cua/commit/48eebb9771ce7eb0fd4888e5e61f0f99443ecb8e))
+
 ## [0.46.43](https://github.com/trycua/cua/compare/cua-spaces-v0.46.42...cua-spaces-v0.46.43) (2026-12-29)
 
 

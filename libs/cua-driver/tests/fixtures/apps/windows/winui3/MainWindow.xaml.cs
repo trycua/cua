@@ -14,6 +14,7 @@ public sealed partial class MainWindow : Window
 {
     private int _counter;
     private int _clickCount;
+    private int _menuItemCount;
     private DateTime _lastClickTime = DateTime.MinValue;
     private readonly string? _fixtureStatePath = Environment.GetEnvironmentVariable("CUA_E2E_FIXTURE_STATE_PATH");
     private DispatcherQueueTimer? _fixtureStateTimer;
@@ -54,6 +55,12 @@ public sealed partial class MainWindow : Window
         // Button.Flyout is wired declaratively — XAML auto-opens on click. This
         // handler intentionally left empty so the flyout's default behavior
         // (open, raise UIA Window-opened event) drives the test.
+    }
+
+    private void OnMenuItemClick(object sender, RoutedEventArgs e)
+    {
+        _menuItemCount++;
+        ScheduleFixtureStatePublish();
     }
 
     private void OnOpenPopupClick(object sender, RoutedEventArgs e)
@@ -107,6 +114,7 @@ public sealed partial class MainWindow : Window
             ["txt-input"] = new { text = TxtInput?.Text ?? "" },
             ["txt-multiline-input"] = new { text = TxtMultilineInput?.Text ?? "" },
             ["txt-selectable-selection"] = new { text = TxtSelectable?.SelectedText ?? "" },
+            ["menu-item-run"] = new { text = _menuItemCount.ToString() },
         };
         try
         {

@@ -487,6 +487,103 @@ impl Spaces {
     }
 }
 
+/// A local Space a create made and nothing keeps yet. Unless it is
+/// [kept](Unkept::keep) it is deleted, whether the create failed or its
+/// future was dropped (a closed request): nobody else knows of it.
+pub(crate) struct Unkept {
+    spaces: Spaces,
+    id: String,
+    made: Made,
+}
+
+impl Unkept {
+    pub(crate) fn new(spaces: &Spaces, id: &str) -> Self {
+        Self {
+            spaces: spaces.clone(),
+            id: id.to_string(),
+            made: spaces.local_take(id),
+        }
+    }
+
+    /// Something records the Space now.
+    pub(crate) fn keep(mut self) {
+        self.made = None;
+    }
+
+    pub(crate) async fn discard(mut self) {
+        discard(&self.spaces, &self.id, &self.made).await;
+        self.made = None;
+    }
+}
+
+impl Drop for Unkept {
+    fn drop(&mut self) {
+        let made = self.made.take();
+        if made.is_none() {
+            return;
+        }
+        let (spaces, id) = (self.spaces.clone(), std::mem::take(&mut self.id));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { discard(&spaces, &id, &made).await });
+        }
+    }
+}
+
+/// Removes what a create that failed later made, and only that: a Space
+/// that has its name by now is left alone.
+async fn discard(spaces: &Spaces, id: &str, made: &Made) {
+    if made.is_none() {
+        return;
+    }
+    let now = spaces.local_take(id);
+    if now.is_some() && now != *made {
+        tracing::warn!(space = %id, "a failed create's Space is no longer the one it made; left alone");
+        return;
+    }
+    spaces.inner.forwards.close(id);
+    if now.is_some()
+        && let Err(e) = spaces.delete(id).await
+    {
+        tracing::warn!(space = %id, "could not delete the Space of a failed create: {e}");
+    }
+}
+
+/// The ports this host forwards to the Spaces it provides directly, by the
+/// Space's `local:` id. Kept with the runtime, so a Space deleted by any
+/// route takes its port with it.
+#[derive(Default)]
+pub(crate) struct Forwards(Mutex<HashMap<String, tokio::task::JoinHandle<()>>>);
+
+impl Forwards {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, tokio::task::JoinHandle<()>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_open(&self, local_space: &str) -> bool {
+        self.lock()
+            .get(local_space)
+            .is_some_and(|t| !t.is_finished())
+    }
+
+    fn open(&self, local_space: &str, task: tokio::task::JoinHandle<()>) {
+        if let Some(old) = self.lock().insert(local_space.to_string(), task) {
+            old.abort();
+        }
+    }
+
+    fn close(&self, local_space: &str) {
+        if let Some(task) = self.lock().remove(local_space) {
+            task.abort();
+        }
+    }
+
+    fn close_all(&self) {
+        for (_, task) in self.lock().drain() {
+            task.abort();
+        }
+    }
+}
+
 /// The relay URL a Space on this host dials: the relay the client named,
 /// except that a relay on this machine's loopback (a self-hosted or test
 /// relay) is reached from a guest at the host's address as the guest sees
@@ -950,18 +1047,11 @@ pub struct HostSpacesServer {
     names: Mutex<Vec<Reservation>>,
     /// Where an editor's images are read (`None`: the public registries).
     registry: Option<Arc<dyn cua_image::ManifestSource>>,
-    /// The ports this host forwards to the Spaces it provides directly,
-    /// by the Space's `local:` id.
-    forwards: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
 impl Drop for HostSpacesServer {
     fn drop(&mut self) {
-        if let Ok(forwards) = self.forwards.get_mut() {
-            for task in forwards.values() {
-                task.abort();
-            }
-        }
+        self.spaces.inner.forwards.close_all();
     }
 }
 
@@ -990,7 +1080,6 @@ impl HostSpacesServer {
             reserved: Mutex::default(),
             creating: Creating::default(),
             names: Mutex::default(),
-            forwards: Mutex::default(),
         })
     }
 
@@ -1303,7 +1392,6 @@ impl HostSpacesServer {
             };
             if self.spaces.sandboxes().state().load(name).is_none() {
                 tracing::info!(space = %s.local_space, "forgetting a provided Space whose sandbox is gone");
-                self.close_forward(&s.local_space);
                 forget_provided(&self.spaces, &s.local_space).await;
             }
         }
@@ -1584,7 +1672,7 @@ impl HostSpacesServer {
                     None => continue,
                 }
             };
-            if self.forward_open(&record.local_space) {
+            if self.spaces.inner.forwards.is_open(&record.local_space) {
                 continue;
             }
             if let Err(e) = self
@@ -1597,20 +1685,6 @@ impl HostSpacesServer {
                     "the forwarded port of a direct Space did not open again: {e}"
                 );
             }
-        }
-    }
-
-    fn forward_open(&self, local_space: &str) -> bool {
-        self.forwards
-            .lock()
-            .expect("forwards")
-            .get(local_space)
-            .is_some_and(|t| !t.is_finished())
-    }
-
-    fn close_forward(&self, local_space: &str) {
-        if let Some(task) = self.forwards.lock().expect("forwards").remove(local_space) {
-            task.abort();
         }
     }
 
@@ -1645,14 +1719,7 @@ impl HostSpacesServer {
             name,
             direct.allow_any_address,
         ));
-        if let Some(old) = self
-            .forwards
-            .lock()
-            .expect("forwards")
-            .insert(local_space.to_string(), task)
-        {
-            old.abort();
-        }
+        self.spaces.inner.forwards.open(local_space, task);
         Ok(bound)
     }
 
@@ -1903,9 +1970,6 @@ impl HostSpacesServer {
             .partition(|s| self.spaces.is_replaced(s));
         for s in gone {
             tracing::warn!(space = %s.local_space, "a provided Space is gone and something else has its name: no longer listing it");
-            if !now.iter().any(|n| n.local_space == s.local_space) {
-                self.close_forward(&s.local_space);
-            }
             forget_record(&self.spaces, |r| *r == s).await;
         }
         Ok(now)
@@ -1974,7 +2038,6 @@ impl HostSpacesServer {
             };
             if gone {
                 tracing::warn!(space = %record.local_space, "a provided Space is gone from this host: no longer listing it");
-                self.close_forward(&record.local_space);
                 forget_provided(&self.spaces, &record.local_space).await;
             }
         }
@@ -2361,7 +2424,6 @@ impl HostSpacesServer {
         };
         let name = record.local_space.trim_start_matches("local:").to_string();
         if self.spaces.sandboxes().local_name_gone(&name).await {
-            self.close_forward(&record.local_space);
             forget_provided(&self.spaces, &record.local_space).await;
             return Ok(None);
         }
@@ -2398,18 +2460,6 @@ impl HostSpacesServer {
         Ok(Some(out))
     }
 
-    /// Removes what a create that failed later made, and only that: a Space
-    /// that has its name by now is left alone.
-    async fn discard(&self, id: &str, made: &Made) {
-        if made.is_none() || self.spaces.local_take(id) != *made {
-            tracing::warn!(space = %id, "a failed create's Space is no longer the one it made; left alone");
-            return;
-        }
-        if let Err(e) = self.spaces.delete(id).await {
-            tracing::warn!(space = %id, "could not delete the Space of a failed create: {e}");
-        }
-    }
-
     /// Forks `source` into `name` for a create ([`Spaces::fork_local_for`]);
     /// the name counts as being created meanwhile.
     async fn fork_for(
@@ -2443,11 +2493,12 @@ impl HostSpacesServer {
                 )
                 .await?;
             if !egress.is_empty() {
-                let made = self.spaces.local_take(&info.id);
+                let made = Unkept::new(&self.spaces, &info.id);
                 if let Err(e) = self.spaces.set_egress(&info.id, egress).await {
-                    self.discard(&info.id, &made).await;
+                    made.discard().await;
                     return Err(e);
                 }
+                made.keep();
             }
             Ok(info)
         }
@@ -2839,8 +2890,8 @@ impl HostSpacesServer {
                 return Err(e);
             }
         };
-        let made = self.spaces.local_take(&info.id);
-        let (sandbox_create_id, sandbox_created_at) = made.clone().unwrap_or_default();
+        let made = Unkept::new(&self.spaces, &info.id);
+        let (sandbox_create_id, sandbox_created_at) = made.made.clone().unwrap_or_default();
         // Without the relay: a port on the host's direct address forwarded
         // to the new Space's cua-spacesd, and its token for the caller.
         if let Some(d) = direct_hosting {
@@ -2853,8 +2904,7 @@ impl HostSpacesServer {
             let (token, port) = match opened {
                 Ok(v) => v,
                 Err(e) => {
-                    self.close_forward(&info.id);
-                    self.discard(&info.id, &made).await;
+                    made.discard().await;
                     self.audit(
                         "failed",
                         caller,
@@ -2892,9 +2942,8 @@ impl HostSpacesServer {
                 sandbox_create_id,
                 sandbox_created_at,
             };
-            self.keep_unless_cancelled(caller, &label, &held, &info.id, &made)
+            self.record_made(caller, &label, &held, made, &record)
                 .await?;
-            provided::update_provided(&self.host_dir(), |all| all.push(record.clone()))?;
             drop(slot);
             self.limit_run_time(&policy, &record.local_space);
             self.audit(
@@ -2932,7 +2981,7 @@ impl HostSpacesServer {
         .await;
         if let Err(e) = attached {
             let e = too_old_for_the_relay(e, &image);
-            self.discard(&info.id, &made).await;
+            made.discard().await;
             self.audit(
                 "failed",
                 caller,
@@ -2969,9 +3018,8 @@ impl HostSpacesServer {
             sandbox_create_id,
             sandbox_created_at,
         };
-        self.keep_unless_cancelled(caller, &label, &held, &info.id, &made)
+        self.record_made(caller, &label, &held, made, &record)
             .await?;
-        provided::update_provided(&self.host_dir(), |all| all.push(record.clone()))?;
         drop(slot);
         self.limit_run_time(&policy, &record.local_space);
         self.audit(
@@ -2986,23 +3034,37 @@ impl HostSpacesServer {
         }))
     }
 
-    /// Before the Space `id` a create made is recorded: a cancel that came
-    /// once it was made removes it.
-    async fn keep_unless_cancelled(
+    /// Records the Space a create `made` as `record`. One that was cancelled
+    /// once it was made, or cannot be recorded, is removed: without a record
+    /// nobody could list or delete it, and it would count for no limit.
+    async fn record_made(
         &self,
         caller: &HostCaller,
         label: &str,
         held: &NameGuard<'_>,
-        id: &str,
-        made: &Made,
+        made: Unkept,
+        record: &ProvidedSpace,
     ) -> Result<()> {
-        let Err(e) = held.check() else {
-            return Ok(());
-        };
-        self.close_forward(id);
-        self.discard(id, made).await;
-        self.audit("failed", caller, label, &format!("create {id}: {e}"));
-        Err(e)
+        let recorded = held.check().and_then(|()| {
+            provided::update_provided(&self.host_dir(), |all| all.push(record.clone()))
+                .map_err(Error::from)
+        });
+        match recorded {
+            Ok(()) => {
+                made.keep();
+                Ok(())
+            }
+            Err(e) => {
+                made.discard().await;
+                self.audit(
+                    "failed",
+                    caller,
+                    label,
+                    &format!("create {}: {e}", record.local_space),
+                );
+                Err(e)
+            }
+        }
     }
 
     /// `h` with where its egress policy is enforced here.
@@ -3234,21 +3296,24 @@ impl HostSpacesServer {
             .unwrap_or(space.trim())
             .to_string();
         let record = self.provided_for(caller, &space, "delete it").await?;
-        // Recorded as this caller's delete first, so the local delete below
-        // (which forgets any provided Space it removes) finds nothing left.
-        provided::update_provided(&self.host_dir(), |all| {
-            all.retain(|s| s.local_space != record.local_space)
-        })?;
-        self.close_forward(&record.local_space);
-        match self.spaces.delete(&record.local_space).await {
+        // Its record goes only once the Space has: a delete cut off half way
+        // (the call timed out, the daemon stopped) is still listed, still
+        // counts for the limits, and deleting again finishes it.
+        let deleted = DELETING
+            .scope(
+                record.local_space.clone(),
+                self.spaces.delete(&record.local_space),
+            )
+            .await;
+        match deleted {
             Ok(_) | Err(Error::NotFound(_)) => {}
             Err(e) => {
-                // Still running: keep providing it.
-                let _ = provided::update_provided(&self.host_dir(), |now| now.push(record.clone()));
                 self.audit("failed", caller, &space, &format!("delete: {e}"));
                 return Err(e);
             }
         }
+        provided::update_provided(&self.host_dir(), |all| all.retain(|s| *s != record))?;
+        self.spaces.inner.forwards.close(&record.local_space);
         // The Space's machine token removes its relay machine (best effort:
         // the client removes it with the account too).
         if !record.machine_token.is_empty()
@@ -3378,7 +3443,7 @@ impl HostSpacesServer {
     /// The forwarded port of a direct Space this host provides, opened
     /// again on its recorded port when it is not open.
     async fn ensure_forward(&self, record: &ProvidedSpace) -> Result<()> {
-        if self.forward_open(&record.local_space) {
+        if self.spaces.inner.forwards.is_open(&record.local_space) {
             return Ok(());
         }
         let direct = if record.routed {
@@ -3502,10 +3567,6 @@ async fn spacesd_target(sandboxes: &cua_sandbox_core::Sandboxes, name: &str) -> 
     }
 }
 
-/// After `space` (a `local:` id) was deleted on this machine: when it was a
-/// Space this machine provided, its relay machine is removed (with the
-/// Space's own machine token) and it leaves the host's list, audited as a
-/// local delete. Best effort; nothing when it was not provided.
 /// Asks host `host` (a relay machine id) to cancel the Space it is
 /// creating for relay machine `machine` ([`HostSpacesServer::cancel`]).
 pub(crate) async fn cancel_on_host(spaces: &Spaces, host: &str, machine: &str) -> Result<String> {
@@ -3525,7 +3586,21 @@ pub(crate) async fn cancel_on_host(spaces: &Spaces, host: &str, machine: &str) -
         .map_err(|e| from_host(cua_spacesd_client::Error::from(e)))
 }
 
+tokio::task_local! {
+    /// The provided Space [`HostSpacesServer::delete`] is deleting in this
+    /// task: it removes the record itself, as its caller's delete.
+    static DELETING: String;
+}
+
+/// After `space` (a `local:` id) was deleted on this machine: when it was a
+/// Space this machine provided, its relay machine is removed (with the
+/// Space's own machine token), its forwarded port closes and it leaves the
+/// host's list, audited as a local delete. Best effort; nothing when it was
+/// not provided.
 pub(crate) async fn forget_provided(spaces: &Spaces, space: &str) {
+    if DELETING.try_with(|d| d == space).unwrap_or(false) {
+        return;
+    }
     forget_record(spaces, |s| s.local_space == space).await;
 }
 
@@ -3534,7 +3609,12 @@ async fn forget_record(spaces: &Spaces, is: impl Fn(&ProvidedSpace) -> bool) {
     let dir = Host::new(spaces.home_dir()).paths().dir.clone();
     let removed = provided::update_provided(&dir, |all| {
         let i = all.iter().position(&is)?;
-        Some(all.remove(i))
+        let gone = all.remove(i);
+        // A later Space of its name keeps the port it has.
+        if !all.iter().any(|s| s.local_space == gone.local_space) {
+            spaces.inner.forwards.close(&gone.local_space);
+        }
+        Some(gone)
     });
     let record = match removed {
         Ok(Some(r)) => r,
@@ -3917,6 +3997,60 @@ pub(crate) fn from_new_host_rpc(
         return Error::HostTooOld(cua_spacesd_client::old_host::message(host, None, what));
     }
     from_host(e)
+}
+
+/// How long a create whose answer was lost waits for its host to undo it.
+const END_ON_HOST_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether a call to a host failed without the host's own answer (the
+/// connection broke, a deadline passed on the way): it may have done what it
+/// was asked. What a host answers names its kind ([`to_status`]).
+fn answer_lost(e: &cua_spacesd_client::Error) -> bool {
+    use cua_spacesd_client::Error as E;
+    match e {
+        E::Transport(_) | E::Timeout(_) | E::Protocol(_) => true,
+        e => e.details().is_some_and(|d| {
+            !d.metadata.contains_key("kind")
+                && matches!(
+                    tonic::Code::from_i32(d.code),
+                    tonic::Code::Unavailable
+                        | tonic::Code::Unknown
+                        | tonic::Code::Cancelled
+                        | tonic::Code::Aborted
+                        | tonic::Code::Internal
+                        | tonic::Code::DeadlineExceeded
+                )
+        }),
+    }
+}
+
+/// Has the host at `space` stop the create `key` (its create key or relay
+/// machine) and delete what it made, finished or not. `Ok` once the host
+/// says nothing of it is left.
+async fn end_on_host(space: &crate::Space, key: &str) -> Result<()> {
+    let host = space.spacesd()?;
+    let end = async {
+        let cancelled = host
+            .host_spaces()
+            .cancel_host_space(pb::CancelHostSpaceRequest { space: key.into() })
+            .await;
+        match cancelled {
+            // A host from before cancels only deletes.
+            Err(e) if e.code() == tonic::Code::Unimplemented => host
+                .host_spaces()
+                .delete_host_space(pb::DeleteHostSpaceRequest { space: key.into() })
+                .await
+                .map(|_| ()),
+            r => r.map(|_| ()),
+        }
+    };
+    let ended = tokio::time::timeout(END_ON_HOST_WAIT, end)
+        .await
+        .map_err(|_| Error::Timeout("the host did not confirm that it removed it".into()))?;
+    match ended.map_err(|e| from_host(cua_spacesd_client::Error::from(e))) {
+        Ok(()) | Err(Error::NotFound(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn from_host(e: cua_spacesd_client::Error) -> Error {
@@ -4902,15 +5036,25 @@ impl Spaces {
         };
         let created = async {
             let host = space.spacesd()?;
-            following_host(
-                host,
-                &machine,
-                host.host_spaces().create_host_space(request),
+            Ok::<_, Error>(
+                following_host(
+                    host,
+                    &machine,
+                    host.host_spaces().create_host_space(request),
+                )
+                .await
+                .map_err(cua_spacesd_client::Error::from),
             )
-            .await
-            .map_err(|e| from_host(cua_spacesd_client::Error::from(e)))
         }
         .await;
+        // Whether the host may have a Space for it although this fails.
+        let mut may_run = false;
+        let created = created.and_then(|r| {
+            r.map_err(|e| {
+                may_run = answer_lost(&e);
+                from_host(e)
+            })
+        });
         // A host whose cua predates egress policies or `network` created the
         // Space without them: it must not be handed out as if it had them.
         let created = match created {
@@ -4926,14 +5070,7 @@ impl Spaces {
                 {
                     Ok(()) => Ok(()),
                     Err(e) => {
-                        if let Ok(h) = space.spacesd() {
-                            let _ = h
-                                .host_spaces()
-                                .delete_host_space(pb::DeleteHostSpaceRequest {
-                                    space: machine.clone(),
-                                })
-                                .await;
-                        }
+                        may_run = true;
                         Err(e)
                     }
                 }
@@ -4941,6 +5078,15 @@ impl Spaces {
             Err(e) => Err(e),
         };
         if let Err(e) = created {
+            if may_run && let Err(left) = end_on_host(&space, &machine).await {
+                // Its relay machine is how the Space is found and deleted.
+                tracing::warn!(
+                    machine,
+                    host = host_label,
+                    "the failed create may have left a Space on its host, so it stays listed: {left}"
+                );
+                return Err(e);
+            }
             // Nothing runs for it: take the machine off the relay again, or
             // it lists as a Space forever (with a fresh token and device
             // session: the host may have taken long to fail).
@@ -5309,14 +5455,28 @@ impl Spaces {
             ..host_request(&opts, fork)
         };
         let host_client = space.spacesd()?;
-        let made = following_host(
+        let answer = following_host(
             host_client,
             &key,
             host_client.host_spaces().create_host_space(request),
         )
         .await
-        .map(tonic::Response::into_inner)
-        .map_err(|e| from_host(cua_spacesd_client::Error::from(e)))?
+        .map_err(cua_spacesd_client::Error::from);
+        let made = match answer {
+            Ok(r) => r.into_inner(),
+            Err(e) => {
+                if answer_lost(&e)
+                    && let Err(left) = end_on_host(&space, &key).await
+                {
+                    tracing::warn!(
+                        host = host.name,
+                        create = key,
+                        "the failed create may have left a Space on its host: {left}"
+                    );
+                }
+                return Err(from_host(e));
+            }
+        }
         .space
         .ok_or_else(|| {
             Error::host(
@@ -5393,10 +5553,11 @@ impl Spaces {
     }
 
     /// Asks direct host `host` to delete its Space `on_host` (`local:<name>`
-    /// there).
+    /// there). One the host says it does not have is deleted already (an
+    /// earlier delete whose answer was lost): a retry must be able to end.
     async fn delete_on_direct_host(&self, host: &DirectHost, on_host: &str) -> Result<String> {
         let space = self.direct_host_space(host).await?;
-        space
+        let deleted = space
             .spacesd()?
             .host_spaces()
             .delete_host_space(pb::DeleteHostSpaceRequest {
@@ -5404,7 +5565,14 @@ impl Spaces {
             })
             .await
             .map(|r| r.into_inner().message)
-            .map_err(|e| from_host(cua_spacesd_client::Error::from(e)))
+            .map_err(|e| from_host(cua_spacesd_client::Error::from(e)));
+        match deleted {
+            Err(Error::NotFound(_)) => Ok(format!(
+                "Removed a stale entry: {} no longer has {on_host}.",
+                host.name
+            )),
+            r => r,
+        }
     }
 
     /// Deletes Space `id`, which direct host `host` created (`on_host`

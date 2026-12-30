@@ -673,7 +673,7 @@ mod tests {
 
 /// Strip host-specific state from `~/.claude.json` before it travels.
 ///
-/// Two things in that file are meaningless -- and actively harmful -- on
+/// These things in that file are meaningless -- and actively harmful -- on
 /// another machine:
 ///
 /// * `projects` is keyed by ABSOLUTE host paths (`/Users/<someone>/repo`). They
@@ -683,9 +683,18 @@ mod tests {
 ///   agent inherits servers it cannot start, and -- worse -- believes it already
 ///   has Unity/Spaces tooling, so it does not look for the Space's own. Their
 ///   `env` and `headers` also hold the tokens of other services.
+/// * `env` is set for every session and is where people put API keys and cloud
+///   tokens. The consent item says "Config", not "secrets".
+/// * `githubRepoPaths` (and its `otherHostRepoPaths` twin) lists the operator's
+///   checkouts, private repositories by name included.
 ///
-/// `primaryApiKey` is a credential: it is kept only `with_credentials`, when the
-/// logged-in session was selected (and so consented to and authorized) too.
+/// Any other entry that is an absolute path, at any depth, names a file only the
+/// source computer has, and goes too.
+///
+/// `primaryApiKey` is a credential, and `customApiKeyResponses` quotes the end of
+/// each key the operator was asked about: they are kept only `with_credentials`,
+/// when the logged-in session was selected (and so consented to and authorized)
+/// too.
 ///
 /// Everything else (account, preferences, onboarding state) is what the teleport
 /// is actually for and is preserved. Returns None if the file is not JSON we
@@ -693,17 +702,38 @@ mod tests {
 fn sanitize_claude_config(bytes: &[u8], with_credentials: bool) -> Option<Vec<u8>> {
     let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let obj = v.as_object_mut()?;
-    obj.remove("mcpServers");
+    for key in ["mcpServers", "env", "githubRepoPaths", "otherHostRepoPaths"] {
+        obj.remove(key);
+    }
     if !with_credentials {
         obj.remove("primaryApiKey");
+        obj.remove("customApiKeyResponses");
     }
     if let Some(projects) = obj.get_mut("projects").and_then(|p| p.as_object_mut()) {
-        projects.retain(|key, _| !is_absolute_path(key));
         for project in projects.values_mut().filter_map(|p| p.as_object_mut()) {
             project.remove("mcpServers");
+            project.remove("env");
         }
     }
+    drop_host_paths(&mut v);
     serde_json::to_vec(&v).ok()
+}
+
+/// Removes every entry of `v`, at any depth, that is an absolute path or is
+/// filed under one.
+fn drop_host_paths(v: &mut serde_json::Value) {
+    let is_path = |v: &serde_json::Value| v.as_str().is_some_and(is_absolute_path);
+    match v {
+        serde_json::Value::Object(map) => {
+            map.retain(|key, value| !is_absolute_path(key) && !is_path(value));
+            map.values_mut().for_each(drop_host_paths);
+        }
+        serde_json::Value::Array(items) => {
+            items.retain(|item| !is_path(item));
+            items.iter_mut().for_each(drop_host_paths);
+        }
+        _ => {}
+    }
 }
 
 /// Whether `path` is absolute on the computer it came from, which need not be
@@ -737,6 +767,9 @@ mod claude_config_sanitize_tests {
             "oauthAccount": {"emailAddress": "a@b.c"},
             "theme": "dark",
             "mcpServers": {"unity-mcp": {"command": "/Users/someone/bin/x"}},
+            "githubRepoPaths": {"acme/secret-repo": ["/Users/someone/repo"]},
+            "terminalBackupPath": "/Users/someone/Library/x.plist",
+            "nested": {"list": ["/Users/someone/a", "kept"], "at": "C:\\work"},
             "projects": {
                 "/Users/someone/repo": {"history": [1]},
                 "relative-key": {"keep": true}
@@ -760,15 +793,25 @@ mod claude_config_sanitize_tests {
             projects.contains_key("relative-key"),
             "non-path keys are kept"
         );
+        // Neither do the checkouts it lists, nor a path anywhere else in it.
+        let text = String::from_utf8(out).unwrap();
+        for gone in ["/Users/", "C:", "secret-repo"] {
+            assert!(!text.contains(gone), "{gone} travels in {text}");
+        }
+        assert_eq!(v["nested"]["list"], serde_json::json!(["kept"]));
     }
 
     #[test]
     fn secrets_go_unless_the_session_was_selected_too() {
         let raw = br#"{"theme": "dark", "primaryApiKey": "fixture-key",
-            "projects": {"rel": {"keep": 1, "mcpServers": {"x": {"env": {"T": "fixture-tok"}}}}}}"#;
+            "customApiKeyResponses": {"approved": ["fixture-tail"]},
+            "env": {"CLOUD_TOKEN": "fixture-tok"},
+            "projects": {"rel": {"keep": 1, "env": {"T": "fixture-tok"},
+                "mcpServers": {"x": {"env": {"T": "fixture-tok"}}}}}}"#;
         let text = |with| String::from_utf8(sanitize_claude_config(raw, with).unwrap()).unwrap();
         assert!(!text(false).contains("fixture-key"));
-        assert!(text(true).contains("fixture-key"));
+        assert!(!text(false).contains("fixture-tail"));
+        assert!(text(true).contains("fixture-key") && text(true).contains("fixture-tail"));
         assert!(!text(true).contains("fixture-tok"));
         assert!(text(false).contains("dark") && text(false).contains("keep"));
         assert!(sanitize_claude_config(b"not json", true).is_none());

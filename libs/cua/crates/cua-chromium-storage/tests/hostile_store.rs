@@ -183,6 +183,104 @@ fn a_log_whose_last_write_was_cut_reads_and_takes_new_writes() {
     assert_eq!(read(&dir).unwrap(), [item("k", "w")]);
 }
 
+/// The files of the store that hold `needle`.
+fn holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let bytes = std::fs::read(p).unwrap();
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        })
+        .collect()
+}
+
+#[test]
+fn a_deleted_value_is_in_no_file_of_the_store() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("leveldb");
+    write(&dir, &[item("a", "kept-a"), item("z", "kept-z")], 1).unwrap();
+    let ours = [item("m", "fixture-session"), item("n", "fixture-session")];
+    let w = write(&dir, &ours, 1).unwrap();
+    assert!(!holding(&dir, "fixture-session").is_empty());
+    assert_eq!(delete(&dir, &w.keys).unwrap(), 2);
+    assert_eq!(holding(&dir, "fixture-session"), [] as [PathBuf; 0]);
+    assert_eq!(
+        read(&dir).unwrap(),
+        [item("a", "kept-a"), item("z", "kept-z")]
+    );
+}
+
+#[test]
+fn a_replaced_value_is_in_no_file_of_the_store() {
+    let (_root, dir) = store();
+    write(&dir, &[item("k", "fixture-session")], 1).unwrap();
+    write(&dir, &[item("k", "mine")], 1).unwrap();
+    assert_eq!(holding(&dir, "fixture-session"), [] as [PathBuf; 0]);
+    assert_eq!(read(&dir).unwrap(), [item("k", "mine")]);
+}
+
+/// The value sits in the last level, under newer tables that span its key.
+#[test]
+fn a_value_deep_in_the_store_is_erased_too() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("leveldb");
+    let key = |k: &str| [b"_https://a.example\x00\x01", k.as_bytes()].concat();
+    let mut db = DB::open(&dir, Options::default()).unwrap();
+    db.put(&key("m"), b"\x01fixture-session").unwrap();
+    for _ in 0..6 {
+        db.compact_range(b"\x00", b"\xff").unwrap();
+    }
+    for value in [b"\x01one", b"\x01two"] {
+        db.put(&key("a"), value).unwrap();
+        db.put(&key("z"), value).unwrap();
+        db.compact_range(b"\x00", b"\x01").unwrap();
+    }
+    db.close().unwrap();
+    drop(db);
+    assert!(!holding(&dir, "fixture-session").is_empty());
+    assert_eq!(delete(&dir, &[key("m")]).unwrap(), 1);
+    assert_eq!(holding(&dir, "fixture-session"), [] as [PathBuf; 0]);
+    assert_eq!(read(&dir).unwrap(), [item("a", "two"), item("z", "two")]);
+}
+
+/// A key deleted by an earlier build, or by a wipe that was cut short, is gone
+/// but its value is still in a file: wiping again erases it.
+#[test]
+fn deleting_again_erases_a_value_that_was_left_behind() {
+    let (_root, dir) = store();
+    let w = write(&dir, &[item("s", "fixture-session")], 1).unwrap();
+    let mut db = DB::open(&dir, Options::default()).unwrap();
+    db.delete(&w.keys[0]).unwrap();
+    db.close().unwrap();
+    drop(db);
+    assert!(!holding(&dir, "fixture-session").is_empty());
+    assert_eq!(delete(&dir, &w.keys).unwrap(), 0);
+    assert_eq!(holding(&dir, "fixture-session"), [] as [PathBuf; 0]);
+    assert_eq!(read(&dir).unwrap(), [item("k", "v")]);
+}
+
+/// The new tables cannot be written: the wipe says so, loses nothing, and
+/// finishes once they can.
+#[test]
+fn a_wipe_that_cannot_rewrite_the_store_fails_and_keeps_it() {
+    let (_root, dir) = table_store();
+    let w = write(&dir, &[item("s", "fixture-session")], 1).unwrap();
+    // Folders where its next tables go.
+    let blocked: Vec<PathBuf> = (20..60).map(|n| dir.join(format!("{n:06}.ldb"))).collect();
+    for p in &blocked {
+        std::fs::create_dir(p).unwrap();
+    }
+    assert!(delete(&dir, &w.keys).is_err());
+    for p in &blocked {
+        std::fs::remove_dir(p).unwrap();
+    }
+    assert!(read(&dir).unwrap().contains(&item("k", "v")));
+    delete(&dir, &w.keys).unwrap();
+    assert_eq!(holding(&dir, "fixture-session"), [] as [PathBuf; 0]);
+    assert_eq!(read(&dir).unwrap(), [item("k", "v")]);
+}
+
 #[test]
 fn an_item_that_would_land_on_another_site_is_refused_and_nothing_is_written() {
     let root = tempfile::tempdir().unwrap();

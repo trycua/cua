@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.71](https://github.com/trycua/cua/compare/bench-v0.4.70...bench-v0.4.71) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-bench-s1:** stop endless detached runs, false scores and lost results ([#11364](https://github.com/trycua/cua/issues/11364)) ([44e318e](https://github.com/trycua/cua/commit/44e318e0f5009c9c853479b1e76f2ffdbb8d9ba1))
+
 ## [0.4.70](https://github.com/trycua/cua/compare/bench-v0.4.69...bench-v0.4.70) (2026-12-30)
 
 

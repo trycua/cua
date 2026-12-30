@@ -897,6 +897,8 @@ impl Relay {
                 count_connections,
             ))
             .layer(axum::middleware::from_fn(security_headers))
+            // Before everything that asks which host a request is for.
+            .layer(axum::middleware::map_request(host_from_target))
             .with_state(self.clone())
     }
 
@@ -2532,14 +2534,11 @@ fn route_ex(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Option<Routed> {
             share,
         });
     }
-    let domain = domain?;
-    let host = headers.get(header::HOST)?.to_str().ok()?;
-    let host = host.split(':').next()?;
-    let label = host.strip_suffix(domain)?.strip_suffix('.')?;
+    let label = relay.host_label(&host_header)?;
     // A share's own origin: the path is the shared app's, rewritten for
     // the machine.
-    if let Some(parsed) = crate::share_web::parse_label(label) {
-        let (_, id) = relay.share_origin(host)?;
+    if let Some(parsed) = crate::share_web::parse_label(&label) {
+        let (_, id) = relay.share_origin(&host_header)?;
         return Some(Routed {
             id,
             forwarded: crate::share_web::machine_path(&parsed, path, uri.query()),
@@ -2555,7 +2554,7 @@ fn route_ex(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Option<Routed> {
     let forwarded = format!("{path}{query}");
     let share = share_of(&forwarded);
     Some(Routed {
-        id: label.to_owned(),
+        id: label,
         forwarded,
         prefix: String::new(),
         share,
@@ -2574,6 +2573,7 @@ fn legacy_share_redirect(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Optio
     let domain = relay.config.host_domain.as_deref()?;
     if !relay.config.keep_path_mode
         || headers.contains_key(header::AUTHORIZATION)
+        || headers.contains_key(RELAY_AUTHORIZATION_HEADER)
         || headers.contains_key("x-cua-env-authorization")
     {
         return None;
@@ -2989,6 +2989,20 @@ async fn cors(
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     response
+}
+
+/// Puts the host of the request target in `Host`. An HTTP/2 client sends it
+/// as `:authority`, usually without a `Host`; where a request has both, the
+/// target is the one that counts (RFC 9112 3.2.2, RFC 9113 8.3.1).
+async fn host_from_target(mut request: Request) -> Request {
+    let host = request.uri().authority().map(|a| match a.port() {
+        Some(port) => format!("{}:{port}", a.host()),
+        None => a.host().to_owned(),
+    });
+    if let Some(host) = host.and_then(|h| HeaderValue::from_str(&h).ok()) {
+        request.headers_mut().insert(header::HOST, host);
+    }
+    request
 }
 
 /// Share origins never fall through to the relay's own routes: every path
@@ -4251,6 +4265,9 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             "the relay forwards only requests carrying a spacesd credential",
         );
     }
+    // The caller's account token is for the relay. A machine that joined with a
+    // static token is not the account's, and must not get it.
+    request.headers_mut().remove(RELAY_AUTHORIZATION_HEADER);
     let machine = match machine {
         Some(machine) => Some(machine),
         None => relay.await_reconnect(&id).await,
@@ -4593,6 +4610,19 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
 /// navigate to.
 const KNOWN_VIEWER_PATH: &str = "/viewer";
 
+/// Response headers a browser applies to more than the response: to the whole
+/// origin, its subdomains or (cookies cleared by `Clear-Site-Data`) the
+/// registrable domain. Other computers and the relay's sign-in live there, so
+/// they are not a machine's to send: `NEL` would report the addresses of other
+/// computers' requests to it, `Clear-Site-Data` would sign everyone out.
+const ORIGIN_WIDE_HEADERS: &[&str] = &[
+    "alt-svc",
+    "clear-site-data",
+    "nel",
+    "report-to",
+    "strict-transport-security",
+];
+
 /// The policy of every machine response outside the viewer, whatever the
 /// machine sent: no script, no subresource, no frame, and an opaque origin.
 const MACHINE_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
@@ -4666,6 +4696,9 @@ fn harden_response(
         crate::route_marker::HEADER,
         HeaderValue::from_static(crate::route_marker::RouteMarker::Forwarded.as_str()),
     );
+    for name in ORIGIN_WIDE_HEADERS {
+        headers.remove(*name);
+    }
     match share {
         Some(sh) if sh.isolated => {
             headers.remove("service-worker-allowed");
@@ -4957,6 +4990,13 @@ mod tests {
             route(&r, &"/files?sig=x".parse().unwrap(), &host),
             Some(("abc123".into(), "/files?sig=x".into(), String::new()))
         );
+        // Host names have no case.
+        let mut upper = HeaderMap::new();
+        upper.insert(header::HOST, "ABC123.Relay.Example".parse().unwrap());
+        assert_eq!(
+            route(&r, &"/files?sig=x".parse().unwrap(), &upper),
+            route(&r, &"/files?sig=x".parse().unwrap(), &host)
+        );
         assert_eq!(route(&relay(None), &"/files".parse().unwrap(), &host), None);
     }
 
@@ -5021,12 +5061,15 @@ mod tests {
             Some("https://saaaa1111bbbb2222-0123456789abcdef.m.share.example/")
         );
         // A tool with an account token keeps path mode.
-        let mut bearer = HeaderMap::new();
-        bearer.insert(header::AUTHORIZATION, "Bearer t".parse().unwrap());
-        assert_eq!(
-            go(&r, &format!("/m/{ID}/share/aaaa1111bbbb2222/"), &bearer),
-            None
-        );
+        for name in ["authorization", RELAY_AUTHORIZATION_HEADER] {
+            let mut bearer = HeaderMap::new();
+            bearer.insert(name, "Bearer t".parse().unwrap());
+            assert_eq!(
+                go(&r, &format!("/m/{ID}/share/aaaa1111bbbb2222/"), &bearer),
+                None,
+                "{name}"
+            );
+        }
         // Not a share, a malformed share id, a non-hex machine id: routed as before.
         assert_eq!(go(&r, &format!("/m/{ID}/files"), &h), None);
         assert_eq!(go(&r, &format!("/m/{ID}/share/nothex/"), &h), None);
@@ -6015,6 +6058,52 @@ mod tests {
         harden_machine_response(&mut h, "/anything", false);
         assert!(h.get("service-worker-allowed").is_none());
         assert!(h.get("service-worker").is_none());
+    }
+
+    #[test]
+    fn a_machine_cannot_send_headers_that_reach_past_its_response() {
+        let isolated = ShareCtx {
+            kind: crate::share_web::ShareKind::Public,
+            sid: "a".repeat(40),
+            isolated: true,
+            host: "p.m.example.test".into(),
+        };
+        let shared = ShareCtx {
+            isolated: false,
+            ..isolated.clone()
+        };
+        for (path, share) in [
+            ("/files/a", None),
+            ("/viewer/index.html", None),
+            ("/share/pub/x/", Some(&shared)),
+            ("/share/pub/x/", Some(&isolated)),
+        ] {
+            let mut h = HeaderMap::new();
+            for (name, value) in [
+                ("clear-site-data", "\"*\""),
+                (
+                    "nel",
+                    r#"{"report_to":"x","max_age":9,"include_subdomains":true}"#,
+                ),
+                ("report-to", r#"{"group":"x","max_age":9,"endpoints":[]}"#),
+                ("strict-transport-security", "max-age=9; includeSubDomains"),
+                ("alt-svc", "h3=\":443\""),
+            ] {
+                h.insert(name, value.parse().unwrap());
+            }
+            h.insert("x-app", "kept".parse().unwrap());
+            harden_response(&mut h, path, share, false);
+            for name in [
+                "clear-site-data",
+                "nel",
+                "report-to",
+                "strict-transport-security",
+                "alt-svc",
+            ] {
+                assert!(!h.contains_key(name), "{name} on {path} {share:?}");
+            }
+            assert_eq!(h["x-app"], "kept");
+        }
     }
 
     #[test]

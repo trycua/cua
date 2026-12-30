@@ -86,7 +86,7 @@ pub enum Reason {
 
 impl Reason {
     /// Every reason, in [`Self::index`] order.
-    pub const ALL: [Reason; 21] = [
+    pub const ALL: [Reason; 22] = [
         Self::MissingToken,
         Self::Malformed,
         Self::UnsupportedAlgorithm,
@@ -95,6 +95,7 @@ impl Reason {
         Self::BadSignature,
         Self::WrongIssuer,
         Self::WrongAudience,
+        Self::UnauthorizedParty,
         Self::Expired,
         Self::NotYetValid,
         Self::MissingClaim,
@@ -413,6 +414,8 @@ mod tests {
         for (i, r) in Route::ALL.iter().enumerate() {
             assert_eq!(r.index(), i);
         }
+        // Not listed, it would count as the first reason.
+        assert_ne!(Reason::UnauthorizedParty.index(), 0);
     }
 
     #[test]

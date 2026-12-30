@@ -606,6 +606,64 @@ async fn isolated_share_over_h2c_keeps_sameorigin_frame_options() {
     conn_task.abort();
 }
 
+/// HTTP/2 clients name the host in `:authority` alone.
+#[tokio::test]
+async fn h2c_requests_are_routed_by_their_authority() {
+    let env = Env::start(Opts::default()).await;
+    let addr = env.base.strip_prefix("http://").unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let get = |host: &str, path: &str| {
+        axum::http::Request::builder()
+            .uri(format!("http://{host}{path}"))
+            .version(axum::http::Version::HTTP_2)
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", env.token("ada")),
+            )
+    };
+    let empty = http_body_util::Empty::<bytes::Bytes>::new;
+
+    // The computer's own host.
+    let machine = format!("{}.{DOMAIN}", env.machine);
+    let r = sender
+        .send_request(get(&machine, "/hello").body(empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // On a share's host every path is the app's, not the relay's own route.
+    let share = env.private_host(SID);
+    let r = sender
+        .send_request(get(&share, "/healthz").body(empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // A `Host` that says otherwise does not count.
+    let r = sender
+        .send_request(
+            get(&share, "/healthz")
+                .header(header::HOST, "relay.example")
+                .body(empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    drop(sender);
+    conn_task.abort();
+}
+
 #[tokio::test]
 async fn the_cookie_is_good_for_one_share_origin_and_nothing_else() {
     let env = Env::start(Opts::default()).await;

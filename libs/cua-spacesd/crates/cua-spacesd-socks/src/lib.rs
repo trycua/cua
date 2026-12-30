@@ -542,10 +542,22 @@ fn host_name(name: Vec<u8>) -> Option<String> {
     // A resolver takes `::1%lo` for an address too, which no rule about
     // addresses would see.
     let malformed = |c: char| c.is_control() || c.is_whitespace() || "%:[]".contains(c);
-    if bare.is_empty() || bare.ends_with('.') || bare.contains(malformed) {
+    if bare.is_empty() || bare.ends_with('.') || bare.contains(malformed) || ends_in_number(bare) {
         return None;
     }
     Some(name)
+}
+
+/// Whether the last label of `name` is a number. No such name exists in DNS,
+/// but resolvers differ in what they take for an address (some wrap or cut a
+/// number that is too large, or read `08` as 8), so one [`parse_ip`] refused
+/// could still reach an address the policy never saw.
+fn ends_in_number(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    match last.strip_prefix("0x").or(last.strip_prefix("0X")) {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()),
+    }
 }
 
 /// An IP address in any spelling a resolver takes for one.

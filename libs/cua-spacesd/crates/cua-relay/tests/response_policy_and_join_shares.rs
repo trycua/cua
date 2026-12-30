@@ -120,6 +120,58 @@ async fn hostile(uri: axum::http::Uri) -> (HeaderMap, &'static str) {
     (h, "<x/>")
 }
 
+/// A computer that joined with a static relay token is nobody's account
+/// machine; a client that signs in to the relay on every call must not hand it
+/// the account token.
+#[tokio::test]
+async fn a_static_token_computer_never_gets_the_callers_account_token() {
+    let env = Env::start(RelayConfig {
+        tokens: vec!["static-registration-token".into()],
+        ..RelayConfig::default()
+    })
+    .await;
+    async fn names(headers: HeaderMap) -> String {
+        headers.keys().map(|k| format!("{k}\n")).collect()
+    }
+    let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(local, axum::Router::new().fallback(names)).await;
+    });
+    let id = format!("static-{}", uuid::Uuid::new_v4().simple());
+    let stop = CancellationToken::new();
+    let join = cua_relay::client::JoinConfig::new(
+        env.base.replace("http://", "ws://"),
+        "static-registration-token".into(),
+        id.clone(),
+        local_addr,
+    );
+    tokio::spawn(cua_relay::client::run(join, stop.clone()));
+    for _ in 0..200 {
+        if env.relay.machine_ids().contains(&id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let r = env
+        .http
+        .get(format!("{}/m/{id}/x", env.base))
+        .header("authorization", "Bearer spacesd-token")
+        .header(
+            "x-cua-relay-authorization",
+            format!("Bearer {}", env.token("ada")),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let got = r.text().await.unwrap();
+    // The computer's own token is its to check.
+    assert!(got.lines().any(|h| h == "authorization"), "{got}");
+    assert!(!got.contains("x-cua-relay-authorization"), "{got}");
+    stop.cancel();
+}
+
 #[tokio::test]
 async fn a_computer_cannot_loosen_the_policy_or_serve_an_active_document() {
     let env = Env::start(RelayConfig::default()).await;

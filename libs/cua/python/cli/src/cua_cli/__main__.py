@@ -22,6 +22,9 @@ def main(argv: list[str] | None = None) -> int:
     except FetchError as e:
         sys.stderr.write(f"cua-cli: {e}\n")
         return 1
+    if not exe.is_file():
+        sys.stderr.write(f"cua-cli: there is no cua CLI at {exe}\n")
+        return 1
     print(exe)
     return 0
 

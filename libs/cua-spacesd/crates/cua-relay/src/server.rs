@@ -890,6 +890,8 @@ impl Relay {
                 self.clone(),
                 share_hosts,
             ))
+            // Outside every route, share origins too: what a connected chat may ask.
+            .layer(axum::middleware::from_fn(crate::connector::confine))
             .layer(axum::middleware::from_fn_with_state(
                 self.clone(),
                 count_connections,
@@ -2722,6 +2724,20 @@ where
     }
 }
 
+/// The refusal of a connected chat ([`crate::connector::confine`]), in the form
+/// the route it asked for answers in.
+pub(crate) fn refuse_connector(uri: &Uri, headers: &HeaderMap) -> Response {
+    if is_json_api_path(uri.path()) {
+        return crate::api::error(StatusCode::FORBIDDEN, crate::connector::ONLY_ITS_CALL);
+    }
+    refuse(
+        headers,
+        StatusCode::FORBIDDEN,
+        GrpcCode::PermissionDenied,
+        crate::connector::ONLY_ITS_CALL,
+    )
+}
+
 fn is_json_api_path(path: &str) -> bool {
     path == "/.well-known/jwks.json"
         || (path.starts_with("/v1/")
@@ -3602,6 +3618,7 @@ async fn authorize_account_client(
                 dcls: phone_device
                     .as_ref()
                     .map(|_| crate::phone::CLASS_MOBILE.to_owned()),
+                client: None,
                 auth_time: who.auth_time,
             };
             Some(relay.key.sign(&claims))
@@ -3716,6 +3733,98 @@ async fn authorize_account_client(
             .zip(gate)
             .map(|(who, gate)| AccountClient { who, gate }),
         ticket_user,
+        at: authorized_at,
+    })
+}
+
+/// Authorizes the call of a connected chat ([`crate::connector`]) and puts the
+/// relay's assertion in place of its token. Only on a Cua Live computer its
+/// account owns ([`crate::connector::may_reach`]): every other computer,
+/// registered or not, gets one and the same answer. No enrolled device stands
+/// behind the call; the computer's owner lets chats in on the computer itself.
+#[allow(clippy::result_large_err)]
+async fn authorize_connector(
+    relay: &Relay,
+    id: &str,
+    account_machine: bool,
+    request: &mut Request,
+) -> Result<Authorized, Response> {
+    let authorized_at = relay.grants.authorize_stamp();
+    let headers = request.headers();
+    let forbidden = |message: &str| {
+        refuse(
+            headers,
+            StatusCode::FORBIDDEN,
+            GrpcCode::PermissionDenied,
+            message,
+        )
+    };
+    let (who, client) = crate::connector::caller(relay, headers, Route::Proxy)
+        .await
+        .map_err(|(status, message)| {
+            let code = if status == StatusCode::UNAUTHORIZED {
+                GrpcCode::Unauthenticated
+            } else {
+                GrpcCode::PermissionDenied
+            };
+            refuse(headers, status, code, message)
+        })?;
+    let record = relay
+        .machine_record(id)
+        .filter(|r| account_machine && crate::connector::may_reach(&who, r))
+        .ok_or_else(|| forbidden("this is not a Cua Live computer of your account"))?;
+    if !record.sharing {
+        return Err(forbidden("the host stopped sharing this computer"));
+    }
+    if relay.directory.is_detached(&record) {
+        return Err(forbidden(crate::api::DETACHED_MESSAGE));
+    }
+    relay.devices.audit_throttled(
+        &format!("connector:{}:{}:{id}", who.account, client.as_str()),
+        &who.account,
+        crate::devices::AuditEvent::new("machine_access")
+            .machine(id)
+            .detail(format!(
+                "{} {}",
+                crate::connector::CLASS_CONNECTOR,
+                client.as_str()
+            )),
+    );
+    let now = assertion::now_secs();
+    let signed = relay.key.sign(&AssertionClaims {
+        iss: relay.public_url(headers),
+        aud: id.to_owned(),
+        sub: who.user.clone(),
+        acct: who.account.clone(),
+        email: who.email.clone(),
+        name: who.name.clone(),
+        mid: id.to_owned(),
+        role: crate::directory::Role::Owner.as_str().to_owned(),
+        scope: "env".into(),
+        iat: now,
+        exp: now + assertion::MAX_ASSERTION_TTL_SECS,
+        jti: uuid::Uuid::new_v4().simple().to_string(),
+        teams: Vec::new(),
+        space: None,
+        space_role: None,
+        dev: None,
+        dcls: Some(crate::connector::CLASS_CONNECTOR.to_owned()),
+        client: Some(client.as_str().to_owned()),
+        auth_time: None,
+    });
+    let signed = HeaderValue::from_str(&signed).expect("a JWT is a header value");
+    let headers = request.headers_mut();
+    for name in CLIENT_CREDENTIAL_HEADERS {
+        headers.remove(*name);
+    }
+    headers.insert(ASSERTION_HEADER, signed);
+    Ok(Authorized {
+        phone: false,
+        client: Some(AccountClient {
+            who,
+            gate: crate::device_api::Gate::Off,
+        }),
+        ticket_user: None,
         at: authorized_at,
     })
 }
@@ -4063,7 +4172,25 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let mut ticket_user = None;
     let mut authorized_at = crate::grants::Stamp::default();
     let mut grace = false;
-    if public_share {
+    if crate::connector::is_connector_path(&forwarded) {
+        // Nobody but a connected chat, whatever the computer and the caller
+        // (including public or private share links).
+        if share.is_some() || !crate::connector::presents_connector(request.headers()) {
+            return refuse(
+                request.headers(),
+                StatusCode::FORBIDDEN,
+                GrpcCode::PermissionDenied,
+                crate::connector::ONLY_FOR_CHATS,
+            );
+        }
+        match authorize_connector(&relay, &id, account_machine, &mut request).await {
+            Ok(authorized) => {
+                identity = authorized.client.map(|c| c.who);
+                authorized_at = authorized.at;
+            }
+            Err(response) => return response,
+        }
+    } else if public_share {
         // Anonymous by design: no identity, no assertion.
     } else if account_machine {
         let session = device_session.as_ref().and_then(|v| v.to_str().ok());

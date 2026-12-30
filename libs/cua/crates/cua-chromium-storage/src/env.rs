@@ -10,12 +10,18 @@
 //! directly in the store, never follows a symlink, creates files readable by
 //! their owner only, and checks the whole store ([`crate::check`]) once the
 //! lock is held, before the library parses a byte of it.
+//!
+//! The library also drops some errors: a compaction that could not write its
+//! new tables still retires the old ones, and an old file it could not delete
+//! is left in silence. So the first failure is remembered, and refuses every
+//! write after it: the manifest then keeps naming the files that are whole.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess};
 use rusty_leveldb::{PosixDiskEnv, Result, Status, StatusCode};
@@ -34,19 +40,64 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Whether changing the store has failed. Clones share the answer.
+#[derive(Clone, Default)]
+pub(crate) struct Failed(Rc<Cell<bool>>);
+
+impl Failed {
+    pub(crate) fn get(&self) -> bool {
+        self.0.get()
+    }
+
+    /// Does `change`, unless one has failed before.
+    fn unless<T>(&self, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        if self.get() {
+            return Err(io::Error::other("an earlier change to the store failed"));
+        }
+        self.note(change())
+    }
+
+    fn note<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &result
+            && e.kind() != io::ErrorKind::Interrupted
+        {
+            self.0.set(true);
+        }
+        result
+    }
+}
+
+/// A file of the store being written.
+struct StoreFile {
+    file: File,
+    failed: Failed,
+}
+
+impl Write for StoreFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.failed.unless(|| self.file.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.failed.unless(|| self.file.flush())
+    }
+}
+
 /// The environment of the store at `root` (a canonical path).
 pub(crate) struct StoreEnv {
     root: PathBuf,
     locks: RefCell<HashMap<String, File>>,
     clock: PosixDiskEnv,
+    failed: Failed,
 }
 
 impl StoreEnv {
-    pub(crate) fn new(root: PathBuf) -> StoreEnv {
+    pub(crate) fn new(root: PathBuf, failed: Failed) -> StoreEnv {
         StoreEnv {
             root,
             locks: RefCell::default(),
             clock: PosixDiskEnv::new(),
+            failed,
         }
     }
 
@@ -107,14 +158,23 @@ impl Env for StoreEnv {
     }
 
     fn open_random_access_file(&self, p: &Path) -> Result<Box<dyn RandomAccess>> {
-        Ok(Box::new(open_regular(self.member(p)?)?))
+        let p = self.member(p)?;
+        Ok(Box::new(self.failed.note(open_regular(p))?))
     }
 
     fn open_writable_file(&self, p: &Path) -> Result<Box<dyn Write>> {
-        // Emptied only once it is known to be a file of the store.
-        let f = self.create(p, OpenOptions::new().write(true).truncate(false))?;
-        f.set_len(0)?;
-        Ok(Box::new(f))
+        let p = self.member(p)?;
+        let file = self.failed.unless(|| {
+            let mut opts = OpenOptions::new();
+            let f = cua_home::open_private(p, opts.write(true).create(true).truncate(false))?;
+            // Emptied only once it is known to be a file of the store.
+            f.set_len(0)?;
+            Ok(f)
+        })?;
+        Ok(Box::new(StoreFile {
+            file,
+            failed: self.failed.clone(),
+        }))
     }
 
     fn open_appendable_file(&self, p: &Path) -> Result<Box<dyn Write>> {
@@ -137,7 +197,12 @@ impl Env for StoreEnv {
     }
 
     fn delete(&self, p: &Path) -> Result<()> {
-        Ok(std::fs::remove_file(self.member(p)?)?)
+        let removed = match std::fs::remove_file(self.member(p)?) {
+            // One that is not there is removed already.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        };
+        Ok(self.failed.note(removed)?)
     }
 
     fn mkdir(&self, _: &Path) -> Result<()> {
@@ -152,7 +217,8 @@ impl Env for StoreEnv {
     }
 
     fn rename(&self, old: &Path, new: &Path) -> Result<()> {
-        Ok(std::fs::rename(self.member(old)?, self.member(new)?)?)
+        let (old, new) = (self.member(old)?, self.member(new)?);
+        Ok(self.failed.unless(|| std::fs::rename(old, new))?)
     }
 
     fn lock(&self, p: &Path) -> Result<FileLock> {

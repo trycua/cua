@@ -3,8 +3,9 @@
 
 //! Chrome / Chromium session export.
 //!
-//! Captures a Chrome profile's open tabs (via the `Sessions/` files and, when
-//! reachable, the DevTools endpoint at `http://localhost:9222/json`) and, for
+//! Captures a Chrome profile's open tabs (via the `Sessions/` files and the
+//! live browser: AppleScript on macOS, elsewhere the DevTools endpoint at
+//! `http://localhost:9222/json`) and, for
 //! full-profile transfers, a curated subset of the profile directory
 //! ([`layout::chrome`]). The bundle is written in a single canonical (Linux)
 //! layout on the wire; the receiver remaps it to the *destination* platform's
@@ -44,9 +45,8 @@ pub struct ChromeProvider {
     profile_selector: Option<String>,
     /// DevTools JSON endpoint; disabled when `None`.
     devtools_url: Option<String>,
-    /// macOS: read open tabs via AppleScript when DevTools isn't available (a
-    /// normal Chrome exposes no debug port). Disabled by `without_devtools` so
-    /// tests stay hermetic.
+    /// macOS: read open tabs via AppleScript, and never from DevTools. Disabled
+    /// by `without_devtools` so tests stay hermetic.
     allow_applescript: bool,
     max_total_bytes: u64,
     /// Every live-browser, `$HOME` and authorization effect goes through this.
@@ -93,7 +93,7 @@ impl ChromeProvider {
         self
     }
 
-    /// Disable the DevTools probe and the AppleScript fallback (used by tests to
+    /// Disable the DevTools probe and the AppleScript read (used by tests to
     /// stay hermetic — no live Chrome, no `osascript`).
     pub fn without_devtools(mut self) -> Self {
         self.devtools_url = None;
@@ -241,32 +241,28 @@ impl ChromeProvider {
         if self.devtools_url.is_none() && !self.allow_applescript {
             return Ok(Vec::new());
         }
-        // DevTools first — works when Chrome was launched with a debug port.
-        // An explicitly configured endpoint is a promise that it is there, so a
-        // failure to reach it is an error rather than a cue to try something
-        // else. (An EMPTY answer is not a failure: that is a live Chrome with
-        // no pages, and on macOS AppleScript is still worth trying below.)
+        // macOS: ask the browser itself. Its answer names the app and says which
+        // windows are private. A debug port says neither: it lists private tabs
+        // like any other, and whichever browser holds it answers (an agent's
+        // automated one, say, instead of the operator's).
+        #[cfg(target_os = "macos")]
+        if self.allow_applescript {
+            return fetch_tabs_applescript(&*self.host, browser);
+        }
+        // Elsewhere only DevTools can say, when Chrome was launched with a debug
+        // port. A failure to reach it is an error. (An EMPTY answer is reported
+        // below, as nothing learned.)
         if let Some(addr) = &self.devtools_url {
             match self.host.devtools_page_urls(addr) {
                 Ok(urls) if !urls.is_empty() => return Ok(urls),
                 Ok(_) => {}
                 Err(err) => {
-                    #[cfg(target_os = "macos")]
-                    if self.allow_applescript {
-                        return fetch_tabs_applescript(&*self.host, browser);
-                    }
                     return Err(TeleportError::Provider(format!(
                         "{browser} DevTools endpoint {addr} is configured but unreachable \
                          ({err}); cannot enumerate open tabs"
                     )));
                 }
             }
-        }
-        // macOS: a normal Chrome exposes no DevTools port, so read the live tab
-        // URLs via AppleScript. This is the usual path in practice.
-        #[cfg(target_os = "macos")]
-        if self.allow_applescript {
-            return fetch_tabs_applescript(&*self.host, browser);
         }
         // Nothing left to try. Do not pretend the browser was empty.
         Err(TeleportError::Provider(format!(
@@ -884,7 +880,9 @@ mod tests {
     fn a_private_windows_tabs_are_never_listed() {
         use crate::host::{EffectKind, FakeHost, HostOutput};
 
-        let host = Arc::new(FakeHost::new().with_responder(|command| {
+        // A debug port is open too, and lists the private tabs unmarked.
+        let ported = FakeHost::new().with_devtools_urls(vec!["https://private.example/".into()]);
+        let host = Arc::new(ported.with_responder(|command| {
             Ok(match command.kind {
                 EffectKind::ProcessLookup => HostOutput::ok(""),
                 EffectKind::AppleScript => HostOutput::ok(
@@ -903,6 +901,7 @@ mod tests {
         assert_eq!(tabs, ["https://b.example/", "https://a.example/"]);
         let script = &host.calls_of(EffectKind::AppleScript)[0].args[1];
         assert!(script.contains("mode of w"), "{script}");
+        assert!(host.calls_of(EffectKind::BrowserDevTools).is_empty());
     }
 
     #[test]
@@ -1403,7 +1402,7 @@ mod tests {
         );
     }
 
-    /// Live tab enumeration (DevTools, then AppleScript on macOS) reaches
+    /// Live tab enumeration (AppleScript on macOS, DevTools elsewhere) reaches
     /// Chrome only through the injected host. With a fake, the real browser is
     /// never probed, scripted or launched.
     #[test]
@@ -1421,7 +1420,8 @@ mod tests {
         }));
         let provider = ChromeProvider::new().with_host(host.clone());
         let tabs = provider.fetch_tabs(false);
-        assert_eq!(host.calls_of(EffectKind::BrowserDevTools).len(), 1);
+        let probed = host.calls_of(EffectKind::BrowserDevTools).len();
+        assert_eq!(probed, usize::from(!cfg!(target_os = "macos")));
         if cfg!(target_os = "macos") {
             assert_eq!(
                 tabs.unwrap(),

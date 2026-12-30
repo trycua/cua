@@ -20,7 +20,9 @@
 //! into a destination directory **while that browser is not running**
 //! (LevelDB takes an exclusive lock, and a running browser holds it), adding
 //! `META:` for an origin that has none and `VERSION` for a new database;
-//! [`delete`] takes written keys out again.
+//! [`delete`] takes written keys out again. LevelDB only appends: what is
+//! replaced or deleted stays readable in its files until they are compacted, so
+//! both compact it away before they return.
 //!
 //! Nothing here reads or writes anything outside the directory it is given:
 //! names that lead out of it and symlinks in it are refused, and a damaged or
@@ -103,6 +105,7 @@ fn with_db<T>(
     if root.to_str().is_none() {
         return Err(Error::Io(format!("{}: not UTF-8", root.display())));
     }
+    let failed = env::Failed::default();
     let run = || {
         let opts = Options {
             create_if_missing,
@@ -110,7 +113,7 @@ fn with_db<T>(
             // crash cut short is never read back.
             reuse_logs: false,
             reuse_manifest: false,
-            env: Rc::new(Box::new(env::StoreEnv::new(root.clone()))),
+            env: Rc::new(Box::new(env::StoreEnv::new(root.clone(), failed.clone()))),
             ..Options::default()
         };
         let mut db = DB::open(&root, opts).map_err(|e| match e.code {
@@ -119,10 +122,27 @@ fn with_db<T>(
         })?;
         let out = f(&mut db)?;
         db.close().map_err(db_err)?;
+        if failed.get() {
+            return Err(Error::Db("a file of the store could not be changed".into()));
+        }
         Ok(out)
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
         .unwrap_or_else(|_| Err(Error::Db("damaged files".into())))
+}
+
+/// Leaves no trace in the store's files of what `keys` held before now.
+fn erase_old_values(db: &mut DB, keys: &[Vec<u8>]) -> Result<()> {
+    let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) else {
+        return Ok(());
+    };
+    // One call compacts all of the range in one level only (the library goes on
+    // to the next level from where it stopped, not from `first`). The old value
+    // may be in the last one.
+    for _ in 1..check::LEVELS {
+        db.compact_range(first, last).map_err(db_err)?;
+    }
+    Ok(())
 }
 
 fn b64() -> base64::engine::general_purpose::GeneralPurpose {
@@ -317,9 +337,10 @@ pub struct Written {
 }
 
 /// Writes `items` into `dir`, creating the database when there is none (for
-/// its owner only). All of them or, when this fails, none. The destination
-/// browser must not be running: LevelDB's lock is exclusive, so a running
-/// browser makes this fail rather than corrupt anything.
+/// its owner only). All of them or none. What they replace is erased from the
+/// files too; when only that fails, this is an error with the items in place.
+/// The destination browser must not be running: LevelDB's lock is exclusive, so
+/// a running browser makes this fail rather than corrupt anything.
 /// `now_chrome_micros` stamps a new origin's `META:`.
 pub fn write(dir: &Path, items: &[LocalStorageItem], now_chrome_micros: i64) -> Result<Written> {
     if items.is_empty() {
@@ -351,13 +372,20 @@ pub fn write(dir: &Path, items: &[LocalStorageItem], now_chrome_micros: i64) -> 
                 written.meta_keys.push(meta);
             }
         }
+        // Also those that hold the same value: writing again after an error
+        // finishes the job.
+        let mut replaced = written.keys.clone();
+        replaced.retain(|key| db.get(key).is_some());
         db.write(batch, true).map_err(db_err)?;
+        erase_old_values(db, &replaced)?;
         Ok(written)
     })
 }
 
-/// Deletes `keys` (what [`write`] returned) from `dir`. Returns how many
-/// were present.
+/// Deletes `keys` (what [`write`] returned) from `dir`, and their values from
+/// its files: a wiped session must not be readable there. Returns how many were
+/// present. After an error, calling this again finishes the job, also for keys
+/// that are already gone.
 pub fn delete(dir: &Path, keys: &[Vec<u8>]) -> Result<usize> {
     // No database here (never created, or its files were removed): nothing
     // to delete out of.
@@ -376,6 +404,7 @@ pub fn delete(dir: &Path, keys: &[Vec<u8>]) -> Result<usize> {
         if n > 0 {
             db.write(batch, true).map_err(db_err)?;
         }
+        erase_old_values(db, keys)?;
         Ok(n)
     })
 }

@@ -23,7 +23,7 @@ use crate::env::open_regular;
 
 type Checked<T> = std::result::Result<T, String>;
 
-const LEVELS: usize = 7;
+pub(crate) const LEVELS: usize = 7;
 /// File numbers and sequence numbers past this are not LevelDB's (it packs a
 /// sequence into 56 bits), and leave room to count on without overflow.
 const MAX_NUMBER: u64 = 1 << 48;

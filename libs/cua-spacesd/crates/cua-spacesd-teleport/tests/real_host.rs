@@ -11,6 +11,9 @@ use std::io::ErrorKind;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use cua_spacesd_teleport::host::secrets;
+#[cfg(target_os = "macos")]
+use cua_spacesd_teleport::{keychain::keep_cua_keychain_unlocked, FakeHost};
 use cua_spacesd_teleport::{EffectKind, HostCommand, HostEffects, RealHost};
 
 fn sh(kind: EffectKind, script: &str) -> HostCommand {
@@ -56,12 +59,14 @@ fn run_outside_sandbox(name: &str, body: impl FnOnce()) {
     }
 }
 
-const SECRETS: [&str; 5] = [
+const SECRETS: [&str; 7] = [
     "CUA_ENV_TOKEN",
     "CUA_SPACESD_TOKEN",
     "CUA_GUESTD_TOKEN",
     "CUA_RELAY_TOKEN",
     "CUA_ENV_LOGIN_KEYCHAIN_PW",
+    "CUA_SPACESD_LOGIN_KEYCHAIN_PW",
+    "CUA_GUESTD_LOGIN_KEYCHAIN_PW",
 ];
 
 #[test]
@@ -96,6 +101,60 @@ fn started_programs_do_not_inherit_spacesds_secrets() {
     let mut env = vec![("KEPT", "yes")];
     env.extend(SECRETS.map(|name| (name, "secret")));
     child_copy("helper_start_programs_that_note_their_environment", &env);
+}
+
+#[test]
+fn helper_take_the_secrets() {
+    if !is_helper() {
+        return;
+    }
+    secrets::take();
+    // A program started with no thought for the secrets.
+    let out = Command::new("/usr/bin/env").output().unwrap();
+    let env = String::from_utf8(out.stdout).unwrap();
+    assert!(env.contains("KEPT=yes"));
+    for name in SECRETS {
+        assert!(!env.contains(&format!("{name}=")), "{name}");
+        assert_eq!(secrets::get(name).as_deref(), Some("secret"), "{name}");
+    }
+    secrets::set("CUA_ENV_TOKEN", "rotated");
+    let held = secrets::held();
+    assert_eq!(held.len(), SECRETS.len());
+    assert_eq!(held["CUA_ENV_TOKEN"], "rotated");
+    assert_eq!(held["CUA_RELAY_TOKEN"], "secret");
+}
+
+#[test]
+fn taken_secrets_are_kept_but_not_inherited() {
+    let mut env = vec![("KEPT", "yes")];
+    env.extend(SECRETS.map(|name| (name, "secret")));
+    child_copy("helper_take_the_secrets", &env);
+}
+
+/// The daemon opens its keychain with the configured password after it moved
+/// that password out of its environment.
+#[cfg(target_os = "macos")]
+#[test]
+fn helper_open_the_keychain_with_a_taken_password() {
+    if !is_helper() {
+        return;
+    }
+    secrets::take();
+    let home = tempfile::tempdir().unwrap();
+    let keychains = home.path().join("Library/Keychains");
+    std::fs::create_dir_all(&keychains).unwrap();
+    std::fs::write(keychains.join("cua.keychain-db"), "").unwrap();
+    let host = FakeHost::new().with_home(home.path());
+    keep_cua_keychain_unlocked(&host);
+    let first = host.calls().remove(0);
+    assert_eq!(first.args[..3], ["unlock-keychain", "-p", "secret"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_taken_password_still_opens_the_keychain() {
+    let env = [("CUA_ENV_LOGIN_KEYCHAIN_PW", "secret")];
+    child_copy("helper_open_the_keychain_with_a_taken_password", &env);
 }
 
 #[test]

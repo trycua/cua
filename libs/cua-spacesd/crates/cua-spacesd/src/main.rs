@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use cua_spacesd_server::config::{self, ServerConfig};
-use cua_spacesd_server::{ServerBuilder, ServerContext};
+use cua_spacesd_server::{secrets, ServerBuilder, ServerContext};
 
 /// cua-spacesd: the daemon inside every cua sandbox.
 // No `Debug` here or on what it holds: the arguments include tokens.
@@ -252,11 +252,11 @@ struct SuperviseArgs {
     /// What an exit of the command by itself means.
     #[arg(long, value_enum, default_value_t = SuperviseExit::Exit)]
     on_exit: SuperviseExit,
-    /// Variables the command must not see (the Space's token).
+    /// Variables the command must not see (the Space's secrets).
     #[arg(
         long,
         value_delimiter = ',',
-        default_value = "CUA_ENV_TOKEN,CUA_SPACESD_TOKEN,CUA_GUESTD_TOKEN"
+        default_values_t = secrets::ENV_VARS.map(String::from)
     )]
     hide_env: Vec<String>,
     /// The image's ENTRYPOINT and CMD. Empty serves cua-spacesd alone.
@@ -419,6 +419,14 @@ fn main() {
     promote_spacesd_env_vars();
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Serve(cli.serve));
+    // Hands the secrets on to the server it starts, and only to that.
+    #[cfg(unix)]
+    if let Command::Supervise(args) = command {
+        std::process::exit(supervise(args));
+    }
+    // Still one thread and no child: nothing started from here on inherits
+    // the token, the relay credential or the keychain password.
+    secrets::take();
     #[cfg(not(cua_headless))]
     if let Command::Legacy { args } = command {
         legacy::main(args);
@@ -439,10 +447,6 @@ fn main() {
             std::process::exit(1);
         }
         return;
-    }
-    #[cfg(unix)]
-    if let Command::Supervise(args) = command {
-        std::process::exit(supervise(args));
     }
     if let Command::Phone(args) = command {
         std::process::exit(phone::run(args));
@@ -822,7 +826,7 @@ pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolPr
 }
 
 async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError> {
-    let env_token = std::env::var("CUA_ENV_TOKEN").ok();
+    let env_token = secrets::get("CUA_ENV_TOKEN");
     let (config, token) = build_config(&args, join.is_some(), env_token.as_deref())?;
     if args.print_config {
         let machine_id_file = join.as_ref().map(|j| {
@@ -1121,11 +1125,9 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
         // rotation) must win, or the Space comes back with the token it was
         // booted with and rejects its own clients.
         let current = ctx.auth().token();
-        for key in restart_token_vars(&ctx.config().token_source, |k| {
-            std::env::var_os(k).is_some()
-        }) {
+        for key in restart_token_vars(&ctx.config().token_source, |k| secrets::get(k).is_some()) {
             if let Some(token) = &current {
-                std::env::set_var(key, &**token);
+                secrets::set(key, token);
             }
         }
         Exit::Restart
@@ -1253,20 +1255,28 @@ fn restart_exe(current: PathBuf) -> PathBuf {
     }
 }
 
-/// Re-executes the current binary with the same arguments.
+/// Re-executes the current binary with the same arguments and the secrets
+/// taken out of the environment at start-up.
 fn restart() {
     let exe = restart_exe(std::env::current_exe().expect("current executable"));
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        let error = std::process::Command::new(exe).args(args).exec();
+        let error = std::process::Command::new(exe)
+            .args(args)
+            .envs(secrets::held())
+            .exec();
         eprintln!("cua-spacesd: re-exec failed: {error}");
         std::process::exit(1);
     }
     #[cfg(not(unix))]
     {
-        match std::process::Command::new(exe).args(args).spawn() {
+        match std::process::Command::new(exe)
+            .args(args)
+            .envs(secrets::held())
+            .spawn()
+        {
             Ok(_) => std::process::exit(0),
             Err(error) => {
                 eprintln!("cua-spacesd: restart failed: {error}");
@@ -1465,8 +1475,8 @@ mod tests {
         assert_eq!(a.command, ["docker-entrypoint.sh", "node", "--inspect"]);
         assert_eq!(
             a.hide_env,
-            ["CUA_ENV_TOKEN", "CUA_SPACESD_TOKEN", "CUA_GUESTD_TOKEN"],
-            "the Space's token is kept from the command"
+            secrets::ENV_VARS,
+            "the Space's secrets are kept from the command"
         );
         // No command at all: cua-spacesd alone, and the Space ends with the
         // command by default.

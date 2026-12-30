@@ -1120,7 +1120,7 @@ fn inherited_env(
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> BTreeMap<String, String> {
     vars.filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(key, _)| !spawn::SCRUBBED_ENV.contains(&key.as_str()))
+        .filter(|(key, _)| !crate::secrets::ENV_VARS.contains(&key.as_str()))
         .collect()
 }
 
@@ -2447,6 +2447,19 @@ mod tests {
         services.put(spec).await.unwrap();
         ran.await.unwrap();
         services.delete("web").await.unwrap();
+    }
+
+    #[test]
+    fn no_secret_is_inherited_in_any_spelling() {
+        let mut vars = vec![("KEPT".into(), "value".into())];
+        for prefix in ["CUA_ENV", "CUA_SPACESD", "CUA_GUESTD"] {
+            for secret in ["TOKEN", "LOGIN_KEYCHAIN_PW"] {
+                vars.push((format!("{prefix}_{secret}").into(), "secret".into()));
+            }
+        }
+        vars.push(("CUA_RELAY_TOKEN".into(), "secret".into()));
+        let env = inherited_env(vars.into_iter());
+        assert_eq!(env, BTreeMap::from([("KEPT".into(), "value".into())]));
     }
 
     #[cfg(unix)]

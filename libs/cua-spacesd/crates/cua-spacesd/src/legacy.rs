@@ -417,9 +417,7 @@ async fn serve_linux_default(
     let allow_anonymous = std::env::var("CUA_ENV_ALLOW_ANONYMOUS")
         .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
-    let env_token = std::env::var("CUA_ENV_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty());
+    let env_token = cua_spacesd_server::secrets::get("CUA_ENV_TOKEN").filter(|t| !t.is_empty());
     let token = match env_token {
         Some(token) => Some(token),
         None if allow_anonymous => None,

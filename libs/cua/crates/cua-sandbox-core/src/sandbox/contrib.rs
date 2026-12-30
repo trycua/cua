@@ -408,20 +408,22 @@ impl Sandboxes {
         if !public.is_empty() {
             extra.insert(DETAILS_KEY.into(), Value::Object(public));
         }
-        self.inner.state.save(&SandboxState::Local(LocalState {
-            name: instance_name(instance, &o.name),
-            runtime_type: word.into(),
-            image: registry_image_dict(&o.image, &o.os, Some("container")),
-            host: String::new(),
-            api_port: ENV_PORT,
-            os_type: Some(o.os.clone()),
-            memory_mb: Some(o.memory_mb),
-            cpu_count: Some(o.cpus),
-            status: "running".into(),
-            created_at: python_utc_now(),
-            extra,
-            ..Default::default()
-        }))?;
+        self.inner
+            .state
+            .save_in_place(&SandboxState::Local(LocalState {
+                name: instance_name(instance, &o.name),
+                runtime_type: word.into(),
+                image: registry_image_dict(&o.image, &o.os, Some("container")),
+                host: String::new(),
+                api_port: ENV_PORT,
+                os_type: Some(o.os.clone()),
+                memory_mb: Some(o.memory_mb),
+                cpu_count: Some(o.cpus),
+                status: "running".into(),
+                created_at: python_utc_now(),
+                extra,
+                ..Default::default()
+            }))?;
         // The file holds the spacesd token (and the environment may carry
         // secrets): owner-only.
         self.inner.state.restrict(&instance_name(instance, &o.name))

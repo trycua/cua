@@ -40,6 +40,10 @@ struct Runtime {
     unwritable: Option<std::path::PathBuf>,
     /// Forks start.
     forks: bool,
+    /// Making a fork waits for a permit (`None`: it does not).
+    fork_gate: Option<tokio::sync::Semaphore>,
+    /// Names forks were asked for: the engine makes one of each.
+    asked: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -91,6 +95,16 @@ impl LocalRuntime for Runtime {
     }
 
     async fn fork_on(&self, _: &str, source: &str, new_name: &str) -> RuntimeResult<()> {
+        {
+            let mut asked = self.asked.lock().unwrap();
+            if asked.iter().any(|n| n == new_name) {
+                return Err(RuntimeError::Other(format!("{new_name} already exists")));
+            }
+            asked.push(new_name.into());
+        }
+        if let Some(gate) = &self.fork_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         self.log(format!("fork {source} {new_name}"));
         if self.forks {
             Ok(())
@@ -464,6 +478,41 @@ async fn failed_forks_release_their_hold() {
     assert!(sbx.fork("world", "f2").await.is_err());
     assert!(sbx.checkpoint_record("world").is_some());
     assert!(!sbx.release_if_unheld("world").await);
+}
+
+/// Two forks asked for under one name at once: the one that loses does not
+/// take the checkpoint away from the one being made.
+#[tokio::test]
+async fn a_fork_that_loses_its_name_keeps_the_checkpoint_of_the_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(Runtime {
+        only_bake: true,
+        forks: true,
+        fork_gate: Some(tokio::sync::Semaphore::new(0)),
+        live_endpoints: Mutex::new(Some(LocalEndpoints::default())),
+        ..Default::default()
+    });
+    let sbx = manager(rt.clone(), &dir);
+    let rec = sbx.checkpoint_for_forks("bake").await.unwrap();
+    let (first, source) = (sbx.clone(), rec.name.clone());
+    let first = tokio::spawn(async move { first.fork(&source, "f1").await.map(|_| ()) });
+    while rt.asked.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+
+    let second = sbx.fork(&rec.name, "f1").await;
+    let err = second.map(|_| ()).expect_err("a second f1");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    let now = sbx.checkpoint_record(&rec.name);
+    let now = now.expect("the checkpoint f1 starts from");
+    assert!(now.holders.contains("f1"), "{:?}", now.holders);
+
+    rt.fork_gate.as_ref().unwrap().add_permits(1);
+    first.await.unwrap().unwrap();
+    assert!(sbx.checkpoint_record(&rec.name).is_some());
+    // The name is free again once the fork is gone.
+    sbx.delete("f1").await.unwrap();
+    assert!(sbx.checkpoint_record(&rec.name).is_none());
 }
 
 #[test]

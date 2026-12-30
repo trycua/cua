@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.72](https://github.com/trycua/cua/compare/bench-v0.4.71...bench-v0.4.72) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench:** repair WinArena grading, the VM server, app installers and trace overlays ([#11375](https://github.com/trycua/cua/issues/11375)) ([feb03a3](https://github.com/trycua/cua/commit/feb03a361e807883a903ea48e1a5f9a907520ae4))
+
 ## [0.4.71](https://github.com/trycua/cua/compare/bench-v0.4.70...bench-v0.4.71) (2026-12-30)
 
 

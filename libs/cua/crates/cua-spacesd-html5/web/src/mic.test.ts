@@ -13,6 +13,7 @@ afterEach(() => vi.unstubAllGlobals());
 function microphone(addModule: () => Promise<void>) {
   const track = { stop: vi.fn() };
   const close = vi.fn(async () => {});
+  let capture = () => {};
   vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track] }) } });
   vi.stubGlobal(
     "AudioContext",
@@ -28,11 +29,14 @@ function microphone(addModule: () => Promise<void>) {
   vi.stubGlobal(
     "AudioWorkletNode",
     class {
-      port = {};
+      port: { onmessage?: (event: { data: { planes: Float32Array[] } }) => void } = {};
       disconnect = () => {};
+      constructor() {
+        capture = () => this.port.onmessage?.({ data: { planes: [new Float32Array(960)] } });
+      }
     },
   );
-  return { track, close };
+  return { track, close, capture: () => capture() };
 }
 
 describe("microphone uplink", () => {
@@ -70,5 +74,78 @@ describe("microphone uplink", () => {
     await expect(mic.start()).rejects.toThrow("unusable microphone settings");
     expect(getUserMedia).not.toHaveBeenCalled();
     expect(track.stop).not.toHaveBeenCalled();
+  });
+
+  describe("encoder", () => {
+    /** Encoders that send one 3-byte packet per frame until they fail. */
+    function encoders() {
+      const opened: Array<{ state: string; fail: () => void }> = [];
+      vi.stubGlobal(
+        "AudioEncoder",
+        class {
+          state = "configured";
+          fail: () => void;
+          constructor(private readonly init: { output: (chunk: unknown) => void; error: (e: Error) => void }) {
+            this.fail = () => {
+              this.state = "closed";
+              init.error(new Error("encoder failed"));
+            };
+            opened.push(this);
+          }
+          configure() {}
+          encode() {
+            this.init.output({ byteLength: 3, duration: 20_000, copyTo: () => {} });
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal("AudioData", class {
+        close() {}
+      });
+      return opened;
+    }
+
+    it("sends again after the encoder failed", async () => {
+      const opened = encoders();
+      const { capture } = microphone(async () => {});
+      let now = 5_000;
+      vi.spyOn(performance, "now").mockImplementation(() => now);
+      try {
+        const mic = new MicUplink({ ...grant, codec: "opus" }, () => true, () => {});
+        await mic.start();
+        capture();
+        expect(mic.packetsSent).toBe(1);
+        opened[0]!.fail();
+        for (let i = 0; i < 60; i++) {
+          now += 20;
+          capture();
+        }
+        expect(opened).toHaveLength(2);
+        expect(mic.packetsSent).toBeGreaterThan(1);
+        mic.stop();
+      } finally {
+        vi.restoreAllMocks();
+      }
+    });
+
+    it("follows the encoding from PCM to Opus and back", async () => {
+      const opened = encoders();
+      const { capture } = microphone(async () => {});
+      const sizes: number[] = [];
+      const mic = new MicUplink(grant, (packet) => sizes.push(packet.byteLength) > 0, () => {});
+      await mic.start();
+      capture();
+      mic.reconfigure({ ...grant, codec: "opus", configEpoch: 2 });
+      capture();
+      mic.reconfigure({ ...grant, configEpoch: 3 });
+      capture();
+      expect(sizes).toHaveLength(3);
+      expect(sizes[0]! - sizes[1]!).toBe(960 * 2 - 3);
+      expect(sizes[2]).toBe(sizes[0]);
+      expect(opened.map((e) => e.state)).toEqual(["closed"]);
+      mic.stop();
+    });
   });
 });

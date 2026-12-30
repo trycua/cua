@@ -1405,6 +1405,45 @@ async fn sign_in_as_another_account_replaces_the_key_of_the_previous_one() {
     assert!(as_b.session().await.is_ok());
 }
 
+/// A computer whose key was revoked gets a new one on signing in, listed
+/// under the computer's name and not as "Unnamed device".
+#[tokio::test]
+async fn a_sign_in_names_the_new_key_of_a_revoked_device() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", Some("ada@example.com"));
+    relay.require_devices(true);
+    relay.fresh_sign_in("user-1");
+    let (laptop, _) = device(&relay, "acct", "laptop");
+    laptop.enroll().await.unwrap();
+
+    let mac = on_machine(&relay, Arc::new(MemoryKeySlot::default()), "Mac", "mac-1");
+    let old = mac.enroll().await.unwrap().device.id;
+    laptop.revoke(&old).await.unwrap();
+    let r = mac.enroll_after_sign_in().await.unwrap();
+    assert_ne!(r.device.id, old);
+    assert_eq!(r.device.name, "Mac");
+}
+
+/// A key whose first registration never reached the relay (offline, say) has
+/// no name there to keep.
+#[tokio::test]
+async fn a_sign_in_names_a_key_the_relay_never_saw() {
+    let relay = FakeRelay::start().await;
+    relay.add_account("acct", "user-1", Some("ada@example.com"));
+    relay.require_devices(true);
+    relay.fresh_sign_in("user-1");
+    let slot = Arc::new(MemoryKeySlot::default());
+    let (_, pkcs8) = crate::device::DeviceKey::generate().unwrap();
+    slot.save(&pkcs8).unwrap();
+    let mini = on_machine(&relay, slot, "Mini", "mac-2");
+    let r = mini.enroll_after_sign_in().await.unwrap();
+    assert_eq!(r.device.name, "Mini");
+    // A name the owner gave it stays.
+    mini.rename(&r.device.id, "Studio").await.unwrap();
+    let r = mini.enroll_after_sign_in().await.unwrap();
+    assert_eq!(r.device.name, "Studio");
+}
+
 /// An account token that changes while the process lives (the daemon's
 /// session, read per call).
 struct SwitchableToken(std::sync::Mutex<String>);

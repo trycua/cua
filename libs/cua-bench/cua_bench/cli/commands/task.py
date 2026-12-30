@@ -508,8 +508,8 @@ def _launch_claude(
     work_dir: Path,
     skip_permissions: bool = False,
     no_interaction: bool = False,
-) -> None:
-    """Launch Claude CLI to modify the scaffolded task."""
+) -> bool:
+    """Launch Claude CLI to modify the scaffolded task; whether it ran and succeeded."""
     import sys
 
     exe = shutil.which("claude")
@@ -520,7 +520,7 @@ def _launch_claude(
         print(
             f'{GREY}Tip:{RESET} Install Claude Code CLI and run manually:\n  claude --add-dir {work_dir} "{session_prompt}"'
         )
-        return
+        return False
 
     # Note: CLAUDE_CODE_OAUTH_TOKEN is optional - Claude CLI can authenticate via keychain or other methods
 
@@ -569,15 +569,17 @@ def _launch_claude(
                 if result.stderr.strip():
                     print(f"\n{RED}Error:{RESET}")
                     print(result.stderr)
+            return result.returncode == 0
         else:
             print(f"\n{CYAN}Launching Claude Code in interactive mode...{RESET}")
             print(f"{GREY}Working directory:{RESET} {work_dir}")
             print()
-            subprocess.call(cmd, cwd=str(work_dir))
+            return subprocess.call(cmd, cwd=str(work_dir)) == 0
 
     except Exception as e:
         print(f"{YELLOW}Warning:{RESET} Failed to launch Claude: {e}")
         print(f'{GREY}Tip:{RESET} Run manually:\n  claude --add-dir {work_dir} "{session_prompt}"')
+        return False
 
 
 def cmd_generate(args) -> int:
@@ -616,9 +618,15 @@ def cmd_generate(args) -> int:
     )
 
     skip_permissions = getattr(args, "dangerously_skip_permissions", False) or no_interaction
-    _launch_claude(session_prompt, dest_dir, skip_permissions, no_interaction)
+    generated = _launch_claude(session_prompt, dest_dir, skip_permissions, no_interaction)
 
     if no_interaction:
+        if not generated:
+            print(
+                f"\n{RED}Error: the environment was not generated; "
+                f"{dest_dir} may still be the starter template.{RESET}"
+            )
+            return 1
         print(f"\n{GREEN}✓ Environment generated successfully.{RESET}")
         return 0
 

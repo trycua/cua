@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use cua_driver_core::pacing::poll_until;
 
-use super::batch::{NodeAttr, NodeAttributes};
+use super::batch::{NodeAttr, NodeAttributes, PAGE_ATTRS};
 use super::bindings::Ax;
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 
@@ -126,19 +126,6 @@ const CHROME_ATTRS: [NodeAttr; 6] = [
     NodeAttr::Selected,
     NodeAttr::Children,
 ];
-/// The attributes the digest reads on a page node.
-const PAGE_ATTRS: [NodeAttr; 10] = [
-    NodeAttr::Role,
-    NodeAttr::Subrole,
-    NodeAttr::Value,
-    NodeAttr::Enabled,
-    NodeAttr::Selected,
-    NodeAttr::Children,
-    NodeAttr::Title,
-    NodeAttr::Description,
-    NodeAttr::Position,
-    NodeAttr::Size,
-];
 
 /// One digest of the subtree under `window`, or `None` when the read did not
 /// cover every node within the budget.
@@ -157,11 +144,11 @@ unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
         if visited > MAX_NODES || started.elapsed() > READ_BUDGET {
             return None;
         }
-        node.set_timeout(MESSAGING_TIMEOUT_SECONDS);
-        let attrs = NodeAttributes::read(*node, children_read_for(parent_in_native_menu));
-        if !matches!(attrs, NodeAttributes::Batch(_)) {
-            return None;
-        }
+        let attrs = NodeAttributes::for_page(
+            &node,
+            children_read_for(parent_in_native_menu),
+            MESSAGING_TIMEOUT_SECONDS,
+        )?;
         let role = attrs.string(NodeAttr::Role);
         // Compute in_page BEFORE the menu-read decision: ARIA menuitem
         // elements inside web content must always have their children read.
@@ -177,30 +164,25 @@ unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
         {
             return None;
         }
+        let title = if is_window || in_page {
+            attrs.string(NodeAttr::Title)
+        } else {
+            None
+        };
         if is_window {
-            attrs.string(NodeAttr::Title).hash(&mut hasher);
+            title.hash(&mut hasher);
         }
+        let selected = attrs.bool(NodeAttr::Selected);
         // In web content, always read children (ARIA menus are safe).
         let reads_children = in_page
             || may_read_children(
                 role.as_deref().unwrap_or_default(),
-                attrs.bool(NodeAttr::Selected),
+                selected,
                 attrs.screen_rect().is_some(),
             );
 
-        // A Single fallback whose circuit breaker tripped on the scalar reads
-        // above must bail before the children branch, which otherwise skips the
-        // timed_out check when reads_children is false.
-        if attrs.timed_out() {
-            return None;
-        }
-
         let children = if reads_children {
-            let (children, timed_out) = attrs.children_of(*node);
-            if timed_out {
-                return None;
-            }
-            children
+            attrs.children_of().ok()?
         } else {
             Vec::new()
         };
@@ -210,10 +192,10 @@ unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
                 .stringish(NodeAttr::Value)
                 .map(|value| value.state_value),
             enabled: attrs.bool(NodeAttr::Enabled),
-            selected: attrs.bool(NodeAttr::Selected),
+            selected,
             children: children.len(),
             text: in_page.then(|| NodeText {
-                title: attrs.string(NodeAttr::Title),
+                title,
                 description: attrs.string(NodeAttr::Description),
                 frame: attrs.screen_rect().map(|rect| rect.map(f64::to_bits)),
             }),

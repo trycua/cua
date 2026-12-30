@@ -20,12 +20,20 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).parent
 TASKS_DIR = SCRIPT_DIR / "tasks"
 CB = str(SCRIPT_DIR.parent / ".venv" / "bin" / "cb")
-RUNS_DIR = Path.home() / ".local" / "share" / "cua-bench" / "runs"
+#: Where cb keeps its runs (cua_bench.cli.commands.run).
+RUNS_DIR = (
+    Path(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")))
+    / "cua-bench"
+    / "runs"
+)
 OUTPUT_FILE = TASKS_DIR / "calibration_results.json"
 
 #: Unique to this process. cb names every sandbox of the runs started here
 #: "<CALIBRATION_ID>-<8 hex digits>" (cua_bench.sandboxes.NAME_PREFIX_ENV).
 CALIBRATION_ID = f"cua-calibration-{uuid.uuid4().hex[:16]}"
+
+#: The states of ``cb run list`` in which a run is not over.
+ACTIVE = ("queued", "starting", "running")
 
 MODELS = [
     ("claude", "anthropic/claude-opus-4-6"),
@@ -133,7 +141,7 @@ def wait_for_runs(run_ids: list[str]) -> None:
         )
         for run_id in list(pending):
             for line in result.stdout.splitlines():
-                if run_id[:8] in line and any(s in line for s in ("completed", "failed", "error")):
+                if run_id[:8] in line and not any(s in line for s in ACTIVE):
                     pending.discard(run_id)
         if pending:
             print(".", end="", flush=True)
@@ -143,17 +151,13 @@ def wait_for_runs(run_ids: list[str]) -> None:
 
 
 def extract_score(run_id: str, task_id: str) -> float | None:
-    """Extract evaluation score from a run's log file."""
-    log = RUNS_DIR / run_id / f"{task_id}_v0" / "run.log"
-    if not log.exists():
-        return None
+    """The reward cb recorded for a run, or None when it was never graded."""
     try:
-        for line in log.read_text(errors="replace").splitlines():
-            if "Evaluation result:" in line:
-                return float(line.split("Evaluation result:")[-1].strip())
-    except Exception:
-        pass
-    return None
+        result = json.loads((RUNS_DIR / run_id / f"{task_id}_v0" / "result.json").read_text())
+    except (OSError, ValueError):
+        return None
+    reward = result.get("reward") if isinstance(result, dict) else None
+    return None if reward is None else float(reward)
 
 
 def is_server_error(run_id: str, task_id: str) -> bool:
@@ -165,9 +169,14 @@ def is_server_error(run_id: str, task_id: str) -> bool:
     return "500 Internal Server Error" in text or "InternalServerError" in text
 
 
-def pass_rate(scores: list[float]) -> float | None:
-    """The share of runs that solved the task; partial credit is not a pass."""
-    return sum(s >= 1.0 for s in scores) / len(scores) if scores else None
+def pass_rate(scores: list[float | None]) -> float | None:
+    """The share of graded runs that solved the task; partial credit is not a pass.
+
+    A run without a grade (None: its sandbox or grader broke) says nothing about
+    the task, so it does not count as a failed attempt.
+    """
+    graded = [s for s in scores if s is not None]
+    return sum(s >= 1.0 for s in graded) / len(graded) if graded else None
 
 
 def print_summary(results: dict, task_ids: list[str], output: Path) -> None:
@@ -205,8 +214,8 @@ def calibrate(args: argparse.Namespace) -> None:
     task_ids = [t.strip() for t in args.tasks.split(",")]
     print(f"Tasks: {task_ids}")
 
-    # results[task_id][model_name] = [score, ...]
-    results: dict[str, dict[str, list[float]]] = {
+    # results[task_id][model_name] = [score, ...]; None is a run without a grade
+    results: dict[str, dict[str, list[float | None]]] = {
         tid: {m: [] for m, _ in MODELS} for tid in task_ids
     }
 
@@ -257,10 +266,15 @@ def calibrate(args: argparse.Namespace) -> None:
             scores = []
             for run_id in model_run_ids[model_name]:
                 score = extract_score(run_id, task_id)
-                scores.append(score if score is not None else 0.0)
+                scores.append(score)
                 print(f"    [{model_name}] {run_id}: {score}")
             results[task_id][model_name] = scores
-            print(f"  [{model_name}] pass rate: {pass_rate(scores) or 0.0:.0%} of {len(scores)}")
+            rate = pass_rate(scores)
+            graded = sum(score is not None for score in scores)
+            print(
+                f"  [{model_name}] pass rate: {'unknown' if rate is None else f'{rate:.0%}'} "
+                f"({graded} of {args.attempts} attempts graded)"
+            )
 
         print_summary(results, task_ids, args.output)
 

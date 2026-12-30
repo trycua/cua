@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 pub mod github_auth;
 pub mod keys;
+mod output;
 pub use cua_agents::{
     AgentEvent, Agents, Artifact, Attachment, Endpoint, EventPage, McpServer, RunInfo, RunOptions,
     RunResult, RunStatus, Started, Transcript, TranscriptItem, Wire, events, failure, harness,

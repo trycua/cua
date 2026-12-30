@@ -43,7 +43,7 @@ pub struct PersistentAgentInfo {
 }
 
 /// How to create a persistent agent.
-#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, Default, uniffi::Record)]
 pub struct PersistentAgentOptions {
     #[uniffi(default = None)]
     pub model: Option<String>,
@@ -56,6 +56,26 @@ pub struct PersistentAgentOptions {
     /// More environment for every run (not secrets).
     #[uniffi(default)]
     pub env: std::collections::HashMap<String, String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for PersistentAgentOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            model,
+            base_url,
+            env_from_host,
+            env,
+        } = self;
+        f.debug_struct("PersistentAgentOptions")
+            .field("model", model)
+            .field("base_url", base_url)
+            .field("env_from_host", env_from_host)
+            .field("env", &crate::types::sorted_names(env))
+            .finish()
+    }
 }
 
 /// What moved between the drive and a Space.

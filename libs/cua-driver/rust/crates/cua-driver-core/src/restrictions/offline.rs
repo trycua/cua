@@ -4,7 +4,8 @@
 //! Check policy files without a daemon. Parsing, layering and evaluation are
 //! the driver's own, so an offline answer cannot differ from enforcement.
 //! Permission modes, capability manifests and session restrictions are not
-//! policy files and can narrow a call further at run time.
+//! policy files and can narrow a call further at run time. `excluded_apps` is
+//! applied to the live target of a call, so an offline check cannot apply it.
 
 use super::*;
 use serde::Serialize;
@@ -34,7 +35,7 @@ pub struct PolicyFile {
 
 impl PolicyFile {
     pub fn load(layer: &'static str, path: &Path) -> Result<Self, String> {
-        let (source, restrictions) = startup::load_policy_file(path)?;
+        let (source, restrictions) = Restrictions::read_policy_file(path)?;
         let count = |wanted: Decision| {
             let mut counts = RuleCounts::default();
             for rule in &restrictions.rules {

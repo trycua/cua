@@ -343,6 +343,19 @@ def test_versions_and_suffixes_of_one_app_are_merged(tmp_path):
     assert _deduplicated(tmp_path, "Notepad++", "notepad++ 8.6") == ["Notepad++"]
 
 
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_hallucinated_duplicate_does_not_replace_the_app(tmp_path, order):
+    pytest.importorskip("thefuzz")
+    from cua_sandbox_apps.discovery.dedup import deduplicate
+
+    real = {"name": "Blender", "website": "https://blender.org", "hallucinated": False}
+    ghost = {"name": "Blender 9", "id": "b", "hallucinated": True, "hallucination_reason": "none"}
+    source, target = tmp_path / "in.jsonl", tmp_path / "out.jsonl"
+    source.write_text("".join(json.dumps(entry) + "\n" for entry in [real, ghost][::order]))
+    assert deduplicate(source, target) == 1
+    assert json.loads(target.read_text()) == real
+
+
 def test_a_search_result_without_a_text_does_not_stop_the_batch():
     results = [{"title": None, "body": None}, {"title": "Site", "body": "About"}]
     record = batch_enrich._make_batch_record(
@@ -350,3 +363,24 @@ def test_a_search_result_without_a_text_does_not_stop_the_batch():
     )
     prompt = record["modelInput"]["messages"][0]["content"]
     assert "Site: About" in prompt and "None" not in prompt
+
+
+def test_an_entry_without_a_name_does_not_stop_the_next_step(tmp_path, monkeypatch):
+    from cua_sandbox_apps.discovery import enrich
+
+    raw = tmp_path / "raw.jsonl"
+    raw.write_text('{"name": null}\n{"website": "x"}\n{"name": "App"}\n', encoding="utf-8")
+    enriched = []
+
+    async def enrich_app(entry, output_path, model):
+        enriched.append(entry)
+
+    monkeypatch.setattr(enrich, "enrich_app", enrich_app)
+    asyncio.run(enrich.run_enrichment(raw, tmp_path / "enriched.jsonl"))
+    assert enriched == [{"name": "App"}]
+
+
+def test_a_catalog_entry_without_a_name_does_not_stop_a_submission(tmp_path):
+    catalog = tmp_path / "raw.jsonl"
+    catalog.write_text('{"name": null}\n{"name": "App"}\n', encoding="utf-8")
+    assert "1 new, 1 duplicates, 1 invalid" in _submit(catalog, "app", "Other", None)

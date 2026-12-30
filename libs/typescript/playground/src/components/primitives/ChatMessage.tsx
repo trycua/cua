@@ -22,6 +22,7 @@ import React, { useState } from 'react';
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ThinkingCompleteAnimation } from './ThinkingCompleteAnimation';
+import { copyText } from '../../utils/clipboard';
 import { cn } from '../../utils/cn';
 import type {
   AgentMessage,
@@ -119,8 +120,8 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
     }) => {
       const [copied, setCopied] = useState(false);
 
-      const handleCopy = () => {
-        navigator.clipboard.writeText(renderContent(message.content));
+      const handleCopy = async () => {
+        if (!(await copyText(renderContent(message.content)))) return;
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
       };
@@ -203,7 +204,7 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
 
       const [expandedCallIndex, setExpandedCallIndex] = useState<number | null>(null);
 
-      const handleCopy = () => {
+      const handleCopy = async () => {
         // Copy all consecutive agent messages
         let textToCopy = renderContent(message.content);
 
@@ -229,7 +230,7 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
           }
         }
 
-        navigator.clipboard.writeText(textToCopy);
+        if (!(await copyText(textToCopy))) return;
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
       };

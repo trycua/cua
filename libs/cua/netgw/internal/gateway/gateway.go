@@ -120,6 +120,10 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 			return nil, fmt.Errorf("dns address %s: %w", ip, err)
 		}
 	}
+	hostAddrs, err := hostAddrs(net.InterfaceAddrs)
+	if err != nil {
+		return nil, fmt.Errorf("host addresses: %w", err)
+	}
 	link, err := tap.NewLinkEndpoint(false, uint32(cfg.MTU), cfg.GatewayMAC, cfg.GatewayIP, virtualIPs)
 	if err != nil {
 		return nil, fmt.Errorf("link: %w", err)
@@ -164,7 +168,7 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 		network: policy.Network{
 			Subnet:    subnet.Masked(),
 			HostIP:    hostIP,
-			HostAddrs: hostAddrs(),
+			HostAddrs: hostAddrs,
 		},
 		conns:        newRegistry(maxFlows),
 		bound:        newBindings(),
@@ -351,23 +355,14 @@ func (g *Gateway) recheck(f *policy.File) {
 }
 
 // hostAddrs lists the host's interface addresses, refreshed at most every
-// two seconds (they change when the host changes networks).
-func hostAddrs() func() []netip.Addr {
-	var (
-		mu   sync.Mutex
-		at   time.Time
-		last []netip.Addr
-	)
-	return func() []netip.Addr {
-		mu.Lock()
-		defer mu.Unlock()
-		if time.Since(at) < 2*time.Second && last != nil {
-			return last
-		}
-		addrs, err := net.InterfaceAddrs()
+// two seconds (they change when the host changes networks). It fails when
+// they cannot be listed at all: without a first list the guest would reach
+// the host through them. Later, the last list stands in for one that fails.
+func hostAddrs(list func() ([]net.Addr, error)) (func() []netip.Addr, error) {
+	read := func() ([]netip.Addr, error) {
+		addrs, err := list()
 		if err != nil {
-			log.Warnf("host addresses: %v", err)
-			return last
+			return nil, err
 		}
 		out := make([]netip.Addr, 0, len(addrs))
 		for _, a := range addrs {
@@ -375,9 +370,28 @@ func hostAddrs() func() []netip.Addr {
 				out = append(out, p.Addr().Unmap().WithZone(""))
 			}
 		}
-		last, at = out, time.Now()
-		return last
+		return out, nil
 	}
+	last, err := read()
+	if err != nil {
+		return nil, err
+	}
+	at := time.Now()
+	var mu sync.Mutex
+	return func() []netip.Addr {
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Since(at) < 2*time.Second {
+			return last
+		}
+		now, err := read()
+		if err != nil {
+			log.Warnf("host addresses: %v", err)
+			return last
+		}
+		last, at = now, time.Now()
+		return last
+	}, nil
 }
 
 func toAddr(a tcpip.Address) netip.Addr {

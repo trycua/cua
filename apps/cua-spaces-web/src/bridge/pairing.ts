@@ -147,6 +147,7 @@ export function usePairingCode({
     if (!adapter) return;
     const mine = ++seq.current;
     shown.current = false;
+    madeForTeam.current = team;
     setState({ phase: "minting", code: null, error: null });
     adapter.call("devices.createPairingCode", { team }).then(
       (code) => {
@@ -163,8 +164,10 @@ export function usePairingCode({
     );
   };
 
-  // Opening makes a code, unless the last one is still good (and still this account's).
+  // Opening makes a code, unless the last one is still good (and still this account's, for this
+  // team). Another team chosen makes one for it, now or on the next opening (the old one just expires).
   const madeFor = useRef<string | null>(null);
+  const madeForTeam = useRef<string | null>(null);
   useEffect(() => {
     const other = madeFor.current !== account;
     if (other) {
@@ -173,9 +176,9 @@ export function usePairingCode({
       setState(IDLE);
     }
     if (!open || !enabled) return;
-    if (other || (state.phase !== "minting" && state.phase !== "ready")) mint();
-    // Only on opening (and on becoming able to): not on each change of phase.
-  }, [open, enabled, adapter, account]);
+    if (other || madeForTeam.current !== team || (state.phase !== "minting" && state.phase !== "ready")) mint();
+    // Only on opening (and on becoming able to, or another team): not on each change of phase.
+  }, [open, enabled, adapter, account, team]);
 
   // While the sheet is open an expired code is replaced at once, so the
   // link, command, code and prompt it shows always work. A code the person
@@ -188,14 +191,6 @@ export function usePairingCode({
   useEffect(() => {
     if (expired && shown.current) mint();
   }, [expired]);
-
-  // Another team: a code for that team (the old one just expires).
-  const firstTeam = useRef(team);
-  useEffect(() => {
-    if (firstTeam.current === team) return;
-    firstTeam.current = team;
-    if (open && enabled) mint();
-  }, [team]);
 
   // The countdown, and expiry without waiting for the relay.
   const expiresAt = state.phase === "ready" ? state.code?.expiresAt : undefined;

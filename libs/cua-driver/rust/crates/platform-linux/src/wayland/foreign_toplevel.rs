@@ -469,6 +469,16 @@ impl WaylandCompositor for Adapter {
     fn capture_display(&self) -> Outcome<RgbaFrame> {
         oriented_output(capture_output())
     }
+
+    fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
+        match super::capture::screencopy_output(Some(name)) {
+            Ok(copy) => {
+                pixels(copy.frame).and_then(|image| super::geometry::orient(image, copy.transform))
+            }
+            Err(_) => super::capture::grim_output(name),
+        }
+        .into()
+    }
 }
 
 /// Ask the compositor to activate the toplevel `id` names and wait for it to

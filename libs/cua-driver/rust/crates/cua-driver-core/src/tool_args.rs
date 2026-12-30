@@ -61,7 +61,9 @@ pub fn desktop_state_input(
 ) -> Result<cua_driver_contract::GetDesktopStateInput, ToolResult> {
     use cua_driver_contract::{GetDesktopStateInput, ToolInput};
     let input: GetDesktopStateInput = parse_typed_input(GetDesktopStateInput::TOOL_NAME, args)?;
-    input.validate().map_err(ToolResult::error)?;
+    input.validate().map_err(|detail| {
+        crate::os::Refusal::new(crate::os::RefusalCode::InvalidArguments, detail)
+    })?;
     Ok(input)
 }
 

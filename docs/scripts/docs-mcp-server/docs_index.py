@@ -13,7 +13,7 @@ from pathlib import Path
 
 FORMAT_VERSION = 1
 EMBEDDING = {"model": "all-MiniLM-L6-v2", "dimensions": 384}
-WRITER_VERSIONS = {"lancedb": "0.37.1", "sentence-transformers": "5.7.0", "pyarrow": "25.0.1"}
+WRITER_VERSIONS = {"lancedb": "0.37.1", "sentence-transformers": "5.7.0", "pyarrow": "27.0.0"}
 
 
 def write_json(path, value):

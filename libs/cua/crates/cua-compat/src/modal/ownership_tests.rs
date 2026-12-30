@@ -378,6 +378,38 @@ async fn volume(x: &Fx, c: &Caller, name: &str, env: &str) -> Result<String, ton
     Ok(r.into_inner().volume_id)
 }
 
+/// A file written again is downloaded as it is now, not as an earlier
+/// download within the same minute found it.
+#[tokio::test]
+async fn a_volume_download_is_of_the_file_as_it_is_now() {
+    use tower::ServiceExt;
+    let x = fixture();
+    let c = caller("modal_test");
+    let id = volume(&x, &c, "data", "main").await.unwrap();
+    let key = Modal::vol_key(&x.m.volume_of(&c, &id).unwrap(), "f");
+    for text in ["first", "the second, longer one"] {
+        x.mock
+            .volume_write(&Identity::default(), &key, text.into())
+            .await
+            .unwrap();
+        let q = pb::VolumeGetFile2Request {
+            volume_id: id.clone(),
+            path: "f".into(),
+            ..Default::default()
+        };
+        let r = x.api().h_volume_get_file2(req(&c, q)).await.unwrap();
+        let r = r.into_inner();
+        assert_eq!(r.size, text.len() as u64);
+        let path = r.get_urls[0].strip_prefix(&x.m.cfg.api_url).unwrap();
+        let get = http::Request::get(path).body(axum::body::Body::empty());
+        let got = x.m.router().oneshot(get.unwrap()).await.unwrap();
+        let got = axum::body::to_bytes(got.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(got, text.as_bytes());
+    }
+}
+
 /// Volumes of one name in two environments, or made after a rename, are
 /// different volumes: deleting one leaves the files of the other.
 #[tokio::test]

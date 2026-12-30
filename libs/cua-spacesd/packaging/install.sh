@@ -43,7 +43,8 @@ run() {
 }
 write_file() { # path mode (content on stdin)
   if [ "$dry_run" = 1 ]; then printf '[dry-run] write %s (mode %s)\n' "$1" "$2"; cat >/dev/null; return; fi
-  umask 077; cat >"$1"; chmod "$2" "$1"
+  # A file that is there already gets its mode before its content.
+  umask 077; : >>"$1"; chmod "$2" "$1"; cat >"$1"
 }
 
 os="$(uname -s)"; arch="$(uname -m)"
@@ -85,8 +86,26 @@ case "$os" in
         run $sudo mv "/var/lib/cua/$old" /var/lib/cua/spacesd
       fi
     done
+    # An earlier install may have left the file readable by everyone.
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    run $sudo sh -c 'env=/etc/cua/spacesd.env; [ ! -e "$env" ] || chmod 0600 "$env"'
     if [ -n "$token" ]; then
-      printf 'CUA_ENV_TOKEN=%s\n' "$token" | if [ "$dry_run" = 1 ]; then write_file /etc/cua/spacesd.env 0600; else $sudo sh -c 'umask 077; cat >/etc/cua/spacesd.env'; fi
+      if [ "$dry_run" = 1 ]; then
+        echo "[dry-run] set CUA_ENV_TOKEN in /etc/cua/spacesd.env (mode 0600)"
+      else
+        # Moved into place whole; the file's other settings stay.
+        # shellcheck disable=SC2016 # expanded by the inner shell
+        printf 'CUA_ENV_TOKEN=%s\n' "$token" | $sudo sh -c '
+          set -eu
+          umask 077
+          env=/etc/cua/spacesd.env
+          new="$(mktemp "$env.XXXXXX")"
+          trap "rm -f \"$new\"" EXIT
+          cat >"$new"
+          [ ! -e "$env" ] || sed "/^[[:space:]]*CUA_ENV_TOKEN[[:space:]]*=/d" "$env" >>"$new"
+          mv -f "$new" "$env"
+        '
+      fi
     fi
     if [ "$no_service" = 0 ]; then
       for old in cua-guestd cua-env-driver; do
@@ -98,7 +117,9 @@ case "$os" in
       done
       run $sudo install -m 0644 "$here/linux/cua-spacesd.service" /etc/systemd/system/cua-spacesd.service
       run $sudo systemctl daemon-reload
-      run $sudo systemctl enable --now cua-spacesd.service
+      run $sudo systemctl enable cua-spacesd.service
+      # Not `enable --now`: a running service would keep the old binary and token.
+      run $sudo systemctl restart cua-spacesd.service
     fi
     ;;
   Darwin)

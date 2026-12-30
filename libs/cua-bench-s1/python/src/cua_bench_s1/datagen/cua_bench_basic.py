@@ -758,7 +758,9 @@ async def record_episode(
     try:
         await env.reset(task_id=task_index)
         session = env.session
-        pid = await _first_window_pid(session)
+        pid = await first_window_pid(session)
+        if pid is None:
+            raise RuntimeError("no task window found in the live session snapshot")
         if fit_layout:
             fitted = await fit_window_layout(session, pid) is not None
         offset = await _window_offset(session, pid)
@@ -826,13 +828,17 @@ def scalar_reward(result: Any) -> float | None:
     return None
 
 
-async def _first_window_pid(session: Any) -> str:
-    """The pid of the real task window the env's setup actually launched."""
-    snapshot = await session.get_snapshot()
+async def first_window_pid(session: Any) -> str | None:
+    """The pid of the real task window the env's setup actually launched, or
+    `None` if there is none or the session cannot list its windows."""
+    get_snapshot = getattr(session, "get_snapshot", None)
+    if get_snapshot is None:
+        return None
+    snapshot = await get_snapshot()
     for win in getattr(snapshot, "windows", []) or []:
         if str(getattr(win, "pid", "-1")) != "-1":
             return str(win.pid)
-    raise RuntimeError("no task window found in the live session snapshot")
+    return None
 
 
 async def _window_offset(session: Any, pid: str) -> tuple[int, int]:

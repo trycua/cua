@@ -38,7 +38,15 @@ private final class FaultBackend: SpacesBackend, AgentsToolRunning, @unchecked S
         return try await inner.streamProvider(id: id)
     }
 
-    func rows() async throws -> [AppSpaceRow] { try await inner.rows() }
+    /// Runs before the Nth list read answers; it may wait, or throw.
+    var onRows: (@Sendable (Int) async throws -> Void)?
+    private var rowsAsked = 0
+    var listReads: Int { lock.withLock { rowsAsked } }
+    func rows() async throws -> [AppSpaceRow] {
+        let count = lock.withLock { rowsAsked += 1; return rowsAsked }
+        try await onRows?(count)
+        return try await inner.rows()
+    }
     func create(_ args: AppCreateSpaceArgs, createId: String,
                 progress: @escaping @Sendable (SpaceCreateProgress) -> Void) async throws -> String {
         try await inner.create(args, createId: createId, progress: progress)
@@ -75,6 +83,21 @@ private final class HeldOverview: KeyvaultClientProtocol, @unchecked Sendable {
     func unlockWithPassphrase(passphrase: String) async throws {}
 }
 
+/// A daemon whose feed answers when the test says.
+private final class HeldFeed: AgentsToolRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked: [CheckedContinuation<[[String: Any]], Never>] = []
+
+    var count: Int { lock.withLock { asked.count } }
+    func answer(_ index: Int, _ rows: [[String: Any]]) { lock.withLock { asked[index] }.resume(returning: rows) }
+
+    func agentsTool(_ tool: String, _ args: [String: Any]) async throws -> Any {
+        guard tool == "notifications_list" else { return [String: Any]() }
+        let rows = await withCheckedContinuation { c in lock.withLock { asked.append(c) } }
+        return ["notifications": rows]
+    }
+}
+
 /// What the daemon refuses is said, and requests that overlap leave nothing
 /// behind that no one can close.
 @Suite("Refused and overlapping requests", .serialized, .timeLimit(.minutes(2))) @MainActor
@@ -102,6 +125,21 @@ struct RefusedAndOverlappingTests {
         #expect(try await bridge.handle(method, ["ids": ["n1"]]) is NSNull)
     }
 
+    /// A poll from before a delete, answering last, does not bring the entry back.
+    @Test func anOlderPollDoesNotBringADeletedNotificationBack() async throws {
+        let feed = HeldFeed()
+        let m = PersistentModel(tools: feed)
+        let poll = Task { await m.pollNotifications() }
+        await eventually("the poll") { feed.count == 1 }
+        let gone = Task { try await m.deleteNotifications(ids: ["n1"]) }
+        await eventually("the read after the delete") { feed.count == 2 }
+        feed.answer(1, [])
+        try await gone.value
+        feed.answer(0, [["id": "n1", "at_ms": 1_000, "kind": "turn_ended", "title": "ada", "body": "Ready."]])
+        await poll.value
+        #expect(m.feed.isEmpty)
+    }
+
     /// An agent's request for access that could not be read is not "no requests".
     @Test func volumeRequestsThatCannotBeReadAreAnError() async throws {
         let backend = FaultBackend()
@@ -115,6 +153,27 @@ struct RefusedAndOverlappingTests {
         let read = try #require(try await bridge.handle("volume.overview", [:]) as? [String: Any])
         #expect((read["requests"] as? [Any])?.count == 1)
         #expect(read["mount"] is NSNull)
+    }
+
+    // MARK: - The Space list
+
+    /// An older read that fails last does not say the list just read is out of date.
+    @Test func anOlderListReadThatFailsSaysNothing() async throws {
+        let backend = FaultBackend()
+        let model = ViewModelTests().makeModel(backend)
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        backend.onRows = { count in
+            guard count == 1 else { return }
+            for await _ in gate { break }
+            throw AgentsToolError(message: "connection closed")
+        }
+        let older = Task { await model.refresh() }
+        await eventually("the first read") { backend.listReads == 1 }
+        await model.refresh(fresh: true)
+        #expect(model.loaded && model.rosterError == nil)
+        open.yield()
+        await older.value
+        #expect(model.rosterError == nil)
     }
 
     // MARK: - Streams

@@ -5,7 +5,7 @@
 //! reports its seed and the exact command that replays it.
 
 use crate::collect::{Sources, collect};
-use crate::inject::{End, FaultTable, run_child, run_sh};
+use crate::inject::{End, FaultTable, UNDO_TIMEOUT, run_child, run_sh};
 use crate::inventory::{Report, Wanted};
 use crate::plan::{Plan, Step, StepKind};
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ pub fn run(cfg: &RunConfig, plan: &Plan, scope: &str) -> RunResult {
     // Undo every fault, newest first, whatever happened.
     for a in applied.iter().rev() {
         if let Some(u) = &a.undo
-            && let Err(out) = run_sh(u, &base_env, Duration::from_secs(60))
+            && let Err(out) = run_sh(u, &base_env, UNDO_TIMEOUT)
         {
             fault_errors.push(format!("undo of {} failed: {}", a.name, out.trim()));
         }
@@ -328,6 +328,55 @@ mod tests {
         }
     }
 
+    /// `sudo iptables` with its rules in a file: `-C` and `-D` fail when the
+    /// rule is not there, as the real one's do.
+    #[cfg(unix)]
+    const FAKE_SUDO: &str = r#"#!/bin/sh
+shift 2; op=$1; shift; f="$CHAOS_DIR/rules"; touch "$f"
+case "$op" in
+-I) echo "$*" >>"$f"; echo "$*" >>"$f.seen";;
+-C) grep -qxF -e "$*" "$f";;
+-D) n=$(grep -nxF -e "$*" "$f" | head -1 | cut -d: -f1); [ -n "$n" ] || exit 1
+    sed "${n}d" "$f" >"$f.new" && mv "$f.new" "$f";;
+esac
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partition_a_step_healed_is_not_an_error_at_the_end() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("state")).unwrap();
+        let mut c = cfg(d.path(), "true");
+        c.faults = FaultTable::host_defaults();
+        std::fs::create_dir_all(&c.dir).unwrap();
+        std::fs::write(c.dir.join("gateway.port"), "7443\n").unwrap();
+        let sudo = d.path().join("sudo");
+        std::fs::write(&sudo, FAKE_SUDO).unwrap();
+        std::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        c.env = vec![("PATH".into(), format!("{}:{path}", d.path().display()))];
+        let step = |name: &str| Step {
+            at_ms: 0,
+            actor: 0,
+            kind: StepKind::Fault,
+            name: name.into(),
+            args: Default::default(),
+        };
+        // Healed by a step, then one only the end of the run undoes.
+        let plan = Plan {
+            seed: 9,
+            profile: "t".into(),
+            steps: vec![step("partition"), step("partition_heal"), step("partition")],
+        };
+        let r = run(&c, &plan, "t");
+        assert_eq!(r.fault_errors, Vec::<String>::new());
+        assert_eq!(r.faults_injected.len(), 3);
+        let seen = std::fs::read_to_string(c.dir.join("rules.seen")).unwrap();
+        assert_eq!(seen.matches("--dport 7443 ").count(), 2, "{seen}");
+        assert_eq!(std::fs::read_to_string(c.dir.join("rules")).unwrap(), "");
+    }
+
     #[test]
     fn faults_are_applied_and_undone() {
         let d = tempfile::tempdir().unwrap();
@@ -355,5 +404,40 @@ mod tests {
         let r = run(&c, &plan, "t");
         assert_eq!(r.faults_injected.len(), 1);
         assert!(marker.exists());
+    }
+
+    /// A partition whose script fails after its first rule must not outlive
+    /// the run.
+    #[test]
+    fn a_fault_that_failed_halfway_is_undone_too() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("state")).unwrap();
+        let mut c = cfg(d.path(), "true");
+        let rule = d.path().join("rule");
+        c.faults.faults.insert(
+            "partition".into(),
+            FaultCmd {
+                apply: format!("touch {}; echo second rule refused; exit 1", rule.display()),
+                undo: format!("rm {}", rule.display()),
+            },
+        );
+        let plan = Plan {
+            seed: 9,
+            profile: "t".into(),
+            steps: vec![Step {
+                at_ms: 0,
+                actor: 0,
+                kind: StepKind::Fault,
+                name: "partition".into(),
+                args: Default::default(),
+            }],
+        };
+        let r = run(&c, &plan, "t");
+        assert!(!rule.exists(), "the host is left partitioned");
+        assert!(r.faults_injected.is_empty());
+        assert_eq!(
+            r.fault_errors,
+            ["fault 'partition' failed: second rule refused"]
+        );
     }
 }

@@ -5,14 +5,13 @@
 //! shares, bounded round trips, and the globals the health report probes.
 
 use super::compositor::{owner, WaylandCompositor};
-use super::geometry::logical_output_size;
+use super::logical_layout::{track_outputs, Outputs};
 use super::primary_seat;
 use crate::wlr_foreign_toplevel::LiveToplevel;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::WlCallback;
-use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
@@ -54,18 +53,7 @@ pub(super) struct State {
     // Virtual-pointer manager + output dimensions, so `click` can land a real
     // button press at the output centre (over the just-activated window).
     pub(super) vptr_manager: Option<ZwlrVirtualPointerManagerV1>,
-    pub(super) output: Option<WlOutput>,
-    /// Every advertised output and its wl_output v4 name, so a niri window
-    /// capture can copy the output the window is on instead of only the first.
-    pub(super) outputs: Vec<(WlOutput, Option<String>)>,
-    /// wl_output v4 name of `output`, the output screencopy copies.
-    pub(super) output_name: Option<String>,
-    // Logical (post-transform) output size: virtual-pointer absolute motion
-    // maps onto the output's logical box, so rotated outputs swap axes.
-    pub(super) output_w: u32,
-    pub(super) output_h: u32,
-    pub(super) output_mode: (u32, u32),
-    pub(super) output_transform: u32,
+    pub(super) outputs: Outputs,
     // Native screencopy capture state.
     pub(super) scrcopy_manager: Option<ZwlrScreencopyManagerV1>,
     pub(super) shm: Option<WlShm>,
@@ -77,6 +65,7 @@ pub(super) struct State {
 }
 
 client_state!(State, seats);
+track_outputs!(State, outputs);
 
 // ── One client: its globals, state and round trips ───────────────────────────
 
@@ -426,13 +415,13 @@ impl Globals for State {
         if let Some(seat) = global.bind(7) {
             self.seats.add(seat);
         }
-        if let Some(output) = global.bind::<WlOutput>(4) {
-            self.outputs.push((output.clone(), None));
-            self.output.get_or_insert(output);
-        }
+        self.outputs.global(&global);
         self.ext_image_copy_capture |= global.interface == "ext_image_copy_capture_manager_v1";
         self.ext_output_image_capture_source |=
             global.interface == "ext_output_image_capture_source_manager_v1";
+    }
+    fn removed(&mut self, name: u32) {
+        self.outputs.removed(name);
     }
 }
 
@@ -444,58 +433,6 @@ pub(super) fn is_current_output_mode(flags: WEnum<wl_output::Mode>) -> bool {
     match flags {
         WEnum::Value(mode) => mode.contains(wl_output::Mode::Current),
         WEnum::Unknown(bits) => bits & wl_output::Mode::Current.bits() != 0,
-    }
-}
-
-impl Dispatch<WlOutput, ()> for State {
-    fn event(
-        state: &mut Self,
-        output: &WlOutput,
-        event: wl_output::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_output::Event::Name { name } = &event {
-            if let Some(entry) = state
-                .outputs
-                .iter_mut()
-                .find(|(handle, _)| handle == output)
-            {
-                entry.1 = Some(name.clone());
-            }
-            if state.output.as_ref() == Some(output) {
-                state.output_name = Some(name.clone());
-            }
-            return;
-        }
-        if state.output.as_ref() != Some(output) {
-            return;
-        }
-        // Track only the primary output's current mode so virtual-pointer
-        // extents and the origin-centre default match the active resolution
-        // rather than trailing non-current modes or secondary outputs. Modes
-        // are reported in the panel's native orientation; the geometry
-        // transform turns them into the logical frame input coordinates use.
-        match event {
-            wl_output::Event::Mode {
-                flags,
-                width,
-                height,
-                ..
-            } if is_current_output_mode(flags) && width > 0 && height > 0 => {
-                state.output_mode = (width as u32, height as u32);
-            }
-            wl_output::Event::Geometry {
-                transform: WEnum::Value(transform),
-                ..
-            } => {
-                state.output_transform = transform as u32;
-            }
-            _ => return,
-        }
-        (state.output_w, state.output_h) =
-            logical_output_size(state.output_mode, state.output_transform);
     }
 }
 

@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.36.21](https://github.com/trycua/cua/compare/cua-sdk-v0.36.20...cua-sdk-v0.36.21) (2026-12-30)
+
+
+### Bug Fixes
+
+* **core-crates:** close opt-out, crash scrubbing, start-up and cache cleanup gaps ([#11359](https://github.com/trycua/cua/issues/11359)) ([6fa3ea0](https://github.com/trycua/cua/commit/6fa3ea0aff7ac02bb18a502c1372949a00689f94))
+* **cua-byoc:** keep each region's shared cloud parts and never redirect sign-in tokens ([#11365](https://github.com/trycua/cua/issues/11365)) ([953627c](https://github.com/trycua/cua/commit/953627c4d52769e49346bf0f118f789f3aeab169))
+* **cua-image,cua-vmm,cua-snapshot-sync:** unpack image layers whole and keep build env values out of logs ([#11362](https://github.com/trycua/cua/issues/11362)) ([bc9f140](https://github.com/trycua/cua/commit/bc9f14055594bd2ff34d1546b0cc2912de405c3c))
+* **transcript:** make the Rust and Swift renderers follow the terminal and agree ([#11356](https://github.com/trycua/cua/issues/11356)) ([e94174e](https://github.com/trycua/cua/commit/e94174ef89e118bf0681e81c8e2cd23991c34863))
+
+## [0.36.20](https://github.com/trycua/cua/compare/cua-sdk-v0.36.19...cua-sdk-v0.36.20) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-viewer,cua-spacesd-html5:** keep long text, key releases and sound intact in the viewers ([#11352](https://github.com/trycua/cua/issues/11352)) ([6460e16](https://github.com/trycua/cua/commit/6460e164306ca424dce8e696641ebdec5d7ba82f))
+* **cua:** keep deleted sign-ins out of Spaces and device sign-in alive ([#11349](https://github.com/trycua/cua/issues/11349)) ([843b5a8](https://github.com/trycua/cua/commit/843b5a846bb307d641104f9528b20893e89619a7))
+* **volume, sandbox, cli:** keep secrets out of journals and job snapshots, uploads and machines intact ([#11345](https://github.com/trycua/cua/issues/11345)) ([2a22974](https://github.com/trycua/cua/commit/2a229740b53199e3d0fed5ec68204660557f4c37))
+
+## [0.36.19](https://github.com/trycua/cua/compare/cua-sdk-v0.36.18...cua-sdk-v0.36.19) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua:** close gaps in the bindings, network gateway, vz helper and release scripts ([#11320](https://github.com/trycua/cua/issues/11320)) ([18bf67f](https://github.com/trycua/cua/commit/18bf67fc26bc7773b507ea2b5a7d16b87e8bd75b))
+* **spaces-swift:** keep replaced tokens, run metadata and printed secrets safe in the Swift packages ([#11318](https://github.com/trycua/cua/issues/11318)) ([48eebb9](https://github.com/trycua/cua/commit/48eebb9771ce7eb0fd4888e5e61f0f99443ecb8e))
+
+## [0.36.18](https://github.com/trycua/cua/compare/cua-sdk-v0.36.17...cua-sdk-v0.36.18) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-ci, cua-spaces:** keep fork jobs under egress policy and clean up after failures ([#11296](https://github.com/trycua/cua/issues/11296)) ([13f6c81](https://github.com/trycua/cua/commit/13f6c81b486da9fde5a8df21cf055dd6aeb0ea50))
+* **cua-sdk,cua-sandbox-core,cua-host:** redact secrets in Debug, close checkpoint races, and bound the permission check ([#11280](https://github.com/trycua/cua/issues/11280)) ([c4e2f99](https://github.com/trycua/cua/commit/c4e2f996d231abd911e2a92dcd5612eb11f34f47))
+* **cua-sdk:** keep files and images in use through renames and cache cleanup ([#11289](https://github.com/trycua/cua/issues/11289)) ([76722a1](https://github.com/trycua/cua/commit/76722a111250cc8d6a34efa227a92fe1e47055b7))
+* **cua-vmm,cua-contrib:** never delete a VM the macOS build did not make ([#11278](https://github.com/trycua/cua/issues/11278)) ([6d9e64d](https://github.com/trycua/cua/commit/6d9e64d2528c467117155e8594e6f55ff252be70))
+* **cua:** close privacy, memory and file-safety gaps in six crates ([#11291](https://github.com/trycua/cua/issues/11291)) ([1fc145d](https://github.com/trycua/cua/commit/1fc145dc8ca01852d417750095f708755e5a3e28))
+* **cua:** correct child budgets, share stops and session exports ([#11284](https://github.com/trycua/cua/issues/11284)) ([b12b5d6](https://github.com/trycua/cua/commit/b12b5d6d4c593f0c137fa2ea4c4194cb2b02dd54))
+* **cua:** harden sign-in, Keyvault prompts, and share sockets ([#11285](https://github.com/trycua/cua/issues/11285)) ([83778b5](https://github.com/trycua/cua/commit/83778b5f74ee751d967bc23be49b241171593ba4))
+* **cua:** keep cloud tokens, config secrets and agent words apart ([#11290](https://github.com/trycua/cua/issues/11290)) ([c282d55](https://github.com/trycua/cua/commit/c282d5506560e80039685a7e95b82de9fd7a83c8))
+* **cua:** report cut tunnels as cut, keep tickets out of logs, finish long downloads ([#11288](https://github.com/trycua/cua/issues/11288)) ([65ae03e](https://github.com/trycua/cua/commit/65ae03e670cd5a4edb1a887497fc30181c2e136c))
+* **spaces:** do not signal, delete, send or overwrite what is not ours ([#11293](https://github.com/trycua/cua/issues/11293)) ([8ed8397](https://github.com/trycua/cua/commit/8ed8397d2ed88df527b4e7b9bc034bd1841c6223))
+
 ## [0.36.17](https://github.com/trycua/cua/compare/cua-sdk-v0.36.16...cua-sdk-v0.36.17) (2026-12-29)
 
 

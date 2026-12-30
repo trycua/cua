@@ -10,14 +10,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import ntpath
 import os
+import re
 import shlex
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from cua_sandbox._guest_commands import (
     PowerShellExpression,
     check_packages,
+    powershell_command,
+    powershell_quote,
     powershell_run,
     private_guest_path,
     sudo_prefix,
@@ -46,42 +51,32 @@ mv -f -- "$1" "$dst"
 _OS_EXT = {"linux": "sh", "macos": "sh", "android": "sh", "windows": "ps1"}
 
 
-def _find_app_install_script(app_id: str, os_type: str) -> str | None:
-    """Locate the install script for *app_id* from cua-sandbox-apps.
+#: As in the catalog. An ID can come from a serialized image, and is part of a path.
+_APP_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
-    Returns the script text, or None if not found.
-    """
-    ext = _OS_EXT.get(os_type, "sh")
-    # Try cua_sandbox_apps package path first
+
+def _find_app_script(app_id: str, os_type: str, kind: str) -> str | None:
+    """The text of a script of *app_id* in cua-sandbox-apps, or None if not found."""
+    if not isinstance(app_id, str) or not _APP_ID_RE.fullmatch(app_id):
+        raise ValueError(f"Invalid app id {app_id!r}: use lowercase letters, digits and hyphens")
     try:
-        from pathlib import Path
-
         import cua_sandbox_apps
+    except ImportError:
+        return None
+    ext = _OS_EXT.get(os_type, "sh")
+    apps_dir = Path(cua_sandbox_apps.__file__).parent / "apps"
+    script_path = apps_dir / app_id / os_type / f"{kind}.{ext}"
+    return script_path.read_text(encoding="utf-8") if script_path.is_file() else None
 
-        apps_dir = Path(cua_sandbox_apps.__file__).parent / "apps"
-        script_path = apps_dir / app_id / os_type / f"install.{ext}"
-        if script_path.exists():
-            return script_path.read_text(encoding="utf-8")
-    except (ImportError, Exception):
-        pass
-    return None
+
+def _find_app_install_script(app_id: str, os_type: str) -> str | None:
+    """Locate the install script for *app_id* from cua-sandbox-apps."""
+    return _find_app_script(app_id, os_type, "install")
 
 
 def _find_app_launch_script(app_id: str, os_type: str) -> str | None:
     """Locate the launch script for *app_id* from cua-sandbox-apps."""
-    ext = _OS_EXT.get(os_type, "sh")
-    try:
-        from pathlib import Path
-
-        import cua_sandbox_apps
-
-        apps_dir = Path(cua_sandbox_apps.__file__).parent / "apps"
-        script_path = apps_dir / app_id / os_type / f"launch.{ext}"
-        if script_path.exists():
-            return script_path.read_text(encoding="utf-8")
-    except (ImportError, Exception):
-        pass
-    return None
+    return _find_app_script(app_id, os_type, "launch")
 
 
 class LayerExecutor:
@@ -279,9 +274,15 @@ class LayerExecutor:
         if self._is_windows():
             if dst.endswith(("\\", "/")):
                 dst += name
-            dst_dir = dst.rsplit("\\", 1)[0] if "\\" in dst else dst.rsplit("/", 1)[0]
+            dst_dir = ntpath.dirname(dst)
             if dst_dir:
-                await self.run_command(f'mkdir "{dst_dir}"')
+                made = await self.run_command(
+                    powershell_command(
+                        f"[void][IO.Directory]::CreateDirectory({powershell_quote(dst_dir)})"
+                    )
+                )
+                if not made.get("success"):
+                    return made
             result = await self.write_file(dst, content_b64)
             if not result.get("success", False):
                 return {"success": False, "return_code": 1, "error": result.get("error", "")}

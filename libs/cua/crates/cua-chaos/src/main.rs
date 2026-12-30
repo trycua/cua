@@ -92,6 +92,9 @@ enum Cmd {
         /// Cloud ids that legitimately have no Store record.
         #[arg(long)]
         ignore: Vec<String>,
+        /// Fail on collector warnings too.
+        #[arg(long)]
+        strict: bool,
     },
     /// Play seeded plans against a driver and check for leaks after each.
     Run {
@@ -257,6 +260,7 @@ fn go(cmd: Cmd) -> Result<i32, String> {
             store_kind,
             cloud_kind,
             ignore,
+            strict,
         } => {
             let inv = Inventory::from_json(
                 &std::fs::read_to_string(&inventory).map_err(|e| e.to_string())?,
@@ -265,7 +269,9 @@ fn go(cmd: Cmd) -> Result<i32, String> {
             let ig: BTreeSet<String> = ignore.into_iter().collect();
             let r = cross_check(&inv, &store_kind, &cloud_kind, &ig);
             print!("{r}");
-            Ok(i32::from(!r.is_clean()))
+            Ok(i32::from(
+                !r.is_clean() || (strict && !r.warnings.is_empty()),
+            ))
         }
         Cmd::Run {
             scope,

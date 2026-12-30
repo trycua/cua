@@ -202,3 +202,28 @@ fn serve_refuses_invalid_authorization_before_bind() {
         );
     }
 }
+
+#[test]
+fn invalid_app_exclusions_never_start_a_direct_server() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("exclusions.json");
+    let path = file.display().to_string();
+    for contents in [
+        None,
+        Some(r#"{"excluded_apps":null}"#),
+        Some(r#"{"excluded_apps":{"exclude_pids":[]}}"#),
+        Some(r#"{"excluded_apps":{"password_managers":true},}"#),
+        Some(r#"{"excluded_apps":{"password_managers":true},"excluded_apps":{}}"#),
+    ] {
+        if let Some(doc) = contents {
+            std::fs::write(&file, doc).unwrap();
+        }
+        for variable in ["CUA_DRIVER_POLICY_FILE", "CUA_DRIVER_MANAGED_POLICY_FILE"] {
+            let output = rejected(&["mcp", "--direct"], &[(variable, &path)]);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{variable} {contents:?}");
+            assert!(output.stdout.is_empty());
+            assert!(error.contains("exclusions.json"), "{error}");
+        }
+    }
+}

@@ -3,6 +3,8 @@
 import http.client
 import json
 import re
+import shutil
+import subprocess
 import threading
 import urllib.parse
 from html.parser import HTMLParser
@@ -268,3 +270,112 @@ def test_template_is_filled_in_one_pass_and_unknown_names_fail():
     assert trace._fill_template("__A__ __B_C__", {"A": "__B_C__", "B_C": "x"}) == "__B_C__ x"
     with pytest.raises(KeyError):
         trace._fill_template("__A__", {})
+
+
+#: Just enough of a page for the viewer: elements, their classes and children.
+PAGE = r"""
+class Element {
+  constructor(tag) {
+    Object.assign(this, { tag, className: '', dataset: {}, style: {}, children: [] });
+    Object.assign(this, { listeners: {}, checked: true, textContent: '' });
+    Object.assign(this, { naturalWidth: 100, naturalHeight: 100 });
+    Object.assign(this, { clientWidth: 100, clientHeight: 100, complete: true });
+    const names = () => this.className.split(' ').filter(Boolean);
+    this.classList = {
+      contains: (name) => names().includes(name),
+      add: (name) => (this.className += ' ' + name),
+    };
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node instanceof Element) node.parentElement = this;
+      this.children.push(node);
+    }
+  }
+  appendChild(node) { this.append(node); }
+  replaceChildren() { this.children = []; }
+  remove() {
+    this.parentElement.children = this.parentElement.children.filter((el) => el !== this);
+  }
+  all() {
+    const nodes = this.children.filter((el) => el instanceof Element);
+    return nodes.flatMap((el) => [el, ...el.all()]);
+  }
+  querySelectorAll(selector) {
+    const classes = selector.split(', ').map((part) => part.slice(1));
+    return this.all().filter((el) => classes.some((name) => el.classList.contains(name)));
+  }
+  getAttribute(name) { return this.dataset[name.slice(5)]; }
+  addEventListener(name, call) { (this.listeners[name] ??= []).push(call); }
+  scrollIntoView() {}
+}
+const ids = {};
+const byId = (id) => (ids[id] ??= new Element(id));
+const blocks = ROWS.map((row) => ({ textContent: JSON.stringify(row) }));
+byId('trace-data').textContent = '{"name": "n", "path": "p"}';
+const images = () => byId('rows').all().filter((el) => el.tag === 'img');
+const listeners = {};
+const listen = (name, call) => (listeners[name] ??= []).push(call);
+globalThis.window = { addEventListener: listen };
+globalThis.document = {
+  getElementById: byId,
+  createElement: (tag) => new Element(tag),
+  createDocumentFragment: () => new Element('fragment'),
+  addEventListener: listen,
+  querySelectorAll(selector) {
+    if (selector === 'script.trace-row') return blocks;
+    if (selector === 'tbody tr') return byId('rows').children;
+    const row = /data-row="(\d+)"/.exec(selector);
+    return images().filter((img) => !row || String(img.dataset.row) === row[1]);
+  },
+  querySelector(selector) { return this.querySelectorAll(selector)[0]; },
+};
+// A snapshot's "HTML" is the label of its only box.
+globalThis.DOMParser = class {
+  parseFromString(label) {
+    const attributes = { 'aria-label': label, 'data-bbox-width': '10', 'data-bbox-height': '10' };
+    const box = {
+      children: [],
+      hasAttribute: (name) => name in attributes,
+      getAttribute: (name) => attributes[name] ?? null,
+    };
+    return { querySelector: () => ({ getAttribute: () => null, querySelectorAll: () => [box] }) };
+  }
+};
+const image = byId('overlayImg');
+const labels = () =>
+  byId('overlayImgContainer').querySelectorAll('.overlay-label').map((el) => el.textContent);
+const press = (key) =>
+  listeners.keydown.forEach((call) => call({ key, preventDefault() {} }));
+"""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_full_screen_boxes_belong_to_the_image_shown():
+    def row(html=None):
+        data = {"snapshot": {"windows": [{"html": html}]}} if html else {}
+        return {"meta": {}, "data": data, "images": ["data:image/png;base64,"]}
+
+    steps = """
+    const shown = [];
+    images()[0].classList.add('trace-img');
+    listeners.click.forEach((call) => call({ target: images()[0] }));
+    shown.push(labels());
+    press('ArrowDown');           // a row without a snapshot
+    shown.push(labels());
+    press('ArrowUp');
+    image.complete = false;       // the next image is still loading
+    press('ArrowDown');
+    shown.push(labels());
+    image.complete = true;
+    if (image.onload) image.onload();
+    shown.push(labels());
+    press('ArrowDown');
+    shown.push(labels());
+    console.log(JSON.stringify(shown));
+    """
+    rows = json.dumps([row("Save"), row(), row("Open")])
+    source = f"const ROWS = {rows};\n{PAGE}\n{(WWW / 'trace_viewer.js').read_text()}\n{steps}"
+    done = subprocess.run(["node", "-"], input=source, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [["Save"], [], [], [], ["Open"]]

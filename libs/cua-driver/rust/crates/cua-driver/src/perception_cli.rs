@@ -152,10 +152,10 @@ fn parse(image_path: &Path, capture_path: &Path) -> Result<(), CliError> {
                 "window capture metadata requires positive pid and window_id",
             ));
         }
-        LocalCaptureSource::PrimaryDesktop { display_id } if display_id != "primary" => {
+        LocalCaptureSource::PrimaryDesktop { display_id } if display_id.trim().is_empty() => {
             return Err(CliError::new(
                 "invalid_capture_metadata",
-                "desktop capture metadata supports only display_id \"primary\"",
+                "desktop capture metadata requires a non-empty display_id",
             ));
         }
         _ => {}

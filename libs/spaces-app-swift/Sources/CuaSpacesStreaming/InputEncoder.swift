@@ -192,6 +192,30 @@ public struct InputEncoder {
         case 116: return "pageup"
         case 121: return "pagedown"
         case 49: return "space"
+        // AppKit's characters for these are private-use code points, which
+        // name no key on the Space.
+        case 122: return "f1"
+        case 120: return "f2"
+        case 99: return "f3"
+        case 118: return "f4"
+        case 96: return "f5"
+        case 97: return "f6"
+        case 98: return "f7"
+        case 100: return "f8"
+        case 101: return "f9"
+        case 109: return "f10"
+        case 103: return "f11"
+        case 111: return "f12"
+        case 105: return "f13"
+        case 107: return "f14"
+        case 113: return "f15"
+        case 106: return "f16"
+        case 64: return "f17"
+        case 79: return "f18"
+        case 80: return "f19"
+        case 90: return "f20"
+        // Insert on a PC keyboard, Help on an old Apple one: the same key.
+        case 114: return "insert"
         default:
             let characters = event.charactersIgnoringModifiers ?? ""
             return characters.isEmpty ? "unknown" : characters.lowercased()

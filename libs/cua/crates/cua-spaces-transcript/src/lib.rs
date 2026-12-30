@@ -11,6 +11,7 @@ pub mod framedoc;
 pub mod jsonui;
 pub mod parser;
 pub mod screen;
+mod width;
 
 pub use cast::{CastPlayer, CastRecording, RenderedFrame, TranscriptError};
 pub use emulator::TerminalEmulator;

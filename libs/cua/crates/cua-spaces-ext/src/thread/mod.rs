@@ -1218,19 +1218,21 @@ impl ThreadStore {
         limit: usize,
     ) -> Result<(Vec<ThreadEntry>, bool)> {
         let bound = before.unwrap_or(self.last_seq()? + 1);
-        let lo = bound.saturating_sub((limit as u64).saturating_add(1));
-        let mut page: Vec<ThreadEntry> = self
-            .read(lo, usize::MAX)?
-            .into_iter()
-            .take_while(|e| e.seq < bound)
-            .collect();
-        let extra = page.len().saturating_sub(limit);
-        page.drain(..extra);
-        let more = match page.first() {
-            Some(first) => self.read(0, 1)?.first().is_some_and(|e| e.seq < first.seq),
-            None => false,
-        };
-        Ok((page, more))
+        // Back from the newest segment, counting the entries there are: a
+        // replayed log has gaps in its numbers. One more than the page says
+        // whether older ones exist.
+        let mut newest_first = vec![];
+        for first in self.segments().into_iter().rev().filter(|s| *s < bound) {
+            let entries = self.read_segment(first)?;
+            newest_first.extend(entries.into_iter().rev().filter(|e| e.seq < bound));
+            if newest_first.len() > limit {
+                break;
+            }
+        }
+        let more = newest_first.len() > limit;
+        newest_first.truncate(limit);
+        newest_first.reverse();
+        Ok((newest_first, more))
     }
 
     /// One entry.
@@ -1774,6 +1776,34 @@ mod tests {
         std::fs::write(s.dir().join("log").join(segment_name(2)), "").unwrap();
         assert!(s.read(u64::MAX, 10).unwrap().is_empty());
         assert_eq!(s.read_before(None, usize::MAX).unwrap().0.len(), 1);
+    }
+
+    /// A log replayed from the Volume can miss entries; a gap wider than the
+    /// page does not hide what is before it.
+    #[test]
+    fn a_page_reaches_across_a_gap_in_the_numbers() {
+        let (_d, s) = store();
+        let e = msg_entry(&s);
+        let (_d2, r) = store();
+        let at = |seq| ThreadEntry { seq, ..e.clone() };
+        r.replay([1, 2, 3, 200].map(at).to_vec()).unwrap();
+        let seqs = |before, limit| {
+            let (page, more) = r.read_before(before, limit).unwrap();
+            (page.iter().map(|e| e.seq).collect::<Vec<_>>(), more)
+        };
+        assert_eq!(seqs(Some(200), 100), (vec![1, 2, 3], false));
+        assert_eq!(seqs(None, 2), (vec![3, 200], true));
+        assert_eq!(seqs(Some(3), 1), (vec![2], true));
+        assert_eq!(seqs(Some(1), 5), (vec![], false));
+        // Over segments of one entry each.
+        r.update_head(|h| h.segment_entries = SEGMENT_ENTRIES)
+            .unwrap();
+        r.append(msg("next")).unwrap();
+        assert_eq!(seqs(None, 3), (vec![3, 200, 201], true));
+    }
+
+    fn msg_entry(s: &ThreadStore) -> ThreadEntry {
+        s.append(msg("m")).unwrap()
     }
 
     #[cfg(unix)]

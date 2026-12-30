@@ -160,8 +160,8 @@ jobs:
 
           # Verify certificates were imported
           echo "Verifying signing identities..."
-          CERT_COUNT=$(security find-identity -v -p codesigning build.keychain | grep -c "Developer ID Application" || echo "0")
-          INSTALLER_COUNT=$(security find-identity -v build.keychain | grep -c "Developer ID Installer" || echo "0")
+          CERT_COUNT=$(security find-identity -v -p codesigning build.keychain | grep -c "Developer ID Application" || true)
+          INSTALLER_COUNT=$(security find-identity -v build.keychain | grep -c "Developer ID Installer" || true)
 
           if [ "$CERT_COUNT" -eq 0 ]; then
             echo "Error: No Developer ID Application certificate found"

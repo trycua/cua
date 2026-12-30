@@ -323,13 +323,17 @@ def parse_kicad_schematic(content: str) -> dict[str, Any]:
     so it can be compared against a reference netlist using compare_kicad_netlists.
 
     Components are extracted from top-level ``(symbol (lib_id "Lib:Part") ...)``
-    nodes (placed instances), not from ``lib_symbols`` definitions.
+    nodes (placed instances), not from ``lib_symbols`` definitions. A part with
+    several units (a dual op-amp) is placed once per unit under one reference,
+    and is one component, as in a netlist.
     """
     tree = _parse_sexpr(content)
 
     # tree is ["kicad_sch", ...]
     components: list[dict[str, Any]] = []
     net_names: list[str] = []
+    placed_units: set[tuple[str, str | None, str]] = set()
+    placed_parts: set[tuple[str, str | None]] = set()
 
     for child in tree[1:]:
         if not isinstance(child, list) or not child:
@@ -361,7 +365,20 @@ def parse_kicad_schematic(content: str) -> dict[str, Any]:
             elif prop_name == "Value":
                 value = prop_val
 
-        if ref is not None and not ref.startswith("#"):
+        # Another unit of a part already counted; the same unit twice is a second
+        # part, and "U?" does not say which part a unit belongs to.
+        unit = _get_field(child, "unit") or "1"
+        other_unit = (
+            ref is not None
+            and not ref.endswith("?")
+            and (ref, lib_id) in placed_parts
+            and (ref, lib_id, unit) not in placed_units
+        )
+        if ref is not None:
+            placed_parts.add((ref, lib_id))
+            placed_units.add((ref, lib_id, unit))
+
+        if ref is not None and not ref.startswith("#") and not other_unit:
             components.append(
                 {
                     "ref": ref,

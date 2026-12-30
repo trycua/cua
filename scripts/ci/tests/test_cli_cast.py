@@ -14,6 +14,10 @@ from pathlib import Path
 CAST = Path(__file__).resolve().parents[2] / "cli-cast"
 # Assembled here so no key-shaped text sits in the repository.
 KEYS = ["sk-ant-" + "a1" * 12, "sk-" + "proj-" + "Ab_9-" * 6, "github" + "_pat_" + "A1b2_" * 6, "ghp" + "_" + "a1" * 12]
+# (the prefix the placeholder keeps, a key)
+MORE_KEYS = [("AKIA", "AKIA" + "A1B2" * 4), ("ASIA", "ASIA" + "A1B2" * 4), ("xoxb-", "xoxb" + "-123456789012-" + "a1B2" * 6),
+             ("xapp-", "xapp" + "-1-A012345-" + "a1" * 12), ("glpat-", "glpat" + "-" + "a1B2_" * 4),
+             ("hf_", "hf" + "_" + "aB" * 17), ("AIza", "AIza" + "a1B2_" * 7)]
 
 
 @unittest.skipIf(os.name == "nt", "the recorder needs a pty")
@@ -45,6 +49,13 @@ class Cast(unittest.TestCase):
             self.assertNotIn(key[9:], drawn)
         self.assertEqual(drawn.count("REDACTED>"), len(KEYS))
 
+    def test_cloud_and_service_keys_are_scrubbed(self) -> None:
+        drawn = self.drawn(self.record("".join(f"out(b'<{key}>')\n" for _, key in MORE_KEYS)))
+        for prefix, key in MORE_KEYS:
+            with self.subTest(prefix):
+                self.assertNotIn(key[len(prefix):], drawn)
+                self.assertIn(f"<{prefix}REDACTED", drawn)
+
     def test_a_character_split_across_reads_survives(self) -> None:
         drawn = self.drawn(self.record("out(b'[\\xe2\\x94'); out(b'\\x80]')\n"))
         self.assertIn("[\u2500]", drawn)
@@ -73,6 +84,16 @@ class Cast(unittest.TestCase):
         self.assertNotIn(KEYS[0][9:], text)
         self.assertNotIn(str(self.root), text)
         self.assertEqual([json.loads(line)[2] for line in text.splitlines()[1:]], ["sk-ant-REDACTED", "y", "!"])
+
+    def test_scrub_reads_every_character_the_recorder_writes(self) -> None:
+        cast = self.root / "old.cast"
+        drawn = "a\u2028b\u2029c\x85d"  # line ends to str.splitlines(), not to JSON
+        rows = [{"version": 2}, [0.1, "o", drawn], [0.2, "o", KEYS[0]]]
+        cast.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+        subprocess.run([sys.executable, str(CAST / "scrub.py"), str(cast)], check=True, capture_output=True, timeout=60)
+        text = cast.read_text(encoding="utf-8")
+        self.assertNotIn(KEYS[0], text)
+        self.assertEqual(json.loads(text.split("\n")[1])[2], drawn)
 
 
 @unittest.skipIf(os.name == "nt", "a bash developer tool")

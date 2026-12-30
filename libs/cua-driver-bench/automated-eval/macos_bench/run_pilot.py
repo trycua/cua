@@ -39,6 +39,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "swift"))
 
 import arms  # noqa: E402
+import bench_core as core  # noqa: E402
 import bench_v2 as v2  # noqa: E402
 import codex_events  # noqa: E402
 import desktop_runtime as desktop
@@ -427,16 +428,16 @@ def launch_apps(
                 env.pop(str(name), None)
             cwd = Path(app.get("cwd", variables["bundle"]))
             command = compare._resolve_executable(app["command"])
-            out = (log_dir / f"{app['id']}.log").open("wb")
-            proc = subprocess.Popen(
-                command,
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=out,
-                start_new_session=True,
-            )
+            with (log_dir / f"{app['id']}.log").open("wb") as out:
+                proc = subprocess.Popen(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=out,
+                    start_new_session=True,
+                )
             desktop.record_or_reap(proc, str(app["id"]))
             procs.append(proc)
             ready = app.get("ready")
@@ -589,6 +590,8 @@ def run_trial(
 ) -> dict[str, Any]:
     trial_id = f"{order_index:03d}-{arm}-{task.id}-r{run_index}"
     trial_dir = out / "trials" / trial_id
+    # A directory without a results row is what an interrupted attempt left: start it over.
+    shutil.rmtree(trial_dir, ignore_errors=True)
     trial_dir.mkdir(parents=True)
     artifacts = trial_dir / "artifacts"
     artifacts.mkdir()
@@ -897,24 +900,55 @@ def run_schedule(
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     (out / "trials").mkdir(exist_ok=True)
+    lock = core.lock_run(out)
+    if lock is None:
+        print(f"another run is writing to {out}", file=sys.stderr)
+        return 2
+    with lock:
+        return run_trials(args, tasks, schedule, out)
+
+
+def run_trials(
+    args: argparse.Namespace,
+    tasks: dict[str, Task],
+    schedule: list[dict[str, Any]],
+    out: Path,
+) -> int:
+    """Run what ``out`` has no final row for yet. The caller holds the lock of ``out``."""
     results = out / "results.jsonl"
-    done = set()
-    if results.exists():
-        for line in results.read_text("utf-8").splitlines():
-            row = json.loads(line)
-            done.add((row["arm"], row["task"], row["run_index"]))
+    core.drop_torn_tail(results)
+    rows = core.load_rows(results)
+    # The last row of each trial: an excluded first attempt still has its retry to come.
+    recorded = {(row["arm"], row["task"], row["run_index"]): row for row in rows}
     (out / "manifest.json").write_text(
         json.dumps({**environment_manifest(args), "schedule": schedule}, indent=2) + "\n", "utf-8"
     )
     compare = _load_compare()
-    spent = 0.0
-    if results.exists():
-        spent = sum(
-            json.loads(ln).get("est_cost_usd") or 0 for ln in results.read_text().splitlines()
+    spent = sum(row.get("est_cost_usd") or 0 for row in rows)
+
+    def needs_retry(row: dict[str, Any]) -> bool:
+        # Pre-registered rerun policy: at most one retry per verified infrastructure failure.
+        return bool(row["excluded"]) and row.get("attempt", 1) == 1 and not args.no_agent
+
+    def attempt(entry: dict[str, Any], number: int) -> dict[str, Any]:
+        row = run_trial(
+            args,
+            compare,
+            tasks[entry["task"]],
+            entry["arm"],
+            entry["run_index"],
+            entry["order_index"] + 1000 * (number - 1),
+            out,
+            args.build_dir,
         )
+        if number > 1:
+            row["attempt"] = number
+        core.append_row(results, row)
+        return row
+
     for entry in schedule:
-        key = (entry["arm"], entry["task"], entry["run_index"])
-        if key in done:
+        row = recorded.get((entry["arm"], entry["task"], entry["run_index"]))
+        if row is not None and not needs_retry(row):
             continue
         if spent >= args.budget_usd:
             print(
@@ -923,43 +957,15 @@ def run_schedule(
             )
             break
         try:
-            row = run_trial(
-                args,
-                compare,
-                tasks[entry["task"]],
-                entry["arm"],
-                entry["run_index"],
-                entry["order_index"],
-                out,
-                args.build_dir,
-            )
+            if row is None:
+                row = attempt(entry, 1)
+                spent += row.get("est_cost_usd") or 0
+            if needs_retry(row):
+                row = attempt(entry, 2)
+                spent += row.get("est_cost_usd") or 0
         except KeyboardInterrupt as stop:
             print(f"stopped: {stop}", file=sys.stderr)
             break
-        spent += row.get("est_cost_usd") or 0
-        with results.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row) + "\n")
-        if row["excluded"] and not args.no_agent:
-            # Pre-registered rerun policy: at most one retry per verified infrastructure failure.
-            try:
-                retry = run_trial(
-                    args,
-                    compare,
-                    tasks[entry["task"]],
-                    entry["arm"],
-                    entry["run_index"],
-                    entry["order_index"] + 1000,
-                    out,
-                    args.build_dir,
-                )
-            except KeyboardInterrupt as stop:
-                print(f"stopped: {stop}", file=sys.stderr)
-                break
-            retry["attempt"] = 2
-            spent += retry.get("est_cost_usd") or 0
-            with results.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(retry) + "\n")
-            row = retry
         print(
             f"{row['trial_id']}: {row['status']} passed={row['passed']} "
             f"wall={row['wall_s']}s steps={row['steps']} est=${row['est_cost_usd']:.2f} total=${spent:.2f}",

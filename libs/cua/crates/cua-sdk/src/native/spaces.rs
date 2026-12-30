@@ -4698,6 +4698,19 @@ impl Spaces {
                     })
                 }
                 Host::Daemon(d) => {
+                    // A create that does not wait answers before the Space
+                    // has a record to carry its settings, so the daemon is
+                    // asked first whether it knows them at all.
+                    if network_settings.is_some()
+                        && options.wait == Some(false)
+                        && let Err(e) = d
+                            .spaces()
+                            .get_space_network(dpb::GetSpaceNetworkRequest::default())
+                            .await
+                        && e.code() == tonic::Code::Unimplemented
+                    {
+                        return Err(too_old_for_network(e));
+                    }
                     let request = dpb::CreateSpaceRequest {
                         image: options.image.unwrap_or_default(),
                         location: on.map(|o| o.to_string()).unwrap_or_default(),
@@ -4728,7 +4741,13 @@ impl Spaces {
                         forkable: options.forkable.unwrap_or(false),
                         files: cua_sandbox_core::files_word(keep_files).to_string(),
                         volumes: options.volumes.into_iter().map(Into::into).collect(),
-                        network: options.network.clone().unwrap_or_default(),
+                        // A preset word travels as the settings it means: the
+                        // daemon takes only these words here.
+                        network: options
+                            .network
+                            .clone()
+                            .filter(|_| legacy_word)
+                            .unwrap_or_default(),
                         labels: options.labels,
                         egress: options.egress.map(Into::into),
                         network_settings: network_settings.as_ref().map(cua_spaces::network::to_pb),
@@ -4751,7 +4770,11 @@ impl Spaces {
                         // A daemon from before network settings never reads
                         // them: only its answer proves they hold.
                         match (&network_settings, r.space.as_ref()) {
-                            (Some(_), Some(s)) if !r.reused && s.network_settings.is_none() => {
+                            (Some(_), Some(s))
+                                if !r.reused
+                                    && r.phase != "starting"
+                                    && s.network_settings.is_none() =>
+                            {
                                 Err("network settings")
                             }
                             _ => Ok(()),

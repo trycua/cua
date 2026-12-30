@@ -226,10 +226,12 @@ def derive_entities(entities: list[Entity]) -> list[Entity]:
         ),
         None,
     )
-    if name and " " in name.value.strip() and "first name" not in labels:
+    if name and " " in name.value.strip():
         first, _, last = name.value.strip().partition(" ")
-        output.append(Entity("First name", first))
-        output.append(Entity("Last name", last.strip()))
+        if "first name" not in labels:
+            output.append(Entity("First name", first))
+            if "last name" not in labels:
+                output.append(Entity("Last name", last.strip()))
     if "first name" in labels and "last name" in labels and not name:
         output.append(
             Entity("Full name", f"{labels['first name'].value} {labels['last name'].value}")

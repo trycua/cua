@@ -74,9 +74,9 @@ Output ONLY the JSON object.
 """
 
 
-def _name_key(entry: Any) -> str:
+def _name_key(entry: Any, field: str = "name") -> str:
     """What identifies an app across the phases; "" for an entry without a name."""
-    name = entry.get("name") if isinstance(entry, dict) else None
+    name = entry.get(field) if isinstance(entry, dict) else None
     return name.lower().strip() if isinstance(name, str) else ""
 
 
@@ -102,12 +102,17 @@ def _latest_searches(path: Path) -> list[dict]:
 
 
 def _already_enriched(enriched_path: Path | None) -> set[str]:
-    """Return lowercase names already present in enriched_software.jsonl."""
+    """Return lowercase names already present in enriched_software.jsonl.
+
+    Both the name in the entry and the one it was asked for (``_raw_name``):
+    enrichment answers with the canonical name, "Visual Studio Code" for "VS Code".
+    """
     from .onet import read_jsonl
 
     if not enriched_path:
         return set()
-    return {_name_key(entry) for entry in read_jsonl(enriched_path)} - {""}
+    entries = read_jsonl(enriched_path)
+    return {_name_key(e, field) for e in entries for field in ("name", "_raw_name")} - {""}
 
 
 def _search_queries(name: str, website: str, n: int) -> list[str]:
@@ -480,6 +485,17 @@ _FINAL_STATUSES = ("Completed", "PartiallyCompleted", "Failed", "Stopped", "Expi
 _OUTPUT_SUFFIXES = (".jsonl", ".jsonl.gz", ".jsonl.out")
 
 
+def _asked_name(record: dict) -> str | None:
+    """The app a record of batch output was asked for, from its first prompt line."""
+    try:
+        prompt = record["modelInput"]["messages"][0]["content"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not isinstance(prompt, str) or not prompt.startswith("App: "):
+        return None
+    return prompt.split("\n", 1)[0].removeprefix("App: ")
+
+
 def _parse_batch_line(line: str) -> dict:
     """The app entry in one line of batch output; ``ValueError`` when it has none."""
     record = json.loads(line)
@@ -495,7 +511,8 @@ def _parse_batch_line(line: str) -> dict:
     entry = json.loads(text)
     if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
         raise ValueError("the model did not return an app object with a name")
-    return entry
+    asked = _asked_name(record)
+    return {**entry, "_raw_name": asked} if asked else entry
 
 
 def fetch_results(

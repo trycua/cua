@@ -152,7 +152,7 @@ impl Default for DriveRuntime {
 }
 
 impl DriveRuntime {
-    fn note_unavailable(&self, space: &str, why: Option<String>) {
+    pub(crate) fn note_unavailable(&self, space: &str, why: Option<String>) {
         let mut u = self.unavailable.lock().expect("volume notes");
         match why {
             Some(w) => {

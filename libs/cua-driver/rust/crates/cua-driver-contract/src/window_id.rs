@@ -84,6 +84,15 @@ pub fn normalize_window_id_args(args: &mut Value) {
                         continue;
                     }
                 }
+                if key == "include_window_ids" {
+                    if let Some(ids) = field.as_array_mut() {
+                        for item in ids {
+                            if let Some(id) = item.as_str().and_then(parse_decimal) {
+                                *item = Value::from(id);
+                            }
+                        }
+                    }
+                }
                 normalize_window_id_args(field);
             }
         }

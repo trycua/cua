@@ -1,6 +1,8 @@
 """Offline tests of the OCR time limit, the image size limit and serialized results."""
 
 import atexit
+import base64
+import io
 import os
 import shutil
 import tempfile
@@ -120,7 +122,7 @@ def helper(reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.delitem(sys.modules, "som.util.utils", raising=False)
     utils = importlib.import_module("som.util.utils")  # loads a reader
-    monkeypatch.setattr(utils.plt, "imshow", lambda *_args: None)
+    utils.plt.switch_backend("Agg")  # no window
     return utils
 
 
@@ -239,3 +241,54 @@ def test_a_dumped_result_keeps_the_text() -> None:
         ),
     )
     assert result.model_dump()["elements"][0]["content"] == "Save"
+
+
+@pytest.fixture
+def parser(reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch) -> detect.OmniParser:
+    """A parser that finds "Save", one icon under that text and two icons elsewhere."""
+    icons = [
+        {"bbox": [0.1, 0.1, 0.5, 0.6], "confidence": 0.95},  # dropped: the text is in it
+        {"bbox": [0.7, 0.1, 0.8, 0.3], "confidence": 0.5},
+        {"bbox": [0.7, 0.7, 0.8, 0.9], "confidence": 0.99},
+    ]
+    parser = detect.OmniParser()
+    monkeypatch.setattr(parser.detector, "detect_icons", lambda **_kwargs: icons)
+    return parser
+
+
+def test_the_id_of_an_element_is_the_number_drawn_on_it(
+    parser: detect.OmniParser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drawn = []
+    monkeypatch.setattr(
+        parser.visualizer,
+        "draw_boxes",
+        lambda image, detections, draw_config: drawn.extend(detections) or image,
+    )
+    _, elements = parser.process_image(IMAGE)
+    # draw_boxes numbers the boxes from 1, in their order.
+    assert [box["bbox"] for box in drawn] == [elem.bbox.coordinates for elem in elements]
+    assert [elem.id for elem in elements] == [1, 2, 3]
+
+
+def test_an_image_object_is_parsed_like_its_bytes(parser: detect.OmniParser) -> None:
+    png = io.BytesIO()
+    IMAGE.save(png, format="PNG")
+    encoded = base64.b64encode(png.getvalue()).decode("ascii")
+    results = [parser.parse(data) for data in (IMAGE, png.getvalue(), encoded)]
+    for result in results:
+        assert result.elements == results[0].elements
+        assert result.parsed_content_list == results[0].parsed_content_list
+        assert (result.width, result.height) == IMAGE.size
+
+
+def test_the_ocr_helper_shows_only_the_last_image(helper) -> None:
+    figure, axes = helper.plt.subplots()
+    try:
+        own = axes.imshow([[0, 1], [1, 0]])  # an image of the caller stays
+        for width in (70, 80, 90):
+            helper.check_ocr_box(Image.new("RGB", (width, 30)))
+        assert axes.images[0] is own
+        assert [image.get_array().shape for image in axes.images[1:]] == [(30, 90, 3)]
+    finally:
+        helper.plt.close(figure)

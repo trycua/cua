@@ -85,6 +85,13 @@ class QEMUImageConfig:
     display: dict = field(default_factory=lambda: {"width": 1920, "height": 1080})
 
 
+def _config_from(data: dict) -> QEMUImageConfig:
+    """The config in the blob of an image. Not its ``qemu_bin``: that is a program
+    on the computer that built it, and would be run on this one."""
+    known = QEMUImageConfig.__dataclass_fields__.keys() - {"qemu_bin"}
+    return QEMUImageConfig(**{k: v for k, v in data.items() if k in known})
+
+
 # ── Download helpers ────────────────────────────────────────────────────────
 
 
@@ -787,7 +794,9 @@ def push_image(
         tmp_dir = Path(tmp)
 
         # Create config blob
-        config_data = json.dumps(asdict(config)).encode()
+        published = asdict(config)
+        del published["qemu_bin"]  # a path on this computer
+        config_data = json.dumps(published).encode()
         config_digest = f"sha256:{hashlib.sha256(config_data).hexdigest()}"
         config_path = tmp_dir / "config.json"
         config_path.write_bytes(config_data)
@@ -832,6 +841,7 @@ def push_image(
 
                 # Push blob
                 r.upload_blob(str(chunk_path), target, layers[-1]).raise_for_status()
+                chunk_path.unlink()  # or the whole disk would be in the temporary directory
 
         # Push config blob
         config_blob = {
@@ -991,8 +1001,8 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
     full_repo = f"{registry}/{org}/{name}"
 
     cache = ImageCache()
-    if dest_dir is None:
-        dest_dir = cache.image_dir(registry, org, name, tag)
+    cache_dir = cache.image_dir(registry, org, name, tag)
+    dest_dir = dest_dir or cache_dir
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     disk_path = dest_dir / "disk.qcow2"
@@ -1003,12 +1013,7 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
         admit(disk_path)
         logger.info(f"Using cached QEMU image: {dest_dir}")
         data = json.loads(config_path.read_text())
-        return (
-            QEMUImageConfig(
-                **{k: v for k, v in data.items() if k in QEMUImageConfig.__dataclass_fields__}
-            ),
-            disk_path,
-        )
+        return _config_from(data), disk_path
 
     r = oras.provider.Registry()
     manifest = _get_manifest(r, format_ref(registry, org, name, tag), tag)
@@ -1028,9 +1033,7 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
         raw_config = None
         config_data = {}
 
-    config = QEMUImageConfig(
-        **{k: v for k, v in config_data.items() if k in QEMUImageConfig.__dataclass_fields__}
-    )
+    config = _config_from(config_data)
 
     # Download and reassemble disk parts
     disk_parts = _disk_parts(manifest, ref)
@@ -1061,8 +1064,8 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
 
     logger.info(f"Assembled disk: {disk_path} ({disk_path.stat().st_size / 1024 / 1024:.0f} MB)")
 
-    # Save manifest
-    cache.save_manifest(registry, org, name, tag, manifest)
+    if dest_dir == cache_dir:  # elsewhere, the cache would list an image it does not have
+        cache.save_manifest(registry, org, name, tag, manifest)
 
     return config, disk_path
 

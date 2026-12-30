@@ -24,7 +24,7 @@ mod permissions_report;
 mod process;
 pub(crate) mod reach;
 pub(crate) mod refuse;
-mod screen;
+pub(crate) mod screen;
 mod scroll;
 mod sent;
 mod text;
@@ -133,6 +133,14 @@ impl Os for Native {
     fn capture_window(&self, window: &observe::Window, request: ShotRequest) -> ShotRead {
         observe::capture(window, request)
     }
+    fn capture_isolated_window(
+        &self,
+        window: &observe::Window,
+        request: ShotRequest,
+        _: &cua_driver_core::os::ShotRecorder,
+    ) -> ShotRead {
+        observe::isolated(window, request).into()
+    }
     fn window_facts(&self, window: &observe::Window) -> Result<WindowFacts, Refusal> {
         Ok(observe::facts(window))
     }
@@ -146,21 +154,13 @@ impl Os for Native {
             desktop: 0,
         }
     }
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
-        match window {
-            Some(target) => {
-                let (pid, xid) = (target.pid.0, target.window.0);
-                self.verify_window(target)?;
-                Ok(crate::desktop::desktop()
-                    .capture_window_image_with_overlay_report(xid, Some(pid))?
-                    .0
-                    .native)
-            }
-            None => {
-                let screen = self.display()?;
-                Ok((screen.width as u32, screen.height as u32))
-            }
-        }
+    fn window_action_size(&self, target: WindowTarget) -> Result<(u32, u32), Refusal> {
+        let (pid, xid) = (target.pid.0, target.window.0);
+        self.verify_window(target)?;
+        Ok(crate::desktop::desktop()
+            .capture_window_image_with_overlay_report(xid, Some(pid))?
+            .0
+            .native)
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.capture_service)
@@ -168,8 +168,47 @@ impl Os for Native {
     fn admit_capture(&self) -> anyhow::Result<()> {
         crate::interaction::admit_lock(LockScope::Capture, None)
     }
-    fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
-        screen::capture_display()
+    fn capture_display(&self, display_id: Option<&str>, _cap: u32) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, None)
+    }
+    fn capture_display_filtered(
+        &self,
+        display_id: Option<&str>,
+        _cap: u32,
+        filter: &cua_driver_core::CaptureFilter,
+    ) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, (!filter.is_empty()).then_some(filter))
+    }
+    fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
+        if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+            return Default::default();
+        }
+        crate::x11::visibility::frontmost().unwrap_or_default()
+    }
+    fn lock_state(&self) -> cua_driver_core::screen_lock::LockState {
+        crate::interaction::lock_probe::locked()
+    }
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        if is_wayland() {
+            return crate::wayland::list_windows_checked(None)
+                .ok()?
+                .into_iter()
+                .find(|w| w.xid == id)?
+                .pid;
+        }
+        crate::x11::visibility::owner(id)
+    }
+    fn app_identifiers(&self, pid: u32, window: Option<u64>) -> Vec<String> {
+        if !is_wayland() {
+            return crate::x11::visibility::app_identifiers(pid, window).unwrap_or_default();
+        }
+        let mut names = crate::x11::visibility::process_names(pid);
+        names.extend(
+            crate::wayland::list_windows_dispatch(Some(pid))
+                .into_iter()
+                .map(|w| w.app_name),
+        );
+        names
     }
     fn display(&self) -> Result<Display, Refusal> {
         screen::display()

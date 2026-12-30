@@ -292,7 +292,7 @@ async def _close_env_async(env: Any) -> None:
     try:
         await env.close()
     except Exception:
-        pass
+        logger.exception("Closing an environment failed; its sandbox may still be running")
 
 
 def _is_expired(state: EnvState, now: float) -> bool:
@@ -462,8 +462,14 @@ async def _reset_env(request: ResetRequest, task_dir: Path) -> ResetResponse:
         elif isinstance(task_cfg, dict) and "description" in task_cfg:
             instruction = task_cfg["description"]
 
-        # Store environment state
+        # Store environment state, unless a shutdown released the slot meanwhile:
+        # nothing would ever close an env stored without its slot.
         with env_lock:
+            if env_id not in active_envs:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Environment {env_id} was shut down during its reset",
+                )
             env_map[env_id] = EnvState(
                 env=env,
                 env_path=request.env_path,
@@ -490,6 +496,8 @@ async def _reset_env(request: ResetRequest, task_dir: Path) -> ResetResponse:
         _release_env(env_id)
         if env is not None and not stored:
             _close_env_soon(env)
+        if isinstance(e, HTTPException):
+            raise
         raise HTTPException(status_code=500, detail=str(e))
 
 

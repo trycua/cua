@@ -222,7 +222,7 @@ impl Report {
     }
 }
 
-fn unix(t: SystemTime) -> u64 {
+pub(crate) fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
@@ -252,6 +252,11 @@ fn runs_a_vm(dir: &Path) -> bool {
         })
 }
 
+/// Whether something is being built into `dir`, an entry of `build/`.
+pub(crate) fn builds(dir: &Path) -> bool {
+    dir.is_dir() && (CacheLock::held(&dir.join(".lock"), LOCK_STALE) || runs_a_vm(dir))
+}
+
 /// Whether two spellings name one image (`alpine:3.20` is
 /// `docker.io/library/alpine:3.20`): an engine need not list a tag the way it
 /// was pulled.
@@ -268,6 +273,20 @@ struct QemuUse {
     /// Entries that could not be read: what they use is unknown, so nothing
     /// a VM's disk can sit on may be called unused.
     unread: Vec<String>,
+}
+
+impl QemuUse {
+    /// The entries that use a file in `dir`.
+    fn by(&self, dir: &Path) -> Vec<String> {
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let mut by: BTreeSet<String> = BTreeSet::new();
+        for (f, names) in &self.files {
+            if f.starts_with(&canon) || f.starts_with(dir) {
+                by.extend(names.iter().cloned());
+            }
+        }
+        by.into_iter().collect()
+    }
 }
 
 /// Collects a [`Report`].
@@ -449,6 +468,12 @@ impl Scanner {
             *out.entry(i.name).or_default() += i.bytes;
         }
         out
+    }
+
+    /// Whether a VM's disk may sit on a file in `dir`, as things are now.
+    pub(crate) fn may_back_a_vm(&self, dir: &Path) -> bool {
+        let used = self.scan_qemu(&mut Vec::new());
+        !used.unread.is_empty() || !used.by(dir).is_empty()
     }
 
     /// Scans everything now.
@@ -642,16 +667,6 @@ impl Scanner {
                 n.join(", ")
             }
         };
-        let users_of = |dir: &Path| -> Vec<String> {
-            let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            let mut by: BTreeSet<String> = BTreeSet::new();
-            for (f, names) in &used.files {
-                if f.starts_with(&canon) || f.starts_with(dir) {
-                    by.extend(names.iter().cloned());
-                }
-            }
-            by.into_iter().collect()
-        };
         for (sub, kind, done) in [
             ("disks", "containerdisk", "disk.qcow2"),
             ("rootfs", "rootfs", ".complete"),
@@ -668,7 +683,7 @@ impl Scanner {
                 // Not the lock file of a pull that was killed.
                 let locked = CacheLock::held(&dir.join(".lock"), LOCK_STALE);
                 let in_progress = locked || !dir.join(done).exists();
-                let by = users_of(&dir);
+                let by = used.by(&dir);
                 let stale = in_progress
                     && !locked
                     && disk::last_used(&dir)
@@ -737,7 +752,7 @@ impl Scanner {
                 bytes: disk::allocated_size(&p),
                 last_used: disk::last_used(&p).map(unix),
                 evictable: true,
-                in_progress: runs_a_vm(&p),
+                in_progress: builds(&p),
                 target: Target::Path(p),
                 ..Default::default()
             });

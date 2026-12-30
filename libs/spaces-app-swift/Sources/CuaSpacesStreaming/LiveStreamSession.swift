@@ -68,6 +68,8 @@ public final class LiveStreamSession: ObservableObject {
     @Published public private(set) var localParticipant: Participant?
     /// The display name this session joined under, if it has joined.
     @Published public private(set) var presenceName: String?
+    /// The color asked for with that name: every open joins again with it.
+    private var presenceColor: String?
     /// The SDK's presence model (interpolated cursors, shapes, idle fade,
     /// staleness), fed every event of this session. `PresenceOverlay` draws
     /// it. Nil until presence is joined.
@@ -131,6 +133,11 @@ public final class LiveStreamSession: ObservableObject {
         case input([InteractiveInputEvent])
         case paste([InteractiveInputEvent], String)
     }
+    /// Input for the stream `reopenActivating` is opening again: the refused
+    /// batches, then whatever is sent until it is up. Nil when none is.
+    private var reopenInput: [[InteractiveInputEvent]]?
+    /// Counts those reopens: one that was dropped leaves the next one's input.
+    private var reopens: UInt64 = 0
     /// Clipboard transfers started and the newest one that landed, and its
     /// text while the stream lasts.
     private var clipboardStarted: UInt64 = 0
@@ -502,7 +509,7 @@ public final class LiveStreamSession: ObservableObject {
             // viewer's participant when it opens the media session, so the
             // Space attributes this viewer's input to its own presence cursor
             // (never an agent's) and draws no agent cursor for it.
-            if let presenceName, presence == nil { await startPresence(presenceName, color: nil, upTo: Self.presenceWait) }
+            if let presenceName, presence == nil { await startPresence(presenceName, color: presenceColor, upTo: Self.presenceWait) }
             openClock.mark(.presence)
             guard self.generation == generation else { return }
             let policy = activatesOnInput ? "allow_activation" : SpaceStreamProvider.inputPolicy(for: source)
@@ -610,9 +617,11 @@ public final class LiveStreamSession: ObservableObject {
     /// Announce this client as a participant, so the cursor it publishes is
     /// attributed rather than dropped. Needs the Space's `presence` feature.
     public func joinPresence(as name: String, color: String? = nil) async {
+        // The screen view joins by name alone: the color stays that name's.
+        if color != nil || name != presenceName { presenceColor = color }
         presenceName = name
         guard presence == nil, media != nil else { return }
-        await startPresence(name, color: color)
+        await startPresence(name, color: presenceColor)
     }
 
     /// The longest a stream's open waits for presence to join before it opens
@@ -688,7 +697,7 @@ public final class LiveStreamSession: ObservableObject {
                         continue
                     }
                     guard let event else { break }
-                    self?.apply(event)
+                    self?.apply(event, from: session)
                 }
                 guard !Task.isCancelled else { return }
                 // A session released without `stop()` still leaves.
@@ -718,13 +727,18 @@ public final class LiveStreamSession: ObservableObject {
     private func clearPresence() {
         presenceTask = nil
         presence = nil
+        // It names the window of the stream that is going away.
+        pendingCursor = nil
         presenceView = nil
         roster = PresenceRoster()
         participants = []
         localParticipant = nil
     }
 
-    private func apply(_ event: CuaSDK.PresenceEvent) {
+    private func apply(_ event: CuaSDK.PresenceEvent, from session: SpacePresence) {
+        // Torn down while this event was on its way: the roster is another
+        // session's now, or nobody's, and nothing would take it out again.
+        guard presence === session else { return }
         _ = presenceView?.apply(event: event, localMs: presenceNowMs())
         publish(roster.apply(event: event, surfaceSize: surfaceSize))
     }
@@ -829,6 +843,10 @@ public final class LiveStreamSession: ObservableObject {
             heldInput?.append(.input(events))
             return
         }
+        if reopenInput != nil {
+            reopenInput?.append(events)
+            return
+        }
         let mapped = provider.commandAsControl ? InputEncoder.commandAsControl(events) : events
         let batch = mapped.filter(\.isDispatchable)
         guard !batch.isEmpty, let media, let sessionID else { return }
@@ -921,31 +939,42 @@ public final class LiveStreamSession: ObservableObject {
         }
     }
 
-    /// Input held for a paste was meant for the stream that is going away.
+    /// Input held for a paste or a reopen was meant for the stream that is
+    /// going away.
     private func dropHeldInput() {
         heldInput = nil
+        reopenInput = nil
         pasteGeneration &+= 1
         newestClipboard = nil
     }
 
     /// The Space can reach the streamed window only by activating it: reopen
     /// the window with `allow_activation` and resend the refused batch and
-    /// everything sent after it.
+    /// everything sent after it, during the reopen too.
     private func reopenActivating(resending through: UInt64) {
         activatesOnInput = true
-        let refused = sentBatches
+        reopenInput = sentBatches
             .filter { $0.first + UInt64($0.events.count) > through }
             .map(\.events)
+        reopens &+= 1
+        let reopen = reopens
         let old = detachTransport()
         status = .connecting
         let generation = generation
         Task { @MainActor [weak self] in
             await old.close()
-            // Stopped or switched meanwhile: that stays, and the refused
-            // input was not meant for whatever is open now.
-            guard let self, self.generation == generation else { return }
-            guard await self.begin(), self.media != nil else { return }
-            for events in refused { self.send(events) }
+            guard let self else { return }
+            // Stopped or switched meanwhile: that stays, and dropped the
+            // input. Started meanwhile: that open is the same window's.
+            if self.generation == generation {
+                await self.begin()
+            } else {
+                await self.opening?.value
+            }
+            guard reopen == self.reopens, let input = self.reopenInput else { return }
+            self.reopenInput = nil
+            guard self.media != nil else { return }
+            for events in input { self.send(events) }
         }
     }
 }

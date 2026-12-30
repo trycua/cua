@@ -287,7 +287,13 @@ def run_episodes(
             game.set_seed(seed * 1000 + ep)
             game.new_episode()
             frame_count = 0
-            while not game.is_episode_finished() and frame_count < max_frames_per_episode * 4:
+            sampled = 0
+            # Frames without a target are not sampled, so allow for some of them.
+            while (
+                not game.is_episode_finished()
+                and sampled < max_frames_per_episode
+                and frame_count < max_frames_per_episode * 4
+            ):
                 state = game.get_state()
                 if state is None:
                     break
@@ -307,9 +313,8 @@ def run_episodes(
                 gold = None
                 if task is not None:
                     tasks.append(task)
+                    sampled += 1
                     gold = task.provenance["gold_button"]
-                    if len(tasks) >= n_episodes * max_frames_per_episode:
-                        return tasks
                 # Act per the oracle when a target is visible (keeps the episode
                 # progressing sensibly); otherwise take a small random turn/move
                 # to bring a target into view rather than idling forever.

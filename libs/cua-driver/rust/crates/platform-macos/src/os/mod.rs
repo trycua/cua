@@ -296,20 +296,34 @@ impl Os for Native {
         background: Some(observe::background),
         ..WindowProbes::NONE
     };
+    fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
+        windows::frontmost().unwrap_or_default()
+    }
+    fn frontmost_document(&self, pid: u32, window: u64) -> Option<String> {
+        windows::document(pid.try_into().ok()?, window.try_into().ok()?)
+    }
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        crate::windows::describe_window(id.try_into().ok()?)?
+            .pid
+            .try_into()
+            .ok()
+    }
+    fn lock_state(&self) -> cua_driver_core::screen_lock::LockState {
+        crate::session::current_lock_state()
+    }
+    fn admit_capture(&self) -> anyhow::Result<()> {
+        use cua_driver_core::screen_lock::{admit, LockScope};
+        admit(LockScope::Capture, &self.lock_state(), None)
+    }
     fn screen_locked(&self) -> bool {
         crate::session::screen_locked_fresh()
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.captures)
     }
-    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
-        if let Some(target) = window {
-            self.verify_window(target)?;
-            Ok(px_frame::resolve_window_px_frame(target.window.0 as u32)?.native_size)
-        } else {
-            let screen = self.display()?;
-            Ok((screen.width as u32, screen.height as u32))
-        }
+    fn window_action_size(&self, target: WindowTarget) -> Result<(u32, u32), Refusal> {
+        self.verify_window(target)?;
+        Ok(px_frame::resolve_window_px_frame(target.window.0 as u32)?.native_size)
     }
     fn image_limits(&self, session: Option<&str>) -> ImageLimits {
         let config = self.state.config.read().unwrap();
@@ -322,8 +336,27 @@ impl Os for Native {
             desktop: max,
         }
     }
-    fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal> {
-        screen::capture_display(cap)
+    fn capture_display(&self, display_id: Option<&str>, cap: u32) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, cap, None)
+    }
+    fn capture_display_filtered(
+        &self,
+        display_id: Option<&str>,
+        cap: u32,
+        filter: &cua_driver_core::CaptureFilter,
+    ) -> Result<RawDesktop, Refusal> {
+        screen::capture_display(display_id, cap, (!filter.is_empty()).then_some(filter))
+    }
+    fn capture_isolated_window(
+        &self,
+        window: &observe::Window,
+        request: ShotRequest,
+        recorder: &cua_driver_core::os::ShotRecorder,
+    ) -> ShotRead {
+        // Discard the optional staged display crop. Only this window's
+        // native backing image may satisfy a filtered request.
+        let _ = cua_driver_core::desktop_state::Dispatch::take_display_frame();
+        observe::capture_recording(window, request, recorder)
     }
     fn display(&self) -> Result<Display, Refusal> {
         screen::display()

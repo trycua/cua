@@ -172,30 +172,19 @@ def _record(env: Any, name: str, data: dict, shots: Optional[list] = None) -> No
         print(f"Warning: failed to record {name} event: {error}")
 
 
-async def run_episode(
+async def _run_phases(
     env: Any,
     task_index: int,
     opts: AgentOptions,
     output_dir: Path,
-    *,
-    session: Any = None,
-    on_agent_start: Optional[Callable[[], None]] = None,
-) -> EpisodeResult:
-    """Run one variant of ``env`` and save its trace under ``output_dir``.
+    session: Any,
+    on_agent_start: Optional[Callable[[], None]],
+    result: EpisodeResult,
+) -> None:
+    """Setup, agent and evaluation; fills ``result`` as each phase ends."""
+    from ..environment import call_function
 
-    ``session`` is a connected desktop session; ``None`` opens the task's
-    sandbox through ``env.reset`` (and ``env.close`` releases it).
-    ``on_agent_start`` is called once setup is done and the attempt begins.
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    env.headless = True
-    try:
-        tid = env.tracing.start()
-        print(f"Tracing started. trajectory_id={tid}")
-    except Exception:  # noqa: BLE001
-        print("Failed to start tracing; continuing without trace.")
-
-    timing: dict = {}
+    timing = result.timing
     setup_started = _now()
     if session is None:
         _, task_cfg = await env.reset(task_id=task_index)
@@ -218,7 +207,7 @@ async def run_episode(
             print(f"✓ Desktop ready in {time.perf_counter() - waited:.2f}s")
         t0 = time.perf_counter()
         if env.setup_task_fn:
-            await env.setup_task_fn(task_cfg, session)
+            await call_function(env.setup_task_fn, task_cfg, session)
         await asyncio.sleep(2.0)
         shot = await _screenshot(session)
         elapsed = time.perf_counter() - t0
@@ -231,7 +220,7 @@ async def run_episode(
         )
 
     timing["setup"] = (setup_started, _now())
-    result = EpisodeResult(success=True, timing=timing, description=task_cfg.description)
+    result.description = task_cfg.description
     agent_started = _now()
     if on_agent_start is not None:
         on_agent_start()
@@ -239,7 +228,7 @@ async def run_episode(
         print("ℹ Dump mode: skipping solver")
     elif opts.oracle:
         if env.solve_task_fn:
-            await env.solve_task_fn(task_cfg, session)
+            await call_function(env.solve_task_fn, task_cfg, session)
             shot = await _screenshot(session)
             print("✓ Solution complete")
             _record(env, "solve", {"completed": True}, [shot])
@@ -276,13 +265,18 @@ async def run_episode(
     timing["agent"] = (agent_started, _now())
     if env.evaluate_task_fn:
         verify_started = _now()
-        evaluation = await env.evaluate_task_fn(task_cfg, session)
+        evaluation = await call_function(env.evaluate_task_fn, task_cfg, session)
         timing["verifier"] = (verify_started, _now())
         result.evaluation = evaluation
         result.reward = reward_of(evaluation)
         print(f"✓ Evaluation result: {evaluation}")
         _record(env, "evaluate", {"result": evaluation})
 
+
+def _save_traces(
+    env: Any, task_index: int, opts: AgentOptions, output_dir: Path, result: EpisodeResult
+) -> None:
+    """Write the trace dataset and ``trajectory.json``; neither can fail a task."""
     trace_dir = output_dir / f"task_{task_index}_trace"
     try:
         env.tracing.save_to_disk(
@@ -305,7 +299,7 @@ async def run_episode(
             session_id=getattr(env.tracing, "trajectory_id", None),
             agent_name=opts.label,
             model_name=opts.model,
-            description=task_cfg.description,
+            description=result.description or "",
             evaluation=result.evaluation,
             reward=result.reward,
         )
@@ -313,4 +307,37 @@ async def run_episode(
     except Exception as error:  # noqa: BLE001 - optional export
         print(f"Warning: Failed to write trajectory.json: {error}")
 
+
+async def run_episode(
+    env: Any,
+    task_index: int,
+    opts: AgentOptions,
+    output_dir: Path,
+    *,
+    session: Any = None,
+    on_agent_start: Optional[Callable[[], None]] = None,
+) -> EpisodeResult:
+    """Run one variant of ``env`` and save its trace under ``output_dir``.
+
+    ``session`` is a connected desktop session; ``None`` opens the task's
+    sandbox through ``env.reset`` (and ``env.close`` releases it).
+    ``on_agent_start`` is called once setup is done and the attempt begins.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    env.headless = True
+    try:
+        tid = env.tracing.start()
+        print(f"Tracing started. trajectory_id={tid}")
+    except Exception:  # noqa: BLE001
+        print("Failed to start tracing; continuing without trace.")
+
+    result = EpisodeResult(success=True)
+    finished = False
+    try:
+        await _run_phases(env, task_index, opts, output_dir, session, on_agent_start, result)
+        finished = True
+    finally:
+        # A failed or cancelled attempt keeps the steps it recorded.
+        if finished or getattr(getattr(env, "tracing", None), "_rows", None):
+            _save_traces(env, task_index, opts, output_dir, result)
     return result

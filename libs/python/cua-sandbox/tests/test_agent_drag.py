@@ -40,3 +40,16 @@ async def test_a_drag_visits_every_point():
     mouse = Mouse()
     await SandboxHandler(SimpleNamespace(mouse=mouse)).drag(PATH)
     assert mouse.calls == [("down", 1, 1), ("move", 2, 2), ("move", 3, 3), ("up", 3, 3)]
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), asyncio.CancelledError()])
+async def test_a_press_without_an_answer_is_released(error):
+    class Unanswered(Mouse):
+        async def mouse_down(self, x, y):
+            await super().mouse_down(x, y)
+            raise error
+
+    mouse = Unanswered()
+    with pytest.raises(type(error)):
+        await SandboxHandler(SimpleNamespace(mouse=mouse)).drag(PATH)
+    assert mouse.calls == [("down", 1, 1), ("up", 1, 1)]

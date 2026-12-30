@@ -25,7 +25,6 @@ use cua_media_protocol::v2::{
 use cua_media_protocol::{
     InteractiveInputBatch, InteractiveInputEvent, StreamPreferences, SurfaceGeometry,
     VideoFrameDescriptor, WindowLifecycleEvent, WindowSessionId, WireHeader,
-    MAX_INTERACTIVE_INPUT_EVENTS,
 };
 use cua_media_transport::audio::{
     decode_audio_packet, is_audio_packet, sequence_after, track_restarted, AudioPacketHeader,
@@ -348,7 +347,8 @@ impl MediaClient {
         }))
     }
 
-    /// One interactive input batch per call (split beyond 256 events). All
+    /// One interactive input batch per call, split where `events` are more, or
+    /// more text, than one batch may hold. All
     /// of `events` is sent or, on an error, none of it: the sequence only
     /// moves past events the caller got a frame for.
     pub fn input(
@@ -357,11 +357,11 @@ impl MediaClient {
     ) -> Result<Vec<String>, MediaClientError> {
         let mut frames = Vec::new();
         let mut next = self.next_input_sequence;
-        for chunk in events.chunks(MAX_INTERACTIVE_INPUT_EVENTS) {
+        for events in InteractiveInputBatch::split_events(events) {
             let batch = InteractiveInputBatch {
                 session_id: self.session_id(),
                 first_sequence: next,
-                events: chunk.to_vec(),
+                events,
             };
             let through = batch.validate().map_err(MediaClientError)?;
             next = through
@@ -397,10 +397,10 @@ impl MediaClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_media_protocol::v2::{encode_server_text, MediaTargetRef};
+    use cua_media_protocol::v2::{decode_client_text, encode_server_text, MediaTargetRef};
     use cua_media_protocol::{
         CodecEpoch, FrameSequence, GeometryEpoch, InputKeyState, SessionPolicy, TargetEpoch,
-        VideoCodec, WindowGeometryControl,
+        VideoCodec, WindowGeometryControl, MAX_INTERACTIVE_INPUT_EVENTS,
     };
 
     fn opened() -> SessionOpened {
@@ -673,6 +673,34 @@ mod tests {
                 assert!(frames[0].contains(&format!("\"first_sequence\":{sequence}")));
             }
         }
+    }
+
+    #[test]
+    fn long_text_is_typed_in_batches_the_server_accepts() {
+        let mut client = attached();
+        // Three bytes a character: the limit falls inside one.
+        let text = "\u{20ac}".repeat(50_000);
+        let frames = client
+            .input(vec![typed("a"), typed(&text), typed("b")])
+            .unwrap();
+        let mut expected = 5000;
+        let mut received = String::new();
+        for frame in &frames {
+            let ClientMessage::InteractiveInput(batch) = decode_client_text(frame).unwrap() else {
+                panic!("an input batch")
+            };
+            assert_eq!(batch.first_sequence, expected);
+            expected = batch.validate().unwrap() + 1;
+            for event in batch.events {
+                let InteractiveInputEvent::TextCommit { text } = event else {
+                    panic!("a text commit")
+                };
+                received.push_str(&text);
+            }
+        }
+        assert_eq!(received, format!("a{text}b"));
+        let next = client.input(vec![typed("c")]).unwrap();
+        assert!(next[0].contains(&format!("\"first_sequence\":{expected}")));
     }
 
     #[test]

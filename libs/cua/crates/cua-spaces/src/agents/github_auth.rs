@@ -33,7 +33,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -328,37 +328,11 @@ impl Gh for SystemGh {
                 Err(_) => return None,
             }
         }
-        let mut child = child?;
-        let mut out = child.stdout.take()?;
-        let mut err = child.stderr.take()?;
-        let o = std::thread::spawn(move || {
-            let mut s = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut out, &mut s);
-            String::from_utf8_lossy(&s).into_owned()
-        });
-        let e = std::thread::spawn(move || {
-            let mut s = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut err, &mut s);
-            String::from_utf8_lossy(&s).into_owned()
-        });
-        let start = Instant::now();
-        let ok = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st.success(),
-                Ok(None) if start.elapsed() < GH_WAIT => {
-                    std::thread::sleep(Duration::from_millis(15))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        };
+        let (status, stdout, stderr) = super::output::output_within(child?, GH_WAIT)?;
         Some(GhOut {
-            ok,
-            stdout: o.join().unwrap_or_default(),
-            stderr: e.join().unwrap_or_default(),
+            ok: status.success(),
+            stdout,
+            stderr,
         })
     }
 }

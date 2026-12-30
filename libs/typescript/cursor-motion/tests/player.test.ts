@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CUA_BLUE,
   defaultSpec,
+  drawEffectsOver,
   MOTION_STYLES,
   MotionPlayer,
   type MotionParams,
@@ -8,6 +10,7 @@ import {
   planMove,
   planSpec,
 } from '../src/index';
+import { emptyFrame } from '../src/effects';
 
 let frames: Map<number, FrameRequestCallback>;
 let now: number;
@@ -106,6 +109,32 @@ describe('MotionPlayer', () => {
     expect(player.pos).toEqual({ x: 300, y: 200 });
   });
 
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, -1])(
+    'refuses a playback speed of %d',
+    async (speed) => {
+      const player = createPlayer();
+      const move = player.moveTo({ x: 300, y: 200 }, { click: true });
+      expect(() => {
+        player.timeScale = speed;
+      }).toThrow(RangeError);
+      expect(player.timeScale).toBe(1);
+      runFrames(60);
+      expect(await isSettled(move)).toBe(true);
+      expect(player.pos).toEqual({ x: 300, y: 200 });
+    }
+  );
+
+  it('pauses at a playback speed of 0', async () => {
+    const player = createPlayer();
+    const move = player.moveTo({ x: 300, y: 200 });
+    player.timeScale = 0;
+    runFrames(60);
+    expect(player.pos).toEqual({ x: 0, y: 0 });
+    player.timeScale = 2;
+    runFrames(60);
+    expect(await isSettled(move)).toBe(true);
+  });
+
   it('reaches the target of a move that takes no time', async () => {
     const player = createPlayer();
     const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: 0 } };
@@ -173,5 +202,74 @@ describe('planSpec', () => {
     expect(() => planSpec(spec, { from: { x: 0, y: 0 }, to: { x: 500, y: 300 } })).toThrow(
       RangeError
     );
+  });
+});
+
+describe('planSpec limits', () => {
+  const request = { from: { x: 0, y: 0 }, to: { x: 500, y: 300 } };
+
+  it.each([
+    { secs: Number.NaN },
+    { secs: -5 }, // the move would be dropped before it arrives
+    { steps: Number.POSITIVE_INFINITY },
+    { steps: 1e9 },
+    { anchorOffset: Number.NaN },
+  ])('refuses a trail with %o', (trail) => {
+    const spec = { ...defaultSpec(), trail: { ...defaultSpec().trail, ...trail } };
+    expect(() => planSpec(spec, request)).toThrow(RangeError);
+  });
+
+  it('refuses a duration below zero', () => {
+    const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: -1000 } };
+    expect(() => planSpec(spec, request)).toThrow(RangeError);
+  });
+
+  it('plans a very long move without a sample for every 1/120 s', () => {
+    const day = 24 * 3600;
+    const spec = { ...defaultSpec(), duration: { type: 'fixed' as const, ms: day * 1000 } };
+    const trajectory = planSpec(spec, request);
+    expect(trajectory.duration()).toBeGreaterThanOrEqual(day);
+    expect(trajectory.samples.length).toBeLessThan(200_000);
+    expect(trajectory.end()).toMatchObject(request.to);
+  });
+});
+
+describe('the colour of the effects', () => {
+  // What a canvas reads back for the colours below
+  const READS: Record<string, string> = {
+    '#f00': '#ff0000',
+    '#ff0000': '#ff0000',
+    '#ff000080': 'rgba(255, 0, 0, 0.5)',
+    red: '#ff0000',
+    'rgb(255 0 0)': '#ff0000',
+  };
+  const ripple = { ...emptyFrame(), ripple: { x: 0, y: 0, r: 1, width: 1, alpha: 1 } };
+
+  function rippleColor(fill: string) {
+    let style = '#000000';
+    const context = {
+      set fillStyle(value: string) {
+        style = READS[value] ?? (/^#[0-9a-f]{6}$/.test(value) ? value : style);
+      },
+      get fillStyle() {
+        return style;
+      },
+      strokeStyle: '',
+      save() {},
+      restore() {},
+      beginPath() {},
+      arc() {},
+      stroke() {},
+    };
+    drawEffectsOver(context as unknown as CanvasRenderingContext2D, ripple, fill);
+    return context.strokeStyle;
+  }
+
+  it.each(Object.keys(READS))('follows a cursor filled with %s', (fill) => {
+    expect(rippleColor(fill)).toBe('rgba(255,115,115,1)');
+  });
+
+  it('is Cua blue for a colour that is not valid', () => {
+    expect(rippleColor('no such colour')).toBe(rippleColor(CUA_BLUE));
   });
 });

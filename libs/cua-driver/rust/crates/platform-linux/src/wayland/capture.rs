@@ -7,7 +7,7 @@
 use super::compositor::{ask, owner};
 use super::connection::{attested, exposed, wayland_connection, Client, State};
 use super::frame::DesktopFrame;
-use super::geometry::rotate;
+use super::geometry::orient;
 use super::shm;
 use crate::capture::{pixels, rgba_frame};
 use crate::routes::{Backend, Outcome, PREVIEW_ROUTES};
@@ -20,20 +20,22 @@ use cua_driver_core::os::RawCapture;
 /// an output to grim, which already returns encoded bytes.
 pub(super) fn capture_output() -> anyhow::Result<RgbaFrame> {
     match screencopy_output(None) {
-        Ok((frame, _)) => Ok(frame),
+        Ok(copy) => Ok(copy.frame),
         Err(e) => {
             tracing::warn!("native screencopy failed, falling back to grim: {e}");
-            capture_via_grim()
+            capture_via_grim(None)
         }
     }
 }
 
-/// Shell out to `grim -t png -` — the wlroots reference screenshot tool. Kept
-/// as the last-resort fallback for compositors that hide screencopy.
-fn capture_via_grim() -> anyhow::Result<RgbaFrame> {
-    let out = std::process::Command::new("grim")
-        .args(["-t", "png", "-"])
-        .output()?;
+/// Keep the selected connector fixed if screencopy needs the grim fallback.
+fn capture_via_grim(name: Option<&str>) -> anyhow::Result<RgbaFrame> {
+    let mut command = std::process::Command::new("grim");
+    command.args(["-t", "png"]);
+    if let Some(output) = name {
+        command.args(["-l", "0", "-o", output]);
+    }
+    let out = command.arg("-").output()?;
     if !out.status.success() {
         anyhow::bail!("grim failed: {}", String::from_utf8_lossy(&out.stderr));
     }
@@ -43,10 +45,18 @@ fn capture_via_grim() -> anyhow::Result<RgbaFrame> {
     RgbaFrame::from_png(&out.stdout)
 }
 
+pub(super) fn grim_output(name: &str) -> anyhow::Result<image::RgbaImage> {
+    pixels(capture_via_grim(Some(name))?)
+}
+
+pub(super) struct OutputCopy {
+    pub frame: RgbaFrame,
+    pub name: Option<String>,
+    pub transform: u32,
+}
+
 /// Copy the named output, or the first one advertised by the compositor.
-pub(super) fn screencopy_output(
-    wanted: Option<&str>,
-) -> anyhow::Result<(RgbaFrame, Option<String>)> {
+pub(super) fn screencopy_output(wanted: Option<&str>) -> anyhow::Result<OutputCopy> {
     // The whole copy, connection included, waits at most this long.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     // On an attested connection every round trip is bounded by it as well, so
@@ -57,21 +67,25 @@ pub(super) fn screencopy_output(
     client.roundtrip(bounded)?; // outputs report their Mode
 
     let qh = client.qh();
+    // Before wl_output v4 the connector name came from xdg-output.
+    let outputs = &mut client.state.outputs;
+    if wanted.is_some()
+        && outputs.all.iter().any(|o| o.rect.name.is_empty())
+        && outputs.ask_logical(&qh).is_some()
+    {
+        client.roundtrip(bounded)?;
+    }
     let state = &client.state;
     let manager = exposed(&state.scrcopy_manager)?;
     let shm = exposed(&state.shm)?;
-    let output = match wanted {
-        Some(name) => state
-            .outputs
-            .iter()
-            .find(|(_, output_name)| output_name.as_deref() == Some(name))
-            .map(|(output, _)| output.clone())
-            .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output named {name:?}"))?,
-        None => state
-            .output
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("compositor exposed no wl_output to capture"))?,
-    };
+    let output = state
+        .outputs
+        .all
+        .iter()
+        .find(|output| wanted.is_none_or(|name| output.rect.name == name))
+        .ok_or_else(|| anyhow::anyhow!("compositor exposed no matching wl_output {wanted:?}"))?
+        .object
+        .clone();
 
     let frame = manager.capture_output(0, &output, &qh, ());
     // Drain Buffer / Flags events; spin until Ready or Failed (or timeout).
@@ -94,12 +108,17 @@ pub(super) fn screencopy_output(
         anyhow::bail!("compositor signalled screencopy failure");
     }
     let frame = buffer.read(state.capture.y_invert)?.into_rgba()?;
-    let name = state
+    let output = state
         .outputs
-        .iter()
-        .find(|(handle, _)| handle == &output)
-        .and_then(|(_, name)| name.clone());
-    Ok((frame, name))
+        .all
+        .into_iter()
+        .find(|entry| entry.object == output)
+        .ok_or_else(|| anyhow::anyhow!("the selected wl_output disappeared during capture"))?;
+    Ok(OutputCopy {
+        frame,
+        name: (!output.rect.name.is_empty()).then_some(output.rect.name),
+        transform: output.rect.transform,
+    })
 }
 
 /// A Wayland output crop cannot prove which surface supplied its pixels. This
@@ -167,7 +186,7 @@ pub(super) fn oriented_output(copy: anyhow::Result<RgbaFrame>) -> Outcome<RgbaFr
             if transform == 0 {
                 return Ok(image);
             }
-            let image = rotate(pixels(image)?, transform)?;
+            let image = orient(pixels(image)?, transform)?;
             Ok(rgba_frame(image))
         })
         .into()

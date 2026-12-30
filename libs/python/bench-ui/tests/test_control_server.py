@@ -12,6 +12,7 @@ import time
 import types
 from http.client import HTTPConnection
 
+import psutil
 import pytest
 from bench_ui import _session, api
 
@@ -295,6 +296,39 @@ def test_a_failed_launch_leaves_no_window_behind(monkeypatch, code, message):
         assert re.search(message, str(error), re.DOTALL)
 
 
+def test_a_config_that_cannot_be_written_leaves_no_file_behind(monkeypatch, tmp_path):
+    # The file holds the token and the page.
+    directory = tmp_path / "configs"
+    directory.mkdir()
+    monkeypatch.setattr(api.tempfile, "tempdir", str(directory))
+    with pytest.raises(TypeError):
+        api.launch_window(html="x", title=object())
+    assert list(directory.iterdir()) == []
+
+    def full_disk(config, file):
+        file.write("{")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(api.json, "dump", full_disk)
+    with pytest.raises(OSError):
+        api.launch_window(html="x")
+    assert list(directory.iterdir()) == []
+
+
+def test_a_closed_window_does_not_stay_as_a_zombie(monkeypatch):
+    code = "import json, os; print(json.dumps({'pid': os.getpid(), 'port': 1234}))"
+    pid, child = _launch(monkeypatch, code)
+    # Not child.poll() or child.wait(): they would collect the process themselves.
+    deadline = time.monotonic() + 20
+    while psutil.pid_exists(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    gone = not psutil.pid_exists(pid)
+    child.wait()
+    assert gone
+    with pytest.raises(RuntimeError, match="No bench-ui window"):
+        _session.load(pid)
+
+
 def test_failing_javascript_runs_once(child, monkeypatch):
     ran = []
 
@@ -425,3 +459,26 @@ def test_a_page_that_never_answers_does_not_block_other_calls(child):
     finally:
         release.set()
         stuck.join(5)
+
+
+def test_a_script_larger_than_a_megabyte_runs(control, monkeypatch):
+    port, ran = control
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(port, TOKEN)})
+    script = "/*" + "x" * (3 * 1024 * 1024) + "*/ 42"
+    assert api.execute_javascript(1, script) == 42
+    assert ran == [script]
+
+
+@pytest.mark.parametrize("path", ["/eval", "/rect"])
+@pytest.mark.parametrize("body", ["[]", "null", '"text"', "7", "{"])
+def test_a_body_that_is_not_an_object_is_a_bad_request(control, path, body):
+    port, ran = control
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("POST", path, body, {"Authorization": f"Bearer {TOKEN}"})
+        response = connection.getresponse()
+        assert response.status == 400
+        assert json.loads(response.read()) == {"error": "invalid_json"}
+    finally:
+        connection.close()
+    assert not ran

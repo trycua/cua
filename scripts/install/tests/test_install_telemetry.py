@@ -10,6 +10,8 @@ privacy tests validate against the telemetry schema.
 import http.server
 import json
 import os
+import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -17,7 +19,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from host_tools import host_tools
+from host_tools import fake_tool, host_tools
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "install.sh"
@@ -34,6 +36,18 @@ class Recorder(http.server.SimpleHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    # A download that stays open until the test lets it end.
+    hanging = threading.Event()
+    release = threading.Event()
+
+    def do_GET(self):
+        if self.path.startswith("/hang/"):
+            Recorder.hanging.set()
+            Recorder.release.wait(30)
+            self.send_error(404)
+            return
+        super().do_GET()
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
@@ -261,6 +275,87 @@ class InstallTelemetry(unittest.TestCase):
         self.assertEqual(len(Recorder.posts), 2)
         for body in Recorder.posts:
             self.assertTrue(body["api_key"].startswith("phc_xDNL"), "staging project key")
+
+    def config(self, text):
+        self.home = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        cfg = self.home / ".cua"
+        cfg.mkdir(parents=True)
+        path = cfg / "config.toml"
+        path.write_text(text)
+        return path
+
+    def test_every_way_to_write_the_config_switch_is_followed(self):
+        # The rules of cua-telemetry's config_value: a value that is neither on nor off is off.
+        off = [
+            '[telemetry] # usage data\nenabled = "off"\n',
+            "[telemetry]\nenabled = 'off'\n",
+            '[telemetry]\n"enabled" = false # no\n',
+            "[ telemetry ]\r\nenabled = false\r\n",
+            "telemetry.enabled = false\n[other]\nx = 1\n",
+            'telemetry = "off"\n',
+            "telemetry = false\n",
+            "telemetry = { enabled = false }\n",
+            'telemetry = { level = 1, enabled = "no" }\n',
+            "[telemetry]\nenabled = 0\n",
+            '[telemetry]\nenabled = "never"\n',
+            "[telemetry]\nenabled = []\n",
+            'x = [\n  ["a"],\n]\ntelemetry.enabled = false\n',
+        ]
+        for text in off:
+            with self.subTest(off=text):
+                Recorder.posts.clear()
+                self.config(text)
+                p = self.run_installer("--cli-only")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(Recorder.posts, [])
+        on = [
+            "[telemetry]\nenabled = 1\n",
+            "telemetry = 'on' # yes\n",
+            "telemetry = { enabled = true }\n",
+            "[telemetry]\nlevel = 1\n",
+            '[other]\nenabled = false\ntelemetry = "off"\n',
+            "# telemetry = false\n",
+        ]
+        for text in on:
+            with self.subTest(on=text):
+                Recorder.posts.clear()
+                self.config(text)
+                self.run_installer("--cli-only")
+                self.assertEqual(len(self.events()), 2)
+
+    def test_a_config_file_that_cannot_be_read_is_off(self):
+        path = self.config("")
+        path.unlink()
+        path.mkdir()
+        p = self.run_installer("--cli-only")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(Recorder.posts, [])
+
+    def test_a_closed_terminal_leaves_no_download_folder(self):
+        for shell in filter(None, {shutil.which("sh"), shutil.which("dash")}):
+            with self.subTest(shell=shell):
+                Recorder.hanging.clear()
+                Recorder.release.clear()
+                tmp = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                # The macOS mktemp ignores TMPDIR.
+                fakes = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                fake_tool(fakes, "mktemp", f'exec "{shutil.which("mktemp")}" -d "{tmp}/t.XXXXXX"\n')
+                p = subprocess.Popen(
+                    [shell, str(SCRIPT), "--yes", "--cli-only", "--no-onboarding", "--prefix", str(self.home / "p")],
+                    env={"PATH": f"{fakes}:{self.tools}", "HOME": str(self.home), "DO_NOT_TRACK": "1",
+                         "CUA_INSTALL_OS": "linux", "CUA_INSTALL_ARCH": "x86_64",
+                         "CUA_INSTALL_MANIFEST_URL": f"{self.base}/hang/release-artifacts.json"},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    self.assertTrue(Recorder.hanging.wait(30))
+                    self.assertNotEqual(list(tmp.iterdir()), [])
+                    p.send_signal(signal.SIGHUP)
+                finally:
+                    Recorder.release.set()
+                    p.wait(60)
+                self.assertEqual(p.returncode, 130)
+                self.assertEqual(list(tmp.iterdir()), [])
 
     def test_a_config_file_on_wins_over_ci(self):
         cfg = self.home / ".cua"

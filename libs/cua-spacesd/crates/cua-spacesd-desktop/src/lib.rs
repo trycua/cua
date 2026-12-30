@@ -43,6 +43,8 @@ mod driver_input;
 #[cfg(target_os = "linux")]
 mod encoded_capture;
 pub mod encoder_probe;
+#[cfg(any(target_os = "linux", test))]
+mod file_uri;
 pub mod grpc;
 mod h264_limits;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

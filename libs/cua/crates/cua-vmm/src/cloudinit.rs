@@ -314,6 +314,12 @@ pub fn guest_env_cloud_config(env: &BTreeMap<String, String>) -> Result<Option<S
     guest_cloud_config(env, None)
 }
 
+/// What a YAML block cannot hold besides control characters: the line and
+/// paragraph separators, which end a line of it (the rest of the value would
+/// be read as cloud-config, and all of the seed refused), and what YAML does
+/// not allow anywhere.
+const NOT_IN_YAML_BLOCK: [char; 4] = ['\u{2028}', '\u{2029}', '\u{fffe}', '\u{ffff}'];
+
 /// A `#cloud-config` that delivers `env` and runs `command` in the guest.
 ///
 /// The spacesd token (`CUA_ENV_TOKEN`) follows the cloud contract (a
@@ -375,8 +381,15 @@ pub fn guest_cloud_config(
     let mut files = String::new();
     let block = |out: &mut String, path: &str, mode: &str, content: &str| {
         out.push_str(&format!(
-            "  - path: {path}\n    owner: 'root:root'\n    permissions: '{mode}'\n    content: |\n"
+            "  - path: {path}\n    owner: 'root:root'\n    permissions: '{mode}'\n"
         ));
+        if content.contains(NOT_IN_YAML_BLOCK) {
+            use base64::Engine as _;
+            let content = base64::engine::general_purpose::STANDARD.encode(content);
+            out.push_str(&format!("    encoding: b64\n    content: {content}\n"));
+            return;
+        }
+        out.push_str("    content: |\n");
         for line in content.lines() {
             out.push_str("      ");
             out.push_str(line);
@@ -1024,6 +1037,34 @@ mod tests {
         let ud = guest_env_cloud_config(&quoted).unwrap().unwrap();
         assert!(ud.contains(r#"X="a\"b\\c""#), "{ud}");
         assert!(!ud.contains("bootcmd"), "no token, no token copy");
+    }
+
+    /// Text copied from a web page or a JSON string may hold U+2028. It is not
+    /// a control character, but YAML ends the line there.
+    #[test]
+    fn text_with_yaml_line_breaks_arrives_whole() {
+        use base64::Engine as _;
+        let value = "one\u{2028}runcmd: [two]\u{2029}three";
+        let mut env = token_env("tok");
+        env.insert("NOTE".into(), value.into());
+        let argv = ["echo".to_string(), value.to_string()];
+        let ud = guest_cloud_config(&env, Some(&argv)).unwrap().unwrap();
+        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&ud).expect("valid YAML");
+        let file = |path: &str| {
+            let files = doc["write_files"].as_sequence().unwrap();
+            let file = files.iter().find(|f| f["path"] == path).unwrap();
+            let content = file["content"].as_str().unwrap();
+            if file["encoding"] != "b64" {
+                return content.to_string();
+            }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(content);
+            String::from_utf8(bytes.unwrap()).unwrap()
+        };
+        assert_eq!(file(GUEST_ENV_FILE), format!("NOTE=\"{value}\"\n"));
+        assert!(file(GUEST_COMMAND_SCRIPT).ends_with(&format!("exec 'echo' '{value}'\n")));
+        // A file without such text stays readable in the seed.
+        assert_eq!(file(GUEST_TOKEN_RUNTIME), "tok\n");
+        assert!(ud.contains("    content: |\n      tok\n"), "{ud}");
     }
 
     fn spec_with(env: BTreeMap<String, String>) -> StartSpec {

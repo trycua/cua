@@ -142,3 +142,19 @@ def test_the_command_can_run_without_ocr(
     monkeypatch.setattr("sys.argv", ["som", str(image_path), *arguments])
     assert detect.main() == 0
     assert used == [use_ocr]
+
+
+def test_an_unknown_box_format_is_refused_before_the_ocr(monkeypatch: pytest.MonkeyPatch) -> None:
+    from som.util import utils
+
+    reads = []
+
+    class Reader:
+        def readtext(self, *_args: object, **_kwargs: object) -> list:
+            reads.append(1)
+            return []
+
+    monkeypatch.setattr(utils, "reader", Reader(), raising=False)
+    with pytest.raises(ValueError, match="output_bb_format"):
+        utils.check_ocr_box(Image.new("RGB", (8, 8)), display_img=False, output_bb_format="xyhw")
+    assert reads == []

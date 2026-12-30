@@ -68,7 +68,7 @@ Programs have at most 12 actions. Driver checks the 10-second deadline between a
 
 Before the first input in a coordinate plan, Driver compares a fresh capture with the action image. The image dimensions must match. For a plan of clicks, point-targeted typing, hovers and scrolls, the pixels within 32 pixels of each static target on both axes must match. A video elsewhere can keep playing. Scrolling allows motion even under the pointer. Drags and plans mixing points with other inputs require a whole-frame match. Later coordinate actions still require a fresh authorized capture without a blocking modal, but the pixels may differ after earlier input. Batch only points that will stay put. Prefer names where possible.
 
-The host sends one ordinary SDK step at a time through `run_steps`, with `invoke_menu` for menu paths. Hover always takes a point in the current window image. Background hover targets that window with `hover` and leaves the user's pointer in place. Some apps only react to the real pointer. With `--foreground`, the host converts the checked point to desktop screenshot coordinates and uses `hover` with the SDK's primary desktop target. Control names are literal labels on every platform.
+The host sends one ordinary SDK step at a time through `run_steps`, with `invoke_menu` for menu paths. Hover always takes a point in the current window image. Background hover targets that window with `hover` and leaves the user's pointer in place. Some apps only react to the real pointer. With `--foreground`, the host converts the checked point to desktop coordinates and targets the monitor containing it when the point falls outside the default desktop. Control names are literal labels on every platform.
 
 ## Choose what comes back
 

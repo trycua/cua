@@ -1,10 +1,13 @@
 """App helpers pass their arguments as data, never as shell or AppleScript code."""
 
+import base64
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from cua_bench.apps import _applescript, _shell, adobe_photoshop, get_app
@@ -111,24 +114,137 @@ async def test_kicad_launch_script_survives_the_shell(argv_of):
 
 
 async def test_kicad_netlist_paths_are_literal(argv_of):
-    session = Session(stdout="FOUND")
+    session = Session(stdout="EXPORTED\n")
     kicad = BoundApp(get_app("kicad"), session)
     await kicad.export_netlist(schematic_path=HOSTILE, output_path="~/out put.cir")
+    (argv_of.home / "out put.cir").touch()
+    output = f"{argv_of.home}/out put.cir"
     assert argv_of(session.commands[0]) == [
-        [None, "sch", "export", "spice", "-o", f"{argv_of.home}/out put.cir", HOSTILE]
+        [None, "sch", "export", "netlist", "--format", "spice", "-o", output, HOSTILE]
     ]
     await kicad.read_netlist(netlist_path=HOSTILE)
     assert shlex.split(session.commands[-1]) == ["cat", HOSTILE]
 
 
+async def test_kicad_export_ignores_a_file_that_was_already_there(tmp_path):
+    if os.name == "nt":
+        pytest.skip("needs sh")
+    tool, output = tmp_path / "kicad-cli", tmp_path / "out.cir"
+    env = {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
+
+    class Local(Session):
+        async def run_command(self, command, *, check=True, timeout=None):
+            done = subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True)
+            return {"stdout": done.stdout, "stderr": done.stderr, "exit_code": done.returncode}
+
+    def export():
+        kicad = BoundApp(get_app("kicad"), Local())
+        return kicad.export_netlist(schematic_path="a.kicad_sch", output_path=str(output))
+
+    output.write_text("planted")
+    tool.write_text("#!/bin/sh\necho 'Failed to load schematic' >&2\nexit 3\n")
+    tool.chmod(0o755)
+    with pytest.raises(RuntimeError, match="Failed to load schematic"):
+        await export()
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    assert await export() == str(output)
+    output.unlink()
+    with pytest.raises(RuntimeError, match="Netlist export failed"):
+        await export()
+
+
+async def test_kicad_opens_a_project_in_the_home_directory(tmp_path):
+    script = shlex.split(await launched("kicad", project_path="~/my project"))[-1]
+    # The script itself, with a Popen that prints what it would start.
+    fake = "import subprocess; subprocess.Popen = lambda argv, **_: print(argv[1]); "
+    done = subprocess.run(
+        [sys.executable, "-c", fake + script],
+        env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert Path(done.stdout.strip()) == tmp_path / "my project"
+
+
+@pytest.mark.parametrize("os_type", ["windows", "macos"])
+async def test_a_failed_kicad_install_is_raised(os_type):
+    install = f"install_{os_type}"
+    await getattr(BoundApp(get_app("kicad"), Session(os_type)), install)()
+    with pytest.raises(RuntimeError, match="KiCad install failed"):
+        await getattr(BoundApp(get_app("kicad"), Session(os_type, exit_code=1)), install)()
+
+
+async def test_spice_continuation_lines_belong_to_their_component():
+    netlist = "* title\nR1 in out 1k\nM1 d g s b\n+ nmos\n.end\n"
+    kicad = BoundApp(get_app("kicad"), Session(stdout=netlist))
+    assert await kicad.get_components(netlist_path="a.cir") == [
+        {"ref": "R1", "type": "resistor", "value": "1k", "nodes": ["in", "out"]},
+        {"ref": "M1", "type": "mosfet", "value": "nmos", "nodes": ["d", "g", "s", "b"]},
+    ]
+
+
+@pytest.mark.parametrize("os_type", ["linux", "windows", "macos"])
+async def test_unity_creates_the_project_at_its_path(os_type):
+    command = await launched("unity", os_type, project_path="/game", create_project=True)
+    assert re.search(r"""-createProject "?/game\b""", command)
+    assert "-projectPath" not in command
+
+
+async def test_unity_uninstall_removes_the_shortcut_it_made(argv_of):
+    session = Session()
+    shortcut = argv_of.home / "Desktop" / "UnityHub.desktop"
+    shortcut.touch()
+    await BoundApp(get_app("unity"), session).uninstall_linux()
+    argv_of(session.commands[-1].replace("sudo apt-get", "true"))
+    assert not shortcut.exists()
+
+
+def _powershell(command):
+    program, *_, encoded = command.split(" ")
+    assert program == "powershell"
+    return base64.b64decode(encoded).decode("utf-16-le")
+
+
+@pytest.mark.parametrize(
+    ("app", "argument", "program"),
+    [
+        ("kicad", "project_path", "KiCad\\*\\bin\\kicad.exe"),
+        ("adobe_photoshop", "file_path", "Adobe\\Adobe Photoshop*\\Photoshop.exe"),
+    ],
+)
+async def test_windows_programs_are_found_whatever_their_version(app, argument, program):
+    script = _powershell(await launched(app, "windows", **{argument: "C:\\Bob's \u2019 & x"}))
+    assert f'Get-Item "$env:ProgramFiles\\{program}"' in script
+    assert "-ArgumentList '\"C:\\Bob''s \u2019\u2019 & x\"'" in script
+    assert "-ArgumentList" not in _powershell(await launched(app, "windows"))
+    with pytest.raises(ValueError):
+        await launched(app, "windows", **{argument: 'x" & calc'})
+
+
+async def test_photoshop_is_looked_for_with_a_wildcard_that_works():
+    """cmd.exe expands no wildcard inside a path."""
+    session = Session("windows", "FOUND")
+    await BoundApp(get_app("adobe_photoshop"), session).install_windows()
+    (command,) = session.commands
+    assert 'Test-Path "$env:ProgramFiles\\Adobe\\Adobe Photoshop*' in _powershell(command)
+
+
 async def test_windows_arguments_cannot_leave_their_quotes():
     command = await launched("godot", "windows", project_path="C:\\my game & calc")
-    assert command.endswith('--path "C:\\my game & calc"')
+    assert '--path "C:\\my game & calc"' in command
     for bad in ('x" & calc & "', "%COMSPEC%", "C:\\dir\\", "\\", "a\x00b", "a\nb", "a\rb"):
         with pytest.raises(ValueError):
             _shell.windows_arg(bad)
         with pytest.raises(ValueError):
             await launched("godot", "windows", project_path=bad)
+
+
+@pytest.mark.parametrize("app", ["godot", "unity"])
+async def test_windows_start_is_given_a_title_before_the_program(app):
+    """`start "C:\\a.exe"` opens a console window with that title and runs nothing."""
+    command = await launched(app, "windows", project_path="C:\\game")
+    starts = re.findall(r"\bstart .*?\.exe", command)
+    assert starts and all(re.match(r'start "" /B "%', start) for start in starts)
 
 
 async def test_photoshop_default_prefix_is_in_the_home_directory(argv_of):
@@ -137,13 +253,16 @@ async def test_photoshop_default_prefix_is_in_the_home_directory(argv_of):
     command = await launched("adobe_photoshop", file_path="/tmp/it's.psd")
     assert argv_of(command) == [[prefix, program, "Z:/tmp/it's.psd"]]
 
+    command = await launched("adobe_photoshop", file_path="~/my x.psd")
+    assert argv_of(command) == [[prefix, program, f"Z:{argv_of.home}/my x.psd"]]
+
     session = Session()
     photoshop = BoundApp(adobe_photoshop.AdobePhotoshop(), session)
     await photoshop.install_linux()
-    (argv_of.home / ".local/share/applications").mkdir(parents=True)
     for command in session.commands:
         if command.startswith(("mkdir", "echo", "printf")):
             argv_of(command)
+    assert (argv_of.home / ".local/share/applications/photoshop.desktop").is_file()
     assert (argv_of.home / ".wine-photoshop/drive_c/Program Files/Adobe/Photoshop").is_dir()
     launcher = argv_of.home / "Desktop" / "photoshop.sh"
     assert argv_of(f"{shlex.quote(str(launcher))} a.psd") == [[prefix, "Photoshop.exe", "a.psd"]]

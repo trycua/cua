@@ -8,7 +8,8 @@ use crate::{
     event_cache::{jittered_observer_ttl, Bounded, KeyedSingleFlight},
     windows::{WindowBounds, WindowDescription},
 };
-use core_graphics::display::{CGDisplay, CGMainDisplayID};
+use core_graphics::display::{CGDirectDisplayID, CGDisplay, CGMainDisplayID};
+use cua_driver_core::os::{Monitor, Refusal};
 use std::{
     cmp::Reverse,
     sync::{Mutex, MutexGuard, OnceLock},
@@ -81,7 +82,7 @@ pub(crate) fn invalidate_active_display_cache() {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Display {
+pub(crate) struct Display {
     pub id: u32,
     pub main: bool,
     pub frame: WindowBounds,
@@ -90,7 +91,7 @@ pub(super) struct Display {
     pub mirrored: bool,
 }
 
-pub(super) fn main_id() -> u32 {
+pub(crate) fn main_id() -> CGDirectDisplayID {
     // SAFETY: takes nothing and only reads WindowServer state.
     unsafe { CGMainDisplayID() }
 }
@@ -192,12 +193,12 @@ fn fetch_active_displays() -> Option<Vec<Display>> {
     let read = ids.into_iter().map(|id| {
         let display = CGDisplay::new(id);
         let mode = display.display_mode();
-        let scale = mode.map(|mode| mode.pixel_width() as f64 / mode.width() as f64);
+        let scale = mode.and_then(|mode| backing_scale(mode.width(), mode.pixel_width()));
         Display {
             id,
             main: id == main,
             frame: bounds(id),
-            scale: scale.filter(|scale| scale.is_finite() && *scale > 0.0),
+            scale,
             mirrored: display.mirrors_display() != 0,
         }
     });
@@ -228,6 +229,62 @@ pub(super) fn active() -> Vec<Display> {
         Bounded::Ready(displays) => displays,
         Bounded::TimedOut => Vec::new(),
     }
+}
+
+fn backing_scale(points: u64, pixels: u64) -> Option<f64> {
+    (points > 0 && pixels > 0).then(|| pixels as f64 / points as f64)
+}
+
+impl Display {
+    // A mode's dimensions are integral. Keep the desktop's published
+    // half-step rounding while window capture can still use the exact ratio.
+    pub(crate) fn backing_scale(&self) -> f64 {
+        (self.scale.unwrap_or(1.) * 2.).round().max(1.) / 2.
+    }
+
+    fn name(&self) -> String {
+        format!("display-{}", self.id)
+    }
+
+    pub(crate) fn monitor(&self) -> Monitor {
+        let display = CGDisplay::new(self.id);
+        self.report(display.is_active() && !display.is_asleep())
+    }
+
+    fn report(&self, awake: bool) -> Monitor {
+        Monitor {
+            name: self.name(),
+            primary: self.main,
+            powered: awake,
+            size: Some((self.frame.width as u32, self.frame.height as u32)),
+            scale: self.backing_scale(),
+            frame_origin: awake.then_some((self.frame.x as i32, self.frame.y as i32)),
+        }
+    }
+}
+
+/// The cursor overlay, desktop report and capture all see the same list.
+pub(crate) fn desktop() -> Vec<Display> {
+    let mut displays = active();
+    displays.retain(|d| !d.mirrored && edges(&d.frame).is_some());
+    displays.sort_by_key(|d| !d.main);
+    displays
+}
+
+/// A sleeping display may be online but missing from the active list until
+/// wake_for_capture. Do not wake the Mac for an unknown id.
+pub(crate) fn capture_id(selector: Option<&str>) -> Result<CGDirectDisplayID, Refusal> {
+    let Some(name) = selector.filter(|s| *s != "primary") else {
+        return Ok(main_id());
+    };
+    name.strip_prefix("display-")
+        .and_then(|id| id.parse::<CGDirectDisplayID>().ok())
+        .filter(|id| *id != 0 && format!("display-{id}") == name)
+        .filter(|&id| {
+            let display = CGDisplay::new(id);
+            display.is_online() && display.mirrors_display() == 0
+        })
+        .ok_or_else(|| Refusal::display_unavailable(name))
 }
 
 /// Left, top, right and bottom of a rectangle that has a finite area.
@@ -369,6 +426,80 @@ mod tests {
             display(1, rect(0., 0., 1512., 982.), 2.0),
             display(2, rect(-2560., 0., 2560., 1440.), 1.0),
         ]
+    }
+
+    #[test]
+    #[ignore = "requires a live Retina display"]
+    fn main_display_scale_matches_current_mode() {
+        let mode = CGDisplay::main().display_mode().unwrap();
+        assert!(mode.pixel_width() > mode.width());
+        let expected = (mode.pixel_width() as f64 / mode.width() as f64 * 2.).round() / 2.;
+        let primary = desktop().into_iter().find(|d| d.main).unwrap();
+        assert_eq!(primary.backing_scale(), expected);
+        assert_eq!(capture_id(Some(&primary.name())).unwrap(), primary.id);
+    }
+
+    #[test]
+    fn display_mode_widths_preserve_rounding_and_fallbacks() {
+        let mut display = two()[0].clone();
+        for (points, pixels, scale) in [
+            (1920, 3840, 2.),
+            (1920, 2879, 1.5),
+            (0, 3840, 1.),
+            (1920, 0, 1.),
+        ] {
+            display.scale = backing_scale(points, pixels);
+            assert_eq!(display.backing_scale(), scale);
+        }
+    }
+
+    #[test]
+    fn desktop_reports_the_same_ids_points_and_scales_as_window_capture() {
+        use cua_driver_core::os::{Display as Desktop, DisplayFrame};
+        let [main, left] = two();
+        let above = display(7, rect(-4333., -1440., 5120., 1440.), 1.5);
+        let layout = Desktop::from_primary(
+            "points",
+            vec![left.report(true), main.report(true), above.report(true)],
+        )
+        .unwrap();
+        assert_eq!(
+            layout.monitors.as_ref().unwrap().outputs[0].name,
+            "display-1"
+        );
+        for selector in [None, Some("primary"), Some("display-1")] {
+            assert_eq!(
+                layout.frame(selector).unwrap(),
+                DisplayFrame {
+                    origin: (0, 0),
+                    screen: (1512, 982),
+                    scale: 2.,
+                }
+            );
+        }
+        assert_eq!(
+            layout.frame(Some("display-2")).unwrap(),
+            DisplayFrame {
+                origin: (-2560, 0),
+                screen: (2560, 1440),
+                scale: 1.,
+            }
+        );
+        assert_eq!(
+            layout.frame(Some("display-7")).unwrap(),
+            DisplayFrame {
+                origin: (-4333, -1440),
+                screen: (5120, 1440),
+                scale: 1.5,
+            }
+        );
+        assert!(layout.frame(Some("display-3")).is_err());
+        let asleep =
+            Desktop::from_primary("points", vec![main.report(true), left.report(false)]).unwrap();
+        assert!(asleep.frame(Some("display-2")).is_err());
+        for id in ["display-0", "display-01", "display-", "1", "main"] {
+            assert!(capture_id(Some(id)).is_err());
+        }
     }
 
     #[test]

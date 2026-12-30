@@ -23,7 +23,7 @@ class TestCuaDriverReleaseWiring(unittest.TestCase):
     def run_sdk_version_step(
         self, metadata: str, *, manual: bool = False, artifacts: str = "",
         tag: str = "cua-driver-rs-v0.23.2", release_status: int = 0,
-        input_version: str = "0.23.2",
+        input_version: str = "0.23.2", release_error: str = "release not found",
     ) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
         workflow = self.read(".github/workflows/cd-py-cua-driver.yml")
         step = workflow.split("      - name: Determine version\n", 1)[1]
@@ -37,6 +37,7 @@ gh() {
     printf '%s\n' "$TEST_ARTIFACTS"
   elif [ "$*" = "release view $TEST_TAG --repo example/repo --json tagName,isDraft" ]; then
     printf '%s' "$TEST_METADATA"
+    [ "$TEST_RELEASE_STATUS" = 0 ] || echo "$TEST_RELEASE_ERROR" >&2
     return "$TEST_RELEASE_STATUS"
   else
     echo "Unexpected gh arguments: $*" >&2
@@ -79,6 +80,7 @@ fi
                     "TEST_TAG": tag,
                     "TEST_METADATA": metadata,
                     "TEST_RELEASE_STATUS": str(release_status),
+                    "TEST_RELEASE_ERROR": release_error,
                 },
                 capture_output=True, text=True,
             )
@@ -121,6 +123,16 @@ fi
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(outputs["should_publish"], str(publish).lower())
                         self.assertEqual(outputs["tag"], tag)
+
+    def test_sdk_publish_fails_when_the_release_cannot_be_read(self) -> None:
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                result, outputs = self.run_sdk_version_step(
+                    "", manual=manual, release_status=1, release_error="HTTP 502: Bad Gateway",
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("HTTP 502", result.stderr)
+                self.assertNotIn("should_publish", outputs)
 
     def test_sdk_publish_artifact_resolution_also_checks_publication(self) -> None:
         for draft in (False, True):
@@ -226,21 +238,6 @@ fi
         trigger = workflow.split("permissions:", 1)[0]
         self.assertNotIn("    paths:", trigger)
         self.assertIn("--require-release", workflow)
-
-    def test_legacy_release_routes_exclude_driver_and_lume(self) -> None:
-        workflow = self.read(".github/workflows/release-bump-version.yml")
-        self.assertNotIn("          - cua-driver-rs\n", workflow)
-        self.assertNotIn("          - lume\n", workflow)
-        self.assertNotIn("gh api -X DELETE", workflow)
-
-        for path in (
-            ".github/workflows/release-on-merge.yml",
-            ".github/workflows/ci-release-reminder.yml",
-            ".github/workflows/release-unreleased-digest.yml",
-        ):
-            legacy = self.read(path)
-            self.assertNotIn('="cua-driver-rs"', legacy, path)
-            self.assertNotIn('SERVICE_TAG_DIR["lume"]', legacy, path)
 
     def test_distro_compat_does_not_run_for_unreleased_source_changes(self) -> None:
         workflow = self.read(".github/workflows/ci-distro-compat-cua-driver.yml")
@@ -766,6 +763,21 @@ fi
         self.assertEqual(
             expected["packedTools"], ["apps", "browser", "computer"]
         )
+        for platform, snapshot in (
+            ("darwin", "macos"),
+            ("linux", "linux"),
+            ("win32", "windows"),
+        ):
+            with self.subTest(platform=platform):
+                registry = json.loads(
+                    self.read(
+                        f"scripts/docs-generators/cli-specs/cua-driver-mcp-{snapshot}.json"
+                    )
+                )
+                self.assertCountEqual(
+                    expected["baseTools"] + expected["platformTools"][platform],
+                    [tool["name"] for tool in registry["tools"]],
+                )
 
     def test_installer_compatibility_runs_current_installers_on_releases(
         self,

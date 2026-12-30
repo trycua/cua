@@ -12,7 +12,6 @@ on:
   workflow_run:
     workflows:
       - "CI: cua-spacesd"
-      - "CI: Cua Spaces"
       - "CI: Cua Spaces web UI and Electron shell"
       - "CI: Cua Spaces for macOS (SwiftUI)"
     types: [completed]

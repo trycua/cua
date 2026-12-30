@@ -1041,6 +1041,8 @@ sync`,
    */
   const scopedApi = (api: ToolExecutionApi, binding: Binding, prefix: string, keyEpoch?: number) => {
     let output = ""
+    // Bytes come in chunks that may end inside a character.
+    const decoder = new TextDecoder()
     const dropped: Skip = { bytes: 0, newlines: 0, endsWithNewline: false }
     let details: JsonValue | undefined
     let halted: StaleEpochError | undefined
@@ -1056,7 +1058,8 @@ sync`,
           void options.fence.check().catch(() => {})
         }
         if (halted !== undefined) return
-        const text = typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk)
+        if (skipped || typeof chunk === "string") output += decoder.decode()
+        const text = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true })
         if (skipped) {
           dropped.bytes += skipped.bytes + Buffer.byteLength(output)
           dropped.newlines += skipped.newlines + (output.split("\n").length - 1)
@@ -1085,6 +1088,7 @@ sync`,
       halted: () => halted ?? options.fence?.stale ?? binding.stale,
       /** The outcome as recorded in the log. */
       record(outcome: NonNullable<CallState["outcome"]>): NonNullable<CallState["outcome"]> {
+        output += decoder.decode()
         const recorded = {
           ...outcome,
           output,

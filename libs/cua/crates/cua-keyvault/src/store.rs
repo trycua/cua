@@ -852,6 +852,34 @@ impl Vault {
         Ok(out.remove(0).id)
     }
 
+    /// Indexes as `k` the item that already holds the record of `payload`
+    /// under the key an earlier build gave it, so saving the app again updates
+    /// it instead of adding a second copy.
+    fn claim_rekeyed(
+        &self,
+        index: &mut std::collections::HashMap<(String, String), String>,
+        k: &(String, String),
+        meta: &ItemMeta,
+        payload: &ItemPayload,
+    ) {
+        let Some((now, before)) = crate::record::rekeyed(payload) else {
+            return;
+        };
+        let domain = meta.domain.as_deref();
+        let earlier = crate::model::unique_key(meta.kind, domain, &before, meta.path.as_deref());
+        let earlier = (k.0.clone(), earlier);
+        // That key also names the record it used to be merged with.
+        let held = index
+            .get(&earlier)
+            .and_then(|id| self.read_payload(id).ok())
+            .and_then(|p| crate::record::rekeyed(&p));
+        if held.is_some_and(|(key, _)| key == now)
+            && let Some(id) = index.remove(&earlier)
+        {
+            index.insert(k.clone(), id);
+        }
+    }
+
     /// Saves a batch of items, upserting by key: an item whose app and
     /// [`ItemMeta::unique_key`] already exist is updated in place (same id,
     /// same lock state and policy, same creation time), never duplicated.
@@ -913,6 +941,12 @@ impl Vault {
                 ))
             }
         };
+        for k in &order {
+            if !index.contains_key(k) {
+                let (meta, payload) = &last[k];
+                self.claim_rekeyed(&mut index, k, meta, payload);
+            }
+        }
         for k in order {
             let (mut meta, payload) = last.remove(&k).expect("keyed above");
             meta.updated_ms = now;
@@ -990,7 +1024,10 @@ impl Vault {
                             .get_mut(&id)
                             .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
                         // Facts about the secret refresh; the user's choices
-                        // (the lock, targets, lifetime) and identity stay.
+                        // (the lock, targets, lifetime) and identity stay. The
+                        // key differs only for a record saved under an earlier
+                        // form of it.
+                        it.key = meta.key;
                         it.updated_ms = meta.updated_ms;
                         it.session = meta.session;
                         it.expires_ms = meta.expires_ms;
@@ -2869,6 +2906,99 @@ mod tests {
         assert_eq!(v.meta().unwrap().items.len(), 3);
         assert_eq!(out.len(), 3, "one result per distinct key");
         assert_eq!(v.read_payload(&out[0].id).unwrap(), sample_payload("4"));
+    }
+
+    fn exported(entry: &str, rows: serde_json::Value) -> Vec<(ItemMeta, ItemPayload)> {
+        let entry = crate::model::PayloadEntry {
+            rel_path: entry.into(),
+            mode: 0o600,
+            data: crypto::b64_encode(rows.to_string().as_bytes()),
+        };
+        crate::record::codec_for("chrome")
+            .export(vec![entry], &Default::default())
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|r| r.into_item("chrome", "Google Chrome", "Default", "full"))
+            .collect()
+    }
+
+    /// One partitioned cookie: Chrome keeps one per `ancestor` and allows both.
+    fn partitioned(ancestor: i64, value: &str) -> serde_json::Value {
+        serde_json::json!({
+            "host_key": ".example.com", "name": "sid", "path": "/",
+            "value": crypto::b64_encode(value.as_bytes()), "expires_utc": 0,
+            "is_secure": true, "is_httponly": true, "samesite": 0,
+            "partition_key": "https://top.example", "has_cross_site_ancestor": ancestor
+        })
+    }
+
+    /// Saves `rows`, two records the browser keeps apart, twice.
+    fn assert_kept_apart(entry: &str, rows: serde_json::Value) {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let items = exported(entry, rows);
+        let records: Vec<ItemPayload> = items.iter().map(|(_, p)| p.clone()).collect();
+        let saved = v.upsert_items(items.clone()).unwrap();
+        assert_eq!(saved.len(), 2, "{entry}: a value was lost");
+        for (u, record) in saved.iter().zip(&records) {
+            assert!(v.read_payload(&u.id).unwrap() == *record, "{entry}");
+        }
+        // Saving the app again finds the same two.
+        let again = v.upsert_items(items).unwrap();
+        assert!(again.iter().all(|u| u.outcome == UpsertOutcome::Unchanged));
+        assert_eq!(v.meta().unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn partitioned_cookies_the_browser_keeps_apart_are_not_merged() {
+        assert_kept_apart(
+            crate::record::COOKIES_ENTRY,
+            serde_json::json!([partitioned(1, "cross"), partitioned(0, "same")]),
+        );
+    }
+
+    /// Two keys that are no text (a lone surrogate each) and read the same.
+    #[test]
+    fn storage_keys_that_only_read_the_same_are_not_merged() {
+        assert_kept_apart(
+            crate::record::LOCAL_STORAGE_ENTRY,
+            serde_json::json!([
+                {"origin": "https://a.example", "key": "\u{fffd}", "key_raw": "ANg=", "value": "one"},
+                {"origin": "https://a.example", "key": "\u{fffd}", "key_raw": "Adg=", "value": "two"}
+            ]),
+        );
+    }
+
+    /// An item saved before its key told these records apart is updated, with
+    /// the user's choices kept, not left behind as a stale second copy.
+    #[test]
+    fn an_item_saved_under_an_earlier_key_is_updated_in_place() {
+        for reversed in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let mut v = vault(&d);
+            let cookies = |rows: &[serde_json::Value]| {
+                exported(crate::record::COOKIES_ENTRY, serde_json::json!(rows))
+            };
+            let mut old = cookies(&[partitioned(0, "old")]);
+            old[0].0.key = "sid (partitioned: https://top.example)".into();
+            old[0].0.policy.unattended = true;
+            let id = v.upsert_items(old).unwrap()[0].id.clone();
+
+            let mut rows = vec![partitioned(0, "new"), partitioned(1, "cross")];
+            if reversed {
+                rows.reverse();
+            }
+            let items = cookies(&rows);
+            let same_site = cookies(&[partitioned(0, "new")]).remove(0);
+            v.upsert_items(items).unwrap();
+            let meta = v.meta().unwrap().clone();
+            assert_eq!(meta.items.len(), 2);
+            let it = &meta.items[&id];
+            assert_eq!(it.key, same_site.0.key);
+            assert!(it.policy.unattended);
+            assert!(v.read_payload(&id).unwrap() == same_site.1);
+        }
     }
 
     #[test]

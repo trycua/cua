@@ -412,12 +412,8 @@ impl DesktopBackend for LinuxBackend {
                 context
                     .get_files()
                     .unwrap_or_default()
-                    .into_iter()
-                    .map(|file| {
-                        file.strip_prefix("file://")
-                            .map(str::to_owned)
-                            .unwrap_or(file)
-                    })
+                    .iter()
+                    .filter_map(|uri| crate::file_uri::to_path(uri))
                     .collect()
             } else {
                 Vec::new()
@@ -455,7 +451,10 @@ impl DesktopBackend for LinuxBackend {
             }
             if !files.is_empty() {
                 contents.push(ClipboardContent::Files(
-                    files.iter().map(|path| format!("file://{path}")).collect(),
+                    files
+                        .iter()
+                        .map(|path| crate::file_uri::from_path(path))
+                        .collect(),
                 ));
             }
             let image_png = match image_png {

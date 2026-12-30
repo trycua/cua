@@ -20,6 +20,14 @@ const ALL_PLATFORMS: [Platform; 3] = [Platform::Macos, Platform::Windows, Platfo
 
 pub fn contracts() -> Vec<ToolContract> {
     vec![
+        ambient::<crate::ActiveContextInput, crate::ActiveContext>(
+            "Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.",
+            "window.active_context",
+        ),
+        ambient::<crate::ScreenLockInput, crate::ScreenLockStatus>(
+            "Read the session lock state, or wait for a change with after and timeout_ms.",
+            "screen.lock",
+        ),
         list_apps(),
         list_windows(),
         get_window_state(),
@@ -35,6 +43,23 @@ pub fn contracts() -> Vec<ToolContract> {
         type_text(),
         press_key(),
     ]
+}
+
+fn ambient<I: ToolInput, O: ToolOutput>(description: &str, capability: &str) -> ToolContract {
+    let mut definition = contract::<I, O>(
+        I::TOOL_NAME,
+        description,
+        &[capability],
+        ToolAnnotations {
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+        CursorAction::Observe,
+    );
+    definition.schema_mode = SchemaMode::CanonicalRuntime;
+    definition
 }
 
 fn list_apps() -> ToolContract {
@@ -124,6 +149,20 @@ fn clipboard_write() -> ToolContract {
     contract
 }
 
+/// Shared by the portable contract and the platform-specific MCP schemas.
+/// The original input records retain their source-compatible field lists.
+pub fn capture_filter_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object", "additionalProperties": false,
+        "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+        "properties": {
+            "exclude_bundle_ids": {"type":"array","items":{"type":"string","minLength":1},"description":"Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers."},
+            "exclude_pids": {"type":"array","items":{"type":"integer","minimum":1}},
+            "include_window_ids": {"type":"array","minItems":1,"items":{"type":"integer","minimum":1},"description":"Only these exact native window IDs may appear."}
+        }
+    })
+}
+
 fn contract<I: ToolInput, O: ToolOutput>(
     name: &str,
     description: &str,
@@ -132,6 +171,10 @@ fn contract<I: ToolInput, O: ToolOutput>(
     cursor_action: CursorAction,
 ) -> ToolContract {
     assert_eq!(name, I::TOOL_NAME, "typed input is bound to the wrong tool");
+    let mut input_schema = I::input_schema();
+    if matches!(name, "get_desktop_state" | "get_window_state") {
+        input_schema["properties"]["capture_filter"] = capture_filter_schema();
+    }
     ToolContract {
         name: name.into(),
         description: description.into(),
@@ -141,7 +184,7 @@ fn contract<I: ToolInput, O: ToolOutput>(
         annotations,
         schema_mode: SchemaMode::PortableSubset,
         cursor_semantics: Some(CursorSemantics::new(cursor_action)),
-        input_schema: I::input_schema(),
+        input_schema,
         success_output_schema: Some(O::output_schema()),
         error_output_schema: None,
         output_validator: crate::validate_typed_output::<O>,
@@ -151,7 +194,7 @@ fn contract<I: ToolInput, O: ToolOutput>(
 fn get_desktop_state() -> ToolContract {
     contract::<GetDesktopStateInput, DesktopObservation>(
         "get_desktop_state",
-        "Read display geometry or pointer position with metadata_only, or capture the complete primary display for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
+        "Read display geometry or pointer position with metadata_only, or capture the default desktop or a named monitor for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
         &["screen.capture", "screen.dimensions", "screen.cursor.position"],
         ToolAnnotations {
             read_only: true,

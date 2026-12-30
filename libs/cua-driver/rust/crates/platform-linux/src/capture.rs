@@ -1039,6 +1039,53 @@ impl XGetImageSession {
     }
 }
 
+#[test]
+fn a_monitor_crop_uses_the_output_offset_in_the_full_root_or_composite() {
+    use cua_driver_core::os::DisplayFrame;
+    for origin in [(0, 0), (-3, -2)] {
+        let full = DisplayFrame {
+            origin,
+            screen: (5, 4),
+            scale: 2.,
+        };
+        let output = DisplayFrame {
+            origin: (origin.0 + 3, origin.1 + 2),
+            screen: (2, 2),
+            scale: 1.,
+        };
+        let pixels = || RgbaFrame {
+            width: 5,
+            height: 4,
+            format: Default::default(),
+            pixels: (0..20).flat_map(|i| [i, 0, 0, 255]).collect(),
+        };
+        let image = full.crop_output(pixels(), output).unwrap();
+        assert_eq!(image.dimensions().unwrap(), output.screen);
+        assert_eq!(
+            image.pixels.iter().step_by(4).copied().collect::<Vec<_>>(),
+            [13, 14, 18, 19]
+        );
+        let dense = RgbaFrame {
+            width: 10,
+            height: 8,
+            format: Default::default(),
+            pixels: (0..80).flat_map(|i| [i, 0, 0, 255]).collect(),
+        };
+        let dense = full.crop_output(dense, output).unwrap();
+        assert_eq!(dense.dimensions().unwrap(), (4, 4));
+        assert_eq!(dense.pixels[0], 46);
+        assert!(full
+            .crop_output(
+                pixels(),
+                DisplayFrame {
+                    screen: (3, 2),
+                    ..output
+                }
+            )
+            .is_err());
+    }
+}
+
 /// Capture the desktop through its native backend.
 pub fn screenshot_display_image() -> Result<RgbaFrame> {
     crate::desktop::desktop()
@@ -1109,6 +1156,48 @@ fn display_root() -> Result<u32> {
             .conn
             .setup(),
     )
+}
+
+/// Read the X screen or a client drawable and visible geometry in one transaction.
+/// The short-lived connection also releases the grab on every early return.
+/// Process lookup, pixel conversion and masking run after the grab is released.
+pub(crate) fn filtered_x11(
+    filter: &cua_driver_core::CaptureFilter,
+    target: Option<(u32, u64)>,
+) -> Result<(RgbaFrame, cua_driver_core::accessibility::Frame)> {
+    use crate::x11::visibility;
+    use cua_driver_core::accessibility::Frame;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    require_x11_capture_unlocked()?;
+    let root = display_root()?;
+    let (raw, mut windows, origin) = {
+        let mut session = XGetImageSession::connect(current_display())?;
+        session.conn.grab_server()?.check()?;
+        let windows = visibility::surfaces(&session.conn, root)?;
+        let (drawable, origin) = if let Some((pid, id)) = target {
+            anyhow::ensure!(
+                windows.iter().any(|w| w.id == id && w.pid == Some(pid)),
+                "cannot verify the visible X11 window owner"
+            );
+            let position = session
+                .conn
+                .translate_coordinates(xid_to_window(id)?, root, 0, 0)?
+                .reply()?;
+            (id, (i32::from(position.dst_x), i32::from(position.dst_y)))
+        } else {
+            (root.into(), (0, 0))
+        };
+        let raw = session.capture_raw(drawable)?;
+        session.conn.ungrab_server()?.check()?;
+        (raw, windows, origin)
+    };
+    if !filter.exclude_bundle_ids.is_empty() {
+        visibility::bind_owners(&mut windows, filter);
+    }
+    let mut image = raw.into_image()?;
+    let extent = Frame::Pixels(origin.0, origin.1, image.width, image.height);
+    filter.mask(&mut image, extent, &windows)?;
+    Ok((image, extent))
 }
 
 pub(crate) fn screenshot_display_x11() -> Result<(RgbaFrame, DisplayCoverage)> {

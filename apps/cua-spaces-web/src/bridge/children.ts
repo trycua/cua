@@ -14,6 +14,7 @@
 import { isUnsupported, type DataAdapter } from "./adapter";
 import type { ChildrenPreview, KeptService, TreeBudget, TreeBudgetLimits, TreeNode } from "./contracts/children";
 import type { ServiceWire, TreeBudgetLimitsWire, TreeBudgetWire, TreeNodeWire } from "./protocol";
+import { Reads } from "./reads";
 
 /** How long a read stays fresh. */
 const FRESH_MS = 10_000;
@@ -64,57 +65,45 @@ export function createChildrenStore(adapter: DataAdapter, now: () => number = Da
   // The tree, for every Space at once.
   let nodes = new Map<string, TreeNode>();
   let treeAt = 0;
-  let treeLoading = false;
-  const readTree = () => {
-    if (unsupported || treeLoading) return;
-    treeLoading = true;
-    void adapter
-      .call("spaces.tree", {})
-      .then((list) => {
-        nodes = new Map(list.map((w) => [w.id, nodeFromWire(w)]));
-      })
-      .catch(failed)
-      .finally(() => {
-        treeAt = now();
-        treeLoading = false;
-        changed();
-      });
-  };
+  const treeReads = new Reads<"tree">(async () => {
+    if (unsupported) return;
+    try {
+      const list = await adapter.call("spaces.tree", {});
+      // Asked for before a change here: the read after it says what holds now.
+      if (!treeReads.overtaken("tree")) nodes = new Map(list.map((w) => [w.id, nodeFromWire(w)]));
+    } catch (e) {
+      failed(e);
+    }
+    treeAt = now();
+    changed();
+  });
   const tree = () => {
-    if (now() - treeAt > FRESH_MS) readTree();
+    if (now() - treeAt > FRESH_MS) void treeReads.join("tree");
     return nodes;
   };
 
   // Budgets by Space asked about, services by Space.
   const cached = <T>(load: (id: string) => Promise<T>, empty: T) => {
-    const values = new Map<string, { value: T; at: number; loading: boolean }>();
-    const read = (id: string) => {
-      const e = values.get(id) ?? { value: empty, at: 0, loading: false };
-      values.set(id, e);
-      if (unsupported || e.loading) return;
-      e.loading = true;
-      void load(id)
-        .then((v) => {
-          e.value = v;
-        })
-        .catch(failed)
-        .finally(() => {
-          e.at = now();
-          e.loading = false;
-          changed();
-        });
-    };
+    const values = new Map<string, { value: T; at: number }>();
+    const reads = new Reads<string>(async (id) => {
+      if (unsupported) return;
+      let value = values.get(id)?.value ?? empty;
+      try {
+        const read = await load(id);
+        if (!reads.overtaken(id)) value = read;
+      } catch (e) {
+        failed(e);
+      }
+      values.set(id, { value, at: now() });
+      changed();
+    });
     return {
       get(id: string): T {
         const e = values.get(id);
-        if (!e || now() - e.at > FRESH_MS) read(id);
-        return values.get(id)?.value ?? empty;
+        if (!e || now() - e.at > FRESH_MS) void reads.join(id);
+        return e?.value ?? empty;
       },
-      reread(id: string) {
-        const e = values.get(id);
-        if (e) e.at = 0;
-        read(id);
-      },
+      reread: (id: string) => void reads.fresh(id),
     };
   };
   const budgets = cached<TreeBudget | null>(async (id) => budgetFromWire(await adapter.call("budget.get", { spaceId: id })), null);
@@ -144,10 +133,7 @@ export function createChildrenStore(adapter: DataAdapter, now: () => number = Da
         .call("children.set", { spaceId, enabled: on })
         .then(() => errors.delete(spaceId))
         .catch(refused(spaceId))
-        .finally(() => {
-          treeAt = 0;
-          readTree();
-        });
+        .finally(() => void treeReads.fresh("tree"));
     },
     budget: (spaceId) => (unsupported ? null : budgets.get(spaceId)),
     setBudget(spaceId, limits) {

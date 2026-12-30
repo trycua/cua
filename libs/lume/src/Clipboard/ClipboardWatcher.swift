@@ -63,6 +63,11 @@ public actor ClipboardWatcher {
     private var lastHostChangeCount = 0
     private var lastVMChangeCount: Int?
 
+    /// Runs a command in the guest. Tests replace it; nil uses SSH.
+    typealias GuestCommand = @Sendable (_ command: String, _ timeout: TimeInterval) async throws
+        -> SSHResult
+    private let guestCommand: GuestCommand?
+
     // Cached SSH client to avoid reconnecting every poll cycle.
     private var cachedSSHClient: SSHClient?
     private var cachedIPAddress: String?
@@ -82,9 +87,14 @@ public actor ClipboardWatcher {
     private static let maxImageSize = 10_000_000
 
     public init(vmName: String, storage: String?, macAddress: String? = nil) {
+        self.init(vmName: vmName, storage: storage, macAddress: macAddress, guestCommand: nil)
+    }
+
+    init(vmName: String, storage: String?, macAddress: String?, guestCommand: GuestCommand?) {
         self.vmName = vmName
         self.storage = storage
         self.macAddress = macAddress
+        self.guestCommand = guestCommand
     }
 
     public func start() {
@@ -189,7 +199,7 @@ public actor ClipboardWatcher {
             : Self.pollInterval
     }
 
-    private func initializeState() async {
+    func initializeState() async {
         let snapshot = await readHostClipboard()
         lastHostChangeCount = snapshot.changeCount
         lastHostPayload = snapshot.payload
@@ -197,7 +207,7 @@ public actor ClipboardWatcher {
         lastVMPayload = snapshot.payload
     }
 
-    private func syncBidirectional() async {
+    func syncBidirectional() async {
         // Manual Copy/Paste is a multi-step transaction. Do not let polling
         // overwrite a pasteboard or satisfy a change-count wait in the middle.
         guard !manualTransferRequested, !manualTransferInProgress, !automaticSyncInProgress else {
@@ -244,10 +254,18 @@ public actor ClipboardWatcher {
                 return
             }
             guard currentChangeCount != previousChangeCount else { return }
-            lastVMChangeCount = currentChangeCount
 
-            let payload = try await readPayloadFromVM()
+            let payload: ClipboardPayload
+            do {
+                payload = try await readPayloadFromVM()
+            } catch {
+                // The next poll retries a read that got no answer. One that got
+                // an answer Lume cannot use would only get it again.
+                if !Self.isWorthRetrying(error) { lastVMChangeCount = currentChangeCount }
+                throw error
+            }
             guard !manualTransferRequested else { return }
+            lastVMChangeCount = currentChangeCount
             guard payload != lastVMPayload,
                   payload != lastHostPayload,
                   isValidSize(payload) else {
@@ -268,6 +286,14 @@ public actor ClipboardWatcher {
         }
     }
 
+    /// Whether reading the guest's clipboard again could end differently.
+    private static func isWorthRetrying(_ error: Error) -> Bool {
+        switch error {
+        case ClipboardSyncError.emptyClipboard, SSHError.commandFailed: return false
+        default: return true
+        }
+    }
+
     private func writePayloadToVM(_ payload: ClipboardPayload) async throws {
         let command: String
         let timeout: TimeInterval
@@ -276,16 +302,7 @@ public actor ClipboardWatcher {
             guard let data = content.data(using: .utf8) else {
                 throw ClipboardSyncError.transferFailed
             }
-            let encoded = data.base64EncodedString()
-            if encoded.count < 65_536 {
-                command = "printf '%s' '\(encoded)' | base64 -D | pbcopy"
-            } else {
-                command = """
-                    base64 -D <<'LUME_CLIPBOARD_EOF' | pbcopy
-                    \(encoded)
-                    LUME_CLIPBOARD_EOF
-                    """
-            }
+            command = Self.guestTextWriteCommand(data)
             timeout = 10
 
         case .png(let data):
@@ -314,6 +331,23 @@ public actor ClipboardWatcher {
             "kind": payload.kind,
             "size": "\(payload.byteCount)",
         ])
+    }
+
+    /// pbcopy and pbpaste take text for UTF-8 only in a UTF-8 locale, and a
+    /// command run over SSH has no locale.
+    private static let utf8Locale = "LC_ALL=en_US.UTF-8"
+
+    /// Puts UTF-8 text on the guest's clipboard.
+    static func guestTextWriteCommand(_ text: Data) -> String {
+        let encoded = text.base64EncodedString()
+        if encoded.count < 65_536 {
+            return "printf '%s' '\(encoded)' | base64 -D | \(utf8Locale) pbcopy"
+        }
+        return """
+            base64 -D <<'LUME_CLIPBOARD_EOF' | \(utf8Locale) pbcopy
+            \(encoded)
+            LUME_CLIPBOARD_EOF
+            """
     }
 
     private func readVMChangeCount() async throws -> Int {
@@ -373,9 +407,10 @@ public actor ClipboardWatcher {
         }
     }
 
-    private func readPayloadFromVM() async throws -> ClipboardPayload {
+    /// Prints the kind of the guest's clipboard content and the content in base64.
+    static func guestReadCommand() -> String {
         let path = "/tmp/lume-clipboard-\(UUID().uuidString).png"
-        let command = """
+        return """
             if /usr/bin/osascript \\
               -e 'set imageData to the clipboard as «class PNGf»' \\
               -e 'set fileRef to open for access POSIX file "\(path)" with write permission' \\
@@ -386,14 +421,16 @@ public actor ClipboardWatcher {
               base64 < '\(path)'
             else
               printf 'TEXT\\n'
-              pbpaste | base64
+              \(utf8Locale) pbpaste | base64
             fi
             lume_status=$?
             rm -f '\(path)'
             exit $lume_status
             """
+    }
 
-        let result = try await executeSSHCommand(command: command, timeout: 30)
+    private func readPayloadFromVM() async throws -> ClipboardPayload {
+        let result = try await executeSSHCommand(command: Self.guestReadCommand(), timeout: 30)
         guard result.exitCode == 0,
               let separator = result.output.firstIndex(of: "\n") else {
             throw ClipboardSyncError.transferFailed
@@ -482,6 +519,8 @@ public actor ClipboardWatcher {
 
         sshCommandInProgress = true
         defer { sshCommandInProgress = false }
+
+        if let guestCommand { return try await guestCommand(command, timeout) }
 
         for attempt in 0..<2 {
             guard let sshClient = await getSSHClient() else {

@@ -37,6 +37,14 @@ enum PushError: Error {
     case manifestFetchFailed  // Added for manifest fetching
     case insufficientPermissions(String)  // Added for permission issues
     case invalidChunkSize(Int)
+    case diskPartVerificationFailed(part: Int, reason: String)
+    case incompleteVM(String)
+
+    /// What is wrong, without the advice a failed pull gives.
+    static func reason(_ error: Error) -> String {
+        if case PullError.incompleteImage(let reason) = error { return reason }
+        return error.localizedDescription
+    }
 }
 
 extension PushError: LocalizedError {
@@ -54,6 +62,9 @@ extension PushError: LocalizedError {
         case .fileCreationFailed(let path): return "Missing or unwritable file: \(path)"
         case .missingPart(let part): return "Part \(part) of the disk was not uploaded"
         case .insufficientPermissions(let reason): return reason
+        case .diskPartVerificationFailed(let part, let reason):
+            return "Disk part \(part) could not be verified: \(reason)"
+        case .incompleteVM(let reason): return "The VM cannot be pushed: \(reason)"
         default: return "Failed to push the image: \(self)"
         }
     }
@@ -67,6 +78,35 @@ enum DiskChunking {
     static func bytes(megabytes size: Int) throws -> Int {
         guard megabytes.contains(size) else { throw PushError.invalidChunkSize(size) }
         return size * 1024 * 1024
+    }
+
+    /// Unpacks a compressed disk part into a file in `directory`, and throws
+    /// unless that gives back the `size` bytes with `digest` it was made from.
+    static func verify(
+        part: Int, size: UInt64, digest: String, in directory: URL,
+        unpack: (FileHandle) throws -> UInt64
+    ) throws {
+        let file = directory.appendingPathComponent("reassembled.img")
+        do {
+            guard FileManager.default.createFile(atPath: file.path, contents: nil) else {
+                throw PushError.fileCreationFailed(file.path)
+            }
+            defer { try? FileManager.default.removeItem(at: file) }
+            let output = try FileHandle(forWritingTo: file)
+            defer { try? output.close() }
+            try output.truncate(atOffset: size)
+            let unpacked = try unpack(output)
+            guard unpacked == size else {
+                throw PullError.incompleteImage("it has \(unpacked) bytes instead of \(size)")
+            }
+            try PulledImage.requireDigest(digest, of: file)
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            throw PushError.diskPartVerificationFailed(
+                part: part, reason: PushError.reason(error))
+        }
+        Logger.info("Verified disk part \(part)")
     }
 }
 
@@ -749,6 +789,12 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             entry: getImageCacheDirectory(manifestId: manifestId), in: cacheDirectory)
         defer { withExtendedLifetime(cacheLock) {} }
 
+        // Older-format images are assembled from the cache entry even when caching
+        // is disabled. The entry is then only for this pull: it starts empty, as
+        // what another pull left there was not checked, and goes however this ends.
+        if !cachingEnabled { try cleanupCacheEntry(manifestId: manifestId) }
+        defer { if !cachingEnabled { try? cleanupCacheEntry(manifestId: manifestId) } }
+
         // Create temporary directory for the entire VM setup
         let tempVMDir = FileManager.default.temporaryDirectory.appendingPathComponent(
             "lume_vm_\(UUID().uuidString)")
@@ -1001,12 +1047,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
         // Nothing is installed, and no existing VM is touched, unless this is complete.
         try PulledImage.install(tempVMDir, as: vmDir, diskSize: diskSize, replacing: force)
-
-        // If caching is disabled, clean up the cache entry
-        if !cachingEnabled {
-            Logger.debug("Caching disabled - cleaning up temporary cache entry")
-            try? cleanupCacheEntry(manifestId: manifestId)
-        }
 
         Logger.debug("Download complete: Files extracted to \(vmDir.dir.path)")
         Logger.debug(
@@ -2459,7 +2499,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 chunkSize: UInt64(chunkSizeBytes),
                 singleLayer: singleLayer,
                 verbose: verbose,
-                dryRun: dryRun
+                dryRun: dryRun,
+                reassemble: reassemble
             )
             return
         }
@@ -2480,10 +2521,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         if !dryRun {
             try requirePushCredentials()
         }
-
-        // Remove tag parsing here, imageName is now passed directly
-        // let components = image.split(separator: ":") ...
-        // let imageTag = String(tag)
+        // A pull takes the size of the disk from this configuration.
+        _ = try requirePushableVM(vmDirPath, checkingDiskSize: true)
 
         // Get authentication token only if not in dry-run mode
         var token: String = ""
@@ -2520,10 +2559,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             configData = try Data(contentsOf: configPath)
             configDigest = "sha256:" + configData.sha256String()
             configSize = configData.count
-            if let vmConfig = try? JSONDecoder().decode(VMConfig.self, from: configData) {
-                uncompressedDiskSize = vmConfig.diskSize
-                Logger.info("Found disk size in config: \(uncompressedDiskSize ?? 0) bytes")
-            }
         }
 
         if var digest = configDigest, let size = configSize {  // Use 'var' to modify if uploaded
@@ -2592,12 +2627,12 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         if FileManager.default.fileExists(atPath: diskPath.path) {
             let diskAttributes = try FileManager.default.attributesOfItem(atPath: diskPath.path)
             let diskSize = diskAttributes[.size] as? UInt64 ?? 0
-            let actualDiskSize = uncompressedDiskSize ?? diskSize
+            uncompressedDiskSize = diskSize
             Logger.info(
                 "Processing disk.img in chunks",
                 metadata: [
                     "disk_path": diskPath.path, "disk_size": "\(diskSize) bytes",
-                    "actual_size": "\(actualDiskSize) bytes", "chunk_size": "\(chunkSizeMb)MB",
+                    "chunk_size": "\(chunkSizeMb)MB",
                 ])
             let chunksDir = workDir.appendingPathComponent("disk.img.parts")
             try FileManager.default.createDirectory(
@@ -2606,9 +2641,9 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             Logger.info("Splitting disk into \(totalChunks) chunks")
             let chunkCache = LegacyChunkCache(directory: chunksDir)
             var pushedDiskLayers: [(index: Int, layer: OCIManifestLayer)] = []
-            var diskChunks: [(index: Int, path: URL, digest: String)] = []
+            var diskChunks: [(index: Int, path: URL, metadata: ChunkMetadata)] = []
 
-            try await withThrowingTaskGroup(of: (Int, OCIManifestLayer, URL, String).self) {
+            try await withThrowingTaskGroup(of: (Int, OCIManifestLayer, URL, ChunkMetadata).self) {
                 group in
                 let maxConcurrency = 4
                 for chunkIndex in 0..<totalChunks {
@@ -2639,12 +2674,12 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                         if verbose {
                             Logger.info("Finished chunk \(chunkIndex + 1)/\(totalChunks)")
                         }
-                        return (chunkIndex, layer, chunkPath, metadata.compressedDigest)
+                        return (chunkIndex, layer, chunkPath, metadata)
                     }
                 }
-                for try await (index, layer, path, digest) in group {
+                for try await (index, layer, path, metadata) in group {
                     pushedDiskLayers.append((index, layer))
-                    diskChunks.append((index, path, digest))
+                    diskChunks.append((index, path, metadata))
                 }
             }
             layers.append(
@@ -2685,248 +2720,16 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             }
             // --- End Size Calculation & Init ---
 
-            // Perform reassembly verification if requested in dry-run mode
             if dryRun && reassemble {
-                Logger.info("=== REASSEMBLY MODE ===")
-                Logger.info("Reassembling chunks to verify integrity...")
-                let reassemblyDir = workDir.appendingPathComponent("reassembly")
-                try FileManager.default.createDirectory(
-                    at: reassemblyDir, withIntermediateDirectories: true)
-                let reassembledFile = reassemblyDir.appendingPathComponent("reassembled_disk.img")
-
-                // Pre-allocate a sparse file with the correct size
-                Logger.info(
-                    "Pre-allocating sparse file of \(ByteCountFormatter.string(fromByteCount: Int64(actualDiskSize), countStyle: .file))..."
-                )
-                if FileManager.default.fileExists(atPath: reassembledFile.path) {
-                    try FileManager.default.removeItem(at: reassembledFile)
-                }
-                guard FileManager.default.createFile(atPath: reassembledFile.path, contents: nil)
-                else {
-                    throw PushError.fileCreationFailed(reassembledFile.path)
-                }
-
-                let outputHandle = try FileHandle(forWritingTo: reassembledFile)
-                defer { try? outputHandle.close() }
-
-                // Set the file size without writing data (creates a sparse file)
-                try outputHandle.truncate(atOffset: actualDiskSize)
-
-                // Track reassembly progress
-                var reassemblyProgressLogger = ProgressLogger(threshold: 0.05)
-                var currentOffset: UInt64 = 0
-
-                // Process each chunk in order
-                for (index, cachedChunkPath, _) in diskChunks.sorted(by: { $0.index < $1.index }) {
-                    Logger.debug(
-                        "Decompressing & writing part \(index + 1)/\(diskChunks.count): \(cachedChunkPath.lastPathComponent) at offset \(currentOffset)..."
-                    )
-
-                    // Always seek to the correct position
-                    try outputHandle.seek(toOffset: currentOffset)
-
-                    // Decompress and write the chunk
-                    let decompressedBytesWritten = try decompressChunkAndWriteSparse(
-                        inputPath: cachedChunkPath.path,
-                        outputHandle: outputHandle,
-                        startOffset: currentOffset
-                    )
-
-                    currentOffset += decompressedBytesWritten
-                    reassemblyProgressLogger.logProgress(
-                        current: Double(currentOffset) / Double(actualDiskSize),
-                        context: "Reassembling"
-                    )
-
-                    // Ensure data is written before processing next part
-                    try outputHandle.synchronize()
-                }
-
-                // Finalize progress
-                reassemblyProgressLogger.logProgress(current: 1.0, context: "Reassembling")
-                Logger.info("")  // Newline
-
-                // Close handle before post-processing
-                try outputHandle.close()
-
-                // Optimize sparseness if on macOS
-                let optimizedFile = reassemblyDir.appendingPathComponent("optimized_disk.img")
-                if FileManager.default.fileExists(atPath: "/bin/cp") {
-                    Logger.info("Optimizing sparse file representation...")
-
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: "/bin/cp")
-                    process.arguments = ["-c", reassembledFile.path, optimizedFile.path]
-
-                    do {
-                        try process.run()
-                        process.waitUntilExit()
-
-                        if process.terminationStatus == 0 {
-                            // Get sizes of original and optimized files
-                            let optimizedSize =
-                                (try? FileManager.default.attributesOfItem(
-                                    atPath: optimizedFile.path)[.size] as? UInt64) ?? 0
-                            let originalUsage = getActualDiskUsage(path: reassembledFile.path)
-                            let optimizedUsage = getActualDiskUsage(path: optimizedFile.path)
-
-                            Logger.info(
-                                "Sparse optimization results: Before: \(ByteCountFormatter.string(fromByteCount: Int64(originalUsage), countStyle: .file)) actual usage, After: \(ByteCountFormatter.string(fromByteCount: Int64(optimizedUsage), countStyle: .file)) actual usage (Apparent size: \(ByteCountFormatter.string(fromByteCount: Int64(optimizedSize), countStyle: .file)))"
-                            )
-
-                            // Replace original with optimized version
-                            try FileManager.default.removeItem(at: reassembledFile)
-                            try FileManager.default.moveItem(
-                                at: optimizedFile, to: reassembledFile)
-                            Logger.info("Using sparse-optimized file for verification")
-                        } else {
-                            Logger.info(
-                                "Sparse optimization failed, using original file for verification")
-                            try? FileManager.default.removeItem(at: optimizedFile)
-                        }
-                    } catch {
-                        Logger.info(
-                            "Error during sparse optimization: \(error.localizedDescription)")
-                        try? FileManager.default.removeItem(at: optimizedFile)
+                for chunk in diskChunks {
+                    try DiskChunking.verify(
+                        part: chunk.index + 1, size: chunk.metadata.uncompressedSize,
+                        digest: chunk.metadata.uncompressedDigest, in: workDir
+                    ) {
+                        try decompressChunkAndWriteSparse(
+                            inputPath: chunk.path.path, outputHandle: $0, startOffset: 0)
                     }
                 }
-
-                // Verification step
-                Logger.info("Verifying reassembled file...")
-                let originalSize = diskSize
-                let originalDigest = calculateSHA256(filePath: diskPath.path)
-                let reassembledAttributes = try FileManager.default.attributesOfItem(
-                    atPath: reassembledFile.path)
-                let reassembledSize = reassembledAttributes[.size] as? UInt64 ?? 0
-                let reassembledDigest = calculateSHA256(filePath: reassembledFile.path)
-
-                // Check actual disk usage
-                let originalActualSize = getActualDiskUsage(path: diskPath.path)
-                let reassembledActualSize = getActualDiskUsage(path: reassembledFile.path)
-
-                // Report results
-                Logger.info("Results:")
-                Logger.info(
-                    "  Original size: \(ByteCountFormatter.string(fromByteCount: Int64(originalSize), countStyle: .file)) (\(originalSize) bytes)"
-                )
-                Logger.info(
-                    "  Reassembled size: \(ByteCountFormatter.string(fromByteCount: Int64(reassembledSize), countStyle: .file)) (\(reassembledSize) bytes)"
-                )
-                Logger.info("  Original digest: \(originalDigest)")
-                Logger.info("  Reassembled digest: \(reassembledDigest)")
-                Logger.info(
-                    "  Original: Apparent size: \(ByteCountFormatter.string(fromByteCount: Int64(originalSize), countStyle: .file)), Actual disk usage: \(ByteCountFormatter.string(fromByteCount: Int64(originalActualSize), countStyle: .file))"
-                )
-                Logger.info(
-                    "  Reassembled: Apparent size: \(ByteCountFormatter.string(fromByteCount: Int64(reassembledSize), countStyle: .file)), Actual disk usage: \(ByteCountFormatter.string(fromByteCount: Int64(reassembledActualSize), countStyle: .file))"
-                )
-
-                // Determine if verification was successful
-                if originalDigest == reassembledDigest {
-                    Logger.info("✅ VERIFICATION SUCCESSFUL: Files are identical")
-                } else {
-                    Logger.info("❌ VERIFICATION FAILED: Files differ")
-
-                    if originalSize != reassembledSize {
-                        Logger.info(
-                            "  Size mismatch: Original \(originalSize) bytes, Reassembled \(reassembledSize) bytes"
-                        )
-                    }
-
-                    // Check sparse file characteristics
-                    Logger.info("Attempting to identify differences...")
-                    Logger.info(
-                        "NOTE: This might be a sparse file issue. The content may be identical, but sparse regions"
-                    )
-                    Logger.info(
-                        "      may be handled differently between the original and reassembled files."
-                    )
-
-                    if originalActualSize > 0 {
-                        let diffPercentage =
-                            ((Double(reassembledActualSize) - Double(originalActualSize))
-                                / Double(originalActualSize)) * 100.0
-                        Logger.info(
-                            "  Disk usage difference: \(String(format: "%.2f", diffPercentage))%")
-
-                        if diffPercentage < -40 {
-                            Logger.info(
-                                "  ⚠️ WARNING: Reassembled disk uses significantly less space (>40% difference)."
-                            )
-                            Logger.info(
-                                "  This indicates sparse regions weren't properly preserved and may affect VM functionality."
-                            )
-                        } else if diffPercentage < -10 {
-                            Logger.info(
-                                "  ⚠️ WARNING: Reassembled disk uses less space (10-40% difference)."
-                            )
-                            Logger.info(
-                                "  Some sparse regions may not be properly preserved but VM might still function correctly."
-                            )
-                        } else if diffPercentage > 10 {
-                            Logger.info(
-                                "  ⚠️ WARNING: Reassembled disk uses more space (>10% difference).")
-                            Logger.info(
-                                "  This is unusual and may indicate improper sparse file handling.")
-                        } else {
-                            Logger.info(
-                                "  ✓ Disk usage difference is minimal (<10%). VM likely to function correctly."
-                            )
-                        }
-                    }
-
-                    // Offer recovery option
-                    if originalDigest != reassembledDigest {
-                        Logger.info("")
-                        Logger.info("===== ATTEMPTING RECOVERY ACTION =====")
-                        Logger.info(
-                            "Since verification failed, trying direct copy as a fallback method.")
-
-                        let fallbackFile = reassemblyDir.appendingPathComponent("fallback_disk.img")
-                        Logger.info("Creating fallback disk image at: \(fallbackFile.path)")
-
-                        // Try rsync first
-                        let rsyncProcess = Process()
-                        rsyncProcess.executableURL = URL(fileURLWithPath: "/usr/bin/rsync")
-                        rsyncProcess.arguments = [
-                            "-aS", "--progress", diskPath.path, fallbackFile.path,
-                        ]
-
-                        do {
-                            try rsyncProcess.run()
-                            rsyncProcess.waitUntilExit()
-
-                            if rsyncProcess.terminationStatus == 0 {
-                                Logger.info(
-                                    "Direct copy completed with rsync. Fallback image available at: \(fallbackFile.path)"
-                                )
-                            } else {
-                                // Try cp -c as fallback
-                                Logger.info("Rsync failed. Attempting with cp -c command...")
-                                let cpProcess = Process()
-                                cpProcess.executableURL = URL(fileURLWithPath: "/bin/cp")
-                                cpProcess.arguments = ["-c", diskPath.path, fallbackFile.path]
-
-                                try cpProcess.run()
-                                cpProcess.waitUntilExit()
-
-                                if cpProcess.terminationStatus == 0 {
-                                    Logger.info(
-                                        "Direct copy completed with cp -c. Fallback image available at: \(fallbackFile.path)"
-                                    )
-                                } else {
-                                    Logger.info("All recovery attempts failed.")
-                                }
-                            }
-                        } catch {
-                            Logger.info(
-                                "Error during recovery attempts: \(error.localizedDescription)")
-                            Logger.info("All recovery attempts failed.")
-                        }
-                    }
-                }
-
-                Logger.info("Reassembled file is available at: \(reassembledFile.path)")
             }
         }
 
@@ -2961,7 +2764,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             }
         }
 
-        // Clean up cache directory only on successful non-dry-run push
+        // The chunks were only there to resume this push.
+        if !dryRun { try? FileManager.default.removeItem(at: workDir) }
     }
 
     private func createManifest(
@@ -3222,6 +3026,20 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         }
     }
 
+    /// The configuration of the VM to push. Throws when the VM is not one that a
+    /// pull of the image could install.
+    private func requirePushableVM(_ vmDirPath: String, checkingDiskSize: Bool) throws -> VMConfig {
+        let directory = URL(fileURLWithPath: vmDirPath)
+        do {
+            let config = try VMDirectory(Path(vmDirPath)).loadConfig()
+            try PulledImage.requireComplete(
+                directory, diskSize: checkingDiskSize ? config.diskSize : nil)
+            return config
+        } catch {
+            throw PushError.incompleteVM(PushError.reason(error))
+        }
+    }
+
     private func requirePushCredentials() throws {
         guard resolveCredentials() == nil else { return }
         if HTTPOrigin(registry: registry) == .ghcr {
@@ -3271,35 +3089,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             try writer.write(block)
         }
         return writer.written
-    }
-
-    // Helper function to calculate SHA256 hash of a file
-    private func calculateSHA256(filePath: String) -> String {
-        guard FileManager.default.fileExists(atPath: filePath) else {
-            return "file-not-found"
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
-        process.arguments = ["-a", "256", filePath]
-
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-
-            if let data = try outputPipe.fileHandleForReading.readToEnd(),
-                let output = String(data: data, encoding: .utf8)
-            {
-                return output.components(separatedBy: " ").first ?? "hash-calculation-failed"
-            }
-        } catch {
-            Logger.error("SHA256 calculation failed: \(error)")
-        }
-
-        return "hash-calculation-failed"
     }
 
     // MARK: - OCI-Compliant Format Support
@@ -3555,7 +3344,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         chunkSize: UInt64,
         singleLayer: Bool = false,
         verbose: Bool,
-        dryRun: Bool
+        dryRun: Bool,
+        reassemble: Bool
     ) async throws {
         Logger.debug(
             "Pushing VM in OCI-compliant format\(singleLayer ? " (single-layer)" : " (chunked)")",
@@ -3571,6 +3361,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         if !dryRun {
             try requirePushCredentials()
         }
+        let vmConfig = try requirePushableVM(vmDirPath, checkingDiskSize: false)
 
         var token = ""
         if !dryRun {
@@ -3584,16 +3375,15 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let vmDirURL   = URL(fileURLWithPath: vmDirPath)
         let diskPath   = vmDirURL.appendingPathComponent("disk.img")
         let nvramPath  = vmDirURL.appendingPathComponent("nvram.bin")
-        let configPath = vmDirURL.appendingPathComponent("config.json")
         let workDir    = vmDirURL.appendingPathComponent(".lume_oci_push_cache")
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        // Compressed copies of the disk, which no later push reuses.
+        defer { try? FileManager.default.removeItem(at: workDir) }
 
         let repository = "\(self.organization)/\(imageName)"
 
         // ── Config ──────────────────────────────────────────────────────────
-        let vmConfig = try? JSONDecoder().decode(VMConfig.self, from: Data(contentsOf: configPath))
-        let fallbackConfig = try VMConfig(os: "darwin", display: "1920x1080")
-        let configData = try createOCIConfigData(vmConfig ?? fallbackConfig)
+        let configData = try createOCIConfigData(vmConfig)
         let configDigest = "sha256:" + configData.sha256String()
         let configSize   = configData.count
 
@@ -3683,6 +3473,14 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                     await singleProgress.markExists(id: "disk")
                 }
             } else {
+                if reassemble {
+                    try DiskChunking.verify(
+                        part: 1, size: uncompSize, digest: uncompDigest, in: workDir
+                    ) {
+                        try gunzipChunkAndWriteSparse(
+                            inputPath: gzDiskPath, outputHandle: $0, startOffset: 0)
+                    }
+                }
                 await singleProgress.markDone(id: "disk", bytes: Int64(compSize))
             }
 
@@ -3846,6 +3644,16 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                             // Duplicate or dry-run: no upload needed
                             if chunk.isDuplicate || dryRun {
                                 if !chunk.isDuplicate {
+                                    if reassemble {
+                                        try DiskChunking.verify(
+                                            part: chunk.partNumber + 1, size: chunk.uncompSize,
+                                            digest: chunk.uncompDigest, in: workDir
+                                        ) {
+                                            try gunzipChunkAndWriteSparse(
+                                                inputPath: chunk.gzPath, outputHandle: $0,
+                                                startOffset: 0)
+                                        }
+                                    }
                                     await progress.markDone(
                                         id: chunk.chunkId, bytes: Int64(chunk.compSize))
                                 }

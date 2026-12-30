@@ -13,7 +13,10 @@ a removed or retyped key fails here.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
+
+import pytest
 
 from .fakes import png_bytes
 from .golden_utils import check_golden
@@ -96,3 +99,25 @@ def test_dataset_build_row_schemas(tmp_path):
         assert rows, f"{mode} produced no rows"
         schemas[mode] = {k: type(v).__name__ for k, v in sorted(rows[0].items())}
     check_golden("dataset_build_rows", schemas)
+
+
+@pytest.mark.parametrize("mode", ["aguvis-stage-1", "gui-r1"])
+def test_dataset_build_does_not_hold_a_file_open_per_screenshot(tmp_path, mode):
+    """A large run used to stop at the open file limit (256 on macOS)."""
+    from cua_bench.processors import get_processor
+    from cua_bench.processors.base import ProcessorArgs
+
+    outputs = _synthetic_outputs(tmp_path)
+    for index in range(1, 5):
+        shutil.copytree(outputs / "task_0_trace", outputs / f"task_{index}_trace")
+    processor = get_processor(mode)(ProcessorArgs(outputs_path=outputs))
+    rows = processor.process()
+    images = [i for row in rows for i in row["images"] + row["annotated_images"]]
+    assert len({image.filename for image in images}) == 10
+    assert [image.filename for image in images if getattr(image, "fp", None)] == []
+    assert processor.save_jsonl(rows, tmp_path / "out", "rows").read_text().count("\n") == len(rows)
+    saved = processor.save_to_disk(rows, tmp_path / "out", "dataset")
+
+    from datasets import load_from_disk
+
+    assert load_from_disk(str(saved))[0]["images"][0].size == (200, 100)

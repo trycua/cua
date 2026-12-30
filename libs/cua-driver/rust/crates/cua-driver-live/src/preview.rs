@@ -25,6 +25,7 @@ pub struct Frame {
     pub repaints: u64,
     pub at: std::time::Instant,
     pub payload: Arc<RgbaFrame>,
+    pub check: cua_driver_core::desktop_state::CaptureCheck,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -173,8 +174,10 @@ impl Viewer {
         tokio::select! {
             Ok(()) = self.state.changed(), if demand.desktop =>
                 Update::State(self.state.borrow_and_update().clone()),
-            Ok(()) = self.latest.changed(), if demand.subscribed =>
-                Update::Preview(self.streaming().then(|| self.latest.borrow_and_update().clone()).flatten()),
+            Ok(()) = self.latest.changed(), if demand.subscribed => {
+                let frame = if self.streaming() { self.checked_frame().await } else { None };
+                Update::Preview(frame)
+            },
             else => std::future::pending().await,
         }
     }
@@ -233,7 +236,7 @@ impl Viewer {
         Response::ok(id, json!({}))
     }
 
-    pub fn read(&mut self) -> Option<Frame> {
+    pub async fn read(&mut self) -> Option<Frame> {
         // A polling client gets the last frame immediately and requests
         // one refresh on an existing stream. Never extend the actor lease.
         self.demand.send_if_modified(|d| {
@@ -243,7 +246,13 @@ impl Viewer {
             d.polls = d.polls.wrapping_add(1);
             true
         });
-        self.latest.borrow_and_update().clone()
+        self.checked_frame().await
+    }
+
+    async fn checked_frame(&mut self) -> Option<Frame> {
+        // Release the watch borrow before the native lock and policy checks.
+        let frame = self.latest.borrow_and_update().clone()?;
+        frame.check.allows_replay().await.then_some(frame)
     }
 }
 
@@ -348,6 +357,7 @@ mod tests {
             repaints: 6,
             at: Instant::now().into_std(),
             payload: pixel(7),
+            check: Default::default(),
         }));
         let Update::Preview(Some(frame)) = viewer.notification().await else {
             panic!("missing pushed frame")
@@ -390,10 +400,11 @@ mod tests {
                 repaints: n * 2,
                 at: Instant::now().into_std(),
                 payload: pixel(n as u8),
+                check: Default::default(),
             }));
         }
         assert!(matches!(viewer.notification().await, Update::Preview(None)));
-        let latest = viewer.read().unwrap();
+        let latest = viewer.read().await.unwrap();
         assert_eq!(latest.payload.pixels[0], 100);
         let reply = json!(latest.resource(json!(1)));
         let image = &reply["result"]["contents"][0];
@@ -406,7 +417,7 @@ mod tests {
         rpc(&mut viewer, "resources/unsubscribe", URI);
         assert!(!publisher.demand.borrow().subscribed);
         publisher.latest.send_replace(None);
-        assert!(viewer.read().is_none());
+        assert!(viewer.read().await.is_none());
         assert_eq!(publisher.demand.borrow().polls, 1);
     }
 }

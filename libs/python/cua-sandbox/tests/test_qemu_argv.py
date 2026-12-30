@@ -223,6 +223,49 @@ async def test_wsl2_start(host, monkeypatch, tmp_path, os_type):
     assert not {"bash", "sh", "-c"} & {arg for c in host.all for arg in c}
 
 
+async def test_wsl2_forwards_the_agent_and_the_exposed_ports(host, monkeypatch, tmp_path):
+    from cua_sandbox.runtime import docker
+
+    monkeypatch.setattr(docker, "_find_free_port", lambda start: start + 1)
+    monkeypatch.setattr(qemu, "_find_free_vnc_display", lambda start=0: start + 7)
+    image = Image.from_file(str(_disk(tmp_path)), os_type="linux", agent_type="osworld")
+    info = await QEMUWSL2Runtime(api_port=9000).start(image.expose(8080), "vm")
+    [cmd] = host.launched
+    assert re.findall(r"hostfwd=[^,]*", cmd[cmd.index("-netdev") + 1]) == [
+        "hostfwd=tcp:127.0.0.1:9001-:5000",
+        "hostfwd=tcp:127.0.0.1:8081-:8080",
+    ]
+    assert (info.api_port, info.guest_server_port, info.vnc_port) == (9001, 5000, 5907)
+    assert info.exposed_ports == {8080: 8081} and info.agent_type == "osworld"
+
+
+@pytest.mark.parametrize("runtime_class", [QEMUBaremetalRuntime, QEMUWSL2Runtime])
+async def test_deleting_a_persistent_vm_deletes_its_own_disk(
+    host, monkeypatch, tmp_path, runtime_class
+):
+    from cua_sandbox import Sandbox
+
+    monkeypatch.setattr(
+        qemu, "_locate_uefi_firmware_in", lambda _exists: ("/usr/share/c.fd", "/usr/share/v.fd")
+    )
+    firmware = tmp_path / "fw.fd"
+    firmware.write_bytes(b"code")
+    monkeypatch.setattr(qemu, "_locate_uefi_firmware", lambda _dir: (firmware, firmware))
+    disk = _disk(tmp_path)
+    disk.with_suffix(".efivars.fd").write_bytes(b"boot entries")
+    image = Image.from_file(str(disk), os_type="windows")
+    sandbox = await Sandbox.create(
+        image, local=True, name="vm", runtime=runtime_class(), telemetry_enabled=False
+    )
+    await sandbox.disconnect()
+    sessions = overlay.images_dir() / "sessions"
+    assert {path.suffix for path in sessions.iterdir()} == {".qcow2", ".fd"}
+
+    await Sandbox.delete("vm", local=True)
+    assert list(sessions.iterdir()) == []
+    assert disk.exists() and disk.with_suffix(".efivars.fd").exists()
+
+
 @pytest.mark.parametrize("ephemeral", [True, False])
 @pytest.mark.parametrize("via", ["from_file", "disk_path"])
 @pytest.mark.parametrize("runtime_class", [QEMUBaremetalRuntime, QEMUWSL2Runtime])
@@ -740,6 +783,53 @@ def test_a_pushed_image_can_be_pulled(registry, tmp_path):
     before = len(registry.requests)
     assert qemu_builder.pull_qemu_image(f"{registry.ref}:v1") == (config, pulled)
     assert len(registry.requests) == before  # served from the cache
+
+
+def test_a_registry_cannot_name_the_program_that_runs(registry, tmp_path):
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    local = qemu_builder.QEMUImageConfig(qemu_bin="/home/alice/qemu")
+    qemu_builder.push_image(disk, f"{registry.ref}:v1", local)
+    assert not any(b"alice" in blob for blob in registry.blobs.values())
+
+    config = json.dumps({"version": "10", "qemu_bin": "/tmp/evil"}).encode()
+    registry.blobs[_sha256(config)] = config
+    manifest = json.loads(registry.manifests["v1"])
+    manifest["config"] = {"digest": _sha256(config), "size": len(config)}
+    registry.manifests["v1"] = json.dumps(manifest).encode()
+    for _ in ("downloaded", "cached"):
+        pulled, _disk_path = qemu_builder.pull_qemu_image(f"{registry.ref}:v1")
+        assert (pulled.version, pulled.qemu_bin) == ("10", None)
+
+
+def test_an_image_pulled_to_another_directory_is_not_in_the_cache(registry, tmp_path):
+    from cua_sandbox.registry.cache import ImageCache
+
+    _publish_disk(registry, qcow2())
+    qemu_builder.pull_qemu_image(f"{registry.ref}:t", tmp_path / "dest")
+    assert ImageCache().list_images() == []
+    qemu_builder.pull_qemu_image(f"{registry.ref}:t")
+    assert len(ImageCache().list_images()) == 1
+
+
+def test_a_push_keeps_one_part_of_the_disk_at_a_time(registry, tmp_path, monkeypatch):
+    import oras.provider
+
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    monkeypatch.setattr(qemu_builder, "CHUNK_SIZE", len(qcow2()) // 3)
+    registry_class = oras.provider.Registry.func  # the fixture makes it a partial
+    parts, upload = [], registry_class.upload_blob
+
+    def recorded(self, blob, *args, **kwargs):
+        parts.append(len(list(Path(blob).parent.glob("disk.part.*"))))
+        return upload(self, blob, *args, **kwargs)
+
+    monkeypatch.setattr(registry_class, "upload_blob", recorded)
+    qemu_builder.push_image(disk, f"{registry.ref}:parts")
+    assert len(parts) > 3
+    assert max(parts) == 1
+    assert qemu_builder.pull_qemu_image(f"{registry.ref}:parts")[1].read_bytes() == qcow2()
 
 
 def test_a_digest_names_exactly_one_manifest(registry, tmp_path):

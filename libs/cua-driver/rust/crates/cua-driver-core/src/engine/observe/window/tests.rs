@@ -41,7 +41,9 @@ type CaptureRecordingHook = Arc<dyn Fn(&ShotRecorder) -> ShotRead + Send + Sync>
 
 pub(crate) struct Desktop {
     pub generation: std::sync::atomic::AtomicU64,
+    pub displays: Mutex<Display>,
     locked: bool,
+    session_locked: std::sync::atomic::AtomicBool,
     verified: bool,
     /// What captures give in turn. The last one repeats.
     shots: Vec<fn() -> Shot>,
@@ -64,7 +66,15 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             generation: Default::default(),
+            displays: Mutex::new(Display {
+                width: 8,
+                height: 4,
+                unit: "points",
+                scale: 1.,
+                monitors: None,
+            }),
             locked: false,
+            session_locked: Default::default(),
             verified: true,
             shots: vec![|| Ok(image())],
             capture_recording: None,
@@ -240,11 +250,22 @@ impl<const OS: char> Os for Fake<OS> {
             desktop: 0,
         }
     }
-    fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+    fn window_action_size(&self, _: WindowTarget) -> Result<(u32, u32), Refusal> {
         Ok((8, 4))
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.2)
+    }
+    fn lock_state(&self) -> LockState {
+        if self
+            .0
+            .session_locked
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            LockState::Locked("fixture locked".into())
+        } else {
+            LockState::Unlocked
+        }
     }
     fn admit_capture(&self) -> anyhow::Result<()> {
         let state = LockState::Locked("the screen is locked".into());
@@ -273,6 +294,29 @@ impl<const OS: char> Os for Fake<OS> {
     }
     fn terminate(&self, _: u32) -> Result<Terminated, Refusal> {
         unimplemented!()
+    }
+    fn window_owner(&self, id: u64) -> Option<u32> {
+        (id == 9).then_some(4)
+    }
+    fn app_identifiers(&self, pid: u32, _: Option<u64>) -> Vec<String> {
+        if pid == 4 {
+            vec!["org.keepassxc.KeePassXC".into()]
+        } else {
+            Vec::new()
+        }
+    }
+    fn frontmost(&self) -> crate::active_context::Frontmost {
+        crate::active_context::Frontmost {
+            context: crate::ActiveContext {
+                frontmost_pid: Some(4),
+                frontmost_window_id: Some(9),
+                bundle_id: Some("org.keepassxc.KeePassXC".into()),
+                window_title: Some("private vault".into()),
+                url_or_document: Some("file:///private-vault".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
     }
     fn windows(&self, _: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         unimplemented!()
@@ -359,20 +403,27 @@ impl<const OS: char> Os for Fake<OS> {
     fn set_frame(&self, _: &Self::Window, _: Rect) -> Result<FrameReadback, Refusal> {
         unimplemented!()
     }
-    fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
+    fn capture_display(&self, display_id: Option<&str>, _: u32) -> Result<RawDesktop, Refusal> {
+        let frame = self.display()?.frame(display_id)?;
         Ok(RawDesktop {
+            display_id: display_id.unwrap_or("primary").into(),
+            origin: frame.origin,
             capture: image().pixels,
-            screen: (8, 4),
-            scale: Some(1.),
+            screen: frame.screen,
+            scale: Some(frame.scale),
             overlay: AgentOverlayCapture::not_present(),
             detail: DesktopDetail::Display,
         })
     }
     fn display(&self) -> Result<Display, Refusal> {
-        unimplemented!()
+        Ok(self.0.displays.lock().unwrap().clone())
     }
     fn pointer(&self) -> Result<Option<Pointer>, Refusal> {
-        unimplemented!()
+        Ok(Some(Pointer {
+            x: 10,
+            y: 2,
+            source: PointerSource::Os,
+        }))
     }
     async fn cursor(&self, _: CursorCommand) -> Result<CursorAnswer, Refusal> {
         unimplemented!()
@@ -1624,4 +1675,196 @@ fn shoot_records_retake_error_marker_when_retake_panics_before_begin_or_record()
     assert_eq!(shot.attempts[1].outcome, AttemptOutcome::Error);
     assert!(shot.attempts[1].retake);
     assert!(shot.attempts[1].detail.is_some());
+}
+
+mod exclusion {
+    use super::*;
+    use crate::{
+        command::Pixels,
+        wire::{Bound, ToolDef},
+        Driver, Restrictions, Session,
+    };
+
+    type Fixture = Fake<LINUX>;
+
+    fn session(os: &Fixture, restrictions: Restrictions) -> Arc<Session<Fixture>> {
+        let mut driver = Driver::new(os.clone(), restrictions);
+        for op in [
+            Operation::Desktop,
+            Operation::Window,
+            Operation::Click,
+            Operation::TypeText,
+        ] {
+            driver.services.operations.insert(op.name().into(), op);
+            driver.services.describe(op.definition(Platform::Linux));
+        }
+        for name in ["active_context", "screen_lock"] {
+            let contract = cua_driver_contract::tool_contract(name).unwrap();
+            driver.services.describe(ToolDef::from_contract(&contract));
+        }
+        Arc::new(driver).session(Default::default())
+    }
+
+    async fn call(session: &Session<Fixture>, tool: &str, args: Value) -> ToolResult {
+        session.invoke(tool, args, Pixels::Screenshot, false).await
+    }
+
+    async fn refused(session: &Session<Fixture>, tool: &str, args: Value, reason: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("forbidden.png");
+        let mut args = args;
+        if matches!(tool, "get_desktop_state" | "get_window_state") {
+            args["screenshot_out_file"] = json!(file);
+        }
+        let result = call(session, tool, args).await;
+        assert_eq!(result.is_error, Some(true), "{tool} {result:?}");
+        let fields = result.structured_content.unwrap();
+        assert_eq!(fields["effect"], "refused", "{tool} {fields}");
+        assert!(
+            fields["code"] == reason || fields["reason"] == reason,
+            "{tool} {fields}"
+        );
+        assert!(fields.get("capture_id").is_none());
+        assert!(!file.exists());
+    }
+
+    fn inputs() -> [(&'static str, Value); 3] {
+        [
+            ("get_window_state", json!({"pid":4, "window_id":9})),
+            (
+                "click",
+                json!({"target":{"kind":"window","pid":4,"window_id":9},"x":1,"y":1}),
+            ),
+            (
+                "type_text",
+                json!({"pid":4,"window_id":9,"text":"not delivered"}),
+            ),
+        ]
+    }
+
+    fn untouched(os: &Fixture) {
+        assert_eq!(*os.0.taken.lock().unwrap(), 0);
+        assert!(os.0.walks.lock().unwrap().is_empty());
+        assert!(crate::engine::act::tests::steps(os).is_empty());
+    }
+
+    #[tokio::test]
+    async fn protected_context_redacts_both_projections_and_never_walks_or_sends() {
+        for rule in [
+            "password_managers: true",
+            "exclude_pids: [4]",
+            "exclude_bundle_ids: [org.keepassxc]",
+        ] {
+            let os = Fixture::default();
+            let restrictions = Restrictions::parse(&format!("excluded_apps: {{{rule}}}")).unwrap();
+            let session = session(&os, restrictions);
+            let context = call(&session, "active_context", json!({})).await;
+            let data = context.structured_content.as_ref().unwrap();
+            assert_eq!(data["excluded"], true, "{context:?}");
+            assert_eq!(data["frontmost_window_id"], 9);
+            assert!(data["window_title"].is_null() && data["url_or_document"].is_null());
+            assert!(!serde_json::to_string(&context).unwrap().contains("vault"));
+            let native = session.run(crate::ActiveContextInput {}).await.unwrap();
+            assert_eq!(data, &json!(native));
+            for (name, args) in inputs() {
+                refused(&session, name, args, "app_excluded").await;
+            }
+            refused(
+                &session,
+                "click",
+                json!({"scope":"desktop","x":2,"y":3}),
+                "app_excluded",
+            )
+            .await;
+            untouched(&os);
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_or_damaged_file_refuses_both_capture_and_input() {
+        let os = Fixture::default();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("policy.yaml");
+        std::fs::write(&file, "excluded_apps: {exclude_pids: [91]}").unwrap();
+        let session = session(&os, Restrictions::from_policy_file(&file).unwrap());
+        let context = call(&session, "active_context", json!({}))
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(context["window_title"], "private vault");
+        for contents in [
+            Some("excluded_apps: ["),
+            Some("default_decision: allow"),
+            None,
+        ] {
+            if let Some(bytes) = contents {
+                std::fs::write(&file, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+            }
+            refused(
+                &session,
+                "get_desktop_state",
+                json!({}),
+                "exclusion_policy_unavailable",
+            )
+            .await;
+            for (name, args) in inputs() {
+                refused(&session, name, args, "exclusion_policy_unavailable").await;
+            }
+        }
+        untouched(&os);
+    }
+
+    #[tokio::test]
+    async fn lock_transitions_are_observable_while_pixels_and_input_are_withheld() {
+        let os = Fixture::default();
+        let session = session(&os, Restrictions::default());
+        let status = call(&session, "screen_lock", json!({}))
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(status["state"], "unlocked");
+        let watch = call(
+            &session,
+            "screen_lock",
+            json!({"after":"unlocked","timeout_ms":1000}),
+        );
+        let lock = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            os.0.session_locked
+                .store(true, std::sync::atomic::Ordering::Release);
+        };
+        let (result, _) = tokio::join!(watch, lock);
+        let status = result.structured_content.unwrap();
+        assert_eq!(status["state"], "locked");
+        assert_eq!(status["screen_locked"], true);
+        let native = session
+            .run(crate::ScreenLockInput::default())
+            .await
+            .unwrap();
+        assert_eq!(status, json!(native));
+        let context = call(&session, "active_context", json!({}))
+            .await
+            .structured_content
+            .unwrap();
+        assert_eq!(context["screen_locked"], true);
+        assert!(context["window_title"].is_null() && context["url_or_document"].is_null());
+        refused(&session, "get_desktop_state", json!({}), "screen_locked").await;
+        for (name, args) in inputs() {
+            refused(&session, name, args, "screen_locked").await;
+        }
+        untouched(&os);
+        os.0.session_locked
+            .store(false, std::sync::atomic::Ordering::Release);
+        let status = call(
+            &session,
+            "screen_lock",
+            json!({"after":"locked","timeout_ms":0}),
+        )
+        .await
+        .structured_content
+        .unwrap();
+        assert_eq!(status["state"], "unlocked");
+    }
 }

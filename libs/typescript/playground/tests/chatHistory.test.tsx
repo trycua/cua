@@ -10,6 +10,7 @@ import { createLocalAdapter } from '../src/adapters/local';
 import type { ComputerInfo, PlaygroundAdapters } from '../src/adapters/types';
 import { ChatList } from '../src/components/composed/ChatList';
 import { ComputerList } from '../src/components/composed/ComputerList';
+import { ChatSidebar } from '../src/components/composed/ChatSidebar';
 import { PlaygroundContent } from '../src/components/composed/PlaygroundContent';
 import { Playground } from '../src/components/Playground';
 import { DeferredChatsLoader } from '../src/components/primitives/DeferredChatsLoader';
@@ -211,6 +212,27 @@ describe('switching the sandbox or model of a chat', () => {
     await act(async () => finishLoad(chat('1', { messages: history })));
     expect(saveChat).toHaveBeenCalledTimes(1);
     expect(saveChat.mock.calls[0][0]).toMatchObject({ computer: { id: 'one' }, messages: history });
+  });
+});
+
+describe('New Chat', () => {
+  it.each([
+    ['ChatList', ChatList],
+    ['ChatSidebar', ChatSidebar],
+  ])('works in %s while the open chat could not be loaded', async (_name, List) => {
+    const loadChat = async () => Promise.reject(new Error('offline'));
+    await render(
+      <PlaygroundProvider adapters={makeAdapters([chat('1')], { persistence: { loadChat } })}>
+        <ActiveChat />
+        <List />
+      </PlaygroundProvider>
+    );
+    await open('1');
+    await click(button('New Chat'));
+    expect(playground.state.chats).toHaveLength(2);
+    // That one is blank, so there is no need for another
+    await click(button('New Chat'));
+    expect(playground.state.chats).toHaveLength(2);
   });
 });
 

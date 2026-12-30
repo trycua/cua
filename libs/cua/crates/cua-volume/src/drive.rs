@@ -712,6 +712,13 @@ pub fn is_internal_name(name: &str) -> bool {
 /// [`Session::mkdir`]) in a store that has no folders.
 pub const FOLDER_MARKER: &str = ".cua-keep";
 
+/// Whether `key` is an object that other tools (a cloud provider's console)
+/// keep in a bucket to show an empty folder: the folder's own key. It is no
+/// file, and has no name to list.
+pub(crate) fn is_placeholder(key: &str) -> bool {
+    key.is_empty() || key.ends_with('/')
+}
+
 impl Session {
     pub fn context(&self) -> &Context {
         &self.ctx
@@ -799,6 +806,9 @@ impl Session {
                 continue;
             }
             let rest = &m.key[folder.len()..];
+            if rest.is_empty() {
+                continue; // The folder's own placeholder.
+            }
             if let Some(mode) = acl::effective_mode(&self.ctx, &m.key, &grants, now) {
                 files.push(Entry {
                     name: rest.to_string(),
@@ -880,7 +890,7 @@ impl Session {
             .list(&folder)
             .await?
             .into_iter()
-            .filter(|m| !is_internal(&m.key))
+            .filter(|m| !is_internal(&m.key) && !is_placeholder(&m.key))
             .filter(|m| acl::effective_mode(&self.ctx, &m.key, &grants, now).is_some())
             .collect())
     }
@@ -1024,6 +1034,30 @@ impl Session {
             self.drive.notify(Change::Put(m.clone()));
         }
         Ok((written, blocked))
+    }
+
+    /// Deletes a file that was renamed, if it still is what was copied
+    /// (`etag`). One that another writer has put there since is a new file of
+    /// that name, as if it was written after the rename, and stays.
+    pub(crate) async fn delete_moved(&self, key: &str, etag: &str) -> Result<()> {
+        let backend = self.drive.backend();
+        let cond = if !backend.keeps_both() {
+            Condition::IfMatch(etag.to_string())
+        } else if backend.head(key).await?.is_some_and(|m| m.etag != etag) {
+            tracing::info!(key, "drive: written again during its rename: kept");
+            return Ok(());
+        } else {
+            // Such a store takes no conditions while it is cut off.
+            Condition::None
+        };
+        match self.delete(key, cond).await {
+            Err(Error::Precondition(_)) => {
+                tracing::info!(key, "drive: written again during its rename: kept");
+                Ok(())
+            }
+            Err(Error::NotFound(_)) => Ok(()),
+            r => r,
+        }
     }
 
     /// Deletes a file (a delete marker: its history stays).
@@ -1200,14 +1234,17 @@ impl Session {
         let marker = format!("{folder}{FOLDER_MARKER}");
         self.require(&marker, Mode::ReadWrite, "delete")?;
         let (files, folders) = self.drive.backend().list_dir(&folder).await?;
+        let (own, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|m| m.key == folder);
         let visible = files.iter().filter(|m| !is_internal(&m.key)).count()
             + folders.iter().filter(|f| !is_internal(f)).count();
         if visible > 0 {
             return Err(Error::Precondition(format!("{folder} is not empty")));
         }
-        match self.drive.backend().delete(&marker, Condition::None).await {
-            Ok(()) | Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        for key in own.iter().map(|m| &m.key).chain([&marker]) {
+            match self.drive.backend().delete(key, Condition::None).await {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.drive.notify(Change::Delete(marker));
         Ok(())

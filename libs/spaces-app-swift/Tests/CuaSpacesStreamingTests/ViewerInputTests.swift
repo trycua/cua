@@ -205,6 +205,21 @@ private func pointerEvents(in text: String) -> [[String: Any]] {
         if case let .key(key, _, _, _) = enter.first { #expect(key == "enter") } else { Issue.record("\(enter)") }
     }
 
+    /// AppKit's characters for F5 are a private-use code point, which names
+    /// no key on the Space; the HTML5 viewer sends "f5".
+    @Test func functionKeysGoByName() {
+        let window = offscreenWindow(CGSize(width: 100, height: 100))
+        let codes: [UInt16] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,
+                               105, 107, 113, 106, 64, 79, 80, 90]
+        var keys = codes.enumerated().map { (code: $1, scalar: 0xF704 + UInt32($0), name: "f\($0 + 1)") }
+        keys.append((code: 114, scalar: 0xF746, name: "insert"))
+        for (code, scalar, name) in keys {
+            let characters = String(Character(Unicode.Scalar(scalar)!))
+            let event = key(characters, [.function], keyCode: code, in: window)
+            #expect(InputEncoder.keyName(for: event) == name)
+        }
+    }
+
     /// A Linux or Windows guest gets ⌘ chords as Control chords (Command
     /// would arrive as Super); a macOS or unknown guest keeps ⌘.
     @Test func commandGoesAsControlToALinuxGuest() {

@@ -2,14 +2,14 @@ import type { AgentMessage, ComputerCallOutputMessage } from '../types';
 
 type Fields = Record<string, unknown>;
 
-const isObject = (value: unknown): value is Fields =>
+export const isObject = (value: unknown): value is Fields =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 // Rendering an object as text would throw, so show it as JSON
 export const toText = (value: unknown): string =>
   typeof value === 'string' ? value : value == null ? '' : (JSON.stringify(value) ?? '');
 
-const toTextParts = (value: unknown): Fields[] =>
+export const toTextParts = (value: unknown): Fields[] =>
   (Array.isArray(value) ? value : [])
     .filter(isObject)
     .map((part) => (part.text === undefined ? part : { ...part, text: toText(part.text) }));
@@ -110,76 +110,42 @@ export const processMessagesForRendering = (rawMessages: AgentMessage[]) => {
     const message = messages[i];
 
     if (isToolCallMessage(message)) {
-      // Start collecting consecutive tool calls
+      // Collect consecutive tool calls
       const toolCalls: {
         message: AgentMessage;
         screenshot?: ComputerCallOutputMessage;
         output?: AgentMessage;
       }[] = [];
+      // Calls without a result so far. A model can make several calls at once, and then their
+      // results follow the last of them.
+      const pendingCalls = new Map<string, (typeof toolCalls)[number]>();
 
-      // Process current message and any consecutive tool calls
       let j = i;
-      while (
+      for (
+        ;
         j < messages.length &&
-        (isToolCallMessage(messages[j]) || isToolCallOutputMessage(messages[j]))
+        (isToolCallMessage(messages[j]) || isToolCallOutputMessage(messages[j]));
+        j++
       ) {
         const currentMessage = messages[j];
+        const { type } = currentMessage;
 
-        if (currentMessage.type === 'computer_call') {
-          // Look for matching computer_call_output
-          const nextMessage = messages[j + 1];
-          let screenshot: ComputerCallOutputMessage | undefined;
-
-          if (
-            nextMessage &&
-            nextMessage.type === 'computer_call_output' &&
-            (nextMessage as ComputerCallOutputMessage).call_id === (currentMessage as any).call_id
-          ) {
-            screenshot = nextMessage as ComputerCallOutputMessage;
-            j++; // Skip the output message
+        if (type === 'computer_call_output' || type === 'function_call_output') {
+          const key = `${type}:${currentMessage.call_id}`;
+          const call = pendingCalls.get(key);
+          if (call) {
+            pendingCalls.delete(key);
+            if (type === 'computer_call_output') call.screenshot = currentMessage;
+            else call.output = currentMessage;
+            continue;
           }
-
-          toolCalls.push({ message: currentMessage, screenshot });
-        } else if (currentMessage.type === 'function_call') {
-          // Look for matching function_call_output and store it with the function_call
-          const nextMessage = messages[j + 1];
-          let output: AgentMessage | undefined;
-
-          if (
-            nextMessage &&
-            nextMessage.type === 'function_call_output' &&
-            (nextMessage as any).call_id === (currentMessage as any).call_id
-          ) {
-            output = nextMessage;
-            j++; // Skip the output message
-          }
-
-          toolCalls.push({ message: currentMessage, output });
-        } else if (currentMessage.type === 'computer_call_output') {
-          // Skip standalone output messages (should have been grouped)
-          const prevMessage = messages[j - 1];
-          if (
-            !prevMessage ||
-            prevMessage.type !== 'computer_call' ||
-            (prevMessage as any).call_id !== (currentMessage as any).call_id
-          ) {
-            toolCalls.push({ message: currentMessage });
-          }
-        } else if (currentMessage.type === 'function_call_output') {
-          // Skip standalone output messages (should have been grouped)
-          const prevMessage = messages[j - 1];
-          if (
-            !prevMessage ||
-            prevMessage.type !== 'function_call' ||
-            (prevMessage as any).call_id !== (currentMessage as any).call_id
-          ) {
-            toolCalls.push({ message: currentMessage });
-          }
-        } else if (currentMessage.type === 'reasoning') {
-          toolCalls.push({ message: currentMessage });
         }
 
-        j++;
+        const toolCall = { message: currentMessage };
+        toolCalls.push(toolCall);
+        if (type === 'computer_call' || type === 'function_call') {
+          pendingCalls.set(`${type}_output:${currentMessage.call_id}`, toolCall);
+        }
       }
 
       // If we have tool calls, attach them to the previous assistant message

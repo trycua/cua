@@ -112,6 +112,7 @@ pub mod snapshots;
 mod space;
 pub mod space_jobs;
 mod spaces;
+mod state_file;
 pub mod thumbnails;
 pub mod tree;
 mod turns;

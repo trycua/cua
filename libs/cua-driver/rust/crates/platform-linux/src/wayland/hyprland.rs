@@ -565,6 +565,7 @@ fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> Vec<
             let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
             os::Monitor {
                 name: m.name.clone(),
+                primary: false,
                 size,
                 scale: m.scale,
                 powered: m.powered(),
@@ -695,20 +696,6 @@ pub(super) fn composite_desktop_capture() -> Option<Result<RgbaFrame>> {
 /// (more than one monitor in the layout), read from one compositor snapshot.
 fn desktop_capture_plan(monitors: &[DisplayMonitor]) -> Result<(DesktopFrame, bool)> {
     Ok((desktop_frame_from_monitors(monitors)?, monitors.len() > 1))
-}
-
-pub(super) fn capture_output(name: &str) -> Result<image::RgbaImage> {
-    let out = std::process::Command::new("grim")
-        .args(["-t", "png", "-l", "0", "-o", name, "-"])
-        .output()
-        .context("grim is required for multi-monitor Hyprland desktop capture")?;
-    if !out.status.success() || out.stdout.is_empty() {
-        bail!(
-            "grim could not capture output {name}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    crate::capture::pixels(RgbaFrame::from_png(&out.stdout)?)
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -1721,7 +1708,7 @@ mod tests {
             width: 800,
             height: 600,
         }];
-        frame.rebase_windows(&mut windows);
+        crate::os::screen::rebase_windows(&mut windows, (frame.x, frame.y));
         assert_eq!((windows[0].x, windows[0].y), (100, 36));
 
         // A window whose geometry the compositor did not report stays unknown.
@@ -1729,7 +1716,7 @@ mod tests {
         windows[0].y = 0;
         windows[0].width = 0;
         windows[0].height = 0;
-        frame.rebase_windows(&mut windows);
+        crate::os::screen::rebase_windows(&mut windows, (frame.x, frame.y));
         assert_eq!((windows[0].x, windows[0].y), (0, 0));
     }
 

@@ -150,8 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--max-steps",
             dest="max_steps",
             type=int,
-            default=100,
-            help="Maximum number of steps for agent execution (default: 100)",
+            help="Maximum number of steps for agent execution (default: the project's "
+            f".cua/ config, else {run.DEFAULT_MAX_STEPS})",
         )
         run.add_target_args(parser)
         parser.add_argument(
@@ -195,6 +195,13 @@ def build_parser() -> argparse.ArgumentParser:
             help=argparse.SUPPRESS,
         )  # obsolete: agents run in this Python environment
         parser.add_argument("--run-id", dest="run_id", help=argparse.SUPPRESS)  # used by --detach
+        # The background process that --detach starts: it runs the batch itself.
+        parser.add_argument(
+            "--already-detached",
+            dest="already_detached",
+            action="store_true",
+            help=argparse.SUPPRESS,
+        )
         parser.add_argument(
             "--keep-runs",
             dest="keep_runs",

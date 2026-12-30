@@ -432,7 +432,7 @@ impl Store {
         Ok(self.read()?.resources)
     }
 
-    /// Records `r` (by provider, type and name, or id): inserts or replaces.
+    /// Records `r`: inserts it, or replaces its record ([`Resource::same`]).
     ///
     /// Who started it ([`crate::model::STARTED_BY`]) is kept from the first
     /// record. A new record gets the agent this process runs for, else
@@ -453,7 +453,7 @@ impl Store {
             let started_by = s
                 .resources
                 .iter()
-                .find(|x| same(x, pending))
+                .find(|x| x.same(pending))
                 .and_then(|x| x.extra.get(crate::model::STARTED_BY).cloned());
             for mut r in made {
                 if r.resource_type == pending.resource_type
@@ -465,7 +465,7 @@ impl Store {
                 }
                 s.put(r);
             }
-            s.resources.retain(|x| !(x.pending() && same(x, pending)));
+            s.resources.retain(|x| !(x.pending() && x.same(pending)));
         })?;
         self.share_spend(&pending.provider);
         Ok(())
@@ -475,7 +475,7 @@ impl Store {
     /// forgotten since `r` was read is not brought back.
     pub fn modify(&self, r: &Resource, f: impl FnOnce(&mut Resource)) -> std::io::Result<bool> {
         self.update(
-            |s| match s.resources.iter_mut().find(|x| x.id == r.id && same(x, r)) {
+            |s| match s.resources.iter_mut().find(|x| x.id == r.id && x.same(r)) {
                 Some(x) => {
                     f(x);
                     true
@@ -488,7 +488,7 @@ impl Store {
     /// Forgets `r`. What a machine that was created cost this month is
     /// kept in the month's spend ([`Store::spent_month`]).
     pub fn forget(&self, r: &Resource) -> std::io::Result<()> {
-        self.forget_where(|x| same(x, r))?;
+        self.forget_where(|x| x.same(r))?;
         self.share_spend(&r.provider);
         Ok(())
     }
@@ -497,7 +497,7 @@ impl Store {
     /// (what was looked up for a pending record says nothing about the
     /// machine it became). Whether it was forgotten.
     pub fn forget_unchanged(&self, r: &Resource) -> std::io::Result<bool> {
-        let forgotten = self.forget_where(|x| x.id == r.id && same(x, r))?;
+        let forgotten = self.forget_where(|x| x.id == r.id && x.same(r))?;
         self.share_spend(&r.provider);
         Ok(forgotten)
     }
@@ -554,7 +554,7 @@ impl Store {
 impl State {
     /// Inserts `r`, or replaces its record ([`Store::record`]).
     fn put(&mut self, mut r: Resource) {
-        let earlier: Vec<&Resource> = self.resources.iter().filter(|x| same(x, &r)).collect();
+        let earlier: Vec<&Resource> = self.resources.iter().filter(|x| x.same(&r)).collect();
         let started_by = earlier
             .iter()
             .find_map(|x| x.extra.get(crate::model::STARTED_BY).cloned());
@@ -570,7 +570,7 @@ impl State {
                 r.extra.insert(crate::model::STARTED_BY.into(), who);
             }
         }
-        self.resources.retain(|x| !same(x, &r));
+        self.resources.retain(|x| !x.same(&r));
         self.resources.push(r);
     }
 }
@@ -608,14 +608,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The same resource: same provider and type, and the same cloud id (or,
-/// while one is pending, the same name).
-fn same(a: &Resource, b: &Resource) -> bool {
-    a.provider == b.provider
-        && a.resource_type == b.resource_type
-        && ((!a.id.is_empty() && a.id == b.id) || (!a.name.is_empty() && a.name == b.name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +642,54 @@ mod tests {
             let mode = std::fs::metadata(s.path()).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    /// AWS's group (and VPC, gateway, route table) has one name in every
+    /// region, and Google Cloud's network one id in every project: each is
+    /// its own record, and forgetting one leaves the others.
+    #[test]
+    fn a_shared_part_is_recorded_in_every_region_and_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path());
+        let part = |provider: &str, kind: &str, id: &str, name: &str| Resource {
+            provider: provider.into(),
+            id: id.into(),
+            resource_type: kind.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let group = |id: &str, region: &str| Resource {
+            region: region.into(),
+            ..part("aws", "security_group", id, "cua-sandboxes-me")
+        };
+        let network = |project: &str| Resource {
+            project: project.into(),
+            ..part("gcp", "network", "cua-sb-me", "cua-sb-me")
+        };
+        let mut space = part("aws", "instance", "i-1", "cua-aws-1");
+        space.sandbox = "aws:first".into();
+        space.extra.insert("security_group".into(), "sg-1".into());
+        for r in [
+            space,
+            group("sg-1", "us-west-2"),
+            group("sg-2", "eu-west-1"),
+            network("one"),
+            network("two"),
+        ] {
+            s.record(r).unwrap();
+        }
+        let all = s.resources().unwrap();
+        assert_eq!(all.len(), 5, "{all:?}");
+        // The first region's Space still finds its firewall (public shares).
+        let m = crate::share_net::space_machine(&all, "aws:first").expect("its group is recorded");
+        assert_eq!(m.group, "sg-1");
+
+        s.forget(&group("sg-2", "eu-west-1")).unwrap();
+        s.forget(&network("two")).unwrap();
+        let left = s.resources().unwrap();
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert!(left.iter().any(|r| r.id == "sg-1"));
+        assert!(left.iter().any(|r| r.project == "one"));
     }
 
     /// Makes the next writes of `s` fail: a directory where this process's

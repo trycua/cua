@@ -9,6 +9,8 @@
 //! extension when the server can prove it is a local client (see
 //! [`crate::x11_client_pid`]); otherwise its `pid` stays `None`.
 
+pub(crate) mod visibility;
+
 use anyhow::Result;
 use x11rb::connection::Connection;
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};

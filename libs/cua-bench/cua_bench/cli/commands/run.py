@@ -44,6 +44,10 @@ def _get_runs_dir() -> Path:
     return Path(xdg_data) / "cua-bench" / "runs"
 
 
+#: The step limit when neither --max-steps nor the project's config sets one.
+DEFAULT_MAX_STEPS = 100
+
+
 def _get_run_output_dir(run_id: str) -> Path:
     return _get_runs_dir() / run_id
 
@@ -286,11 +290,11 @@ def build_jobs(
         if not tasks:
             raise FileNotFoundError(f"No tasks found in {dataset_path}")
         max_variants = getattr(args, "max_variants", None)
+        if max_variants is not None and max_variants < 1:
+            raise ValueError("--max-variants must be at least 1")
         selected = []
         for task_path in tasks:
-            variants = _task_variants(task_path)
-            if max_variants:
-                variants = variants[:max_variants]
+            variants = _task_variants(task_path)[:max_variants]
             selected += [(task_path, i, cfg) for i, cfg in enumerate(variants)]
 
     attempts = int(getattr(args, "attempts", 1) or 1)
@@ -441,7 +445,7 @@ def _cmd_execute(args, kind: str) -> int:
     print(f"\n  {BOLD}Run ID:{RESET}  {run_id}")
     print(f"  {BOLD}Output:{RESET}  {output_dir}")
 
-    if getattr(args, "detach", False):
+    if getattr(args, "detach", False) and not getattr(args, "already_detached", False):
         return _spawn_detached(args, run_id, output_dir, jobs)
 
     reporter = ConsoleReporter(log_file=output_dir / "run.log")
@@ -679,10 +683,13 @@ def _print_dry_run(target, jobs) -> int:
 def _spawn_detached(args, run_id: str, output_dir: Path, jobs) -> int:
     from cua_bench.sessions import process
 
-    argv = [a for a in getattr(args, "_argv", sys.argv[1:]) if a not in ("--detach", "-d")]
-    cmd = [sys.executable, "-m", "cua_bench.cli.main", *argv, "--run-id", run_id]
-    if not any(a == "--output-dir" or a.startswith("--output-dir=") for a in argv):
-        cmd += ["--output-dir", str(output_dir)]
+    # The arguments go on as they are: argparse reads --detach in more ways ("--det",
+    # "-dw") than a filter here would find, and a child that detached again would
+    # start the next one without end. Without --output-dir the child derives the same
+    # directory from the run id, and retention still sees a run in the default place.
+    argv = getattr(args, "_argv", sys.argv[1:])  # "run", "task" or "dataset", ...
+    cmd = [sys.executable, "-m", "cua_bench.cli.main", *argv[:2]]
+    cmd += ["--already-detached", "--run-id", run_id, *argv[2:]]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "CUA_BENCH_NO_BANNER": "1"}
     with open(output_dir / "console.log", "w", encoding="utf-8") as log:
         proc = subprocess.Popen(
@@ -945,9 +952,14 @@ def _apply_config_defaults_for_task(args):
     effective = config_loader.get_effective_config(
         {k: getattr(args, k, None) for k in keys}, env_type
     )
+    if getattr(args, "noop", False):
+        # A project's default agent is not one the user asked for.
+        keys = tuple(key for key in keys if key not in ("agent", "agent_import_path"))
     for key in keys:
-        if not getattr(args, key, None) and effective.get(key):
+        if getattr(args, key, None) in (None, "") and effective.get(key) is not None:
             setattr(args, key, effective[key])
+    if getattr(args, "max_steps", None) is None:
+        args.max_steps = DEFAULT_MAX_STEPS
     args._config_loader = config_loader
     return args
 

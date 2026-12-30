@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.28.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.0...cua-spacesd-v0.28.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** end relay access with its tenant, and repair service, transfer and app import state ([#11350](https://github.com/trycua/cua/issues/11350)) ([65dd6a8](https://github.com/trycua/cua/commit/65dd6a8d2cc2bd6853362ac2e071e81294e2307f))
+
+## [0.28.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.15...cua-spacesd-v0.28.0) (2026-12-30)
+
+
+### Features
+
+* **cua-relay:** let a connected chat make its one call to Cua Live, off by default (CUA-5418) ([#11340](https://github.com/trycua/cua/issues/11340)) ([58a1c4e](https://github.com/trycua/cua/commit/58a1c4ead94e2b5840f44142a684974e14de7ef4))
+
+## [0.27.15](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.14...cua-spacesd-v0.27.15) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** close sharing, keychain, power-off and tunnel gaps ([#11316](https://github.com/trycua/cua/issues/11316)) ([77ed532](https://github.com/trycua/cua/commit/77ed5326589946199a04ea00a957b3a870adc35e))
+
+## [0.27.14](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.13...cua-spacesd-v0.27.14) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep files, sessions and tokens safe in the daemon and installer ([#11308](https://github.com/trycua/cua/issues/11308)) ([e4b17a8](https://github.com/trycua/cua/commit/e4b17a82b20b3af78311332d5c1750f0f057243e))
+
+## [0.27.13](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.12...cua-spacesd-v0.27.13) (2026-12-29)
+
+
+### Performance Improvements
+
+* **cua-driver:** share native window frames with live views ([#11266](https://github.com/trycua/cua/issues/11266)) ([13bd121](https://github.com/trycua/cua/commit/13bd121a9379515bb2ca2e008b790fd4de179988))
+
 ## [0.27.12](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.11...cua-spacesd-v0.27.12) (2026-12-29)
 
 

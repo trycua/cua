@@ -28,6 +28,7 @@ import functools
 import json
 import logging
 import shlex
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -39,6 +40,11 @@ CHUNK_SIZE = 1024 * 1024
 LARGE_FILE = 5 * 1024 * 1024
 #: Retries when a proxy cuts the SSE reply off (bounded).
 EMPTY_REPLY_RETRIES = 3
+#: What ``ComputerServerInterface`` reports when the server gave no usable answer
+#: (cua-computer's texts: harnesses match them to retry).
+REQUEST_FAILED = "Request failed"
+MALFORMED_RESPONSE = "Server returned malformed response"
+NO_ANSWER_ERRORS = (REQUEST_FAILED, MALFORMED_RESPONSE)
 
 
 @dataclass
@@ -256,12 +262,24 @@ class LegacyInterface:
 
     # files -------------------------------------------------------------------
 
+    async def _exists(self, command: str, path: str) -> bool:
+        """The server's answer; an error it reports itself reads as "no".
+
+        A server that did not answer raises: a task scoring "missing" from that
+        would record a reward of 0 for an episode nobody graded.
+        """
+        result = await self._send_command(command, {"path": path})
+        if not result.get("success", True) and result.get("error") in NO_ANSWER_ERRORS:
+            raise RuntimeError(f"{command} {path}: {result['error']}: {result.get('message')}")
+        return bool(result.get("exists", False))
+
     async def file_exists(self, path: str) -> bool:
-        return bool((await self._send_command("file_exists", {"path": path})).get("exists", False))
+        """Whether ``path`` is an existing file; raises if the server does not answer."""
+        return await self._exists("file_exists", path)
 
     async def directory_exists(self, path: str) -> bool:
-        result = await self._send_command("directory_exists", {"path": path})
-        return bool(result.get("exists", False))
+        """Whether ``path`` is an existing directory; raises like :meth:`file_exists`."""
+        return await self._exists("directory_exists", path)
 
     async def list_dir(self, path: str) -> list[str]:
         return list((await self._ok("list_dir", {"path": path}, "list directory")).get("files", []))
@@ -410,7 +428,7 @@ class ComputerServerInterface(LegacyInterface):
                 status, text = await self._post(payload, timeout)
             except Exception as error:  # noqa: BLE001 - reported like cua-computer
                 logger.debug("computer-server %s failed: %r", command, error)
-                return {"success": False, "error": "Request failed", "message": str(error)}
+                return {"success": False, "error": REQUEST_FAILED, "message": str(error)}
             if not text and attempt < EMPTY_REPLY_RETRIES - 1:
                 await asyncio.sleep(2**attempt)
                 continue
@@ -421,11 +439,11 @@ class ComputerServerInterface(LegacyInterface):
                     pass
             return {
                 "success": False,
-                "error": "Server returned malformed response",
+                "error": MALFORMED_RESPONSE,
                 "message": text[:500],
                 "status": status,
             }
-        return {"success": False, "error": "Server returned malformed response", "message": ""}
+        return {"success": False, "error": MALFORMED_RESPONSE, "message": ""}
 
 
 class SandboxInterface(LegacyInterface):
@@ -543,8 +561,14 @@ class SandboxInterface(LegacyInterface):
         return {}
 
 
-def _xy(p: Dict) -> Tuple[Any, Any]:
-    return p.get("x"), p.get("y")
+def _xy(iface: SandboxInterface, p: Dict) -> Tuple[int, int]:
+    """Where a mouse command acts: its position, else the cursor's. Moves the cursor."""
+    x, y = p.get("x"), p.get("y")
+    iface._cursor = (
+        iface._cursor[0] if x is None else x,
+        iface._cursor[1] if y is None else y,
+    )
+    return iface._cursor
 
 
 async def _cmd_run(iface: SandboxInterface, p: Dict) -> Dict:
@@ -578,32 +602,84 @@ async def _cmd_screen_size(iface: SandboxInterface, p: Dict) -> Dict:
     return {"size": await iface.get_screen_size()}
 
 
+def _command_line(iface: SandboxInterface, argv: List[str]) -> str:
+    # cmd.exe does not know single quotes.
+    return subprocess.list2cmdline(argv) if iface.os_type == "windows" else shlex.join(argv)
+
+
 async def _cmd_launch(iface: SandboxInterface, p: Dict) -> Dict:
-    line = " ".join(shlex.quote(a) for a in [p["app"], *(p.get("args") or [])])
+    line = _command_line(iface, [p["app"], *(p.get("args") or [])])
     r = await iface._sb.shell.run(line, background=True)
     pid = (r.stdout or "").strip()
     return {"pid": int(pid) if pid.isdigit() else None}
 
 
 async def _cmd_open(iface: SandboxInterface, p: Dict) -> Dict:
-    opener = {"windows": "start", "macos": "open"}.get(iface.os_type, "xdg-open")
-    await iface._sb.shell.run(f"{opener} {shlex.quote(p['target'])}", background=True)
+    if iface.os_type == "windows":
+        # `start` takes its first quoted argument for a window title.
+        line = f'start "" "{p["target"]}"'
+    else:
+        opener = "open" if iface.os_type == "macos" else "xdg-open"
+        line = _command_line(iface, [opener, p["target"]])
+    await iface._sb.shell.run(line, background=True)
     return {}
 
 
-async def _scroll(iface: SandboxInterface, dy: int) -> Dict:
+async def _scroll(iface: SandboxInterface, dy: int, dx: int = 0) -> Dict:
     # A positive scroll_y scrolls up (cua_sandbox.interfaces.mouse).
     width, height = await iface._sb.screen.size()
-    await iface._sb.mouse.scroll(int(width) // 2, int(height) // 2, scroll_x=0, scroll_y=dy)
+    await iface._sb.mouse.scroll(int(width) // 2, int(height) // 2, scroll_x=dx, scroll_y=dy)
     return {}
 
 
 def _mouse(method: str):
     async def run(iface: SandboxInterface, p: Dict) -> Dict:
-        await getattr(iface._sb.mouse, method)(*_xy(p))
+        await getattr(iface._sb.mouse, method)(*_xy(iface, p))
         return {}
 
     return run
+
+
+def _mouse_button(method: str):
+    async def run(iface: SandboxInterface, p: Dict) -> Dict:
+        button = p.get("button") or "left"
+        await getattr(iface._sb.mouse, method)(*_xy(iface, p), button=button)
+        return {}
+
+    return run
+
+
+async def _cmd_drag(iface: SandboxInterface, p: Dict) -> Dict:
+    """Hold the button along every point of ``path``."""
+    mouse, button = iface._sb.mouse, p.get("button") or "left"
+    points = [(int(x), int(y)) for x, y in p.get("path") or ()]
+    if not points:
+        raise ValueError("drag needs a path")
+    await mouse.mouse_down(*points[0], button=button)
+    try:
+        for point in points[1:]:
+            await mouse.move(*point)
+    finally:
+        await mouse.mouse_up(*points[-1], button=button)
+    iface._cursor = points[-1]
+    return {}
+
+
+def _key_state(method: str):
+    async def run(iface: SandboxInterface, p: Dict) -> Dict:
+        await getattr(iface._sb.keyboard, method)(p["key"])
+        return {}
+
+    return run
+
+
+async def _cmd_set_clipboard(iface: SandboxInterface, p: Dict) -> Dict:
+    await iface._sb.clipboard.set(p["text"])
+    return {}
+
+
+async def _cmd_get_clipboard(iface: SandboxInterface, p: Dict) -> Dict:
+    return {"content": await iface._sb.clipboard.get()}
 
 
 async def _cmd_move(iface: SandboxInterface, p: Dict) -> Dict:
@@ -615,7 +691,7 @@ async def _cmd_move(iface: SandboxInterface, p: Dict) -> Dict:
 async def _cmd_drag_to(iface: SandboxInterface, p: Dict) -> Dict:
     # computer-server drags from the current cursor: the last move_cursor.
     x0, y0 = iface._cursor
-    await iface._sb.mouse.drag(x0, y0, p["x"], p["y"])
+    await iface._sb.mouse.drag(x0, y0, p["x"], p["y"], button=p.get("button") or "left")
     iface._cursor = (p["x"], p["y"])
     return {}
 
@@ -681,12 +757,20 @@ _SANDBOX_COMMANDS = {
     "right_click": _mouse("right_click"),
     "double_click": _mouse("double_click"),
     "move_cursor": _cmd_move,
+    "mouse_down": _mouse_button("mouse_down"),
+    "mouse_up": _mouse_button("mouse_up"),
     "drag_to": _cmd_drag_to,
+    "drag": _cmd_drag,
+    "scroll": lambda iface, p: _scroll(iface, int(p.get("y") or 0), int(p.get("x") or 0)),
     "scroll_down": lambda iface, p: _scroll(iface, -int(p.get("clicks", 1))),
     "scroll_up": lambda iface, p: _scroll(iface, int(p.get("clicks", 1))),
     "type_text": _cmd_type,
     "press_key": _cmd_key,
+    "key_down": _key_state("key_down"),
+    "key_up": _key_state("key_up"),
     "hotkey": _cmd_keys,
+    "copy_to_clipboard": _cmd_get_clipboard,
+    "set_clipboard": _cmd_set_clipboard,
     "version": _version,
 }
 

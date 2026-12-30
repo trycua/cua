@@ -433,18 +433,47 @@ struct LegacyPullIntegrityTests {
     func damagedCachedLayer(mediaType: String) async throws {
         let workspace = try Workspace()
         // One part never arrives, so the others wait in the cache.
-        let manifestId = try publish(.none, in: workspace)
-        let last = "/v2/org/\(workspace.image)/blobs/"
-            + digest(try (Self.parts[1] as NSData).compressed(using: .lz4) as Data)
-        let body = try #require(ImageServer.body(last))
-        ImageServer.remove(last)
+        let image = try publishIncomplete(in: workspace)
         await #expect(throws: (any Error).self) { try await workspace.pull() }
-        ImageServer.serve(last, body)
-        #expect(FileManager.default.fileExists(atPath: workspace.entry(manifestId).path))
+        image.complete()
+        #expect(FileManager.default.fileExists(atPath: image.entry.path))
         _ = try workspace.damageCachedLayer(mediaType)
         try await workspace.pull()
         try workspace.requireNewVM(disk: Self.disk)
         #expect(try Data(contentsOf: workspace.vm.nvramPath.url) == nvram)
+    }
+
+    /// Publishes an image whose last disk part the registry does not have, and
+    /// returns its cache entry and what makes the image complete.
+    private func publishIncomplete(in workspace: Workspace) throws -> (entry: URL, complete: () -> Void)
+    {
+        let entry = workspace.entry(try publish(.none, in: workspace))
+        let last = "/v2/org/\(workspace.image)/blobs/"
+            + digest(try (Self.parts[1] as NSData).compressed(using: .lz4) as Data)
+        let body = try #require(ImageServer.body(last))
+        ImageServer.remove(last)
+        return (entry, { ImageServer.serve(last, body) })
+    }
+
+    @Test("without caching, a failed pull leaves nothing in the cache")
+    func failedPullWithoutCaching() async throws {
+        let workspace = try Workspace()
+        let image = try publishIncomplete(in: workspace)
+        await #expect(throws: (any Error).self) { try await workspace.pull(caching: false) }
+        #expect(!FileManager.default.fileExists(atPath: image.entry.path))
+        try workspace.requireOldVM()
+    }
+
+    @Test("without caching, a pull uses no layer that an earlier pull left behind")
+    func leftoverLayerWithoutCaching() async throws {
+        let workspace = try Workspace()
+        let image = try publishIncomplete(in: workspace)
+        await #expect(throws: (any Error).self) { try await workspace.pull() }
+        _ = try workspace.damageCachedLayer("application/octet-stream")
+        image.complete()
+        try await workspace.pull(caching: false)
+        #expect(try Data(contentsOf: workspace.vm.nvramPath.url) == nvram)
+        #expect(!FileManager.default.fileExists(atPath: image.entry.path))
     }
 
     @Test("an assembled disk that an earlier version cached is not trusted")

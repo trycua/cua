@@ -337,6 +337,30 @@ class TestRolloutTimeout:
         assert time.monotonic() - start < 15
         assert (tmp_path / "released").exists()
 
+    @pytest.mark.parametrize("status", ["queued", "completed"])
+    def test_run_is_over_once_cb_exited(self, cb, tmp_path, monkeypatch, status):
+        """A crashed cb leaves its sessions unfinished: nothing will ever finish them."""
+        from cua_bench.sessions import manager
+        from cua_bench_rl.trainer.off_policy.tinker import rollout
+
+        run_id = "0123abcd"
+        run_dir = tmp_path / "cua-bench" / "runs" / run_id
+        run_dir.mkdir(parents=True)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+        monkeypatch.setattr(
+            manager, "list_sessions", lambda: [{"run_id": run_id, "status": status}]
+        )
+        cb(f"import sys\nprint('Run ID:  {run_id}')\nsys.exit('no provider')\n")
+
+        def run():
+            return rollout.run_rollouts("tasks", "agent", "model", 5, timeout=5)
+
+        if status == "completed":  # cb also exits with 1 when a task failed
+            assert run() == [(run_id, run_dir)]
+        else:
+            with pytest.raises(RuntimeError, match="(?s)code 1 before run 0123abcd.*no provider"):
+                run()
+
     def test_cb_that_ignores_the_stop_is_killed(self, cb, monkeypatch):
         from cua_bench_rl.trainer.off_policy.tinker import rollout
 
@@ -390,6 +414,16 @@ class TestLoop:
         (log / "checkpoints.json").write_text(json.dumps(entries))
         assert len(train(resume_from="tinker://run/1", epochs=3)) == 2
         assert service.created == ["tinker://run/1"]
+
+    def test_a_checkpoint_past_the_last_epoch_keeps_its_epoch(self, train, tmp_path):
+        """Otherwise the next resume trains epochs the weights have already seen."""
+        log = tmp_path / "log"
+        log.mkdir()
+        (log / "checkpoints.json").write_text(
+            json.dumps([{"state_path": "tinker://run/3", "epoch": 3}])
+        )
+        assert train(epochs=1) == []
+        assert json.loads((log / "checkpoints.json").read_text())[-1]["epoch"] == 3
 
     def test_checkpoint_of_another_run_starts_at_epoch_one(self, train, service):
         assert len(train(resume_from="tinker://other/9", epochs=2)) == 2

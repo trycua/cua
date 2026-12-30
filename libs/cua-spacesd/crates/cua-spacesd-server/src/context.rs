@@ -63,6 +63,8 @@ struct Inner {
     started_wall: SystemTime,
     shutdown: CancellationToken,
     restart: AtomicBool,
+    /// Set with `shutdown` when the guest goes down with the driver.
+    guest_power: std::sync::OnceLock<GuestPower>,
     cursor_probe: AtomicBool,
     media_sessions: AtomicU32,
     managed_processes: AtomicU32,
@@ -92,6 +94,15 @@ pub struct RelayAttachment {
     /// The machine id it joined as.
     pub machine_id: String,
     stop: CancellationToken,
+}
+
+/// A requested guest power-off or reboot.
+#[derive(Debug, Clone, Copy)]
+pub struct GuestPower {
+    /// `GUEST_POWEROFF` or `GUEST_REBOOT`.
+    pub mode: cua_proto::env::v1::ShutdownMode,
+    /// How long in-flight calls and managed processes get to finish first.
+    pub grace: Duration,
 }
 
 /// Shared server state. Cheap to clone.
@@ -129,6 +140,7 @@ impl ServerContext {
                 started_wall: SystemTime::now(),
                 shutdown: CancellationToken::new(),
                 restart: AtomicBool::new(false),
+                guest_power: std::sync::OnceLock::new(),
                 cursor_probe: AtomicBool::new(cursor_probe),
                 media_sessions: AtomicU32::new(0),
                 managed_processes: AtomicU32::new(0),
@@ -225,10 +237,13 @@ impl ServerContext {
     /// with `entropy`; or, while no key may exist yet, removes any stale
     /// one), starts a fresh replay guard, renews the ticket secret used
     /// without a token, and tells providers to renew theirs
-    /// ([`Self::machine_renewals`]: the media QUIC certificate). Returns
+    /// ([`Self::machine_renewals`]: the media QUIC certificate). It also
+    /// leaves the relay attached at run time: the machine id and token of
+    /// that attachment are the snapshot source's. Returns
     /// false when the new key could not be saved (it is used from memory
     /// and the old file is removed, so a restart makes yet another one).
     pub fn renew_machine(&self, entropy: &[u8]) -> bool {
+        self.detach_relay();
         let path = self.machine_seal_path();
         let mut saved = true;
         {
@@ -458,6 +473,19 @@ impl ServerContext {
         self.inner.shutdown.cancel();
     }
 
+    /// Starts a graceful shutdown that ends with the guest powered off or
+    /// rebooted: the server does that once it has drained, before it returns.
+    /// The first request wins.
+    pub fn request_guest_power(&self, power: GuestPower) {
+        let _ = self.inner.guest_power.set(power);
+        self.inner.shutdown.cancel();
+    }
+
+    /// What [`ServerContext::request_guest_power`] asked for, if anything.
+    pub fn guest_power(&self) -> Option<GuestPower> {
+        self.inner.guest_power.get().copied()
+    }
+
     /// True if a `DRIVER_RESTART` shutdown was requested.
     pub fn restart_requested(&self) -> bool {
         self.inner.restart.load(Ordering::SeqCst)
@@ -475,8 +503,9 @@ impl ServerContext {
     /// removing a live token also revokes every session opened under it:
     /// media sockets close (4401), forwards and the hotspot stop, and every
     /// open HTTP/gRPC connection is dropped. A revocation also resets the
-    /// `Init` defaults, since the next claim is a new tenant. Returns true if
-    /// anything changed.
+    /// `Init` settings and leaves the relay attached at run time, whose
+    /// owner and shares would otherwise keep their access, since the next
+    /// claim is a new tenant. Returns true if anything changed.
     pub fn apply_file_token(&self, token: Option<&str>) -> bool {
         let auth = &self.inner.auth;
         let had_token = auth.has_token();
@@ -495,7 +524,11 @@ impl ServerContext {
             _ => tracing::info!("access token revoked (token file emptied); awaiting a new one"),
         }
         if token.is_none() {
+            self.detach_relay();
             self.update_init(|state| *state = InitState::default());
+            self.inner
+                .cursor_probe
+                .store(self.inner.config.cursor_probe, Ordering::SeqCst);
         }
         if !had_token && token.is_some() {
             self.first_token_installed();
@@ -867,6 +900,73 @@ mod tests {
             principal_ids: vec![],
         });
         assert!(ctx.audio_uplink_allowed(None));
+    }
+
+    /// A context with a relay attached at run time, for owner `alice`.
+    fn attached(config: ServerConfig) -> (ServerContext, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            data_dir: dir.path().join("data"),
+            ..config
+        };
+        let ctx = ServerContext::new(config, None);
+        ctx.set_local_addr("127.0.0.1:3211".parse().unwrap());
+        assert!(ctx.auth().set_token("alices-token"));
+        let keys = cua_relay::assertion::RelayKey::generate();
+        // Nothing answers on this port.
+        ctx.attach_relay(
+            "ws://127.0.0.1:9",
+            "token",
+            "machine-1",
+            &keys.jwks().to_string(),
+            "alice",
+            "",
+        )
+        .unwrap();
+        assert_eq!(ctx.attached_relay().as_deref(), Some("machine-1"));
+        assert!(ctx.share_policy_path().exists());
+        (ctx, dir)
+    }
+
+    fn assert_no_relay(ctx: &ServerContext) {
+        assert_eq!(ctx.attached_relay(), None);
+        assert!(!ctx.share_policy_path().exists());
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            cua_relay::assertion::ASSERTION_HEADER,
+            "not an assertion".parse().unwrap(),
+        );
+        assert!(
+            ctx.auth().authenticate_external(&headers).is_none(),
+            "relay assertions are still read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_token_takes_its_relay_and_settings_with_it() {
+        let (ctx, _dir) = attached(ServerConfig {
+            listen: "0.0.0.0:0".parse().unwrap(),
+            await_token_file: Some("/nonexistent/env-token".into()),
+            ..ServerConfig::default()
+        });
+        ctx.set_presence_settings(&cua_proto::env::v1::PresenceSettings {
+            cursor_probe: Some(false),
+        });
+        // A rotation keeps the tenant, and so the relay.
+        assert!(ctx.apply_file_token(Some("alices-next-token")));
+        assert!(ctx.attached_relay().is_some());
+        assert!(!ctx.cursor_probe());
+
+        assert!(ctx.apply_file_token(None));
+        assert_no_relay(&ctx);
+        assert!(ctx.cursor_probe(), "back to the configured setting");
+    }
+
+    #[tokio::test]
+    async fn a_new_machine_leaves_the_relay_of_its_snapshot() {
+        let (ctx, _dir) = attached(ServerConfig::default());
+        assert!(ctx.renew_machine(&[7; 32]));
+        assert_no_relay(&ctx);
     }
 
     #[tokio::test]

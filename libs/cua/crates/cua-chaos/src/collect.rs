@@ -368,8 +368,18 @@ pub fn process_table() -> Result<Vec<(u32, u32, String)>, String> {
     Ok(out)
 }
 
+/// Whether `text` names `home` or a path under it. `/tmp/h10` does not name
+/// `/tmp/h1`: runs side by side must not see each other's things.
+fn names_path(text: &str, home: &str) -> bool {
+    let home = home.trim_end_matches('/');
+    text.match_indices(home).any(|(i, _)| {
+        !text[i + home.len()..]
+            .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
+}
+
 fn mentions_home(pid: u32, args: &str, home: &str) -> bool {
-    if args.contains(home) {
+    if names_path(args, home) {
         return true;
     }
     std::fs::read(format!("/proc/{pid}/environ"))
@@ -560,7 +570,7 @@ fn collect_one(src: &Source, inv: &mut Inventory) -> Result<(), String> {
         }
         Source::Kernel { home } => {
             if let Ok(m) = std::fs::read_to_string("/proc/mounts") {
-                for l in m.lines().filter(|l| l.contains(home.as_str())) {
+                for l in m.lines().filter(|l| names_path(l, home)) {
                     let mp = l.split_whitespace().nth(1).unwrap_or(l);
                     inv.add(Item::new("mount", mp));
                 }
@@ -584,7 +594,7 @@ fn collect_one(src: &Source, inv: &mut Inventory) -> Result<(), String> {
                 }
             }
             if let Ok(t) = sh("losetup -a 2>/dev/null; true") {
-                for l in t.lines().filter(|l| l.contains(home.as_str())) {
+                for l in t.lines().filter(|l| names_path(l, home)) {
                     inv.add(Item::new("loop", l.split(':').next().unwrap_or(l)));
                 }
             }
@@ -786,6 +796,26 @@ pub fn collect(scope: &str, label: &str, sources: &Sources) -> Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_runs_home_with_the_same_beginning_is_not_this_one() {
+        let ours = |args: &str| mentions_home(0, args, "/tmp/h1");
+        for args in [
+            "cua daemon --home /tmp/h1",
+            "qemu -drive file=/tmp/h1/vmm/a.img,if=virtio",
+            "qemu -drive file=/tmp/h10/a -drive file=/tmp/h1/b",
+        ] {
+            assert!(ours(args), "{args}");
+        }
+        for args in [
+            "cua daemon --home /tmp/h10",
+            "qemu -drive file=/tmp/h1-b/vmm/a.img",
+            "tail /tmp/h1.old/log",
+        ] {
+            assert!(!ours(args), "{args}");
+        }
+        assert!(mentions_home(0, "cua --home /tmp/h1", "/tmp/h1/"));
+    }
 
     #[test]
     fn json_records_by_pointer_and_owner() {

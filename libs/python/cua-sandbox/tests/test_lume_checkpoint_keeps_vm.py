@@ -6,6 +6,7 @@ table of VMs, so a delete by either one is visible to both.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from types import SimpleNamespace
@@ -473,3 +474,26 @@ async def test_checkpoint_redelivers_vnc_config_only_when_local_vm_restarts(host
     with pytest.raises(RuntimeError, match="did not stop"):
         await runtime.checkpoint("stuck-vm", "three")
     assert delivered == []
+
+
+async def test_a_start_cancelled_at_its_last_step_leaves_no_new_vm(host, monkeypatch):
+    delivering = asyncio.Event()
+
+    async def deliver(self, name, lume_url):
+        delivering.set()
+        await asyncio.Event().wait()
+
+    async def start(self, image, name, **opts):
+        await host.create(SimpleNamespace(name=name))
+        return SimpleNamespace(preexisting=name == "mine")
+
+    monkeypatch.setattr(LumeRuntime, "_deliver_vnc_config", deliver)
+    monkeypatch.setattr(native_module.NativeRuntime, "start", start)
+    for name in ("mine", "new"):
+        delivering.clear()
+        task = asyncio.create_task(LumeRuntime().start(IMAGE, name))
+        await delivering.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert list(host.vms) == ["mine"]  # that one was there before

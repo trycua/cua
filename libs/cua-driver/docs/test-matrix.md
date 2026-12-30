@@ -59,6 +59,46 @@ be reported with the unit gate, separately from Harness E2E.
 The ordinary unit gate must not run `#[ignore]` GUI tests and must not turn
 missing desktop fixtures into silent skips.
 
+## Native visibility checks
+
+Run these opt-in tests from the Rust workspace on isolated desktops. The
+fixtures place a backdrop from a second process behind the selected window.
+Each proof checks the baseline colors, removal of protected colors, survival
+of the control color and isolation of the selected window. The X11 and AppKit
+checks also exclude the backdrop's owner and require an opaque black frame.
+Only counts and timings are printed.
+
+On Linux, use private Xvfb, Openbox, a fresh D-Bus session, GTK 3, Python
+GObject and Python D-Bus. The fixture owns the screensaver service only on
+the private bus. It verifies input refusal by observing the GTK event stream.
+
+```sh
+agent-box run cargo test --locked -p cua-driver-live --test visibility --no-run
+agent-test gui env CUA_TEST_PRIVATE_X11=1 NO_AT_BRIDGE=0 \
+  cargo test --locked -p cua-driver-live --test visibility -- --ignored --nocapture
+```
+
+On macOS, use a disposable GUI session with approved Screen Recording,
+direct capture and Accessibility access. Each test allocates and removes
+a temporary extended display. Run the tests sequentially.
+
+- `native_display_visibility` checks ScreenCaptureKit and the masked system
+  capture separately. It fails if the driver lacks capture permission.
+- `native_appkit_masking` exercises the fallback mask with fresh WindowServer
+  rectangles and pixels supplied by the fixture's own AppKit views. It can
+  run without capture permission. It does not exercise display acquisition.
+- `native_ambient_context` checks the foreground PID, window, display and
+  redaction. The positive title assertion requires Screen Recording.
+  The comparison with a full AX walk requires Accessibility access.
+
+```sh
+mkdir -p target
+swiftc -O crates/platform-macos/tests/fixtures/Visibility.swift -o target/visibility-fixture
+CUA_VISIBILITY_FIXTURE="$PWD/target/visibility-fixture" \
+  cargo test --locked -p platform-macos --lib capture::visibility::tests:: \
+  -- --ignored --nocapture --test-threads=1
+```
+
 ## Harness E2E: Shared Web Applications
 
 Electron and Tauri are separate repo-local applications that load the shared
@@ -172,6 +212,7 @@ Windows native harnesses are repo-local applications built from source:
 | WinForms | `harness_wpf_test.rs` (WPF binary's `--winforms-keyboard` mode) | Exact native-control background keys and posted text without activation; windowless-link pre-effect refusal; explicit foreground keys to the exact control |
 | Win32 | `menu_hotkey_windows_test.rs` | Background shortcut delivery to a classic menu, checked against the window's command, key, activation and z-order messages and the desktop cursor |
 | WinUI3 | `harness_winui3_test.rs` | XAML controls, text, checkbox/radio, slider, combo, popup; foreground single-line and multiline text integrity |
+| File Explorer | `launch_windows_test.rs` | A folder path written to the address bar opens on Enter |
 | WebView2 | `harness_web_test.rs` | Window discovery, CDP page access, JavaScript, DOM click path |
 | Desktop target | `desktop_scope_windows_test.rs` | Per-call window/desktop modality, full-display capture, screen-absolute click/scroll, and strict rejection |
 | Desktop invariants | Testkit `DesktopObserver` plus typed launch/capture/cursor owners | Cross-cutting focus, z-order, minimized-launch, screenshot, cursor, and desktop checks |

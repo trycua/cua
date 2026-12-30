@@ -254,7 +254,11 @@ class RepositoryContracts(unittest.TestCase):
         self.assertRegex(cascade, r"xshm\(xid\).*xgetimage\(xid\).*is_root_unreadable\(.*imagemagick\(xid\)")
         mac = body("macos", "screenshot_display_image")
         self.assertNotRegex(mac, r"tool\s*::\s*capture\s*\(")
-        self.assertRegex(mac, r"match display_native\(None, 0\) \{ Err\(.*display_tool\(\)")
+        self.assertRegex(mac, r"let id = displays::main_id\(\); match display_native\(id, Vec::new\(\), 0, None\) \{ Err\(.*display_tool\(id\)")
+        selected = body("macos", "display_without_overlay")
+        self.assertRegex(selected, r"wake_for_capture\(id\).*display_native\(id,.*cap, policy\).*display_tool\(id\)")
+        self.assertIn("if let Some(policy) = policy { visibility::masked(id, policy, || display_tool(id))?", selected)
+        self.assertNotIn("main_id(", selected)
         self.assertLess(mac.index("display_native("), mac.index("display_tool("))
 
     def test_guest_native_input_dependencies(self):

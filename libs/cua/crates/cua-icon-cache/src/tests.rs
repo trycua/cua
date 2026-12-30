@@ -230,6 +230,58 @@ fn previews_are_reused_briefly_and_errors_are_not_kept() {
     assert!(t.get("a").is_none() && t.get("c").is_some());
 }
 
+/// The guest picks a preview's bytes: many large ones do not add up.
+#[test]
+fn previews_stay_within_a_memory_budget() {
+    const MB: usize = 1024 * 1024;
+    let t = Thumbnails::new(Duration::from_secs(60), 128);
+    let held = |t: &Thumbnails| -> usize {
+        let entries = t.entries.lock().unwrap();
+        entries.values().flat_map(|(_, v)| v).map(|b| b.len()).sum()
+    };
+    for i in 0..10 {
+        let got = t.put(&format!("w:{i}"), Some(vec![0; 8 * MB])).unwrap();
+        assert_eq!(got.len(), 8 * MB);
+        assert!(held(&t) <= 32 * MB, "{} bytes held", held(&t));
+    }
+    assert!(t.get("w:9").is_some() && t.get("w:0").is_none());
+    // One past the whole budget is shown, not kept, and evicts nothing.
+    let before = held(&t);
+    assert_eq!(t.put("big", Some(vec![0; 33 * MB])).unwrap().len(), 33 * MB);
+    assert!(t.get("big").is_none());
+    assert_eq!(held(&t), before);
+}
+
+/// What a window showed does not stay in memory once it is stale.
+#[test]
+fn an_expired_preview_is_dropped_by_the_next_lookup() {
+    let t = Thumbnails::new(Duration::from_millis(20), 8);
+    t.put("w:1", Some(vec![1]));
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(t.get("w:2").is_none());
+    assert!(t.entries.lock().unwrap().is_empty());
+}
+
+/// An app that changes its icon's form has one icon, in a new process too.
+#[test]
+fn a_new_icon_replaces_the_old_one_of_another_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = IconCache::new(Some(dir.path().join("icons")), Config::default());
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let form = |c: &IconCache| match c.lookup(&key("a")) {
+        Lookup::Hit(icon) => icon.content_type,
+        other => panic!("{other:?}"),
+    };
+    c.put(&key("a"), Some(&png(8, 8)));
+    c.put(&key("a"), Some(svg));
+    c.clear_memory();
+    assert_eq!(form(&c), "image/svg+xml");
+    c.put(&key("a"), Some(&png(8, 8)));
+    c.clear_memory();
+    assert_eq!(form(&c), "image/png");
+    assert_eq!(std::fs::read_dir(c.dir().unwrap()).unwrap().count(), 2);
+}
+
 /// A request dropped while it was fetching (a closed picker, a timeout) must
 /// not leave its icon "in flight" for good.
 #[tokio::test]
@@ -358,4 +410,58 @@ fn a_truncated_entry_is_a_miss() {
     std::fs::write(&png2, &whole[..whole.len() / 2]).unwrap();
     c.clear_memory();
     assert_eq!(c.lookup(&key("cut")), Lookup::Miss);
+}
+
+/// What was stored last is what a lookup finds, also once memory forgot it.
+#[test]
+fn an_icon_stored_after_no_icon_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        memory_entries: 1,
+        ..Config::default()
+    };
+    let c = cache(dir.path(), config);
+    c.put(&key("a"), None);
+    assert_eq!(c.lookup(&key("a")), Lookup::Negative);
+    c.put(&key("a"), Some(&png(8, 8)));
+    c.put(&key("b"), Some(&png(8, 8)));
+    assert!(matches!(c.lookup(&key("a")), Lookup::Hit(_)));
+}
+
+/// An app that lost its icon does not keep showing the old one, now or after
+/// the "no icon" answer expired.
+#[test]
+fn no_icon_stored_after_an_icon_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path(), Config::default());
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    for source in [png(8, 8), svg.to_vec()] {
+        c.put(&key("a"), Some(&source));
+        c.put(&key("a"), None);
+        assert_eq!(c.lookup(&key("a")), Lookup::Negative);
+        assert_eq!(c.memory.lock().unwrap().bytes, 0);
+        std::fs::remove_file(c.negative_path(&key("a")).unwrap()).unwrap();
+        c.clear_memory();
+        assert_eq!(c.lookup(&key("a")), Lookup::Miss);
+    }
+}
+
+/// A guest names its apps: no name reads as another app's name and version.
+#[test]
+fn keys_with_a_separator_in_a_part_do_not_collide() {
+    let sep = "a\u{1f}b";
+    let keys = [
+        IconKey::new("s", sep, ""),
+        IconKey::new("s", "a", "b\u{1f}"),
+        IconKey::new(sep, "", ""),
+        IconKey::new("s", "a\u{1e}fb", ""),
+        IconKey::new("s", "a\u{1e}b", ""),
+    ];
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a.stem(), b.stem(), "{a:?} {b:?}");
+        }
+    }
+    // Every other key is what it was: caches on disk stay valid.
+    assert_eq!(IconKey::new("s", "a", "1").as_str(), "s\u{1f}a\u{1f}1");
 }

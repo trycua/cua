@@ -252,6 +252,27 @@ describe("MediaSession interactive input (§6)", () => {
     expect(socket.of("interactive_input")[1]!.payload!.first_sequence).toBe(base + 2);
   });
 
+  it("sends long text in batches the server accepts", async () => {
+    const { socket, session } = start();
+    handshake(socket);
+    // Three and four bytes a character: the limit falls inside one.
+    const text = "€".repeat(50_000) + "😀".repeat(20_000);
+    session.queueInput({ kind: "text_commit", text: "a" });
+    session.queueInput({ kind: "text_commit", text });
+    session.queueInput({ kind: "key", key: "enter", state: "down", modifiers: [], repeat: false });
+    await Promise.resolve();
+    const batches = socket.of("interactive_input").map((m) => m.payload as { first_sequence: number; events: Array<{ text?: string }> });
+    let sequence = batches[0]!.first_sequence;
+    for (const { first_sequence, events } of batches) {
+      expect(first_sequence).toBe(sequence);
+      sequence += events.length;
+      const bytes = events.reduce((sum, e) => sum + new TextEncoder().encode(e.text).byteLength, 0);
+      expect(bytes).toBeLessThanOrEqual(64 * 1024);
+      expect(events.length).toBeLessThanOrEqual(256);
+    }
+    expect(batches.flatMap((b) => b.events.map((e) => e.text ?? "")).join("") === `a${text}`).toBe(true);
+  });
+
   it("re-syncs to expected_sequence after input_sequence_gap", async () => {
     const { socket, session } = start();
     handshake(socket);
@@ -370,6 +391,78 @@ describe("MediaSession disconnects and tickets (§2, §10)", () => {
     }
     expect(statuses.at(-1)?.[0]).toBe("failed");
     expect(MockSocket.all.length).toBeLessThanOrEqual(22);
+  });
+
+  describe("once the stream is over", () => {
+    const ends: Array<[string, (socket: MockSocket, session: MediaSession) => void | Promise<void>]> = [
+      ["target closed", (s) => s.server("lifecycle", { session_id: "m-1", event: { kind: "closed" } })],
+      ["session closed (4404)", (s) => s.drop(4404)],
+      ["normal close (1000)", (s) => s.drop(1000)],
+      [
+        "ticket expired",
+        async (s) => {
+          s.drop(4401);
+          await vi.advanceTimersByTimeAsync(1_600);
+        },
+      ],
+      [
+        "attaches failed",
+        async (s) => {
+          s.drop(1006);
+          for (let i = 0; i < 25; i++) {
+            await vi.advanceTimersByTimeAsync(1_600);
+            MockSocket.last.drop(1006);
+          }
+        },
+      ],
+      ["stopped", (_s, session) => session.stop()],
+    ];
+    it.each(ends)("lets go of the video and audio decoders: %s", async (_name, end) => {
+      const contexts: Array<{ closed: boolean }> = [];
+      vi.stubGlobal(
+        "AudioContext",
+        class {
+          closed = false;
+          audioWorklet = { addModule: () => new Promise(() => {}) };
+          resume = async () => {};
+          close = async () => void (this.closed = true);
+          constructor() {
+            contexts.push(this);
+          }
+        },
+      );
+      vi.stubGlobal("AudioWorkletNode", class {});
+      try {
+        const audioConfig = {
+          track_id: 3,
+          config_epoch: 1,
+          direction: "down",
+          codec: "pcm_s16le",
+          sample_rate_hz: 48_000,
+          channels: 2,
+          frame_ms: 20,
+        };
+        const { socket, session } = start({ audio: true });
+        handshake(socket);
+        socket.server("audio_config", audioConfig);
+        socket.binary(frame({ keyframe: true }, KEYFRAME));
+        expect(contexts.map((c) => c.closed)).toEqual([false]);
+        expect(decoders.map((d) => d.closed)).toEqual([false]);
+        await end(socket, session);
+        expect(contexts.map((c) => c.closed)).toEqual([true]);
+        expect(decoders.map((d) => d.closed)).toEqual([true]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("opens no decoder for packets that arrive after it", () => {
+      const { socket, session } = start();
+      handshake(socket);
+      session.stop();
+      socket.binary(frame({ keyframe: true }, KEYFRAME));
+      expect(decoders).toHaveLength(0);
+    });
   });
 
   it("stop() closes the socket and never reconnects", () => {
@@ -882,6 +975,32 @@ describe("MediaSession held input", () => {
     expect(await buttons(socket)).toEqual(["down left", "up left"]);
   });
 
+  it("releases on the next socket what was let go while the stream was reconnecting", async () => {
+    const { socket, canvas } = start();
+    handshake(socket);
+    pointer(canvas, "pointerdown", { button: 0, buttons: 1 });
+    key(canvas, "keydown", { key: "Shift", code: "ShiftLeft", shiftKey: true });
+    await sent(socket);
+    socket.drop(1006);
+    pointer(canvas, "pointerup", { button: 0 });
+    key(canvas, "keyup", { key: "Shift", code: "ShiftLeft" });
+    // Pressed while nothing could be sent: neither half reaches the guest.
+    key(canvas, "keydown", { key: "Escape", code: "Escape" });
+    key(canvas, "keyup", { key: "Escape", code: "Escape" });
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1_600);
+    const next = MockSocket.last;
+    expect(next).not.toBe(socket);
+    // The new socket is open but has no session yet: nothing may go out.
+    key(canvas, "keydown", { key: "Escape", code: "Escape" });
+    await Promise.resolve();
+    expect(next.of("interactive_input")).toEqual([]);
+    handshake(next);
+    expect((await sent(next)).map((e) => `${e.phase ?? e.state} ${e.button ?? e.key}`)).toEqual(["up left", "up shift"]);
+    const first = next.of("interactive_input").map((m) => m.payload!.first_sequence as number);
+    expect(first[1]).toBe(first[0]! + 1);
+  });
+
   it("sends no click for the mouse's back and forward buttons", async () => {
     const { socket, canvas } = start();
     handshake(socket);
@@ -890,6 +1009,26 @@ describe("MediaSession held input", () => {
       pointer(canvas, "pointerup", { button });
     }
     expect(await buttons(socket)).toEqual([]);
+  });
+});
+
+describe("MediaSession BGRA video", () => {
+  it("draws a frame whose size the canvas already has from another codec", () => {
+    const put: number[] = [];
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      createImageData: (width: number, height: number) => ({ width, height, data: new Uint8ClampedArray(width * height * 4) }),
+      putImageData: (image: ImageData) => put.push(image.width),
+      drawImage: () => {},
+    } as unknown as CanvasRenderingContext2D);
+    const { socket } = start();
+    handshake(socket);
+    const bgra = (width: number) =>
+      socket.binary(frame({ codec: "bgra", keyframe: true, width_px: width, height_px: 600 }, new Uint8Array(width * 600 * 4)));
+    bgra(400);
+    socket.binary(frame({ keyframe: true }, KEYFRAME));
+    decoders[0]!.emit(1_000); // an 800x600 picture resizes the canvas
+    bgra(800);
+    expect(put).toEqual([400, 800]);
   });
 });
 

@@ -16,6 +16,17 @@
 //! A timeout is the exception: it means WindowServer did not answer the crop's
 //! metadata lookups within the whole capture deadline, so the capture ends
 //! instead of adding native captures against the same saturated WindowServer.
+//!
+//! A caller may also send `display_frame_info`: the display geometry and the
+//! front-to-back on-screen window list it saw when it captured the frame. When
+//! that metadata validates (see [`caller_metadata`]), the crop takes the main
+//! display's frame and scale from it instead of the live display list, and
+//! takes the occlusion snapshot from its window list instead of a fresh
+//! WindowServer scan. The checks themselves do not change: the target must
+//! still match `seen` in that snapshot and nothing in front of it may cover
+//! it. The snapshot then describes the exact moment the staged pixels show,
+//! which is what the crop needs to prove. Without usable metadata the crop
+//! asks WindowServer exactly as before.
 
 use super::{displays, parent, sck};
 use crate::{
@@ -28,6 +39,7 @@ use crate::{
     },
 };
 use cua_driver_core::{
+    display_frame_info::DisplayFrameInfo,
     image_utils::RgbaFrame,
     os::{backing_scale, AttemptOutcome, RawCapture, ShotAttempt},
     single_flight::{Refusal as Turned, SingleFlight, Unanswered},
@@ -452,6 +464,11 @@ where
 /// pre-captured main-display PNG at `path` under `root`, bounded by
 /// `deadline`.
 ///
+/// `info` is the caller's validated `display_frame_info`, if any. When it
+/// converts (see [`caller_metadata`]) the display and on-screen window lookups
+/// answer from it instead of WindowServer, and the staged PNG must have
+/// exactly the pixel size it declares.
+///
 /// Returns `Err((SkipReason, StepTimings))` whenever the deadline expires, a
 /// prior worker is stalled, the window is not strictly eligible, or the file
 /// cannot be verified. Callers fall back to native capture on every refusal
@@ -461,10 +478,12 @@ pub(super) fn try_crop_window(
     off_space: bool,
     root: &Path,
     path: &Path,
+    info: Option<&DisplayFrameInfo>,
     deadline: Instant,
 ) -> Result<(RawCapture, WindowDescription, StepTimings), (SkipReason, StepTimings)> {
     let root = root.to_path_buf();
     let path = path.to_path_buf();
+    let info = info.cloned();
     let (result, timings) = run_try_crop_window(
         shared_display_gate(),
         seen,
@@ -483,18 +502,37 @@ pub(super) fn try_crop_window(
             // fallback needs it, and shared between them.
             let full_list = OnceCell::new();
             let all_windows = || full_list.get_or_init(all_descriptions).as_slice();
+            let metadata = info.as_ref().and_then(|info| caller_metadata(info, &seen));
+            let expected_pixels = metadata.as_ref().map(|metadata| metadata.pixels);
+            let sources = crop_sources(
+                metadata,
+                |d| displays::active_within(Some(d)),
+                |d| on_screen_descriptions_since_within(Instant::now(), Some(d)),
+            );
+            let names_listed = sources.names_listed;
             try_crop_window_with(
                 &seen,
                 off_space,
                 deadline,
                 effective_now,
                 tracker,
-                |d| displays::active_within(Some(d)),
+                sources.displays,
                 |window, d| parent::query_window_parent_cached_within(window, Some(d)),
-                || read_verified_png(&root, &path, REQUIRED_OWNER_UID),
-                |d| on_screen_descriptions_since_within(Instant::now(), Some(d)),
+                || {
+                    read_verified_png(&root, &path, REQUIRED_OWNER_UID).filter(|png| {
+                        expected_pixels.is_none_or(|pixels| png_dimensions(png) == Some(pixels))
+                    })
+                },
+                sources.on_screen,
                 |target, display_frame, front_to_back, d| {
-                    check_unoccluded(target, display_frame, front_to_back, d, all_windows)
+                    check_unoccluded(
+                        target,
+                        display_frame,
+                        front_to_back,
+                        names_listed,
+                        d,
+                        all_windows,
+                    )
                 },
                 |target| is_open_save_panel_among(target, all_windows),
             )
@@ -504,6 +542,136 @@ pub(super) fn try_crop_window(
         Ok((raw, verified)) => Ok((raw, verified, timings)),
         Err(reason) => Err((reason, timings)),
     }
+}
+
+/// The caller's `display_frame_info`, converted for one crop of `seen`.
+#[derive(Clone, Debug, PartialEq)]
+struct CallerMetadata {
+    /// The main display the staged frame shows.
+    display: displays::Display,
+    /// The staged frame's declared size in pixels.
+    pixels: (u32, u32),
+    /// The on-screen windows at capture time, front to back, when the list
+    /// reaches `seen`; `None` sends the occlusion snapshot to WindowServer.
+    windows: Option<Arc<[WindowDescription]>>,
+}
+
+/// Convert validated `info` for a crop of `seen`, or `None` to ignore it.
+///
+/// - The staged frame is always of the main display, whose CoreGraphics
+///   origin is `(0, 0)`. Metadata for any other origin is ignored.
+/// - The window list is used only when it contains `seen`. The list runs
+///   front to back, so every window that could cover `seen` comes before it,
+///   even when the caller truncated the back of the list. A list without
+///   `seen` (complete or truncated) cannot prove anything about it, so the
+///   snapshot then comes from WindowServer.
+/// - Listed windows carry no owner or title names. The target keeps the names
+///   from `seen`; other windows get none, so name-based matches (the Dock
+///   backing window) fall back to layer, frame and executable checks.
+/// - A window without `alpha` counts as opaque, which fails closed when it
+///   intersects the target. The target without `alpha` keeps `seen.alpha`.
+fn caller_metadata(info: &DisplayFrameInfo, seen: &WindowDescription) -> Option<CallerMetadata> {
+    let source = &info.display;
+    if source.x != 0.0 || source.y != 0.0 {
+        return None;
+    }
+    let display = displays::Display {
+        id: source.id,
+        main: true,
+        frame: WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: source.width,
+            height: source.height,
+        },
+        scale: Some(source.scale),
+        mirrored: false,
+    };
+    let windows = info
+        .windows
+        .as_deref()
+        .filter(|windows| windows.iter().any(|w| w.window_id == seen.window_id))
+        .map(|windows| {
+            windows
+                .iter()
+                .map(|w| {
+                    let target = w.window_id == seen.window_id;
+                    WindowDescription {
+                        window_id: w.window_id,
+                        pid: w.pid,
+                        app_name: if target {
+                            seen.app_name.clone()
+                        } else {
+                            String::new()
+                        },
+                        title: if target {
+                            seen.title.clone()
+                        } else {
+                            String::new()
+                        },
+                        bounds: WindowBounds {
+                            x: w.x,
+                            y: w.y,
+                            width: w.width,
+                            height: w.height,
+                        },
+                        layer: w.layer,
+                        is_on_screen: true,
+                        alpha: w.alpha.unwrap_or(if target { seen.alpha } else { 1.0 }),
+                    }
+                })
+                .collect()
+        });
+    Some(CallerMetadata {
+        display,
+        pixels: (source.pixel_width, source.pixel_height),
+        windows,
+    })
+}
+
+/// The display and on-screen window lookups for one crop: answered from
+/// [`CallerMetadata`] where it has the answer, from WindowServer otherwise.
+struct CropSources<D, W> {
+    displays: D,
+    on_screen: W,
+    /// Whether on-screen windows carry WindowServer's owner and title names.
+    names_listed: bool,
+}
+
+#[allow(clippy::type_complexity)]
+fn crop_sources(
+    metadata: Option<CallerMetadata>,
+    live_displays: impl FnOnce(Instant) -> Bounded<Vec<displays::Display>>,
+    live_on_screen: impl FnOnce(Instant) -> Bounded<Arc<[WindowDescription]>>,
+) -> CropSources<
+    impl FnOnce(Instant) -> Bounded<Vec<displays::Display>>,
+    impl FnOnce(Instant) -> Bounded<Arc<[WindowDescription]>>,
+> {
+    let (display, windows) = match metadata {
+        Some(metadata) => (Some(metadata.display), metadata.windows),
+        None => (None, None),
+    };
+    CropSources {
+        names_listed: windows.is_none(),
+        displays: move |deadline| match display {
+            Some(display) => Bounded::Ready(vec![display]),
+            None => live_displays(deadline),
+        },
+        on_screen: move |deadline| match windows {
+            Some(windows) => Bounded::Ready(windows),
+            None => live_on_screen(deadline),
+        },
+    }
+}
+
+/// Width and height from a PNG's `IHDR` chunk, without decoding the image.
+fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if png.get(..8)? != SIGNATURE || png.get(12..16)? != b"IHDR" {
+        return None;
+    }
+    let read = |at: usize| Some(u32::from_be_bytes(png.get(at..at + 4)?.try_into().ok()?));
+    Some((read(16)?, read(20)?))
 }
 
 /// The crop pipeline, ordered so WindowServer is asked as little as possible:
@@ -669,10 +837,18 @@ fn rects_match(a: &WindowBounds, b: &WindowBounds) -> bool {
 /// this transparent full-display surface and exposes no separate window for the
 /// bar, so callers must also confirm the PID matches [`DOCK_EXECUTABLE_PATH`]
 /// and `target` remains wholly inside the display's usable `visibleFrame`.
-fn is_dock_backing_window(window: &WindowDescription, display_frame: &WindowBounds) -> bool {
+///
+/// `names_listed` is false for a caller-supplied window list, which carries no
+/// owner or title names; the layer, frame and the executable check still
+/// apply.
+fn is_dock_backing_window(
+    window: &WindowDescription,
+    display_frame: &WindowBounds,
+    names_listed: bool,
+) -> bool {
     window.layer == DOCK_WINDOW_LAYER
-        && window.app_name == DOCK_WINDOW_NAME
-        && window.title == DOCK_WINDOW_NAME
+        && (!names_listed
+            || (window.app_name == DOCK_WINDOW_NAME && window.title == DOCK_WINDOW_NAME))
         && rects_match(&window.bounds, display_frame)
 }
 
@@ -1132,10 +1308,14 @@ fn main_display_visible_frame_within(
 /// `all_windows` supplies the full window list for the rare indicator
 /// confirmation that the on-screen list cannot answer; the caller shares it
 /// with the Open/Save panel check so one crop reads it at most once.
+///
+/// `names_listed` is false when `front_to_back` came from the caller's
+/// `display_frame_info` (see [`is_dock_backing_window`]).
 fn check_unoccluded<'a>(
     target: &WindowDescription,
     display_frame: &WindowBounds,
     front_to_back: &[WindowDescription],
+    names_listed: bool,
     deadline: Instant,
     all_windows: impl FnOnce() -> &'a [WindowDescription],
 ) -> Result<(), SkipReason> {
@@ -1144,6 +1324,7 @@ fn check_unoccluded<'a>(
         target,
         display_frame,
         front_to_back,
+        names_listed,
         is_dock_process,
         |dock_pid| main_display_visible_frame_within(display_frame, Some(dock_pid), deadline),
         |window| parent::query_window_parent_cached_within(window, Some(deadline)),
@@ -1171,6 +1352,7 @@ fn check_unoccluded_bounded(
     target: &WindowDescription,
     display_frame: &WindowBounds,
     front_to_back: &[WindowDescription],
+    names_listed: bool,
     mut is_dock_pid: impl FnMut(i32) -> bool,
     mut visible_frame: impl FnMut(i32) -> Bounded<Option<WindowBounds>>,
     mut window_parent: impl FnMut(&WindowDescription) -> Bounded<Option<Option<u32>>>,
@@ -1200,7 +1382,7 @@ fn check_unoccluded_bounded(
         {
             continue;
         }
-        if is_dock_backing_window(window, display_frame)
+        if is_dock_backing_window(window, display_frame, names_listed)
             || is_sharing_indicator_candidate(window, target)
         {
             deferred.push(window);
@@ -1219,7 +1401,7 @@ fn check_unoccluded_bounded(
     let mut cached_indicators_in: Option<HashSet<u32>> = None;
     let mut cached_all_indicators: Option<HashSet<u32>> = None;
     for window in deferred {
-        if is_dock_backing_window(window, display_frame) && is_dock_pid(window.pid) {
+        if is_dock_backing_window(window, display_frame, names_listed) && is_dock_pid(window.pid) {
             let usable = match cached_visible.as_ref() {
                 Some(usable) => usable,
                 None => match visible_frame(window.pid) {
@@ -1467,6 +1649,7 @@ mod tests {
             target,
             display_frame,
             front_to_back,
+            true,
             is_dock_pid,
             |_| Bounded::Ready(visible_frame()),
             |window| Bounded::Ready(window_parent(window.window_id)),
@@ -2140,6 +2323,7 @@ mod tests {
             true,
             Path::new("/var/tmp/sockdir"),
             Path::new("/var/tmp/sockdir/stage/frame.png"),
+            None,
             Instant::now() + Duration::from_secs(5),
         )
         .err()
@@ -2152,6 +2336,7 @@ mod tests {
             false,
             Path::new("/var/tmp/sockdir"),
             Path::new("/var/tmp/sockdir/stage/frame.png"),
+            None,
             Instant::now() - Duration::from_millis(1),
         )
         .err()
@@ -3252,6 +3437,7 @@ mod tests {
                 &big_target,
                 &display,
                 &[dock, big_target.clone()],
+                true,
                 |pid| pid == 501,
                 |_| Bounded::TimedOut,
                 |_| panic!("parent must not be read"),
@@ -3266,6 +3452,7 @@ mod tests {
                 &big_target,
                 &display,
                 &[pill.clone(), big_target.clone()],
+                true,
                 |_| false,
                 |_| panic!("visibleFrame must not be read"),
                 |_| Bounded::TimedOut,
@@ -3279,6 +3466,7 @@ mod tests {
                 &big_target,
                 &display,
                 &[pill, big_target.clone()],
+                true,
                 |_| false,
                 |_| panic!("visibleFrame must not be read"),
                 |_| Bounded::Ready(Some(Some(10))),
@@ -3287,6 +3475,31 @@ mod tests {
             ),
             Err(SkipReason::TimedOut)
         );
+    }
+
+    #[test]
+    fn a_staged_main_display_image_never_crops_a_secondary_window() {
+        let secondary = displays::Display {
+            id: 2,
+            main: false,
+            frame: bounds(-100., 0., 100., 80.),
+            scale: Some(1.),
+            mirrored: false,
+        };
+        let result = try_crop_window_with(
+            &win(10, 100, (-90., 20., 30., 25.), 0, true, 1.),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            Instant::now,
+            &StepTracker::new(),
+            |_| Bounded::Ready(vec![secondary]),
+            |_, _| unreachable!(),
+            || unreachable!(),
+            |_| unreachable!(),
+            |_, _, _, _| unreachable!("must not consult the main visible frame"),
+            |_| unreachable!(),
+        );
+        assert!(matches!(result, Err(SkipReason::NotMainDisplay)));
     }
 
     #[test]
@@ -3928,6 +4141,7 @@ mod tests {
                 &target,
                 &display,
                 &[dock.clone(), pill.clone(), occluder, target.clone()],
+                true,
                 |_| panic!("is_dock_pid must not run when a definitive occluder exists"),
                 |_| panic!("visible_frame must not run when a definitive occluder exists"),
                 |_| panic!("window_parent must not run when a definitive occluder exists"),
@@ -3949,6 +4163,7 @@ mod tests {
                     &target,
                     &display,
                     &list,
+                    true,
                     |_| panic!("is_dock_pid must not run when target is missing or stale"),
                     |_| panic!("visible_frame must not run when target is missing or stale"),
                     |_| panic!("window_parent must not run when target is missing or stale"),
@@ -3975,6 +4190,7 @@ mod tests {
                 &target,
                 &display,
                 &[spoofed_dock, pill, target.clone()],
+                true,
                 |pid| pid == DOCK_PID,
                 |_| panic!("visible_frame must not run for spoofed Dock PID"),
                 |_| panic!("window_parent must not run after spoofed Dock fails"),
@@ -3985,5 +4201,445 @@ mod tests {
                 layer: DOCK_WINDOW_LAYER
             }))
         );
+    }
+
+    fn frame_info(
+        display: (f64, f64, f64, f64, u32, u32, f64),
+        windows: Option<Vec<cua_driver_core::display_frame_info::FrameWindow>>,
+        windows_truncated: bool,
+    ) -> DisplayFrameInfo {
+        let (x, y, width, height, pixel_width, pixel_height, scale) = display;
+        DisplayFrameInfo {
+            display: cua_driver_core::display_frame_info::FrameDisplay {
+                id: 1,
+                x,
+                y,
+                width,
+                height,
+                pixel_width,
+                pixel_height,
+                scale,
+            },
+            windows,
+            windows_truncated,
+        }
+    }
+
+    fn listed(
+        window_id: u32,
+        pid: i32,
+        (x, y, width, height): (f64, f64, f64, f64),
+        layer: i32,
+        alpha: Option<f64>,
+    ) -> cua_driver_core::display_frame_info::FrameWindow {
+        cua_driver_core::display_frame_info::FrameWindow {
+            window_id,
+            pid,
+            layer,
+            x,
+            y,
+            width,
+            height,
+            alpha,
+        }
+    }
+
+    const MAIN_2X: (f64, f64, f64, f64, u32, u32, f64) = (0.0, 0.0, 100.0, 80.0, 200, 160, 2.0);
+
+    #[test]
+    fn caller_metadata_converts_display_geometry_and_window_list() {
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 0.75);
+        let info = frame_info(
+            MAIN_2X,
+            Some(vec![
+                listed(5, 200, (60.0, 0.0, 20.0, 20.0), 0, None),
+                listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, None),
+                listed(3, 300, (0.0, 0.0, 100.0, 80.0), -2147483624, Some(0.0)),
+            ]),
+            false,
+        );
+        let metadata = caller_metadata(&info, &seen).expect("main display metadata converts");
+        assert_eq!(
+            metadata.display,
+            displays::Display {
+                id: 1,
+                main: true,
+                frame: bounds(0.0, 0.0, 100.0, 80.0),
+                scale: Some(2.0),
+                mirrored: false,
+            }
+        );
+        assert_eq!(metadata.pixels, (200, 160));
+        let windows = metadata.windows.expect("list reaches the target");
+        assert_eq!(
+            windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
+            [5, 10, 3],
+            "front-to-back order is kept"
+        );
+        assert_eq!(
+            windows[0],
+            WindowDescription {
+                window_id: 5,
+                pid: 200,
+                app_name: String::new(),
+                title: String::new(),
+                bounds: bounds(60.0, 0.0, 20.0, 20.0),
+                layer: 0,
+                is_on_screen: true,
+                alpha: 1.0,
+            },
+            "unknown alpha counts as opaque"
+        );
+        assert_eq!(
+            windows[1], seen,
+            "target keeps the names and alpha read for `seen`"
+        );
+        assert_eq!(windows[2].alpha, 0.0);
+    }
+
+    #[test]
+    fn caller_metadata_ignores_other_displays_and_lists_that_miss_the_target() {
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let target = listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, Some(1.0));
+        let other = listed(5, 200, (60.0, 0.0, 20.0, 20.0), 0, Some(1.0));
+
+        // Only the main display has a (0, 0) origin.
+        for origin in [(-100.0, 0.0), (0.0, 80.0), (1280.0, 0.0)] {
+            let display = (origin.0, origin.1, 100.0, 80.0, 200, 160, 2.0);
+            let info = frame_info(display, Some(vec![target.clone()]), false);
+            assert_eq!(caller_metadata(&info, &seen), None, "{origin:?}");
+        }
+
+        // A truncated list still proves occlusion when it reaches the target:
+        // everything in front of it is listed.
+        let truncated = frame_info(MAIN_2X, Some(vec![other.clone(), target.clone()]), true);
+        assert_eq!(
+            caller_metadata(&truncated, &seen)
+                .unwrap()
+                .windows
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Without the target (truncated or not) or without a list, the
+        // display is still used but the snapshot comes from WindowServer.
+        for info in [
+            frame_info(MAIN_2X, Some(vec![other.clone()]), true),
+            frame_info(MAIN_2X, Some(vec![other.clone()]), false),
+            frame_info(MAIN_2X, Some(vec![]), false),
+            frame_info(MAIN_2X, None, false),
+        ] {
+            let metadata = caller_metadata(&info, &seen).expect("display still converts");
+            assert_eq!(metadata.windows, None, "{info:?}");
+            assert_eq!(metadata.display.frame, bounds(0.0, 0.0, 100.0, 80.0));
+        }
+    }
+
+    #[test]
+    fn crop_sources_answer_from_metadata_and_fall_back_per_lookup() {
+        use std::cell::Cell;
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Full metadata: neither live lookup runs.
+        let full = frame_info(
+            MAIN_2X,
+            Some(vec![listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, None)]),
+            false,
+        );
+        let metadata = caller_metadata(&full, &seen).unwrap();
+        let sources = crop_sources(
+            Some(metadata.clone()),
+            |_| panic!("display list must come from display_frame_info"),
+            |_| panic!("window list must come from display_frame_info"),
+        );
+        assert!(!sources.names_listed);
+        let Bounded::Ready(displays) = (sources.displays)(deadline) else {
+            panic!("metadata answers at once");
+        };
+        assert_eq!(displays, vec![metadata.display.clone()]);
+        let Bounded::Ready(windows) = (sources.on_screen)(deadline) else {
+            panic!("metadata answers at once");
+        };
+        assert!(Arc::ptr_eq(&windows, metadata.windows.as_ref().unwrap()));
+
+        // Display only (no list, or a list that misses the target): the
+        // occlusion snapshot comes from WindowServer, names included.
+        let live_scans = Cell::new(0);
+        let display_only = caller_metadata(&frame_info(MAIN_2X, None, true), &seen).unwrap();
+        let sources = crop_sources(
+            Some(display_only),
+            |_| panic!("display must come from display_frame_info"),
+            |_| {
+                live_scans.set(live_scans.get() + 1);
+                Bounded::Ready(Arc::from([seen.clone()]))
+            },
+        );
+        assert!(sources.names_listed);
+        assert!(matches!((sources.displays)(deadline), Bounded::Ready(_)));
+        assert!(matches!((sources.on_screen)(deadline), Bounded::Ready(_)));
+        assert_eq!(live_scans.get(), 1);
+
+        // No metadata: both lookups are live, exactly as before.
+        let live_displays = Cell::new(0);
+        let sources = crop_sources(
+            None,
+            |_| {
+                live_displays.set(live_displays.get() + 1);
+                Bounded::TimedOut
+            },
+            |_| {
+                live_scans.set(live_scans.get() + 1);
+                Bounded::TimedOut
+            },
+        );
+        assert!(sources.names_listed);
+        assert!(matches!((sources.displays)(deadline), Bounded::TimedOut));
+        assert!(matches!((sources.on_screen)(deadline), Bounded::TimedOut));
+        assert_eq!((live_displays.get(), live_scans.get()), (1, 2));
+    }
+
+    #[test]
+    fn caller_metadata_crop_matches_the_live_path_pixel_for_pixel() {
+        // A 2x staged frame whose every pixel encodes its own position.
+        let png = encode_rgba_png(200, 160, |x, y| [x as u8, y as u8, (x ^ y) as u8, 255]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cases = [
+            win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0),
+            win(10, 100, (0.0, 0.0, 100.0, 80.0), 0, true, 1.0),
+            win(10, 100, (10.5, 20.5, 30.0, 25.5), 0, true, 1.0),
+            win(10, 100, (70.0, 55.0, 30.0, 25.0), 0, true, 1.0),
+        ];
+        let behind = win(7, 300, (0.0, 0.0, 100.0, 80.0), 0, true, 1.0);
+        // In front of every target but fully transparent, so never covering.
+        let beside = win(5, 200, (0.0, 0.0, 5.0, 5.0), 0, true, 0.0);
+        let live_display = displays::Display {
+            id: 1,
+            main: true,
+            frame: bounds(0.0, 0.0, 100.0, 80.0),
+            scale: Some(2.0),
+            mirrored: false,
+        };
+        let as_listed = |w: &WindowDescription| {
+            let b = &w.bounds;
+            listed(
+                w.window_id,
+                w.pid,
+                (b.x, b.y, b.width, b.height),
+                w.layer,
+                Some(w.alpha),
+            )
+        };
+        for seen in cases {
+            let live_list: Arc<[WindowDescription]> =
+                Arc::from([beside.clone(), seen.clone(), behind.clone()]);
+            let check = |names_listed: bool| {
+                move |target: &WindowDescription,
+                      display_frame: &WindowBounds,
+                      front_to_back: &[WindowDescription],
+                      _: Instant| {
+                    check_unoccluded_bounded(
+                        target,
+                        display_frame,
+                        front_to_back,
+                        names_listed,
+                        |_| false,
+                        |_| panic!("no Dock window in this list"),
+                        |_| panic!("no indicator candidate in this list"),
+                        |_| HashSet::new(),
+                        || panic!("no indicator candidate in this list"),
+                    )
+                }
+            };
+
+            let (live_raw, live_now) = try_crop_window_with(
+                &seen,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                |_| Bounded::Ready(vec![live_display.clone()]),
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                |_| Bounded::Ready(Arc::clone(&live_list)),
+                check(true),
+                |_| false,
+            )
+            .expect("live crop succeeds");
+
+            let info = frame_info(
+                MAIN_2X,
+                Some(live_list.iter().map(as_listed).collect()),
+                false,
+            );
+            let sources = crop_sources(
+                caller_metadata(&info, &seen),
+                |_| panic!("live display lookup must not run"),
+                |_| panic!("live window scan must not run"),
+            );
+            let (fast_raw, fast_now) = try_crop_window_with(
+                &seen,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                sources.displays,
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                sources.on_screen,
+                check(sources.names_listed),
+                |_| false,
+            )
+            .expect("metadata crop succeeds");
+
+            assert_eq!(fast_raw.native, live_raw.native, "{seen:?}");
+            assert_eq!(fast_raw.image, live_raw.image, "{seen:?}");
+            assert_eq!(fast_now, live_now, "{seen:?}");
+            let b = &seen.bounds;
+            let origin = ((b.x * 2.0).round() as u8, (b.y * 2.0).round() as u8);
+            assert_eq!(&fast_raw.image.pixels[..2], &[origin.0, origin.1]);
+        }
+    }
+
+    #[test]
+    fn caller_window_list_still_refuses_stale_and_covered_targets() {
+        let png = encode_rgba_png(200, 160, |_, _| [10, 20, 30, 255]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let seen = win(10, 100, (10.0, 20.0, 30.0, 25.0), 0, true, 1.0);
+        let run = |windows: Vec<cua_driver_core::display_frame_info::FrameWindow>,
+                   truncated: bool| {
+            let sources = crop_sources(
+                caller_metadata(&frame_info(MAIN_2X, Some(windows), truncated), &seen),
+                |_| panic!("live display lookup must not run"),
+                |_| Bounded::Ready(Arc::from([seen.clone()])),
+            );
+            let names_listed = sources.names_listed;
+            try_crop_window_with(
+                &seen,
+                false,
+                deadline,
+                Instant::now,
+                &StepTracker::new(),
+                sources.displays,
+                |_, _| Bounded::Ready(Some(None)),
+                || Some(png.clone()),
+                sources.on_screen,
+                |target, display_frame, front_to_back, _| {
+                    check_unoccluded_bounded(
+                        target,
+                        display_frame,
+                        front_to_back,
+                        names_listed,
+                        |_| false,
+                        |_| panic!("no Dock window here"),
+                        |_| Bounded::Ready(None),
+                        |_| HashSet::new(),
+                        || Bounded::Ready(HashSet::new()),
+                    )
+                },
+                |_| false,
+            )
+            .map(|(_, now)| now)
+        };
+        let target = listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, Some(1.0));
+
+        // Covered in the caller's list, even when the list is truncated.
+        for truncated in [false, true] {
+            let cover = listed(5, 200, (20.0, 25.0, 10.0, 10.0), 0, None);
+            assert_eq!(
+                run(vec![cover, target.clone()], truncated),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+            );
+        }
+        // Moved, resized or re-owned between the frame and `seen`: stale.
+        for drifted in [
+            listed(10, 100, (12.0, 20.0, 30.0, 25.0), 0, Some(1.0)),
+            listed(10, 100, (10.0, 20.0, 31.0, 25.0), 0, Some(1.0)),
+            listed(10, 101, (10.0, 20.0, 30.0, 25.0), 0, Some(1.0)),
+            listed(10, 100, (10.0, 20.0, 30.0, 25.0), 3, Some(1.0)),
+        ] {
+            assert_eq!(run(vec![drifted], false), Err(SkipReason::Stale));
+        }
+        // Transparent in the caller's list.
+        assert_eq!(
+            run(
+                vec![listed(10, 100, (10.0, 20.0, 30.0, 25.0), 0, Some(0.0))],
+                false
+            ),
+            Err(SkipReason::Transparent)
+        );
+        // Truncated before the target: the live snapshot (unoccluded) decides.
+        let far = listed(5, 200, (90.0, 70.0, 5.0, 5.0), 0, None);
+        assert_eq!(run(vec![far.clone()], true), Ok(seen.clone()));
+        // Behind-the-target windows never matter.
+        let behind = listed(7, 300, (0.0, 0.0, 100.0, 80.0), 0, None);
+        assert_eq!(run(vec![far, target, behind], true), Ok(seen.clone()));
+    }
+
+    #[test]
+    fn unnamed_dock_backing_window_is_accepted_only_from_caller_lists() {
+        const DOCK_PID: i32 = 501;
+        let display = bounds(0.0, 0.0, 100.0, 80.0);
+        let target = win(10, 100, (10.0, 10.0, 30.0, 25.0), 0, true, 1.0);
+        let unnamed_dock = WindowDescription {
+            app_name: String::new(),
+            title: String::new(),
+            ..win(
+                3,
+                DOCK_PID,
+                (0.0, 0.0, 100.0, 80.0),
+                DOCK_WINDOW_LAYER,
+                true,
+                1.0,
+            )
+        };
+        let list = [unnamed_dock.clone(), target.clone()];
+        let check = |names_listed: bool, dock_pid: i32, usable: WindowBounds| {
+            check_unoccluded_bounded(
+                &target,
+                &display,
+                &list,
+                names_listed,
+                |pid| pid == dock_pid,
+                |_| Bounded::Ready(Some(usable.clone())),
+                |_| Bounded::Ready(None),
+                |_| HashSet::new(),
+                || Bounded::Ready(HashSet::new()),
+            )
+        };
+        let visible = bounds(0.0, 0.0, 100.0, 70.0);
+        // Caller list: no names to compare, so layer, frame, Dock executable
+        // and visibleFrame decide.
+        assert_eq!(check(false, DOCK_PID, visible.clone()), Ok(()));
+        assert_eq!(
+            check(false, DOCK_PID, bounds(0.0, 0.0, 100.0, 30.0)),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+        assert_eq!(
+            check(false, 999, visible.clone()),
+            Err(SkipReason::Occluded(OcclusionReason::Window {
+                layer: DOCK_WINDOW_LAYER
+            })),
+            "a non-Dock process is still an occluder"
+        );
+        // Live list: names are still required, exactly as before.
+        assert_eq!(
+            check(true, DOCK_PID, visible),
+            Err(SkipReason::Occluded(OcclusionReason::Window {
+                layer: DOCK_WINDOW_LAYER
+            }))
+        );
+    }
+
+    #[test]
+    fn png_dimensions_reads_the_header_only() {
+        let png = encode_rgba_png(200, 160, |_, _| [0, 0, 0, 255]);
+        assert_eq!(png_dimensions(&png), Some((200, 160)));
+        assert_eq!(png_dimensions(&png[..20]), None);
+        assert_eq!(png_dimensions(b"not a png at all, not even close"), None);
+        let mut wrong_chunk = png.clone();
+        wrong_chunk[12..16].copy_from_slice(b"IDAT");
+        assert_eq!(png_dimensions(&wrong_chunk), None);
     }
 }

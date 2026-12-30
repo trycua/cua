@@ -240,26 +240,6 @@ def test_python_summary_is_green_only_when_the_tests_are(tmp_path, quick, test, 
     assert (execute(found, tmp_path, values)[0].returncode == 0) is ok
 
 
-def test_docker_publish_never_tags_an_image_that_lost_a_platform() -> None:
-    jobs = load(WORKFLOWS / "docker-reusable-publish.yml")["jobs"]
-    assert [s["name"] for s in jobs["build-and-push"]["steps"] if s.get("continue-on-error")] == []
-    manifest = jobs["publish-manifest-list"]
-    assert manifest["needs"] == ["build-and-push"]
-    assert not re.search(r"failure\(\)|always\(\)|cancelled\(\)", manifest["if"])
-
-
-def test_bump_stops_when_it_cannot_tell_the_new_version(tmp_path) -> None:
-    """With no version the tag checked was "lumier-v", which never exists."""
-    package = tmp_path / "libs/lumier"
-    package.mkdir(parents=True)
-    (package / ".bumpversion.cfg").write_text("tag_name = lumier-v{new_version}\n")
-    found = step("release-bump-version.yml", "bump-version", "Reject an existing release tag")
-    values = {"inputs.bump_type": "patch", "steps.package.outputs.directory": "libs/lumier"}
-    for bump, status in (("echo new_version=1.2.4", 0), ("exit 1", 1)):
-        result, _ = execute(found, tmp_path, values, tools={"bump2version": bump, "git": "exit 1"})
-        assert result.returncode == status, result.stdout + result.stderr
-
-
 # --- path filters ---
 
 def path_regex(pattern: str) -> re.Pattern:

@@ -120,18 +120,25 @@ fn split_comment(s: &str) -> (&str, &str) {
 
 /// Whether the workflow `text` is triggered by an untrusted event.
 pub fn untrusted_trigger(text: &str) -> Option<&'static str> {
-    // A key at any indent (`pull_request_target:`) or in a list/flow form
-    // on the `on:` line; comments are ignored.
+    // A key at any indent (`pull_request_target:`), or any word of the `on`
+    // block, however it is written; comments are ignored.
+    let mut in_on = false;
     for raw in text.lines() {
         let (line, _) = split_comment(raw);
         let t = line.trim();
+        // The next key at the left margin ends the block (a list may stand
+        // there too).
+        if line.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '"' | '\'')) {
+            in_on = line
+                .split_once(':')
+                .is_some_and(|(key, _)| unquote(key) == "on");
+        }
         for e in UNTRUSTED_EVENTS {
             let key = t.trim_start_matches("- ");
             if key == e
                 || key.strip_prefix(e).is_some_and(|r| r.starts_with(':'))
-                || (t.starts_with("on:")
-                    && t[3..]
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                || (in_on
+                    && t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
                         .any(|w| w == e))
             {
                 return Some(e);
@@ -622,6 +629,12 @@ mod tests {
             "on:\n  workflow_run:\n    workflows: [x]\n",
             "on: [push, issue_comment]\n",
             "on:\n  - workflow_run\n",
+            "on:\n- push\n- 'workflow_run'\n",
+            "on:\n  [push, pull_request_target]\n",
+            "on: [\n  push,\n  issue_comment,\n]\n",
+            "on:\n  { push: {}, pull_request_target: {} }\n",
+            "\"on\": pull_request_target\n",
+            "'on':\n  \"issue_comment\":\n    types: [created]\n",
         ] {
             let text = format!("{on}jobs:\n  a:\n    runs-on: ubuntu-latest\n");
             let p = plan_file(&text);

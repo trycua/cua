@@ -619,6 +619,36 @@ async fn the_golden_cycle_builds_when_missing_and_retires_the_old_image_when_unu
     );
 }
 
+/// A job on the first image outlasts two rebuilds.
+#[tokio::test]
+async fn an_image_still_in_use_after_two_rebuilds_is_deleted_in_the_end() {
+    let h = H::new("max_runners = 1\nwarm = 1");
+    let first = golden(&h);
+    h.warm_up().await;
+    h.pool.claim(main_job("1/1")).await.unwrap();
+    let slot = h.slot_with(Phase::Idle);
+    let pool = Arc::new(h.reopen());
+    for xcode in ["26.1", "26.2"] {
+        let mut spec = mac_spec();
+        spec.xcode = Some(xcode.into());
+        h.perf.set_golden_spec(spec);
+        h.advance(61);
+        pool.clone().golden_task().expect("a build is due").await;
+    }
+    let left = || h.spaces.checkpoints.lock().unwrap().clone();
+    let kept = first.checkpoints.iter().any(|n| left().contains(n));
+    assert!(kept, "the job's VM runs from it");
+    finish_job(&h, &slot, marks(h.clock_now()));
+    pool.tick().await;
+    h.advance(61);
+    pool.clone().golden_task().unwrap().await;
+    assert_eq!(
+        left(),
+        h.perf.golden_state().current.unwrap().checkpoints,
+        "only the current image is left"
+    );
+}
+
 fn mac_spec() -> GoldenSpec {
     GoldenSpec::basic(
         GuestOs::Macos,

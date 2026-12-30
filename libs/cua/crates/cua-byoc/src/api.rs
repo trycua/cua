@@ -154,7 +154,8 @@ pub trait CloudApi: Send + Sync + 'static {
     fn resolve(&self, target: &Target) -> Result<Connection>;
     /// Called with the target of a connect or test before its checks: a
     /// cloud that takes an API token (Hetzner) holds `target.token` for
-    /// them. Nothing is saved yet.
+    /// them ([`CloudApi::test`]), and for no other call. Nothing is saved
+    /// yet.
     fn stage_secret(&self, _target: &Target) {}
 
     /// Called after a connect's checks passed: saves what

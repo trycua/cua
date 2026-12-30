@@ -141,6 +141,7 @@ async def _execute_native_interactive(
     """Open the task's sandbox, run setup and hand it to the user."""
     from cua_bench import make
     from cua_bench.computers.remote import RemoteDesktopSession
+    from cua_bench.environment import call_function
     from cua_bench.sandboxes import explain_error, open_sandbox
     from cua_bench.targets import TargetError, resolve_env_spec
 
@@ -211,13 +212,13 @@ async def _execute_native_interactive(
             await wait_for_desktop(session)
             t0 = time.perf_counter()
             if env.setup_task_fn:
-                await env.setup_task_fn(task_cfg, session)
+                await call_function(env.setup_task_fn, task_cfg, session)
             print(f"{GREEN}✓ Setup complete in {time.perf_counter() - t0:.2f}s{RESET}")
             if trace_out:
                 shot = await _screenshot_or_none(session)
                 env.tracing.record("reset", {"task": repr(task_cfg)}, [shot] if shot else [])
             if getattr(args, "oracle", False) and env.solve_task_fn:
-                await env.solve_task_fn(task_cfg, session)
+                await call_function(env.solve_task_fn, task_cfg, session)
                 print(f"{GREEN}✓ Oracle solution ran{RESET}")
 
             await _show_display(sandbox, open_browser=_wants_browser(args))
@@ -231,7 +232,7 @@ async def _execute_native_interactive(
                 await asyncio.get_running_loop().run_in_executor(None, input)
 
             if env.evaluate_task_fn:
-                result = await env.evaluate_task_fn(task_cfg, session)
+                result = await call_function(env.evaluate_task_fn, task_cfg, session)
                 print(f"{YELLOW}✓ Evaluation result: {BOLD}{result}{RESET}")
                 if trace_out:
                     env.tracing.record("evaluate", {"result": result})

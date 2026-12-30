@@ -39,6 +39,9 @@ private final class Counter: @unchecked Sendable {
 private final class SlowMedia: SpaceStreamSession, @unchecked Sendable {
     let closing: Hold
     let closes = Counter()
+    private let lock = NSLock()
+    private var texts: [String] = []
+    var sent: [String] { lock.withLock { texts } }
 
     init(closing: Hold) {
         self.closing = closing
@@ -50,7 +53,7 @@ private final class SlowMedia: SpaceStreamSession, @unchecked Sendable {
     override func codec() -> String { "h264" }
     override func mediaSessionId() -> String { "media" }
     override func requestKeyframe() throws {}
-    override func sendText(json: String) throws {}
+    override func sendText(json: String) throws { lock.withLock { texts.append(json) } }
     override func isOpen() -> Bool { closes.value == 0 }
     override func close() async throws -> SpaceStreamStats {
         closes.add()
@@ -212,6 +215,55 @@ private func eventually(_ what: String, _ cond: @MainActor () async -> Bool) asy
         #expect(session.status == .idle)
         #expect(!session.isReconnecting)
         #expect(provider.medias.count == 1)
+    }
+
+    /// What is typed while a window reopens with `allow_activation` follows
+    /// the refused input, in order; a stop drops it all. `startsAgain`: a
+    /// start arrived while the refused transport was closing.
+    @Test(arguments: [false, true])
+    func inputDuringTheActivationReopenIsNotLost(startsAgain: Bool) async throws {
+        func typing(_ text: String) -> [InteractiveInputEvent] { [.textCommit(text)] }
+        let provider = SlowProvider(closing: false)
+        let window = StreamWindow(id: "w-1", app: "Terminal", title: "t", epoch: 1)
+        let session = LiveStreamSession(provider: provider, source: .window(window))
+        await session.start()
+        session.send(typing("refused"))
+        let sink = try #require(provider.sinks.first)
+        sink.onEvent(event: MediaEvent(kind: "input_ack", json:
+            #"{"through_sequence":1,"delivered":false,"error":{"code":"would_require_activation"}}"#))
+        await eventually("the close") { await provider.closing.arrivals == 1 }
+        session.send(typing("second"))
+        session.send(typing("third"))
+        if startsAgain { await session.start() }
+        await provider.closing.release()
+        await eventually("the reopen") { provider.medias.count == 2 }
+        let reopened = try #require(provider.medias.last)
+        await eventually("the input") { reopened.sent.count == 3 }
+        for (text, frame) in zip(["refused", "second", "third"], reopened.sent) {
+            #expect(frame.contains(text), "\(frame)")
+        }
+        session.send(typing("fourth"))
+        #expect(reopened.sent.count == 4, "input goes straight through again")
+        await session.stop()
+    }
+
+    @Test func inputTypedBeforeAStopNeverReachesTheNextStream() async throws {
+        let provider = SlowProvider(closing: false)
+        let window = StreamWindow(id: "w-1", app: "Terminal", title: "t", epoch: 1)
+        let session = LiveStreamSession(provider: provider, source: .window(window))
+        await session.start()
+        let sink = try #require(provider.sinks.first)
+        sink.onEvent(event: MediaEvent(kind: "input_ack", json:
+            #"{"through_sequence":0,"delivered":false,"error":{"code":"would_require_activation"}}"#))
+        await eventually("the close") { await provider.closing.arrivals == 1 }
+        session.send([.textCommit("old")])
+        await session.stop()
+        await session.start()
+        await provider.closing.release()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(provider.medias.count == 2)
+        #expect(provider.medias.allSatisfy { $0.sent.isEmpty })
+        await session.stop()
     }
 
     /// The Space refused input to a window until it may activate it, and the

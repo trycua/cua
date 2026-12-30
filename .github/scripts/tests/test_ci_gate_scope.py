@@ -353,7 +353,7 @@ def test_a_spaces_core_change_skips_suites_that_do_not_build_it(workflow):
     assert workflow in ignored(*SPACES_CORE)
 
 
-@pytest.mark.parametrize('workflow', ['ci-cua-sdk.yml', 'ci-cua-spaces.yml', 'ci-cua-spaces-web.yml'])
+@pytest.mark.parametrize('workflow', ['ci-cua-sdk.yml', 'ci-cua-spaces-web.yml'])
 def test_a_spaces_core_change_still_runs_the_rust_lanes_that_build_it(workflow):
     assert workflow not in ignored(*SPACES_CORE)
 

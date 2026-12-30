@@ -50,6 +50,7 @@ pub mod rootfs;
 pub mod sidecar;
 pub mod spec;
 pub mod testing;
+mod untar;
 pub mod windows;
 
 pub use auth::{normalize_registry, registry_of};

@@ -36,15 +36,6 @@ class TestCuaSandboxReleaseWiring(unittest.TestCase):
             r'(?m)^__version__ = "[^"]+"  # x-release-please-version$',
         )
 
-    def test_legacy_workflows_cannot_bump_sandbox(self) -> None:
-        workflow = (REPO_ROOT / ".github/workflows/release-bump-version.yml").read_text()
-        self.assertNotIn("          - pypi/sandbox\n", workflow)
-        self.assertNotIn('"pypi/sandbox")', workflow)
-        self.assertNotIn("id: sandbox_version", workflow)
-        self.assertNotIn("          - pypi/sandbox-apps\n", workflow)
-        auto_release = (REPO_ROOT / ".github/workflows/release-on-merge.yml").read_text()
-        self.assertNotIn('["libs/python/cua-sandbox/"]', auto_release)
-
     def test_release_branch_sync_recognizes_sandbox_and_preserves_manifest(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/release-please.yml").read_text()
         self.assertIn('"$BRANCH" != release-please--branches--*', workflow)

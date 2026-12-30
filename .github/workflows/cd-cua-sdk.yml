@@ -839,10 +839,19 @@ jobs:
           # The thin cua-cli wheel on PyPI pins these archives by SHA-256. Once
           # this version is on PyPI, a re-run keeps the published archives
           # instead of repacking them (a repack changes the bytes).
-          if [ "$CANONICAL" = true ] && curl -fsS -o /dev/null "https://pypi.org/pypi/cua-cli/$VERSION/json"; then
-            echo "::notice::cua-cli $VERSION is on PyPI: keeping the release's CLI archives"
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release --clobber \
-              --pattern "cua-cli-$VERSION-*.tar.gz" --pattern "cua-cli-$VERSION-*.zip"
+          if [ "$CANONICAL" = true ]; then
+            pypi="$(curl -sS -o /dev/null -w '%{http_code}' --retry 5 --retry-connrefused \
+              "https://pypi.org/pypi/cua-cli/$VERSION/json" || true)"
+            case "$pypi" in
+              200)
+                echo "::notice::cua-cli $VERSION is on PyPI: keeping the release's CLI archives"
+                gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release --clobber \
+                  --pattern "cua-cli-$VERSION-*.tar.gz" --pattern "cua-cli-$VERSION-*.zip" ;;
+              404) ;;
+              *)
+                echo "::error::cannot tell whether cua-cli $VERSION is on PyPI (HTTP $pypi); repacked archives would not match its checksums"
+                exit 1 ;;
+            esac
           fi
           python -m pip install --upgrade build hatchling
           python libs/cua/python/cli/build_thin_wheel.py --version "$VERSION" --archives release \
@@ -866,8 +875,7 @@ jobs:
           echo "thin cua-cli wheel: $size bytes"; test "$size" -lt 1048576
           # release-artifacts.json: this CLI + the newest Spaces app from the
           # rolling cua-install-latest manifest (scripts/install/README.md).
-          gh release download cua-install-latest --pattern release-artifacts.json \
-            --dir previous --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          .github/scripts/download_published_assets.sh cua-install-latest previous release-artifacts.json
           # Keyless Sigstore bundles next to each asset; release_manifest.py
           # lists them and install.sh / install.ps1 verify them.
           for f in release/*; do
@@ -958,6 +966,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           if ! gh release view cua-install-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # The Actions token may create a release only for an existing tag
             # (with --target, or for a new tag, the API answers 403). Push the tag
@@ -972,9 +981,18 @@ jobs:
           # The installers default to this repository (download base and the
           # Sigstore identity they verify).
           python3 scripts/install/stamp_installers.py --repo "$GITHUB_REPOSITORY" --out stamped
-          gh release upload cua-install-latest release-artifacts.json \
-            stamped/install.sh stamped/install.ps1 stamped/uninstall.sh stamped/uninstall.ps1 \
-            --clobber --repo "$GITHUB_REPOSITORY"
+          # release-artifacts.json was merged minutes ago: a Cua Spaces release or
+          # a newer CLI may have updated the feed since. Compare with the live
+          # manifest again, as cd-cua-spaces.yml does.
+          rm -f install-feed-publish/release-artifacts.json
+          python3 .github/scripts/feed_monotonic.py select-manifest \
+            release-artifacts.json install-feed-publish/release-artifacts.json \
+            --component cli --repo "$GITHUB_REPOSITORY" --tag cua-install-latest
+          if [ -f install-feed-publish/release-artifacts.json ]; then
+            gh release upload cua-install-latest install-feed-publish/release-artifacts.json \
+              stamped/install.sh stamped/install.ps1 stamped/uninstall.sh stamped/uninstall.ps1 \
+              --clobber --repo "$GITHUB_REPOSITORY"
+          fi
 
   # crates.io after the GitHub release is out, like PyPI and npm: trycua/cua
   # only, and only when the CARGO_REGISTRY_TOKEN secret (a crates.io API

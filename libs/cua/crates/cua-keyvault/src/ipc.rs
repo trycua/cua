@@ -892,17 +892,18 @@ pub async fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
     if std::fs::symlink_metadata(path).is_ok() {
         // `WouldBlock` on a non-blocking Unix connect indicates a full listen
         // backlog on a live (possibly stopped) listener, never a stale socket.
-        let busy = match tokio::net::UnixStream::connect(path).await {
-            Ok(_) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
-        };
-        if busy {
-            return Err(Error::Invalid(format!(
-                "{ALREADY_LISTENING_PREFIX}{}",
-                path.display()
-            )));
+        match tokio::net::UnixStream::connect(path).await {
+            Err(e) if cua_home::is_stale_socket(path, &e) => {
+                unlink_if_exists(parent_fd.as_fd(), file_name_c.as_c_str())?;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.into()),
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "{ALREADY_LISTENING_PREFIX}{}",
+                    path.display()
+                )));
+            }
         }
-        unlink_if_exists(parent_fd.as_fd(), file_name_c.as_c_str())?;
     }
     let try_staged = cfg!(target_os = "linux")
         || parent
@@ -1798,31 +1799,31 @@ impl KeyvaultClient {
     }
 }
 
-/// The suffix [`Error::NoVault`]'s display adds.
-const NO_VAULT_FIX: &str = "; run `cua keyvault init`";
-
-/// Maps a wire error back to [`Error`].
+/// Maps a wire error back to [`Error`]. The wire message is the error's
+/// display, so what the display adds around the message is taken off again:
+/// the rebuilt error doesn't repeat it.
 pub fn wire_to_error(e: WireError) -> Error {
+    let rebuild = |error: fn(String) -> Error| {
+        let shown = error(String::new()).to_string();
+        let inner = e.message.strip_prefix(&shown);
+        error(inner.unwrap_or(&e.message).to_string())
+    };
     match e.code.as_str() {
         "locked" => Error::Locked,
-        // The wire message is the display, which already ends with the fix;
-        // strip it so the rebuilt error doesn't repeat it.
-        "no_vault" => Error::NoVault(
-            e.message
-                .strip_suffix(NO_VAULT_FIX)
-                .unwrap_or(&e.message)
-                .to_string(),
-        ),
+        "no_vault" => {
+            let fix = Error::NoVault(String::new()).to_string();
+            Error::NoVault(e.message.strip_suffix(&fix).unwrap_or(&e.message).into())
+        }
         "disabled" => Error::Disabled,
-        "forbidden" => Error::Forbidden(e.message),
-        "presence_failed" => Error::PresenceFailed(e.message),
-        "denied" => Error::Denied(e.message),
-        "replay" | "expired" => Error::Capability(e.message),
-        "not_found" => Error::NotFound(e.message),
-        "invalid" => Error::Invalid(e.message),
-        "unsupported" => Error::Unsupported(e.message),
-        "rate_limited" => Error::RateLimited(e.message),
-        "host_effects_refused" => Error::HostEffectsRefused(e.message),
+        "forbidden" => rebuild(Error::Forbidden),
+        "presence_failed" => rebuild(Error::PresenceFailed),
+        "denied" => rebuild(Error::Denied),
+        "replay" | "expired" => rebuild(Error::Capability),
+        "not_found" => rebuild(Error::NotFound),
+        "invalid" => rebuild(Error::Invalid),
+        "unsupported" => rebuild(Error::Unsupported),
+        "rate_limited" => rebuild(Error::RateLimited),
+        "host_effects_refused" => rebuild(Error::HostEffectsRefused),
         _ => Error::Backend(e.message),
     }
 }
@@ -2121,6 +2122,27 @@ mod tests {
             drop(listener);
             std::fs::remove_file(&sock).unwrap();
         }
+    }
+
+    /// Failing to connect is no proof that nobody serves the socket.
+    #[tokio::test]
+    async fn bind_leaves_a_live_socket_it_may_not_connect_to() {
+        let base = tempfile::Builder::new()
+            .prefix("kv")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock = base.path().join("run/keyvault.sock");
+        let _live = bind(&sock).await.unwrap();
+        let mode = |m| std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            return; // root: permissions do not apply
+        }
+        bind(&sock).await.expect_err("a live socket was taken over");
+        mode(0o600);
+        tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("the first listener still answers");
     }
 
     #[tokio::test]
@@ -2524,7 +2546,7 @@ fn default_true() -> bool {
 }
 
 #[cfg(test)]
-mod no_vault_copy_tests {
+mod wire_error_tests {
     use super::*;
 
     #[test]
@@ -2540,5 +2562,34 @@ mod no_vault_copy_tests {
         };
         let back = wire_to_error(wire);
         assert_eq!(back.to_string(), e.to_string());
+    }
+
+    #[test]
+    fn an_error_reads_the_same_on_both_ends_of_the_wire() {
+        let kinds: [fn(String) -> Error; 8] = [
+            Error::Forbidden,
+            Error::PresenceFailed,
+            Error::Denied,
+            Error::NotFound,
+            Error::Invalid,
+            Error::Unsupported,
+            Error::RateLimited,
+            Error::HostEffectsRefused,
+        ];
+        let kinds = kinds.map(|kind| kind("item 7".into()));
+        let expired = Error::Capability("token expired".into());
+        for e in kinds.into_iter().chain([expired, Error::WrongCredential]) {
+            let wire = WireError {
+                code: error_code(&e).into(),
+                message: e.to_string(),
+            };
+            let back = wire_to_error(wire);
+            if matches!(e, Error::WrongCredential) {
+                // It has no code of its own.
+                assert_eq!(back.to_string(), format!("invalid: {e}"));
+            } else {
+                assert_eq!(back.to_string(), e.to_string());
+            }
+        }
     }
 }

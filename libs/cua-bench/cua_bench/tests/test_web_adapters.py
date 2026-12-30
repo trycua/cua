@@ -325,6 +325,26 @@ def test_gated_dataset_names_the_access_page(monkeypatch, tmp_path):
         datasets.hf_file("osunlp/Online-Mind2Web", "x.json", "0" * 40, gated=True)
 
 
+def test_a_damaged_cached_dataset_file_is_downloaded_again(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUA_BENCH_CACHE", str(tmp_path))
+    monkeypatch.setenv("HF_TOKEN", "hf_x")
+    good = __import__("hashlib").sha256(b"good").hexdigest()
+    downloads = []
+
+    def fetch(url, dest, sha256=None, headers=None, timeout=300):
+        downloads.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"good")
+        return dest
+
+    monkeypatch.setattr(datasets, "fetch_url", fetch)
+    path = datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good)
+    path.write_bytes(b"dam")
+    assert datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good).read_bytes() == b"good"
+    assert datasets.hf_file("o/r", "x.json", "0" * 40, sha256=good) == path
+    assert len(downloads) == 2
+
+
 def test_fetch_url_verifies_sha256(tmp_path, monkeypatch):
     src = tmp_path / "src.txt"
     src.write_text("hello")

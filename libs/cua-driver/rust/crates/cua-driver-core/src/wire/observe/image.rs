@@ -80,29 +80,39 @@ fn register<B: Os>(
 pub(crate) fn desktop_output<B: Os>(
     os: &B,
     session: Option<&str>,
+    access: &crate::capture_filter::CaptureAccess,
     prepared: (DesktopImage, RgbaFrame),
     file: Option<String>,
     observation_only: bool,
 ) -> Result<DesktopObservation, Refusal> {
+    if let Some(FrameSink::Desktop(slot)) =
+        Dispatch::frame_sink().filter(|_| observation_only && file.is_none())
+    {
+        access.verify()?;
+        os.admit_capture()?;
+        slot.try_send(Arc::new(prepared.1))
+            .map_err(|_| Refusal::failed("desktop frame receiver unavailable"))?;
+        return Ok(DesktopObservation {
+            platform: B::PLATFORM,
+            image: prepared.0,
+            shown: None,
+            file: None,
+            capture_id: None,
+            display_only: true,
+        });
+    }
     let region = prepared.0.region;
+    let target = CaptureTarget::desktop(&prepared.0.display_id, prepared.0.origin);
     desktop_response(
         B::PLATFORM,
-        os.capabilities().desktop_pixels_of_capture,
         prepared,
         file,
         observation_only,
-        || os.admit_capture().map_err(Refusal::from),
-        |png, encoded, native| {
-            register(
-                os,
-                session,
-                CaptureTarget::PrimaryDesktop,
-                png,
-                encoded,
-                native,
-                region,
-            )
+        || {
+            access.verify()?;
+            os.admit_capture().map_err(Refusal::from)
         },
+        |png, encoded, native| register(os, session, target, png, encoded, native, region),
     )
 }
 
@@ -111,7 +121,6 @@ pub(crate) fn desktop_output<B: Os>(
 /// observation-only read skips it.
 pub(crate) fn desktop_response(
     platform: Platform,
-    pixels_of_capture: bool,
     (image, frame): (DesktopImage, RgbaFrame),
     file: Option<String>,
     observation_only: bool,
@@ -132,13 +141,8 @@ pub(crate) fn desktop_response(
             (Some(shown), png)
         }
     };
-    let native = if pixels_of_capture {
-        image.original
-    } else {
-        image.screen
-    };
     let capture_id = png
-        .map(|bytes| publish(bytes, image.size, native))
+        .map(|bytes| publish(bytes, image.size, image.screen))
         .transpose()?
         .flatten();
     Ok(DesktopObservation {
@@ -169,7 +173,23 @@ pub(crate) fn window_output<B: Os>(
     if let Some(FrameSink::Window(slot)) =
         Dispatch::frame_sink().filter(|_| read.screenshot_out_file.is_none())
     {
+        read.access
+            .admit_window(os, window.pid.0, window.window.0)?;
         os.admit_capture()?;
+        Dispatch::on_replay(|| {
+            let os = os.clone();
+            let access = read.access.clone();
+            let session = read.call.session().map(str::to_owned);
+            move || {
+                !session
+                    .as_deref()
+                    .is_some_and(crate::session::is_session_ended)
+                    && access
+                        .admit_window(&os, window.pid.0, window.window.0)
+                        .is_ok()
+                    && os.admit_capture().is_ok()
+            }
+        });
         slot.try_send(Arc::new(image))
             .map_err(|_| Refusal::failed("window frame receiver unavailable"))?;
         return Ok(WindowOutput::default());
@@ -192,6 +212,8 @@ pub(crate) fn window_output<B: Os>(
             (Some(content), None, png)
         }
     };
+    read.access
+        .admit_window(os, window.pid.0, window.window.0)?;
     // Before any byte reaches the disk: the screen can lock at any moment.
     os.admit_capture()?;
     let (pid, window_id) = (window.pid.0, window.window.0);

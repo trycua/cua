@@ -17,8 +17,6 @@ use crate::Spaces;
 /// The file, in the Spaces home.
 pub const ENABLED_FILE: &str = "spawn/enabled.json";
 
-static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Woken when a Space's setting changes (the daemon's channel loop waits on
 /// it).
 pub static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -41,11 +39,27 @@ fn load(home: &Path) -> BTreeMap<String, u64> {
         .spaces
 }
 
+/// Changes the saved settings as they are now, one change at a time across
+/// this home's processes (the daemon, the app, an SDK). `change` says whether
+/// it changed anything. A file that can't be read is an error, never "none":
+/// saving over it would turn every other Space's setting off.
+fn update(
+    home: &Path,
+    change: impl FnOnce(&mut BTreeMap<String, u64>) -> bool,
+) -> crate::Result<()> {
+    let p = path(home);
+    let _lock = crate::state_file::lock(&p)?;
+    let mut spaces = crate::state_file::read::<File>(&p)?
+        .unwrap_or_default()
+        .spaces;
+    if change(&mut spaces) {
+        save(home, &spaces)?;
+    }
+    Ok(())
+}
+
 fn save(home: &Path, spaces: &BTreeMap<String, u64>) -> std::io::Result<()> {
     let p = path(home);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let tmp = p.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(
         &tmp,
@@ -80,18 +94,13 @@ impl Spaces {
     /// Turns child Spaces on or off for registered Space `id`.
     pub fn set_children(&self, id: &str, on: bool) -> crate::Result<()> {
         let at = self.created_at(id);
-        {
-            let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let mut all = load(self.home_dir());
-            let changed = if on {
+        update(self.home_dir(), |all| {
+            if on {
                 all.insert(id.to_owned(), at) != Some(at)
             } else {
                 all.remove(id).is_some()
-            };
-            if changed {
-                save(self.home_dir(), &all)?;
             }
-        }
+        })?;
         CHANGED.notify_waiters();
         Ok(())
     }
@@ -115,12 +124,19 @@ impl Spaces {
 
     /// Drops the settings of Spaces that are no longer registered.
     pub fn forget_children_of_gone(&self, registered: &std::collections::BTreeSet<String>) {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut all = load(self.home_dir());
-        let before = all.len();
-        all.retain(|id, _| registered.contains(id));
-        if all.len() != before {
-            let _ = save(self.home_dir(), &all);
+        if load(self.home_dir())
+            .keys()
+            .all(|id| registered.contains(id))
+        {
+            return;
+        }
+        let r = update(self.home_dir(), |all| {
+            let before = all.len();
+            all.retain(|id, _| registered.contains(id));
+            all.len() != before
+        });
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "the child settings of deleted Spaces were kept");
         }
     }
 }

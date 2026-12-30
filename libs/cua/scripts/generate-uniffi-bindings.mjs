@@ -63,7 +63,9 @@ import {
 import { homedir, tmpdir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { postprocessKotlin } from "./uniffi-kotlin-postprocess.mjs"
 import { postprocessPython } from "./uniffi-python-postprocess.mjs"
+import { postprocessTypeScript } from "./uniffi-typescript-postprocess.mjs"
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const cuaRoot = resolve(scriptDirectory, "..")
@@ -128,6 +130,7 @@ function normalizeTypeScript(name, source) {
     }
     output = output.replace(needle, 'import lib from "./node-runtime.js";')
   }
+  if (name === `${CRATE}.ts`) output = postprocessTypeScript(output)
   return output
 }
 
@@ -171,7 +174,10 @@ function fingerprint() {
   for (const path of [
     "VERSION",
     "scripts/generate-uniffi-bindings.mjs",
+    "scripts/uniffi-kotlin-postprocess.mjs",
     "scripts/uniffi-python-postprocess.mjs",
+    "scripts/uniffi-secret-fields.mjs",
+    "scripts/uniffi-typescript-postprocess.mjs",
     "typescript/package-lock.json",
   ]) {
     add(join(cuaRoot, path))
@@ -352,8 +358,8 @@ try {
       bindgen(library, "kotlin", out)
       const relative = "ai/cua/sdk/cua_sdk.kt"
       applyGroup(kotlinRoot, {
-        [`src/main/kotlin/${relative}`]: normalizeWhitespace(
-          readFileSync(join(out, relative), "utf8"),
+        [`src/main/kotlin/${relative}`]: postprocessKotlin(
+          normalizeWhitespace(readFileSync(join(out, relative), "utf8")),
         ),
       })
     }

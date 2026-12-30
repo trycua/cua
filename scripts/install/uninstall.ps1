@@ -396,12 +396,21 @@ function Remove-CuaCredentials {
     }
 }
 
+# The programs install.ps1 puts next to cua.exe, and old copies it could not
+# delete because they were running.
+function Get-CuaCliHelpers([string]$Bin) {
+    $programs = 'cua\.exe|cua-netgw\.exe|cua-spacesd-linux-(aarch64|x86_64)'
+    return @(Get-ChildItem -LiteralPath $Bin -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne 'cua.exe' -and $_.Name -match "^($programs)(\.old-[0-9a-f]{32})?$" } | ForEach-Object { $_.FullName })
+}
+
 function Remove-CuaCli {
     foreach ($exe in Get-CuaCliCandidates) {
         if (-not (Test-Path -LiteralPath $exe)) { continue }
         if (Test-CuaCli $exe) {
-            Remove-CuaPath $exe
             $bin = Split-Path -Parent $exe
+            Remove-CuaPath $exe
+            foreach ($helper in Get-CuaCliHelpers $bin) { Remove-CuaPath $helper }
             Remove-EmptyDirectory $bin
             Remove-EmptyDirectory (Split-Path -Parent $bin)
             if (-not $NoModifyPath) { Remove-FromUserPath $bin }
@@ -559,6 +568,7 @@ function Invoke-OtherUninstaller([string]$Name, [string]$Url) {
 }
 
 function Invoke-CuaUninstall {
+    if ($Prefix) { $Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix) }
     $script:Cua = Find-Cua
     $entry = Get-AppUninstallEntry
     $cuaHome = Get-CuaHome

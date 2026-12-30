@@ -19,6 +19,7 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
         | "get_recording_state"
         | "check_for_update"
         | "health_report"
+        | "screen_lock"
         | "probe" => "r0",
         "click"
         | "hover"
@@ -38,6 +39,7 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
         | "set_agent_cursor"
         | "clipboard_write" => "r1",
         "clipboard_read"
+        | "active_context"
         | "list_apps"
         | "list_windows"
         | "debug_window_info"

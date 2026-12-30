@@ -166,6 +166,8 @@ interface Session {
   setup: TeleportSetup | null;
   /** The browser profile chosen in the setup sheet; null reads the default. */
   profile: string | null;
+  /** The app `profile` belongs to. */
+  profileOf: string | null;
 }
 
 /** An image the grid shows (an icon or a live preview), by what it asks for. */
@@ -203,6 +205,8 @@ export class TeleportStore {
   private session: Session | null = null;
   /** Bumped by every open and close: answers for an older picker are dropped. */
   private generation = 0;
+  /** Bumped when the review is left or its profile changes: a check or a list of sites asked for before is dropped. */
+  private reviewing = 0;
   private view: TeleportSession | null = null;
   private images = new Map<string, string | null>();
   private imagesView: ReadonlyMap<string, string | null> = new Map();
@@ -281,7 +285,22 @@ export class TeleportStore {
   send(event: PickerEvent): void {
     const s = this.session;
     if (!s) return;
-    this.patch({ state: pickerReduce(this.core, s.state, event), ...(event.type === "back" && s.setup ? { setup: null } : {}) });
+    const state = pickerReduce(this.core, s.state, event);
+    const leaves = event.type === "back" && s.state.step === "consent";
+    if (leaves) this.reviewing++;
+    this.patch({
+      state,
+      ...(leaves ? { setup: null, readingSites: false, vault: null } : {}),
+      // A profile is one browser's: another app starts from its own.
+      ...(state.entry && state.entry.id !== s.profileOf ? { profile: null, profileOf: state.entry.id } : {}),
+    });
+  }
+
+  /** From here on: whether the picker, its review and the profile are still the ones there now. */
+  private reviewWatch(): () => boolean {
+    const opened = this.generation;
+    const review = ++this.reviewing;
+    return () => this.generation === opened && this.reviewing === review;
   }
 
   /** Adds native picker paths to these options; returns a recoverable error, if any. */
@@ -326,6 +345,7 @@ export class TeleportStore {
       runId: null,
       setup: null,
       profile: null,
+      profileOf: null,
     };
     this.publish();
     const opened = ++this.generation;
@@ -450,8 +470,7 @@ export class TeleportStore {
     const s = this.session;
     const provider = s?.state.entry?.providerId;
     if (!s || !provider) return;
-    const opened = this.generation;
-    const live = () => this.generation === opened;
+    const live = this.reviewWatch();
     // A browser that sends its sign-ins: what it needs is checked, in words,
     // before the sites are listed (which asks for Touch ID) or anything is read.
     if (this.view?.frame.review?.needsDomains && BROWSERS.has(provider)) {
@@ -516,9 +535,9 @@ export class TeleportStore {
     const s = this.session;
     const provider = s?.state.entry?.providerId;
     if (!s?.setup || !provider) return;
-    const opened = this.generation;
+    const live = this.reviewWatch();
     this.patch({ setup: { ...s.setup, checking: true } });
-    await this.checkSetup(provider, s.profile, () => this.generation === opened);
+    await this.checkSetup(provider, s.profile, live);
   }
 
   /** Chooses the browser profile, then checks that one. */
@@ -534,9 +553,9 @@ export class TeleportStore {
     const s = this.session;
     const provider = s?.state.entry?.providerId;
     if (!s?.setup || !provider || s.setup.blocked) return;
-    const opened = this.generation;
+    const live = this.reviewWatch();
     this.patch({ setup: null });
-    await this.loadSites(provider, () => this.generation === opened);
+    await this.loadSites(provider, live);
   }
 
   /** Without Full Disk Access, send open tabs only: back to the options with
@@ -716,6 +735,7 @@ export class TeleportStore {
       runId: null,
       setup: null,
       profile: null,
+      profileOf: null,
     };
     this.publish();
   }

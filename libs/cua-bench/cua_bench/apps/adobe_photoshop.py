@@ -6,11 +6,14 @@ import asyncio
 import shlex
 from typing import TYPE_CHECKING, Optional
 
-from ._shell import posix_path, windows_arg
+from ._shell import posix_path, powershell, windows_start_newest
 from .registry import App, install, launch, uninstall
 
 if TYPE_CHECKING:
     from .registry import BoundApp
+
+#: Below Program Files; the directory is named after the version.
+_WINDOWS_PROGRAM = "Adobe\\Adobe Photoshop*\\Photoshop.exe"
 
 
 class AdobePhotoshop(App):
@@ -126,6 +129,7 @@ wine64 Photoshop.exe "$@"
 """
 
         await self.session.run_command(
+            "mkdir -p ~/Desktop ~/.local/share/applications && "
             f"printf %s {shlex.quote(launcher_script)} > ~/Desktop/photoshop.sh && "
             f"chmod +x ~/Desktop/photoshop.sh",
             check=False,
@@ -164,8 +168,9 @@ Terminal=false
         )
 
         if file_path:
-            # Convert Linux path to Windows path for WINE
-            cmd += f" {shlex.quote(f'Z:{file_path}')}"
+            # WINE has the Linux path on drive Z. The shell expands "~" only at the
+            # start of a word, so the path gets its own.
+            cmd = f'file={posix_path(file_path)}; {cmd} "Z:$file"'
 
         await self.session.run_command(f"{cmd} &", check=False)
         await asyncio.sleep(8)  # Photoshop takes longer to start via WINE
@@ -206,8 +211,10 @@ Terminal=false
         # For WinArena-style tasks, Photoshop is typically pre-installed
         # This just verifies it exists
         result = await self.session.run_command(
-            'if exist "%ProgramFiles%\\Adobe\\Adobe Photoshop*\\Photoshop.exe" '
-            "(echo FOUND) else (echo NOT_FOUND)",
+            powershell(
+                f'if (Test-Path "$env:ProgramFiles\\{_WINDOWS_PROGRAM}") '
+                "{ 'FOUND' } else { 'NOT_FOUND' }"
+            ),
             check=False,
         )
 
@@ -228,13 +235,9 @@ Terminal=false
         file_path: Optional[str] = None,
     ) -> None:
         """Launch Photoshop on Windows."""
-        # Find Photoshop executable
-        cmd = 'start "" "%ProgramFiles%\\Adobe\\Adobe Photoshop 2024\\Photoshop.exe"'
-
-        if file_path:
-            cmd += f" {windows_arg(file_path)}"
-
-        await self.session.run_command(cmd, check=False)
+        await self.session.run_command(
+            windows_start_newest(_WINDOWS_PROGRAM, file_path or None), check=False
+        )
         await asyncio.sleep(5)
 
     @uninstall("windows")

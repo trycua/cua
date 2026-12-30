@@ -80,6 +80,8 @@ assume_yes=0
 tmp=""
 failed=0
 cua_bin=""
+nl="
+"
 
 say() { printf '%s\n' "$*"; }
 info() { printf 'cua-uninstall: %s\n' "$*"; }
@@ -95,7 +97,8 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+# HUP (the terminal closed) too: dash runs no EXIT trap for a signal without one.
+trap 'exit 130' HUP INT TERM
 
 # ---------------------------------------------------------------- arguments
 
@@ -1116,17 +1119,34 @@ EOF
     fi
 }
 
+# The programs install.sh puts next to the CLI, which finds them there.
+CLI_HELPERS="cua-vz cua-netgw cua-microvm-init cua-spacesd-linux-aarch64 cua-spacesd-linux-x86_64"
+
 remove_cli() {
+    cli_dirs=""
+    kept_dirs="$nl"
     while IFS= read -r cli; do
         [ -n "$cli" ] || continue
         [ -e "$cli" ] || [ -L "$cli" ] || continue
         if is_cua_cli "$cli"; then
             rm_path "$cli"
+            cli_dirs="$cli_dirs${cli%/*}$nl"
         else
             info "leaving $cli (not the Cua CLI)"
+            kept_dirs="$kept_dirs${cli%/*}$nl"
         fi
     done <<EOF
 $(cli_candidates)
+EOF
+    # They go with our CLI, unless another cua stays in that folder.
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        case "$kept_dirs" in *"$nl$dir$nl"*) continue ;; esac
+        for name in $CLI_HELPERS; do
+            rm_path "$dir/$name"
+        done
+    done <<EOF
+$(printf '%s' "$cli_dirs" | awk '!seen[$0]++')
 EOF
 }
 
@@ -1143,7 +1163,7 @@ shared_bin_dirs() {
 
 clean_profiles() {
     [ "$no_modify_path" = 0 ] || return 0
-    shared="$(shared_bin_dirs | tr '\n' ' ')"
+    shared="$(shared_bin_dirs)"
     seen_profiles=" "
     for profile in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.zshrc" "$HOME/.bash_profile" "$HOME/.bashrc" "$HOME/.profile" "$config_home/fish/config.fish"; do
         [ -f "$profile" ] || continue
@@ -1157,19 +1177,26 @@ clean_profiles() {
             continue
         fi
         edited="$tmp/profile.edited"
-        awk -v marker="$MARKER" -v shared="$shared" '
-            function dir_of(line, d) {
+        # The folders go through the environment: -v would read their backslashes.
+        CUA_SHARED_DIRS="$shared" awk -v marker="$MARKER" '
+            # The folder as install.sh was given it, without the escapes it wrote.
+            function dir_of(line, d, out) {
                 d = line
-                if (sub(/^export PATH="/, "", d)) { sub(/:\$PATH"$/, "", d); return d }
-                if (sub(/^fish_add_path "/, "", d)) { sub(/"$/, "", d); return d }
-                return ""
+                if (sub(/^export PATH="/, "", d)) sub(/:\$PATH"$/, "", d)
+                else if (sub(/^fish_add_path "/, "", d)) sub(/"$/, "", d)
+                out = ""
+                while (match(d, /\\[\\"$`]/)) {
+                    out = out substr(d, 1, RSTART - 1) substr(d, RSTART + 1, 1)
+                    d = substr(d, RSTART + 2)
+                }
+                return out d
             }
             function is_path_line(line) {
-                return line ~ /^export PATH="[^"]*:\$PATH"$/ || line ~ /^fish_add_path "[^"]*"$/
+                return line ~ /^export PATH="([^"\\]|\\.)*:\$PATH"$/ || line ~ /^fish_add_path "([^"\\]|\\.)*"$/
             }
             { lines[NR] = $0 }
             END {
-                n = split(shared, kept, " ")
+                n = split(ENVIRON["CUA_SHARED_DIRS"], kept, "\n")
                 for (k = 1; k <= n; k++) keep[kept[k]] = 1
                 i = 1
                 while (i <= NR) {

@@ -42,6 +42,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth_log::Reason;
+use crate::connector::ConnectorClient;
 use crate::directory::MachineRecord;
 use crate::grants::TicketInfo;
 use crate::oidc::{Identity, OidcValidator, TokenError};
@@ -367,6 +368,19 @@ impl Relay {
         Ok(who)
     }
 
+    /// The account and the chat behind the remote gateway's token
+    /// ([`crate::connector`]). The only way a request may turn one into them.
+    pub(crate) async fn connector_for_token(
+        &self,
+        oidc: &OidcValidator,
+        token: &str,
+    ) -> Result<(Identity, ConnectorClient), TokenError> {
+        let (who, client) = oidc.validate_connector(token).await?;
+        self.admit(&who)
+            .map_err(|Erased| oidc.refusal(token, Reason::AccountErased, ERASED.to_owned()))?;
+        Ok((who, client))
+    }
+
     /// The machine behind a machine token, which acts for its owner.
     pub(crate) fn machine_for_token(&self, token: &str) -> Option<MachineRecord> {
         let owner = self.directory.machine_for_token(token)?.owner.id;
@@ -541,6 +555,7 @@ mod tests {
             for (line, code) in text.lines().enumerate() {
                 assert!(
                     !code.contains("oidc.validate(")
+                        && !code.contains("oidc.validate_connector(")
                         && !code.contains("directory.machine_for_token("),
                     "{name}:{} accepts a credential past the erasure check",
                     line + 1

@@ -125,10 +125,10 @@ class Unity(App):
         # Find Unity Editor (typically in ~/Unity/Hub/Editor/<version>/Editor/)
         cmd = "unityhub"
 
+        # Either option takes the path of the project.
+        option = "-createProject" if create_project else "-projectPath"
         if project_path:
-            cmd = f"unity-editor -projectPath {posix_path(project_path)}"
-            if create_project:
-                cmd += " -createProject"
+            cmd = f"unity-editor {option} {posix_path(project_path)}"
             if batch_mode:
                 cmd += " -batchmode"
             if quit:
@@ -143,7 +143,7 @@ class Unity(App):
     async def uninstall_linux(self: "BoundApp", **kwargs) -> None:
         """Uninstall Unity from Linux."""
         await self.session.run_command(
-            "sudo apt-get remove -y unityhub && " "rm -f ~/Desktop/UnityHub",
+            "sudo apt-get remove -y unityhub && rm -f ~/Desktop/UnityHub.desktop",
             check=False,
         )
 
@@ -184,14 +184,13 @@ class Unity(App):
         quit: bool = False,
     ) -> None:
         """Launch Unity on Windows."""
+        # Either option takes the path of the project.
+        option = "-createProject" if create_project else "-projectPath"
         if project_path:
             # Launch Unity Editor directly with project
             # Find Unity Editor path (default location)
             cmd = '"%ProgramFiles%\\Unity\\Hub\\Editor\\2022.3.0f1\\Editor\\Unity.exe"'
-            cmd += f" -projectPath {windows_arg(project_path)}"
-
-            if create_project:
-                cmd += " -createProject"
+            cmd += f" {option} {windows_arg(project_path)}"
             if batch_mode:
                 cmd += " -batchmode"
             if quit:
@@ -199,7 +198,8 @@ class Unity(App):
             if execute_method:
                 cmd += f" -executeMethod {windows_arg(execute_method)}"
 
-            await self.session.run_command(f"start /B {cmd}", check=False)
+            # `start` takes its first quoted argument as the window title.
+            await self.session.run_command(f'start "" /B {cmd}', check=False)
         else:
             # Launch Unity Hub
             await self.session.run_command(
@@ -246,7 +246,7 @@ class Unity(App):
 
         if with_shortcut:
             await self.session.run_command(
-                'ln -sf "/Applications/Unity Hub.app" ~/Desktop/UnityHub',
+                'ln -sfn "/Applications/Unity Hub.app" ~/Desktop/UnityHub',
                 check=False,
             )
 
@@ -261,13 +261,12 @@ class Unity(App):
         quit: bool = False,
     ) -> None:
         """Launch Unity on macOS."""
+        # Either option takes the path of the project.
+        option = "-createProject" if create_project else "-projectPath"
         if project_path:
             # Launch Unity Editor with project
             cmd = 'open -a "/Applications/Unity/Hub/Editor/2022.3.0f1/Unity.app" --args'
-            cmd += f" -projectPath {posix_path(project_path)}"
-
-            if create_project:
-                cmd += " -createProject"
+            cmd += f" {option} {posix_path(project_path)}"
             if batch_mode:
                 cmd += " -batchmode"
             if quit:

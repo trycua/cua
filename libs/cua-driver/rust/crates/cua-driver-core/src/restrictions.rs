@@ -3,6 +3,10 @@
 
 //! A rule is evaluated in its original document. In particular the allow
 //! list of a session cannot fill a hole in the driver's allow list.
+mod admission;
+mod excluded_apps;
+pub use excluded_apps::ExcludedAppsPolicy;
+pub(crate) use excluded_apps::{excluded_target, Exclusions};
 mod manifest;
 pub(crate) mod offline;
 mod startup;
@@ -243,7 +247,11 @@ impl Restrictions {
     ) -> Result<Decision, String> {
         use Decision::*;
         let denial = |explicit| {
-            if !self.rules.iter().any(|r| matches!(r, Rule::Manifest(_))) {
+            if !self
+                .rules
+                .iter()
+                .any(|r| matches!(r, Rule::Manifest(m) if m.capabilities().is_some()))
+            {
                 format!("Permission denied: tool '{tool}' denied by policy")
             } else if explicit {
                 format!("capability manifest denies tool '{tool}'")
@@ -284,7 +292,11 @@ impl Restrictions {
                     grouped = true;
                     ceiling = ceiling.max(layer.evaluate(tool, args, facts)?);
                 }
-                Rule::Manifest(m) if !disabled && !m.permits(tool, args, facts) => {
+                Rule::Manifest(m)
+                    if !disabled
+                        && m.capabilities()
+                            .is_some_and(|c| !c.permits(tool, args, facts)) =>
+                {
                     return Err(denial(false))
                 }
                 _ => {}
@@ -326,12 +338,12 @@ impl Restrictions {
                     _ => false,
                 }))
     }
-    fn manifests(&self) -> Box<dyn Iterator<Item = &manifest::Resources> + '_> {
+    fn manifests(&self) -> Box<dyn Iterator<Item = &manifest::CapabilityManifest> + '_> {
         Box::new(self.rules.iter().flat_map(
-            |rule| -> Box<dyn Iterator<Item = &manifest::Resources> + '_> {
+            |rule| -> Box<dyn Iterator<Item = &manifest::CapabilityManifest> + '_> {
                 match rule {
                     Rule::Layer(layer) => layer.manifests(),
-                    Rule::Manifest(m) => Box::new(std::iter::once(m.as_ref())),
+                    Rule::Manifest(m) => Box::new(m.capabilities().into_iter()),
                     _ => Box::new(std::iter::empty()),
                 }
             },
@@ -376,11 +388,15 @@ impl Restrictions {
         Ok(())
     }
     pub fn parse(source: &str) -> Result<Self, String> {
-        let doc: Value = serde_yaml_ng::from_str(source).map_err(|e| e.to_string())?;
+        // Parse through a YAML mapping so duplicate keys cannot erase an exclusion.
+        let raw: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(source).map_err(|e| e.to_string())?;
+        let mut doc = serde_json::to_value(raw).map_err(|e| e.to_string())?;
         if !doc.as_object().is_some_and(|o| !o.is_empty()) {
             return Err("expected a nonempty restrictions document".into());
         }
-        let policy: Self = if doc.get("allow").is_some()
+        let excluded = doc.as_object_mut().and_then(|o| o.remove("excluded_apps"));
+        let mut policy: Self = if doc.get("allow").is_some()
             || doc.get("deny").is_some()
             || doc.get("ask").is_some()
         {
@@ -394,6 +410,11 @@ impl Restrictions {
         } else {
             serde_json::from_value(doc).map_err(|e| e.to_string())?
         };
+        if let Some(value) = excluded {
+            policy = policy.with_excluded_apps(
+                serde_json::from_value(value).map_err(|e| format!("invalid excluded_apps: {e}"))?,
+            )?;
+        }
         for rule in &policy.rules {
             if let Rule::Tool {
                 tool, constraints, ..

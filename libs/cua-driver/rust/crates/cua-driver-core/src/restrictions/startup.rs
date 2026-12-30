@@ -95,31 +95,9 @@ pub(crate) fn configured_mode() -> (bool, Result<PermissionMode, String>) {
 pub const POLICY_FILE_ENV: &str = "CUA_DRIVER_POLICY_FILE";
 pub const MANAGED_POLICY_FILE_ENV: &str = "CUA_DRIVER_MANAGED_POLICY_FILE";
 type Layer = Result<Option<Arc<Restrictions>>, String>;
-/// Read and parse one policy file, returning its source beside the rules.
-pub(super) fn load_policy_file(path: &Path) -> Result<(String, Restrictions), String> {
-    if !matches!(
-        path.extension().and_then(|s| s.to_str()),
-        Some("yaml" | "yml" | "json")
-    ) {
-        return Err(format!(
-            "expected a YAML or JSON policy file: {}",
-            path.display()
-        ));
-    }
-    let source = std::fs::read_to_string(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => format!(
-            "configured permission policy path does not exist: {}",
-            path.display()
-        ),
-        _ => format!("read policy {}: {e}", path.display()),
-    })?;
-    let policy = Restrictions::parse(&source)
-        .map_err(|e| format!("invalid policy {}: {e}", path.display()))?;
-    Ok((source, policy))
-}
 fn load_policy(key: &str) -> Layer {
     std::env::var_os(key)
-        .map(|path| load_policy_file(Path::new(&path)).map(|(_, policy)| Arc::new(policy)))
+        .map(|path| Restrictions::from_policy_file(Path::new(&path)).map(Arc::new))
         .transpose()
 }
 /// The driver's built-in restrictions narrowed by each policy layer.
@@ -181,6 +159,13 @@ fn base_policy() -> Result<&'static Restrictions, String> {
     .as_ref()
     .map_err(Clone::clone)
 }
+pub(crate) fn exclusion_documents() -> Result<Vec<String>, String> {
+    Ok(base_policy()?
+        .exclusions()
+        .map(|rules| rules.document_ids())
+        .unwrap_or_default())
+}
+
 pub fn configured_restrictions() -> Result<Restrictions, String> {
     let mode = configured_permission_mode()?;
     let manifest = configured_capability_manifest()?;

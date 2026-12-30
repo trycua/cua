@@ -482,7 +482,7 @@ impl Dispatch {
             .map_or(Ok(()), |owner| owner.check(self.mode))
     }
 
-    fn stopped(&self) -> Option<&'static str> {
+    pub(crate) fn stopped(&self) -> Option<&'static str> {
         self.owner.as_ref()?.stopped.get().copied()
     }
 

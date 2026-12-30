@@ -733,7 +733,6 @@ SYNC_REFS: List[Tuple[str, str, str]] = [
     ("rust-test", "ci-cua-sdk.yml", "CUA_ENV_TEST_SANDBOX: \"1\""),
     ("web:apps/cua-spaces-web", "ci-cua-spaces-web.yml", "pnpm install --frozen-lockfile"),
     ("web:apps/cua-spaces-web", "ci-cua-spaces-web.yml", "run: pnpm typecheck"),
-    ("web:apps/cua-spaces", "ci-cua-spaces.yml", "- run: pnpm typecheck"),
     ("web:libs/typescript", "ci-lint-typescript.yml", "pnpm -C libs/typescript typecheck"),
     ("web:libs/typescript", "ci-lint-typescript.yml", "pnpm -C libs/typescript format:check"),
     # The standalone workflows for spdx, lockfiles, actionlint, larger runners, image refs, Python lint and

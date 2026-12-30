@@ -384,6 +384,19 @@ pub fn create_private_dirs(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// Whether the Unix socket at `path`, which refused a connection with `err`,
+/// is a leftover nobody serves: only then may a new server remove it. Any
+/// other failure (no permission, a full backlog, no free descriptor) says
+/// nothing about the server, which may well be alive.
+#[cfg(unix)]
+pub fn is_stale_socket(path: &Path, err: &io::Error) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+    ) || std::fs::metadata(path).is_ok_and(|m| !m.file_type().is_socket())
+}
+
 /// Opens `path` with `opts` without following a symlink at its last
 /// component. What was opened is what the returned handle's metadata says, so
 /// a caller that checks it there leaves no gap between check and use. On Unix

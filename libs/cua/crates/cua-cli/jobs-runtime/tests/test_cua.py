@@ -5,9 +5,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 RUNTIME = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RUNTIME))
+import _cua_entry  # noqa: E402
 import cua  # noqa: E402
 from cua import checkpoint  # noqa: E402
 
@@ -367,6 +369,33 @@ class Entry(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("cua: child.py exited with status 4", r.stderr)
 
+    def test_gangs_on_one_host_do_not_share_a_hostfile(self):
+        tmp = Path(self.tmp.name) / "tmp"
+        tmp.mkdir()
+
+        def cluster(port):
+            env = dict(CUA_RANK="1", CUA_WORLD_SIZE="2", CUA_PEERS=f"127.0.0.1:{port},127.0.0.1:{port + 2}",
+                       CUA_JOB_DATA=str(tmp / "d"))
+            with mock.patch.dict(os.environ, env):
+                return cua.Cluster.from_env()
+
+        with mock.patch.object(tempfile, "tempdir", str(tmp)), mock.patch.dict(os.environ):
+            written = []
+            for port in (47000, 48000):
+                c = cluster(port)
+                _cua_entry.export_launch_env(c)
+                written.append((Path(os.environ["MLX_HOSTFILE"]), c._mlx_hostfile()))
+            for path, want in written:
+                self.assertEqual(json.loads(path.read_text()), want)
+
+    def test_the_hostfile_goes_with_the_run(self):
+        tmp = Path(self.tmp.name) / "tmp"
+        tmp.mkdir()
+        r = self.run_entry(str(self.job), "launches", CUA_RANK="1", CUA_WORLD_SIZE="2", TMPDIR=str(tmp),
+                           CUA_PEERS="127.0.0.1:47000,127.0.0.1:47002", CUA_JOB_DATA=str(Path(self.tmp.name) / "d"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(tmp.glob("cua-mlx-hostfile-*")), [])
+
     def test_non_file_result_is_json(self):
         res = Path(self.tmp.name) / "result"
         r = self.run_entry(str(self.job), "plain", CUA_JOB_DATA=str(Path(self.tmp.name) / "d"),
@@ -374,6 +403,13 @@ class Entry(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(untar(res)["result.json"]), {"ok": True})
         self.assertFalse((Path(self.tmp.name) / "d" / "result.json").exists())  # not in data_dir
+
+    def test_a_string_result_that_is_not_a_path_is_json(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(tempfile, "tempdir", d):
+            for value in ("", "x" * 5000, "a\0b"):
+                out = Path(_cua_entry._result_path(value))
+                self.assertEqual(out.name, "result.json")
+                self.assertEqual(json.loads(out.read_text()), value)
 
     def test_parameters_with_defaults_get_no_cluster(self):
         res = Path(self.tmp.name) / "result"

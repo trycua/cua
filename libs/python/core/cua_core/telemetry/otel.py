@@ -128,19 +128,32 @@ _EXPORT_HEADERS = frozenset(
 )
 
 
+#: Seconds an export may take. Without it the host application's
+#: ``OTEL_EXPORTER_OTLP_TIMEOUT`` decides how long the process hangs at exit.
+_EXPORT_TIMEOUT_SECONDS = 5
+
+
 def _exporter_session() -> Any:
-    """An HTTP session that never sends the host application's OTLP credentials.
+    """An HTTP session that sends nothing once telemetry is off, and never the
+    host application's OTLP credentials.
 
     The exporters merge ``OTEL_EXPORTER_OTLP_HEADERS`` (and the per-signal
     variants) into every request, even when they are given explicit headers, and
     pick up a client certificate or an authenticated session from other
     ``OTEL_*`` variables. Those belong to the application's own collector, so
     everything but the headers of the export itself is dropped here.
+
+    The readers export on a timer and at exit, so what was recorded before an
+    opt-out is dropped here too.
     """
     import requests
 
     class ExportSession(requests.Session):
         def send(self, request: Any, **kwargs: Any) -> Any:
+            if not telemetry_enabled_from_env():
+                dropped = requests.Response()
+                dropped.status_code = 200  # anything else is retried or logged
+                return dropped
             for name in list(request.headers):
                 if name.lower() not in _EXPORT_HEADERS:
                     del request.headers[name]
@@ -153,27 +166,26 @@ def _exporter_session() -> Any:
 def _initialize_otel() -> bool:
     """Initialize OpenTelemetry components.
 
-    Returns True if initialization succeeded, False otherwise.
+    Returns True if telemetry is on and initialized, False otherwise.
     Thread-safe via lock.
     """
     global _initialized, _init_failed, _meter, _tracer, _meter_provider, _tracer_provider
     global _operation_duration, _operations_total, _errors_total
     global _concurrent_operations, _tokens_total
 
-    if _initialized:
-        return True
     if _init_failed:
         return False
+    if not is_otel_enabled():  # also after an opt-out in a running process
+        logger.debug("OpenTelemetry disabled")
+        return False
+    if _initialized:
+        return True
 
     with _init_lock:
         # Double-check after acquiring lock
         if _initialized:
             return True
         if _init_failed:
-            return False
-
-        if not is_otel_enabled():
-            logger.debug("OpenTelemetry disabled")
             return False
 
         try:
@@ -204,6 +216,7 @@ def _initialize_otel() -> bool:
             # Set up metrics
             metric_exporter = OTLPMetricExporter(
                 endpoint=f"{endpoint}/v1/metrics",
+                timeout=_EXPORT_TIMEOUT_SECONDS,
                 session=_exporter_session(),
             )
             metric_reader = PeriodicExportingMetricReader(
@@ -221,6 +234,7 @@ def _initialize_otel() -> bool:
             # Set up tracing
             trace_exporter = OTLPSpanExporter(
                 endpoint=f"{endpoint}/v1/traces",
+                timeout=_EXPORT_TIMEOUT_SECONDS,
                 session=_exporter_session(),
             )
             _tracer_provider = TracerProvider(resource=resource)
@@ -281,16 +295,14 @@ def _initialize_otel() -> bool:
 
 def _shutdown_otel() -> None:
     """Shutdown OpenTelemetry providers gracefully."""
-    global _meter_provider, _tracer_provider
-
-    try:
-        if _meter_provider is not None:
-            _meter_provider.shutdown()
-        if _tracer_provider is not None:
-            _tracer_provider.shutdown()
-        logger.debug("OpenTelemetry shutdown complete")
-    except Exception as e:
-        logger.debug(f"Error during OpenTelemetry shutdown: {e}")
+    # Each on its own: a metrics export that fails must not lose the last spans.
+    for provider in (_meter_provider, _tracer_provider):
+        if provider is None:
+            continue
+        try:
+            provider.shutdown()
+        except Exception as e:
+            logger.debug(f"Error during OpenTelemetry shutdown: {type(e).__name__}")
 
 
 def _get_sdk_version() -> str:
@@ -476,7 +488,7 @@ def create_span(
             _yielded = True
             try:
                 yield span
-            except Exception:
+            except BaseException:  # also a cancelled call
                 span.set_status(StatusCode.ERROR)
                 raise
     except Exception as e:
@@ -523,7 +535,7 @@ def instrument_async(
                 try:
                     result = await func(*args, **kwargs)
                     return result
-                except Exception as e:
+                except BaseException as e:  # also a cancelled call
                     status = "error"
                     error_type = type(e).__name__
                     raise
@@ -585,7 +597,7 @@ def instrument_sync(
                 try:
                     result = func(*args, **kwargs)
                     return result
-                except Exception as e:
+                except BaseException as e:  # also a cancelled call
                     status = "error"
                     error_type = type(e).__name__
                     raise

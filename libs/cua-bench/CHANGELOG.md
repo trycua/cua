@@ -1,5 +1,54 @@
 # Changelog
 
+## [0.4.72](https://github.com/trycua/cua/compare/bench-v0.4.71...bench-v0.4.72) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench:** repair WinArena grading, the VM server, app installers and trace overlays ([#11375](https://github.com/trycua/cua/issues/11375)) ([feb03a3](https://github.com/trycua/cua/commit/feb03a361e807883a903ea48e1a5f9a907520ae4))
+
+## [0.4.71](https://github.com/trycua/cua/compare/bench-v0.4.70...bench-v0.4.71) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-bench-s1:** stop endless detached runs, false scores and lost results ([#11364](https://github.com/trycua/cua/issues/11364)) ([44e318e](https://github.com/trycua/cua/commit/44e318e0f5009c9c853479b1e76f2ffdbb8d9ba1))
+
+## [0.4.70](https://github.com/trycua/cua/compare/bench-v0.4.69...bench-v0.4.70) (2026-12-30)
+
+
+### Bug Fixes
+
+* **python,bench:** repair template copies, upload ownership checks, telemetry, grading and app launches ([#11347](https://github.com/trycua/cua/issues/11347)) ([0c6b7c9](https://github.com/trycua/cua/commit/0c6b7c9527747fda42bbd6f8a96f8726583dc28c))
+
+## [0.4.69](https://github.com/trycua/cua/compare/bench-v0.4.68...bench-v0.4.69) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.89 ([#11336](https://github.com/trycua/cua/issues/11336)) ([741c08d](https://github.com/trycua/cua/commit/741c08d1806d6cbbf7a910098f7c8e9954fb281d))
+
+## [0.4.68](https://github.com/trycua/cua/compare/bench-v0.4.67...bench-v0.4.68) (2026-12-30)
+
+
+### Bug Fixes
+
+* **security:** bump pyarrow to &gt;=26.0.1 for GHSA-9v8h-qqgm-4m35 ([#11328](https://github.com/trycua/cua/issues/11328)) ([4d56e9b](https://github.com/trycua/cua/commit/4d56e9b66aaeb6da40c49728ef0396e742a3cfa6))
+
+## [0.4.67](https://github.com/trycua/cua/compare/bench-v0.4.66...bench-v0.4.67) (2026-12-30)
+
+
+### Bug Fixes
+
+* **bench,sdk:** correct lost scores, unreachable traces and dropped input ([#11322](https://github.com/trycua/cua/issues/11322)) ([4568edd](https://github.com/trycua/cua/commit/4568edd170f78f87b7f319dc5a6afbbc49063232))
+
+## [0.4.66](https://github.com/trycua/cua/compare/bench-v0.4.65...bench-v0.4.66) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume,cua-bench:** never resume a stale VM state, and keep traces of failed runs ([#11302](https://github.com/trycua/cua/issues/11302)) ([9fa3edc](https://github.com/trycua/cua/commit/9fa3edcc472d815fbfc00acf727b5daea369d0f4))
+
 ## [0.4.65](https://github.com/trycua/cua/compare/bench-v0.4.64...bench-v0.4.65) (2026-12-29)
 
 

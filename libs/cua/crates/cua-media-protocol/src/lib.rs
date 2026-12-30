@@ -484,6 +484,29 @@ pub enum InteractiveInputEvent {
     },
 }
 
+impl InteractiveInputEvent {
+    /// Text commits that type `text`, each within
+    /// [`MAX_INTERACTIVE_INPUT_TEXT_BYTES`].
+    pub fn text_commits(mut text: &str) -> Vec<Self> {
+        let mut commits = Vec::new();
+        while !text.is_empty() {
+            let (head, rest) =
+                text.split_at(text.floor_char_boundary(MAX_INTERACTIVE_INPUT_TEXT_BYTES));
+            commits.push(Self::TextCommit { text: head.into() });
+            text = rest;
+        }
+        commits
+    }
+
+    /// Bytes this event counts towards [`MAX_INTERACTIVE_INPUT_TEXT_BYTES`].
+    pub fn text_bytes(&self) -> usize {
+        match self {
+            Self::TextCommit { text } => text.len(),
+            _ => 0,
+        }
+    }
+}
+
 /// A contiguous input sequence. Small batches amortize framing and JSON costs
 /// without replacing live pointer/scroll samples with automation gestures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -494,6 +517,39 @@ pub struct InteractiveInputBatch {
 }
 
 impl InteractiveInputBatch {
+    /// Cuts `events` into lists within the limits of one batch, in order.
+    /// The server refuses a batch over them whole, and the sequence with it.
+    pub fn split_events(events: Vec<InteractiveInputEvent>) -> Vec<Vec<InteractiveInputEvent>> {
+        let mut batches = Vec::new();
+        let mut batch = Vec::new();
+        let mut text_bytes = 0;
+        for event in events {
+            let pieces = match &event {
+                InteractiveInputEvent::TextCommit { text }
+                    if text.len() > MAX_INTERACTIVE_INPUT_TEXT_BYTES =>
+                {
+                    InteractiveInputEvent::text_commits(text)
+                }
+                _ => vec![event],
+            };
+            for piece in pieces {
+                let bytes = piece.text_bytes();
+                if batch.len() >= MAX_INTERACTIVE_INPUT_EVENTS
+                    || text_bytes + bytes > MAX_INTERACTIVE_INPUT_TEXT_BYTES
+                {
+                    batches.push(std::mem::take(&mut batch));
+                    text_bytes = 0;
+                }
+                text_bytes += bytes;
+                batch.push(piece);
+            }
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+        batches
+    }
+
     /// Validate transport-level bounds and return the batch's final sequence.
     pub fn validate(&self) -> Result<u64, String> {
         if self.events.is_empty() {

@@ -81,6 +81,25 @@ struct Shared {
     stop: AtomicBool,
 }
 
+/// A flap's outage. The path is whole again when it goes, also when the
+/// flap is cancelled in the middle of one.
+struct Outage(Arc<Shared>);
+
+impl Outage {
+    fn start(sh: &Arc<Shared>) -> Outage {
+        sh.sever.store(true, Ordering::SeqCst);
+        sh.epoch.fetch_add(1, Ordering::SeqCst);
+        sh.stats.resets.fetch_add(1, Ordering::Relaxed);
+        Outage(sh.clone())
+    }
+}
+
+impl Drop for Outage {
+    fn drop(&mut self) {
+        self.0.sever.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A running proxy.
 pub struct Proxy {
     shared: Arc<Shared>,
@@ -117,6 +136,9 @@ impl Proxy {
                 if sh.stop.load(Ordering::SeqCst) {
                     return;
                 }
+                // Before the check, and before the target is dialed: a reset
+                // from here on is one of this connection too.
+                let epoch = sh.epoch.load(Ordering::SeqCst);
                 if sh.sever.load(Ordering::SeqCst) {
                     sh.stats.refused.fetch_add(1, Ordering::Relaxed);
                     drop(client);
@@ -124,7 +146,7 @@ impl Proxy {
                 }
                 let sh2 = sh.clone();
                 tokio::spawn(async move {
-                    let _ = connection(sh2, client, target).await;
+                    let _ = connection(sh2, client, target, epoch).await;
                 });
             }
         });
@@ -169,18 +191,17 @@ impl Proxy {
     }
 
     /// Resets the path every `every_ms` (a random value in the range) for
-    /// `down_ms`, until the proxy stops. Returns a handle to cancel.
+    /// `down_ms`, until the proxy stops. Returns a handle to cancel, which
+    /// also ends an outage.
     pub fn flap(&self, every_ms: (u64, u64), down_ms: (u64, u64)) -> tokio::task::JoinHandle<()> {
         let sh = self.shared.clone();
         tokio::spawn(async move {
-            let rnd = |r: (u64, u64)| r.0 + rand::random::<u64>() % (r.1.saturating_sub(r.0) + 1);
+            let rnd = |r: (u64, u64)| rand::random_range(r.0..=r.1.max(r.0));
             while !sh.stop.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(rnd(every_ms))).await;
-                sh.sever.store(true, Ordering::SeqCst);
-                sh.epoch.fetch_add(1, Ordering::SeqCst);
-                sh.stats.resets.fetch_add(1, Ordering::Relaxed);
+                let outage = Outage::start(&sh);
                 tokio::time::sleep(Duration::from_millis(rnd(down_ms))).await;
-                sh.sever.store(false, Ordering::SeqCst);
+                drop(outage);
             }
         })
     }
@@ -200,12 +221,16 @@ impl Drop for Proxy {
     }
 }
 
-async fn connection(sh: Arc<Shared>, client: TcpStream, target: SocketAddr) -> std::io::Result<()> {
+async fn connection(
+    sh: Arc<Shared>,
+    client: TcpStream,
+    target: SocketAddr,
+    epoch: u64,
+) -> std::io::Result<()> {
     let upstream = TcpStream::connect(target).await?;
     let _ = client.set_nodelay(true);
     let _ = upstream.set_nodelay(true);
     sh.stats.connections.fetch_add(1, Ordering::Relaxed);
-    let epoch = sh.epoch.load(Ordering::SeqCst);
     let (cr, cw) = client.into_split();
     let (ur, uw) = upstream.into_split();
     let a = pump(sh.clone(), cr, uw, true, epoch);
@@ -405,6 +430,51 @@ mod tests {
         p.sever(false);
         let mut c3 = TcpStream::connect(p.listen).await.unwrap();
         assert!(rt(&mut c3).await < Duration::from_millis(200));
+        p.stop();
+    }
+
+    /// On one thread, so the outage begins between the dial and its end.
+    #[tokio::test]
+    async fn an_outage_reaches_a_connection_that_is_still_being_made() {
+        let p = Proxy::start("127.0.0.1:0".parse().unwrap(), echo().await)
+            .await
+            .unwrap();
+        let idle = Arc::strong_count(&p.shared);
+        let mut c = TcpStream::connect(p.listen).await.unwrap();
+        while Arc::strong_count(&p.shared) == idle {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(p.stats().2, 0, "still dialing the target");
+        p.sever(true);
+        c.write_all(b"ping").await.unwrap();
+        let mut b = [0u8; 4];
+        let r = tokio::time::timeout(Duration::from_secs(2), c.read(&mut b)).await;
+        assert!(matches!(r, Ok(Ok(0)) | Ok(Err(_))), "{r:?}");
+        p.stop();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_flap_during_its_outage_brings_the_path_back() {
+        let p = Proxy::start("127.0.0.1:0".parse().unwrap(), echo().await)
+            .await
+            .unwrap();
+        let flap = p.flap((0, 0), (60_000, 60_000));
+        let severed = |on: bool| {
+            let sh = p.shared.clone();
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                while sh.sever.load(Ordering::SeqCst) != on {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        severed(true).await.expect("the outage began");
+        flap.abort();
+        severed(false).await.expect("the path is back");
+        let mut c = TcpStream::connect(p.listen).await.unwrap();
+        c.write_all(b"ping").await.unwrap();
+        let mut b = [0u8; 4];
+        c.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ping");
         p.stop();
     }
 

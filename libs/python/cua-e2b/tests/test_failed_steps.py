@@ -274,6 +274,21 @@ async def test_a_fork_whose_record_cannot_be_saved_is_deleted(backend, monkeypat
     assert fork.deleted and not backend.machines[sb.sandbox_id].deleted
 
 
+async def test_a_failed_fork_reports_why_when_it_cannot_be_deleted_either(backend, monkeypatch):
+    sb = await AsyncSandbox.create()
+
+    def refuse(sandbox_id, **fields):
+        raise _backend.StateFileError("the state file is damaged")
+
+    async def kill(self, **opts):
+        raise Transport("the daemon went away")
+
+    monkeypatch.setattr(backend, "annotate", refuse)
+    monkeypatch.setattr(AsyncSandbox, "kill", kill)
+    [error] = await sb.fork()
+    assert isinstance(error, _backend.StateFileError)
+
+
 async def test_creating_an_existing_volume_returns_it(backend):
     first = await AsyncVolume.create("data")
     await first.write_file("a.txt", "kept")

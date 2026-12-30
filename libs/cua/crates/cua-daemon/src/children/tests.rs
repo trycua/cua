@@ -943,6 +943,7 @@ async fn bridge_reap_and_reconcile_skip_unchanged_and_deleted_home() {
         "local:root",
         "local:child",
         &super::budget::Ask {
+            spaces: 1,
             vcpus: 1,
             memory_mb: 512,
             usd_per_hour: 0.1,
@@ -1595,6 +1596,7 @@ async fn a_space_whose_record_cannot_be_read_starts_nothing() {
 async fn a_tree_that_cannot_be_counted_has_no_room() {
     let w = world();
     let ask = super::budget::Ask {
+        spaces: 1,
         vcpus: 1,
         memory_mb: 512,
         usd_per_hour: 0.0,
@@ -1655,6 +1657,8 @@ async fn a_child_in_a_cloud_without_a_price_is_refused() {
 /// A runtime whose Spaces are names, and whose starts and forks wait for `open`.
 struct Engine {
     instances: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The ones that were stopped.
+    stopped: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Forks under way or done.
     forks: std::sync::atomic::AtomicUsize,
     open: tokio::sync::watch::Sender<bool>,
@@ -1664,6 +1668,7 @@ impl Engine {
     fn new(open: bool) -> Arc<Self> {
         Arc::new(Self {
             instances: std::sync::Mutex::new(["a".to_owned(), "root".to_owned()].into()),
+            stopped: Default::default(),
             forks: Default::default(),
             open: tokio::sync::watch::channel(open).0,
         })
@@ -1671,6 +1676,7 @@ impl Engine {
 
     fn instance(&self, name: &str) -> cua_sandbox_core::LocalInstance {
         self.instances.lock().unwrap().insert(name.into());
+        self.stopped.lock().unwrap().remove(name);
         cua_sandbox_core::LocalInstance {
             name: name.into(),
             backend: "qemu".into(),
@@ -1703,8 +1709,12 @@ impl cua_sandbox_core::LocalRuntime for Engine {
         open.wait_for(|o| *o).await.unwrap();
         Ok(self.instance(&spec.name))
     }
-    async fn stop(&self, _: &str) -> cua_sandbox_core::RuntimeResult<()> {
+    async fn stop(&self, name: &str) -> cua_sandbox_core::RuntimeResult<()> {
+        self.stopped.lock().unwrap().insert(name.into());
         Ok(())
+    }
+    fn power_control(&self, _: &str) -> Option<cua_sandbox_core::PowerControl> {
+        Some(cua_sandbox_core::PowerControl::Stop)
     }
     async fn resume(
         &self,
@@ -1733,6 +1743,9 @@ impl cua_sandbox_core::LocalRuntime for Engine {
         &self,
         name: &str,
     ) -> cua_sandbox_core::RuntimeResult<cua_sandbox_core::InstanceStatus> {
+        if self.stopped.lock().unwrap().contains(name) {
+            return Ok(cua_sandbox_core::InstanceStatus::Stopped);
+        }
         if self.instances.lock().unwrap().contains(name) {
             Ok(cua_sandbox_core::InstanceStatus::Running)
         } else {
@@ -1751,9 +1764,8 @@ impl cua_sandbox_core::LocalRuntime for Engine {
     }
 }
 
-/// A world on `engine` whose Space `name` has a sandbox to fork.
-fn forkable(engine: &Arc<Engine>, name: &str) -> World {
-    let w = world_on(vec![], Some(engine.clone()));
+/// The state file of a sandbox `name` of `w`.
+fn save_sandbox(w: &World, name: &str, cpus: Option<u32>, memory_mb: Option<u64>, status: &str) {
     w.shared
         .runtime
         .sandboxes()
@@ -1764,7 +1776,9 @@ fn forkable(engine: &Arc<Engine>, name: &str) -> World {
                 runtime_type: "qemu".into(),
                 host: "127.0.0.1".into(),
                 api_port: 1,
-                status: "running".into(),
+                cpu_count: cpus,
+                memory_mb,
+                status: status.into(),
                 created_at: "2026-01-01T00:00:00+00:00".into(),
                 extra: [("services".to_string(), serde_json::json!({}))]
                     .into_iter()
@@ -1773,7 +1787,86 @@ fn forkable(engine: &Arc<Engine>, name: &str) -> World {
             },
         ))
         .unwrap();
+}
+
+/// A world on `engine` whose Space `name` has a sandbox to fork.
+fn forkable(engine: &Arc<Engine>, name: &str) -> World {
+    let w = world_on(vec![], Some(engine.clone()));
+    save_sandbox(&w, name, None, None, "running");
     w
+}
+
+/// A stopped child holds no vCPUs and no memory; a suspended one keeps its
+/// memory. Both still count as Spaces.
+#[test]
+fn a_stopped_child_gives_its_room_back() {
+    let engine = Engine::new(true);
+    let w = world_on(vec![], Some(engine));
+    save_sandbox(&w, "a", Some(4), Some(8192), "running");
+    save_sandbox(&w, "a1", Some(4), Some(8192), "suspended");
+    save_sandbox(&w, "b", Some(4), Some(8192), "stopped");
+    let u = super::tree_usage(&w.shared, "local:root").unwrap();
+    assert_eq!((u.spaces, u.vcpus, u.memory_mb), (3, 8, 2 * 8192));
+}
+
+/// Room a stopped child gave back may be another's by now: it starts again
+/// only when it fits, with the children that start with it.
+#[tokio::test]
+async fn a_stopped_child_starts_only_within_its_trees_budget() {
+    let engine = Engine::new(true);
+    let w = world_on(vec![], Some(engine.clone()));
+    // a and its child a1 are off; b holds 10 of the tree's 16 vCPUs.
+    for (name, cpus, status) in [
+        ("a", 4, "stopped"),
+        ("a1", 4, "stopped"),
+        ("b", 10, "running"),
+    ] {
+        engine.instance(name);
+        if status == "stopped" {
+            engine.stopped.lock().unwrap().insert(name.into());
+        }
+        save_sandbox(&w, name, Some(cpus), Some(1024), status);
+    }
+    let cap = mint(&w.shared, "local:root", "local:root", 0);
+    let c = SpaceServiceClient::new(channel(&w.shared, "local:root").await);
+    let start = |space: &str| {
+        let mut c = c.clone();
+        let call = with(
+            &cap,
+            pb::CallSpaceToolRequest {
+                name: "start_space".into(),
+                arguments_json: serde_json::json!({ "space": space }).to_string(),
+            },
+        );
+        async move { c.call_space_tool(call).await }
+    };
+    let state = |id: &str| w.shared.runtime.spaces().power_of(id).1;
+
+    let e = start("a").await.unwrap_err();
+    assert_eq!(e.code(), Code::ResourceExhausted, "{e}");
+    assert_eq!(
+        (state("local:a"), state("local:a1")),
+        ("stopped".into(), "stopped".into())
+    );
+
+    // The child alone fits, and holds its room once it runs.
+    let r = start("local:a1").await.unwrap().into_inner();
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(state("local:a1"), "running");
+    assert_eq!(
+        super::tree_usage(&w.shared, "local:root").unwrap().vcpus,
+        14
+    );
+    let budget = &w.shared.children.as_deref().unwrap().budget;
+    assert_eq!(
+        budget.reserved("local:root").vcpus,
+        0,
+        "nothing stays reserved"
+    );
+
+    // One that runs needs no room to be started again.
+    let r = start("b").await.unwrap().into_inner();
+    assert!(!r.is_error, "{r:?}");
 }
 
 /// An agent home forks itself: the fork is its child, and not a home with the

@@ -9,6 +9,14 @@ use cua_agent_setup::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// A sign-in already waiting in this process is not started twice, and
+/// `cargo test` runs these tests in one process: they take turns.
+#[cfg(unix)]
+fn one_sign_in_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct T {
     _dir: tempfile::TempDir,
     home: PathBuf,
@@ -1640,6 +1648,7 @@ fn sign_in_is_refused_without_a_sign_in_an_install_or_agent_commands() {
 #[cfg(unix)]
 #[test]
 fn sign_in_runs_the_agents_own_login_and_detect_sees_it() {
+    let _one = one_sign_in_test();
     let mut t = T::new();
     let bin = t.home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -1673,6 +1682,7 @@ fn sign_in_runs_the_agents_own_login_and_detect_sees_it() {
 #[cfg(unix)]
 #[test]
 fn claude_code_signs_in_with_its_own_login_and_a_failing_one_says_why() {
+    let _one = one_sign_in_test();
     let mut t = T::new();
     let bin = t.home.join("bin");
     let log = t.home.join("claude-argv.log");
@@ -1720,6 +1730,7 @@ fn claude_code_signs_in_with_its_own_login_and_a_failing_one_says_why() {
 #[cfg(target_os = "macos")]
 #[test]
 fn hermes_signs_in_in_terminal() {
+    let _one = one_sign_in_test();
     let mut t = T::new();
     let bin = t.home.join("bin");
     let log = t.home.join("osascript.log");
@@ -1744,6 +1755,7 @@ fn hermes_signs_in_in_terminal() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_sign_in_that_waits_does_not_block_another_agents() {
+    let _one = one_sign_in_test();
     let mut t = T::new();
     let bin = t.home.join("bin");
     let (asked, answered) = (t.home.join("asked"), t.home.join("answered"));

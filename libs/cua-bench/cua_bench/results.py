@@ -354,7 +354,7 @@ def harbor_trial_fields(
     if reward is not None:
         rewards = {"reward": reward}
         if isinstance(evaluation, dict):
-            numeric = {k: v for k, v in evaluation.items() if isinstance(v, (int, float))}
+            numeric = {str(k): v for k, v in evaluation.items() if isinstance(v, (int, float))}
             rewards.update(numeric)
     provider, _, name = (model or "").rpartition("/")
     trial = f"{task}_v{variant}" + (f"_a{attempt}" if attempt else "")

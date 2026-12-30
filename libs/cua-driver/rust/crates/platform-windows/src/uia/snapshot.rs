@@ -140,6 +140,23 @@ impl RetainedElement {
         std::mem::forget(element);
         focused
     }
+
+    /// The AutomationId of the element that contains this one.
+    pub(crate) fn parent_automation_id(&self) -> Option<String> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        // SAFETY: this retained reference owns the interface for the call.
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
+        });
+        let read = super::nav::with_client(|client| unsafe {
+            let walker = client.automation.ControlViewWalker().ok()?;
+            let parent = walker.GetParentElement(&*element).ok()?;
+            Some(parent.CurrentAutomationId().ok()?.to_string())
+        });
+        read.ok().flatten()
+    }
 }
 
 /// The element's own HWND or that of its nearest raw-view ancestor with one.

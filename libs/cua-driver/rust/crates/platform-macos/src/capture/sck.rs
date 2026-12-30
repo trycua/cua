@@ -18,7 +18,7 @@ use super::{
     RgbaFrame,
 };
 use crate::windows::{describe_window, WindowBounds, WindowDescription};
-use cua_driver_core::image_utils::capped_dimensions;
+use cua_driver_core::{image_utils::capped_dimensions, CaptureFilter};
 use objc2::rc::autoreleasepool;
 use screencapturekit::{
     cg::CGRect,
@@ -296,42 +296,126 @@ fn held_blank(shot: &anyhow::Result<Shot>) -> bool {
     shot.as_ref().is_ok_and(|shot| is_transparent(&shot.frame))
 }
 
-/// Capture the main display, without the overlay window `leave_out`.
+/// The list of applications is a snapshot. Reusing one could omit a newly
+/// launched protected app. Keep the window allowlist and app denylist in the
+/// same SCContentFilter, even when the selected display is virtual.
+fn filtered_display(
+    id: u32,
+    leave_out: &[u32],
+    cap: u32,
+    policy: &CaptureFilter,
+    gave_up: &AtomicBool,
+) -> anyhow::Result<Shot> {
+    use screencapturekit::shareable_content::SCRunningApplication;
+    policy.validate()?;
+    let listed = list(true)?;
+    anyhow::ensure!(!gave_up.load(Ordering::Acquire), GIVEN_UP);
+    let content = listed
+        .content
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no shareable content"))?;
+    let display = display_of(content, id).ok_or_else(|| anyhow::anyhow!("display changed"))?;
+    let excluded = |app: &SCRunningApplication| {
+        let pid = u32::try_from(app.process_id()).ok();
+        let bundle = app.bundle_identifier();
+        let name = app.application_name();
+        policy.excludes(pid, [bundle.as_str(), name.as_str()])
+    };
+    let builder = SCContentFilter::create().with_display(&display);
+    let mut filter = if policy.include_window_ids.is_empty() {
+        let apps = content.applications();
+        let blocked: Vec<_> = apps
+            .iter()
+            .filter(|app| {
+                // exceptingWindows would re-include the overlay. Exclude its
+                // owner for this frame when the overlay is visible.
+                excluded(app)
+                    || (!leave_out.is_empty() && app.process_id() == std::process::id() as i32)
+            })
+            .collect();
+        let protected = || -> anyhow::Result<()> {
+            let windows = super::visibility::surfaces(policy)?;
+            anyhow::ensure!(
+                windows.iter().filter(|w| !policy.allows(w)).all(|w| blocked
+                    .iter()
+                    .any(|app| Some(app.process_id() as u32) == w.pid)),
+                "WindowServer and ScreenCaptureKit disagree about protected applications"
+            );
+            Ok(())
+        };
+        protected()?;
+        let mut native = builder.with_excluding_applications(&blocked, &[]).build();
+        native.set_include_menu_bar(false);
+        let shot = take_display(&display, &native, cap)?;
+        protected()?;
+        return Ok(shot);
+    } else {
+        let windows = content.windows();
+        let included: Vec<_> = windows
+            .iter()
+            .filter(|w| {
+                policy.allows_window(w.window_id().into())
+                    && !leave_out.contains(&w.window_id())
+                    && w.owning_application().is_some_and(|app| !excluded(&app))
+            })
+            .collect();
+        anyhow::ensure!(
+            !included.is_empty(),
+            "no allowed window on the requested display"
+        );
+        builder.with_including_windows(&included).build()
+    };
+    filter.set_include_menu_bar(false);
+    take_display(&display, &filter, cap)
+}
+
+fn take_display(display: &SCDisplay, filter: &SCContentFilter, cap: u32) -> anyhow::Result<Shot> {
+    let scale = f64::from(filter.point_pixel_scale());
+    let frame = bounds(display.frame());
+    let native = (pixels(frame.width, scale)?, pixels(frame.height, scale)?);
+    take(filter, native, None, Some(cap))
+}
+
+/// Capture the selected display, excluding all of the overlay windows.
 ///
 /// `SCScreenshotManager.captureImage(in:)` would need no list, but macOS
 /// keeps the image of every call alive for the life of the process.
 pub(super) fn display(
-    leave_out: Option<u32>,
+    id: core_graphics::display::CGDirectDisplayID,
+    leave_out: &[u32],
     cap: u32,
+    policy: Option<&CaptureFilter>,
     gave_up: &AtomicBool,
 ) -> anyhow::Result<Shot> {
-    on_list(false, gave_up, |content| {
-        let Some(display) = display_of(content, displays::main_id()) else {
+    if let Some(policy) = policy {
+        return filtered_display(id, leave_out, cap, policy, gave_up);
+    }
+    on_list(!leave_out.is_empty(), gave_up, |content| {
+        let Some(display) = display_of(content, id) else {
             return Ok(None);
         };
-        let overlay = match leave_out {
-            None => None,
-            Some(id) => {
-                let own = describe_window(id)
-                    .is_some_and(|window| u32::try_from(window.pid) == Ok(std::process::id()));
-                anyhow::ensure!(own, "overlay window {id} is not owned by this process");
-                let mut windows = content.windows().into_iter();
-                match windows.find(|window| window.window_id() == id) {
-                    None => return Ok(None),
-                    overlay => overlay,
-                }
+        let mut overlays = Vec::new();
+        if !leave_out.is_empty() {
+            let windows = content.windows();
+            for &id in leave_out {
+                let Some(window) = windows.iter().find(|w| w.window_id() == id) else {
+                    return Ok(None);
+                };
+                let owner = window.owning_application().map(|app| app.process_id());
+                anyhow::ensure!(
+                    owner == Some(std::process::id() as i32),
+                    "overlay window {id} is not owned by this process"
+                );
+                overlays.push(window.clone());
             }
-        };
+        }
         let mut filter = SCContentFilter::create()
             .with_display(&display)
-            .with_excluding_windows(&overlay.iter().collect::<Vec<_>>())
+            .with_excluding_windows(&overlays.iter().collect::<Vec<_>>())
             .build();
         // As `screencapture` does.
         filter.set_include_menu_bar(true);
-        let scale = f64::from(filter.point_pixel_scale());
-        let frame = bounds(display.frame());
-        let native = (pixels(frame.width, scale)?, pixels(frame.height, scale)?);
-        take(&filter, native, None, Some(cap)).map(Some)
+        take_display(&display, &filter, cap).map(Some)
     })
 }
 

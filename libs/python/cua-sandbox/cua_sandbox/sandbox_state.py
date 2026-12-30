@@ -188,6 +188,7 @@ def save(
     cpu_count: Optional[int] = None,
     arch: Optional[str] = None,
     network: Optional[str] = None,
+    owned_files: Optional[list[str]] = None,
     status: str = "running",
 ) -> None:
     """Write or overwrite the state file for a local sandbox."""
@@ -212,6 +213,7 @@ def save(
         "cpu_count": cpu_count,
         "arch": arch,
         "network": network,
+        "owned_files": owned_files,
         "status": status,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -247,6 +249,24 @@ def update(name: str, **fields: Any) -> None:
             return
         data.update(fields)
         _write(path, data)
+
+
+def mark_stopped(seen: dict) -> Optional[str]:
+    """Record that the sandbox of ``seen``, a record from :func:`list_all`, is
+    not running, unless its record changed since: a suspend that finished
+    meanwhile has to stay a suspend, or nothing would resume its snapshot.
+
+    Returns the status it has now, None when it was deleted.
+    """
+    path = _state_path(seen["name"])
+    if not _check_dir(path.parent) or not _check_file(path):
+        return None
+    with _exclusive(path.parent):
+        data = _read(path)
+        if data == seen:
+            data = {**seen, "status": "stopped"}
+            _write(path, data)
+    return data.get("status", "unknown") if data else None
 
 
 def delete(name: str) -> None:

@@ -11,12 +11,15 @@ import contextlib
 import io
 import json
 import os
+import selectors
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -147,6 +150,13 @@ class RunBenchTest(TempDirTest):
         self.assertTrue(row["passed"])
         self.assertFalse(row["excluded"])
 
+    def test_the_row_says_when_the_weekly_window_resets(self) -> None:
+        quota = {"seven_day": 0.96, "seven_day_resets_at": 1791257400.0}
+        self.patch(rb, "merge_quota", return_value=quota)
+        row = self.attempt()
+        self.assertEqual(row["quota_seven_day_after"], 0.96)
+        self.assertEqual(row["quota_seven_day_resets_at"], 1791257400.0)
+
     def test_evaluator_that_crashes_is_run_again_not_scored(self) -> None:
         row = self.attempt(CRASHING)
         self.assertTrue(row["excluded"])
@@ -275,6 +285,188 @@ class RunPilotTest(TempDirTest):
         with mock.patch.object(sys, "argv", argv), self.assertRaises(OSError):
             run_pilot.main()
         killed.assert_called_once_with(4242)
+
+
+class PilotResumeTest(TempDirTest):
+    """Running the same command again finishes what an interrupted run left."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import mcp_preflight
+
+        self.results = self.tmp / "results.jsonl"
+        self.attempts: list[int] = []
+        self.args = argparse.Namespace(
+            out=self.tmp, arms=["cua-driver-mcp"], budget_usd=30.0, no_agent=False, build_dir=None,
+            idle_min=0, max_idle_wait_h=0, model="m", effort="high", no_sentinel=True,
+        )  # fmt: skip
+        self.patch(mcp_preflight, "live_check", return_value=(True, ""))
+        self.patch(run_pilot, "environment_manifest", return_value={})
+        self.patch(run_pilot, "_load_compare")
+
+    def schedule(self) -> int:
+        entry = {"arm": "cua-driver-mcp", "task": "P", "run_index": 1, "order_index": 0}
+        tasks = {"P": run_pilot.Task("P", "bench", 60, [])}
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            return run_pilot.run_schedule(self.args, tasks, [entry])
+
+    def play(self, *outcomes: str) -> None:
+        """Replace the trials with these outcomes: a status, or "interrupt"."""
+        script = iter(outcomes)
+
+        def trial(_args, _compare, task, arm, run_index, order_index, *_rest) -> dict:
+            self.attempts.append(order_index)
+            status = next(script)
+            if status == "interrupt":
+                raise KeyboardInterrupt("STOP file")
+            return self.row(status, order_index)
+
+        self.patch(run_pilot, "run_trial", side_effect=trial)
+
+    def row(self, status: str, order_index: int = 0) -> dict:
+        return {
+            "trial_id": f"{order_index:03d}", "arm": "cua-driver-mcp", "task": "P", "run_index": 1,
+            "status": status, "excluded": status == "infra_error", "passed": False, "wall_s": 1,
+            "steps": 1, "est_cost_usd": 0.5,
+        }  # fmt: skip
+
+    def statuses(self) -> list[tuple[str, int]]:
+        rows = [json.loads(line) for line in self.results.read_text().splitlines()]
+        return [(row["status"], row.get("attempt", 1)) for row in rows]
+
+    def test_a_trial_interrupted_before_its_row_runs_again(self) -> None:
+        idle = self.patch(run_pilot, "wait_for_idle", return_value=None)  # the STOP file
+        self.assertEqual(self.schedule(), 0)
+        self.assertEqual(self.schedule(), 0)
+        self.assertEqual(idle.call_count, 2)
+        self.assertFalse(self.results.exists())
+
+    def test_an_interrupted_retry_is_the_only_attempt_repeated(self) -> None:
+        self.play("infra_error", "interrupt", "completed")
+        self.schedule()
+        self.assertEqual(self.statuses(), [("infra_error", 1)])
+        self.schedule()
+        self.schedule()
+        self.assertEqual(self.attempts, [0, 1000, 1000])
+        self.assertEqual(self.statuses(), [("infra_error", 1), ("completed", 2)])
+
+    def test_a_row_cut_short_by_a_crash_is_run_again(self) -> None:
+        self.results.write_text(json.dumps(self.row("completed"))[:40])
+        self.play("completed")
+        self.schedule()
+        self.assertEqual(self.statuses(), [("completed", 1)])
+
+    def test_a_second_runner_leaves_the_directory_alone(self) -> None:
+        self.play("completed")
+        held = run_pilot.core.lock_run(self.tmp)
+        self.addCleanup(held.close)
+        self.assertEqual(self.schedule(), 2)
+        self.assertEqual(self.attempts, [])
+
+    def test_launching_apps_leaves_no_log_file_open(self) -> None:
+        compare = mock.Mock()
+        compare.expand_placeholders.side_effect = lambda raw, _variables: raw
+        compare._resolve_executable.side_effect = lambda command: command
+        logs = []
+
+        def popen(*_args, stdout, **_kwargs) -> mock.Mock:
+            logs.append(stdout)
+            self.assertFalse(stdout.closed)
+            return mock.Mock(pid=4242, poll=mock.Mock(return_value=None))
+
+        self.patch(run_pilot.subprocess, "Popen", side_effect=popen)
+        self.patch(run_pilot.desktop, "record_or_reap")
+        self.patch(run_pilot.time, "sleep")
+        run_pilot.launch_apps(
+            compare, {"apps": [{"id": "a", "command": ["a"]}]}, {"bundle": "/"}, {}, self.tmp
+        )
+        self.assertEqual([log.closed for log in logs], [True])
+
+
+class FixtureServerTest(TempDirTest):
+    def _read_port(
+        self, server: subprocess.Popen[bytes], stderr_log: Path, limit: float = 10.0
+    ) -> int:
+        assert server.stdout is not None
+        fd = server.stdout.fileno()
+        buf = bytearray()
+        deadline = time.monotonic() + limit
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while b"\n" not in buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    stderr = stderr_log.read_text(errors="replace").strip()
+                    self.fail(
+                        f"fixture_server did not report a port within {limit}s "
+                        f"(rc={server.poll()}, stdout={bytes(buf)!r}, stderr={stderr!r})"
+                    )
+                if selector.select(min(remaining, 0.25)):
+                    chunk = os.read(fd, 64)
+                    if not chunk:
+                        try:
+                            rc: int | None = server.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            rc = server.poll()
+                        stderr = stderr_log.read_text(errors="replace").strip()
+                        self.fail(
+                            f"fixture_server exited before reporting a port "
+                            f"(rc={rc}, stdout={bytes(buf)!r}, stderr={stderr!r})"
+                        )
+                    buf.extend(chunk)
+        line = buf.split(b"\n", 1)[0].decode().strip()
+        try:
+            return int(line)
+        except ValueError:
+            stderr = stderr_log.read_text(errors="replace").strip()
+            self.fail(f"fixture_server reported invalid port {line!r} (stderr={stderr!r})")
+
+    def test_server_bind_skips_reverse_dns(self) -> None:
+        import fixture_server
+
+        with (
+            mock.patch.object(socket, "getfqdn", side_effect=AssertionError("called getfqdn")),
+            mock.patch.object(
+                socket, "gethostbyaddr", side_effect=AssertionError("called gethostbyaddr")
+            ),
+            fixture_server.FixtureServer(("127.0.0.1", 0), fixture_server.H) as server,
+        ):
+            self.assertGreater(server.server_port, 0)
+            self.assertEqual(server.server_name, "127.0.0.1")
+
+    def test_an_idle_browser_connection_does_not_block_the_page(self) -> None:
+        state = self.tmp / "state.json"
+        stderr_log = self.tmp / "fixture_server.stderr"
+        with stderr_log.open("wb") as stderr_file:
+            server = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(BENCH / "tools" / "controls" / "fixture_server.py"),
+                    "0",
+                    str(state),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+            )
+        assert server.stdout is not None
+        self.addCleanup(server.stdout.close)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.kill)
+
+        port = self._read_port(server, stderr_log)
+        try:
+            idle = socket.create_connection(("127.0.0.1", port), timeout=3)
+        except OSError as exc:
+            stderr = stderr_log.read_text(errors="replace").strip()
+            self.fail(
+                f"could not connect to fixture_server on port {port} "
+                f"(rc={server.poll()}, stderr={stderr!r}): {exc}"
+            )
+        self.addCleanup(idle.close)
+        url = f"http://127.0.0.1:{port}/set?customer_name=Ada"
+        with urllib.request.urlopen(url, timeout=3) as response:
+            self.assertEqual(response.read(), b"ok")
+        self.assertEqual(json.loads(state.read_text())["fields"]["customer_name"], "Ada")
 
 
 def alive(pid: int) -> bool:

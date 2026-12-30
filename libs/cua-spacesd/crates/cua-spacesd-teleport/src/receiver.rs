@@ -281,8 +281,21 @@ fn app_bundle_of(program: &str) -> Option<&str> {
     Some(&program[..end])
 }
 
-/// Opens the imported app. On macOS an app bundle is opened through
-/// LaunchServices (`open -a <bundle> --args ...`), in the logged-in GUI
+/// The app `spec` opens on macOS, by bundle path or by name (a spec of
+/// `open -a <App>`), and the arguments the app itself gets. `None` for a
+/// bare program.
+fn macos_app(spec: &cua_teleport_bundle::LaunchSpec) -> Option<(&str, &[String])> {
+    if let Some(bundle) = app_bundle_of(&spec.program) {
+        return Some((bundle, &spec.args));
+    }
+    match (spec.program.as_str(), spec.args.as_slice()) {
+        ("open", [flag, app]) if flag == "-a" => Some((app, &[])),
+        _ => None,
+    }
+}
+
+/// Opens the imported app. On macOS an app is opened through
+/// LaunchServices (`open -a <app> --args ...`), in the logged-in GUI
 /// session: spacesd normally already runs there (its LaunchAgent is
 /// `LimitLoadToSessionType=Aqua`), and when it runs as root the call is moved
 /// into the console user's session with `launchctl asuser`. Spawning the
@@ -296,9 +309,12 @@ pub fn launch_app(
     platform: Platform,
 ) -> Result<Option<u32>, String> {
     let cwd = spec.cwd.clone().map(PathBuf::from);
-    let bundle = match (platform, app_bundle_of(&spec.program)) {
-        (Platform::MacOS, Some(bundle)) => bundle,
-        _ => {
+    let app = (platform == Platform::MacOS)
+        .then(|| macos_app(spec))
+        .flatten();
+    let (app, app_args) = match app {
+        Some(app) => app,
+        None => {
             let mut command = HostCommand::new(EffectKind::AppLaunch, spec.program.clone())
                 .args(spec.args.clone());
             command.env = spec.env.clone();
@@ -309,14 +325,14 @@ pub fn launch_app(
                 .map_err(|e| format!("{}: {e}", spec.program));
         }
     };
-    let mut open_args: Vec<String> = vec!["-a".into(), bundle.into()];
+    let mut open_args: Vec<String> = vec!["-a".into(), app.into()];
     for (k, v) in &spec.env {
         open_args.push("--env".into());
         open_args.push(format!("{k}={v}"));
     }
-    if !spec.args.is_empty() {
+    if !app_args.is_empty() {
         open_args.push("--args".into());
-        open_args.extend(spec.args.iter().cloned());
+        open_args.extend(app_args.iter().cloned());
     }
     let mut program = "/usr/bin/open".to_string();
     // Running as root (a LaunchDaemon install): enter the console user's GUI
@@ -359,10 +375,10 @@ pub fn launch_app(
     match host.run(&command) {
         Ok(out) if out.success => Ok(None),
         Ok(out) => Err(format!(
-            "open {bundle}: {}",
+            "open {app}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )),
-        Err(e) => Err(format!("open {bundle}: {e}")),
+        Err(e) => Err(format!("open {app}: {e}")),
     }
 }
 
@@ -454,14 +470,17 @@ impl IgnoreRules {
     }
 
     /// Adds the contents of a `.gitignore` located at directory `dir`
-    /// (transfer-relative, empty for the root).
-    pub fn add_gitignore(&mut self, dir: &Path, contents: &str) -> Result<(), String> {
+    /// (transfer-relative, empty for the root), read as git reads it: a
+    /// byte-order mark is not part of the first pattern, and a line that is
+    /// not a valid pattern matches nothing. The other lines still count.
+    pub fn add_gitignore(&mut self, dir: &Path, contents: &[u8]) -> Result<(), String> {
         let base = Path::new("/").join(dir);
         let mut builder = ignore::gitignore::GitignoreBuilder::new(&base);
-        for line in contents.lines() {
-            builder
-                .add_line(None, line)
-                .map_err(|e| format!("{}: {e}", dir.join(".gitignore").display()))?;
+        builder.allow_unclosed_class(false);
+        let contents = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(contents);
+        // Transferred names are UTF-8, so a line that is not matches none.
+        for line in String::from_utf8_lossy(contents).lines() {
+            let _ = builder.add_line(None, line);
         }
         let built = builder.build().map_err(|e| e.to_string())?;
         self.nested.push((dir.to_path_buf(), built));
@@ -575,6 +594,43 @@ mod tests {
         assert!(err.contains("Unable to find application"), "{err}");
     }
 
+    /// Slack, Steam and others name the app only (`open -a Slack`). They take
+    /// the same way: into the console user's session, and a missing app is
+    /// an error, not the pid of an `open` that already failed.
+    #[test]
+    fn an_app_opened_by_name_is_opened_like_a_bundle() {
+        let spec = cua_teleport_bundle::layout::steam::launch_spec_for(Platform::MacOS);
+        let answering = |uid: &'static str, opened: bool| {
+            crate::FakeHost::new().with_responder(move |c| {
+                Ok(crate::host::HostOutput {
+                    success: opened || c.kind != EffectKind::AppLaunch,
+                    stdout: match c.program.as_str() {
+                        "/usr/bin/id" => uid.into(),
+                        "/usr/bin/stat" => b"501\n".to_vec(),
+                        _ => vec![],
+                    },
+                    stderr: b"Unable to find application".to_vec(),
+                })
+            })
+        };
+        let host = answering("501\n", true);
+        assert_eq!(launch_app(&host, &spec, Platform::MacOS), Ok(None));
+        let call = &host.calls_of(EffectKind::AppLaunch)[0];
+        assert_eq!(call.program, "/usr/bin/open");
+        assert_eq!(call.args, ["-a", "Steam"]);
+
+        let root = answering("0\n", true);
+        assert_eq!(launch_app(&root, &spec, Platform::MacOS), Ok(None));
+        let call = &root.calls_of(EffectKind::AppLaunch)[0];
+        assert_eq!(call.program, "/bin/launchctl");
+        assert_eq!(call.args[..2], ["asuser", "501"]);
+        assert_eq!(call.args[call.args.len() - 2..], ["-a", "Steam"]);
+
+        let missing = answering("501\n", false);
+        let error = launch_app(&missing, &spec, Platform::MacOS).unwrap_err();
+        assert!(error.contains("Unable to find application"), "{error}");
+    }
+
     #[test]
     fn a_linux_program_is_spawned_directly() {
         let host = crate::FakeHost::new();
@@ -624,7 +680,7 @@ mod tests {
     fn request_patterns_and_nested_gitignores() {
         let mut rules = IgnoreRules::from_patterns(&["*.log".into(), "build/".into()]).unwrap();
         rules
-            .add_gitignore(Path::new("pkg"), "secret.txt\n!keep.log\n")
+            .add_gitignore(Path::new("pkg"), b"secret.txt\n!keep.log\n")
             .unwrap();
         assert!(rules.is_ignored(Path::new("a.log"), false));
         assert!(rules.is_ignored(Path::new("build/out.o"), false));
@@ -638,6 +694,19 @@ mod tests {
             "negation wins when deeper"
         );
         assert!(!rules.is_ignored(Path::new("src/main.rs"), false));
+    }
+
+    #[test]
+    fn a_gitignore_is_read_as_git_reads_it() {
+        let mut rules = IgnoreRules::default();
+        let contents = b"\xef\xbb\xbf.env\n[abc\n[z-a]\ncaf\xe9\nsecret.txt\r\n";
+        rules.add_gitignore(Path::new(""), contents).unwrap();
+        for ignored in [".env", "secret.txt", "deep/secret.txt"] {
+            assert!(rules.is_ignored(Path::new(ignored), false), "{ignored}");
+        }
+        for kept in ["a", "[abc", "caf\u{e9}", "main.rs"] {
+            assert!(!rules.is_ignored(Path::new(kept), false), "{kept}");
+        }
     }
 
     fn delivery<'a>(ledgers: &'a LedgerStore, import_id: &'a str) -> Delivery<'a> {

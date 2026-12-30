@@ -566,7 +566,13 @@ impl Pool {
                 .iter()
                 .filter(|s| s.phase != Phase::Ending)
                 .collect();
-            let total = live.len() as u32;
+            // A slot whose Space is not deleted yet still has its VM.
+            let ending = st
+                .slots
+                .iter()
+                .filter(|s| s.phase == Phase::Ending && s.space_id.is_some())
+                .count();
+            let total = (live.len() + ending) as u32;
             let waiting = live
                 .iter()
                 .filter(|s| matches!(s.phase, Phase::Creating | Phase::Starting | Phase::Idle))

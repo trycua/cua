@@ -79,7 +79,7 @@ impl ElectronImporter {
 /// profile directory in lower case (`code`, `unityhub`).
 fn is_app_process(app: &ElectronApp, platform: Platform, executable: &str) -> bool {
     match platform {
-        Platform::MacOS => executable.contains(&format!("/{}.app/Contents/MacOS/", app.display)),
+        Platform::MacOS => super::in_macos_bundle(executable, app.display),
         Platform::Linux => executable.eq_ignore_ascii_case(app.support_dir),
         Platform::Windows => false,
     }

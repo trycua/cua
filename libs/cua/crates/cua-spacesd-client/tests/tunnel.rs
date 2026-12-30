@@ -5,7 +5,7 @@
 use cua_spacesd_client::{
     ConnectOptions, Error, ForwardOptions, SpacesdClient, StaticBearer, TUNNEL_FORWARD_FEATURE,
     TransportPreference, pb,
-    testing::{MockAuth, MockGateway, MockServer},
+    testing::{CutProxy, MockAuth, MockGateway, MockServer},
 };
 use std::{net::SocketAddr, sync::Arc, sync::atomic::Ordering, time::Duration};
 use tokio::{
@@ -254,4 +254,96 @@ async fn unsupported_without_the_capability() {
     }
     assert!(srv.state.open_forwards().is_empty());
     assert!(srv.state.tunnel_attaches().is_empty());
+}
+
+/// A forward to a guest service that answers with `greeting` and then holds
+/// the connection open, reached through a proxy that can cut the network.
+async fn cuttable(
+    greeting: &'static [u8],
+) -> (MockServer, CutProxy, cua_spacesd_client::TcpForward) {
+    let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = service.accept().await {
+            tokio::spawn(async move {
+                s.write_all(greeting).await.unwrap();
+                let _ = s.read_to_end(&mut Vec::new()).await;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let srv = MockServer::start(MockAuth {
+        token: Some(TOKEN.into()),
+        ..Default::default()
+    })
+    .await;
+    srv.state.advertise(&[TUNNEL_FORWARD_FEATURE]);
+    let proxy = CutProxy::start(srv.addr).await;
+    let env = SpacesdClient::connect_url(&format!("http://{}", proxy.addr), Some(TOKEN.into()))
+        .await
+        .unwrap();
+    let fwd = env.forward_tcp(ForwardOptions::new(port)).await.unwrap();
+    (srv, proxy, fwd)
+}
+
+/// A download that ends at the close of its connection has no other way to
+/// tell a complete body from half of one.
+#[tokio::test]
+async fn a_cut_tunnel_does_not_look_like_the_end_of_the_data() {
+    let (_srv, proxy, fwd) = cuttable(b"half of it").await;
+    let mut s = TcpStream::connect(fwd.local_addr()).await.unwrap();
+    let mut got = [0u8; 10];
+    tokio::time::timeout(STEP, s.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    proxy.cut_now();
+    let end = tokio::time::timeout(STEP, s.read(&mut got))
+        .await
+        .expect("the connection outlived its tunnel");
+    let e = end.expect_err("a cut transfer ended cleanly");
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// The guest closing its connection is a clean end.
+#[tokio::test]
+async fn the_guests_end_of_data_is_a_clean_end() {
+    let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let body = payload(3_000_000, 5);
+    let sent = body.clone();
+    tokio::spawn(async move {
+        let (mut s, _) = service.accept().await.unwrap();
+        s.write_all(&sent).await.unwrap();
+    });
+    let (_srv, env) = direct().await;
+    let fwd = env.forward_tcp(ForwardOptions::new(port)).await.unwrap();
+    let mut s = TcpStream::connect(fwd.local_addr()).await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(STEP, s.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got == body, "{} of {} bytes", got.len(), body.len());
+}
+
+/// The ticket opens the tunnel until it expires, and callers log errors.
+#[tokio::test(start_paused = true)]
+async fn a_failed_websocket_does_not_show_its_ticket() {
+    // A port nothing listens on, and one that never answers.
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone_addr = gone.local_addr().unwrap();
+    drop(gone);
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for addr in [gone_addr, silent.local_addr().unwrap()] {
+        let options = ConnectOptions::parse(&format!("http://{addr}"))
+            .unwrap()
+            .probe(false);
+        let env = SpacesdClient::connect(options).await.unwrap();
+        let opened = env.open_websocket("/tunnel?ticket=s3cret").await;
+        let e = opened.map(|_| ()).unwrap_err();
+        let shown = format!("{e} {e:?}");
+        assert!(shown.contains("/tunnel"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
 }

@@ -196,6 +196,13 @@ export function classifyAudioSequence(last: number | null, next: number): AudioS
   return { kind: "gap", lost: d - 1 };
 }
 
+/** Whether the sender dropped audio, or restarted the track, after the last
+ * packet played (§12.2). The sequence may then continue anywhere, also behind
+ * the last one; the media time still advances, unlike a late packet's. */
+export function audioTrackRestarted(discontinuity: boolean, ptsUs: number, lastPtsUs: number): boolean {
+  return discontinuity && ptsUs > lastPtsUs;
+}
+
 /**
  * Interactive-input sequencer (§6): the first batch on a socket may start
  * anywhere and the server adopts it; later batches must be contiguous. On
@@ -218,8 +225,9 @@ export class InputSequencer {
 
   /** Server said `input_sequence_gap`. */
   resync(expected: number | undefined): void {
-    if (typeof expected === "number" && Number.isFinite(expected) && expected > 0) {
-      this.next = expected;
+    // Room is left to count up from it exactly.
+    if (Number.isInteger(expected) && expected! > 0 && expected! <= Number.MAX_SAFE_INTEGER / 2) {
+      this.next = expected!;
     }
   }
 
@@ -230,6 +238,8 @@ export class InputSequencer {
 
 /** Largest interactive-input batch (protocol bound). */
 export const MAX_INPUT_BATCH = 256;
+/** Most UTF-8 bytes of text in one interactive-input batch (protocol bound). */
+export const MAX_INPUT_TEXT_BYTES = 64 * 1024;
 
 // ---------------------------------------------------------------- lifecycle
 
@@ -589,4 +599,41 @@ export function coalesceText(events: readonly InteractiveInputEvent[]): Interact
     }
   }
   return out;
+}
+
+/** `events` as batches the server accepts, in order. It refuses a batch over
+ * the bounds whole, and then the next one for the gap in the sequence. */
+export function inputBatches(events: readonly InteractiveInputEvent[]): InteractiveInputEvent[][] {
+  const encoder = new TextEncoder();
+  let scratch: Uint8Array | null = null;
+  const batches: InteractiveInputEvent[][] = [];
+  let batch: InteractiveInputEvent[] = [];
+  let room = MAX_INPUT_TEXT_BYTES;
+  const next = () => {
+    batches.push(batch);
+    batch = [];
+    room = MAX_INPUT_TEXT_BYTES;
+  };
+  for (const event of coalesceText(events)) {
+    if (event.kind !== "text_commit") {
+      if (batch.length === MAX_INPUT_BATCH) next();
+      batch.push(event);
+      continue;
+    }
+    scratch ??= new Uint8Array(MAX_INPUT_TEXT_BYTES);
+    for (let rest = event.text; rest !== ""; ) {
+      if (batch.length === MAX_INPUT_BATCH) next();
+      // Takes whole characters only.
+      const { read, written } = encoder.encodeInto(rest, scratch.subarray(0, room));
+      if (read === 0) {
+        next();
+        continue;
+      }
+      batch.push({ kind: "text_commit", text: rest.slice(0, read) });
+      room -= written;
+      rest = rest.slice(read);
+    }
+  }
+  if (batch.length > 0) batches.push(batch);
+  return batches;
 }

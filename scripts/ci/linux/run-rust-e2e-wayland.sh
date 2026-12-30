@@ -20,14 +20,15 @@ if [[ "${SESSION_KIND}" == sway-xwayland ]]; then
   # their established Sway paths while this wrapper additionally enables XWayland.
   export CUA_E2E_WAYLAND_SESSION=sway
 fi
-COMPOSITOR_LOG="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}/${SESSION_KIND}.log"
-ATSPI_LOG="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}/at-spi-bus.log"
+ARTIFACT_DIR="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}"
+COMPOSITOR_LOG="${ARTIFACT_DIR}/${SESSION_KIND}.log"
+ATSPI_LOG="${ARTIFACT_DIR}/at-spi-bus.log"
 # cage serves only niri's winit window. Its private runtime directory keeps its
 # Wayland socket out of the directory the tests search and inherit.
 CAGE_RUNTIME_DIR="${RUNTIME_DIR}/cage"
-CAGE_LOG="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}/cage.log"
+CAGE_LOG="${ARTIFACT_DIR}/cage.log"
 # gnome and kde run their desktop's settings, portal and PipeWire services too.
-DESKTOP_SERVICES_LOG="${CUA_E2E_ARTIFACT_DIR:-${REPO_ROOT}/artifacts/cua-driver/linux}/desktop-services.log"
+DESKTOP_SERVICES_LOG="${ARTIFACT_DIR}/desktop-services.log"
 CAGE_PID=""
 COMPOSITOR_PID=""
 PIPEWIRE_PID=""
@@ -82,7 +83,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$(dirname "${COMPOSITOR_LOG}")"
+mkdir -p "${ARTIFACT_DIR}"
 chmod 700 "${RUNTIME_DIR}"
 cat > "${SWAY_CONFIG}" <<'EOF'
 xwayland disable
@@ -562,7 +563,7 @@ PY
     --argjson niri "$(timeout 5 niri msg --json version)" \
     --argjson outputs "${niri_outputs}" \
     '{source_sha:$source_sha,session_type:$session_type,compositor:$compositor,wayland_display:$wayland_display,cage:$cage,niri:$niri,outputs:$outputs}' \
-    > "${REPO_ROOT}/artifacts/cua-driver/linux/niri-preflight.json"
+    > "${ARTIFACT_DIR}/niri-preflight.json"
 elif [[ "${SESSION_KIND}" == cua-compositor ]]; then
   deadline=$((SECONDS + 10))
   while [[ ! -S "${CUA_INJECT_SOCKET}" ]] && ((SECONDS < deadline)); do
@@ -603,7 +604,7 @@ elif [[ "${SESSION_KIND}" != gnome && "${SESSION_KIND}" != kde ]]; then
       --arg xwayland_display "${CUA_E2E_XWAYLAND_DISPLAY}" \
       --argjson sway "$(swaymsg -r -t get_version)" \
       '{source_sha:$source_sha,session_type:$session_type,compositor:$compositor,wayland_display:$wayland_display,xwayland_display:$xwayland_display,sway:$sway}' \
-      > "${REPO_ROOT}/artifacts/cua-driver/linux/wayland-xwayland-preflight.json"
+      > "${ARTIFACT_DIR}/wayland-xwayland-preflight.json"
   fi
 fi
 
@@ -649,17 +650,17 @@ if [[ "${SESSION_KIND}" == gnome ]]; then
     --arg gnome_shell "$(gnome-shell --version)" \
     --arg helper_api "$(session_call org.cua.WinRects /org/cua/WinRects org.cua.WinRects.GetVersion)" \
     '{source_sha:$source_sha,session_type:$session_type,compositor:$compositor,wayland_display:$wayland_display,gnome_shell:$gnome_shell,helper_api:$helper_api}' \
-    > "$(dirname "${COMPOSITOR_LOG}")/gnome-preflight.json"
+    > "${ARTIFACT_DIR}/gnome-preflight.json"
 fi
 
 if [[ "${SESSION_KIND}" == kde ]]; then
   wait_for "KWin's D-Bus service" 15 session_call org.kde.KWin /KWin org.kde.KWin.supportInformation
   session_call org.kde.KWin /KWin org.kde.KWin.supportInformation \
-    | sed -e 's/\\n/\n/g' > "$(dirname "${COMPOSITOR_LOG}")/kwin-support-information.txt"
+    | sed -e 's/\\n/\n/g' > "${ARTIFACT_DIR}/kwin-support-information.txt"
   # Software compositing would leave every capture refused; say so here.
-  if ! grep -q '^Compositing Type: OpenGL' "$(dirname "${COMPOSITOR_LOG}")/kwin-support-information.txt"; then
+  if ! grep -q '^Compositing Type: OpenGL' "${ARTIFACT_DIR}/kwin-support-information.txt"; then
     echo "KWin is not compositing with OpenGL, so it can not serve captures" >&2
-    cat "${COMPOSITOR_LOG}" "$(dirname "${COMPOSITOR_LOG}")/kwin-support-information.txt" >&2
+    cat "${COMPOSITOR_LOG}" "${ARTIFACT_DIR}/kwin-support-information.txt" >&2
     exit 1
   fi
 fi
@@ -679,24 +680,24 @@ if ! kill -0 "${COMPOSITOR_PID}" 2>/dev/null; then
   # which library it crashed.
   echo "${SESSION_KIND} compositor (pid ${COMPOSITOR_PID}) died during the run" >&2
   sudo -n dmesg 2>/dev/null | grep -E "\\[${COMPOSITOR_PID}\\]: segfault|traps: .*\\[${COMPOSITOR_PID}\\]" \
-    | tee "$(dirname "${COMPOSITOR_LOG}")/compositor-crash.txt" >&2 || true
+    | tee "${ARTIFACT_DIR}/compositor-crash.txt" >&2 || true
   ((status != 0)) || status=1
 fi
 if [[ "${status}" != 0 && "${SESSION_KIND}" == sway* ]]; then
-  swaymsg -t get_tree > "${REPO_ROOT}/artifacts/cua-driver/linux/sway-tree.json" 2>/dev/null || true
+  swaymsg -t get_tree > "${ARTIFACT_DIR}/sway-tree.json" 2>/dev/null || true
 fi
 if [[ "${status}" != 0 && "${SESSION_KIND}" == niri ]]; then
   for request in windows workspaces outputs; do
     timeout 5 niri msg --json "${request}" \
-      > "${REPO_ROOT}/artifacts/cua-driver/linux/niri-${request}.json" 2>/dev/null || true
+      > "${ARTIFACT_DIR}/niri-${request}.json" 2>/dev/null || true
   done
 fi
 if [[ "${status}" != 0 && "${SESSION_KIND}" == gnome ]]; then
   session_call org.cua.WinRects /org/cua/WinRects org.cua.WinRects.GetRects \
-    > "${REPO_ROOT}/artifacts/cua-driver/linux/gnome-windows.txt" 2>/dev/null || true
+    > "${ARTIFACT_DIR}/gnome-windows.txt" 2>/dev/null || true
 fi
 if [[ "${status}" != 0 && "${SESSION_KIND}" == kde ]]; then
   session_call org.cua.KWinTarget /org/cua/KWinTarget org.cua.KWinTarget.GetWindows \
-    > "${REPO_ROOT}/artifacts/cua-driver/linux/kwin-windows.txt" 2>/dev/null || true
+    > "${ARTIFACT_DIR}/kwin-windows.txt" 2>/dev/null || true
 fi
 exit "${status}"

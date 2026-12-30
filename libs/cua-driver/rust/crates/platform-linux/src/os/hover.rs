@@ -6,7 +6,7 @@
 use super::{
     budget::foreground_budget,
     cursor,
-    element::{rounded, screen_point, screenshot_scale},
+    element::{desktop_input_space, rounded, screen_point, screenshot_scale},
     refuse::worked,
     Native,
 };
@@ -18,7 +18,7 @@ use crate::{
     },
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
-        is_wayland, seat_input, window_local_to_output, DesktopInputSpace,
+        is_wayland, seat_input, window_local_to_output,
     },
 };
 use cua_driver_core::os::Sent;
@@ -52,7 +52,9 @@ impl Native {
     }
 
     async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
-        let at = rounded(input.point.unwrap_or_default());
+        let at = input
+            .call
+            .desktop_pixel(input.point.unwrap_or_default(), f64::round);
         let wayland = is_wayland();
         // X11 with dwell_ms: move the user's real pointer, wait, and return
         // what the hover caused (the only way to see a GTK3 tooltip).
@@ -63,13 +65,8 @@ impl Native {
             });
             return Ok(observed(worked(sent.await)?, &[]));
         }
+        let space = desktop_input_space(&input.call).await?;
         let sent = spawn_blocking_bounded("hover", foreground_budget(0), move |req| {
-            // Only the Wayland routes read the input space.
-            let space = if wayland {
-                DesktopInputSpace::current()?
-            } else {
-                DesktopInputSpace::default()
-            };
             crate::desktop::desktop().move_cursor_desktop(req, &space, at)
         });
         worked(sent.await).map(DeliveryOutcome::untargeted)

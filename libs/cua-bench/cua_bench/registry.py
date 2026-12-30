@@ -127,8 +127,13 @@ def parse_ref(ref: str) -> tuple[str, Optional[str]]:
 
 
 def _version_key(version: str) -> tuple:
-    parts = re.split(r"[.\-+]", version)
-    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts)
+    """Orders versions as SemVer does: ``1.0.0-rc1`` comes before ``1.0.0``."""
+
+    def key(text: str) -> tuple:
+        return tuple((0, int(p)) if p.isdigit() else (1, p) for p in re.split(r"[.\-]", text))
+
+    release, dash, prerelease = version.partition("+")[0].partition("-")
+    return key(release), (0, key(prerelease)) if dash else (1,)
 
 
 def _https_url(url: Any, what: str) -> str:
@@ -357,6 +362,14 @@ def materialize(entry: DatasetEntry, root: Optional[Path] = None) -> Path:
         pins = [_validated(pin, require_name=not entry.path) for pin in pins]
     except RegistryError as error:
         raise RegistryError(f"{entry.ref}: {error}") from error
+    by_directory: dict[str, TaskRef] = {}
+    for pin in pins if not entry.path else ():
+        other = by_directory.setdefault(_safe(pin.name), pin)
+        if other != pin:
+            raise RegistryError(
+                f"{entry.ref}: tasks {other.name!r} and {pin.name!r} need the same "
+                f"directory name {_safe(pin.name)!r}"
+            )
     base = (root or cache_root()) / _cache_key(entry.ref, pins)
     if entry.path:
         pin = pins[0]

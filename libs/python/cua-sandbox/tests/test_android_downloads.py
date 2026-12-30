@@ -234,7 +234,7 @@ def test_the_lock_has_no_vulnerable_archive_or_image_parser():
             found.setdefault(name, []).append((package.get("name", name), version))
     # Every release of extract-zip itself is affected.
     assert [name for name, _ in found["extract-zip"]] == ["@electron-internal/extract-zip"]
-    assert all(version >= (8, 0, 2) for _, version in found["tar"])
+    assert all(version >= (8, 2, 3) for _, version in found["tar"])
     assert all(version >= (21, 3, 1) for _, version in found["file-type"])
 
 

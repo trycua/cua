@@ -62,10 +62,13 @@ public enum RunMetadata {
             .replacingOccurrences(of: ";", with: "%3B")
             .replacingOccurrences(of: "=", with: "%3D")
             .replacingOccurrences(of: "-->", with: "%2D%2D%3E")
+            // A value holding the open marker would be taken for the marker itself.
+            .replacingOccurrences(of: "<!--", with: "%3C%21--")
     }
 
     private static func unescape(_ s: String) -> String {
-        s.replacingOccurrences(of: "%2D%2D%3E", with: "-->")
+        s.replacingOccurrences(of: "%3C%21--", with: "<!--")
+            .replacingOccurrences(of: "%2D%2D%3E", with: "-->")
             .replacingOccurrences(of: "%3D", with: "=")
             .replacingOccurrences(of: "%3B", with: ";")
             .replacingOccurrences(of: "%25", with: "%")

@@ -20,9 +20,17 @@ interface ToolCallsGroupProps {
 
 export const ToolCallsGroup: React.FC<ToolCallsGroupProps> = ({ toolCalls }) => {
   const [isExpanded, setIsExpanded] = useState(false);
-  // Until the user picks a call, show the first one that has a screenshot
+  // Until the user picks a call, show the first selectable one that has a screenshot,
+  // or fall back to the first non-reasoning call when none does.
   const [pickedCallIndex, setPickedCallIndex] = useState<number | null>(null);
-  const selectedCallIndex = pickedCallIndex ?? toolCalls.findIndex((call) => call.screenshot);
+  const firstWithScreenshot = toolCalls.findIndex(
+    (call) => call.message.type !== 'reasoning' && Boolean(call.screenshot)
+  );
+  const selectedCallIndex =
+    pickedCallIndex ??
+    (firstWithScreenshot !== -1
+      ? firstWithScreenshot
+      : toolCalls.findIndex(({ message }) => message.type !== 'reasoning'));
 
   const getCallDescription = (message: AgentMessage): React.ReactNode => {
     if (message.type === 'computer_call') {

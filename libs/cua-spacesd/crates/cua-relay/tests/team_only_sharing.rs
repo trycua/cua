@@ -358,6 +358,51 @@ async fn an_old_client_cannot_share_outside_the_team() {
     rig.stop.cancel();
 }
 
+/// `POST /v1/machines` takes an `allow` list too: it must not be a way around
+/// the check a `PATCH` gets.
+#[tokio::test]
+async fn registering_cannot_share_outside_the_team() {
+    let rig = rig(true).await;
+    rig.api.lock().unwrap().team.insert("bob@team.test".into());
+    let register = |id: String, allow: Value| {
+        let post = reqwest::Client::new()
+            .post(format!("{}/v1/machines", rig.base))
+            .bearer_auth(&rig.ada)
+            .json(&json!({"id": id, "allow": allow}));
+        async move {
+            let r = post.send().await.unwrap();
+            let s = r.status();
+            (s, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let id = format!("space-{}", uuid::Uuid::new_v4().simple());
+
+    let (s, v) = register(id.clone(), json!(["bob@team.test", "eve@else.test"])).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["code"], "share_outside_team", "{v}");
+    let gone = reqwest::Client::new()
+        .get(format!("{}/v1/machines/{id}", rig.base))
+        .bearer_auth(&rig.ada)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND, "nothing registered");
+
+    // A teammate is fine, and so is registering again with the same list
+    // while the Spaces API is down: nobody is added.
+    let (s, v) = register(id.clone(), json!(["bob@team.test"])).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    rig.api.lock().unwrap().down = true;
+    let (s, v) = register(id.clone(), json!(["bob@team.test"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    rig.api.lock().unwrap().down = false;
+
+    // Registering an existing computer again adds no outsider either.
+    let (s, v) = register(id, json!(["eve@else.test"])).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    rig.stop.cancel();
+}
+
 #[tokio::test]
 async fn an_owner_without_a_team_gets_sharing_needs_team() {
     let rig = rig(true).await;

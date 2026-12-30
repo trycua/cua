@@ -164,7 +164,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'apps-and-windows',
     title: 'App and window tools',
     summary: 'List, launch, quit, front and arrange apps and windows',
-    tools: ['list_apps', 'list_windows', 'launch_app', 'kill_app', 'bring_to_front', 'set_window_frame', 'invoke_menu', 'debug_window_info'],
+    tools: ['active_context', 'list_apps', 'list_windows', 'launch_app', 'kill_app', 'bring_to_front', 'set_window_frame', 'invoke_menu', 'debug_window_info'],
   },
   {
     slug: 'window-state',
@@ -176,7 +176,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'screen',
     title: 'Screen tools',
     summary: 'Desktop screenshots, display geometry, pointer position and agent displays',
-    tools: ['get_desktop_state', 'agent_display'],
+    tools: ['get_desktop_state', 'screen_lock', 'agent_display'],
   },
   {
     slug: 'click',

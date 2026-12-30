@@ -197,3 +197,46 @@ async fn a_websocket_deadline_covers_fetching_the_credentials() {
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_response_that_breaks_off_is_a_transport_error_not_a_size_limit() {
+    let (url, server) =
+        one_shot(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\ncut".to_vec()).await;
+    let env = client(&url, None).await;
+    let err = env
+        .http(HttpCall {
+            method: "GET".into(),
+            path: "/status".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Transport(_)), "{err:?}");
+    assert!(!err.to_string().contains("size limit"), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unannounced_oversized_response_is_still_a_size_limit() {
+    let (url, server) = one_shot(
+        format!(
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{}",
+            "s".repeat(64)
+        )
+        .into_bytes(),
+    )
+    .await;
+    let env = client(&url, None).await;
+    let err = env
+        .http(HttpCall {
+            method: "GET".into(),
+            path: "/status".into(),
+            max_response_bytes: Some(8),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+    assert!(err.to_string().contains("size limit"), "{err}");
+    server.await.unwrap();
+}

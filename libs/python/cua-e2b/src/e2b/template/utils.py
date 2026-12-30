@@ -413,7 +413,7 @@ def tar_file_stream(
         raise
 
 
-_ST = r"(?:\u0007|\u001B\|\u009C)"
+_ST = r"(?:\u0007|\u001B\\|\u009C)"  # BEL, ESC \ or the C1 ST
 _STRINGS = rf"(?:\u001B[\]PX^_][\s\S]*?{_ST})"
 _CSI = r"[\u001B\u009B][\[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]"
 _ANSI = re.compile(f"{_STRINGS}|{_CSI}", re.ASCII)

@@ -441,7 +441,9 @@ impl Wire {
         ] {
             if op == Desktop {
                 wire.contract("clipboard_read");
-                wire.contract("clipboard_write")
+                wire.contract("clipboard_write");
+                wire.contract("active_context");
+                wire.contract("screen_lock")
             }
             for item in std::iter::once(op).chain((op == after).then_some(extension)) {
                 wire.operations.insert(item.name().into(), item);

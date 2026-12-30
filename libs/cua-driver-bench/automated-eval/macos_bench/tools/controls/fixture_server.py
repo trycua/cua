@@ -5,13 +5,15 @@
 back (`/set?key=value`) and written to STATE as {"fields": {...}} (the same shape BenchLab writes), so the arrangement
 oracles can ask "did the action land in the intended window" without touching the page.
 
-usage: fixture_server.py PORT STATE_JSON
+usage: fixture_server.py PORT STATE_JSON  (0 picks a free port; prints the listening port)
 """
 
 import json
+import os
+import socketserver
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8><title>Fixture</title>
@@ -52,6 +54,14 @@ fields: dict = {
 lock = threading.Lock()
 
 
+def write_state() -> None:
+    """Replace the state file whole: the oracles read it while the page posts."""
+    tmp = sys.argv[2] + ".tmp"
+    with open(tmp, "w") as handle:
+        handle.write(json.dumps({"fields": fields}))
+    os.replace(tmp, sys.argv[2])
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):  # noqa: D102
         pass
@@ -62,7 +72,7 @@ class H(BaseHTTPRequestHandler):
             with lock:
                 for k, v in parse_qs(u.query).items():
                     fields[k] = (v[0] == "true") if k == "notify" else v[0]
-                open(sys.argv[2], "w").write(json.dumps({"fields": fields}))
+                write_state()
             body = b"ok"
         else:
             if u.path.startswith(
@@ -70,7 +80,7 @@ class H(BaseHTTPRequestHandler):
             ):  # the URL-bar witness: the page the omnibox really navigated to
                 with lock:
                     fields["nav"] = unquote(u.path[5:])
-                    open(sys.argv[2], "w").write(json.dumps({"fields": fields}))
+                    write_state()
             body = PAGE.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html" if u.path != "/set" else "text/plain")
@@ -79,6 +89,19 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+class FixtureServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # Skip HTTPServer.server_bind's socket.getfqdn() call: reverse-DNS lookups on
+        # 127.0.0.1 can stall before listen() on macOS, and BaseHTTPRequestHandler never uses server_name.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host.decode() if isinstance(host, (bytes, bytearray)) else host
+        self.server_port = port
+
+
 if __name__ == "__main__":
-    open(sys.argv[2], "w").write(json.dumps({"fields": fields}))
-    HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+    write_state()
+    # Browsers open spare connections and send nothing on them: one must not block the rest.
+    with FixtureServer(("127.0.0.1", int(sys.argv[1])), H) as server:
+        print(server.server_port, flush=True)
+        server.serve_forever()

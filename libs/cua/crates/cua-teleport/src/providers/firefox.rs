@@ -568,17 +568,15 @@ fn tabs_from_sessionstore(value: &serde_json::Value) -> Vec<String> {
         return live;
     }
     // Only the single most-recently-closed window, to avoid resurrecting a long
-    // history of closed windows.
-    let mut closed = Vec::new();
-    if let Some(last) = value
+    // history of closed windows. Firefox keeps the newest first.
+    let Some(newest) = value
         .get("_closedWindows")
         .and_then(|w| w.as_array())
-        .and_then(|a| a.last())
-    {
-        let single = serde_json::json!({ "windows": [last] });
-        closed = tabs_from_sessionstore(&single);
-    }
-    closed
+        .and_then(|a| a.first())
+    else {
+        return Vec::new();
+    };
+    tabs_from_sessionstore(&serde_json::json!({ "windows": [newest] }))
 }
 
 /// Decode a mozLz4 blob (`mozLz40\0` + LE u32 decompressed size + one raw LZ4
@@ -966,6 +964,26 @@ mod tests {
                 "https://github.com/trycua/cua".to_string()
             ]
         );
+    }
+
+    /// Firefox inserts a closed window before the ones closed earlier.
+    #[test]
+    fn with_no_window_open_the_last_closed_one_is_restored() {
+        let window = |url: &str, closed_at: u64| {
+            serde_json::json!({
+                "closedAt": closed_at,
+                "tabs": [{"index": 1, "entries": [{"url": url}]}]
+            })
+        };
+        let value = serde_json::json!({
+            "windows": [],
+            "_closedWindows": [
+                window("https://newest.example/", 3000),
+                window("https://older.example/", 2000),
+                window("https://oldest.example/", 1000)
+            ]
+        });
+        assert_eq!(tabs_from_sessionstore(&value), ["https://newest.example/"]);
     }
 
     #[test]

@@ -309,6 +309,7 @@ pub fn screen_report() -> Result<(DesktopFrame, Vec<Monitor>)> {
         .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
         .map(|o| Monitor {
             name: o.name.clone(),
+            primary: false,
             size: Some((o.logical_size.width as u32, o.logical_size.height as u32)),
             scale: if o.scale.is_finite() && o.scale > 0.0 {
                 o.scale
@@ -509,7 +510,7 @@ impl WaylandCompositor for Adapter {
 
     fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
         screencopy_output(Some(name))
-            .and_then(|(frame, _)| crate::capture::pixels(frame))
+            .and_then(|copy| crate::capture::pixels(copy.frame))
             .into()
     }
 

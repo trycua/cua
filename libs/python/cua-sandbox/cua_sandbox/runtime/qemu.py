@@ -326,6 +326,24 @@ def _commit_session_disk(
             session_sidecars.pop(created_overlay, None)
 
 
+def _file_names(*files: Optional[Path]) -> list[str]:
+    """For ``owned_files`` in the record of a persistent VM."""
+    return [str(file) for file in files if file is not None]
+
+
+async def _remove_vm(runtime: Runtime, name: str) -> None:
+    """Stop a persistent VM and delete its disk, which ``runtime.stop()`` keeps.
+
+    Only the files its record says the launch made, never its ``disk_path``:
+    that may be the caller's own disk."""
+    from cua_sandbox import sandbox_state
+
+    owned = (sandbox_state.load(name) or {}).get("owned_files") or []
+    await runtime.stop(name)  # raises when QEMU may still use them
+    for file in owned:
+        _unlink_session_disk(Path(file))
+
+
 def _release_session_disk(
     session_disks: dict[str, Path],
     name: str,
@@ -795,6 +813,27 @@ def _guest_agent_port(image: Image) -> int:
     return 5000 if image._agent_type == "osworld" else SPACESD_PORT
 
 
+def _host_ports(image: Image, guest_port: int, hostfwd_port: int) -> dict[int, int]:
+    """Guest to host port for each ``Image.expose()`` port. Without a forward the
+    port is silently unreachable from the host: the guest listens and nothing errors."""
+    from cua_sandbox.runtime.docker import _find_free_port
+
+    exposed_ports: dict[int, int] = {}
+    for exposed in dict.fromkeys(int(port) for port in image._ports):
+        if exposed == guest_port:
+            # already forwarded as the guest agent port
+            exposed_ports[exposed] = hostfwd_port
+            continue
+        host_port = _find_free_port(exposed)
+        # Android also forwards the port after the API port, to adb.
+        while host_port in exposed_ports.values() or host_port in (hostfwd_port, hostfwd_port + 1):
+            host_port = _find_free_port(host_port + 1)
+        exposed_ports[exposed] = host_port
+    if exposed_ports:
+        logger.info(f"Forwarding exposed ports (guest -> host): {exposed_ports}")
+    return exposed_ports
+
+
 def _exposed_forwards(ports: dict[int, int], agent_port: int) -> list[str]:
     """``-netdev`` forwards for ``ports`` (guest to host). The agent port has its own."""
     return [
@@ -1200,24 +1239,7 @@ class QEMUBaremetalRuntime(Runtime):
 
             guest_port = _guest_agent_port(image)
 
-            # Image.expose() ports. Without these the port is silently unreachable
-            # from the host: the guest listens, nothing forwards, and nothing errors.
-            exposed_ports: dict[int, int] = {}
-            for exposed in dict.fromkeys(int(port) for port in image._ports):
-                if exposed == guest_port:
-                    # already forwarded as the guest agent port
-                    exposed_ports[exposed] = hostfwd_port
-                    continue
-                host_port = _find_free_port(exposed)
-                # Android also forwards the port after the API port, to adb.
-                while host_port in exposed_ports.values() or host_port in (
-                    hostfwd_port,
-                    hostfwd_port + 1,
-                ):
-                    host_port = _find_free_port(host_port + 1)
-                exposed_ports[exposed] = host_port
-            if exposed_ports:
-                logger.info(f"Forwarding exposed ports (guest -> host): {exposed_ports}")
+            exposed_ports = _host_ports(image, guest_port, hostfwd_port)
 
             # The header decides the format; QEMU opens exactly the file checked.
             disk = _admit_boot_disk(disk_path)
@@ -1326,6 +1348,7 @@ class QEMUBaremetalRuntime(Runtime):
                     cpu_count=cpus,
                     arch=self.arch,
                     network="none" if restrict else "default",
+                    owned_files=_file_names(new_overlay, new_efivars),
                     status="running",
                 )
                 recorded = True
@@ -1880,8 +1903,9 @@ class QEMUBaremetalRuntime(Runtime):
                     logger.warning(f"Could not check QEMU VM {name}: {exc}")
                 else:
                     if not alive:
-                        status = "stopped"
-                        sandbox_state.update(name, status="stopped")
+                        status = sandbox_state.mark_stopped(s)
+                        if status is None:
+                            continue  # deleted meanwhile
             result.append(
                 {
                     "name": name,
@@ -1948,6 +1972,8 @@ class QEMUWSL2Runtime(Runtime):
         self._session_disks: dict[str, Path] = {}
         self._retired_session_disks: dict[str, set[Path]] = {}
         self._session_sidecars: dict[Path, Path] = {}
+        # What each VM got of its own, for the record of a persistent one.
+        self._owned_files: dict[str, list[str]] = {}
         self._native: Optional[NativeQEMURuntime] = None
         self._native_names: set[str] = set()
         self._legacy_names: set[str] = set()
@@ -2058,10 +2084,18 @@ class QEMUWSL2Runtime(Runtime):
                     "Use Image.from_file('/path/to/disk.qcow2') or pass disk_path='...'"
                 )
 
+            from cua_sandbox.runtime.docker import _find_free_port
+
             memory = opts.get("memory_mb", self.memory_mb)
             cpus = opts.get("cpu_count", self.cpu_count)
-            vnc_display = int(opts.get("vnc_display", self.vnc_display))
-            hostfwd_port = int(opts.get("api_port", self.api_port))
+            vnc_display = _find_free_vnc_display(int(opts.get("vnc_display", self.vnc_display)))
+            hostfwd_port = int(opts.get("api_port") or _find_free_port(self.api_port))
+            guest_port = _guest_agent_port(image)
+            exposed_ports = _host_ports(image, guest_port, hostfwd_port)
+            forwards = [
+                f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:{guest_port}",
+                *_exposed_forwards(exposed_ports, guest_port),
+            ]
 
             # Convert Windows paths to WSL paths
             disk = _admit_boot_disk(disk_path)
@@ -2127,10 +2161,7 @@ class QEMUWSL2Runtime(Runtime):
                 "-drive",
                 f"file={opt_value(wsl_disk)},format={disk.format},if=virtio",
                 "-netdev",
-                _netdev(
-                    f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:{SPACESD_PORT}",
-                    restrict=opts.pop("network", None) == "none",
-                ),
+                _netdev(",".join(forwards), restrict=opts.pop("network", None) == "none"),
                 "-device",
                 "virtio-net-pci,netdev=net0,mac=52:55:00:d1:55:01",
                 *vnc_args(vnc_display),
@@ -2148,8 +2179,11 @@ class QEMUWSL2Runtime(Runtime):
             info = RuntimeInfo(
                 host="localhost",
                 api_port=hostfwd_port,
+                exposed_ports=exposed_ports or None,
                 vnc_port=5900 + vnc_display,
                 name=name,
+                agent_type=image._agent_type,
+                guest_server_port=guest_port,
             )
             await self.is_ready(info)
         except BaseException:
@@ -2172,6 +2206,7 @@ class QEMUWSL2Runtime(Runtime):
             session_sidecars=self._session_sidecars,
             created_sidecar=new_efivars if ephemeral else None,
         )
+        self._owned_files[name] = _file_names(new_overlay, new_efivars)
         _set_vm_backend(self, name, native=False)
         return info
 

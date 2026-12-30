@@ -149,14 +149,23 @@ fn scroll_amount_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Exact capture/input target selected independently for each action.
 ///
-/// `display_id="primary"` is the portable desktop target in this release.
-/// Platforms that cannot address another display reject it explicitly rather
-/// than silently changing coordinate spaces.
+/// Use `primary` for the default desktop or a monitor name returned by
+/// `get_desktop_state(metadata_only="display")`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActionTarget {
-    Window { pid: u32, window_id: u64 },
-    Desktop { display_id: String },
+    Window {
+        pid: u32,
+        window_id: u64,
+    },
+    Desktop {
+        #[serde(default = "primary_display")]
+        display_id: String,
+    },
+}
+
+fn primary_display() -> String {
+    "primary".into()
 }
 
 impl JsonSchema for ActionTarget {
@@ -167,13 +176,13 @@ impl JsonSchema for ActionTarget {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "object",
-            "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). \"primary\" is the portable desktop target.",
+            "description": "Exact window (kind \"window\", with pid and window_id) or desktop (kind \"desktop\", with display_id). Use the same display_id as get_desktop_state, defaulting to \"primary\".",
             "required": ["kind"],
             "properties": {
                 "kind": {"type": "string", "enum": ["window", "desktop"]},
                 "pid": {"type": "integer", "minimum": 0},
                 "window_id": {"type": "integer", "minimum": 0},
-                "display_id": {"type": "string"}
+                "display_id": {"type": "string", "minLength": 1}
             }
         })
     }
@@ -394,6 +403,12 @@ pub struct GetDesktopStateInput {
     #[schemars(schema_with = "boolean_schema")]
     #[uniffi(default = None)]
     pub display_only: Option<bool>,
+    /// Monitor name from metadata_only="display". Omit or use "primary"
+    /// for the default desktop. Use the same display_id on desktop actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "nonempty_string_schema")]
+    #[uniffi(default = None)]
+    pub display_id: Option<String>,
 }
 
 fn boolean_schema(_: &mut SchemaGenerator) -> Schema {
@@ -423,6 +438,13 @@ impl ToolInput for GetDesktopStateInput {
     const TOOL_NAME: &'static str = "get_desktop_state";
 
     fn validate(&self) -> Result<(), String> {
+        if self
+            .display_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err("display_id must be a non-empty monitor name".into());
+        }
         if self.metadata_only.is_some()
             && (self.screenshot_out_file.is_some()
                 || self.max_image_dimension.is_some()
@@ -513,7 +535,7 @@ pub struct LegacyClickInput {
     #[schemars(schema_with = "number_schema")]
     pub y: f64,
     /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
+    /// desktop (`kind="desktop"`, with the display_id used for the screenshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
@@ -659,8 +681,8 @@ impl ToolInput for ClickInput {
             _ => {}
         }
         if let ActionTarget::Desktop { display_id } = &self.target {
-            if display_id != "primary" {
-                return Err("portable desktop target must be primary".into());
+            if display_id.trim().is_empty() {
+                return Err("display_id must be a non-empty monitor name".into());
             }
             if self.delivery_mode != InputDeliveryMode::Foreground {
                 return Err(Self::DESKTOP_BACKGROUND_MESSAGE.into());
@@ -687,7 +709,7 @@ pub struct HoverInput {
     #[schemars(schema_with = "number_schema")]
     pub y: f64,
     /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
+    /// desktop (`kind="desktop"`, with the display_id used for the screenshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
     /// `background` (default for a window) never moves the user's pointer. `foreground` may
@@ -725,7 +747,7 @@ pub struct DragInput {
     #[schemars(schema_with = "number_schema")]
     pub to_y: f64,
     /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
+    /// desktop (`kind="desktop"`, with the display_id used for the screenshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
@@ -760,7 +782,7 @@ pub struct ScrollInput {
     pub y: f64,
     pub direction: ScrollDirection,
     /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
+    /// desktop (`kind="desktop"`, with the display_id used for the screenshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
@@ -797,7 +819,7 @@ impl ToolInput for ScrollInput {
 pub struct TypeTextInput {
     pub text: String,
     /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
+    /// desktop (`kind="desktop"`, with the display_id used for the screenshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
@@ -860,7 +882,7 @@ impl ToolInput for ClipboardWriteInput {
 pub struct PressKeyInput {
     pub key: String,
     /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
+    /// desktop (`kind="desktop"`, with the display_id used for the screenshot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
@@ -979,6 +1001,22 @@ mod tests {
             count: None,
         };
         assert!(input.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<ActionTarget>(json!({"kind":"desktop"})).unwrap(),
+            input.target
+        );
+        for (name, accepted) in [("DP-1", true), ("", false), ("  ", false)] {
+            input.target = ActionTarget::Desktop {
+                display_id: name.into(),
+            };
+            assert_eq!(input.validate().is_ok(), accepted);
+            let read: GetDesktopStateInput =
+                serde_json::from_value(json!({"display_id":name})).unwrap();
+            assert_eq!(read.validate().is_ok(), accepted);
+        }
+        input.target = ActionTarget::Desktop {
+            display_id: "primary".into(),
+        };
         input.position = ClickPosition::Coordinates {
             x: f64::NAN,
             y: 2.0,

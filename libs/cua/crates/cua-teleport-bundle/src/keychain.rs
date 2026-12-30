@@ -60,66 +60,26 @@ pub fn parse(bytes: &[u8]) -> Vec<KeychainItem> {
 
 /// base64 (de)serialization for the secret field.
 pub(crate) mod b64 {
+    use base64::Engine as _;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    /// Standard base64, written with its padding and read with or without it.
+    const B64: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
 
     pub fn encode(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-        for chunk in bytes.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-            out.push(CHARS[(n >> 18 & 63) as usize] as char);
-            out.push(CHARS[(n >> 12 & 63) as usize] as char);
-            out.push(if chunk.len() > 1 {
-                CHARS[(n >> 6 & 63) as usize] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                CHARS[(n & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-        out
+        B64.encode(bytes)
     }
 
+    /// The bytes of `text`, whitespace ignored; `None` when it is not base64.
     pub fn decode(text: &str) -> Option<Vec<u8>> {
-        fn val(c: u8) -> Option<u32> {
-            match c {
-                b'A'..=b'Z' => Some((c - b'A') as u32),
-                b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-                b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-                b'+' => Some(62),
-                b'/' => Some(63),
-                _ => None,
-            }
-        }
         let clean: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
-        let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-        for chunk in clean.chunks(4) {
-            if chunk.len() < 2 {
-                return None;
-            }
-            let pad = chunk.iter().filter(|&&c| c == b'=').count();
-            let mut n = 0u32;
-            for (i, &c) in chunk.iter().enumerate() {
-                n |= if c == b'=' { 0 } else { val(c)? } << (18 - 6 * i);
-            }
-            out.push((n >> 16) as u8);
-            if pad < 2 {
-                out.push((n >> 8) as u8);
-            }
-            if pad < 1 {
-                out.push(n as u8);
-            }
-        }
-        Some(out)
+        B64.decode(clean).ok()
     }
 
     pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -135,6 +95,21 @@ pub(crate) mod b64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A secret is the bytes it was or refused, never other bytes.
+    #[test]
+    fn base64_without_padding_gains_no_bytes_and_stray_padding_is_refused() {
+        for (text, want) in [("QQ==", "A"), ("QQ", "A"), ("QUI", "AB"), ("QU\nJD", "ABC")] {
+            assert_eq!(
+                b64::decode(text).as_deref(),
+                Some(want.as_bytes()),
+                "{text:?}"
+            );
+        }
+        for text in ["Q", "=QQQ", "Q=Q=", "QQ==QUJD", "===="] {
+            assert_eq!(b64::decode(text), None, "{text:?}");
+        }
+    }
 
     #[test]
     fn round_trips_items_through_serialize() {

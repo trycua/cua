@@ -53,7 +53,7 @@ image = (
         # the same change, so reader and writer move together.
         "lancedb==0.37.1",
         "sentence-transformers==5.7.0",
-        "pyarrow==25.0.1",
+        "pyarrow==27.0.0",
         "fastapi>=0.100.0",
         # The served app is docs-mcp-server/main.py, so this is its FastMCP range.
         "fastmcp>=3.2.0,<4",
@@ -939,7 +939,6 @@ async def generate_code_index():
 
     REPO_PATH = Path(CODE_REPO_PATH)
     DB_DIR = Path(CODE_DB_PATH)
-    SQLITE_PATH = DB_DIR / "code_index.sqlite"
 
     DB_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -952,9 +951,9 @@ async def generate_code_index():
     all_tags = [t.strip() for t in result.stdout.strip().split("\n") if t.strip()]
     print(f"Found {len(all_tags)} tags")
 
-    # Initialize SQLite
-    if SQLITE_PATH.exists():
-        SQLITE_PATH.unlink()
+    # Build off the volume; the last good unified databases stay until both are done.
+    TMP_DIR = Path(tempfile.mkdtemp(prefix="code_index_all_"))
+    SQLITE_PATH = TMP_DIR / "code_index.sqlite"
 
     conn = sqlite3.connect(SQLITE_PATH)
     cursor = conn.cursor()
@@ -993,8 +992,8 @@ async def generate_code_index():
     """)
     conn.commit()
 
-    # Initialize LanceDB in temp directory
-    TMP_LANCE_DIR = Path(tempfile.mkdtemp(prefix="code_lancedb_"))
+    # Initialize LanceDB
+    TMP_LANCE_DIR = TMP_DIR / "code_index.lancedb"
     model = get_registry().get("sentence-transformers").create(name="all-MiniLM-L6-v2")
 
     class CodeFile(LanceModel):
@@ -1095,17 +1094,15 @@ async def generate_code_index():
     conn.commit()
     conn.close()
 
-    # Copy LanceDB to volume
-    try:
-        lance_dest = DB_DIR / "code_index.lancedb"
-        if lance_dest.exists():
-            shutil.rmtree(lance_dest)
-        shutil.copytree(TMP_LANCE_DIR, lance_dest)
-        shutil.rmtree(TMP_LANCE_DIR)
-    finally:
-        # Ensure LanceDB resources are released even if an exception occurs
-        del lance_table
-        del lance_db
+    # Copy both databases to the volume
+    del lance_table
+    del lance_db
+    shutil.copyfile(SQLITE_PATH, DB_DIR / "code_index.sqlite")
+    lance_dest = DB_DIR / "code_index.lancedb"
+    if lance_dest.exists():
+        shutil.rmtree(lance_dest)
+    shutil.copytree(TMP_LANCE_DIR, lance_dest)
+    shutil.rmtree(TMP_DIR)
     code_volume.commit()
 
     print(f"Code index complete: {total_files} files in SQLite, {total_embedded} embedded")

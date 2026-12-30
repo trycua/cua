@@ -16,8 +16,9 @@ use http::HeaderValue;
 use std::{path::PathBuf, time::Duration};
 use tonic::transport::{Channel, Endpoint};
 
-/// Where the daemon is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where the daemon is. `Debug` redacts the token: it opens every call of the
+/// daemon.
+#[derive(Clone, PartialEq, Eq)]
 pub enum DaemonAddress {
     /// Unix socket path.
     Socket(PathBuf),
@@ -28,6 +29,19 @@ pub enum DaemonAddress {
         /// Bearer token.
         token: String,
     },
+}
+
+impl std::fmt::Debug for DaemonAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Socket(path) => f.debug_tuple("Socket").field(path).finish(),
+            Self::Url { url, .. } => f
+                .debug_struct("Url")
+                .field("url", url)
+                .field("token", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 impl DaemonAddress {
@@ -2050,6 +2064,22 @@ pub async fn ensure_daemon() -> Result<DaemonClient> {
         )));
     }
     existing_daemon().await
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::DaemonAddress;
+
+    #[test]
+    fn debug_never_shows_the_token() {
+        let address = DaemonAddress::Url {
+            url: "http://127.0.0.1:4100".into(),
+            token: "tok-1234".into(),
+        };
+        let shown = format!("{address:?}");
+        assert!(shown.contains("http://127.0.0.1:4100"), "{shown}");
+        assert!(!shown.contains("tok-1234"), "{shown}");
+    }
 }
 
 #[cfg(test)]

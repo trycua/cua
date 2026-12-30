@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
@@ -111,6 +112,8 @@ def parse_memory(memory: Union[str, int, None]) -> Optional[int]:
     if isinstance(memory, bool):
         raise ValueError("memory must be like '4GB', '512MB' or MiB as an int")
     if isinstance(memory, int):
+        if memory <= 0:
+            raise ValueError(f"bad memory {memory!r}")
         return memory
     text = str(memory).strip().upper().replace(" ", "")
     for suffix, factor in (
@@ -130,9 +133,10 @@ def parse_memory(memory: Union[str, int, None]) -> Optional[int]:
         value = float(number)
     except ValueError as error:
         raise ValueError(f"bad memory {memory!r} (use '4GB' or '512MB')") from error
-    if value <= 0:
+    mib = value * factor
+    if not 1 <= mib < math.inf:  # also refuses NaN
         raise ValueError(f"bad memory {memory!r}")
-    return int(value * factor)
+    return int(mib)
 
 
 @dataclass(frozen=True)

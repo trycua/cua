@@ -101,7 +101,7 @@ name: "CD: Cua Spaces"
 # broken) is rebuilt by a dispatch from main with rebuild_tag and rebuild_sha:
 # it builds the tagged commit with main's workflow files, refuses a release
 # that is already published, and runs every gate (signing, notarization,
-# staging smoke, verify-release, staged rollout) exactly as the tag push does.
+# staging smoke, verify-release) exactly as the tag push does.
 # Its Sigstore identity is this workflow at refs/heads/main, which names no
 # tag, so it also signs rebuild-claim.txt (the tag and every asset's sha256);
 # the installers accept that identity only with the claim. The macOS app takes the tag's version:
@@ -2401,8 +2401,7 @@ jobs:
           (cd assets && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort \
             | xargs -d '\n' sha256sum > "$RUNNER_TEMP/checksums.txt")
           mv "$RUNNER_TEMP/checksums.txt" assets/checksums.txt
-          gh release download cua-install-latest --pattern release-artifacts.json \
-            --dir previous --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          .github/scripts/download_published_assets.sh cua-install-latest previous release-artifacts.json
           # A patch release without some platforms (CUA-2068) keeps those
           # platforms' artifacts from the previous manifest, each with its own
           # version, so install.sh / install.ps1 install the newest build per
@@ -2453,8 +2452,9 @@ jobs:
             # after a newer published stable release must not take Latest from it
             # (0.37.0 did, after 0.37.1, on 16 Nov 2026).
             if [ "$GITHUB_REPOSITORY" = trycua/cua ]; then
-              newer="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 30 \
-                --json tagName --jq '.[].tagName' | grep -E '^cua-spaces-v[0-9]+\.[0-9]+\.[0-9]+$' \
+              published="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 30 \
+                --json tagName --jq '.[].tagName')"
+              newer="$(grep -E '^cua-spaces-v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$published" \
                 | sed 's/^cua-spaces-v//' | grep -vxF "$VERSION" | sort -V | tail -1 || true)"
               if [ -n "$newer" ] && [ "$(printf '%s\n%s\n' "$newer" "$VERSION" | sort -V | tail -1)" = "$newer" ]; then
                 echo "::warning::cua-spaces-v$newer is already published and newer; publishing $VERSION without Latest"

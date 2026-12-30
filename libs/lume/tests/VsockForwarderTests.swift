@@ -143,6 +143,22 @@ struct VsockForwarderTests {
         while readReady(fd, &buf) > 0 {}
     }
 
+    @Test("A guest that hangs up before it is asked is an answer of no, not a SIGPIPE")
+    func hangsUpAtOnce() throws {
+        // The guest's end is closed before the forwarder has the stream, so
+        // the kernel refuses SO_NOSIGPIPE on it (EINVAL). A signal would end
+        // this process, and with it every VM a server runs.
+        let connect: VsockForwarder.Connect = { _ in
+            var fds: [Int32] = [0, 0]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return nil }
+            let host = fds[0]
+            Darwin.close(fds[1])
+            return VsockForwarder.Stream(fd: host, close: { Darwin.close(host) })
+        }
+        let forwarder = try VsockForwarder(guestPorts: [], connect: connect)
+        #expect(!forwarder.ping())
+    }
+
     @Test("A guest that never answers a request is given up on")
     func silentGuestTimesOut() throws {
         let forwarder = try VsockForwarder(
@@ -261,7 +277,7 @@ struct VsockForwarderTests {
         #expect(!dir.savedStateHasVsock(), "no state, no marker that counts")
         FileManager.default.createFile(atPath: dir.statePath.path, contents: Data())
         #expect(dir.savedStateHasVsock())
-        dir.discardSavedState()
+        try dir.discardSavedState()
         #expect(!dir.savedStateHasVsock())
         #expect(!dir.stateVsockPath.exists())
     }

@@ -19,6 +19,21 @@
 
 use crate::{action_record::EscalationKind, command::DeliveryMode, os::Refusal};
 
+impl crate::command::Call {
+    /// Quantize a resolved point only at an integer input boundary. Keep
+    /// the default desktop's native rounding convention. For a named
+    /// monitor use the pixel containing the point: rounding -0.25 to zero
+    /// would send input to its neighbour across the right edge.
+    pub fn desktop_pixel(&self, (x, y): (f64, f64), default: fn(f64) -> f64) -> (i32, i32) {
+        let pixel = if self.display_id() == "primary" {
+            default
+        } else {
+            f64::floor
+        };
+        (pixel(x) as i32, pixel(y) as i32)
+    }
+}
+
 /// The window under a desktop point, as the guard needs it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowUnderPoint {
@@ -94,6 +109,18 @@ fn refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_pixels_stay_on_the_selected_side_of_a_monitor_boundary() {
+        let mut call = crate::command::Call::default();
+        let at = (-0.25, 5.9);
+        assert_eq!(call.desktop_pixel(at, f64::trunc), (0, 5));
+        call.display_id = Some("primary".into());
+        assert_eq!(call.desktop_pixel(at, f64::round), (0, 6));
+        call.display_id = Some("above-left".into());
+        assert_eq!(call.desktop_pixel(at, f64::round), (-1, 5));
+        assert_eq!(call.desktop_pixel((-100.1, -0.25), f64::trunc), (-101, -1));
+    }
 
     fn chrome() -> WindowUnderPoint {
         WindowUnderPoint {

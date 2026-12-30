@@ -52,6 +52,7 @@ function setup(
   onboarded = true,
   cloud: CloudBridge = createFakeCloudBridge(),
   strict = false,
+  now: () => number = () => 1_000,
 ) {
   const createSpace = vi.fn(async (config?: SpaceCreateConfig) => (config?.on === "yours" ? ROWS[0]! : ROWS[1]!));
   const bridge = fakeSpacesBridge({
@@ -65,7 +66,7 @@ function setup(
   });
   const host = createFakeHostBridge({ onboarding: { completed: onboarded, mode: onboarded ? "client" : null } });
   const installer = createFakeInstallerBridge({ plan: { installed: true, upToDate: true, onPath: true } });
-  const tree = <MainWindow bridge={bridge} host={host} installer={installer} cloud={cloud} now={() => 1_000} />;
+  const tree = <MainWindow bridge={bridge} host={host} installer={installer} cloud={cloud} now={now} />;
   render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   return { bridge, host, installer, createSpace };
 }
@@ -121,6 +122,25 @@ describe("MainWindow", () => {
     // The facts are the core's: no Location row (the sidebar section says where it runs).
     expect(screen.getByLabelText("Details")).toHaveTextContent("relay:aurora");
     expect(screen.getByLabelText("Details")).not.toHaveTextContent("Cua Cloud");
+  });
+
+  it("asks for the preview on its own schedule while another Space is created", async () => {
+    const screenshot = vi.fn(async () => "data:image/png;base64,AAAA");
+    const createSpace = () => new Promise<SpaceRow>(() => {});
+    setup({ screenshot, createSpace }, true, createFakeCloudBridge(), false, Date.now);
+    await screen.findByRole("option", { name: /aurora/ });
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    const dialog = await screen.findByRole("dialog", { name: "New Space" });
+    fireEvent.change(within(dialog).getByRole("combobox", { name: "Run on" }), { target: { value: "local" } });
+    for (let i = 0; i < 3; i++) fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create Space" }));
+    fireEvent.click(await screen.findByRole("option", { name: /aurora/ }));
+    await screen.findByAltText("aurora desktop");
+    const before = screenshot.mock.calls.length;
+    // The progress of the create updates the list of Spaces four times a second.
+    // Not in act(), which would show all of its updates as one.
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(screenshot.mock.calls.length - before).toBeLessThanOrEqual(1);
   });
 
   it("New Space (Cmd+N) runs the wizard and creates a local VM from the shared image list", async () => {

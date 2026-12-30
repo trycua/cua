@@ -83,6 +83,8 @@ New-Item -ItemType File -Path $TokenFile -Force -ErrorAction Stop | Out-Null
 icacls $TokenFile /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' "${Username}:R" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Could not restrict access to $TokenFile" }
 Set-Content -Path $TokenFile -Value $token -NoNewline -Encoding ASCII -ErrorAction Stop
+# The copy next to the setup scripts is still open to every local user.
+if (Test-Path $oemToken) { Remove-Item $oemToken -Force -ErrorAction Stop }
 Write-Log -LogFile $script:LogFile -Message "Token stored at $TokenFile"
 
 try {
@@ -106,9 +108,11 @@ while (`$true) {
 Set-Content -Path $StartScript -Value $StartScriptContent -Encoding UTF8
 
 $VbsWrapper = Join-Path $InstallDir 'start-spacesd-hidden.vbs'
+# Waits for the daemon loop, so the task counts as running. The task is started
+# both at logon and by on-logon.ps1, and a second start must not add a second loop.
 $VbsContent = @"
 Set objShell = CreateObject("WScript.Shell")
-objShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$StartScript""", 0, False
+objShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$StartScript""", 0, True
 "@
 Set-Content -Path $VbsWrapper -Value $VbsContent -Encoding ASCII
 
@@ -128,7 +132,8 @@ try {
     -StartWhenAvailable `
     -RestartCount 999 `
     -RestartInterval (New-TimeSpan -Minutes 1) `
-    -ExecutionTimeLimit (New-TimeSpan -Days 365) `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+    -MultipleInstances IgnoreNew `
     -Hidden
   Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger `
     -Principal $Principal -Settings $Settings -Force | Out-Null

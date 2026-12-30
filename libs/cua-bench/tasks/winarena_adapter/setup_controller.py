@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Union
 from . import run_files
 from .commands import command_line
 from .downloads import cached_reference
+from .evaluators.getters_async.base import ps_quote, run_powershell
 
 logger = logging.getLogger("winarena.setup")
 
@@ -27,6 +28,59 @@ logger = logging.getLogger("winarena.setup")
 UNTIL_TIMEOUT_S = 300.0
 #: How many failed attempts in a row it gets.
 UNTIL_ATTEMPTS = 5
+
+#: Minimizing and restoring a window makes it the foreground window, which
+#: Windows refuses to a background process that asks for it directly.
+_ACTIVATE_WINDOW = """\
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Windows {
+    delegate bool Callback(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr state);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    public static IntPtr Find(string name) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((window, state) => {
+            StringBuilder title = new StringBuilder(1024);
+            GetWindowText(window, title, title.Capacity);
+            if (!IsWindowVisible(window) ||
+                title.ToString().IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)
+                return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+'@
+$window = [Windows]::Find(__NAME__)
+if ($window -eq [IntPtr]::Zero) { [Console]::Error.WriteLine('no such window'); exit 1 }
+[void][Windows]::ShowWindow($window, 6)
+Start-Sleep -Seconds 1
+[void][Windows]::ShowWindow($window, 9)
+Start-Sleep -Seconds 1
+if ([Windows]::GetForegroundWindow() -ne $window) {
+    [Console]::Error.WriteLine('the window did not come to the front'); exit 1
+}
+"""
+
+_SET_WALLPAPER = """\
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class Wallpaper {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int SystemParametersInfo(int action, int size, string path, int flags);
+}
+'@
+if (-not [Wallpaper]::SystemParametersInfo(20, 0, __PATH__, 3)) { throw 'no such wallpaper' }
+"""
 
 
 class WAASetupController:
@@ -72,6 +126,12 @@ class WAASetupController:
             "error": getattr(result, "stderr", ""),
             "returncode": getattr(result, "exit_code", 0),
         }
+
+    async def _powershell(self, script: str) -> None:
+        """Run a PowerShell script on the VM; raises if it fails."""
+        result = await run_powershell(self.session, "$ErrorActionPreference = 'Stop'\n" + script)
+        if result["exit_code"] != 0:
+            raise RuntimeError(f"the setup script failed: {result['stderr'].strip()[-500:]}")
 
     # --- File Operations ---
 
@@ -206,20 +266,33 @@ class WAASetupController:
     async def _activate_window_setup(
         self, window_name: str, strict: bool = False, by_class: bool = False
     ):
-        """Activate a window by name.
+        """Bring the first window with ``window_name`` in its title to the front.
+
+        As in WAA's server, the title only has to contain the name, whatever its
+        case and ``strict``. A window that is not there (the agent closed it) is
+        not an error: the task is graded as it was left.
 
         Args:
-            window_name: Window title or class name
-            strict: Exact match required
-            by_class: Match by class instead of title
+            window_name: Part of the window title
+            strict: Accepted for the task files; see above
+            by_class: Match by class instead of title (not supported on Windows)
         """
         if not window_name:
             raise Exception(f"Invalid window name: {window_name}")
+        if by_class:
+            raise NotImplementedError("activate_window by class is not supported on Windows")
 
-        # Use PowerShell to activate window (Windows-specific)
-        cmd = f"powershell -Command \"(Get-Process | Where-Object {{$_.MainWindowTitle -like '*{window_name}*'}}).MainWindowHandle | ForEach-Object {{ $null = [Microsoft.VisualBasic.Interaction]::AppActivate($_) }}\""
-        await self._run(cmd)
-        logger.info("Activated window: %s", window_name)
+        result = await run_powershell(
+            self.session, _ACTIVATE_WINDOW.replace("__NAME__", ps_quote(window_name))
+        )
+        if result["exit_code"] == 0:
+            logger.info("Activated window: %s", window_name)
+        else:
+            logger.warning(
+                "Could not activate window %r: %s",
+                window_name,
+                (result["stderr"] or result["stdout"]).strip()[:500],
+            )
 
     async def _close_window_setup(
         self, window_name: str, strict: bool = False, by_class: bool = False
@@ -228,9 +301,20 @@ class WAASetupController:
         if not window_name:
             raise Exception(f"Invalid window name: {window_name}")
 
-        # Use PowerShell to close window by title
-        cmd = f"powershell -Command \"Get-Process | Where-Object {{$_.MainWindowTitle -like '*{window_name}*'}} | Stop-Process -Force\""
-        await self._run(cmd)
+        if by_class:
+            raise NotImplementedError("close_window by class is not supported on Windows")
+
+        name = ps_quote(window_name)
+        matches = (
+            f"$_.MainWindowTitle -ceq {name}"
+            if strict
+            else f"$_.MainWindowTitle.IndexOf({name}, [StringComparison]::OrdinalIgnoreCase) -ge 0"
+        )
+        # A process that ends by itself in the meantime is closed too.
+        await self._powershell(
+            f"Get-Process | Where-Object {{ {matches} }} | "
+            "Stop-Process -Force -ErrorAction SilentlyContinue"
+        )
         logger.info("Closed window: %s", window_name)
 
     async def _close_all_setup(self):
@@ -262,8 +346,11 @@ class WAASetupController:
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        cmd = f"powershell -Command \"$shell = New-Object -ComObject Shell.Application; $folder = $shell.NameSpace(0); $item = $folder.ParseName('{path}'); if ($item) {{ $item.InvokeVerb('delete') }}\""
-        await self._run(cmd)
+        await self._powershell(
+            "$folder = (New-Object -ComObject Shell.Application).NameSpace(0)\n"
+            f"$item = $folder.ParseName({ps_quote(path)})\n"
+            "if ($item) { $item.InvokeVerb('delete') }"
+        )
         logger.info("Recycled file: %s", path)
 
     async def _change_wallpaper_setup(self, path: str):
@@ -271,15 +358,7 @@ class WAASetupController:
         if not path:
             raise Exception(f"Invalid path: {path}")
 
-        # Use PowerShell to set wallpaper
-        cmd = f'''powershell -Command "Add-Type @\\"
-using System.Runtime.InteropServices;
-public class Wallpaper {{
-    [DllImport(\\"user32.dll\\", CharSet = CharSet.Auto)]
-    public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
-}}
-\\"@; [Wallpaper]::SystemParametersInfo(0x0014, 0, '{path}', 0x0001)"'''
-        await self._run(cmd)
+        await self._powershell(_SET_WALLPAPER.replace("__PATH__", ps_quote(path)))
         logger.info("Changed wallpaper to: %s", path)
 
     # --- Browser Operations ---

@@ -1989,9 +1989,14 @@ impl Agents {
             .ok_or_else(|| Error::NotFound(format!("no run {run_id}")))?;
         let out = self
             .sh(
+                // Only GNU find has `-printf`; a macOS Space has BSD find and
+                // stat.
                 &format!(
-                    "find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
-                     -printf '%s\\t%T@\\t%p\\n' 2>/dev/null | head -n 2000; true",
+                    "if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then \
+                     set -- -printf '%s\\t%T@\\t%p\\n'; \
+                     else set -- -exec stat -f '%z%t%Fm%t%N' '{{}}' +; fi; \
+                     find {cwd} -type f -newer {rdir}/meta.json -not -path '*/.git/*' -not -path '*/node_modules/*' \
+                     \"$@\" 2>/dev/null | head -n 2000; true",
                     cwd = quote(&meta.cwd),
                     rdir = quote(&self.run_dir(run_id)),
                 ),
@@ -2087,7 +2092,8 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
     let last: Vec<&AgentEvent> = evs.iter().filter(|e| e.turn == turn).collect();
     let text = last
         .iter()
-        .filter(|e| e.kind == "message")
+        // What a subagent said is its own, not the agent's answer.
+        .filter(|e| e.kind == "message" && e.parent_tool_id.is_none())
         .filter_map(|e| e.text.as_deref())
         .collect::<Vec<_>>()
         .join("");
@@ -2101,7 +2107,7 @@ pub fn summarize(run_id: &str, status: RunStatus, evs: &[AgentEvent]) -> RunResu
         usage: ended
             .and_then(|e| e.raw.get("usage").cloned())
             .filter(|u| !u.is_null()),
-        error: evs
+        error: last
             .iter()
             .rev()
             .find(|e| e.kind == "error")
@@ -2397,6 +2403,40 @@ mod tests {
         assert_eq!(r.stop_reason.as_deref(), Some("end_turn"));
         assert_eq!(r.tool_calls, 1);
         assert!(r.usage.is_some());
+    }
+
+    fn log(lines: &[Value]) -> Vec<AgentEvent> {
+        let raw: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let evs = events::page(raw.as_bytes(), 0, usize::MAX).events;
+        assert_eq!(evs.len(), lines.len());
+        evs
+    }
+
+    #[test]
+    fn a_subagents_words_are_not_the_result() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "update", "update": {
+                "_meta": {"claudeCode": {"parentToolUseId": "toolu_1"}},
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "I am the subagent. "}}}),
+            json!({"seq": 2, "turn": 1, "type": "update", "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "All done."}}}),
+        ]);
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).text, "All done.");
+    }
+
+    #[test]
+    fn a_result_has_the_error_of_its_own_turn_only() {
+        let evs = log(&[
+            json!({"seq": 1, "turn": 1, "type": "error", "message": "signed out"}),
+            json!({"seq": 2, "turn": 1, "type": "turn_ended", "stopReason": "error"}),
+            json!({"seq": 3, "turn": 2, "type": "turn_started", "prompt": "again"}),
+            json!({"seq": 4, "turn": 2, "type": "turn_ended", "stopReason": "end_turn"}),
+        ]);
+        let failed = summarize("run-1", RunStatus::Idle, &evs[..2]);
+        assert_eq!(failed.error.as_deref(), Some("signed out"));
+        assert_eq!(summarize("run-1", RunStatus::Idle, &evs).error, None);
     }
 
     /// Every run's environment names the run, so a Cua program inside it

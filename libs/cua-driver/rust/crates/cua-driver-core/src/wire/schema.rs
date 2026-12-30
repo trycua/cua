@@ -466,6 +466,10 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
     // screenshot space before delivery (see `crate::coordinate_space`).
     let observation = matches!(tool_name, "get_window_state" | "get_desktop_state");
     if observation {
+        properties.insert(
+            "capture_filter".into(),
+            cua_driver_contract::capture_filter_schema(),
+        );
         let description = "Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space.";
         properties.insert("region".into(), region_schema(description));
     }
@@ -482,21 +486,19 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
             .entry(crate::coordinate_space::COORDINATE_SPACE_ARG)
             .or_insert_with(crate::coordinate_space::schema);
     }
-    if !crate::action_target::supports_typed_target(tool_name) {
-        return schema;
-    }
-    if let Some(portable) = cua_driver_contract::tool_contract(tool_name) {
-        if let Some(portable_properties) = portable
-            .input_schema
-            .get("properties")
-            .and_then(Value::as_object)
-        {
-            if let Some(field_schema) = portable_properties.get("target") {
-                properties.insert("target".into(), field_schema.clone());
-            }
+    if crate::action_target::supports_typed_target(tool_name) {
+        if let Some(target) = selector_schema(tool_name, "target") {
+            properties.insert("target".into(), target);
         }
     }
     schema
+}
+
+/// Share the selector shapes with the SDK and the contract manifest.
+pub(super) fn selector_schema(tool: &str, field: &str) -> Option<Value> {
+    cua_driver_contract::tool_contract(tool)?.input_schema["properties"]
+        .get(field)
+        .cloned()
 }
 
 /// Centralised tool name → capability tokens map. Lookup is by name so

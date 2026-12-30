@@ -568,7 +568,7 @@ impl DeviceAuth {
                 });
             }
         }
-        self.register_this(&self.name).await
+        self.register_this(false).await
     }
 
     /// After an interactive sign-in: registers this device so the fresh
@@ -578,15 +578,12 @@ impl DeviceAuth {
     /// computer is enough to use it (a relay that does not take the
     /// sign-in as a second factor leaves it pending with a code).
     pub async fn enroll_after_sign_in(&self) -> Result<Enrollment> {
-        let name = if self.key()?.is_none() && self.alternate_key()?.is_none() {
-            self.name.clone()
-        } else {
-            String::new()
-        };
-        self.register_this(&name).await
+        self.register_this(true).await
     }
 
-    async fn register_this(&self, name: &str) -> Result<Enrollment> {
+    /// Registers this device under its own name, or, with `keep_name`, under
+    /// the one the relay has recorded for its key, if any.
+    async fn register_this(&self, keep_name: bool) -> Result<Enrollment> {
         let token = self.tokens.access_token().await?;
         *self.session.lock().await = None;
         let primary = self.key()?;
@@ -610,22 +607,21 @@ impl DeviceAuth {
             }
         }
         let key = self.key_or_create()?;
+        // An empty name keeps the recorded one. A key the relay does not know
+        // (new, or saved here before a registration that then failed) has none.
+        let recorded = keep_name
+            && !matches!(
+                self.open_session(&token, &key).await,
+                Err(Error::NotFound(_))
+            );
+        let name = if recorded { "" } else { &self.name };
         let enrollment = match self.register_key(&token, &key, name).await {
-            // A key the relay holds for another account (a different
-            // sign-in on this computer) can never enroll here either.
-            Err(Error::Conflict(m)) if m.contains("another account") => {
+            // A key the relay holds for another account (a different sign-in
+            // on this computer), revoked or replaced can never enroll here.
+            Err(e) if is_dead_key(&e) => {
                 let (key, pkcs8) = DeviceKey::generate()?;
                 self.slot.save(&pkcs8)?;
-                // The new key has no record to keep a name from.
-                let name = if name.is_empty() { &self.name } else { name };
-                self.register_key(&token, &key, name).await?
-            }
-            Err(Error::PermissionDenied(m))
-                if m.contains("revoked") || m.contains("replaced by") =>
-            {
-                let (key, pkcs8) = DeviceKey::generate()?;
-                self.slot.save(&pkcs8)?;
-                self.register_key(&token, &key, name).await?
+                self.register_key(&token, &key, &self.name).await?
             }
             other => other?,
         };
@@ -892,6 +888,15 @@ pub fn refused_state(e: &Error) -> Option<DeviceState> {
         Some(DeviceState::Expired)
     } else {
         None
+    }
+}
+
+/// Whether `e` is the relay refusing to ever enroll the key it was sent.
+fn is_dead_key(e: &Error) -> bool {
+    match e {
+        Error::Conflict(m) => m.contains("another account"),
+        Error::PermissionDenied(m) => m.contains("revoked") || m.contains("replaced by"),
+        _ => false,
     }
 }
 

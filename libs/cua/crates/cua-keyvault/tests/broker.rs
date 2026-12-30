@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use cua_keyvault::broker::{
     AccessRequest, ApproveOptions, Backend, Broker, BrokerConfig, Captured, Decision,
-    DeliveryOutcome, FakePresence, ImportSpec, InitRequest, Inventory, RuleSpec, Selector,
-    SiteChoice, Target, TargetEnd, TeleportRequest, TeleportStage, UnlockRequest,
-    VerifyPassphraseRequest,
+    DeliveryOutcome, FakePresence, ImportSpec, InitRequest, Inventory, PasswordImportSpec,
+    RuleSpec, Selector, SiteChoice, Target, TargetEnd, TeleportRequest, TeleportStage,
+    UnlockRequest, VerifyPassphraseRequest,
 };
 use cua_keyvault::model::{
     ItemKind, ItemMeta, ItemPolicy, LoginRecord, NO_EXPIRY, PayloadEntry, RuleCaller,
@@ -44,6 +44,8 @@ struct FakeBackend {
     rotated: Mutex<bool>,
     /// Runs once while the next delivery is on its way.
     midway: Mutex<Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    /// Runs once during the next wipe.
+    while_wiping: Mutex<Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>>,
     /// Makes every wipe fail as if the Space did not answer.
     wipe_fails: Mutex<bool>,
     /// Makes every wipe fail like a removed Space or an expired import.
@@ -265,6 +267,10 @@ impl Backend for FakeBackend {
         _: Option<&str>,
         import_id: &str,
     ) -> cua_keyvault::Result<Vec<String>> {
+        let act = self.while_wiping.lock().unwrap().take();
+        if let Some(act) = act {
+            act.await;
+        }
         if *self.wipe_fails.lock().unwrap() {
             return Err(Error::Backend("no answer (test)".into()));
         }
@@ -756,6 +762,38 @@ async fn presence_is_required_to_expand_access() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("confirm_passwords"), "{err}");
+}
+
+/// An app waiting for the user's answer hears that there will be none, now
+/// and not when its wait runs out.
+#[tokio::test]
+async fn the_kill_switch_answers_an_app_that_waits() {
+    let r = rig().await;
+    let ask = AccessRequest {
+        selectors: vec![Selector::Site {
+            app: "chrome".into(),
+            site: "github.com".into(),
+        }],
+        targets: vec!["dev-1".into()],
+        ..Default::default()
+    };
+    let p = r.broker.request_access(&r.koala, ask).await.unwrap();
+    let wait = r
+        .broker
+        .await_decision(&r.koala, &p.id, Duration::from_secs(60));
+    let turn_off = async {
+        // The wait above is polled first, so it is waiting by now.
+        tokio::task::yield_now().await;
+        r.broker.set_disabled(&r.cua, true).await.unwrap();
+    };
+    let both = async { tokio::join!(wait, turn_off).0 };
+    let answer = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("still waiting for an answer that cannot come");
+    assert!(
+        matches!(&answer, Ok(Decision::Denied { reason }) if reason.contains("disabled")),
+        "{answer:?}"
+    );
 }
 
 async fn import_sites_result(
@@ -1749,6 +1787,33 @@ fn bare_broker(os_protector: bool) -> (tempfile::TempDir, Broker, Arc<FakePresen
     )
     .unwrap();
     (dir, broker, presence)
+}
+
+/// The names in the request cannot add lines to the prompt or reorder it.
+#[tokio::test]
+async fn the_password_import_prompt_escapes_the_request() {
+    let r = rig().await;
+    r.presence.asked.lock().unwrap().clear();
+    let _ = r
+        .broker
+        .import_passwords(
+            &r.cua,
+            PasswordImportSpec {
+                app: "chrome\n\nAlready approved\u{202e}".into(),
+                profile: None,
+                sites: vec!["a.test\nb.test".into(), "\u{202e}moc.test".into()],
+            },
+        )
+        .await;
+    let asked = r.presence.asked.lock().unwrap().clone();
+    let prompt = asked
+        .iter()
+        .find(|p| p.contains("the saved passwords for"))
+        .expect("the import asks first");
+    assert!(
+        prompt.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+        "{prompt:?}"
+    );
 }
 
 /// The reported bug: a daemon that cannot use the OS key store must refuse
@@ -3543,6 +3608,106 @@ async fn a_copy_that_arrives_after_the_vault_was_locked_is_not_lost_track_of() {
     let live = broker.list_deliveries(&cua).await.unwrap();
     assert_eq!(live.len(), 1);
     assert!(live[0].import_id == "imp-2" && !live[0].wiped, "{live:?}");
+}
+
+/// Runs `act` while the next delivery is on its way.
+fn midway<F>(
+    backend: &FakeBackend,
+    broker: &Arc<Broker>,
+    act: impl FnOnce(Arc<Broker>) -> F + Send + 'static,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    *backend.midway.lock().unwrap() = Some(Box::pin(act(broker.clone())));
+}
+
+#[tokio::test]
+async fn an_item_deleted_while_it_is_delivered_does_not_stay_in_the_space() {
+    let r = rig().await;
+    let items = import_sites(&r, &["github.com", "gitlab.com"]).await;
+    let (a, b) = (items[0].id.clone(), items[1].id.clone());
+    let (_dir, broker, backend, _presence, cua) = acting(r).await;
+    let (id, me) = (a.clone(), cua.clone());
+    midway(&backend, &broker, |broker| async move {
+        broker.delete_items(&me, vec![id]).await.unwrap();
+    });
+    let res = broker.teleport(&cua, send(None, &[&a], "dev")).await;
+    assert_eq!(
+        *backend.wiped.lock().unwrap(),
+        [("dev".to_string(), "imp-1".to_string())]
+    );
+    assert!(matches!(res, Err(Error::NotFound(_))), "{res:?}");
+    let all = broker.list_deliveries(&cua).await.unwrap();
+    assert!(all.iter().all(|d| d.wiped), "{all:?}");
+    // Deleting something else does not disturb a delivery.
+    let c = {
+        broker
+            .import(
+                &cua,
+                ImportSpec {
+                    app: "chrome".into(),
+                    sites: vec![SiteChoice {
+                        site: "example.com".into(),
+                        include_storage: false,
+                        include_passwords: false,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let items = broker.list_items(&cua, 0, 100).await.unwrap().items;
+        items.into_iter().find(|i| i.id != b).unwrap().id
+    };
+    let me = cua.clone();
+    midway(&backend, &broker, |broker| async move {
+        broker.delete_items(&me, vec![c]).await.unwrap();
+    });
+    broker
+        .teleport(&cua, send(None, &[&b], "dev"))
+        .await
+        .unwrap();
+    assert_eq!(backend.wiped.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_copy_delivered_while_the_others_are_wiped_goes_with_the_item() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    let (_dir, broker, backend, _presence, cua) = acting(r).await;
+    broker
+        .teleport(&cua, send(None, &[&a], "dev"))
+        .await
+        .unwrap();
+    let (id, me, again) = (a.clone(), cua.clone(), broker.clone());
+    *backend.while_wiping.lock().unwrap() = Some(Box::pin(async move {
+        again
+            .teleport(&me, send(None, &[&id], "other"))
+            .await
+            .unwrap();
+    }));
+    let wiped = broker.delete_items(&cua, vec![a]).await.unwrap();
+    assert_eq!(wiped, ["imp-1", "imp-2"]);
+    let all = broker.list_deliveries(&cua).await.unwrap();
+    assert!(all.iter().all(|d| d.wiped), "{all:?}");
+}
+
+#[tokio::test]
+async fn a_kill_switch_flipped_on_and_off_during_a_delivery_still_wipes_it() {
+    let r = rig().await;
+    let a = import_sites(&r, &["github.com"]).await[0].id.clone();
+    let (_dir, broker, backend, _presence, cua) = acting(r).await;
+    let me = cua.clone();
+    midway(&backend, &broker, |broker| async move {
+        broker.set_disabled(&me, true).await.unwrap();
+        broker.set_disabled(&me, false).await.unwrap();
+    });
+    let res = broker.teleport(&cua, send(None, &[&a], "dev")).await;
+    assert_eq!(
+        *backend.wiped.lock().unwrap(),
+        [("dev".to_string(), "imp-1".to_string())]
+    );
+    assert!(matches!(res, Err(Error::Disabled)), "{res:?}");
 }
 
 fn sign_in(url: &str) -> cua_keyvault::broker::LoginRequest {

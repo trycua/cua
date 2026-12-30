@@ -28,7 +28,7 @@ use cua_media_protocol::{
     InputPointerButton, InputPointerPhase, InteractiveInputBatch, InteractiveInputEvent,
     OpenSession, ServerMessage, SessionPolicy, StreamPreferences, SurfaceGeometry, VideoCodec,
     VideoFrameDescriptor, WindowGeometryControl, WindowGeometryRequest, WindowLifecycleEvent,
-    WireHeader, MAX_CLIPBOARD_TEXT_BYTES, PROTOCOL_NAME,
+    WireHeader, MAX_CLIPBOARD_TEXT_BYTES, MAX_INTERACTIVE_INPUT_TEXT_BYTES, PROTOCOL_NAME,
 };
 #[cfg(target_os = "macos")]
 use cua_media_protocol::{
@@ -1359,6 +1359,9 @@ impl Viewport {
 
 const ADAPTATION_INTERVAL: Duration = Duration::from_millis(500);
 const RECOVERY_WINDOWS: u8 = 6;
+/// The unloaded round trip is the lowest of the last one to two of these, so
+/// a move to a slower network stops counting as congestion.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const MIN_ADAPTIVE_FPS: u16 = 15;
 const MIN_ADAPTIVE_DIMENSION: u32 = 640;
 const MIN_ADAPTIVE_BITRATE_KBPS: u32 = 500;
@@ -1491,6 +1494,8 @@ struct AdaptivePreferences {
     network_losses: u32,
     decode_us: u64,
     min_rtt: Option<Duration>,
+    previous_min_rtt: Option<Duration>,
+    min_rtt_started: Instant,
     latest_rtt: Option<Duration>,
     stable_windows: u8,
     congested_windows: u8,
@@ -1518,6 +1523,8 @@ impl AdaptivePreferences {
             network_losses: 0,
             decode_us: 0,
             min_rtt: None,
+            previous_min_rtt: None,
+            min_rtt_started: now,
             latest_rtt: None,
             stable_windows: 0,
             congested_windows: 0,
@@ -1536,7 +1543,7 @@ impl AdaptivePreferences {
         self.decode_us = self
             .decode_us
             .saturating_add(u64::try_from(decode.as_micros()).unwrap_or(u64::MAX));
-        self.observe_rtt(rtt);
+        self.observe_rtt(rtt, now);
         self.evaluate(now)
     }
 
@@ -1549,14 +1556,18 @@ impl AdaptivePreferences {
         self.network_losses = self
             .network_losses
             .saturating_add(u32::try_from(incomplete_frames).unwrap_or(u32::MAX));
-        self.observe_rtt(rtt);
+        self.observe_rtt(rtt, now);
         self.evaluate(now)
     }
 
-    fn observe_rtt(&mut self, rtt: Option<Duration>) {
+    fn observe_rtt(&mut self, rtt: Option<Duration>, now: Instant) {
         let Some(rtt) = rtt else {
             return;
         };
+        if now.saturating_duration_since(self.min_rtt_started) >= MIN_RTT_WINDOW {
+            self.previous_min_rtt = self.min_rtt.take();
+            self.min_rtt_started = now;
+        }
         self.latest_rtt = Some(rtt);
         self.min_rtt = Some(self.min_rtt.map_or(rtt, |minimum| minimum.min(rtt)));
     }
@@ -1576,7 +1587,7 @@ impl AdaptivePreferences {
                 .is_some_and(|decode| decode.saturating_mul(4) >= frame_budget_us * 3);
         let rtt_pressure = self
             .latest_rtt
-            .zip(self.min_rtt)
+            .zip(self.min_rtt.into_iter().chain(self.previous_min_rtt).min())
             .is_some_and(|(latest, minimum)| {
                 latest > minimum + Duration::from_millis(12).max(minimum / 3)
             });
@@ -4469,9 +4480,9 @@ fn send_interactive_text(sender: &UnboundedSender<InputCommand>, text: &str) {
         text_chars = text.chars().count(),
         "queued client text commit"
     );
-    let _ = sender.send(InputCommand::Interactive(
-        InteractiveInputEvent::TextCommit { text: text.into() },
-    ));
+    for event in InteractiveInputEvent::text_commits(text) {
+        let _ = sender.send(InputCommand::Interactive(event));
+    }
 }
 
 fn interactive_event_summary(events: &[InteractiveInputEvent]) -> String {
@@ -4536,10 +4547,16 @@ fn coalesce_interactive_input(
     receiver: &mut UnboundedReceiver<InputCommand>,
     deferred: &mut Option<InputCommand>,
 ) -> Vec<InteractiveInputEvent> {
+    let mut text_bytes = first.text_bytes();
     let mut events = vec![first];
     while let Ok(next) = receiver.try_recv() {
         match next {
             InputCommand::Interactive(event) => {
+                text_bytes += event.text_bytes();
+                if text_bytes > MAX_INTERACTIVE_INPUT_TEXT_BYTES {
+                    *deferred = Some(InputCommand::Interactive(event));
+                    break;
+                }
                 if coalesce_latest_interactive_sample(&mut events, event.clone()) {
                     continue;
                 }
@@ -5222,6 +5239,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn adaptive_preferences_recover_after_a_move_to_a_slower_network() {
+        let start = Instant::now();
+        let mut preferences = AdaptivePreferences::new(60, 1_920, 8_000, start);
+        // One minute of a healthy stream at 20 fps for each round trip.
+        let mut now = start;
+        let mut stream = |rtt| {
+            for _ in 0..1_200 {
+                now += Duration::from_millis(50);
+                preferences.observe_frame(false, Duration::from_millis(2), Some(rtt), now);
+            }
+            (
+                preferences.current_fps,
+                preferences.current_dimension,
+                preferences.current_bitrate_kbps,
+            )
+        };
+        assert_eq!(stream(Duration::from_millis(2)), (60, 1_920, 8_000));
+        assert_eq!(stream(Duration::from_millis(30)), (60, 1_920, 8_000));
+        // A round trip that rises on the same network is still congestion.
+        now += Duration::from_millis(500);
+        assert!(preferences
+            .observe_frame(
+                false,
+                Duration::from_millis(2),
+                Some(Duration::from_millis(90)),
+                now,
+            )
+            .is_some());
+    }
+
+    #[test]
     fn adaptive_preferences_reduce_bitrate_first_for_network_loss() {
         let start = Instant::now();
         let mut preferences = AdaptivePreferences::new(60, 1_920, 8_000, start);
@@ -5771,6 +5819,39 @@ pub(super) mod tests {
             vec![InteractiveInputEvent::TextCommit { text: "rc".into() }]
         );
         assert!(matches!(deferred, Some(InputCommand::Resize { .. })));
+    }
+
+    #[test]
+    fn long_interactive_text_goes_out_in_batches_the_server_accepts() {
+        let (sender, mut receiver) = unbounded_channel();
+        let texts = [
+            "\u{20ac}".repeat(50_000),
+            "a".repeat(40_000),
+            "b".repeat(40_000),
+        ];
+        for text in &texts {
+            send_interactive_text(&sender, text);
+        }
+        let mut deferred = None;
+        let mut received = String::new();
+        while let Some(command) = deferred.take().or_else(|| receiver.try_recv().ok()) {
+            let InputCommand::Interactive(first) = command else {
+                panic!("expected interactive input");
+            };
+            let batch = InteractiveInputBatch {
+                session_id: cua_media_protocol::WindowSessionId("text".into()),
+                first_sequence: 1,
+                events: coalesce_interactive_input(first, &mut receiver, &mut deferred),
+            };
+            batch.validate().unwrap();
+            for event in batch.events {
+                let InteractiveInputEvent::TextCommit { text } = event else {
+                    panic!("expected a text commit");
+                };
+                received.push_str(&text);
+            }
+        }
+        assert!(received == texts.concat());
     }
 
     #[test]

@@ -128,8 +128,7 @@ enum GatewayNetwork {
             }
         }
         guard connected == 0 else { return nil }
-        let request = Array("lease \(mac)\n".utf8)
-        guard write(fd, request, request.count) == request.count else { return nil }
+        guard VsockForwarder.writeAll(fd, Data("lease \(mac)\n".utf8)) else { return nil }
         var reply = [UInt8]()
         var buf = [UInt8](repeating: 0, count: 256)
         while reply.count < 256 {

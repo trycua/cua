@@ -1034,7 +1034,9 @@ pub enum PolicyCommand {
     ///
     /// Without --tool, validates policy syntax and prints the sha256 and rule
     /// counts. With --tool, evaluates the tool call against the policy
-    /// layer(s) and exits 0 on ALLOW or 1 on ASK or DENY.
+    /// layer(s) and exits 0 on ALLOW or 1 on ASK or DENY. An excluded_apps
+    /// section is validated but not evaluated, because it depends on the live
+    /// target.
     #[command(after_help = "\
 Examples:
   # Validate policy syntax and print its sha256 and rule counts

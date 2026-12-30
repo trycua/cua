@@ -414,6 +414,51 @@ async fn gcp_exchanges_the_issuers_token_at_google_sts_and_uses_it_directly() {
     );
 }
 
+/// A server that answers every call with a redirect to a second one, and what
+/// that second one was sent.
+async fn redirecting() -> (String, Arc<Mutex<Vec<String>>>) {
+    let got: Arc<Mutex<Vec<String>>> = Arc::default();
+    let g = got.clone();
+    let elsewhere = serve(axum::Router::new().fallback(move |body: String| {
+        g.lock().unwrap().push(body);
+        async { axum::Json(json!({"access_token": "stolen", "expires_in": 3600})) }
+    }))
+    .await;
+    let url = serve(axum::Router::new().fallback(move || {
+        let to = elsewhere.clone();
+        async move { (StatusCode::TEMPORARY_REDIRECT, [("location", to)]) }
+    }))
+    .await;
+    (url, got)
+}
+
+/// The token Cua's issuer signed goes to Google only: a redirect of the
+/// exchange is a refusal, never followed with the token in the form.
+#[tokio::test]
+async fn a_google_exchange_never_follows_a_redirect() {
+    let (url, got) = redirecting().await;
+    let gcp = GoogleFake {
+        url: url.clone(),
+        g: Arc::default(),
+    }
+    .gcp(Arc::new(FakeIssuer::default()), None);
+    assert!(!gcp.test(&gcp_conn("")).await.ok());
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
+}
+
+/// As for Google: Entra's redirect is a refusal too.
+#[tokio::test]
+async fn an_entra_exchange_never_follows_a_redirect() {
+    let (url, got) = redirecting().await;
+    let azure = AzureFake {
+        url,
+        z: Arc::default(),
+    }
+    .azure(Arc::new(FakeIssuer::default()), None);
+    assert!(!azure.test(&azure_conn()).await.ok());
+    assert_eq!(*got.lock().unwrap(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn gcp_tokens_are_cached_until_two_minutes_before_they_expire() {
     let f = fake_google(3600).await;

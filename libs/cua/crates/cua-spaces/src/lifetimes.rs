@@ -53,8 +53,6 @@ impl Lifetime {
     }
 }
 
-static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn path(home: &Path) -> PathBuf {
     home.join(LIFETIMES_FILE)
 }
@@ -63,15 +61,21 @@ fn path(home: &Path) -> PathBuf {
 /// Spaces theirs. A record that is unreadable or ends after the year 9999
 /// never ends: it is left out.
 fn load(home: &Path) -> BTreeMap<String, Lifetime> {
-    let records: BTreeMap<String, serde_json::Value> = std::fs::read(path(home))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    records
+    read(home).unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "no Space lifetime is known");
+        BTreeMap::new()
+    })
+}
+
+/// [`load`], or why the file as a whole can't be read.
+fn read(home: &Path) -> Result<BTreeMap<String, Lifetime>> {
+    let records: BTreeMap<String, serde_json::Value> =
+        crate::state_file::read(&path(home))?.unwrap_or_default();
+    Ok(records
         .into_iter()
         .filter_map(|(id, v)| Some((id, serde_json::from_value::<Lifetime>(v).ok()?)))
         .filter(|(_, l)| l.expires_at_unix <= MAX_EXPIRES_AT)
-        .collect()
+        .collect())
 }
 
 /// Every Space's lifetime, by canonical id.
@@ -110,9 +114,12 @@ fn save(home: &Path, all: &BTreeMap<String, Lifetime>) -> Result<()> {
     Ok(())
 }
 
+/// Changes the records as they are now, one change at a time across this
+/// home's processes. A file that can't be read is an error, never "none":
+/// saving over it would lose every other Space's lifetime.
 fn update<T>(home: &Path, f: impl FnOnce(&mut BTreeMap<String, Lifetime>) -> T) -> Result<T> {
-    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut all = load(home);
+    let _lock = crate::state_file::lock(&path(home))?;
+    let mut all = read(home)?;
     let out = f(&mut all);
     save(home, &all)?;
     Ok(out)
@@ -235,7 +242,17 @@ impl Spaces {
     /// Spaces it ended.
     pub async fn reap_expired(&self) -> Vec<String> {
         let mut ended = Vec::new();
-        for (id, action) in self.expired(SystemTime::now()) {
+        for (id, _) in self.expired(SystemTime::now()) {
+            // Ending the ones before it takes a while: this one may have a
+            // longer lifetime, or none, by now.
+            let Some(due) = load(self.home_dir())
+                .remove(&id)
+                .filter(|l| l.expires_at() <= SystemTime::now())
+                .filter(|_| self.sandbox_lifetime(&id).is_none())
+            else {
+                continue;
+            };
+            let action = due.action();
             let registered = matches!(self.registry().get(&id), Ok(Some(_)));
             let r = if !registered {
                 Ok(())
@@ -247,8 +264,11 @@ impl Spaces {
             };
             match r {
                 Ok(()) | Err(Error::NotFound(_)) => {
+                    // Not one set while it was being ended.
                     let _ = update(self.home_dir(), |all| {
-                        all.remove(&id);
+                        if all.get(&id) == Some(&due) {
+                            all.remove(&id);
+                        }
                     });
                     if registered {
                         tracing::info!(space = %id, action = action.as_str(), "Space lifetime ended");

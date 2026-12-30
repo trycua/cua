@@ -12,6 +12,7 @@ from e2b import (
     AsyncSandbox,
     InvalidArgumentException,
     Sandbox,
+    SandboxException,
     _backend,
 )
 
@@ -405,3 +406,23 @@ async def test_an_unlisted_checkpoint_never_becomes_an_online_sandbox(client):
     await AsyncSandbox.create("my-template", allow_internet_access=False)
     [(call, sent)] = client.started
     assert (call, sent.network) == ("create", "none")
+
+
+# -- switches that are not booleans --------------------------------------------
+
+
+@pytest.mark.parametrize("value", [0, "false", "False", ""])
+@pytest.mark.parametrize("key", ["allow_internet_access", "allow_public_traffic"])
+async def test_a_switch_that_is_not_a_boolean_is_refused(client, key, value):
+    """As by e2b's API. `0` or `"false"` once left the traffic it was to stop on."""
+    with pytest.raises(SandboxException, match=f"{key}.*boolean"):
+        await AsyncSandbox.create("linux", network={key: value})
+    assert client.started == [] and _records() == []
+
+
+async def test_an_update_with_a_switch_that_is_not_a_boolean_is_refused(client):
+    sb = await AsyncSandbox.create("linux")
+    for update in (sb.update_network, lambda n: AsyncSandbox.update_network(sb.sandbox_id, n)):
+        with pytest.raises(SandboxException, match="allow_internet_access.*boolean"):
+            await update({"allow_internet_access": "false"})
+    assert client.late_egress == []

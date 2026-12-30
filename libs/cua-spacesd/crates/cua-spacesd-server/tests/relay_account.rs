@@ -422,6 +422,7 @@ async fn sharing_with_another_account_and_forged_assertions() {
             space_role: None,
             dev: None,
             dcls: None,
+            client: None,
             auth_time: None,
         });
     let response = http_client()

@@ -66,6 +66,7 @@ pub struct DesktopFrame {
 }
 
 impl DesktopFrame {
+    #[cfg(test)]
     pub fn to_layout(&self, x: i32, y: i32) -> (i32, i32) {
         (self.x.saturating_add(x), self.y.saturating_add(y))
     }
@@ -82,12 +83,11 @@ impl DesktopFrame {
         self.outputs.iter().any(|o| o.rect().contains(x, y))
     }
 
-    /// Move window geometry from layout coordinates into this frame, so it
-    /// shares an origin with a screenshot of the frame. A window with no
-    /// geometry (the compositor did not report one) has nothing to move.
-    pub fn rebase_windows(&self, windows: &mut [crate::x11::WindowInfo]) {
-        for window in windows.iter_mut().filter(|w| w.width > 0 && w.height > 0) {
-            (window.x, window.y) = self.from_layout(window.x, window.y);
+    pub(crate) fn geometry(&self) -> cua_driver_core::os::DisplayFrame {
+        cua_driver_core::os::DisplayFrame {
+            origin: (self.x, self.y),
+            screen: (self.width, self.height),
+            scale: self.scale,
         }
     }
 }
@@ -138,6 +138,7 @@ impl DesktopFrame {
             .iter()
             .map(|output| Monitor {
                 name: output.name.clone(),
+                primary: false,
                 size: Some((output.width, output.height)),
                 scale: output.scale,
                 powered: true,
@@ -145,6 +146,24 @@ impl DesktopFrame {
             })
             .collect();
         (self, monitors)
+    }
+
+    /// A compositor that can copy individual outputs need only copy the
+    /// selected one. Keep the same composition and orientation rules.
+    pub(crate) fn output(&self, name: &str) -> Result<Self, cua_driver_core::os::Refusal> {
+        let output = self
+            .outputs
+            .iter()
+            .find(|o| o.name == name)
+            .ok_or_else(|| cua_driver_core::os::Refusal::display_unavailable(name))?;
+        Ok(Self {
+            x: output.x,
+            y: output.y,
+            width: output.width,
+            height: output.height,
+            scale: output.scale,
+            outputs: vec![output.clone()],
+        })
     }
 
     /// Place each output's capture at its logical rectangle inside the frame. A
@@ -181,5 +200,48 @@ impl DesktopFrame {
             image::imageops::replace(&mut canvas, &image, i64::from(left), i64::from(top));
         }
         Ok(canvas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_named_output_keeps_its_global_origin_and_composes_only_its_own_pixels() {
+        let output = |name: &str, x, y, scale| FrameOutput {
+            name: name.into(),
+            scale,
+            x,
+            y,
+            width: 4,
+            height: 2,
+        };
+        let frame = Backend::Hyprland
+            .desktop_frame(vec![
+                output("DP-1", 0, 0, 2.),
+                output("HDMI-A-1", -4, -2, 1.),
+            ])
+            .unwrap();
+        assert_eq!(frame.geometry().origin, (-4, -2));
+        let single = frame.output("HDMI-A-1").unwrap();
+        let geometry = single.geometry();
+        assert_eq!(
+            (geometry.origin, geometry.screen, geometry.scale),
+            ((-4, -2), (4, 2), 1.)
+        );
+        let pixels = single
+            .compose(|selected| {
+                assert_eq!(selected.name, "HDMI-A-1");
+                Ok(image::RgbaImage::from_pixel(
+                    4,
+                    2,
+                    image::Rgba([10, 20, 30, 255]),
+                ))
+            })
+            .unwrap();
+        assert_eq!(pixels.dimensions(), (4, 2));
+        assert_eq!(pixels.get_pixel(3, 1).0, [10, 20, 30, 255]);
+        assert!(frame.output("gone").is_err());
     }
 }

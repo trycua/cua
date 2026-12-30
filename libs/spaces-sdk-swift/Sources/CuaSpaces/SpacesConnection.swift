@@ -139,6 +139,9 @@ public actor SpacesConnection {
         guard let raw = d["id"]?.stringValue, !raw.isEmpty else {
             throw SpacesError.malformedResponse(tool: "add_space", detail: "no id in \(JSONValue.object(d).shape)")
         }
+        // The Space may have been added before, with another token: a handle or
+        // stream endpoint kept from then would go on using the old one.
+        dropCaches(of: SpaceID(raw))
         return try await attach(to: SpaceID(raw))
     }
 

@@ -53,7 +53,7 @@ extern "C" {
 
 use crate::event_cache::EventCache;
 use cua_driver_core::screen_lock::LockState;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -92,6 +92,37 @@ const WORKSPACE_INVALIDATION_NOTIFICATIONS: &[&str] = &[
 
 /// Holds only that the screen is unlocked: a locked one is always read again.
 static UNLOCKED: EventCache<()> = EventCache::new();
+
+/// The two notification pairs are independent. A saver stop cannot clear a
+/// screen lock, and an unlock cannot override an active saver.
+static LOCK_SIGNALS: AtomicU8 = AtomicU8::new(0);
+
+fn note_signal(signals: &AtomicU8, name: &str) {
+    const LOCK: u8 = 1;
+    const SAVER: u8 = 2;
+    match name {
+        "com.apple.screenIsLocked" => signals.fetch_or(LOCK, Ordering::Release),
+        "com.apple.screenIsUnlocked" => signals.fetch_and(!LOCK, Ordering::Release),
+        "com.apple.screensaver.didstart" => signals.fetch_or(SAVER, Ordering::Release),
+        "com.apple.screensaver.didstop" => signals.fetch_and(!SAVER, Ordering::Release),
+        _ => return,
+    };
+}
+
+/// The dictionary update can lag behind its notification, including while
+/// a probe is in flight. A negative reading cannot clear an active signal.
+fn with_signals(signals: &AtomicU8, probe: impl FnOnce() -> LockState) -> LockState {
+    let locked = || LockState::Locked("screen locked or screen saver active".into());
+    if signals.load(Ordering::Acquire) != 0 {
+        return locked();
+    }
+    let state = probe();
+    if signals.load(Ordering::Acquire) != 0 {
+        locked()
+    } else {
+        state
+    }
+}
 
 fn handle_screen_lock_invalidation_on(cache: &EventCache<()>) {
     cache.invalidate();
@@ -132,9 +163,10 @@ pub(crate) fn install_screen_lock_observer() -> bool {
         let queue = unsafe { NSOperationQueue::new() };
         unsafe { queue.setMaxConcurrentOperationCount(1) };
 
-        let register_on = |center: &NSNotificationCenter, name: &str, handler: fn()| {
+        let register_on = |center: &NSNotificationCenter, name: &'static str, handler: fn()| {
             let ns_name = NSString::from_str(name);
             let block = block2::RcBlock::new(move |_note: NonNull<NSNotification>| {
+                note_signal(&LOCK_SIGNALS, name);
                 handler();
             });
             std::mem::forget(unsafe {
@@ -165,10 +197,6 @@ pub(crate) fn install_screen_lock_observer() -> bool {
             return;
         };
 
-        // Notifications only invalidate rather than synthesizing `locked = true`.
-        // In particular, `NSWorkspaceSessionDidResignActiveNotification` fires on
-        // multi-session hosts (Fast User Switching / background GUI sessions)
-        // even when `CGSSessionScreenIsLocked` is still `false`.
         for &name in DISTRIBUTED_INVALIDATION_NOTIFICATIONS {
             register_on(distributed, name, on_invalidated);
         }
@@ -296,18 +324,37 @@ fn lock_state_with(
 /// Returns [`LockState::Unlocked`] on a warm cache hit, without graphic
 /// access, or when `CGSSessionScreenIsLocked` is false or absent;
 /// [`LockState::Locked`] only when `CGSSessionScreenIsLocked` explicitly reads
-/// true; and [`LockState::Unknown`] when the bounded probe times out, hits an
+/// true or a lock or screen saver notification is active. Returns
+/// [`LockState::Unknown`] when the bounded probe times out, hits an
 /// already-stalled earlier probe, is superseded by a session notification, or
 /// cannot run its worker thread.
 pub fn lock_state() -> LockState {
-    lock_state_with(
-        &UNLOCKED,
-        jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
-        Instant::now,
-        has_graphic_access,
-        install_screen_lock_observer,
-        screen_locked_fresh_result,
-    )
+    with_signals(&LOCK_SIGNALS, || {
+        lock_state_with(
+            &UNLOCKED,
+            jittered_observer_ttl(SCREEN_LOCK_CACHE_TTL),
+            Instant::now,
+            has_graphic_access,
+            install_screen_lock_observer,
+            screen_locked_fresh_result,
+        )
+    })
+}
+
+/// Capture publication and input admission never rely on the unlocked TTL.
+pub(crate) fn current_lock_state() -> LockState {
+    let _ = install_screen_lock_observer();
+    with_signals(&LOCK_SIGNALS, || {
+        let timeout = Duration::from_millis(150);
+        let probe = screen_locked_fresh_result_with(
+            &SCREEN_LOCK_GATE,
+            true,
+            UNLOCKED.generation(),
+            timeout,
+            |_| read_screen_locked_live(),
+        );
+        lock_state_from_probe(probe)
+    })
 }
 
 pub(crate) fn screen_locked_if_cached_with(
@@ -1272,6 +1319,37 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(cache.kept().is_none());
+    }
+
+    #[test]
+    fn screen_lock_and_saver_signals_are_independent_and_fence_in_flight_probes() {
+        for (stop, remaining) in [
+            (
+                "com.apple.screensaver.didstop",
+                "com.apple.screenIsUnlocked",
+            ),
+            (
+                "com.apple.screenIsUnlocked",
+                "com.apple.screensaver.didstop",
+            ),
+        ] {
+            let signals = AtomicU8::new(0);
+            let state = with_signals(&signals, || {
+                note_signal(&signals, "com.apple.screenIsLocked");
+                LockState::Unlocked
+            });
+            assert!(matches!(state, LockState::Locked(_)));
+            note_signal(&signals, "com.apple.screensaver.didstart");
+            note_signal(&signals, stop);
+            note_signal(&signals, "NSWorkspaceScreensDidWakeNotification");
+            let state = with_signals(&signals, || panic!("an active signal must win"));
+            assert!(matches!(state, LockState::Locked(_)));
+            note_signal(&signals, remaining);
+            assert!(matches!(
+                with_signals(&signals, || LockState::Unlocked),
+                LockState::Unlocked
+            ));
+        }
     }
 
     #[test]

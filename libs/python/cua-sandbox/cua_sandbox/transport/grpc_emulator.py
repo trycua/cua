@@ -16,13 +16,9 @@ different loop" error that grpc.aio channels produce in pytest session fixtures.
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
-import platform
-import shutil
 import subprocess
 from io import BytesIO
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional
 
 import grpc
@@ -32,7 +28,9 @@ from google.protobuf import empty_pb2  # noqa: F401 isort: skip
 
 # isort: split
 from cua_sandbox._emulator_discovery import find_endpoint
-from cua_sandbox.transport._adb import AdbForwards, with_image_env
+from cua_sandbox.transport._adb import AdbForwards
+from cua_sandbox.transport._adb import find_adb as _find_adb
+from cua_sandbox.transport._adb import run_adb, with_image_env
 from cua_sandbox.transport._grpc_emulator import emulator_controller_pb2 as pb2
 from cua_sandbox.transport._grpc_emulator import (
     emulator_controller_pb2_grpc as pb2_grpc,
@@ -44,18 +42,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-
-
-def _find_adb(sdk_root: Optional[str] = None) -> str:
-    if sdk_root:
-        for ext in (".exe", "") if platform.system().lower() == "windows" else ("",):
-            candidate = Path(sdk_root) / "platform-tools" / f"adb{ext}"
-            if candidate.exists():
-                return str(candidate)
-    found = shutil.which("adb")
-    if found:
-        return found
-    raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
 
 
 #: Seconds an RPC to the emulator, or an ``adb forward``, may take.
@@ -132,6 +118,7 @@ class GRPCEmulatorTransport(Transport):
         self._adb: Optional[str] = None
         self._channel: Optional[grpc.Channel] = None
         self._stub: Optional[pb2_grpc.EmulatorControllerStub] = None
+        self._pressed = False  # between mouse_down and mouse_up
         self._forwards = AdbForwards(self._adb_cmd)
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -180,14 +167,9 @@ class GRPCEmulatorTransport(Transport):
             self._stub = None
         await self._forwards.close_all()
 
-    def _adb_cmd(self, *args: str) -> subprocess.CompletedProcess:
+    def _adb_cmd(self, *args: str, timeout: float = _ADB_TIMEOUT) -> subprocess.CompletedProcess:
         assert self._adb is not None, "Transport not connected"
-        return subprocess.run(
-            [self._adb, "-s", self._serial, *args],
-            capture_output=True,
-            timeout=_ADB_TIMEOUT,
-            check=False,
-        )
+        return run_adb([self._adb, "-s", self._serial, *args], timeout=timeout)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -200,6 +182,23 @@ class GRPCEmulatorTransport(Transport):
 
     async def _send_touch(self, event: pb2.TouchEvent) -> None:
         await self._rpc(self._stub.sendTouch, event)
+
+    def _tap(self, x: int, y: int, count: int) -> None:
+        """Blocks. In one thread, which a cancelled caller does not stop between
+        the press and the release: that finger would be part of every later touch."""
+        assert self._stub is not None, "Transport not connected"
+        send = self._stub.sendTouch
+        for _ in range(count):
+            try:
+                send(
+                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=1)]),
+                    timeout=_RPC_TIMEOUT,
+                )
+            finally:
+                send(
+                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=0)]),
+                    timeout=_RPC_TIMEOUT,
+                )
 
     # ── Transport interface ───────────────────────────────────────────────────
 
@@ -236,48 +235,26 @@ class GRPCEmulatorTransport(Transport):
 
         if action in ("left_click", "right_click", "double_click"):
             x, y = int(params["x"]), int(params["y"])
-            n_taps = 2 if action == "double_click" else 1
-            for _ in range(n_taps):
-                await self._send_touch(
-                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=1)])
-                )
-                await self._send_touch(
-                    pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=0)])
-                )
+            await asyncio.to_thread(self._tap, x, y, 2 if action == "double_click" else 1)
             return {}
 
-        if action == "mouse_down":
-            x, y = int(params["x"]), int(params["y"])
-            await self._send_touch(
-                pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=1)])
+        # A touch screen has no pointer: a move does nothing unless a finger is down.
+        if action in ("mouse_down", "mouse_up") or (action == "move_cursor" and self._pressed):
+            # Before the call: a press without an answer may have arrived.
+            self._pressed = action != "mouse_up"
+            touch = pb2.Touch(
+                x=int(params["x"]), y=int(params["y"]), identifier=0, pressure=int(self._pressed)
             )
-            return {}
-
-        if action == "mouse_up":
-            x, y = int(params["x"]), int(params["y"])
-            await self._send_touch(
-                pb2.TouchEvent(touches=[pb2.Touch(x=x, y=y, identifier=0, pressure=0)])
-            )
+            await self._send_touch(pb2.TouchEvent(touches=[touch]))
             return {}
 
         if action == "move_cursor":
             return {}
 
         if action in ("shell", "execute", "run_command"):
-            assert self._adb is not None, "Transport not connected"
             cmd = with_image_env(params.get("command", ""))
             timeout = float(params.get("timeout", 15))
-            loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                None,
-                functools.partial(
-                    subprocess.run,
-                    [self._adb, "-s", self._serial, "shell", cmd],
-                    capture_output=True,
-                    timeout=timeout,
-                    check=False,
-                ),
-            )
+            result = await asyncio.to_thread(self._adb_cmd, "shell", cmd, timeout=timeout)
             return {
                 "stdout": result.stdout.decode(errors="replace"),
                 "stderr": result.stderr.decode(errors="replace"),

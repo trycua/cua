@@ -59,12 +59,24 @@ impl ImageCache {
             .is_ok_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == desc.size))
     }
 
-    /// [`ImageCache::has_blob`], its content checked against the digest too,
+    /// [`ImageCache::has_blob`], for a blob about to be used: marked, so the
+    /// cache cleanup keeps it. Looked at again after the mark: the cleanup
+    /// moves a blob away before it looks at its mark once more, so one of the
+    /// two sees the other.
+    pub fn reuse_blob(&self, desc: &Descriptor) -> bool {
+        self.has_blob(desc)
+            && self.blob_path(&desc.digest).is_ok_and(|p| {
+                cua_vmm::disk::mark_used(&p);
+                self.has_blob(desc)
+            })
+    }
+
+    /// [`ImageCache::reuse_blob`], its content checked against the digest too,
     /// for a blob about to be unpacked and kept as the image: it was right
     /// when it was downloaded, but a power cut may have left zeros in it. One
     /// that is wrong is removed.
     pub async fn has_intact_blob(&self, desc: &Descriptor) -> Result<bool> {
-        if !self.has_blob(desc) {
+        if !self.reuse_blob(desc) {
             return Ok(false);
         }
         let path = self.blob_path(&desc.digest)?;

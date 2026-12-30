@@ -2,6 +2,11 @@
 token.tla	token.cfg	pass
 token.tla	token_agedout.cfg	R4
 token.tla	token_rowrepoint.cfg	R3
+desktop_capture.tla	desktop_capture.cfg	pass
+desktop_capture.tla	desktop_capture_overwrite.cfg	Isolated
+desktop_capture.tla	desktop_capture_mismatch.cfg	BoundTarget
+desktop_capture.tla	desktop_capture_moved.cfg	LiveFrame
+desktop_capture.tla	desktop_capture_replay.cfg	OneShot
 recording.tla	recording.cfg	pass
 recording.tla	recording_restart.cfg	RC3
 recording.tla	recording_dirfail.cfg	RC4
@@ -168,3 +173,12 @@ driver_session_policy.tla	driver_session_policy_early_cleanup.cfg	CleanupAfterDr
 driver_session_policy.tla	driver_session_policy_cross_session_tok.cfg	SessionTokenIsolation
 driver_session_policy.tla	driver_session_policy_late_admit.cfg	NoLateAdmission
 driver_session_policy.tla	driver_session_policy_stale_sweep.cfg	IdleRechecked
+exclusion.tla	exclusion.cfg	pass
+exclusion.tla	exclusion_policy.cfg	PolicyIntact
+exclusion.tla	exclusion_lock.cfg	Unlocked
+exclusion.tla	exclusion_geometry.cfg	GeometryBound
+exclusion.tla	exclusion_filter.cfg	ExcludedPixelsAbsent
+exclusion.tla	exclusion_scope.cfg	IncludedOnly
+exclusion.tla	exclusion_target.cfg	AllowedRecipient
+exclusion.tla	exclusion_redact.cfg	PrivateContext
+exclusion.tla	exclusion_replay.cfg	SafeReplay

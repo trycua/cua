@@ -162,19 +162,35 @@ fn local_target() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// The data folder of the in-process server: new, private to this user, and
+/// deleted when dropped. The server runs the services saved in its data
+/// folder, so a name in the shared temp dir that another user can guess and
+/// create first would have the doctor run that user's commands.
+fn in_process_data_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("cua-doctor-inproc-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Starts a full server (desktop services when available) on an ephemeral
-/// loopback port; returns its URL and token.
-async fn in_process_server() -> Result<(String, String), String> {
+/// loopback port; returns its URL, its token and its data folder, which has to
+/// outlive it.
+async fn in_process_server() -> Result<(String, String, tempfile::TempDir), String> {
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let data_dir = std::env::temp_dir().join(format!("cua-doctor-inproc-{}", std::process::id()));
+    let data_dir = in_process_data_dir().map_err(|e| format!("in-process server: {e}"))?;
     let config = ServerConfig {
         listen: "127.0.0.1:0".parse().expect("addr"),
         token_source: "generated (doctor)".into(),
-        data_dir,
+        data_dir: data_dir.path().to_path_buf(),
         media_quic_port: 0,
         ..ServerConfig::default()
     };
@@ -193,7 +209,7 @@ async fn in_process_server() -> Result<(String, String), String> {
     let addr = cua_spacesd_server::spawn_local(server)
         .await
         .map_err(|e| format!("in-process server: {e}"))?;
-    Ok((format!("http://{addr}"), token))
+    Ok((format!("http://{addr}"), token, data_dir))
 }
 
 /// Whether nothing answers at `url` (connection refused), as opposed to
@@ -245,9 +261,14 @@ pub async fn run(args: DoctorArgs) -> i32 {
         spacesd_exe: std::env::current_exe().ok(),
         expect_runtime: args.expect_runtime.clone(),
     };
+    // Deleted when this returns.
+    let mut _data_dir = None;
     let (url, token, target_kind) = if args.in_process {
         match in_process_server().await {
-            Ok((url, token)) => (url, Some(token), "in-process"),
+            Ok((url, token, dir)) => {
+                _data_dir = Some(dir);
+                (url, Some(token), "in-process")
+            }
             Err(error) => {
                 eprintln!("cua-spacesd doctor: {error}");
                 return 2;
@@ -263,7 +284,10 @@ pub async fn run(args: DoctorArgs) -> i32 {
         let url = local_target();
         if nothing_listens(&url).await {
             match in_process_server().await {
-                Ok((url, token)) => (url, Some(token), "in-process (the service is not running)"),
+                Ok((url, token, dir)) => {
+                    _data_dir = Some(dir);
+                    (url, Some(token), "in-process (the service is not running)")
+                }
                 Err(error) => {
                     eprintln!("cua-spacesd doctor: nothing listens on {url} and {error}");
                     return 2;
@@ -381,5 +405,24 @@ mod tests {
         assert_eq!(local_token(Some(&file)).as_deref(), Some("abc"));
         std::fs::write(&file, "\n").unwrap();
         assert_eq!(local_token(Some(&file)), None);
+    }
+
+    /// The temp dir is shared: a folder another user made there under the name
+    /// this process would pick must not become the server's data folder.
+    #[test]
+    fn the_in_process_data_folder_is_new_private_and_temporary() {
+        let one = in_process_data_dir().unwrap();
+        let two = in_process_data_dir().unwrap();
+        assert_ne!(one.path(), two.path(), "the name cannot be guessed");
+        assert_eq!(std::fs::read_dir(one.path()).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(one.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let path = one.path().to_path_buf();
+        drop(one);
+        assert!(!path.exists(), "left behind");
     }
 }

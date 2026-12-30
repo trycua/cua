@@ -7,13 +7,13 @@ that writes the result directly — no fragile JSON parsing from stdout.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import random
 from pathlib import Path
 from typing import Any
 
 from ..agent_options import web_agent_options
+from .batch_enrich import _already_enriched, _name_key
 from .file_lock import file_lock
 from .onet import write_jsonl
 
@@ -46,26 +46,8 @@ Be precise. Never guess package manager IDs.
 """
 
 
-def _already_enriched(output_path: Path) -> set[str]:
-    seen = set()
-    if not output_path.exists():
-        return seen
-    with open(output_path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                name = json.loads(line).get("name", "").lower().strip()
-                if name:
-                    seen.add(name)
-            except json.JSONDecodeError:
-                continue
-    return seen
-
-
-def _make_submit_tool(output_path: Path, result_holder: list):
-    """MCP tool that writes the enriched entry to disk."""
+def _make_submit_tool(output_path: Path, result_holder: list, raw_name: str | None = None):
+    """MCP tool that writes the enriched entry of the raw entry ``raw_name`` to disk."""
     from claude_agent_sdk import tool
 
     @tool(
@@ -111,6 +93,8 @@ def _make_submit_tool(output_path: Path, result_holder: list):
         if not entry.get("name"):
             return {"content": [{"type": "text", "text": "ERROR: entry.name is required"}]}
 
+        if raw_name:
+            entry = {**entry, "_raw_name": raw_name}
         with file_lock(output_path):
             write_jsonl([entry], output_path)
 
@@ -130,7 +114,7 @@ async def enrich_app(raw_entry: dict, output_path: Path, model: str = "haiku") -
     website = raw_entry.get("website", "")
 
     result_holder: list = []
-    submit_tool = _make_submit_tool(output_path, result_holder)
+    submit_tool = _make_submit_tool(output_path, result_holder, raw_entry.get("name"))
     server = create_sdk_mcp_server(name="enrich", version="1.0.0", tools=[submit_tool])
 
     prompt = (
@@ -174,7 +158,7 @@ async def run_enrichment(
     raw_entries = read_jsonl(input_path)
     already_done = _already_enriched(output_path)
 
-    remaining = [e for e in raw_entries if e.get("name", "").lower().strip() not in already_done]
+    remaining = [e for e in raw_entries if _name_key(e) and _name_key(e) not in already_done]
     random.shuffle(remaining)
 
     if not remaining:

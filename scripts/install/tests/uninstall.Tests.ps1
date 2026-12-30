@@ -207,6 +207,47 @@ Describe 'Invoke-CuaUninstall' {
             }) | Should -BeNullOrEmpty
     }
 
+    It 'removes the programs installed next to the CLI, and the folder once it is empty' {
+        $Yes = [switch]$true
+        $names = 'cua-netgw.exe', 'cua-spacesd-linux-aarch64', 'cua-spacesd-linux-x86_64', 'cua.exe.old-0123456789abcdef0123456789abcdef'
+        foreach ($name in $names) { Set-Content -LiteralPath (Join-Path $script:Bin $name) -Value 'x' }
+        $DryRun = [switch]$true
+        $out = Invoke-CuaUninstall *>&1 | Out-String
+        foreach ($name in $names) {
+            $out | Should -Match ([regex]::Escape("[dry-run] remove $(Join-Path $script:Bin $name)"))
+            Join-Path $script:Bin $name | Should -Exist
+        }
+        $DryRun = [switch]$false
+        Invoke-CuaUninstall *>&1 | Out-Null
+        Test-Path -LiteralPath $script:Bin | Should -BeFalse
+    }
+
+    It 'leaves the programs next to a cua.exe that is not the Cua CLI, and files that are not ours' {
+        $Yes = [switch]$true
+        $other = Join-Path $script:Root 'other'
+        $Prefix = $other
+        New-Item -ItemType Directory -Force -Path (Join-Path $other 'bin') | Out-Null
+        Set-Content -LiteralPath (Join-Path $other 'bin/cua.exe') -Value 'something else'
+        Set-Content -LiteralPath (Join-Path $other 'bin/cua-netgw.exe') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $script:Bin 'cua.exe.old-mine') -Value 'x'
+        Invoke-CuaUninstall *>&1 | Out-Null
+        Join-Path $other 'bin/cua-netgw.exe' | Should -Exist
+        @(Get-ChildItem -LiteralPath $script:Bin).Name | Should -Be @('cua.exe.old-mine')
+    }
+
+    It 'reads a relative -Prefix from the current folder' {
+        $Yes = [switch]$true
+        $Prefix = 'tools'
+        $bin = Join-Path (Join-Path $script:Root 'tools') 'bin'
+        New-Item -ItemType Directory -Force -Path $bin | Out-Null
+        Set-Content -LiteralPath (Join-Path $bin 'cua.exe') -Value 'fake cua'
+        $script:UserPath = "C:\Windows;$bin"
+        Push-Location -LiteralPath $script:Root
+        try { Invoke-CuaUninstall *>&1 | Out-Null } finally { Pop-Location }
+        Test-Path -LiteralPath $bin | Should -BeFalse
+        $script:UserPath | Should -Be 'C:\Windows'
+    }
+
     It 'removes programs and settings by default and keeps Spaces data' {
         $Yes = [switch]$true
         $script:SpacesText = "ID            STATUS   LOCATION  KIND       RUNTIME  EXPIRES`nlocal:studio  ready    local     container  gvisor   -`nlocal:old     stopped  local     vm         qemu     -"

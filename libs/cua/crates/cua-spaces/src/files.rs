@@ -401,6 +401,14 @@ fn guest_file_name(remote: &str, windows: bool) -> &str {
         .unwrap_or("root")
 }
 
+/// `path` relative to the guest folder `base` (`/` and `C:\\` included), or
+/// `None` when it is not below it.
+fn guest_relative<'a>(path: &'a str, base: &str, windows: bool) -> Option<&'a str> {
+    path.strip_prefix(base.trim_end_matches(|c| is_guest_sep(c, windows)))?
+        .strip_prefix(|c| is_guest_sep(c, windows))
+        .filter(|rel| !rel.is_empty())
+}
+
 impl Space {
     /// Sends a host file or folder into `~/Downloads[/subdir]` through
     /// TeleportService, verified file by file.
@@ -773,13 +781,18 @@ impl Space {
             if !is_dir && e.r#type != pb::FileType::File as i32 {
                 continue;
             }
-            let Some(rel) = e
-                .path
-                .strip_prefix(remote)
-                .and_then(|r| r.strip_prefix(|c| is_guest_sep(c, windows)))
-            else {
-                continue;
-            };
+            // The guest lists normalized absolute paths, which the folder as
+            // it was asked for may not be; its own entry says which it is.
+            let rel = [entry.path.as_str(), remote]
+                .into_iter()
+                .filter(|base| !base.is_empty())
+                .find_map(|base| guest_relative(&e.path, base, windows))
+                .ok_or_else(|| {
+                    Error::Transfer(format!(
+                        "the Space listed {:?}, which is not in {remote:?}",
+                        e.path
+                    ))
+                })?;
             // Split by the guest's rules, then judged by every host's.
             let rel = rel
                 .split(|c| is_guest_sep(c, windows))
@@ -1037,6 +1050,19 @@ mod tests {
         assert_eq!(guest_file_name(r"/tmp/a\b", false), r"a\b");
         assert_eq!(guest_file_name("/", false), "root");
         assert_eq!(guest_file_name("C:", true), "root");
+    }
+
+    #[test]
+    fn a_listed_path_is_taken_relative_to_its_folder() {
+        let rel = |path, base| guest_relative(path, base, false);
+        assert_eq!(rel("/w/a/b", "/w"), Some("a/b"));
+        assert_eq!(rel("/w/a", "/w/"), Some("a"));
+        assert_eq!(rel("/a", "/"), Some("a"));
+        assert_eq!(rel("/work/a", "/w"), None);
+        assert_eq!(rel("/w", "/w"), None);
+        assert_eq!(rel("/", "/"), None);
+        assert_eq!(guest_relative(r"C:\w\a", r"C:\w", true), Some("a"));
+        assert_eq!(guest_relative(r"C:\a", r"C:\", true), Some("a"));
     }
 
     #[test]

@@ -372,8 +372,8 @@ function ProviderSheet() {
     setError(null);
     const ok = await c.runWay(w, typed, choicesOf(w, filled));
     setBusy(false);
-    if (ok) close();
-    else if (w.id === "key" || w.id === "token" || w.id === "endpoint") {
+    // Done: the way closed this sheet itself, and one opened since stays.
+    if (!ok && (w.id === "key" || w.id === "token" || w.id === "endpoint")) {
       setError(
         w.id === "token"
           ? t("settings.connections.sheet.save_token_failed")

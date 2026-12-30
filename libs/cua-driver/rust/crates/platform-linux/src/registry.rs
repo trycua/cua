@@ -103,14 +103,6 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         },
         Arc::new(crate::clipboard::LinuxClipboard::new()),
     );
-    r.lock_probe = Some(Arc::new(|&scope| {
-        use cua_driver_core::screen_lock::admit;
-        if scope.needs_probe() {
-            admit(scope, &crate::interaction::lock_probe::locked(), None)
-                .map_err(cua_driver_core::os::Refusal::from)?;
-        }
-        Ok(())
-    }));
     r.prompt_probe = Some(Arc::new(crate::security_prompt::check));
 
     cua_driver_core::video::set_video_backend(crate::video::start);

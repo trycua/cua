@@ -473,6 +473,7 @@ fn grant_ipc_refused_in_bounded_and_unrestricted_modes() {
         observation_origin: None,
         client_kind: None,
         display_frame_path: None,
+        display_frame_info: None,
     };
 
     // Bounded mode refuses live grant RPC with exit 77.

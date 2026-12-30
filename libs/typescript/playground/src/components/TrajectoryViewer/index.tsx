@@ -110,6 +110,20 @@ interface TurnFolder {
   };
 }
 
+/** Drags are recorded with a `path` of points, `[x, y]` or `{ x, y }`, or with both ends. */
+function withDragEnds(action: Action & { path?: unknown[] }): Action {
+  if (action.type !== 'drag' || !action.path || action.start_x !== undefined) return action;
+  const points = action.path.map((point) =>
+    Array.isArray(point) ? point : [(point as Action | null)?.x, (point as Action | null)?.y]
+  );
+  if (points.length < 2 || !points.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) {
+    return action;
+  }
+  const [start_x, start_y] = points[0];
+  const [end_x, end_y] = points[points.length - 1];
+  return { ...action, start_x, start_y, end_x, end_y };
+}
+
 /** Turn names come from the trajectory, so `__proto__` must be a key like any other. */
 const createTurnFolders = (): Record<string, TurnFolder> => Object.create(null);
 
@@ -177,6 +191,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   const animationRef = useRef<number | null>(null);
   const clickAnimationRef = useRef<number | null>(null);
   const dragAnimationRef = useRef<number | null>(null);
+  const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Control bar dragging state - x is percentage from left, bottom is percentage from bottom
   const [controlBarPosition, setControlBarPosition] = useState<{
@@ -364,7 +379,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
             }
           } else if (outputType === 'computer_call') {
             if (Object.keys(output.action || {}).length > 0) {
-              const action = { keys: [], ...toAction(output.action) } as unknown as Action;
+              const action = withDragEnds({
+                keys: [],
+                ...toAction(output.action),
+              } as unknown as Action);
               result.actions.push(action);
               // Extract cursor position if available
               if (
@@ -681,6 +699,17 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     }
   }, []);
 
+  // Drop a move to the next turn that is still being animated: it would end by selecting that turn
+  const cancelAdvance = useCallback(() => {
+    clearTimeout(advanceTimerRef.current);
+    if (clickAnimationRef.current !== null) cancelAnimationFrame(clickAnimationRef.current);
+    if (dragAnimationRef.current !== null) cancelAnimationFrame(dragAnimationRef.current);
+    setIsAnimating(false);
+    setIsClicking(false);
+    setIsDragging(false);
+    setCursorScale(1);
+  }, []);
+
   const goToNextFolder = useCallback(() => {
     if (!selectedFolder || folders.length === 0) return;
 
@@ -704,8 +733,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     const hasClickAction = nextFolderData.agentResponse?.actions?.some(
       (action) => action.type === 'click' || action.type === 'double_click'
     );
-    const hasDragAction = nextFolderData.agentResponse?.actions?.some(
-      (action) => action.type === 'drag'
+    const dragAction = nextFolderData.agentResponse?.actions?.find(
+      (action) => action.type === 'drag' && action.start_x !== undefined
     );
 
     if ((nextFolderData.agentResponse?.cursorPositions?.length ?? 0) > 0) {
@@ -715,46 +744,40 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       setIsAnimating(true);
 
       // Check if this is a drag action
-      if (hasDragAction) {
-        // Find the drag action
-        const dragAction = nextFolderData.agentResponse?.actions?.find(
-          (action) => action.type === 'drag'
-        );
-        if (dragAction) {
-          // Set up drag animation
-          const dragStartPos: [number, number] = [dragAction.start_x, dragAction.start_y];
-          const dragEndPos: [number, number] = [dragAction.end_x, dragAction.end_y];
-          // After cursor reaches start position, begin drag animation
-          setTimeout(() => {
-            // Start drag animation
-            setDragStart(dragStartPos);
-            setDragEnd(dragEndPos);
-            setIsDragging(true);
-            setDragProgress(0);
+      if (dragAction) {
+        // Set up drag animation
+        const dragStartPos: [number, number] = [dragAction.start_x, dragAction.start_y];
+        const dragEndPos: [number, number] = [dragAction.end_x, dragAction.end_y];
+        // After cursor reaches start position, begin drag animation
+        advanceTimerRef.current = setTimeout(() => {
+          // Start drag animation
+          setDragStart(dragStartPos);
+          setDragEnd(dragEndPos);
+          setIsDragging(true);
+          setDragProgress(0);
 
-            // Force cursor position to start position
-            setCursorPosition(dragStartPos);
+          // Force cursor position to start position
+          setCursorPosition(dragStartPos);
+          setIsAnimating(false);
+
+          animateDrag(dragStartPos, dragEndPos, () => {
+            // After drag animation completes
+            setIsDragging(false);
             setIsAnimating(false);
+            setSelectedFolder(nextFolder);
 
-            animateDrag(dragStartPos, dragEndPos, () => {
-              // After drag animation completes
-              setIsDragging(false);
-              setIsAnimating(false);
-              setSelectedFolder(nextFolder);
-
-              // Scroll the next folder into view within the sidebar only
-              if (scroll) {
-                scrollFolderIntoView(nextFolder);
-              }
-            });
-          }, 500); // Give time for cursor to move to start position
-        }
+            // Scroll the next folder into view within the sidebar only
+            if (scroll) {
+              scrollFolderIntoView(nextFolder);
+            }
+          });
+        }, 500); // Give time for cursor to move to start position
       }
       // If this is a click action, start with cursor movement, then do click animation
       else if (hasClickAction) {
         // First animate cursor to position
         // After cursor movement completes, do click animation
-        setTimeout(() => {
+        advanceTimerRef.current = setTimeout(() => {
           animateClick(() => {
             // After click animation completes, reveal next frame
             setSelectedFolder(nextFolder);
@@ -768,7 +791,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         }, 500); // Give time for cursor to move to position
       } else {
         // After animation completes (transition is 500ms), update selected folder
-        setTimeout(() => {
+        advanceTimerRef.current = setTimeout(() => {
           setSelectedFolder(nextFolder);
           setIsAnimating(false);
 
@@ -1210,10 +1233,11 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     processRef.current.processMP4Json(mp4Url, jsonUrl, load);
     return () => {
       load.end();
+      cancelAdvance();
       videoRef.current = null;
       videoLoadRef.current = null;
     };
-  }, [mp4Url, jsonUrl]);
+  }, [mp4Url, jsonUrl, cancelAdvance]);
 
   // Lazy load frame when selected folder changes
   useEffect(() => {
@@ -1230,16 +1254,22 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     if (!files || files.length === 0) return;
     const load = new TrajectoryLoad();
     processRef.current.processFiles(files, load);
-    return () => load.end();
-  }, [files]);
+    return () => {
+      load.end();
+      cancelAdvance();
+    };
+  }, [files, cancelAdvance]);
 
   // Process zip URL when provided
   useEffect(() => {
     if (!zipUrl) return;
     const load = new TrajectoryLoad();
     processRef.current.processZipUrl(zipUrl, load);
-    return () => load.end();
-  }, [zipUrl]);
+    return () => {
+      load.end();
+      cancelAdvance();
+    };
+  }, [zipUrl, cancelAdvance]);
 
   return (
     <div className={'flex aspect-auto h-full flex-col overflow-hidden'}>
@@ -1377,7 +1407,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
                       ref={(el) => {
                         folderRefs.current[folder.name] = el;
                       }}
-                      onClick={() => setSelectedFolder(folder.name)}
+                      onClick={() => {
+                        cancelAdvance();
+                        setSelectedFolder(folder.name);
+                      }}
                       type="button"
                     >
                       {/* Chat message bubble */}

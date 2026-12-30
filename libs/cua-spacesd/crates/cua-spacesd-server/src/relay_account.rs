@@ -571,6 +571,7 @@ mod tests {
             space_role: None,
             dev: None,
             dcls: None,
+            client: None,
             auth_time: None,
         }
     }

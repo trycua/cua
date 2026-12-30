@@ -292,6 +292,7 @@ impl Call {
             delivery: DeliveryMode::from_args(args),
             desktop_scope,
             desktop_frame: desktop_scope || args["coordinate_frame"] == "desktop",
+            display_id: text("display_id"),
             capture_id: text("capture_id"),
         }
     }
@@ -356,8 +357,9 @@ impl DesktopRead {
         call: Call,
         crop: Option<crate::region::Crop>,
     ) -> Result<Self, ToolResult> {
+        let access = crate::capture_filter::CaptureAccess::parse(&args)?;
         if let Some(fields) = args.as_object_mut() {
-            for name in ["region", "coordinate_space", "capture_id"] {
+            for name in ["region", "coordinate_space", "capture_id", "capture_filter"] {
                 fields.remove(name);
             }
         }
@@ -368,7 +370,15 @@ impl DesktopRead {
             Some(_) => ScreenshotEncoding::Png,
             None => encoding?,
         };
+        if input.metadata_only.is_some() && access.filter().is_some() {
+            return Err(Refusal::new(
+                RefusalCode::InvalidArguments,
+                "metadata_only cannot be combined with capture_filter",
+            )
+            .into());
+        }
         Ok(Self {
+            access,
             display_only,
             encoding,
             crop,
@@ -440,6 +450,7 @@ impl WindowRead {
         Ok(Self {
             pid,
             window_id,
+            access: crate::capture_filter::CaptureAccess::parse(args)?,
             crop: None,
             call: Call::parse(args),
             timeout_ms: args
@@ -497,19 +508,24 @@ fn crop(
     }
     let desktop = op == Operation::Desktop;
     let basis = if let Some(id) = args.get("capture_id") {
-        let target = if desktop {
-            CaptureTarget::PrimaryDesktop
+        let window = if desktop {
+            None
         } else {
-            CaptureTarget::Window {
+            Some(CaptureTarget::Window {
                 pid: args.require_u32("pid")?,
                 window_id: args.require_u64("window_id")?,
-            }
+            })
         };
         named_frame(
             captures.ok_or_else(invalid)?,
             call.session(),
             id.as_str().ok_or_else(invalid)?,
-            Some(&target),
+            |target| match target {
+                CaptureTarget::Desktop { display_id, .. } => {
+                    desktop && display_id == call.display_id()
+                }
+                _ => window.as_ref() == Some(target),
+            },
         )
     } else if source.is_some() {
         frames.frame(args, desktop)

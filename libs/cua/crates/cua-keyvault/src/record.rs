@@ -155,9 +155,25 @@ pub struct CookieRecord {
 impl CookieRecord {
     /// The item key: the cookie's name, and for a partitioned (CHIPS) cookie
     /// its partition too, so a partitioned cookie never collides with (and
-    /// is never merged into) the same name set without a partition.
+    /// is never merged into) the same name set without a partition. Within a
+    /// partition the browser keeps a cookie set with no cross-site ancestor
+    /// apart from one set under one, so that is part of the key as well.
     pub fn key(&self) -> String {
-        match self.partition_key.as_deref().filter(|p| !p.is_empty()) {
+        match self.partition() {
+            Some(p) if self.has_cross_site_ancestor == Some(0) => {
+                format!("{} (partitioned: {p}, same-site)", self.name)
+            }
+            _ => self.key_without_ancestor(),
+        }
+    }
+
+    fn partition(&self) -> Option<&str> {
+        self.partition_key.as_deref().filter(|p| !p.is_empty())
+    }
+
+    /// The key without the cross-site ancestor: what earlier builds saved.
+    fn key_without_ancestor(&self) -> String {
+        match self.partition() {
             Some(p) => format!("{} (partitioned: {p})", self.name),
             None => self.name.clone(),
         }
@@ -211,6 +227,17 @@ pub struct LocalStorageRecord {
     /// them losslessly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_raw: Option<String>,
+}
+
+impl LocalStorageRecord {
+    /// The item key: the storage key, and its exact bytes when the text does
+    /// not hold them, so two keys that only read the same stay two items.
+    pub fn item_key(&self) -> String {
+        match &self.key_raw {
+            Some(raw) => format!("{} (raw: {raw})", self.key),
+            None => self.key.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for LocalStorageRecord {
@@ -505,13 +532,30 @@ pub fn local_storage_record(v: &LocalStorageRecord) -> Result<NewRecord> {
     Ok(NewRecord {
         kind: ItemKind::LocalStorage,
         domain: Some(v.origin.clone()),
-        key: v.key.clone(),
+        key: v.item_key(),
         path: None,
         session: false,
         expires_ms: None,
         bytes: v.value.len() as u64,
         record: serde_json::to_string(v)?,
     })
+}
+
+/// The item key of the record in `p` and the one earlier builds saved it
+/// under, when they differ.
+pub(crate) fn rekeyed(p: &ItemPayload) -> Option<(String, String)> {
+    let (now, before) = match p.schema.as_str() {
+        COOKIE_V1 => {
+            let c: CookieRecord = serde_json::from_str(&p.record).ok()?;
+            (c.key(), c.key_without_ancestor())
+        }
+        LOCAL_STORAGE_V1 => {
+            let v: LocalStorageRecord = serde_json::from_str(&p.record).ok()?;
+            (v.item_key(), v.key.clone())
+        }
+        _ => return None,
+    };
+    (now != before).then_some((now, before))
 }
 
 /// A saved-password record, ready to save.

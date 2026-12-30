@@ -2,13 +2,14 @@
 //! tar as a single-layer OCI image, and unpack OCI layers (with whiteouts)
 //! into a directory.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{BufReader, ErrorKind, Read, Write};
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
 use crate::cache::{CacheLock, ImageCache, LOCK_STALE};
@@ -18,6 +19,7 @@ use crate::layout::PackedImage;
 use crate::manifest::{Descriptor, image_config, total_size};
 use crate::media_types::{OCI_LAYER_GZIP, is_container_layer};
 use crate::registry::RegistryClient;
+use crate::untar::{Untar, decompressed};
 
 /// The whiteout that empties its directory.
 const OPAQUE: &str = ".wh..wh..opq";
@@ -202,8 +204,61 @@ fn remove(path: &Path) -> Result<()> {
     present(removed).map(|_| ())
 }
 
+/// The paths one layer has put in a rootfs so far.
+#[derive(Default)]
+struct Placed(BTreeSet<PathBuf>);
+
+impl Placed {
+    /// The first path that is `path` or sorts after it.
+    fn first_from(&self, path: &Path) -> Option<&PathBuf> {
+        let from = (Bound::Included(path), Bound::Unbounded);
+        self.0.range::<Path, _>(from).next()
+    }
+
+    /// Whether the layer put something at `path` or below it.
+    fn holds(&self, path: &Path) -> bool {
+        // Paths sort by their names: those below `path` come right after it.
+        self.first_from(path).is_some_and(|p| p.starts_with(path))
+    }
+
+    /// `path` is in the rootfs now, in place of what was there.
+    fn put(&mut self, path: PathBuf, directory: bool) {
+        while !directory
+            && let Some(below) = self.first_from(&path)
+            && below.starts_with(&path)
+        {
+            let below = below.clone();
+            self.0.remove(&below);
+        }
+        self.0.insert(path);
+    }
+
+    /// Removes what the layers below left at `path` of the rootfs at `root`,
+    /// keeping what this one put there. Its parent must come from
+    /// [`directory`].
+    fn white_out(&self, root: &Path, path: &Path) -> Result<()> {
+        let full = root.join(path);
+        if !self.holds(path) {
+            return remove(&full);
+        }
+        match std::fs::symlink_metadata(&full)?.is_dir() {
+            true => self.empty(root, path),
+            false => Ok(()),
+        }
+    }
+
+    /// [`Self::white_out`] of everything in directory `path`.
+    fn empty(&self, root: &Path, path: &Path) -> Result<()> {
+        for e in std::fs::read_dir(root.join(path))? {
+            self.white_out(root, &path.join(e?.file_name()))?;
+        }
+        Ok(())
+    }
+}
+
 /// Apply one OCI layer onto `root`, honouring whiteouts (`.wh.<name>` deletes
-/// `<name>`, `.wh..wh..opq` empties the directory).
+/// `<name>`, `.wh..wh..opq` empties the directory). They act on the layers
+/// below only, wherever this layer lists them: what it adds itself stays.
 ///
 /// A layer is untrusted, and `root` is a directory of this host. So no
 /// symlink in `root` is ever followed: an entry, whiteout or hard link that
@@ -212,11 +267,12 @@ fn remove(path: &Path) -> Result<()> {
 pub fn apply_layer(layer: impl Read, root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let mut room = Room::new(root);
-    let mut archive = tar::Archive::new(layer);
-    archive.set_preserve_permissions(true);
-    archive.set_overwrite(true);
-    archive.set_unpack_xattrs(false);
-    for entry in archive.entries()? {
+    let mut placed = Placed::default();
+    let mut tar = Untar::new(layer);
+    tar.archive.set_preserve_permissions(true);
+    tar.archive.set_overwrite(true);
+    tar.archive.set_unpack_xattrs(false);
+    for entry in tar.entries()? {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
         if kind.is_pax_global_extensions() {
@@ -228,10 +284,8 @@ pub fn apply_layer(layer: impl Read, root: &Path) -> Result<()> {
             continue; // The root itself.
         };
         if leaf.as_encoded_bytes() == OPAQUE.as_bytes() {
-            if let Some(dir) = directory(root, parents, &path, false)? {
-                for e in std::fs::read_dir(&dir)? {
-                    remove(&e?.path())?;
-                }
+            if directory(root, parents, &path, false)?.is_some() {
+                placed.empty(root, &parents.iter().collect::<PathBuf>())?;
             }
             continue;
         }
@@ -252,13 +306,22 @@ pub fn apply_layer(layer: impl Read, root: &Path) -> Result<()> {
                         .eq([Component::Normal(n.as_ref())])
                 })
                 .ok_or_else(|| refused(&path, "a whiteout of no file"))?;
-            if let Some(dir) = directory(root, parents, &path, false)? {
-                remove(&dir.join(gone))?;
+            if directory(root, parents, &path, false)?.is_some() {
+                placed.white_out(root, &parents.iter().collect::<PathBuf>().join(gone))?;
             }
             continue;
         }
         room.take(entry.size())?;
-        place(&mut entry, root, &path, parents, leaf)?;
+        let dest = place(&mut entry, root, &path, parents, leaf)?;
+        // Some entries (global pax headers) make nothing.
+        let Ok(made) = std::fs::symlink_metadata(&dest) else {
+            continue;
+        };
+        // Not `is_directory`: a symlink may be named `x/`.
+        if made.is_dir() {
+            keep_usable(&dest)?;
+        }
+        placed.put(names.iter().collect(), made.is_dir());
     }
     Ok(())
 }
@@ -268,14 +331,35 @@ fn is_directory(entry: &tar::Entry<'_, impl Read>) -> bool {
     entry.header().entry_type().is_dir() || entry.path_bytes().ends_with(b"/")
 }
 
-/// Puts `entry` at `parents`/`leaf` below `root`, following no symlink.
+/// Lets this user go on using directory `dir` of a rootfs, whatever its mode
+/// in the image. A distribution's `/usr/bin` may be `0555`: for anyone but
+/// root, the files in it could then neither be unpacked nor, later, deleted
+/// with the cache entry.
+fn keep_usable(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = std::fs::symlink_metadata(dir)?;
+        let mode = m.mode() & 0o7777;
+        // Root made it: no mode is in its way.
+        if m.uid() != 0 && mode & 0o700 != 0o700 {
+            std::fs::set_permissions(dir, PermissionsExt::from_mode(mode | 0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Puts `entry` at `parents`/`leaf` below `root`, following no symlink, and
+/// returns where that is.
 fn place(
     entry: &mut tar::Entry<'_, impl Read>,
     root: &Path,
     path: &Path,
     parents: &[&OsStr],
     leaf: &OsStr,
-) -> Result<()> {
+) -> Result<PathBuf> {
     // Found before anything is made or removed.
     let link = match entry.header().entry_type().is_hard_link() {
         true => Some(link_target(entry, root, path)?),
@@ -294,7 +378,7 @@ fn place(
             entry.unpack(&dest)?;
         }
     }
-    Ok(())
+    Ok(dest)
 }
 
 /// Unpacks an untrusted plain tar (a build context, not an image layer: a
@@ -306,12 +390,12 @@ fn place(
 pub fn unpack_tree(tree: impl Read, root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
     let mut room = Room::new(root);
-    let mut archive = tar::Archive::new(tree);
-    archive.set_preserve_permissions(true);
-    archive.set_overwrite(true);
-    archive.set_unpack_xattrs(false);
+    let mut tar = Untar::new(tree);
+    tar.archive.set_preserve_permissions(true);
+    tar.archive.set_overwrite(true);
+    tar.archive.set_unpack_xattrs(false);
     let mut dirs = Vec::new();
-    for entry in archive.entries()? {
+    for entry in tar.entries()? {
         let mut entry = entry?;
         let kind = entry.header().entry_type();
         if kind.is_pax_global_extensions() {
@@ -387,18 +471,8 @@ fn link_target(entry: &tar::Entry<'_, impl Read>, root: &Path, path: &Path) -> R
 pub fn unpack_layers(layers: &[PathBuf], root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
     for l in layers {
-        let mut f = std::fs::File::open(l)?;
-        let mut magic = [0u8; 4];
-        let n = f.read(&mut magic)?;
         let f = BufReader::with_capacity(1 << 20, std::fs::File::open(l)?);
-        if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-            apply_layer(GzDecoder::new(f), root)?;
-        } else if n == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-            // A zstd layer (the headless image's, which downloads about 30 percent fewer bytes).
-            apply_layer(zstd::stream::read::Decoder::new(f)?, root)?;
-        } else {
-            apply_layer(f, root)?;
-        }
+        apply_layer(decompressed(f)?, root)?;
     }
     Ok(())
 }
@@ -413,20 +487,18 @@ pub async fn pull(
 ) -> Result<PathBuf> {
     let (pinned, manifest, digest) = client.resolve_platform(reference, arch).await?;
     let dest = cache.rootfs_dir(&digest)?;
-    if is_complete(&dest) {
-        mark_used(&dest)?;
-        return Ok(dest);
-    }
     let lock_path = sibling_path(&dest, "lock")?;
-    let done_dest = dest.clone();
-    let Some(_lock) =
-        CacheLock::acquire(&lock_path, move || is_complete(&done_dest), LOCK_STALE).await?
-    else {
-        mark_used(&dest)?;
-        return Ok(dest);
+    let _lock = loop {
+        if reuse(&dest)? {
+            return Ok(dest);
+        }
+        if let Some(lock) =
+            CacheLock::acquire(&lock_path, || is_complete(&dest), LOCK_STALE).await?
+        {
+            break lock;
+        }
     };
-    if is_complete(&dest) {
-        mark_used(&dest)?;
+    if reuse(&dest)? {
         return Ok(dest);
     }
     // Layers plus the unpacked tree (about twice the compressed size).
@@ -566,6 +638,20 @@ fn is_complete(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) && is_file(&dir.join(COMPLETE))
 }
 
+/// Whether unpacked rootfs `dir` is here to use, marked as used. Looked at
+/// again after the mark: a cache cleanup moves an entry away before it looks
+/// at its mark once more, so one of the two sees the other.
+fn reuse(dir: &Path) -> Result<bool> {
+    if !is_complete(dir) {
+        return Ok(false);
+    }
+    match mark_used(dir) {
+        Err(ImageError::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        r => r?,
+    }
+    Ok(is_complete(dir))
+}
+
 /// Whether `path` is a file itself, not a symlink to one.
 fn is_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
@@ -628,7 +714,7 @@ pub async fn pull_layers(
         Some(d) => run_config(&client.blob_bytes(&pinned, d).await?)?,
         None => cua_vmm::OciRunConfig::default(),
     };
-    let files = fetch_layers(client, cache, reference, &pinned, &manifest).await?;
+    let files = fetch_layers(client, cache, reference, &pinned, &manifest, false).await?;
     cache.record_ref(reference, &digest)?;
     Ok(cua_vmm::RootfsLayers {
         digest,
@@ -639,13 +725,15 @@ pub async fn pull_layers(
 
 /// Downloads the layer blobs of `manifest` that the cache lacks (checking
 /// the disk first, reporting progress) and returns their files, bottom
-/// first.
+/// first. With `verify`, the content of those it has is checked too, which
+/// reads them whole.
 async fn fetch_layers(
     client: &RegistryClient,
     cache: &ImageCache,
     reference: &str,
     pinned: &str,
     manifest: &crate::manifest::ImageManifest,
+    verify: bool,
 ) -> Result<Vec<PathBuf>> {
     let layers = manifest.layers.iter();
     let missing = total_size(layers.filter(|l| !cache.has_blob(l)));
@@ -665,7 +753,11 @@ async fn fetch_layers(
             });
         }
         let blob = cache.blob_path(&layer.digest)?;
-        if !cache.has_blob(layer) {
+        let here = match verify {
+            true => cache.has_intact_blob(layer).await?,
+            false => cache.reuse_blob(layer),
+        };
+        if !here {
             cua_vmm::progress::report(
                 cua_vmm::progress::Progress::phase(cua_vmm::progress::Phase::Pulling)
                     .fraction(done as f64 / total as f64)
@@ -722,7 +814,8 @@ pub async fn pull_oci_archive(
         .clone()
         .ok_or_else(|| ImageError::Registry(format!("{reference}: the manifest has no config")))?;
     let config = client.blob_bytes(&pinned, &config_desc).await?;
-    let layers = fetch_layers(client, cache, reference, &pinned, &manifest).await?;
+    // Damaged ones would be refused by whoever loads the archive, each time.
+    let layers = fetch_layers(client, cache, reference, &pinned, &manifest, true).await?;
     cache.record_ref(reference, &digest)?;
     let name = image_name(reference)?;
     let tag = crate::registry::parse_ref(reference)?
@@ -903,6 +996,146 @@ mod tests {
         assert!(root.join("etc/new").exists());
         assert!(!root.join("var/cache/a").exists());
         assert_eq!(std::fs::read(root.join("var/cache/b")).unwrap(), b"b");
+    }
+
+    /// A layer may be several gzip members (eStargz starts one per file).
+    #[test]
+    fn every_gzip_member_of_a_layer_is_unpacked() {
+        let d = tempfile::tempdir().unwrap();
+        let tar = layer(&[("a", Some(b"a")), ("b", Some(b"b"))]);
+        let gz = |part: &[u8]| {
+            let mut w = GzEncoder::new(Vec::new(), Compression::default());
+            w.write_all(part).unwrap();
+            w.finish().unwrap()
+        };
+        // The header and the block of `a`, then the rest.
+        let blob = [gz(&tar[..1024]), gz(&tar[1024..])].concat();
+        let l = d.path().join("l.tar.gz");
+        std::fs::write(&l, blob).unwrap();
+        let root = d.path().join("root");
+        unpack_layers(&[l], &root).unwrap();
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"a");
+        assert_eq!(std::fs::read(root.join("b")).unwrap(), b"b");
+    }
+
+    /// Whiteouts hide what the layers below have, wherever a layer lists them.
+    #[test]
+    fn a_whiteout_keeps_what_its_own_layer_adds() {
+        let below = layer(&[
+            ("d/", None),
+            ("d/old", Some(b"old")),
+            ("d/both", Some(b"old")),
+            ("d/sub/", None),
+            ("d/sub/old", Some(b"old")),
+            ("f", Some(b"old")),
+            ("gone", Some(b"old")),
+        ]);
+        let own: [(&str, Option<&[u8]>); 5] = [
+            ("d/", None),
+            ("d/both", Some(b"new")),
+            ("d/sub/new", Some(b"new")),
+            ("d-other", Some(b"new")),
+            ("f", Some(b"new")),
+        ];
+        let empty = Some(&b""[..]);
+        let opaque = [("d/.wh..wh..opq", empty), (".wh.f", empty)];
+        let named = [(".wh.d", empty), (".wh.f", empty)];
+        for whiteouts in [opaque, named] {
+            for last in [false, true] {
+                let mut entries = own.to_vec();
+                let at = if last { entries.len() } else { 0 };
+                entries.splice(at..at, whiteouts);
+                entries.push((".wh.gone", empty));
+                let what = format!("{} last={last}", whiteouts[0].0);
+                let d = tempfile::tempdir().unwrap();
+                apply_layer(&below[..], d.path()).unwrap();
+                apply_layer(&layer(&entries)[..], d.path()).unwrap();
+                let read = |p: &str| std::fs::read(d.path().join(p)).ok();
+                for p in ["d/both", "d/sub/new", "d-other", "f"] {
+                    assert_eq!(read(p).as_deref(), Some(&b"new"[..]), "{what}: {p}");
+                }
+                for p in ["d/old", "d/sub/old", "gone"] {
+                    assert_eq!(read(p), None, "{what}: {p}");
+                }
+            }
+        }
+    }
+
+    /// Fedora's `/usr/bin` is `0555`: its files, and those of later layers,
+    /// are unpacked by a user who is not root, who can delete them again.
+    #[cfg(unix)]
+    #[test]
+    fn files_go_into_a_directory_the_image_makes_read_only() {
+        let read_only = |file: &str| {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_mode(0o555);
+            h.set_size(0);
+            b.append_data(&mut h, "bin/", std::io::empty()).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o555);
+            h.set_size(1);
+            b.append_data(&mut h, format!("bin/{file}"), &b"x"[..])
+                .unwrap();
+            b.into_inner().unwrap()
+        };
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        for file in ["a", "b"] {
+            apply_layer(&read_only(file)[..], &root).unwrap();
+        }
+        assert!(root.join("bin/a").exists() && root.join("bin/b").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Read whole into memory, a long name of zeros takes gigabytes from a
+    /// layer of a few KiB.
+    #[test]
+    fn a_name_of_any_size_is_not_read_into_memory() {
+        const HUGE: u64 = 256 << 20;
+        struct Counted<R>(R, std::rc::Rc<std::cell::Cell<u64>>);
+        impl<R: Read> Read for Counted<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.set(self.1.get() + n as u64);
+                Ok(n)
+            }
+        }
+        for kind in [
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::XHeader,
+        ] {
+            // After an entry that nothing reads, which does not count.
+            let mut skipped = tar::Header::new_gnu();
+            skipped.set_path("a/.wh.b").unwrap();
+            skipped.set_size(16 << 20);
+            skipped.set_cksum();
+            let mut h = tar::Header::new_gnu();
+            h.set_path("long").unwrap();
+            h.set_entry_type(kind);
+            h.set_size(HUGE);
+            h.set_cksum();
+            for tree in [false, true] {
+                let read = std::rc::Rc::default();
+                let start = if tree { 0 } else { 512 + (16 << 20) };
+                let first = skipped.as_bytes().chain(std::io::repeat(b'x')).take(start);
+                let tar = first
+                    .chain(&h.as_bytes()[..])
+                    .chain(std::io::repeat(b'a').take(HUGE));
+                let tar = Counted(tar, std::rc::Rc::clone(&read));
+                let d = tempfile::tempdir().unwrap();
+                let e = match tree {
+                    true => unpack_tree(tar, d.path()),
+                    false => apply_layer(tar, d.path()),
+                };
+                let e = e.unwrap_err().to_string();
+                let read = read.get() - start;
+                assert!(read < 16 << 20, "{kind:?}: {read} bytes");
+                assert!(e.contains("headers are too large"), "{kind:?}: {e}");
+            }
+        }
     }
 
     /// A sparse file of a few hundred bytes may stand for any size, which the
@@ -1125,8 +1358,10 @@ mod tests {
             for to in ["../host", "../host/secret"] {
                 let h = Host::new();
                 std::fs::set_permissions(h.dir(), PermissionsExt::from_mode(0o700)).unwrap();
-                let layer = raw_layer(&[("link", SYMLINK, to, b""), (path, kind, "", b"")]);
-                apply_layer(&layer[..], &h.root()).unwrap();
+                // In a layer of its own: a whiteout acts on those below.
+                for entry in [("link", SYMLINK, to, &b""[..]), (path, kind, "", b"")] {
+                    apply_layer(&raw_layer(&[entry])[..], &h.root()).unwrap();
+                }
                 let link = h.root().join("link");
                 assert!(!link.is_symlink(), "{path}");
                 assert_eq!(link.exists(), !path.starts_with(".wh."), "{path}");

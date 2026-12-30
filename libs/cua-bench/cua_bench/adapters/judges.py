@@ -49,10 +49,16 @@ class OpenAIChat:
 
         body = {"model": self.model, "messages": messages, **self.params}
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            for attempt in range(4):  # bounded retries on rate limits / 5xx
-                r = await client.post(f"{self.base_url}/chat/completions", json=body,
-                                      headers={"Authorization": f"Bearer {self.api_key}"})
-                if r.status_code in (429, 500, 502, 503) and attempt < 3:
+            for attempt in range(4):  # bounded retries on lost connections, rate limits, 5xx
+                try:
+                    r = await client.post(f"{self.base_url}/chat/completions", json=body,
+                                          headers={"Authorization": f"Bearer {self.api_key}"})
+                except httpx.TransportError:
+                    if attempt == 3:
+                        raise
+                    await asyncio.sleep(5 * (attempt + 1))
+                    continue
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                     await asyncio.sleep(5 * (attempt + 1))
                     continue
                 r.raise_for_status()

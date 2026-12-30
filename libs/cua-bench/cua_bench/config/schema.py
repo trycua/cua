@@ -63,7 +63,7 @@ class AgentConfig:
     name: str | None = None
     import_path: str | None = None
     model: str | None = None
-    max_steps: int = 100
+    max_steps: int | None = None
     environments: dict[str, dict[str, Any]] | None = None  # Per-env overrides
 
     @classmethod
@@ -73,7 +73,7 @@ class AgentConfig:
             name=data.get("name"),
             import_path=data.get("import_path"),
             model=data.get("model"),
-            max_steps=data.get("max_steps", 100),
+            max_steps=data.get("max_steps"),
             environments=data.get("environments"),
         )
 
@@ -83,16 +83,18 @@ class DefaultsConfig:
     """Default configuration values from .cua/config.yaml."""
 
     model: str | None = None
-    max_steps: int = 100
-    output_dir: str = "./results"
+    max_steps: int | None = None
+    #: Unset: every run gets its own directory. A default shared by all runs
+    #: would let each one overwrite the results of the last.
+    output_dir: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DefaultsConfig":
         """Create DefaultsConfig from dictionary."""
         return cls(
             model=data.get("model"),
-            max_steps=data.get("max_steps", 100),
-            output_dir=data.get("output_dir", "./results"),
+            max_steps=data.get("max_steps"),
+            output_dir=data.get("output_dir"),
         )
 
 
@@ -107,11 +109,11 @@ class CuaConfig:
     def from_dict(cls, data: dict[str, Any]) -> "CuaConfig":
         """Create CuaConfig from dictionary."""
         defaults = None
-        if "defaults" in data:
+        if data.get("defaults"):
             defaults = DefaultsConfig.from_dict(data["defaults"])
 
         agent = None
-        if "agent" in data:
+        if data.get("agent"):
             agent = AgentConfig.from_dict(data["agent"])
 
         return cls(defaults=defaults, agent=agent)

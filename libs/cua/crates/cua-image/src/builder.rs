@@ -20,14 +20,17 @@ use cua_vmm::{
     Arch, ExecRequest, GuestExec, ImageSource, Probe, Runtime, SshAccess, SshExec, StartSpec,
 };
 
+use crate::cache::{CacheLock, LOCK_STALE};
 use crate::error::{ImageError, Result};
 use crate::layout::PackedImage;
 use crate::registry::RegistryClient;
 use crate::spec::{ImageLayer, ImageResource, is_env_name};
 
 /// One build step. A superset of [`ImageLayer`] covering the local-only
-/// steps of the Python `Image` builder (`env`, `copy`, `expose`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// steps of the Python `Image` builder (`env`, `copy`, `expose`). `Debug`,
+/// which build logs and errors show, names variables without their values:
+/// those may be secrets.
+#[derive(Clone, PartialEq, Eq)]
 pub enum BuildStep {
     Layer(ImageLayer),
     Env(BTreeMap<String, String>),
@@ -38,6 +41,24 @@ pub enum BuildStep {
     },
     /// Record a port in the image config (no guest action).
     Expose(u16),
+}
+
+impl std::fmt::Debug for BuildStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Layer(layer) => f.debug_tuple("Layer").field(layer).finish(),
+            Self::Env(vars) => {
+                let names: Vec<_> = vars.keys().collect();
+                f.debug_tuple("Env").field(&names).finish()
+            }
+            Self::Copy { src, dst } => f
+                .debug_struct("Copy")
+                .field("src", src)
+                .field("dst", dst)
+                .finish(),
+            Self::Expose(port) => f.debug_tuple("Expose").field(port).finish(),
+        }
+    }
 }
 
 impl BuildStep {
@@ -243,6 +264,16 @@ impl BuildOptions {
     }
 }
 
+/// Makes `out_dir` and holds its lock for the time of a build, which may put
+/// nothing there for hours: the cache cleanup would take it for an old one.
+fn claim_output(out_dir: &Path) -> Result<CacheLock> {
+    let lock = CacheLock::try_acquire(&out_dir.join(".lock"), LOCK_STALE)?;
+    lock.ok_or_else(|| ImageError::Build {
+        step: "prepare".into(),
+        detail: format!("another build is writing to {}", out_dir.display()),
+    })
+}
+
 struct Clock {
     start: Instant,
     last: Instant,
@@ -293,7 +324,7 @@ pub async fn build_vm(
         "build a VM image",
     )
     .map_err(cua_vmm::VmmError::from)?;
-    std::fs::create_dir_all(&opts.out_dir)?;
+    let _claim = claim_output(&opts.out_dir)?;
     let key = cua_vmm::cloudinit::ensure_ssh_key(
         &cua_vmm::host::cua_home().join("build").join("id_ed25519"),
     )
@@ -385,7 +416,7 @@ pub async fn build_container(
         "build a container image",
     )
     .map_err(cua_vmm::VmmError::from)?;
-    std::fs::create_dir_all(&opts.out_dir)?;
+    let _claim = claim_output(&opts.out_dir)?;
     let name = format!("cua-build-ctr-{:x}", std::process::id());
     let platform = format!("linux/{}", opts.arch.oci());
     rt.ensure_image(base, Some(&platform)).await?;
@@ -634,6 +665,28 @@ mod tests {
     use super::*;
     use crate::spec::{ImageRecipe, ImageResource};
 
+    /// The lock tells the cache cleanup, and another build, to keep off.
+    #[tokio::test]
+    async fn a_build_holds_the_lock_of_its_output() {
+        let d = tempfile::tempdir().unwrap();
+        let qemu = cua_vmm::qemu::QemuRuntime::new(cua_vmm::qemu::QemuConfig {
+            root: d.path().join("qemu"),
+            ..Default::default()
+        });
+        let opts = BuildOptions::new(d.path().join("out"));
+        let lock = opts.out_dir.join(".lock");
+        let other = CacheLock::try_acquire(&lock, LOCK_STALE);
+        let other = other.unwrap().unwrap();
+        let e = build_vm(&qemu, &d.path().join("none"), &[], &opts).await;
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("another build"), "{e}");
+        drop(other);
+        let mine = claim_output(&opts.out_dir).unwrap();
+        assert!(lock.exists());
+        drop(mine);
+        assert!(!lock.exists());
+    }
+
     #[test]
     fn spec_maps_to_ordered_steps() {
         let mut recipe = ImageRecipe {
@@ -688,6 +741,34 @@ mod tests {
         env.insert("BAD-NAME".to_string(), "x".to_string());
         assert!(render(&BuildStep::Env(env), "").is_err());
         assert!(render(&BuildStep::Expose(1), "").unwrap().is_none());
+    }
+
+    /// A build's log and errors are kept and shown: a variable's value, which
+    /// may be a token, is in neither.
+    #[tokio::test]
+    async fn the_values_of_env_steps_are_not_logged() {
+        struct Failing;
+        #[async_trait::async_trait]
+        impl GuestExec for Failing {
+            async fn exec(&self, _: ExecRequest) -> cua_vmm::Result<cua_vmm::ExecOutput> {
+                Ok(cua_vmm::ExecOutput {
+                    exit_code: 1,
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            }
+            async fn is_root(&self) -> cua_vmm::Result<bool> {
+                Ok(true)
+            }
+        }
+        let env = BTreeMap::from([("API_TOKEN".to_string(), "hunter2".to_string())]);
+        let lines = std::sync::Mutex::new(String::new());
+        let log = |line: &str| lines.lock().unwrap().push_str(line);
+        let e = apply_steps(&Failing, &[BuildStep::Env(env)], &log).await;
+        for shown in [e.unwrap_err().to_string(), lines.into_inner().unwrap()] {
+            assert!(shown.contains("API_TOKEN"), "{shown}");
+            assert!(!shown.contains("hunter2"), "{shown}");
+        }
     }
 
     /// Apply every step kind against the host shell through PrefixExec, with

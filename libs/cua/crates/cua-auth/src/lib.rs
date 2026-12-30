@@ -273,9 +273,7 @@ impl Credentials {
     pub fn expires(&self) -> Result<chrono::DateTime<chrono::Utc>> {
         chrono::DateTime::parse_from_rfc3339(&self.expires_at)
             .map(|d| d.with_timezone(&chrono::Utc))
-            .map_err(|_| {
-                Error::Unauthenticated("stored Cua credentials are invalid; log in again".into())
-            })
+            .map_err(|_| damaged_session())
     }
 
     /// Whether the access token is expired or within the refresh skew.
@@ -290,6 +288,7 @@ impl Credentials {
         // Not a refusal: the session a refresh was for may still be good.
         let access = v["access_token"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Http("the identity provider returned no access token".into()))?;
         let expires_in = v["expires_in"]
             .as_i64()
@@ -586,7 +585,13 @@ impl Store {
 
     /// Writes the session marker for `c` (best effort: a marker that
     /// cannot be written only means the default listing skips the cloud).
+    ///
+    /// A credentials file is found by itself, so its store leaves the marker
+    /// of a vault session, which nothing else shows, alone.
     fn mark(&self, c: &Credentials) {
+        if !self.is_os_protected() && self.others_marker() {
+            return;
+        }
         let id = c.identity();
         let marker = SessionMarker {
             store: self.kind().into(),
@@ -598,8 +603,23 @@ impl Store {
         }
     }
 
+    /// Removes the session marker, unless another store's session wrote it.
     fn unmark(&self) {
-        let _ = std::fs::remove_file(self.marker_path());
+        if !self.others_marker() {
+            let _ = std::fs::remove_file(self.marker_path());
+        }
+    }
+
+    fn read_marker(&self) -> Option<SessionMarker> {
+        let raw = std::fs::read(self.marker_path()).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    /// Whether the marker there is of a session this store cannot read: the
+    /// file store and the vault of one home share the marker's path.
+    fn others_marker(&self) -> bool {
+        self.read_marker()
+            .is_some_and(|m| !self.matches_marker(&m.store))
     }
 
     /// The lock file `kind` (`refresh` or `store`) shared by the processes
@@ -883,7 +903,14 @@ impl Store {
     /// that happens only under the lock, taken here unless `held`.
     fn load_stored(&self, held: Option<&StoreLock>) -> Result<Option<Credentials>> {
         let raw = match self {
-            Store::File(p) => read_optional(p)?,
+            Store::File(p) => match read_optional_bytes(p)?.map(String::from_utf8) {
+                Some(Ok(s)) => Some(s),
+                Some(Err(e)) => {
+                    keep_damaged(p, e.as_bytes());
+                    return Err(damaged_session());
+                }
+                None => None,
+            },
             #[cfg(target_os = "macos")]
             Store::Keyring => match vault_get(keyring_entry()?) {
                 Ok(s) => {
@@ -960,14 +987,13 @@ impl Store {
                 if let Store::File(p) = self {
                     keep_damaged(p, raw.as_bytes());
                 }
-                return Err(Error::Unauthenticated(
-                    "stored Cua credentials are invalid; log in again".into(),
-                ));
+                return Err(damaged_session());
             }
         };
         c.expires()?;
-        // Sessions stored before the marker existed get one on first read.
-        if !self.marker_path().is_file() {
+        // Sessions stored before the marker existed get one on first read, and
+        // so does a vault session whose marker another store replaced.
+        if self.read_marker().is_none() || (self.is_os_protected() && self.others_marker()) {
             self.mark(&c);
         }
         Ok(Some(c))
@@ -1467,9 +1493,9 @@ impl KnownSessions {
     /// (only an expiry), or a damaged one. The session in the file may be one
     /// it was written for, so the reader counts that session as known.
     fn read(home: &Path) -> Result<Option<Self>> {
-        Ok(match read_optional(&home.join(FILE_IMPORT_MARKER))? {
+        Ok(match read_optional_bytes(&home.join(FILE_IMPORT_MARKER))? {
             None => Some(Self::default()),
-            Some(raw) => serde_json::from_str(&raw).ok(),
+            Some(raw) => serde_json::from_slice(&raw).ok(),
         })
     }
 
@@ -2150,16 +2176,27 @@ fn vault_fallback_when(applies: bool, read: impl FnOnce() -> Option<String>) -> 
     if applies { read() } else { None }
 }
 
+/// The error for a stored session that cannot be parsed.
+fn damaged_session() -> Error {
+    Error::Unauthenticated("stored Cua credentials are invalid; log in again".into())
+}
+
 fn read_optional(path: &Path) -> Result<Option<String>> {
+    read_optional_bytes(path)?
+        .map(|b| String::from_utf8(b).map_err(|e| store_err(e.utf8_error())))
+        .transpose()
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(store_err(e)),
     };
     make_private(&f);
-    let mut s = String::new();
-    std::io::Read::read_to_string(&mut f, &mut s).map_err(store_err)?;
-    Ok(Some(s))
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut data).map_err(store_err)?;
+    Ok(Some(data))
 }
 
 /// Takes other users' access to a file of the store away, when an older
@@ -2368,9 +2405,7 @@ impl Oidc {
     /// Exchanges the refresh token.
     pub async fn refresh(&self, c: &Credentials) -> Result<Credentials> {
         let Some(rt) = &c.refresh_token else {
-            return Err(Error::Unauthenticated(
-                "your session cannot be refreshed; run 'cua auth login' again".into(),
-            ));
+            return Err(cannot_refresh());
         };
         let d = self.discover().await?;
         let (status, v) = self
@@ -2446,7 +2481,12 @@ fn is_secure_url(url: &str) -> bool {
 /// The body of an identity provider's answer, up to [`MAX_ANSWER_BYTES`].
 async fn answer(mut r: reqwest::Response) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = r.chunk().await.map_err(http_err)? {
+    // A connection lost half way through an answer is as good as none.
+    while let Some(chunk) = r
+        .chunk()
+        .await
+        .map_err(|e| Error::Http(format!("{UNREACHABLE}: {e}")))?
+    {
         if body.len() + chunk.len() > MAX_ANSWER_BYTES {
             return Err(Error::Http(
                 "the sign-in service's answer is too large".into(),
@@ -2867,9 +2907,10 @@ impl PendingLogin {
                     .unwrap_or(Duration::from_secs(1));
                 let deadline = tokio::time::Instant::now() + unit * expires_in as u32;
                 // Hard bound on iterations, independent of the clock.
-                // A network drop or the provider's own trouble (5xx) while
-                // the person confirms is retried until the code expires; it
-                // is the error then, never a silent "expired".
+                // A network drop, the provider's own trouble (5xx) or a
+                // throttled or timed out request (429, 408) while the person
+                // confirms is retried until the code expires; it is the error
+                // then, never a silent "expired".
                 let mut last: Option<Error> = None;
                 for _ in 0..(expires_in / interval + 20) {
                     if cancel.is_cancelled() {
@@ -2915,6 +2956,17 @@ impl PendingLogin {
                             }
                             _ if status >= 500 => {
                                 last = Some(token_refusal(status, &v, "token request failed"));
+                            }
+                            // Says nothing about the code: often a proxy's
+                            // page in front of the provider.
+                            _ if matches!(status, 408 | 429) => {
+                                if status == 429 {
+                                    interval += 5;
+                                }
+                                last = Some(Error::Http(describe(
+                                    &v,
+                                    &format!("the sign-in service answered HTTP {status}"),
+                                )));
                             }
                             _ => {
                                 return Err(token_refusal(
@@ -3075,7 +3127,7 @@ impl FileLock {
     fn acquire(path: &Path, wait: Duration) -> Result<Option<Self>> {
         cua_home::guard_write(path).map_err(store_err)?;
         if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(store_err)?;
+            cua_home::create_private_dirs(d).map_err(store_err)?;
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).truncate(false).write(true);
@@ -3307,6 +3359,11 @@ impl Shared {
     }
 }
 
+/// The error for refreshing a session that has no refresh token.
+fn cannot_refresh() -> Error {
+    Error::Unauthenticated("your session cannot be refreshed; run 'cua auth login' again".into())
+}
+
 /// The shared, refreshing user session.
 pub struct Session {
     oidc: Oidc,
@@ -3481,6 +3538,10 @@ impl Session {
         if current.creds.access_token != seen.creds.access_token && !current.creds.needs_refresh() {
             return Ok(current.creds.access_token);
         }
+        // The provider refused nothing: this session is good until it expires.
+        if current.creds.refresh_token.is_none() && !current.creds.needs_refresh() {
+            return Err(cannot_refresh());
+        }
         match self.oidc.refresh(&current.creds).await {
             Ok(n) => {
                 // Persist before anything else: the old refresh token is
@@ -3516,12 +3577,17 @@ impl Session {
 
     /// Refreshes now when the access token expires within `window`, so a
     /// session that is not otherwise used stays alive. Errors are transient
-    /// or already signed-out; callers ignore them.
+    /// or already signed-out; callers ignore them. A session without a refresh
+    /// token has nothing to refresh and is good until it expires.
     pub async fn refresh_if_due(&self, window: Duration) -> Result<()> {
         let due = match self.shared.store.load() {
-            Ok(Some(c)) => c.expires().map_or(true, |e| {
-                e <= chrono::Utc::now() + chrono::Duration::from_std(window).unwrap_or_default()
-            }),
+            Ok(Some(c)) => {
+                c.refresh_token.is_some()
+                    && c.expires().map_or(true, |e| {
+                        e <= chrono::Utc::now()
+                            + chrono::Duration::from_std(window).unwrap_or_default()
+                    })
+            }
             Ok(None) => return Ok(()),
             Err(_) => return Ok(()),
         };
@@ -3948,12 +4014,13 @@ mod tests {
         let path = d.path().join("credentials.json");
         let store = Store::File(path.clone());
         for garbage in [
-            "{",
-            "{\"access_token\": \"a",
-            "",
-            "null",
-            "[]",
-            "\u{0}\u{1}garbage",
+            &b"{"[..],
+            b"{\"access_token\": \"a",
+            b"",
+            b"null",
+            b"[]",
+            b"\x00\x01garbage",
+            b"{\"access_token\": \"\xff\xfe",
         ] {
             std::fs::write(&path, garbage).unwrap();
             let err = store.load().unwrap_err();
@@ -3962,7 +4029,7 @@ mod tests {
                 "{garbage:?}: {err:?}"
             );
             let kept = d.path().join("credentials.json.damaged");
-            assert_eq!(std::fs::read_to_string(&kept).unwrap(), garbage);
+            assert_eq!(std::fs::read(&kept).unwrap(), garbage);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -3975,6 +4042,44 @@ mod tests {
         // Signing in again writes a good file over it; the copy stays.
         std::fs::remove_file(&path).unwrap();
         assert!(store.load().unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_credentials_folder_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        Store::File(d.path().join("new/nested/credentials.json"))
+            .save(&session("a", 1))
+            .unwrap();
+        for made in ["new", "new/nested"] {
+            let mode = std::fs::metadata(d.path().join(made))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{made}");
+        }
+    }
+
+    /// A damaged record is replaced; it does not make every sign-out fail.
+    #[test]
+    fn a_record_of_known_sessions_that_is_not_text_counts_as_damaged() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(FILE_IMPORT_MARKER), b"\xff\xfe\x00").unwrap();
+        assert!(KnownSessions::read(d.path()).unwrap().is_none());
+        KnownSessions::add(d.path(), ["one".to_string()]).unwrap();
+        let known = KnownSessions::read(d.path()).unwrap().unwrap();
+        assert_eq!(known.sessions, ["one"]);
+    }
+
+    /// Saved over a good session, it would lose the refresh token for nothing.
+    #[test]
+    fn an_empty_access_token_is_no_token() {
+        let v = serde_json::json!({"access_token": "", "expires_in": 900});
+        assert!(matches!(
+            Credentials::from_token_response(&v),
+            Err(Error::Http(_))
+        ));
     }
 
     #[test]

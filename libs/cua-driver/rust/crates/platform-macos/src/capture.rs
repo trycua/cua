@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pictures of windows and of the main display.
+//! Pictures of windows and displays.
 //!
 //! ScreenCaptureKit ([`sck`]) captures first. It returns nothing for a window
 //! on a Space the user is not looking at. The private SkyLight call
@@ -11,7 +11,7 @@
 //! only where ScreenCaptureKit answered with an error.
 
 mod coalesce;
-mod displays;
+pub(crate) mod displays;
 mod frame_status;
 pub mod live;
 mod parent;
@@ -19,6 +19,7 @@ mod pixels;
 mod sck;
 mod shared_display;
 mod tool;
+mod visibility;
 
 pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;
@@ -50,6 +51,7 @@ use crate::{
     event_cache::Bounded,
     windows::{self, WindowDescription},
 };
+use core_graphics::display::CGDirectDisplayID;
 use cua_driver_core::{
     accessibility::Frame,
     capture_warmup::CaptureWarmup,
@@ -437,12 +439,19 @@ fn capture_window(
         }
     }
     let mut shared_display_skip = None;
-    if let Some((root, path)) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
+    if let Some(handoff) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
         let attempt_started = Instant::now();
         let _stage = recorder.begin(shared_display::BACKEND_NAME);
         let elapsed_ms =
             || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match shared_display::try_crop_window(seen, off_space, &root, &path, deadline) {
+        match shared_display::try_crop_window(
+            seen,
+            off_space,
+            &handoff.root,
+            &handoff.path,
+            handoff.info.as_ref(),
+            deadline,
+        ) {
             Ok((pixels, now, timings)) => {
                 // `try_crop_window` already resolved and cached `seen`'s parent
                 // via `parent::query_window_parent_cached_within` and confirmed
@@ -478,7 +487,9 @@ fn capture_window(
         Ok((RawCapture { image, native }, None))
     };
     let ask = |backend, share_deadline| match backend {
-        ShotBackend::Screencapture => tool::capture(Some(id), share_deadline).and_then(unplaced),
+        ShotBackend::Screencapture => {
+            tool::capture(tool::Target::Window(id), share_deadline).and_then(unplaced)
+        }
         ShotBackend::Skylight => {
             let expected = off_space.then_some((seen.bounds.width, seen.bounds.height));
             bounded(&SKYLIGHT, "SkyLight", share_deadline, move |_| {
@@ -767,31 +778,38 @@ fn shown_size(
     Some((pixels, backing_scale(size, pixels).ok()?))
 }
 
-fn display_native(leave_out: Option<u32>, cap: u32) -> anyhow::Result<RawCapture> {
+fn display_native(
+    id: CGDirectDisplayID,
+    leave_out: Vec<u32>,
+    cap: u32,
+    policy: Option<&cua_driver_core::CaptureFilter>,
+) -> anyhow::Result<RawCapture> {
+    let policy = policy.cloned();
     let deadline = Instant::now() + DISPLAY_TIMEOUT;
     bounded(
         &SCREENCAPTUREKIT,
         "ScreenCaptureKit",
         deadline,
-        move |gave_up| sck::display(leave_out, cap, gave_up),
+        move |gave_up| sck::display(id, &leave_out, cap, policy.as_ref(), gave_up),
     )
     .map(RawCapture::from)
     .map_err(|miss| anyhow::anyhow!(miss.detail))
 }
 
 /// The tool cannot scale or exclude windows. Use it only after a native miss.
-fn display_tool() -> anyhow::Result<RawCapture> {
-    let image = tool::capture(None, Instant::now() + DISPLAY_TIMEOUT)
+fn display_tool(id: CGDirectDisplayID) -> anyhow::Result<RawCapture> {
+    let image = tool::capture(tool::Target::Display(id), Instant::now() + DISPLAY_TIMEOUT)
         .map_err(|miss| anyhow::anyhow!(miss.detail))?;
     RawCapture::whole(image)
 }
 
 pub(crate) fn screenshot_display_image() -> anyhow::Result<RgbaFrame> {
     refuse_without_direct_capture_consent()?;
-    match display_native(None, 0) {
+    let id = displays::main_id();
+    match display_native(id, Vec::new(), 0, None) {
         Err(error) if !tool::disabled() => {
             tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
-            display_tool()
+            display_tool(id)
         }
         result => result,
     }
@@ -806,35 +824,35 @@ const OVERLAY_EXCLUSION_METHOD: &str = "screencapturekit_excluding_windows";
 struct OverlayExcluder;
 
 impl OverlayCaptureExcluder for OverlayExcluder {
-    type Hidden = u32;
+    type Hidden = Vec<u32>;
 
-    fn exclude(&self) -> ExclusionStart<u32> {
-        match crate::cursor::overlay::overlay_window_id() {
-            Some(window_id) if cursor_overlay::OVERLAY.may_show_pixels() => {
-                ExclusionStart::Excluded {
-                    method: OVERLAY_EXCLUSION_METHOD,
-                    hidden: window_id,
-                }
-            }
-            // No overlay window, or nothing painted in it.
-            _ => ExclusionStart::NotPresent { hold: None },
+    fn exclude(&self) -> ExclusionStart<Self::Hidden> {
+        let windows = crate::cursor::overlay::overlay_window_ids();
+        if windows.is_empty() || !cursor_overlay::OVERLAY.may_show_pixels() {
+            return ExclusionStart::NotPresent { hold: None };
+        }
+        ExclusionStart::Excluded {
+            method: OVERLAY_EXCLUSION_METHOD,
+            hidden: windows,
         }
     }
 
-    fn restore(&self, _window_id: u32) {}
+    fn restore(&self, _windows: Self::Hidden) {}
 }
 
-/// Capture the main display for the agent, with the driver's cursor overlay
+/// Capture the selected display for the agent, with the driver's cursor overlay
 /// left out. `screencapture` cannot leave a window out and costs a process
 /// and a file, so it is only the fallback, and says so.
 pub(crate) fn display_without_overlay(
+    id: CGDirectDisplayID,
     cap: u32,
+    policy: Option<&cua_driver_core::CaptureFilter>,
 ) -> anyhow::Result<(RawCapture, AgentOverlayCapture)> {
     refuse_without_direct_capture_consent()?;
-    crate::display_awake::wake_for_capture()?;
-    capture_excluding_overlays(&OverlayExcluder, |overlay| {
-        let overlay = overlay.copied();
-        let error = match display_native(overlay, cap) {
+    crate::display_awake::wake_for_capture(id)?;
+    let generation = crate::os::screen::display_changes();
+    let captured = capture_excluding_overlays(&OverlayExcluder, |overlay| {
+        let error = match display_native(id, overlay.cloned().unwrap_or_default(), cap, policy) {
             Ok(image) => return Ok((image, ResidualCheck::Clean)),
             // The fallback is this same capture.
             Err(error) if overlay.is_none() && tool::disabled() => return Err(error),
@@ -842,9 +860,11 @@ pub(crate) fn display_without_overlay(
         };
         tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
         let image = if tool::disabled() {
-            display_native(None, cap)?
+            display_native(id, Vec::new(), cap, policy)?
+        } else if let Some(policy) = policy {
+            visibility::masked(id, policy, || display_tool(id))?
         } else {
-            display_tool()?
+            display_tool(id)?
         };
         let residual = match overlay {
             None => ResidualCheck::Clean,
@@ -856,7 +876,12 @@ pub(crate) fn display_without_overlay(
             },
         };
         Ok((image, residual))
-    })
+    })?;
+    anyhow::ensure!(
+        generation == crate::os::screen::display_changes(),
+        "display configuration changed during capture. Call get_desktop_state again"
+    );
+    Ok(captured)
 }
 
 /// Skip an implicit capture that would make macOS show its one-time
@@ -872,7 +897,7 @@ fn refuse_without_direct_capture_consent() -> anyhow::Result<()> {
 /// the consent appears during the explicit grant flow, while the user expects
 /// system prompts, and not later over their window.
 pub fn capture_probe_frame() -> bool {
-    crate::display_awake::wake_for_capture().is_ok() && sck::probe()
+    crate::display_awake::wake_for_capture(displays::main_id()).is_ok() && sck::probe()
 }
 
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(10);

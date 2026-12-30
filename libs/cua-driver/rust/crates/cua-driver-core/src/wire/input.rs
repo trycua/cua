@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-#[cfg(test)]
 use crate::wire::Operation;
 use crate::{
     command::Call,
@@ -16,6 +15,41 @@ use cua_driver_contract::{
     ClickButton, DragInput, PressKeyInput, ScrollBy, ScrollInput, TypeTextInput,
 };
 use serde_json::{json, Value};
+
+impl Call {
+    /// An explicit capture is checked at admission. Implicit named displays
+    /// must still be live, even for a call without a point.
+    pub(crate) async fn desktop_input_frame(
+        &self,
+        os: &impl Os,
+        operation: Operation,
+        previous: Option<crate::coordinate_space::Frame>,
+    ) -> Result<Option<DisplayFrame>, Refusal> {
+        if self.capture_id.is_some() {
+            return Ok(None);
+        }
+        let unbound = self.pixels == crate::command::Pixels::Screenshot
+            && previous.is_none()
+            && matches!(
+                operation,
+                Operation::Click | Operation::Hover | Operation::Drag | Operation::Scroll
+            );
+        if self.display_id() == "primary" && !unbound && previous.is_none_or(|f| f.origin == (0, 0))
+        {
+            return Ok(None);
+        }
+        let frame = self.live_display(os).await?;
+        // Before any read, only a point-based display accepts raw backing
+        // pixels. The other adapters accept native desktop coordinates.
+        if unbound && os.capabilities().points {
+            if operation == Operation::Scroll {
+                self.require_desktop_state("scroll")?;
+            }
+            return Ok(Some(frame));
+        }
+        Ok(Some(DisplayFrame { scale: 1., ..frame }))
+    }
+}
 
 impl<'a> ElementAddress<'a> {
     pub(crate) fn decode(pid: i32, args: &'a Value) -> Option<Self> {
@@ -591,7 +625,7 @@ impl<B: Os> Input<B, Click> {
             if !call.desktop_scope {
                 if os.capabilities().click_names_display {
                     return Err(ToolResult::error("click requires a window target for window pixels. For screen pixels from \
-                        get_desktop_state, pass a desktop target with display_id=\"primary\".")
+                        get_desktop_state, pass a desktop target with the same display_id.")
                         .with_structured(json!({"code":"desktop_scope_disabled","scope":args.str_or("scope","window"),"suggestion":"pass target={\"kind\":\"desktop\",\"display_id\":\"primary\"}"})));
                 }
                 return Err(scope_required("click"));

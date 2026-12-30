@@ -360,20 +360,22 @@ pub const SOFT_VALUE: f64 = 0.9;
 /// What room for one Space of `per` is worth now when more like it are
 /// expected: [`SOFT_VALUE`] x the cheapest share of a machine that would hold it for
 /// `duration_secs` (whole groups of `count` count as one item). Buying now
-/// wins when it is no dearer than buying again later.
+/// wins when it is no dearer than buying again later. Nothing when no offer
+/// holds it, and always less than a real Space's place ([`UNPLACED_USD`]).
 pub fn soft_value(per: Shape, whole_count: u32, duration_secs: u64, offers: &[Offer]) -> f64 {
     let unit = per.times(u64::from(whole_count.max(1)));
-    offers
+    let share = offers
         .iter()
         .filter(|o| !o.one_space_each)
         .filter_map(|o| {
             let n = o.capacity.how_many(unit);
             (n > 0 && n < u64::MAX).then(|| o.cost_for(duration_secs) / n as f64)
         })
-        .fold(f64::INFINITY, f64::min)
-        .min(1e6)
-        * SOFT_VALUE
-        / f64::from(whole_count.max(1))
+        .fold(f64::INFINITY, f64::min);
+    if !share.is_finite() {
+        return 0.0;
+    }
+    share.min(UNPLACED_USD) * SOFT_VALUE / f64::from(whole_count.max(1))
 }
 
 fn h_step(h: &Host) -> u64 {

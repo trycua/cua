@@ -619,7 +619,7 @@ fn exchange(_a: &Path, _b: &Path) -> IoResult<()> {
 /// Renames `from` to `to`, failing if `to` exists. Only a file system that
 /// has no such rename gets a check first and a plain rename.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
     #[cfg(target_os = "linux")]
     const FLAGS: libc::c_uint = libc::RENAME_NOREPLACE;
     #[cfg(target_os = "macos")]
@@ -638,7 +638,7 @@ fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
 }
 
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
@@ -652,7 +652,7 @@ fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> IoResult<()> {
     rename_checked(from, to)
 }
 

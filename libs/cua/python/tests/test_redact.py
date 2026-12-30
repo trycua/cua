@@ -34,6 +34,33 @@ def test_an_unset_secret_reads_as_unset():
     assert "token=None" in str(cua.SandboxCreateOptions())
 
 
+def test_one_time_codes_and_links_that_grant_access_are_hidden():
+    """The ones the Rust SDK's own `Debug` hides."""
+    code = cua.PairingCode(
+        id="pc_1",
+        code="S3CR-ET00-0000",
+        url="https://cua.ai/add/S3CR-ET00-0000",
+        install_sh="curl x | sh -s -- --pair S3CR-ET00-0000",
+        install_powershell="iex S3CR-ET00-0000",
+        state="active",
+        team=None,
+        created_at=1,
+        expires_at=2,
+        used_at=None,
+        machine=None,
+    )
+    assert "S3CR" not in f"{code} {code!r}"
+    assert "pc_1" in str(code) and code.code == "S3CR-ET00-0000"
+    for shown in (
+        cua.ViewerLink(url="https://v/?t=S3CR", expires_at_unix=1),
+        cua.PublicUrl(id="1", url="https://S3CR.x", expires_at_unix=1, service="web", provider_details={}),
+        cua.HttpHeader(name="authorization", value="Bearer S3CR"),
+        cua.SpacesdHttpHeader(name="authorization", value="Bearer S3CR"),
+        cua.BuildOptions(build_args={"NPM_TOKEN": "S3CR"}),
+    ):
+        assert "S3CR" not in str(shown)
+
+
 def _records():
     for name, cls in vars(_native).items():
         if inspect.isclass(cls):
@@ -47,7 +74,7 @@ def test_every_secret_field_of_the_binding_is_covered():
     """A new generated record with a token or an env map has to be listed."""
     from cua._redact import SECRET_FIELDS
 
-    secret = re.compile(r"token|ticket|password|secret_access_key|headers|vars")
+    secret = re.compile(r"token|ticket|password|secret_access_key|headers|vars|build_args|install_sh")
     missing = [
         f"{name}.{field}"
         for name, cls in _records()

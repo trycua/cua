@@ -30,6 +30,7 @@ def _read_startup_info(proc: subprocess.Popen) -> Dict[str, Any]:
     Its output can start with warnings of the GUI toolkit. ``RuntimeError``,
     with that output, when the child ends or the time is up before the line.
     What it prints later is read and dropped: a window whose pipe is full stops.
+    The child is waited for when it ends, or its pid would look alive as a zombie.
     """
     output: List[str] = []
     found: Dict[str, Any] = {}
@@ -49,6 +50,8 @@ def _read_startup_info(proc: subprocess.Popen) -> Dict[str, Any]:
             else:
                 output.append(line)
         decided.set()
+        proc.stdout.close()
+        proc.wait()
 
     threading.Thread(target=read, daemon=True).start()
     in_time = decided.wait(_LAUNCH_TIMEOUT)
@@ -144,11 +147,11 @@ def launch_window(
     _session.sessions_dir()
 
     # Created with mode 0600: it holds the token.
-    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json") as f:
-        json.dump(config, f)
-        cfg_path = f.name
-
+    fd, cfg_path = tempfile.mkstemp(suffix=".json")
     try:
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(config, f)
+
         # Launch child process
         proc = subprocess.Popen(
             [sys.executable, "-m", "bench_ui.child", cfg_path],

@@ -562,11 +562,14 @@ fn remove_image(scanner: &Scanner, item: &Item, p: &Path) -> Result<(), String> 
 
 /// Removes a file or folder of the SDK's outside the image cache, unless it
 /// was used since the scan.
-fn remove_path(item: &Item, p: &Path) -> Result<(), String> {
+fn remove_path(scanner: &Scanner, item: &Item, p: &Path) -> Result<(), String> {
     if item.kind == "build-output" && builds(p) {
         return Err("being built".into());
     }
     if p.exists() && last_used(p).map(unix) != item.last_used {
+        return Err("used since the scan".into());
+    }
+    if item.kind == "build-output" && scanner.may_back_a_vm(p) {
         return Err("used since the scan".into());
     }
     delete(p).map_err(|e| e.to_string())
@@ -633,7 +636,7 @@ async fn remove(scanner: &Scanner, item: &Item, layers: &mut Option<Swept>) -> R
             }
             removed
         }
-        Target::Path(p) => remove_path(item, p),
+        Target::Path(p) => remove_path(scanner, item, p),
         Target::DockerImage(r) | Target::DesktopImage(r) => {
             let (engine, ledger) =
                 scanner.image_source(matches!(item.target, Target::DesktopImage(_)));
@@ -1027,6 +1030,42 @@ mod tests {
             self.0.lock().unwrap().retain(|v| v.name != name);
             Ok(())
         }
+    }
+
+    /// As [`an_image_used_after_the_scan_stays`], for a build output. A create
+    /// makes the VM's disk first and its state last; from the disk on, what is
+    /// under it is in use.
+    #[tokio::test]
+    async fn a_build_output_used_after_the_scan_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let s = scanner(d.path());
+        let out = s.layout().build().join("out-1");
+        std::fs::create_dir_all(&out).unwrap();
+        let disk = out.join("disk-arm64.qcow2");
+        crate::qcow2::write_header(&disk, None).unwrap();
+        cua_vmm::disk::mark_used_at(&out, long_ago());
+        let item = scanned(&s, "build-output").await;
+
+        let vm = s.layout().qemu().join("dev");
+        std::fs::create_dir_all(&vm).unwrap();
+        let overlay = vm.join("disk.qcow2");
+        crate::qcow2::write_header(&overlay, Some(&disk)).unwrap();
+        let used = super::remove(&s, &item, &mut None).await;
+        assert!(used.is_err() && disk.exists(), "being created: {used:?}");
+        assert_eq!(scanned(&s, "build-output").await.referenced_by, ["dev"]);
+
+        let state = serde_json::json!({
+            "name": "dev", "kind": "instance", "arch": "aarch64", "os": "linux",
+            "disk": overlay, "disk_format": "qcow2", "firmware": {"type": "bios"},
+            "cpus": 2, "memory_mb": 2048, "created_at": 0,
+        });
+        std::fs::write(vm.join("state.json"), state.to_string()).unwrap();
+        let used = super::remove(&s, &item, &mut None).await;
+        assert!(used.is_err() && disk.exists(), "created: {used:?}");
+
+        std::fs::remove_dir_all(&vm).unwrap();
+        super::remove(&s, &item, &mut None).await.unwrap();
+        assert!(!out.exists());
     }
 
     /// As [`an_image_used_after_the_scan_stays`], for a macOS base: a create

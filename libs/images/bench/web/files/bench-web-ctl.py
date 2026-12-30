@@ -72,7 +72,7 @@ def call(ws_url: str, method: str, params: dict | None = None, timeout: float = 
 
     Page.navigate answers with an errorText when it failed, and without a
     loaderId when it stayed in the document (a #fragment): then no load event
-    follows.
+    follows. An event before the answer is of the page that was still loading.
     """
     ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
     try:
@@ -98,7 +98,7 @@ def call(ws_url: str, method: str, params: dict | None = None, timeout: float = 
                     raise CdpError(f"{method}: {result['errorText']}")
                 if method == "Page.navigate" and not result.get("loaderId"):
                     seen_event = True
-            elif wait_event and msg.get("method") == wait_event:
+            elif result is not None and wait_event and msg.get("method") == wait_event:
                 seen_event = True
         raise CdpError(f"{method}: too many messages")
     finally:

@@ -309,6 +309,43 @@ describe('tool results', () => {
   });
 });
 
+describe('an opened tool call', () => {
+  const call = (id: string) => ({
+    type: 'function_call',
+    call_id: id,
+    name: id,
+    arguments: `{"argument": "${id}"}`,
+  });
+  // As the chat shows them: each new message of the agent renders the list again
+  const show = (messages: unknown[]) => {
+    const items = processMessagesForRendering(messages as AgentMessage[]);
+    return act(async () => root.render(items.map((item, i) => <ChatMessage key={i} {...item} />)));
+  };
+  const open = (text: string) =>
+    act(async () =>
+      [...container.querySelectorAll('button')].find((b) => b.textContent!.includes(text))!.click()
+    );
+
+  it('stays open while the agent goes on', async () => {
+    const messages = [assistant('working'), call('first')];
+    await show(messages);
+    await open('Used first');
+    expect(container.textContent).toContain('"argument": "first"');
+    await show([...messages, call('second')]);
+    expect(container.textContent).toContain('Used second');
+    expect(container.textContent).toContain('"argument": "first"');
+  });
+
+  it('may be gone at the next render', async () => {
+    const messages = [assistant('working'), call('first')];
+    await show([...messages, call('second')]);
+    await open('Used second');
+    await show(messages);
+    expect(container.textContent).toContain('Used first');
+    expect(container.textContent).not.toContain('second');
+  });
+});
+
 describe('copying a message', () => {
   const copyIcon = () => container.querySelector('button[title="Copy message"] svg')!.outerHTML;
   const show = () =>

@@ -61,7 +61,9 @@ free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0)
 
 echo "==> base $BASE"
 BASE_DIGEST="$(crane digest "$BASE")"
-BASE_PINNED="${BASE%%[:@]*}@$BASE_DIGEST"
+# The tag is after the last slash; a colon before it is the registry's port.
+name="${BASE##*/}"
+BASE_PINNED="${BASE%"$name"}${name%%[:@]*}@$BASE_DIGEST"
 case "$BASE" in *@*) BASE_PINNED="$BASE" ;; esac
 # A kept work directory can hold another base, or one whose extraction was cut
 # off: "ref" names the base and is written last.

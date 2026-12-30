@@ -156,6 +156,25 @@ class TestBrowserRequests:
         monkeypatch.setenv("OSGYM_ALLOWED_IPS", "127.0.0.1,10.0.0.5")
         assert make_client(peer="10.0.0.5").get("/health").status_code == 200
 
+    @pytest.mark.parametrize("value", ["", " , "])
+    def test_empty_ip_list_does_not_allow_every_ip(self, server_token, monkeypatch, value):
+        monkeypatch.setenv("OSGYM_ALLOWED_IPS", value)
+        assert make_client(peer="10.0.0.5").get("/health").status_code == 403
+        assert make_client().get("/health").status_code == 200
+
+    @pytest.mark.parametrize(
+        ("allowed", "peer"),
+        [
+            ("10.0.0.5", "::ffff:10.0.0.5"),  # IPv4 client of a worker bound to "::"
+            ("2001:DB8::0:5", "2001:db8::5"),
+            ("::1", "::1"),
+        ],
+    )
+    def test_listed_ip_is_accepted_in_any_spelling(self, server_token, monkeypatch, allowed, peer):
+        monkeypatch.setenv("OSGYM_ALLOWED_IPS", allowed)
+        assert make_client(peer=peer).get("/health").status_code == 200
+        assert make_client(peer="::ffff:10.0.0.6").get("/health").status_code == 403
+
 
 class TestTaskRoots:
     def reset(self, env_path):

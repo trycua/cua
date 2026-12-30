@@ -131,11 +131,10 @@ def _deny_reason(request: Request) -> Optional[tuple[int, str]]:
     if "origin" in request.headers:
         return 403, "Access denied: requests from web pages are not allowed"
 
-    allowed_ips = security.split_list(os.environ.get(security.ALLOWED_IPS_ENV, "127.0.0.1"))
-    client_ip = request.client.host if request.client else "unknown"
-    if security.is_loopback(client_ip):
-        client_ip = "127.0.0.1"
-    if allowed_ips and client_ip not in allowed_ips:
+    # An empty list allows no other machine, like an unset one.
+    allowed_ips = security.split_list(os.environ.get(security.ALLOWED_IPS_ENV, "")) or ["127.0.0.1"]
+    client_ip = security.canonical_ip(request.client.host if request.client else "unknown")
+    if client_ip not in map(security.canonical_ip, allowed_ips):
         return 403, f"Access denied: IP {client_ip} not in allowed list"
 
     # The raw path, not request.url.path, which is rebuilt from the Host header.

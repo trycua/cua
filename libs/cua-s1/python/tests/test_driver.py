@@ -283,3 +283,42 @@ def test_mcp_connection_timeout_stops_the_real_server_process(tmp_path):
     assert caught.value.code == "driver_timeout"
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
+
+
+def _observe(elements, markdown=""):
+    class StateDriver(BaseDriver):
+        def call(self, tool, **args):
+            return {
+                "snapshot_id": "s1",
+                "elements_complete": True,
+                "elements": elements,
+                "tree_markdown": markdown,
+            }
+
+    return StateDriver(session="test").window_state(WindowTarget(pid=10, window_id=20)).elements
+
+
+def test_an_empty_field_does_not_get_the_value_of_a_label_naming_its_index():
+    markdown = (
+        '- [0] Window "Form"\n'
+        '  - [7] Edit "Answer [1] of 2" [value="someone else"]\n'
+        '  - [1] Edit "Name"\n'
+        '  - [2] Edit "City" [value="Rome"]\n'
+    )
+    elements = [
+        {"element_index": 1, "role": "Edit", "label": "Name"},
+        {"element_index": 2, "role": "Edit", "label": "City"},
+    ]
+
+    assert [element.value for element in _observe(elements, markdown)] == ["", "Rome"]
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_a_partly_checked_box_has_no_known_state(selected):
+    """cua-driver reports `checked: "mixed"`, and separately whether the row is selected."""
+
+    raw = {"element_index": 1, "role": "check box", "label": "All", "selected": selected}
+
+    assert _observe([{**raw, "checked": "mixed"}])[0].checked is None
+    assert _observe([{**raw, "checked": None}])[0].checked is selected
+    assert _observe([{**raw, "checked": True}])[0].checked is True

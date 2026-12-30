@@ -691,6 +691,8 @@ def _frame(raw: dict[str, Any]) -> tuple[int, int, int, int] | None:
 def _checked(raw: dict[str, Any]) -> bool | None:
     for key in ("toggle_state", "checked", "selected", "state"):
         value = raw.get(key)
+        if value is None:
+            continue
         if isinstance(value, bool):
             return value
         if isinstance(value, str):
@@ -699,13 +701,16 @@ def _checked(raw: dict[str, Any]) -> bool | None:
                 return True
             if lowered in {"off", "unchecked", "false", "unselected"}:
                 return False
+        # Partly checked ("mixed") or unknown: whether the row is selected does not settle it.
+        return None
     return None
 
 
 def _value_from_markdown(markdown: str, index: int) -> str:
-    tag = f"[{index}] "
+    # At the start of the row: a label can contain "[1] " too.
+    tag = f"- [{index}] "
     for line in markdown.splitlines():
-        if tag in line and '[value="' in line:
+        if line.lstrip().startswith(tag) and '[value="' in line:
             return line.split('[value="', 1)[1].split('"', 1)[0]
     return ""
 

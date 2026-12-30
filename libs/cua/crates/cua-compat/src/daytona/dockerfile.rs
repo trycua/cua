@@ -22,7 +22,8 @@ pub enum Instruction {
     },
     Run(String),
     Env(Vec<(String, String)>),
-    Arg(String, Option<String>),
+    /// Names, each with its default if it has one.
+    Arg(Vec<(String, Option<String>)>),
     Workdir(String),
     User(String),
     Copy {
@@ -47,7 +48,8 @@ pub struct Dockerfile {
     pub instructions: Vec<Instruction>,
 }
 
-/// Joins continuation lines, drops comments and blank lines.
+/// Joins continuation lines, drops comments and blank lines. Nothing is put
+/// where two lines meet: a word may go on in the next one.
 pub fn logical_lines(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -63,7 +65,6 @@ pub fn logical_lines(text: &str) -> Vec<String> {
         }
         if let Some(stripped) = line.trim_end().strip_suffix('\\') {
             cur.push_str(stripped);
-            cur.push(' ');
             continue;
         }
         cur.push_str(line);
@@ -77,13 +78,18 @@ pub fn logical_lines(text: &str) -> Vec<String> {
 
 /// Shell-like word splitting with `'..'`, `".."` and backslash escapes.
 pub fn split_words(s: &str) -> Result<Vec<String>, String> {
+    unquote(s, true)
+}
+
+/// `s` without its quotes and escapes: its words, or all of it as one.
+fn unquote(s: &str, split: bool) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut have = false;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            c if c.is_whitespace() => {
+            c if split && c.is_whitespace() => {
                 if have {
                     words.push(std::mem::take(&mut cur));
                     have = false;
@@ -213,12 +219,13 @@ pub fn parse(text: &str) -> Result<Dockerfile, String> {
             }
             "ARG" => {
                 need("a name")?;
-                let w = split_words(arg)?;
-                let first = w.first().ok_or("ARG needs a name")?;
-                match first.split_once('=') {
-                    Some((k, v)) => Instruction::Arg(k.to_string(), Some(v.to_string())),
-                    None => Instruction::Arg(first.clone(), None),
-                }
+                let args = split_words(arg)?
+                    .into_iter()
+                    .map(|w| match w.split_once('=') {
+                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                        None => (w, None),
+                    });
+                Instruction::Arg(args.collect())
             }
             "WORKDIR" => {
                 need("a path")?;
@@ -316,7 +323,7 @@ fn parse_env(arg: &str) -> Result<Vec<(String, String)>, String> {
         let (k, v) = arg
             .split_once(char::is_whitespace)
             .ok_or("ENV needs a value")?;
-        Ok(vec![(k.to_string(), v.trim().to_string())])
+        Ok(vec![(k.to_string(), unquote(v.trim(), false)?.concat())])
     }
 }
 
@@ -431,17 +438,22 @@ pub fn plan(df: &Dockerfile, build_args: &BTreeMap<String, String>) -> Result<Pl
                 p.from = substitute(image, &vars);
                 p.platform = platform.clone();
             }
-            Instruction::Arg(k, d) => {
-                if froms == 0 && p.from.is_empty() {
-                    // ARG before FROM only feeds FROM.
+            Instruction::Arg(declared) => {
+                for (k, default) in declared {
+                    // Without a default of its own it has the one declared
+                    // before FROM.
+                    let v = build_args
+                        .get(k)
+                        .cloned()
+                        .or_else(|| default.as_ref().map(|d| substitute(d, &vars)))
+                        .or_else(|| args.get(k).cloned())
+                        .unwrap_or_default();
+                    // An ENV of the same name always wins.
+                    if !env.contains_key(k) {
+                        vars.insert(k.clone(), v.clone());
+                    }
+                    args.insert(k.clone(), v);
                 }
-                let v = build_args
-                    .get(k)
-                    .cloned()
-                    .or_else(|| d.clone())
-                    .unwrap_or_default();
-                vars.insert(k.clone(), v.clone());
-                args.insert(k.clone(), v);
             }
             _ if froms == 0 => return Err("a Dockerfile must start with FROM".into()),
             Instruction::Env(kv) => {
@@ -603,6 +615,56 @@ mod tests {
             panic!()
         };
         assert!(s.starts_with("su -s /bin/sh app -c "), "{s}");
+    }
+
+    fn planned(t: &str) -> Plan {
+        plan(&parse(t).unwrap(), &BTreeMap::new()).unwrap()
+    }
+
+    /// The Dockerfile reference's own example: `ARG V` after FROM has the
+    /// default given before it.
+    #[test]
+    fn an_arg_declared_again_after_from_keeps_its_default() {
+        let p = planned("ARG V=3.12\nFROM python:$V\nARG V\nRUN echo $V\nENV P=/opt/$V\n");
+        assert_eq!(p.steps, [Step::Run("export V=3.12; echo $V".into())]);
+        assert_eq!(p.env["P"], "/opt/3.12");
+    }
+
+    #[test]
+    fn an_arg_default_may_name_an_earlier_arg() {
+        let p = planned("ARG V=3.12\nARG IMAGE=python:${V}-slim\nFROM $IMAGE\n");
+        assert_eq!(p.from, "python:3.12-slim");
+    }
+
+    #[test]
+    fn one_arg_instruction_declares_all_its_names() {
+        let p = planned("ARG NAME=python TAG=3.12\nFROM $NAME:$TAG\n");
+        assert_eq!(p.from, "python:3.12");
+    }
+
+    #[test]
+    fn an_env_wins_over_a_later_arg() {
+        let p = planned("FROM a\nENV V=env\nARG V=arg\nWORKDIR /$V\n");
+        assert_eq!(p.workdir.as_deref(), Some("/env"));
+    }
+
+    #[test]
+    fn the_old_env_form_drops_quotes_and_keeps_spaces() {
+        for (line, value) in [
+            ("ENV A \"b c\"", "b c"),
+            ("ENV A b  c", "b  c"),
+            ("ENV A 'x=1' y", "x=1 y"),
+        ] {
+            assert_eq!(planned(&format!("FROM a\n{line}\n")).env["A"], value);
+        }
+    }
+
+    #[test]
+    fn a_word_may_go_on_in_the_next_line() {
+        let p = planned("FROM a\nENV P=/usr/bin:\\\n/opt/bin\nRUN echo a \\\n  b\n");
+        assert_eq!(p.env["P"], "/usr/bin:/opt/bin");
+        let Step::Run(s) = &p.steps[0] else { panic!() };
+        assert!(s.ends_with("echo a   b"), "{s}");
     }
 
     #[test]

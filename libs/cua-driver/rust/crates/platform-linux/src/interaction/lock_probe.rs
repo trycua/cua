@@ -136,6 +136,28 @@ async fn probe_lock(
     mut caller: CallerIdentity,
     candidates: Vec<ScreenSaverService>,
 ) -> LockState {
+    // Neither source alone can establish an unlocked session. Query them
+    // concurrently without caching the answer. A positive report wins even
+    // if the other bus is stalled until after the caller's deadline.
+    let saver = probe_savers(target, caller.clone(), candidates);
+    let logind = async {
+        let hint = LogindCache::default().locked_hint(&mut caller).await;
+        if hint == Some(true) {
+            return Err(classify_lock(&[], hint, &SessionBusStatus::Connected));
+        }
+        Ok(hint)
+    };
+    match tokio::try_join!(saver, logind) {
+        Ok(((probes, status), hint)) => classify_lock(&probes, hint, &status),
+        Err(locked) => locked,
+    }
+}
+
+async fn probe_savers(
+    target: SessionBusTarget,
+    mut caller: CallerIdentity,
+    candidates: Vec<ScreenSaverService>,
+) -> Result<(Vec<(&'static str, ServiceProbe)>, SessionBusStatus), LockState> {
     let (session_opt, mut bus_status) = match target {
         SessionBusTarget::None => (
             None,
@@ -172,7 +194,7 @@ async fn probe_lock(
                     let locked_now = matches!(probe, ServiceProbe::Active(true));
                     probes.push((candidate.service, probe));
                     if locked_now {
-                        return classify_lock(&probes, None, &bus_status);
+                        return Err(classify_lock(&probes, None, &bus_status));
                     }
                 }
             }
@@ -183,8 +205,7 @@ async fn probe_lock(
         }
     }
 
-    let logind_locked = logind.locked_hint(&mut caller).await;
-    classify_lock(&probes, logind_locked, &bus_status)
+    Ok((probes, bus_status))
 }
 
 async fn probe_service(
@@ -391,9 +412,12 @@ impl LogindCache {
 
     async fn locked_hint(&mut self, caller: &mut CallerIdentity) -> Option<bool> {
         let system = self.ensure_system().await?;
-        self.ensure_caller_session(&system, caller).await;
-        self.ensure_sessions(&system, caller.uid).await;
-        select_logind_locked(caller, &self.sessions)
+        let (path, sessions) = tokio::join!(
+            get_session_by_pid(&system, std::process::id()),
+            list_user_logind_sessions(&system, caller.uid)
+        );
+        caller.logind_session = path;
+        select_logind_locked(caller, &sessions)
     }
 }
 

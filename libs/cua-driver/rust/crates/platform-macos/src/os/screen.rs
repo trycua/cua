@@ -88,15 +88,22 @@ pub(crate) fn pointer() -> Result<Option<Pointer>, Refusal> {
     }))
 }
 
-pub(crate) fn capture_display(display_id: Option<&str>, cap: u32) -> Result<RawDesktop, Refusal> {
+pub(crate) fn capture_display(
+    display_id: Option<&str>,
+    cap: u32,
+    filter: Option<&cua_driver_core::CaptureFilter>,
+) -> Result<RawDesktop, Refusal> {
     let id = displays::capture_id(display_id)?;
-    let (capture, overlay) = crate::capture::display_without_overlay(id, cap).map_err(|error| {
-        if error.is::<DisplayAsleep>() {
-            Refusal::new(RefusalCode::DisplayAsleep, error.to_string())
-        } else {
-            Refusal::from(error)
-        }
-    })?;
+    let (capture, overlay) =
+        crate::capture::display_without_overlay(id, cap, filter).map_err(|error| {
+            if error.is::<DisplayAsleep>() {
+                Refusal::new(RefusalCode::DisplayAsleep, error.to_string())
+            } else if filter.is_some() {
+                cua_driver_core::CaptureFilter::unavailable(error.to_string())
+            } else {
+                Refusal::from(error)
+            }
+        })?;
     let frame = display()?.frame(display_id)?;
     Ok(RawDesktop {
         capture,

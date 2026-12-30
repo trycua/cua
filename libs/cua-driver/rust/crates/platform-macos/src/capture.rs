@@ -19,6 +19,7 @@ mod pixels;
 mod sck;
 mod shared_display;
 mod tool;
+mod visibility;
 
 pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;
@@ -781,13 +782,15 @@ fn display_native(
     id: CGDirectDisplayID,
     leave_out: Vec<u32>,
     cap: u32,
+    policy: Option<&cua_driver_core::CaptureFilter>,
 ) -> anyhow::Result<RawCapture> {
+    let policy = policy.cloned();
     let deadline = Instant::now() + DISPLAY_TIMEOUT;
     bounded(
         &SCREENCAPTUREKIT,
         "ScreenCaptureKit",
         deadline,
-        move |gave_up| sck::display(id, &leave_out, cap, gave_up),
+        move |gave_up| sck::display(id, &leave_out, cap, policy.as_ref(), gave_up),
     )
     .map(RawCapture::from)
     .map_err(|miss| anyhow::anyhow!(miss.detail))
@@ -803,7 +806,7 @@ fn display_tool(id: CGDirectDisplayID) -> anyhow::Result<RawCapture> {
 pub(crate) fn screenshot_display_image() -> anyhow::Result<RgbaFrame> {
     refuse_without_direct_capture_consent()?;
     let id = displays::main_id();
-    match display_native(id, Vec::new(), 0) {
+    match display_native(id, Vec::new(), 0, None) {
         Err(error) if !tool::disabled() => {
             tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
             display_tool(id)
@@ -843,12 +846,13 @@ impl OverlayCaptureExcluder for OverlayExcluder {
 pub(crate) fn display_without_overlay(
     id: CGDirectDisplayID,
     cap: u32,
+    policy: Option<&cua_driver_core::CaptureFilter>,
 ) -> anyhow::Result<(RawCapture, AgentOverlayCapture)> {
     refuse_without_direct_capture_consent()?;
     crate::display_awake::wake_for_capture(id)?;
     let generation = crate::os::screen::display_changes();
     let captured = capture_excluding_overlays(&OverlayExcluder, |overlay| {
-        let error = match display_native(id, overlay.cloned().unwrap_or_default(), cap) {
+        let error = match display_native(id, overlay.cloned().unwrap_or_default(), cap, policy) {
             Ok(image) => return Ok((image, ResidualCheck::Clean)),
             // The fallback is this same capture.
             Err(error) if overlay.is_none() && tool::disabled() => return Err(error),
@@ -856,7 +860,9 @@ pub(crate) fn display_without_overlay(
         };
         tracing::warn!("ScreenCaptureKit display capture failed: {error:#}");
         let image = if tool::disabled() {
-            display_native(id, Vec::new(), cap)?
+            display_native(id, Vec::new(), cap, policy)?
+        } else if let Some(policy) = policy {
+            visibility::masked(id, policy, || display_tool(id))?
         } else {
             display_tool(id)?
         };

@@ -53,6 +53,37 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_filter": {
+      "additionalProperties": false,
+      "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+      "properties": {
+       "exclude_bundle_ids": {
+        "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+        "items": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "exclude_pids": {
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "type": "array"
+       },
+       "include_window_ids": {
+        "description": "Only these exact native window IDs may appear.",
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "minItems": 1,
+        "type": "array"
+       }
+      },
+      "type": "object"
+     },
      "capture_id": {
       "description": "Read region in this previous screenshot of the same target, without consuming it.",
       "minLength": 1,
@@ -1439,12 +1470,95 @@
    "read_only": false
   },
   {
+   "description": "Read the frontmost app and window without a tree walk. Protected titles and documents are redacted.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "active_context",
+   "read_only": true
+  },
+  {
+   "description": "Read the session lock state, or wait for a change with after and timeout_ms.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "after": {
+      "description": "Wait for a state different from this one. Omit for an immediate read.",
+      "enum": [
+       "locked",
+       "unlocked",
+       "unavailable",
+       "unknown"
+      ],
+      "type": "string"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "timeout_ms": {
+      "description": "Maximum wait in milliseconds, up to 30000. A timeout returns the current state.",
+      "maximum": 30000,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "screen_lock",
+   "read_only": true
+  },
+  {
    "description": "Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG for desktop actions with the same display_id. Omit it for the default desktop. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.\n\nFor only the screen size or the pointer position, with no screenshot, pass metadata_only \"display\" or \"pointer\".",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_filter": {
+      "additionalProperties": false,
+      "description": "Narrow this capture. Exclusions always win. An unsupported or unverifiable filter refuses capture.",
+      "properties": {
+       "exclude_bundle_ids": {
+        "description": "Bundle IDs, process names, or WM_CLASS identifiers, including dotted helpers.",
+        "items": {
+         "minLength": 1,
+         "type": "string"
+        },
+        "type": "array"
+       },
+       "exclude_pids": {
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "type": "array"
+       },
+       "include_window_ids": {
+        "description": "Only these exact native window IDs may appear.",
+        "items": {
+         "minimum": 1,
+         "type": "integer"
+        },
+        "minItems": 1,
+        "type": "array"
+       }
+      },
+      "type": "object"
+     },
      "capture_id": {
       "description": "Read region in this previous screenshot of the same target, without consuming it.",
       "minLength": 1,

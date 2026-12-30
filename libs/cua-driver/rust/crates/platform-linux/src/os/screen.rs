@@ -27,7 +27,14 @@ pub(crate) fn display() -> Result<Display, Refusal> {
     Ok(x11::display(!wayland::is_wayland())?)
 }
 
-pub(crate) fn capture_display(display_id: Option<&str>) -> Result<RawDesktop, Refusal> {
+pub(crate) fn capture_display(
+    display_id: Option<&str>,
+    filter: Option<&cua_driver_core::CaptureFilter>,
+) -> Result<RawDesktop, Refusal> {
+    if filter.is_some() && crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+        return Err(cua_driver_core::CaptureFilter::unavailable(
+            "This Wayland compositor cannot bind a complete visible window inventory to the captured frame"));
+    }
     let name = display_id.filter(|id| *id != "primary");
     let layout = wayland::desktop_layout(name.is_some())?;
     let selected = match (&layout, name) {
@@ -53,8 +60,15 @@ pub(crate) fn capture_display(display_id: Option<&str>) -> Result<RawDesktop, Re
     };
     let ((mut image, coverage), overlay) =
         capture_excluding_overlays(&crate::overlay_capture::OverlayExcluder, |_| {
-            let capture = match &layout {
-                Some(plan) if plan.composite => (
+            let capture = match (filter, &layout) {
+                (Some(filter), _) => crate::capture::filtered_x11(filter, None)
+                    .map(|(image, _)| (image, DisplayCoverage::Screen))
+                    .map_err(|error| {
+                        cua_driver_core::CaptureFilter::unavailable(format!(
+                            "Cannot filter the X11 capture: {error}"
+                        ))
+                    })?,
+                (_, Some(plan)) if plan.composite => (
                     plan.backend
                         .compose_display(selected.as_ref().unwrap_or(&plan.frame))?,
                     DisplayCoverage::Screen,

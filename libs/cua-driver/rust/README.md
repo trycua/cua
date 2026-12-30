@@ -90,12 +90,63 @@ files, not the operating system's credential store.
 - `test-apps/harness-*/`: staged harness apps, ignored.
 - `test-apps/README.md`: explains how staged harness outputs are produced.
 
+## Capture visibility and session context
+
+`CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy::sensitive())`
+enables the password-manager preset in an embedded runtime. Add app identifiers
+to `exclude_bundle_ids` or OS process IDs to `exclude_pids`. A host can instead
+use `create_with_policy_file` to load the same YAML or JSON document as the
+daemon. An `excluded_apps` section augments the host's tool restrictions.
+Invalid configuration fails at creation. Changing a loaded exclusion file
+blocks image and input operations until the original file is restored or
+the runtime is restarted.
+
+```rust
+use cua_driver_sdk::{CaptureFilter, CuaDriver, DriverError, ExcludedAppsPolicy};
+
+async fn inspect() -> Result<(), DriverError> {
+    let driver = CuaDriver::create_with_excluded_apps(ExcludedAppsPolicy::sensitive())?;
+    let context = driver.active_context().await?;
+    if !context.excluded && !context.screen_locked {
+        if let Some(id) = context.frontmost_window_id {
+            let filter = CaptureFilter {
+                include_window_ids: vec![id],
+                ..Default::default()
+            };
+            let frame = driver.capture_frame(context.display_id, filter).await?;
+            println!("{} by {}", frame.width, frame.height);
+        }
+    }
+    driver.shutdown().await
+}
+```
+
+`capture_frame` returns raw pixels in an embedded runtime. Use
+`get_desktop_state_filtered` or `get_window_state_filtered` for ordinary SDK
+observations. An empty filter preserves the original capture. A per-read filter
+can further narrow the policy. Exclusions take precedence over included windows.
+
+`screen_lock()` returns the current state. Pass the last state and a timeout
+of up to 30,000 ms to `wait_for_screen_lock_change`. A timeout returns the
+current state. Core hosts can use `Session::run` with `ActiveContextInput`
+or `ScreenLockInput`. A missing monitor, title or document is represented
+by `None`. Treat `Unknown` and `Unavailable` as distinct from `Unlocked`.
+
+For C ABI v1.1, pass `excluded_apps` or `policy_file` in the existing creation
+options. The additive `cua_driver_active_context_v1`, `cua_driver_screen_lock_v1`
+and `cua_driver_capture_filtered_v1` functions use the existing cancellable
+operation and callback ownership rules. The filtered entry point requires a
+nonempty `capture_filter` in the desktop arguments. For a session or window
+capture, use the existing invoke functions with the corresponding tool name
+and the same JSON arguments. See [the public header](include/cua_driver_abi.h).
+
 ## Permission Policies
 
-Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce a deny-by-default policy
-on all tool calls from MCP and CLI clients. Supported paths are:
+Set `CUA_DRIVER_POLICY_FILE` on the daemon to enforce restrictions on all
+tool calls from MCP and CLI clients. An allowlist denies unlisted tools.
+Supported paths include the following.
 
-- `.yaml` / `.yml`: a single YAML policy file.
+- `.yaml` / `.yml` / `.json` for a single policy document.
 - `.rego`: a single Rego policy file.
 - A directory: all top-level `.rego` files are loaded in sorted order.
 

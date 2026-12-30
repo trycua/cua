@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::dpi;
+use crate::{dpi, win32};
 use cua_driver_core::os::{
     DesktopDetail, Display, Monitor, Pointer, PointerSource, RawCapture, RawDesktop, Refusal,
+};
+use cua_driver_core::{
+    accessibility::Frame, active_context::Frontmost, capture_filter::CaptureWindow, ActiveContext,
+    CaptureFilter,
 };
 use cursor_overlay::capture_exclusion::{capture_excluding_overlays, ResidualCheck};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, RECT, TRUE},
+    UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowTextW, IsIconic,
+        IsWindowVisible,
+    },
+};
 
 fn report(monitors: Vec<dpi::Monitor>) -> Result<Display, Refusal> {
     let outputs = monitors
@@ -41,13 +52,27 @@ pub(crate) fn pointer() -> Result<Option<Pointer>, Refusal> {
     }))
 }
 
-pub(crate) fn capture_display(display_id: Option<&str>) -> Result<RawDesktop, Refusal> {
+pub(crate) fn capture_display(
+    display_id: Option<&str>,
+    filter: Option<&CaptureFilter>,
+) -> Result<RawDesktop, Refusal> {
     let frame = display()?.frame(display_id)?;
     let (image, overlay) = capture_excluding_overlays(&crate::overlay::CaptureExcluder, |_| {
-        let image = crate::capture::screenshot_monitor(frame)?;
+        let before = filter.map(visible_surfaces).transpose()?;
+        let mut image = crate::capture::screenshot_monitor(frame)?;
+        if let (Some(filter), Some(before)) = (filter, before) {
+            let after = visible_surfaces(filter)?;
+            let extent = Frame::Pixels(
+                frame.origin.0,
+                frame.origin.1,
+                frame.screen.0,
+                frame.screen.1,
+            );
+            filter.mask_stable(&mut image, extent, &before, &after)?;
+        }
         Ok::<_, anyhow::Error>((image, ResidualCheck::Clean))
     })?;
-    if display_id.is_some_and(|id| id != "primary") {
+    if filter.is_some() || display_id.is_some_and(|id| id != "primary") {
         frame.check_current(display()?.frame(display_id)?)?;
     }
     Ok(RawDesktop {
@@ -59,6 +84,118 @@ pub(crate) fn capture_display(display_id: Option<&str>) -> Result<RawDesktop, Re
         overlay,
         detail: DesktopDetail::Display,
     })
+}
+
+pub(super) fn identifiers(pid: u32) -> Vec<String> {
+    let mut aliases = Vec::new();
+    if let Some((name, _)) = win32::apps::process_name_and_path(pid) {
+        aliases.push(name);
+    }
+    let package = win32::process_package_identity(pid);
+    aliases.extend(package.app_user_model_id);
+    aliases.extend(package.family_name);
+    aliases
+}
+
+/// One HWND only. No UI Automation object or COM apartment is needed.
+pub(super) fn frontmost() -> Option<Frontmost> {
+    let handle = unsafe { GetForegroundWindow() };
+    let id = handle.0 as u64;
+    let pid = win32::window_owner_pid(id)?;
+    let hosted_pid = win32::windows::hosted_app_pid(pid, id);
+    let mut aliases = identifiers(hosted_pid.unwrap_or(pid));
+    let app_name = aliases.first().cloned();
+    let bundle_id = aliases.get(1).cloned().or_else(|| app_name.clone());
+    if hosted_pid.is_some() {
+        aliases.extend(identifiers(pid));
+    }
+    let mut title = [0_u16; 4096];
+    let n = unsafe { GetWindowTextW(handle, &mut title) };
+    let bounds = rectangle(handle).ok();
+    if unsafe { GetForegroundWindow() } != handle || win32::window_owner_pid(id) != Some(pid) {
+        return None;
+    }
+    Some(Frontmost {
+        context: ActiveContext {
+            frontmost_pid: Some(pid),
+            frontmost_window_id: Some(id),
+            app_name,
+            bundle_id,
+            window_title: (n > 0).then(|| String::from_utf16_lossy(&title[..n as usize])),
+            ..Default::default()
+        },
+        aliases,
+        hosted_pid,
+        bounds,
+    })
+}
+
+fn rectangle(handle: HWND) -> Result<Frame, Refusal> {
+    let mut bounds = RECT::default();
+    unsafe { GetWindowRect(handle, &mut bounds) }
+        .map_err(|_| CaptureFilter::unavailable("Cannot read a visible window rectangle"))?;
+    Ok(Frame::Pixels(
+        bounds.left,
+        bounds.top,
+        bounds.right.abs_diff(bounds.left),
+        bounds.bottom.abs_diff(bounds.top),
+    ))
+}
+
+/// Include untitled and immersive surfaces as well as ordinary app windows.
+/// A packaged app and its system host share the same painted rectangle.
+fn visible_surfaces(filter: &CaptureFilter) -> Result<Vec<CaptureWindow>, Refusal> {
+    use std::collections::BTreeSet;
+    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> windows::core::BOOL {
+        // SAFETY: EnumWindows is synchronous. Only this callback accesses the set.
+        unsafe { &mut *(data.0 as *mut BTreeSet<u64>) }.insert(window.0 as u64);
+        TRUE
+    }
+    if !dpi::current_thread_uses_per_monitor_v2() {
+        return Err(CaptureFilter::unavailable(
+            "Physical window coordinates are unavailable",
+        ));
+    }
+    let mut handles: BTreeSet<_> = win32::windows::top_level_handles().into_iter().collect();
+    unsafe {
+        EnumWindows(
+            Some(visit),
+            LPARAM(std::ptr::from_mut(&mut handles) as isize),
+        )
+    }
+    .map_err(|_| CaptureFilter::unavailable("Cannot enumerate visible windows"))?;
+    let mut windows = Vec::new();
+    for id in handles {
+        let handle = HWND(id as *mut _);
+        if !unsafe { IsWindowVisible(handle) }.as_bool()
+            || unsafe { IsIconic(handle) }.as_bool()
+            || win32::windows::window_is_cloaked(handle) == Some(true)
+            || !filter.include_window_ids.is_empty()
+                && (handle == unsafe { GetShellWindow() } || win32::is_desktop_worker_host(id))
+        {
+            continue;
+        }
+        let bounds = rectangle(handle)?;
+        let [_, _, width, height] = bounds.sides();
+        if width == 0. || height == 0. {
+            continue;
+        }
+        let owner = win32::window_owner_pid(id)
+            .ok_or_else(|| CaptureFilter::unavailable("Cannot verify a window owner"))?;
+        for pid in std::iter::once(owner).chain(win32::windows::hosted_app_pid(owner, id)) {
+            windows.push(CaptureWindow {
+                id,
+                pid: Some(pid),
+                bounds,
+                identifiers: if filter.exclude_bundle_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    identifiers(pid)
+                },
+            });
+        }
+    }
+    Ok(windows)
 }
 
 #[test]

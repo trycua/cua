@@ -31,6 +31,9 @@ mod source;
 mod target;
 mod transport;
 
+pub use cua_driver_sdk::{
+    ActiveContext, CaptureFilter, ExcludedAppsPolicy, ScreenLockState, ScreenLockStatus,
+};
 pub use direct::serve_registry;
 pub use dispatch::invoke_daemon_tool;
 pub use relay::{cli_call, proxy};

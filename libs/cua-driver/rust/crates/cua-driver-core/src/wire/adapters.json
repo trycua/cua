@@ -110,6 +110,7 @@
     "id": "private_observation",
     "idle_ttl_seconds": 1800,
     "operations": [
+      "active_context",
       "get_desktop_state",
       "get_window_state",
       "parse_visual_regions",

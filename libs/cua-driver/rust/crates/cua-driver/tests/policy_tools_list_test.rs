@@ -69,3 +69,67 @@ fn tools_list_hides_policy_denied_tools_and_calls_stay_denied() {
         "policy-denied invocation must remain rejected: {response}"
     );
 }
+
+#[test]
+fn damaged_exclusion_document_stops_pixels_and_input_on_an_open_mcp_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("managed.yaml");
+    let screenshot = dir.path().join("never-published.png");
+    std::fs::write(&file, "excluded_apps: {password_managers: true}").unwrap();
+    let path = file.display().to_string();
+    let Some(mut driver) = RawDriver::spawn_with_env(&[("CUA_DRIVER_MANAGED_POLICY_FILE", &path)])
+    else {
+        return;
+    };
+    driver.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    driver.recv();
+    let mut id = 1;
+    let mut call = |name: &str, arguments: serde_json::Value| {
+        id += 1;
+        driver.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}}));
+        driver.recv()["result"].take()
+    };
+    let context = call("active_context", json!({}));
+    assert!(context["structuredContent"]["excluded"].is_boolean());
+    let lock = call("screen_lock", json!({}));
+    assert!(lock["structuredContent"]["screen_locked"].is_boolean());
+
+    for damaged in [Some("excluded_apps: ["), None] {
+        if let Some(doc) = damaged {
+            std::fs::write(&file, doc).unwrap();
+        } else {
+            std::fs::remove_file(&file).unwrap();
+        }
+        for (name, args) in [
+            (
+                "get_desktop_state",
+                json!({"screenshot_out_file":screenshot}),
+            ),
+            ("get_window_state", json!({"pid":i32::MAX,"window_id":1})),
+            (
+                "type_text",
+                json!({"pid":i32::MAX,"window_id":1,"text":"undelivered"}),
+            ),
+            (
+                "click",
+                json!({"target":{"kind":"window","pid":i32::MAX,"window_id":1},"x":1,"y":1}),
+            ),
+        ] {
+            let result = call(name, args);
+            assert_eq!(result["isError"], true, "{name}");
+            let denial = &result["structuredContent"];
+            assert_eq!(denial["code"], "permission_denied", "{name}: {denial}");
+            assert_eq!(denial["reason"], "exclusion_policy_unavailable");
+            assert!(denial.get("capture_id").is_none());
+            assert!(result["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|block| block["type"] != "image"));
+            assert!(!screenshot.exists());
+        }
+        // A read-only recovery signal remains available.
+        assert!(call("screen_lock", json!({}))["structuredContent"]["state"].is_string());
+    }
+}

@@ -554,3 +554,22 @@ fn windows_cross_session_alias_round_trips_published_frames() {
     assert!(reader.copy_into(frame, &mut dst).unwrap());
     assert_eq!(dst, payload);
 }
+
+#[test]
+fn an_exclusion_client_requires_every_document_from_the_serving_process() {
+    let local = ["first".to_string(), "second".to_string()];
+    assert!(require_exclusions(&[], &json!({})).is_ok());
+    for response in [
+        json!({}),
+        json!({"exclusion_documents":"first"}),
+        json!({"exclusion_documents":["first"]}),
+        json!({"exclusion_documents":["first","old"]}),
+    ] {
+        assert!(require_exclusions(&local, &response).is_err());
+    }
+    assert!(require_exclusions(
+        &local,
+        &json!({"exclusion_documents":["extra","second","first"]})
+    )
+    .is_ok());
+}

@@ -32,6 +32,7 @@ fn preview_frame(payload: Arc<RgbaFrame>) -> preview::Frame {
         sequence: 8,
         at: tokio::time::Instant::now().into_std(),
         repaints: 2,
+        check: Default::default(),
         payload,
     }
 }

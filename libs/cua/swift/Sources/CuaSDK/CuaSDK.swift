@@ -7155,7 +7155,8 @@ public protocol SandboxProtocol: AnyObject, Sendable {
      * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
      * completion (default timeout 120 s). Local macOS Lume sandboxes only:
      * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-     * with `Unsupported`.
+     * with `Unsupported`. More than 64 MiB of output ends the command with
+     * an error.
      */
     func guestSh(line: String, timeoutMs: UInt32?) async throws  -> ProcessOutput
 
@@ -7541,7 +7542,8 @@ open func guestScreenshot()async throws  -> Screenshot  {
      * Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
      * completion (default timeout 120 s). Local macOS Lume sandboxes only:
      * over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-     * with `Unsupported`.
+     * with `Unsupported`. More than 64 MiB of output ends the command with
+     * an error.
      */
 open func guestSh(line: String, timeoutMs: UInt32? = nil)async throws  -> ProcessOutput  {
     return
@@ -55155,7 +55157,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot() != 32967) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 60564) {
+    if (uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 32819) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cua_sdk_checksum_method_sandbox_id() != 11596) {

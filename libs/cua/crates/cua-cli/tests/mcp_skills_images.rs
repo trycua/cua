@@ -279,6 +279,12 @@ async fn mcp_serves_sandbox_computer_and_skills_tools() {
     let tools = m.call("tools/list", json!({})).await;
     let n = tools["result"]["tools"].as_array().unwrap().len();
     assert!(n > 31 + 40, "{n}");
+    // A deleted direct sandbox's token goes with it, as with `cua sb rm`.
+    let tokens = h.cua_home().join("env-tokens.json");
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(&tokens).unwrap()).unwrap();
+    assert_eq!(saved()["dev"], "t");
+    m.tool("sandbox_delete", json!({"name": "dev"})).await;
+    assert_eq!(saved(), json!({}));
     m.close().await;
 }
 

@@ -1638,11 +1638,16 @@ impl Server {
             }
             "sandbox_delete" => {
                 async {
-                    let id = sbx.get(n.clone()).await.map(|i| i.id).ok();
+                    let info = sbx.get(n.clone()).await.ok();
                     sbx.delete(n.clone()).await?;
+                    // As `cua sb rm`: a later sandbox of this name must not
+                    // be sent this one's token.
+                    if let Some(i) = info.as_ref().filter(|i| i.location == "direct") {
+                        sandbox::save_direct_token(i, None)?;
+                    }
                     // A sandbox registered as a Space (sandbox_create with
                     // browser=true, add_space) leaves no stale registration.
-                    if let Some(id) = id {
+                    if let Some(id) = info.map(|i| i.id) {
                         let _ = self
                             .cua
                             .spaces()

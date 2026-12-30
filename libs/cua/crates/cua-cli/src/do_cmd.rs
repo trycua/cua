@@ -695,26 +695,31 @@ impl Run<'_> {
         token: Option<String>,
     ) -> Result<(), CuaError> {
         let sbx = self.cua.sandboxes();
-        match sbx.get(name.to_string()).await {
+        // Tokens that can't be read can't be changed: said before the old
+        // registration is gone.
+        crate::sandbox::read_tokens()?;
+        let old = match sbx.get(name.to_string()).await {
             Ok(i) if i.location == "direct" => {
                 sbx.delete(name.to_string()).await?;
+                Some(i)
             }
             Ok(_) => {
                 return Err(CuaError::InvalidArgument(format!(
                     "a non-direct sandbox named {name} already exists"
                 )));
             }
-            Err(CuaError::NotFound(_)) => {}
+            Err(CuaError::NotFound(_)) => None,
             Err(e) => return Err(e),
-        }
+        };
         let saved = token.clone();
-        sbx.create(SandboxCreateOptions {
-            name: Some(name.to_string()),
-            token,
-            ..SandboxCreateOptions::new(format!("direct:{url}"), "")
-        })
-        .await?;
-        crate::sandbox::save_env_token(name, saved.as_deref())
+        let sb = sbx
+            .create(SandboxCreateOptions {
+                name: Some(name.to_string()),
+                token,
+                ..SandboxCreateOptions::new(format!("direct:{url}"), "")
+            })
+            .await?;
+        crate::sandbox::replace_direct_token(old.as_ref(), &sb.info(), saved.as_deref())
     }
 
     async fn ls(&self, provider: Option<String>, out: &mut dyn Write) -> Result<i32, CuaError> {

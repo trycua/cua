@@ -923,7 +923,7 @@ def _uniffi_check_api_checksums(lib):
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_sdk_checksum_method_sandbox_guest_screenshot() != 32967:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    if lib.uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 60564:
+    if lib.uniffi_cua_sdk_checksum_method_sandbox_guest_sh() != 32819:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     if lib.uniffi_cua_sdk_checksum_method_sandbox_id() != 11596:
         raise InternalError("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
@@ -38014,7 +38014,8 @@ class SandboxProtocol(typing.Protocol):
         Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
         completion (default timeout 120 s). Local macOS Lume sandboxes only:
         over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-        with `Unsupported`.
+        with `Unsupported`. More than 64 MiB of output ends the command with
+        an error.
 """
         raise NotImplementedError
     def id(self, ) -> str:
@@ -38348,7 +38349,8 @@ class Sandbox(SandboxProtocol):
         Runs `line` with `/bin/sh -c` in the guest without cua-spacesd, to
         completion (default timeout 120 s). Local macOS Lume sandboxes only:
         over `lume ssh`, stdout and stderr kept apart, no stdin. Others fail
-        with `Unsupported`.
+        with `Unsupported`. More than 64 MiB of output ends the command with
+        an error.
 """
 
         _UniffiFfiConverterString.check_lower(line)

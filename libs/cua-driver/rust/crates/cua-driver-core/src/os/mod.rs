@@ -86,8 +86,14 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn capabilities(&self) -> OsCapabilities;
 
     /// Refuse a process that input may not reach, before anything about the
-    /// target is resolved.
+    /// target is resolved. A [`PromptInput::Decline`] press passes here: its
+    /// control is proven by [`Self::admit_press`] or [`Self::click`].
     fn admit_pid(&self, _pid: u32, _prompt: PromptInput) -> Result<(), Refusal> {
+        Ok(())
+    }
+    /// Prove that a [`PromptInput::Decline`] press declines the prompt it
+    /// would reach, for a backend that knows this before it aims.
+    async fn admit_press(&self, _input: &Input<Self, Click>) -> Result<(), Refusal> {
         Ok(())
     }
 

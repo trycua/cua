@@ -553,6 +553,14 @@ pub fn element_enabled_observed(element: &cache::CachedElement) -> Result<Option
     native::element_enabled_ref(element.object()?)
 }
 
+/// The exact object a snapshot observed as a control of a security prompt,
+/// read right now. Never re-walks.
+pub fn prompt_control_observed(
+    element: &cache::CachedElement,
+) -> Result<cua_driver_core::security_prompt::PromptControl> {
+    native::prompt_control_ref(element.object()?)
+}
+
 /// Give an indexed AT-SPI element keyboard focus without activating its window.
 pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
     if let Some(observed) = cache::cached_element(pid, None, idx) {

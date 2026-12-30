@@ -320,6 +320,7 @@ impl Target {
                 .and_then(Value::as_str)
                 .and_then(crate::element_token::parse_token)
                 .map(|(id, _)| id),
+            prompt: PromptInput::default(),
             scope: crate::screen_lock::scope_for_args(args),
             delivery: Self::delivery_from_args(args),
         }

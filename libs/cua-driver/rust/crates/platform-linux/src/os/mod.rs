@@ -240,6 +240,9 @@ impl Os for Native {
         }
         worked(spawn_blocking(move || Ok(bring_to_front(pid, named))).await)?
     }
+    async fn admit_press(&self, input: &Input<Self, Click>) -> Result<(), Refusal> {
+        crate::security_prompt::prove_press(input).await
+    }
     async fn click(&self, input: Input<Self, Click>) -> Sent {
         self.send_click(input).await
     }

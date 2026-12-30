@@ -17,20 +17,63 @@
 //!   browser setup assists.
 //!
 //! The call's [`PromptInput`] decision comes from the dispatch boundary
-//! (`unrestricted` mode lifts the refusal).
+//! (`unrestricted` mode lifts the refusal, and so does Escape, which can only
+//! dismiss). A press that may decline a prompt passes [`refuse_pid`] and is
+//! held to the button it lands on instead: [`prove_press`] reads the addressed
+//! element, [`prove_press_at`] the one at a window's point, and
+//! [`refuse_point`] the one under a global pointer event.
 
 use cua_driver_core::{
     os::Refusal,
-    security_prompt::{self, AlertContent, PromptInput, PromptOwner},
+    security_prompt::{self, AlertContent, PromptControl, PromptInput, PromptOwner},
 };
+
+use crate::ax::bindings::{ancestry, AXUIElementRef, Ax};
+
+/// How long one read of a prompt's accessibility may take.
+const READ_TIMEOUT_SECONDS: f32 = 0.25;
 
 /// Refuse input addressed to a window or element of `pid` when `pid` draws
 /// prompts. A UserNotificationCenter target is refused whenever one of its
-/// on-screen alerts asks for consent.
+/// on-screen alerts asks for consent. A [`PromptInput::Decline`] press is
+/// proven where its control is known.
 pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), Refusal> {
-    if input == PromptInput::Allow {
+    match input {
+        PromptInput::Refuse => refuse_owner(pid),
+        PromptInput::Decline | PromptInput::Allow => Ok(()),
+    }
+}
+
+/// Refuse a [`PromptInput::Decline`] press of `element` when `pid` draws
+/// prompts and the element doesn't decline one.
+pub(crate) fn prove_press(
+    input: PromptInput,
+    pid: i32,
+    element: AXUIElementRef,
+) -> Result<(), Refusal> {
+    if input != PromptInput::Decline {
         return Ok(());
     }
+    refuse_owner(pid).or_else(|refusal| match unsafe { element_declines(element) } {
+        true => Ok(()),
+        false => Err(refusal),
+    })
+}
+
+/// [`prove_press`] for the element at screen point `(x, y)` of `pid`'s window.
+pub(crate) fn prove_press_at(
+    pid: i32,
+    window_id: Option<u32>,
+    x: f64,
+    y: f64,
+) -> Result<(), Refusal> {
+    refuse_owner(pid).or_else(|refusal| match declines_at(pid, window_id, x, y) {
+        true => Ok(()),
+        false => Err(refusal),
+    })
+}
+
+fn refuse_owner(pid: i32) -> Result<(), Refusal> {
     #[cfg(test)]
     if let Some(shown) = fixture::shown().filter(|shown| shown.owned_by(pid)) {
         return Err(shown.refusal());
@@ -50,9 +93,10 @@ pub fn refuse_pid(input: PromptInput, pid: i32) -> Result<(), Refusal> {
 }
 
 /// Refuse a global HID pointer event at screen point `(x, y)` when a
-/// prompt's window covers it. Every on-screen prompt window counts, on any
-/// layer and in any order: prompts float above app windows, and a
-/// transparent overlay in front of one must not hide it.
+/// prompt's window covers it, unless the event is a [`PromptInput::Decline`]
+/// press and the prompt's button there declines. Every on-screen prompt
+/// window counts, on any layer and in any order: prompts float above app
+/// windows, and a transparent overlay in front of one must not hide it.
 pub fn refuse_point(input: PromptInput, x: f64, y: f64) -> Result<(), Refusal> {
     refuse_points(input, &[(x, y)])
 }
@@ -71,12 +115,15 @@ pub(crate) fn refuse_point_in(
     }
     #[cfg(test)]
     if let Some(shown) = fixture::shown() {
-        return match shown.covers(x, y) {
-            true => Err(shown.refusal()),
-            false => Ok(()),
-        };
+        return shown.admit(input, x, y);
     }
-    refuse_points_in_with(&[(x, y)], windows, Owner::of, is_consent_window)
+    refuse_points_in_with(
+        &[(x, y)],
+        windows,
+        Owner::of,
+        is_consent_window,
+        |w, x, y| input == PromptInput::Decline && declines_at(w.pid, Some(w.window_id), x, y),
+    )
 }
 
 /// Like [`refuse_point`], checking every point in `points` against a single
@@ -89,16 +136,16 @@ pub fn refuse_points(input: PromptInput, points: &[(f64, f64)]) -> Result<(), Re
     }
     #[cfg(test)]
     if let Some(shown) = fixture::shown() {
-        return match points.iter().any(|&(x, y)| shown.covers(x, y)) {
-            true => Err(shown.refusal()),
-            false => Ok(()),
-        };
+        return points
+            .iter()
+            .try_for_each(|&(x, y)| shown.admit(input, x, y));
     }
     refuse_points_with(
         points,
         crate::windows::on_screen_descriptions,
         Owner::of,
         is_consent_window,
+        |w, x, y| input == PromptInput::Decline && declines_at(w.pid, Some(w.window_id), x, y),
     )
 }
 
@@ -107,12 +154,13 @@ fn refuse_points_with(
     capture: impl FnOnce() -> Vec<crate::windows::WindowDescription>,
     owner_of: impl FnMut(i32) -> Owner,
     is_consent: impl FnMut(i32, u32) -> bool,
+    declines: impl FnMut(&crate::windows::WindowDescription, f64, f64) -> bool,
 ) -> Result<(), Refusal> {
     if points.is_empty() {
         return Ok(());
     }
     let windows = capture();
-    refuse_points_in_with(points, &windows, owner_of, is_consent)
+    refuse_points_in_with(points, &windows, owner_of, is_consent, declines)
 }
 
 fn refuse_points_in_with(
@@ -120,6 +168,7 @@ fn refuse_points_in_with(
     windows: &[crate::windows::WindowDescription],
     mut owner_of: impl FnMut(i32) -> Owner,
     mut is_consent: impl FnMut(i32, u32) -> bool,
+    mut declines: impl FnMut(&crate::windows::WindowDescription, f64, f64) -> bool,
 ) -> Result<(), Refusal> {
     if points.is_empty() {
         return Ok(());
@@ -139,7 +188,7 @@ fn refuse_points_in_with(
                 PromptOwner::Always => true,
                 PromptOwner::ConsentAlertsOnly => is_consent(window.pid, window.window_id),
             };
-            if protected {
+            if protected && !declines(window, x, y) {
                 return Err(owner.refusal());
             }
         }
@@ -162,7 +211,60 @@ pub fn refuse_frontmost_keys(input: PromptInput) -> Result<(), Refusal> {
     let Some(pid) = crate::apps::frontmost_pid_fresh() else {
         return Ok(());
     };
-    refuse_pid(input, pid)
+    refuse_owner(pid)
+}
+
+/// Whether the button at screen point `(x, y)` of `pid` declines its prompt.
+/// With `window_id`, the button must be in that window: the prompts of one
+/// process can overlap.
+fn declines_at(pid: i32, window_id: Option<u32>, x: f64, y: f64) -> bool {
+    /// A hit-test can return the text or image inside a button.
+    const MAX_DEPTH: usize = 3;
+    let Some(hit) = Ax::app_within(pid, READ_TIMEOUT_SECONDS).and_then(|app| app.at(x, y)) else {
+        return false;
+    };
+    unsafe {
+        let button = ancestry(*hit, MAX_DEPTH).find(
+            |node| matches!(read_string(**node, "AXRole"), Some(Some(role)) if role == "AXButton"),
+        );
+        let Some(button) = button else {
+            return false;
+        };
+        let in_window = window_id.is_none_or(|id| {
+            crate::ax::exact_target::element_window_id(*button).is_some_and(|own| own.is(id))
+        });
+        in_window && element_declines(*button)
+    }
+}
+
+/// Whether `element` is a button that declines, from a fresh read. An element
+/// that can't be read does not.
+///
+/// # Safety
+///
+/// `element` must be valid.
+unsafe fn element_declines(element: AXUIElementRef) -> bool {
+    let read = || {
+        Some(PromptControl {
+            is_button: read_string(element, "AXRole")?.as_deref() == Some("AXButton"),
+            closes_window: read_string(element, "AXSubrole")?.as_deref() == Some("AXCloseButton"),
+            label: read_label(element)?,
+        })
+    };
+    read().is_some_and(|control| control.declines(declining_labels()))
+}
+
+/// A button names itself by its title, else by its description (an icon-only
+/// Help button).
+///
+/// # Safety
+///
+/// `element` must be valid.
+unsafe fn read_label(element: AXUIElementRef) -> Option<Option<String>> {
+    match read_string(element, "AXTitle")?.filter(|title| !title.trim().is_empty()) {
+        Some(title) => Some(Some(title)),
+        None => read_string(element, "AXDescription"),
+    }
 }
 
 struct Owner {
@@ -202,9 +304,8 @@ fn is_consent_window(pid: i32, window_id: u32) -> bool {
 /// `None` when any part of the window cannot be read: a timed-out or failed
 /// read must not make a consent alert look like one without consent buttons.
 fn alert_content(pid: i32, window_id: u32) -> Option<AlertContent> {
-    use crate::ax::bindings::{ax_get_window_id, copy_ax_windows_or_error, Ax};
+    use crate::ax::bindings::{ax_get_window_id, copy_ax_windows_or_error};
 
-    const READ_TIMEOUT_SECONDS: f32 = 0.25;
     const MAX_ELEMENTS: usize = 200;
     unsafe {
         let app = Ax::app_within(pid, READ_TIMEOUT_SECONDS)?;
@@ -239,14 +340,9 @@ unsafe fn read_alert_element(
     use crate::ax::bindings::{elements_of, read_optional_attr};
     match read_string(element, "AXRole")?.as_deref() {
         Some("AXButton") => {
-            // A button names itself by its title, else by its description
-            // (an icon-only Help button). One with neither stays empty, and
-            // an empty label makes the alert count as consent.
-            let title = read_string(element, "AXTitle")?.filter(|title| !title.trim().is_empty());
-            let label = match title {
-                Some(title) => Some(title),
-                None => read_string(element, "AXDescription")?,
-            };
+            // A button without a label stays empty, and an empty label makes
+            // the alert count as consent.
+            let label = read_label(element)?;
             content.button_titles.push(label.unwrap_or_default());
         }
         Some("AXTextField") => {
@@ -279,14 +375,8 @@ unsafe fn read_string(
 /// label of the prompt on screen, so then no alert is ruled out.
 fn consent_labels() -> &'static [String] {
     const TABLES: &[(&str, &[&str])] = &[
-        (
-            "/System/Library/PrivateFrameworks/TCC.framework/Resources/Localizable.loctable",
-            &["REQUEST_ACCESS_", "NOTIFY_BUTTON_"],
-        ),
-        (
-            "/System/Library/Frameworks/NetworkExtension.framework/Resources/Localizable.loctable",
-            &["ALLOW_BUTTON", "DONT_ALLOW_BUTTON"],
-        ),
+        (TCC_STRINGS, &["REQUEST_ACCESS_", "NOTIFY_BUTTON_"]),
+        (NETWORK_STRINGS, &["ALLOW_BUTTON", "DONT_ALLOW_BUTTON"]),
     ];
     static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     LABELS.get_or_init(|| {
@@ -297,6 +387,49 @@ fn consent_labels() -> &'static [String] {
         merge_label_tables(tables)
     })
 }
+
+/// "Don't Allow" and "Cancel" as the system's prompts write them, in every
+/// language it ships. A label that also agrees to a prompt in some language
+/// is left out.
+fn declining_labels() -> &'static [String] {
+    static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LABELS.get_or_init(|| {
+        let mut labels = button_labels(
+            TCC_STRINGS,
+            &["REQUEST_ACCESS_DENY", "REQUEST_ACCESS_DONT_ALLOW"],
+        );
+        labels.extend(button_labels(
+            NETWORK_STRINGS,
+            &["DONT_ALLOW_BUTTON", "CANCEL_BUTTON"],
+        ));
+        let agreeing = agreeing_labels();
+        labels.retain(|label| !agreeing.contains(label));
+        labels.sort();
+        labels.dedup();
+        labels
+    })
+}
+
+fn agreeing_labels() -> Vec<String> {
+    let mut labels = button_labels(
+        TCC_STRINGS,
+        &[
+            "REQUEST_ACCESS_ALLOW",
+            "REQUEST_ACCESS_FULL",
+            "REQUEST_ACCESS_LIMITED",
+            "REQUEST_ACCESS_ADD",
+            "REQUEST_ACCESS_SESSION",
+            "NOTIFY_BUTTON_",
+        ],
+    );
+    labels.extend(button_labels(NETWORK_STRINGS, &["ALLOW_BUTTON", "OK"]));
+    labels
+}
+
+const TCC_STRINGS: &str =
+    "/System/Library/PrivateFrameworks/TCC.framework/Resources/Localizable.loctable";
+const NETWORK_STRINGS: &str =
+    "/System/Library/Frameworks/NetworkExtension.framework/Resources/Localizable.loctable";
 
 /// All labels of every table, or none when any table is empty.
 fn merge_label_tables(tables: Vec<Vec<String>>) -> Vec<String> {
@@ -367,13 +500,20 @@ fn button_labels(path: &str, key_prefixes: &[&str]) -> Vec<String> {
 /// without a window server or a real prompt.
 #[cfg(test)]
 pub(crate) mod fixture {
-    use super::{security_prompt, Refusal};
+    use super::{security_prompt, PromptInput, Refusal};
     use std::cell::Cell;
 
     /// The prompt's screen rectangle `(x, y, width, height)` and the pid
     /// that draws it.
     #[derive(Clone, Copy)]
-    pub(crate) struct PromptShown((f64, f64, f64, f64), i32);
+    pub(crate) struct PromptShown {
+        rect: Rect,
+        pid: i32,
+        /// Where its Cancel button is.
+        cancel: Option<Rect>,
+    }
+
+    type Rect = (f64, f64, f64, f64);
 
     /// The pid the fixture's prompt belongs to: a value no real process has.
     pub(crate) const PROMPT_PID: i32 = i32::MAX;
@@ -389,17 +529,28 @@ pub(crate) mod fixture {
         }
 
         pub(crate) fn over(rect: (f64, f64, f64, f64)) -> Guard {
-            SHOWN.with(|shown| shown.set(Some(Self(rect, PROMPT_PID))));
+            Self::with_cancel(rect, None)
+        }
+
+        pub(crate) fn with_cancel(rect: Rect, cancel: Option<Rect>) -> Guard {
+            let pid = PROMPT_PID;
+            SHOWN.with(|shown| shown.set(Some(Self { rect, pid, cancel })));
             Guard
         }
 
         pub(super) fn owned_by(self, pid: i32) -> bool {
-            self.1 == pid
+            self.pid == pid
         }
 
-        pub(super) fn covers(self, x: f64, y: f64) -> bool {
-            let (left, top, width, height) = self.0;
-            x >= left && x < left + width && y >= top && y < top + height
+        pub(super) fn admit(self, input: PromptInput, x: f64, y: f64) -> Result<(), Refusal> {
+            let holds = |(left, top, width, height): Rect| {
+                x >= left && x < left + width && y >= top && y < top + height
+            };
+            let declines = input == PromptInput::Decline && self.cancel.is_some_and(holds);
+            match holds(self.rect) && !declines {
+                true => Err(self.refusal()),
+                false => Ok(()),
+            }
         }
 
         pub(super) fn refusal(self) -> Refusal {
@@ -450,6 +601,57 @@ mod tests {
                 "{not_consent} is not a consent label"
             );
         }
+    }
+
+    #[test]
+    fn the_system_declining_labels_never_agree() {
+        let labels = declining_labels();
+        for known in ["Don’t Allow", "Cancel"] {
+            assert!(labels.iter().any(|label| label == known), "{known}");
+        }
+        let button = |label: String| PromptControl {
+            is_button: true,
+            closes_window: false,
+            label: Some(label),
+        };
+        for label in agreeing_labels() {
+            let control = button(label);
+            assert!(!control.declines(labels), "{control:?}");
+        }
+    }
+
+    #[test]
+    fn a_declining_press_reaches_only_the_button_that_declines() {
+        let _prompt = fixture::PromptShown::with_cancel(
+            (0.0, 0.0, 100.0, 100.0),
+            Some((10.0, 80.0, 30.0, 10.0)),
+        );
+        let (cancel, allow) = ((20.0, 85.0), (70.0, 85.0));
+        let press = |input, (x, y): (f64, f64)| {
+            assert_eq!(
+                refuse_point(input, x, y).is_ok(),
+                refuse_point_in(&[], input, x, y).is_ok()
+            );
+            refuse_point(input, x, y).is_ok()
+        };
+        assert!(press(PromptInput::Decline, cancel));
+        assert!(!press(PromptInput::Decline, allow));
+        assert!(!press(PromptInput::Refuse, cancel));
+        assert!(press(PromptInput::Allow, allow));
+        assert!(
+            refuse_frontmost_keys(PromptInput::Decline).is_err(),
+            "only Escape is a key that declines, and it is allowed outright"
+        );
+    }
+
+    #[test]
+    fn a_press_without_a_readable_button_is_refused() {
+        let _prompt = fixture::PromptShown::start();
+        let pid = fixture::PROMPT_PID;
+        assert!(prove_press(PromptInput::Decline, pid, std::ptr::null_mut()).is_err());
+        assert!(prove_press_at(pid, Some(1), 5.0, 5.0).is_err());
+        let own = std::process::id() as i32;
+        assert!(prove_press_at(own, Some(1), 5.0, 5.0).is_ok());
     }
 
     /// Live, read-only check of the prompts on this desktop: prints how each
@@ -560,6 +762,7 @@ mod tests {
             || panic!("empty points must not capture"),
             owner,
             |_, _| false,
+            |_, _, _| false,
         )
         .is_ok());
 
@@ -580,6 +783,7 @@ mod tests {
                 owner(pid)
             },
             |_, _| false,
+            |_, _, _| false,
         );
         assert!(res.is_ok());
         assert_eq!(captures, 1);
@@ -599,6 +803,7 @@ mod tests {
             },
             owner,
             |_, _| false,
+            |_, _, _| false,
         )
         .unwrap_err();
         assert_eq!(captures, 1);
@@ -615,6 +820,7 @@ mod tests {
             },
             owner,
             |_, _| false,
+            |_, _, _| false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("SecurityAgent"), "{err}");
@@ -630,6 +836,7 @@ mod tests {
             },
             owner,
             |pid, wid| pid == 40 && wid == 5,
+            |_, _, _| false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("UserNotificationCenter"), "{err}");
@@ -668,12 +875,18 @@ mod tests {
             std::slice::from_ref(&prompt_win),
             owner,
             |_, _| false,
+            |_, _, _| false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("SecurityAgent"), "{err}");
-        assert!(
-            refuse_points_in_with(&[(150.0, 50.0)], &[prompt_win], owner, |_, _| false).is_ok()
-        );
+        assert!(refuse_points_in_with(
+            &[(150.0, 50.0)],
+            &[prompt_win],
+            owner,
+            |_, _| false,
+            |_, _, _| false
+        )
+        .is_ok());
 
         // Fixture prompt on the current thread is enforced by refuse_point_in,
         // while PromptInput::Allow bypasses it.

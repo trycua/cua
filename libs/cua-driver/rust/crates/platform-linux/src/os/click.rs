@@ -262,6 +262,14 @@ impl Native {
         if let Some(token) = prove_token_element(pid, &input.element).await? {
             refuse_if_disabled(pid, input.window_id, Some(&token)).await?;
             let (way, screen) = element::way(pid, xid, &token, &press, call.delivery).await?;
+            if matches!(
+                &way,
+                element::Way::Press {
+                    redirected: Some(_)
+                }
+            ) {
+                crate::security_prompt::refuse_redirect(call.prompt, pid)?;
+            }
             return Ok(Aim {
                 xid,
                 press,

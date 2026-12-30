@@ -367,6 +367,7 @@ impl ElementClick {
         let ptr = self.element.as_ptr();
         let element = ptr as AXUIElementRef;
         let target = self.element.click_target().ok_or_else(identity_changed)?;
+        crate::security_prompt::prove_press(self.prompt, pid, element)?;
         // A failed AXOpen never retries through a differently gated pointer.
         let by_pointer = needs_pointer(&self.button, self.count, &target.actions);
         if self.count == 2 && !by_pointer {

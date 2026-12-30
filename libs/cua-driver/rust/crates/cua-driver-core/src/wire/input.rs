@@ -87,12 +87,17 @@ impl<S: SnapshotPayload> Observations<S> {
 }
 
 /// The process a call names, by pid or by the token of an element in it.
-fn target_pid<B: Os>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
-    let pid = if os.capabilities().token_names_pid {
-        os.snapshots().target_pid(args)? as u32
+fn named_pid<B: Os>(os: &B, args: &Value) -> Result<u32, ToolResult> {
+    if os.capabilities().token_names_pid {
+        Ok(os.snapshots().target_pid(args)? as u32)
     } else {
-        args.require_u32("pid")?
-    };
+        Ok(args.require_u32("pid")?)
+    }
+}
+
+/// [`named_pid`], once the call may send input to it.
+fn target_pid<B: Os>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
+    let pid = named_pid(os, args)?;
     os.admit_pid(pid, call.prompt)?;
     Ok(pid)
 }
@@ -102,8 +107,8 @@ impl<B: Os, T> Input<B, T> {
         os: &B,
         args: &Value,
         name: &str,
-        call: Call,
-        parse: impl FnOnce(bool) -> Result<T, ToolResult>,
+        mut call: Call,
+        parse: impl FnOnce(bool, &mut Call) -> Result<T, ToolResult>,
     ) -> Result<Self, ToolResult> {
         let windows_alone = os.capabilities().windows_without_pid;
         let desktop = args.get("pid").is_none()
@@ -112,7 +117,7 @@ impl<B: Os, T> Input<B, T> {
             } else {
                 call.desktop_scope && args.get("window_id").is_none()
             };
-        let action = parse(desktop)?;
+        let action = parse(desktop, &mut call)?;
         let pid = if desktop || windows_alone && args.get("pid").is_none() {
             0
         } else {
@@ -170,13 +175,18 @@ impl<B: Os, T> Input<B, T> {
 
 impl<B: Os> Input<B, Key> {
     pub(crate) fn key(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "press_key", call, |desktop| {
+        Self::keyboard(os, args, "press_key", call, |desktop, call| {
             let (key, modifiers) = if desktop {
                 let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
                 (input.key, input.modifiers.unwrap_or_default())
             } else {
                 (args.require_str("key")?, args.str_array("modifiers"))
             };
+            // With a point, the key follows a click there, which could land on
+            // any button of a prompt.
+            if args["x"].is_null() && args["y"].is_null() {
+                call.prompt = call.prompt.for_key(&key, &modifiers);
+            }
             Ok(Key {
                 key,
                 modifiers,
@@ -188,7 +198,7 @@ impl<B: Os> Input<B, Key> {
 
 impl<B: Os> Input<B, Text> {
     pub(crate) fn text(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "type_text", call, |desktop| {
+        Self::keyboard(os, args, "type_text", call, |desktop, _| {
             let text = if desktop {
                 parse_typed_projection::<TypeTextInput>("type_text", args)?.text
             } else {
@@ -611,7 +621,7 @@ async fn a_foreground_hover_needs_no_agent_cursor_where_the_os_moves_the_pointer
 }
 
 impl<B: Os> Input<B, Click> {
-    pub(crate) fn click(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
+    pub(crate) fn click(os: &B, args: &Value, mut call: Call) -> Result<Self, ToolResult> {
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))
         };
@@ -645,7 +655,7 @@ impl<B: Os> Input<B, Click> {
                 count,
             )
         } else {
-            let pid = target_pid(os, args, &call)?;
+            let pid = named_pid(os, args)?;
             (pid, mouse_button("click", args)?, args.u64_or("count", 1))
         };
         let action = args.str_or("action", "press");
@@ -681,6 +691,10 @@ impl<B: Os> Input<B, Click> {
             debug_image_out: args.opt_str("debug_image_out"),
             recorded: None,
         };
+        call.prompt = call.prompt.for_press(&click);
+        if !desktop {
+            os.admit_pid(pid, call.prompt)?;
+        }
         let input = Input::resolve(os, args, call, click, desktop, pid)?;
         require_point(args, "click", input.index().is_some())?;
         if input.index().is_some() && input.call.capture_id.is_some() {

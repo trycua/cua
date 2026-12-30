@@ -8942,6 +8942,29 @@ pub fn element_showing_ref(object_ref: &ObjectRef) -> Result<bool> {
     )
 }
 
+/// A snapshot-cached element as a control of a security prompt, read now.
+pub fn prompt_control_ref(
+    object_ref: &ObjectRef,
+) -> Result<cua_driver_core::security_prompt::PromptControl> {
+    bounded_for(
+        REF_ACTION_BUDGET,
+        async {
+            let conn = shared_connection().await?;
+            let (acc, role) = live_accessible(conn, object_ref).await?;
+            match call(acc.name()).await {
+                Some(Ok(name)) => Ok(cua_driver_core::security_prompt::PromptControl {
+                    is_button: matches!(role.as_str(), "push button" | "button"),
+                    closes_window: false,
+                    label: Some(name),
+                }),
+                Some(Err(error)) => Err(anyhow!("the element's name is unavailable: {error}")),
+                None => Err(anyhow!("cached element did not answer in time")),
+            }
+        },
+        || Err(anyhow!("prompt_control (cached element) timed out")),
+    )
+}
+
 /// Whether a snapshot-cached element is enabled right now, read from its own
 /// state set ([`is_enabled_state`]). `Ok(None)` when the toolkit exposes no
 /// state set.

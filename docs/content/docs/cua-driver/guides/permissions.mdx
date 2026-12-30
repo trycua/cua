@@ -65,11 +65,23 @@ password sheet, a privacy "would like to access" alert, an Accessibility or
 Gatekeeper warning) or a Linux polkit authentication agent / desktop credential
 prompt (`polkit-gnome`, `polkit-kde`, `hyprpolkitagent`, `gcr-prompter`,
 `kwallet`, `pinentry`, `ssh-askpass`) is refused with
-`security_prompt_protected` in `standard` and `bounded` mode; answering it is
-the user's call. On Linux, GNOME Shell's in-process polkit modal dialog and
+`security_prompt_protected` in `standard` and `bounded` mode, unless it can only
+dismiss the prompt. Agreeing to one is the user's call. These two get through:
+
+- `press_key` with `escape` and no modifiers.
+- One plain left `click` on a button that says no (Cancel, Close, Dismiss, Deny,
+  Don't Allow, Not Now, Later, No, Done) or on the window's close button. The
+  driver reads the button again right before the press, and refuses one it can't
+  read or doesn't know. Address the button by `element_token`; on macOS its
+  pixel works as well.
+
+Every other button stays refused, OK and Ignore included. The button's label is
+matched in the system's language on macOS, and in English and a few other
+languages on Linux; Escape works in every language. While a Linux prompt is on
+screen, input to other windows is refused too. On Linux, GNOME Shell's in-process polkit modal dialog and
 Wayland layer-shell prompts are not yet enumerated as separate toplevel windows,
 so they are not detected by this guard. Reading the prompt stays allowed. Only
-`unrestricted` mode lets input reach it, for disposable machines such as a VM
+`unrestricted` mode lets input agree to it, for disposable machines such as a VM
 being prepared unattended.
 
 ### Without CLI flags

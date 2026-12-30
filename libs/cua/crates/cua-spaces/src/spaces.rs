@@ -3479,6 +3479,7 @@ impl Spaces {
         };
         let journal =
             crate::creating::JournalHandle::start(self.home_dir(), &key, kind, expect_env);
+        let key_id = key.id.clone();
         // A create dropped before it returned (a closed request, a Ctrl-C
         // the caller did not handle) is undone the same way.
         let mut guard = UndoOnDrop {
@@ -3519,12 +3520,18 @@ impl Spaces {
         .await;
         let wants_volumes = !opts.volumes.is_empty();
         let volumes = opts.volumes.clone();
+        let making = journal.clone();
         let run = Box::pin(crate::creating::scope(
             journal.clone(),
             Box::pin(async move {
+                let before = match key_id.is_empty() {
+                    true => None,
+                    false => self.inner.registry.get(&key_id)?,
+                };
                 let created = self.create_inner(opts).await?;
                 // Mounts were asked for: the Space is only ready once they
-                // are in place (a Space that cannot have them is removed).
+                // are in place (a Space that cannot have them is removed,
+                // unless it was there before this create: it stays as it was).
                 if wants_volumes
                     && let SpaceCreated::Ready {
                         info,
@@ -3540,7 +3547,12 @@ impl Spaces {
                             .set_overlay_volumes(&info.id, volumes.clone())?;
                     }
                     if let Err(e) = boxed(|| self.ensure_volumes(&info.id)).await {
-                        let _ = boxed(|| self.delete(&info.id)).await;
+                        if making.snapshot().found(&info.id) {
+                            let had = before.map(|r| r.volumes).unwrap_or_default();
+                            self.record_volumes(&info.id, had)?;
+                        } else {
+                            let _ = boxed(|| self.delete(&info.id)).await;
+                        }
                         return Err(e);
                     }
                 }
@@ -3572,11 +3584,20 @@ impl Spaces {
             }
         };
         guard.journal = None;
+        let made = journal.snapshot();
         journal.close();
         // What a create that did not get as far as a record leaves behind.
         self.expect_volumes(&key.id, vec![]);
         let mut result = result;
-        if let Ok(created) = &mut result
+        if let Ok(SpaceCreated::Ready { info, .. }) = &mut result
+            && made.found(&info.id)
+        {
+            if let Err(e) =
+                self.keep_found(info, &labels, relay_off, joined_tree.as_deref(), &network)
+            {
+                result = Err(e);
+            }
+        } else if let Ok(created) = &mut result
             && !matches!(created, SpaceCreated::Ready { reused: true, .. })
         {
             // The Space exists: keep its labels and when it was created,
@@ -3612,27 +3633,9 @@ impl Spaces {
                 }),
                 _ => Ok(()),
             };
-            let applied = applied.and_then(|()| {
-                // Its network settings and its place in a tree.
-                let root = network.parent.as_ref().map(|p| {
-                    self.inner
-                        .registry
-                        .meta(p)
-                        .and_then(|m| m.root)
-                        .unwrap_or_else(|| p.clone())
-                });
-                let depth = network.parent.as_ref().map_or(0, |p| {
-                    self.inner.registry.meta(p).map_or(0, |m| m.depth) + 1
-                });
-                self.record_network(
-                    &id,
-                    &crate::network::CreateNetwork {
-                        root,
-                        depth,
-                        ..network.clone()
-                    },
-                )
-            });
+            // Its network settings and its place in a tree.
+            let applied =
+                applied.and_then(|()| self.record_network(&id, &self.placed_in_tree(&network)));
             if let Some(e) = kept.err().or(applied.err()) {
                 let _ = Box::pin(self.delete(&id)).await;
                 result = Err(e);
@@ -3668,6 +3671,83 @@ impl Spaces {
             },
         });
         result
+    }
+
+    /// `network` with the root and depth its parent's tree gives it.
+    fn placed_in_tree(
+        &self,
+        network: &crate::network::CreateNetwork,
+    ) -> crate::network::CreateNetwork {
+        let parent = network
+            .parent
+            .as_ref()
+            .map(|p| (p, self.inner.registry.meta(p)));
+        crate::network::CreateNetwork {
+            root: parent.as_ref().map(|(p, m)| {
+                m.as_ref()
+                    .and_then(|m| m.root.clone())
+                    .unwrap_or_else(|| p.to_string())
+            }),
+            depth: parent.map_or(0, |(_, m)| m.map_or(0, |m| m.depth) + 1),
+            ..network.clone()
+        }
+    }
+
+    /// The record of a local Space that was there before the create that
+    /// returned it as `info`. Its machine keeps the network it runs with,
+    /// whatever the create asked for (`network`), so the record says that
+    /// one: what a later change may open is judged by it. A Space whose own
+    /// create recorded it keeps its place in its tree and when it was
+    /// created too; the labels asked for are added to its own.
+    fn keep_found(
+        &self,
+        info: &mut SpaceInfo,
+        labels: &BTreeMap<String, String>,
+        relay_off: bool,
+        joined_tree: Option<&str>,
+        network: &crate::network::CreateNetwork,
+    ) -> Result<()> {
+        let id = info.id.clone();
+        let before = self.inner.registry.try_meta(&id)?;
+        let machine = match id
+            .strip_prefix("local:")
+            .and_then(|name| self.inner.sandboxes.state().load(name))
+        {
+            Some(cua_sandbox_core::SandboxState::Local(l)) => Some(l),
+            _ => None,
+        };
+        let settings = match &machine {
+            Some(l) => l.network_settings()?,
+            None => None,
+        }
+        .unwrap_or_else(|| crate::network::settings_of(before.as_ref()));
+        let note = machine.and_then(|l| crate::network::note_for(&l.runtime_type, &settings));
+        let recorded = before.is_some_and(|m| m.network.is_some());
+        let place = self.placed_in_tree(network);
+        let now = crate::creating::now_secs();
+        self.inner.registry.update_meta(&id, |m| {
+            m.labels.extend(labels.clone());
+            if relay_off {
+                m.relay = crate::registry::RelaySetting::Off;
+            }
+            if m.created_at_unix == 0 {
+                m.created_at_unix = now;
+            }
+            if !recorded {
+                m.overlay_tree = joined_tree.map(str::to_string);
+                crate::network::place_in_tree(m, &place);
+            }
+            m.network_note = note;
+            if m.network.as_ref() != Some(&settings) {
+                m.egress = settings.custom.split_domains().0;
+                m.network = Some(settings);
+                m.network_generation = m.network_generation.saturating_add(1);
+            }
+        })?;
+        #[cfg(feature = "spaces-agents")]
+        crate::share::PUBLISH_CHANGED.notify_waiters();
+        self.apply_meta(std::slice::from_mut(info));
+        Ok(())
     }
 
     /// The create, off the caller's frame. A named return type, not an

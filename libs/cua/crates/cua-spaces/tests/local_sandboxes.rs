@@ -904,3 +904,154 @@ async fn remove_propagates_corrupt_registry_error() {
         "{err}"
     );
 }
+
+/// Stands in for the Cua Volume extension; a mount works until `fails`.
+#[cfg(feature = "mcp")]
+#[derive(Default)]
+struct StubDrive {
+    fails: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "mcp")]
+impl cua_spaces::extension::SpacesExtension for StubDrive {
+    fn name(&self) -> &str {
+        "drive"
+    }
+    fn serves(&self, tool: &str) -> bool {
+        matches!(tool, "volumes.exists" | "volume.attach")
+    }
+    fn call_tool<'a>(
+        &'a self,
+        call: cua_spaces::extension::ToolCall<'a>,
+    ) -> cua_spaces::extension::BoxFuture<'a, cua_spaces::Result<cua_spaces::mcp::ToolOutcome>>
+    {
+        Box::pin(async move {
+            if call.tool == "volume.attach" && self.fails.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(cua_spaces::Error::invalid("the guest cannot mount"));
+            }
+            Ok(cua_spaces::mcp::ToolOutcome::json(&serde_json::json!({})))
+        })
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn mount(name: &str, path: &str) -> cua_spaces::named_volumes::VolumeMount {
+    cua_spaces::named_volumes::VolumeMount {
+        name: name.into(),
+        path: path.into(),
+        read_only: false,
+        subpath: String::new(),
+    }
+}
+
+/// A create of the local Space `kept` that takes an existing one, as the
+/// daemon and `create_space` send it.
+fn create_kept() -> SpaceCreate {
+    SpaceCreate {
+        image: Some(IMAGE.into()),
+        on: Some(On::Local),
+        name: Some("kept".into()),
+        env_token: Some(TOKEN.into()),
+        spacesd: Some(false),
+        ..Default::default()
+    }
+}
+
+/// A create over a Space that is already there, whose volumes cannot be
+/// mounted, fails without deleting that Space.
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn a_failed_create_over_an_existing_space_does_not_delete_it() {
+    let rt = Arc::new(FakeRuntime::default());
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let drive = Arc::new(StubDrive::default());
+    let spaces = Spaces::builder()
+        .home(home.path())
+        .sandboxes(
+            Sandboxes::builder()
+                .local(rt.clone())
+                .state_dir(state.path())
+                .build(),
+        )
+        .extension(drive.clone())
+        .build();
+
+    let mut first = create_kept();
+    first.volumes = vec![mount("work", "/mnt/work")];
+    let info = spaces.create(first).await.unwrap().ready().unwrap();
+    assert_eq!(info.id, "local:kept");
+
+    drive.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut again = create_kept();
+    again.volumes = vec![mount("other", "/mnt/other")];
+    let e = spaces.create(again).await.unwrap_err();
+    assert!(e.to_string().contains("cannot mount"), "{e}");
+
+    assert_eq!(*rt.deleted.lock().unwrap(), Vec::<String>::new());
+    assert!(spaces.list().unwrap().iter().any(|s| s.id == "local:kept"));
+    assert_eq!(
+        spaces.volume_mounts("local:kept").unwrap(),
+        vec![mount("work", "/mnt/work")]
+    );
+}
+
+/// A create over a Space that is already there leaves its machine's network
+/// as it is, so the record keeps saying that network (and its place in its
+/// tree): an agent cannot make a closed Space look open and then have it opened.
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn a_create_over_an_existing_space_keeps_its_recorded_network() {
+    use cua_spaces::network::{NetworkPreset, NetworkSettings};
+
+    let rt = Arc::new(FakeRuntime::default());
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let spaces = Spaces::builder()
+        .home(home.path())
+        .sandboxes(
+            Sandboxes::builder()
+                .local(rt.clone())
+                .state_dir(state.path())
+                .build(),
+        )
+        .build();
+
+    let mut top = create_kept();
+    top.name = Some("top".into());
+    spaces.create(top).await.unwrap().ready().unwrap();
+    let mut first = create_kept();
+    first.parent = Some("local:top".into());
+    first.network_settings = Some(NetworkSettings::none());
+    first.labels = [("team".to_string(), "red".to_string())].into();
+    spaces.create(first).await.unwrap().ready().unwrap();
+
+    let mut again = create_kept();
+    again.network_settings = Some(NetworkSettings::preset(NetworkPreset::Internet));
+    again.labels = [("run".to_string(), "2".to_string())].into();
+    let info = spaces.create(again).await.unwrap().ready().unwrap();
+    assert_eq!(info.id, "local:kept");
+    assert_eq!(
+        spaces.network_info("local:kept").await.unwrap().settings,
+        NetworkSettings::none()
+    );
+    assert_eq!(info.labels["team"], "red");
+    assert_eq!(info.labels["run"], "2");
+    let meta = spaces.registry().meta("local:kept").unwrap();
+    assert_eq!(meta.parent.as_deref(), Some("local:top"));
+    assert_eq!(meta.depth, 1);
+
+    let opened = cua_spaces::mcp::McpServer::new(spaces.clone())
+        .call(
+            "network_set",
+            serde_json::json!({"space": "local:kept", "network": "internet"}),
+        )
+        .await;
+    assert!(opened.is_error);
+    let why = opened.first_text().unwrap_or_default().to_string();
+    assert!(why.contains("cua network set"), "{why}");
+}

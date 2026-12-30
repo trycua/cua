@@ -512,6 +512,17 @@ fn name_covers(rule: &str, other: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('.') && other.ends_with(suffix))
 }
 
+/// Records where a Space is in its tree.
+pub(crate) fn place_in_tree(m: &mut SpaceMeta, net: &CreateNetwork) {
+    m.parent = net.parent.clone();
+    m.root = net.root.clone();
+    m.depth = net.depth;
+    if let Some(p) = &net.parent {
+        m.origin = Some(crate::tree::ORIGIN_CHILD.into());
+        m.labels.insert(crate::tree::PARENT_LABEL.into(), p.clone());
+    }
+}
+
 /// The settings a parent Space has: its own, or what it would migrate to.
 pub(crate) fn settings_of(meta: Option<&SpaceMeta>) -> NetworkSettings {
     match meta {
@@ -642,13 +653,7 @@ impl Spaces {
         self.inner.registry.update_meta(id, |m| {
             m.network = Some(net.settings.clone());
             m.network_generation = m.network_generation.saturating_add(1).max(1);
-            m.parent = net.parent.clone();
-            m.root = net.root.clone();
-            m.depth = net.depth;
-            if let Some(p) = &net.parent {
-                m.origin = Some(crate::tree::ORIGIN_CHILD.into());
-                m.labels.insert(crate::tree::PARENT_LABEL.into(), p.clone());
-            }
+            place_in_tree(m, net);
         })
     }
 

@@ -343,6 +343,20 @@ impl Spaces {
             .unwrap_or_default()
     }
 
+    /// Puts back the mounts recorded for `id`.
+    pub(crate) fn record_volumes(&self, id: &str, volumes: Vec<pb::VolumeMount>) -> Result<()> {
+        let registry = &self.inner.registry;
+        let Some(mut record) = registry.get(id)? else {
+            return Ok(());
+        };
+        if record.volumes == volumes {
+            return Ok(());
+        }
+        record.volumes = volumes;
+        let credential = registry.credential(id)?.unwrap_or_default();
+        registry.upsert(record, credential)
+    }
+
     /// Mounts the Cua Volume in `space` now and waits until the named
     /// volumes are in place (the Cua Volume extension; an error says why
     /// not: no FUSE in the guest, an older cua-spacesd, a refused bind).

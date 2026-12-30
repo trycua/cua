@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import platform
 import re
+import shutil
 import subprocess
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
+from typing import Any
 
 from cua_sandbox._teardown import run_all
 from cua_sandbox._threads import acquire
@@ -39,6 +43,30 @@ def screen_size(wm_size: str) -> tuple[int, int] | None:
         return None
     width, height = size.split("x")
     return int(width), int(height)
+
+
+def find_adb(sdk_root: str | None) -> str:
+    """The ``adb`` of the SDK, else the one on ``PATH``."""
+    if sdk_root:
+        for ext in (".exe", "") if platform.system().lower() == "windows" else ("",):
+            candidate = Path(sdk_root) / "platform-tools" / f"adb{ext}"
+            if candidate.exists():
+                return str(candidate)
+    found = shutil.which("adb")
+    if found:
+        return found
+    raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
+
+
+def run_adb(argv: list[str], *, timeout: float, **options: Any) -> subprocess.CompletedProcess:
+    """Run ``adb`` and return its bytes. Blocks."""
+    try:
+        return subprocess.run(argv, capture_output=True, timeout=timeout, **options)
+    except subprocess.TimeoutExpired as error:
+        # Its message and repr have the command, and that has the text that was typed.
+        error.cmd = "adb"
+        error.args = (error.cmd, timeout)
+        raise
 
 
 class AdbForwards:

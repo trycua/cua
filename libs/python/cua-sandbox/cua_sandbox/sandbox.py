@@ -1695,14 +1695,14 @@ class Sandbox:
             # Deletes the instance (container, VM, Lume clone) and its state.
             await local_runtime().sandboxes().delete(name)
         elif runtime_type == "qemu-baremetal":
-            from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
+            from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime, _remove_vm
 
-            await QEMUBaremetalRuntime(use_sdk=False).stop(name)  # stop() deletes the state file
+            await _remove_vm(QEMUBaremetalRuntime(use_sdk=False), name)  # deletes the state file
             return
         elif runtime_type == "qemu-wsl2":
-            from cua_sandbox.runtime.qemu import QEMUWSL2Runtime
+            from cua_sandbox.runtime.qemu import QEMUWSL2Runtime, _remove_vm
 
-            await QEMUWSL2Runtime().stop(name)
+            await _remove_vm(QEMUWSL2Runtime(), name)
         elif runtime_type == "androidemulator":
             from cua_sandbox.runtime.android_emulator import AndroidEmulatorRuntime
 
@@ -2041,6 +2041,8 @@ class Sandbox:
                 adb_serial=_adb_serial,
                 sdk_root=_sdk_root,
                 os_type=image.os_type,
+                exposed_ports=rt_info.exposed_ports,
+                owned_files=getattr(runtime, "_owned_files", {}).get(name),
                 arch=getattr(runtime, "arch", None),
                 status="running",
             )

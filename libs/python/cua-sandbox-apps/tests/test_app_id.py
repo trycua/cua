@@ -275,3 +275,14 @@ def test_the_orchestrator_counts_what_was_created(creator, monkeypatch, tmp_path
     caplog.set_level(logging.INFO)
     _orchestrate(creator, monkeypatch, tmp_path, entries, create)
     assert "1 success, 3 failed out of 4" in caplog.text
+
+
+def test_a_cancelled_creator_closes_its_log(creator, tmp_path, monkeypatch):
+    async def query(**kwargs):
+        raise asyncio.CancelledError
+        yield
+
+    monkeypatch.setattr(creator, "query", query)
+    with pytest.raises(asyncio.CancelledError):
+        _create(creator, "cancelled-app", tmp_path / "apps")
+    assert logging.getLogger("creator.cancelled-app.linux").handlers == []

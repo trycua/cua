@@ -174,3 +174,55 @@ async def test_an_unreadable_screen_size_is_an_error(recorded_adb):
 
     with pytest.raises(RuntimeError, match="Could not parse screen size"):
         await transport.get_screen_size()
+
+
+@pytest.mark.parametrize("kind", ["adb", "grpc"])
+async def test_a_timeout_does_not_show_the_command(kind, tmp_path):
+    from cua_sandbox.transport.grpc_emulator import GRPCEmulatorTransport
+
+    adb = tmp_path / "adb"
+    adb.write_text("#!/bin/sh\nexec sleep 5\n")
+    adb.chmod(0o755)
+    transport = ADBTransport() if kind == "adb" else GRPCEmulatorTransport(token="t")
+    transport._adb, transport._stub = str(adb), object()
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        await transport.send("shell", command="input text hunter2", timeout=0.05)
+    assert "hunter2" not in f"{caught.value} {caught.value!r}"
+
+
+def test_the_adb_of_a_windows_sdk_is_found(monkeypatch, tmp_path):
+    adb = tmp_path / "platform-tools" / "adb.exe"
+    adb.parent.mkdir()
+    adb.touch()
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert ADBTransport(sdk_root=str(tmp_path))._find_adb() == str(adb)
+
+
+def test_a_long_gesture_has_the_time_to_lift_its_fingers(recorded_adb, monkeypatch):
+    _, transport, calls, _, _ = recorded_adb
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    fingers = [{"start": [0, 0], "end": [10, 10]}]
+    transport._multitouch_gesture(fingers, 100, 100, duration_ms=90_000, steps=2)
+    assert calls[-1][1] > 90
+
+
+async def test_a_drag_on_the_emulator_moves_the_finger(monkeypatch):
+    from types import SimpleNamespace
+
+    from cua_sandbox.agent import SandboxHandler
+    from cua_sandbox.interfaces.mouse import Mouse
+    from cua_sandbox.transport.grpc_emulator import GRPCEmulatorTransport
+
+    transport = GRPCEmulatorTransport(token="t")
+    touches = []
+
+    def send_touch(event, timeout):
+        touches.extend((t.x, t.y, t.pressure) for t in event.touches)
+
+    transport._stub = SimpleNamespace(sendTouch=send_touch)
+    mouse = Mouse(transport)
+    await mouse.move(9, 9)  # no finger is down
+    await SandboxHandler(SimpleNamespace(mouse=mouse)).drag([{"x": n, "y": n} for n in (1, 2, 3)])
+    await mouse.move(9, 9)
+    assert touches == [(1, 1, 1), (2, 2, 1), (3, 3, 1), (3, 3, 0)]

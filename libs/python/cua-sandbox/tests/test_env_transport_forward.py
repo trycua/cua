@@ -85,3 +85,57 @@ def test_the_state_directory_of_direct_urls_goes_with_the_process(tmp_path):
     )
     assert Path(done.stdout.strip()).parent == tmp_path
     assert list(tmp_path.iterdir()) == []
+
+
+async def test_a_forward_that_opens_during_a_disconnect_is_closed():
+    forward = _Forward("127.0.0.1:40001")
+
+    class Handle:
+        async def forward(self, port):
+            await transport.disconnect()
+            return forward
+
+    transport = EnvTransport(env_factory=lambda: None, native_sandbox=Handle())
+    with pytest.raises(RuntimeError, match="disconnected"):
+        await transport.forward_tunnel(8080)
+    assert forward.closed and not transport._forwards
+
+
+async def test_a_terminal_that_opens_during_a_disconnect_is_detached():
+    detached = []
+
+    class Process:
+        def pid(self):
+            return 7
+
+        async def detach(self):
+            detached.append(self)
+
+    class Client:
+        async def spawn(self, command):
+            await transport.disconnect()
+            return Process()
+
+    async def client():
+        return Client()
+
+    transport = EnvTransport(env_factory=client, environment="linux")
+    with pytest.raises(RuntimeError, match="disconnected"):
+        await transport.pty_create("top")
+    assert len(detached) == 1 and not transport._processes
+
+
+async def test_a_url_sandbox_answers_service_requests(monkeypatch):
+    from types import SimpleNamespace
+
+    class Service:
+        async def request(self, method, path, body, timeout_ms, headers=None):
+            return SimpleNamespace(status=204, headers=[], body=b"")
+
+    async def connect_url(url, token):
+        return SimpleNamespace(service=lambda name: Service())
+
+    monkeypatch.setattr(env_module, "_connect_url", connect_url)
+    transport = EnvTransport(url="http://10.0.0.5:3211")
+    response = await transport.request_service("web", method="GET", path="/")
+    assert response.status_code == 204

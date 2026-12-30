@@ -821,15 +821,13 @@ async def create_app_installer(
     except Exception as e:
         logger.error("Creator agent failed for %s/%s: %s", app_id, target_os, e)
     finally:
+        agent_logger.removeHandler(file_handler)
+        file_handler.close()
         # Force cleanup any sandboxes this agent created (or forgot to delete)
         await destroy_sandboxes(my_sandboxes)
 
     # Copy session JSONL and convert to HTML transcript
     await asyncio.to_thread(_save_transcript, session_id, logs_dir, app_id, target_os)
-
-    # Remove per-agent file handler
-    agent_logger.removeHandler(file_handler)
-    file_handler.close()
 
     if result_holder:
         # An agent can give up and then succeed: the last verified result counts.

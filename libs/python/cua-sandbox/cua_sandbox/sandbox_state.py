@@ -188,6 +188,7 @@ def save(
     cpu_count: Optional[int] = None,
     arch: Optional[str] = None,
     network: Optional[str] = None,
+    owned_files: Optional[list[str]] = None,
     status: str = "running",
 ) -> None:
     """Write or overwrite the state file for a local sandbox."""
@@ -212,6 +213,7 @@ def save(
         "cpu_count": cpu_count,
         "arch": arch,
         "network": network,
+        "owned_files": owned_files,
         "status": status,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }

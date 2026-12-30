@@ -5,7 +5,9 @@ INSTALL_DIR="$HOME/raneto"
 cd "$INSTALL_DIR"
 
 # Set required environment variables
-export SESSION_SECRET="raneto-demo-session-secret-$(date +%s)"
+# Whoever knows it can forge a login session.
+SESSION_SECRET="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+export SESSION_SECRET
 export PORT="${PORT:-8080}"
 
 # Start the server

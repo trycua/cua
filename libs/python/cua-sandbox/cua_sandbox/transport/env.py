@@ -490,8 +490,7 @@ class EnvTransport(Transport):
         json_body: Any = None,
         headers: Any = None,
     ) -> Any:
-        if self._native_sandbox is None:
-            raise NotImplementedError("this sandbox exposes no named services")
+        service = await self.native_service(name)
         import httpx
 
         body = None if json_body is None else json.dumps(json_body).encode()
@@ -499,9 +498,7 @@ class EnvTransport(Transport):
         if json_body is not None and not any(k.lower() == "content-type" for k, _ in pairs):
             pairs.append(("content-type", "application/json"))
         header_list = [native().HttpHeader(name=str(k), value=str(v)) for k, v in pairs]
-        response = await self._native_sandbox.service(name).request(
-            method, path, body, None, header_list or None
-        )
+        response = await service.request(method, path, body, None, header_list or None)
         return httpx.Response(
             response.status,
             headers=[(h.name, h.value) for h in response.headers],
@@ -539,6 +536,10 @@ class EnvTransport(Transport):
         if self._native_sandbox is None:
             raise NotImplementedError("EnvTransport without a sandbox handle cannot forward ports")
         forward = await self._native_sandbox.forward(sandbox_port)
+        if self._closed:
+            # disconnect() ran meanwhile, and closed only the forwards it knew.
+            await forward.close()
+        self._require_open()
         return self._track_forward(forward, sandbox_port)
 
     def _track_forward(self, forward: Any, sandbox_port: int) -> "TunnelInfo":
@@ -606,6 +607,9 @@ class EnvTransport(Transport):
                 pty=n.PtySize(cols=cols, rows=rows),
             )
         )
+        if self._closed:
+            await process.detach()
+        self._require_open()
         pid = int(process.pid())
         self._processes[pid] = process
         return {"pid": pid, "cols": cols, "rows": rows}

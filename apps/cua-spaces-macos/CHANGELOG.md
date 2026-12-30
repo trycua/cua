@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.49](https://github.com/trycua/cua/compare/cua-spaces-v0.46.48...cua-spaces-v0.46.49) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-daemon,cua-volume:** keep warm Spaces, sandbox names and volume access apart ([#11386](https://github.com/trycua/cua/issues/11386)) ([2b18147](https://github.com/trycua/cua/commit/2b181474c5e4bc318468a4a0e1b100f77140ce07))
+* **cua:** keep stopped sandboxes, volume commits and sites apart ([#11391](https://github.com/trycua/cua/issues/11391)) ([03b632a](https://github.com/trycua/cua/commit/03b632a07dba1acac4c27b5eab370857be073945))
+* **spaces:** keep push tokens out of debug output and fix seven app bugs ([#11390](https://github.com/trycua/cua/issues/11390)) ([8f97ea8](https://github.com/trycua/cua/commit/8f97ea8f805a6fcc37e5e079da38c8df2982978b))
+
 ## [0.46.48](https://github.com/trycua/cua/compare/cua-spaces-v0.46.47...cua-spaces-v0.46.48) (2026-12-30)
 
 

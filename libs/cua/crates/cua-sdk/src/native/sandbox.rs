@@ -254,7 +254,7 @@ impl ReadinessProbe {
 /// in the sandbox's network namespace (`localhost` works too; needs
 /// `runtime="runc"`). Local VM sandboxes refuse sidecars. With sidecars the
 /// service names `main`, `sidecars` and `sc` are reserved.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Container {
     /// Image reference.
     pub image: String,
@@ -271,6 +271,28 @@ pub struct Container {
     /// Unset: from the image (`redis`).
     #[uniffi(default = None)]
     pub name: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for Container {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            image,
+            command,
+            env,
+            ports,
+            name,
+        } = self;
+        f.debug_struct("Container")
+            .field("image", image)
+            .field("command", command)
+            .field("env", &crate::types::sorted_names(env))
+            .field("ports", ports)
+            .field("name", name)
+            .finish()
+    }
 }
 
 impl Container {
@@ -468,7 +490,7 @@ pub struct BuildFile {
 /// container engine (container images only; VM images take no layers here),
 /// cached by a content hash (`cua-b-<hash>`), so an identical spec never
 /// rebuilds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct ImageBuild {
     /// Steps, in order.
     #[uniffi(default = [])]
@@ -485,6 +507,28 @@ pub struct ImageBuild {
     /// Build budget (default one hour).
     #[uniffi(default = None)]
     pub timeout_ms: Option<u32>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for ImageBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            layers,
+            env,
+            ports,
+            files,
+            timeout_ms,
+        } = self;
+        f.debug_struct("ImageBuild")
+            .field("layers", layers)
+            .field("env", &crate::types::sorted_names(env))
+            .field("ports", ports)
+            .field("files", files)
+            .field("timeout_ms", timeout_ms)
+            .finish()
+    }
 }
 
 impl ImageBuild {
@@ -2664,13 +2708,19 @@ impl PortForward {
             return Ok(());
         };
         let id = self.info.id.clone();
-        run(async move {
+        let r = run(async move {
             match &backend {
                 Backend::Embedded(rt) => Ok(rt.close_forward(&id)?),
                 Backend::Daemon(d) => Ok(d.close_forward(&id).await?),
             }
         })
-        .await
+        .await;
+        // Still open: another `close`, or the drop, tries again.
+        if !matches!(r, Ok(()) | Err(CuaError::NotFound(_))) {
+            self.closed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        r
     }
 }
 
@@ -2702,6 +2752,73 @@ impl Drop for PortForward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_forward_that_could_not_be_closed_is_not_called_closed() {
+        // Nothing listens there, so the daemon cannot be asked.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let cua = crate::Cua::connect(Some(url), Some("token".into())).unwrap();
+        let fwd = PortForward {
+            backend: Some(cua.backend.clone()),
+            info: cua_daemon_core::ForwardInfo {
+                id: "fwd-1".into(),
+                guest_port: 80,
+                url: None,
+                local_addr: None,
+            },
+            tunnel: std::sync::Mutex::new(None),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(fwd.close().await.is_err());
+        assert!(fwd.close().await.is_err(), "it is still open");
+    }
+
+    #[test]
+    fn builds_and_sidecars_are_shown_without_environment_values() {
+        use crate::{BuildImageConfig, BuildOptions, BuildStep, PersistentAgentOptions};
+        let env: HashMap<String, String> = [("API_KEY".to_string(), "s3cret".to_string())].into();
+        let sidecar = Container {
+            image: "redis".into(),
+            command: None,
+            env: env.clone(),
+            ports: vec![],
+            name: None,
+        };
+        let image = ImageBuild {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let args = BuildOptions {
+            build_args: env.clone(),
+            ..Default::default()
+        };
+        let steps = BuildOptions {
+            steps: vec![BuildStep::Env { vars: env.clone() }],
+            ..Default::default()
+        };
+        let config = BuildImageConfig {
+            env: env.clone(),
+            ..Default::default()
+        };
+        let agent = PersistentAgentOptions {
+            env,
+            ..Default::default()
+        };
+        let leaks: Vec<String> = [
+            format!("{sidecar:?}"),
+            format!("{image:?}"),
+            format!("{args:?}"),
+            format!("{steps:?}"),
+            format!("{config:?}"),
+            format!("{agent:?}"),
+        ]
+        .into_iter()
+        .filter(|s| s.contains("s3cret") || !s.contains("API_KEY"))
+        .collect();
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
 
     #[test]
     fn options_are_shown_without_environment_values() {

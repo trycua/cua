@@ -535,7 +535,7 @@ pub fn no_room_message(
     for c in cands.iter().filter(|c| c.lacks_room(need)) {
         let Some(s) = &c.status else { continue };
         let mut why = Vec::new();
-        if c.free_millicpus() < i64::from(need.millicpus) {
+        if c.free_millicpus() < i64::from(c.cpu_need(need)) {
             if c.name == local_name {
                 why.push(format!(
                     "{} of {} CPUs reserved by {} Space{}",
@@ -552,10 +552,10 @@ pub fn no_room_message(
                 ));
             }
         }
-        if c.free_memory_mb() < need.memory_mb as i64 {
+        if c.free_memory_for(need) < c.memory_need(need) as i64 {
             why.push(format!(
                 "{} of {} memory free",
-                memory_of(c.free_memory_mb().max(0) as u64),
+                memory_of(c.free_memory_for(need).max(0) as u64),
                 memory_of(s.memory_total_mb)
             ));
         }
@@ -1134,6 +1134,28 @@ mod tests {
         let m = no_room_message(&hosts, &need(2000, 4096), "this machine", local);
         assert!(m.starts_with("no machine has room for a 2-CPU, 4 GiB Space now (this machine: "));
         assert!(m.contains("box: 0 of 16 CPUs free"), "{m}");
+    }
+
+    #[test]
+    fn the_capacity_message_counts_a_vm_as_the_host_does() {
+        // 4 vCPUs take 2 CPUs here, so only VM memory is short.
+        let mut h = host("box", 3000, 32768);
+        if let Some(s) = h.status.as_mut() {
+            s.measured = Some(pb::HostMeasured {
+                vcpu_overcommit: 2.0,
+                vm_memory_known: true,
+                vm_memory_free_mb: 512,
+                ..Default::default()
+            });
+        }
+        let n = Need {
+            kind: "vm".into(),
+            ..need(4000, 4096)
+        };
+        assert!(h.lacks_room(&n));
+        let m = no_room_message(&[h], &n, "this machine", Default::default());
+        assert!(m.contains("512 MiB of 32 GiB memory free"), "{m}");
+        assert!(!m.contains("CPUs free"), "{m}");
     }
 
     // ---- durable drives follow reliability ---------------------------------

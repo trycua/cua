@@ -15,7 +15,7 @@ use crate::{CuaError, Result, native::run};
 /// by [`BuildOptions::dockerfile`]'s parser, not here. `Run` and `Copy`
 /// steps run as the `User`, in the `Workdir` and with the `Env` set before
 /// them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BuildStep {
     /// A shell command line (`/bin/sh -c`, or the last `Shell`).
@@ -98,10 +98,54 @@ pub enum BuildStep {
     },
 }
 
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for BuildStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Run { command } => f.debug_struct("Run").field("command", command).finish(),
+            Self::RunExec { argv } => f.debug_struct("RunExec").field("argv", argv).finish(),
+            Self::Copy {
+                sources,
+                dest,
+                owner,
+                mode,
+                unpack,
+            } => f
+                .debug_struct("Copy")
+                .field("sources", sources)
+                .field("dest", dest)
+                .field("owner", owner)
+                .field("mode", mode)
+                .field("unpack", unpack)
+                .finish(),
+            Self::Env { vars } => f
+                .debug_struct("Env")
+                .field("vars", &crate::types::sorted_names(vars))
+                .finish(),
+            Self::Workdir { path } => f.debug_struct("Workdir").field("path", path).finish(),
+            Self::User { user } => f.debug_struct("User").field("user", user).finish(),
+            Self::Expose { ports } => f.debug_struct("Expose").field("ports", ports).finish(),
+            Self::Cmd { argv } => f.debug_struct("Cmd").field("argv", argv).finish(),
+            Self::Entrypoint { argv } => f.debug_struct("Entrypoint").field("argv", argv).finish(),
+            Self::Shell { argv } => f.debug_struct("Shell").field("argv", argv).finish(),
+            Self::Label { labels } => f.debug_struct("Label").field("labels", labels).finish(),
+            Self::Volume { paths } => f.debug_struct("Volume").field("paths", paths).finish(),
+            Self::StopSignal { signal } => f
+                .debug_struct("StopSignal")
+                .field("signal", signal)
+                .finish(),
+            Self::Healthcheck { text } => {
+                f.debug_struct("Healthcheck").field("text", text).finish()
+            }
+        }
+    }
+}
+
 /// Options for [`Spaces::build`] and [`super::SpaceCreateOptions::build`].
 /// Give the recipe as a `dockerfile` (text) or a `base` image; `steps` are
 /// applied after it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, uniffi::Record)]
 pub struct BuildOptions {
     /// Dockerfile text. One stage; the instructions `cua build` documents
     /// (multi-stage, heredocs, BuildKit flags and `ONBUILD` are refused,
@@ -151,8 +195,46 @@ pub struct BuildOptions {
     pub step_timeout_ms: Option<u64>,
 }
 
+/// Hand-written so that build arguments, which may carry tokens, never reach
+/// a log or an error text: only their names are shown.
+impl std::fmt::Debug for BuildOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            dockerfile,
+            context_dir,
+            base,
+            steps,
+            build_args,
+            tag,
+            kind,
+            on,
+            cpus,
+            memory_mb,
+            headless,
+            no_cache,
+            step_timeout_ms,
+        } = self;
+        f.debug_struct("BuildOptions")
+            .field("dockerfile", dockerfile)
+            .field("context_dir", context_dir)
+            .field("base", base)
+            .field("steps", steps)
+            .field("build_args", &crate::types::sorted_names(build_args))
+            .field("tag", tag)
+            .field("kind", kind)
+            .field("on", on)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("headless", headless)
+            .field("no_cache", no_cache)
+            .field("step_timeout_ms", step_timeout_ms)
+            .finish()
+    }
+}
+
 /// What an image configures for commands run in it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct BuildImageConfig {
     /// The `FROM` reference.
     #[serde(default)]
@@ -193,6 +275,44 @@ pub struct BuildImageConfig {
     /// Health check, as written.
     #[serde(default)]
     pub healthcheck: Option<String>,
+}
+
+/// Hand-written so that the environment, which may carry keys and tokens,
+/// never reaches a log or an error text: only its names are shown.
+impl std::fmt::Debug for BuildImageConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field is named, so a new one is decided here.
+        let Self {
+            base,
+            env,
+            workdir,
+            user,
+            driver_user,
+            cmd,
+            entrypoint,
+            shell,
+            exposed,
+            labels,
+            volumes,
+            stop_signal,
+            healthcheck,
+        } = self;
+        f.debug_struct("BuildImageConfig")
+            .field("base", base)
+            .field("env", &crate::types::sorted_names(env))
+            .field("workdir", workdir)
+            .field("user", user)
+            .field("driver_user", driver_user)
+            .field("cmd", cmd)
+            .field("entrypoint", entrypoint)
+            .field("shell", shell)
+            .field("exposed", exposed)
+            .field("labels", labels)
+            .field("volumes", volumes)
+            .field("stop_signal", stop_signal)
+            .field("healthcheck", healthcheck)
+            .finish()
+    }
 }
 
 /// One step of a finished build.

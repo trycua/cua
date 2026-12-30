@@ -23,8 +23,8 @@ use cua_sandbox_core::{
     RuntimeError, RuntimeResult,
 };
 use cua_sdk::{
-    CloudConnectOptions, CloudTarget, Cua, CuaError, EgressPolicy, SandboxCreateOptions,
-    SpaceCreateOptions,
+    CloudConnectOptions, CloudTarget, Cua, CuaError, EgressPolicy, NetworkSettings,
+    SandboxCreateOptions, SpaceCreateOptions,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -514,6 +514,50 @@ async fn a_current_daemon_cuts_the_network_and_says_so() {
     })
     .await
     .expect("timed out");
+}
+
+/// A create that does not wait is answered before the Space has a record to
+/// carry its network settings: that is no reason to call a current daemon too
+/// old and delete the Space, and an old one is found out before it makes any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_settings_work_in_a_create_that_does_not_wait() {
+    let options = || SpaceCreateOptions {
+        network_settings: Some(NetworkSettings {
+            preset: "internet".into(),
+            ..Default::default()
+        }),
+        wait: Some(false),
+        ..space("later")
+    };
+    let w = current_daemon().await;
+    let created = w.cua.spaces().create(options()).await.unwrap();
+    assert_eq!(created.pending_id.as_deref(), Some("local:later"));
+
+    let (old, cua) = old_daemon().await;
+    let e = cua.spaces().create(options()).await.unwrap_err();
+    assert!(
+        matches!(&e, CuaError::CapabilityMissing(m) if m.contains("network settings")),
+        "{e:?}"
+    );
+    assert!(old.creates.lock().unwrap().is_empty(), "nothing was made");
+}
+
+/// A preset word in `network` works through a daemon as it does in process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_preset_word_reaches_the_daemon_as_settings() {
+    let w = current_daemon().await;
+    let created = w
+        .cua
+        .spaces()
+        .create(SpaceCreateOptions {
+            network: Some("lan".into()),
+            ..space("preset")
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.space.unwrap().id, "local:preset");
+    let info = w.cua.spaces().network("local:preset".into()).await.unwrap();
+    assert_eq!(info.settings.preset, "lan");
 }
 
 /// An older daemon would drop what it does not know and link with this

@@ -983,3 +983,20 @@ fn a_plan_that_adds_nothing_is_valid_over_the_caps() {
     assert!(p.unplaced.is_empty(), "{p:#?}");
     plan_valid(&p, &g, &h, &[], &c).unwrap();
 }
+
+/// With no cloud to buy from, expected demand never takes the one place a
+/// real Space needs.
+#[test]
+fn expected_demand_never_displaces_a_real_space() {
+    let g = group("real", 1, 4000, 8192, 3600, Latency::Interactive);
+    let hosts = [mac("mac", 4, 8)];
+    let mut solved = vec![g.clone()];
+    solved.extend(solve::anticipate(&g, 3, &[]));
+    let c = Constraints {
+        time_budget_ms: 2000,
+        ..Default::default()
+    };
+    let p = solve(&solved, &hosts, &[], &c);
+    assert!(p.unplaced.is_empty(), "{p:#?}");
+    assert_eq!(p.assignments.len(), 1, "{p:#?}");
+}

@@ -295,6 +295,24 @@ func activeVMWithUnverifiedVNCMarkerPreservesMarker() throws {
 }
 
 @MainActor
+@Test("A stopped VM whose old VNC port something else now uses reports stopped")
+func reusedVNCPortDoesNotReportRunning() throws {
+    let (storage, vmDir) = try makeIsolatedVM(named: "reused-port")
+    defer { try? FileManager.default.removeItem(at: storage) }
+
+    // The marker of a run that was killed, and an unrelated listener.
+    let listener = try bindLoopbackListener()
+    defer { Darwin.close(listener.fd) }
+    try vmDir.saveSession(VNCSession(url: "vnc://:secret@127.0.0.1:\(listener.port)"))
+
+    let controller = makeController()
+    let details = try controller.getDetails(name: vmDir.name, storage: storage.path)
+    #expect(details.status == "stopped")
+    #expect(details.vncUrl == nil)
+    #expect(!vmDir.sessionsPath.exists())
+}
+
+@MainActor
 @Test("Active VNC-disabled VM reports running when lsof probe is inconclusive")
 func activeVNCDisabledVMReportsRunningWhenProbeInconclusive() throws {
     let (storage, vmDir) = try makeIsolatedVM(named: "no-vnc-inconclusive-live")

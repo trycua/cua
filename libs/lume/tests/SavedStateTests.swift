@@ -29,7 +29,8 @@ private func makeStateTestDirectory() throws -> (URL, VMDirContext) {
 @MainActor
 private func waitFor(_ condition: @escaping @MainActor () -> Bool) async throws {
   let clock = ContinuousClock()
-  let deadline = clock.now.advanced(by: .seconds(2))
+  // Generous: tests that run at the same time can hold the main actor for long.
+  let deadline = clock.now.advanced(by: .seconds(30))
   while !condition() {
     guard clock.now < deadline else {
       Issue.record("Timed out waiting for asynchronous VM state")
@@ -207,6 +208,72 @@ func failedSaveKeepsRunning() async throws {
   #expect(service.stopCallCount == 0)
   await service.configure(shouldFail: false)
   service.simulateGuestStop()
+  try await run.value
+}
+
+@MainActor
+@Test("A suspend whose stop fails keeps the VM running and leaves no state")
+func failedStopAfterSaveKeepsRunning() async throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let service = MockVMVirtualizationService()
+  let (vm, presenter) = makeVM(context, services: [service])
+  let run = Task { try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil) }
+  try await waitFor { presenter.showCount == 1 }
+
+  service.stopError = VMError.internalError("stop failed")
+  await #expect(throws: (any Error).self) { try await vm.suspend() }
+  #expect(service.state == .running)
+  #expect(!context.dir.hasSavedState())
+  #expect(vm.isRunActive)
+
+  service.stopError = nil
+  try await vm.stop()
+  try await run.value
+}
+
+@MainActor
+@Test("A suspend whose guest ends during the stop keeps the saved state")
+func guestEndingDuringSuspendKeepsState() async throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let service = MockVMVirtualizationService()
+  let (vm, presenter) = makeVM(context, services: [service])
+  let run = Task { try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil) }
+  try await waitFor { presenter.showCount == 1 }
+
+  service.stopError = VMError.internalError("stop failed")
+  service.stateAfterFailedStop = .stopped
+  try await vm.suspend()
+  #expect(context.dir.hasSavedState())
+  #expect(!vm.isRunActive)
+  _ = await run.result
+}
+
+@MainActor
+@Test("A run does not count as over before its session is cleaned up")
+func cleanupIsNotSplit() async throws {
+  let (root, context) = try makeStateTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let service = MockVMVirtualizationService()
+  let (vm, presenter) = makeVM(context, services: [service])
+  let vnc = try #require(vm.vncService as? MockVNCService)
+  let run = Task {
+    try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil, clipboard: true)
+  }
+  try await waitFor { presenter.showCount == 1 }
+
+  // `run` returns, and frees the VM for the next run, once it sees that the
+  // session is over: nothing of the old session may be cleaned up after that.
+  let watch = Task { @MainActor in
+    while vm.isRunActive { await Task.yield() }
+    return vnc.stopCallCount
+  }
+  try await vm.stop()
+  #expect(await watch.value == 1)
   try await run.value
 }
 

@@ -916,7 +916,23 @@ class VM {
                 "name": vmDirContext.name,
                 "ms": "\(Int(Date().timeIntervalSince(started) * 1000))",
             ])
-        try await service.stop()
+        do {
+            try await service.stop()
+        } catch {
+            // A guest that ended anyway stays suspended in its saved state.
+            if service.state != .stopped && service.state != .error {
+                Logger.error(
+                    "Failed to stop the suspended VM",
+                    metadata: ["name": vmDirContext.name, "error": "\(error)"])
+                // A guest that goes on changes the disk its state was saved
+                // with, so it goes on only without that state.
+                try vmDirContext.dir.discardSavedState()
+                if wasRunning, service.state == .paused {
+                    try await service.resume()
+                }
+                throw error
+            }
+        }
         await cleanupSession()
     }
 
@@ -929,6 +945,9 @@ class VM {
         }
     }
 
+    /// Ends the session of this run. `stop` and `run` both get here, and
+    /// whichever comes second returns at once, after which `run` frees the VM
+    /// for its next run. So all of it happens before the first suspension.
     private func cleanupSession() async {
         guard !sessionCleanedUp else { return }
         sessionCleanedUp = true
@@ -943,7 +962,7 @@ class VM {
         displayPresenter?.hide()
         displayPresenter = nil
         displayContext = nil
-        await clipboardWatcher?.stop()
+        let watcher = clipboardWatcher
         clipboardWatcher = nil
         for url in scopedSharedDirectoryURLs {
             url.stopAccessingSecurityScopedResource()
@@ -966,6 +985,7 @@ class VM {
             try? FileManager.default.removeItem(at: runConfigDirectory)
         }
         runConfigDirectory = nil
+        await watcher?.stop()
     }
 
     /// Waits (bounded) until a run whose guest stopped has returned and
@@ -1553,13 +1573,16 @@ class VM {
         }
         do {
             let forwarder = try VsockForwarder(guestPorts: forwards, connect: connect)
-            let dir = vmDirContext.dir
-            dir.saveVsockSession(forwarder.session(agent: false))
-            let ready = forwarder.session(agent: true)
-            let name = vmDirContext.name
-            forwarder.start {
-                dir.saveVsockSession(ready)
-                Logger.info("The guest agent answers over vsock", metadata: ["name": name])
+            vmDirContext.dir.saveVsockSession(forwarder.session(agent: false))
+            forwarder.start { [weak self, weak forwarder] in
+                Task { @MainActor in
+                    // By now the VM may have been renamed, or this run ended.
+                    guard let self, let forwarder, self.vsockForwarder === forwarder else { return }
+                    self.vmDirContext.dir.saveVsockSession(forwarder.session(agent: true))
+                    Logger.info(
+                        "The guest agent answers over vsock",
+                        metadata: ["name": self.vmDirContext.name])
+                }
             }
             vsockForwarder = forwarder
             Logger.info(

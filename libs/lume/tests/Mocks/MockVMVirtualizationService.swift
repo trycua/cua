@@ -50,8 +50,24 @@ final class MockVMVirtualizationService: VMVirtualizationService {
         currentState = .running
     }
 
+    /// Fails only the stop: the guest stays as it is.
+    var stopError: Error?
+    /// The state a failed stop leaves the VM in, when it changes it.
+    var stateAfterFailedStop: VZVirtualMachine.State?
+    /// Opens "vsock" streams; nil is a VM without a socket device.
+    var vsockConnect: VsockForwarder.Connect?
+
+    func vsockConnector() -> VsockForwarder.Connect? { vsockConnect }
+
     func stop() async throws {
         stopCallCount += 1
+        if let stopError {
+            if let stateAfterFailedStop {
+                currentState = stateAfterFailedStop
+                finish(with: .failed("Mock VM failed"))
+            }
+            throw stopError
+        }
         if shouldFailNextOperation { throw operationError }
         currentState = .stopped
         finish(with: .stopped)

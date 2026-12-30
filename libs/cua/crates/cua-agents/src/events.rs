@@ -537,9 +537,11 @@ pub const MAX_WINDOW: u64 = 256 * 1024 * 1024;
 /// (offset, length) fetches a window of `first` bytes, and when the window
 /// holds no complete line yet the file goes on (an event with an image in it
 /// is bigger than a window), the window grows (x4, up to [`MAX_WINDOW`]) and
-/// the read repeats. `caught_up` is false while a window ended inside a line.
+/// the read repeats. A line that fills even the largest window is no event
+/// (the computer can write anything there): it is skipped, not read again
+/// forever. `caught_up` is false while a window ended inside a line.
 pub async fn read_page<E, F, Fut>(
-    mut read: F,
+    read: F,
     cursor: u64,
     max: usize,
     first: u64,
@@ -548,15 +550,34 @@ where
     F: FnMut(u64, u64) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<Option<Vec<u8>>, E>>,
 {
-    let mut want = first.max(1);
+    read_page_within(read, cursor, max, first, MAX_WINDOW).await
+}
+
+/// [`read_page`] with windows of at most `largest` bytes.
+async fn read_page_within<E, F, Fut>(
+    mut read: F,
+    cursor: u64,
+    max: usize,
+    first: u64,
+    largest: u64,
+) -> std::result::Result<EventPage, E>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Option<Vec<u8>>, E>>,
+{
+    let mut want = first.clamp(1, largest);
     loop {
         let bytes = read(cursor, want).await?.unwrap_or_default();
         let mut p = page(&bytes, cursor, max);
         let full = bytes.len() as u64 >= want;
         let left = bytes.len() as u64 - (p.cursor - cursor);
-        if full && left > 0 && p.events.is_empty() && p.cursor == cursor && want < MAX_WINDOW {
-            want = (want * 4).min(MAX_WINDOW);
-            continue;
+        if full && left > 0 && p.events.is_empty() && p.cursor == cursor {
+            if want < largest {
+                want = (want * 4).min(largest);
+                continue;
+            }
+            // What is left of the line parses as no event either.
+            p.cursor = cursor + bytes.len() as u64;
         }
         if full && left > 0 {
             // The window ended inside a line: there is more to read.
@@ -691,6 +712,52 @@ mod tests {
         }
         assert_eq!(seqs, [1, 2, 3, 4, 5]);
         assert_eq!(cursor, data.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_line_bigger_than_the_largest_window_is_skipped() {
+        // One line over the limit, still without its end at first.
+        let mut data = format!("{}\n", line(1, 10)).into_bytes();
+        data.extend_from_slice(line(2, 5000).as_bytes());
+        let file = std::cell::RefCell::new(data);
+        let reads = std::cell::Cell::new(0u64);
+        let read = |off: u64, len: u64| {
+            assert!(len <= 1024, "a window of {len}");
+            reads.set(reads.get() + 1);
+            let d = file.borrow();
+            let a = (off as usize).min(d.len());
+            let b = ((off + len) as usize).min(d.len());
+            let bytes = d[a..b].to_vec();
+            async move { Ok::<_, ()>(Some(bytes)) }
+        };
+        let (mut cursor, mut seqs) = (0u64, vec![]);
+        for _ in 0..20 {
+            let p = read_page_within(read, cursor, 500, 256, 1024)
+                .await
+                .unwrap();
+            seqs.extend(p.events.iter().map(|e| e.seq));
+            cursor = p.cursor;
+            if p.caught_up {
+                break;
+            }
+        }
+        assert_eq!(seqs, [1]);
+        assert!(cursor > 4096, "the reader stopped at {cursor}");
+        file.borrow_mut()
+            .extend_from_slice(format!("\n{}\n", line(3, 10)).as_bytes());
+        for _ in 0..20 {
+            let p = read_page_within(read, cursor, 500, 256, 1024)
+                .await
+                .unwrap();
+            seqs.extend(p.events.iter().map(|e| e.seq));
+            cursor = p.cursor;
+            if p.caught_up {
+                break;
+            }
+        }
+        assert_eq!(seqs, [1, 3]);
+        assert_eq!(cursor, file.borrow().len() as u64);
+        assert!(reads.get() < 40, "{} reads", reads.get());
     }
 
     #[tokio::test]

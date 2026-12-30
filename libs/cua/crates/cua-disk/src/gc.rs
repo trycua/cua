@@ -33,9 +33,12 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
+use crate::lume::LumeApi;
 use crate::scan::{Item, Report, Scanner, Target, builds, unix};
 use cua_image::cache::{CacheLock, LOCK_STALE};
+use cua_vmm::container::ledger::PullLedger;
 use cua_vmm::disk::{Budget, CacheConfig, LAST_USED, format_size, last_used};
+use cua_vmm::lume::{OwnedKind, OwnedVms, warm_vm_names};
 
 /// Grace period of automatic collections.
 pub const AUTO_GRACE: Duration = Duration::from_secs(10 * 60);
@@ -569,6 +572,45 @@ fn remove_path(item: &Item, p: &Path) -> Result<(), String> {
     delete(p).map_err(|e| e.to_string())
 }
 
+/// Whether the SDK's record of the pulled image `target` (its reference, or
+/// its id once the reference moved on) is still as `item` was scanned. A
+/// create marks an image it found there used long before it has a container
+/// that would make the engine refuse.
+fn pull_unused(ledger: &PullLedger, item: &Item, target: &str) -> bool {
+    ledger
+        .records()
+        .iter()
+        .filter(|r| r.reference == target || r.image_id == target)
+        .any(|r| r.last_used.map(unix).or(item.created) == item.last_used)
+}
+
+/// Whether the Lume base `name` is still as unused as `item` was scanned: a
+/// create marks a base it found there used, clones it and records the clone.
+async fn lume_base_unused(
+    lume: &dyn LumeApi,
+    owned: &OwnedVms,
+    item: &Item,
+    name: &str,
+) -> Result<bool, String> {
+    let vms = lume.vms().await?;
+    let clones = owned.list().into_iter().any(|r| {
+        let from = |source: &str| match r.kind {
+            OwnedKind::Base => false,
+            OwnedKind::Checkpoint => source == name,
+            // A warm state is kept for the Spaces of its base.
+            OwnedKind::Instance => {
+                source == name || warm_vm_names(source).iter().any(|warm| warm == name)
+            }
+        };
+        r.source.as_deref().is_some_and(from) && vms.iter().any(|v| v.name == r.name)
+    });
+    let busy = vms.iter().any(|v| v.name == name && v.status != "stopped");
+    // Read last, right before the base goes.
+    let record = owned.get(name);
+    let marked = record.is_none_or(|r| r.last_used.map(unix) != item.last_used);
+    Ok(!clones && !busy && !marked)
+}
+
 async fn remove(scanner: &Scanner, item: &Item, layers: &mut Option<Swept>) -> Result<(), String> {
     match &item.target {
         Target::None => Err("not removable".into()),
@@ -595,10 +637,11 @@ async fn remove(scanner: &Scanner, item: &Item, layers: &mut Option<Swept>) -> R
         Target::DockerImage(r) | Target::DesktopImage(r) => {
             let (engine, ledger) =
                 scanner.image_source(matches!(item.target, Target::DesktopImage(_)));
-            engine
-                .ok_or("container engine not reachable")?
-                .remove_image(r)
-                .await?;
+            let engine = engine.ok_or("container engine not reachable")?;
+            if item.kind == "pulled-image" && !pull_unused(&ledger, item, r) {
+                return Err("used since the scan".into());
+            }
+            engine.remove_image(r).await?;
             if item.kind == "pulled-image" {
                 ledger.forget(r);
             }
@@ -610,8 +653,12 @@ async fn remove(scanner: &Scanner, item: &Item, layers: &mut Option<Swept>) -> R
         }
         Target::LumeVm(name) => {
             let l = scanner.lume().ok_or("lume serve not running")?;
+            let owned = OwnedVms::new(scanner.layout().lume_owned());
+            if !lume_base_unused(l.as_ref(), &owned, item, name).await? {
+                return Err("used since the scan".into());
+            }
             l.delete(name).await?;
-            cua_vmm::lume::OwnedVms::new(scanner.layout().lume_owned()).forget(name);
+            owned.forget(name);
             let dir = scanner.layout().lume().join(name);
             if dir.exists() {
                 let _ = std::fs::remove_dir_all(dir);
@@ -953,6 +1000,134 @@ mod tests {
             let rest = std::fs::read_dir(p.parent().unwrap()).unwrap().count();
             assert_eq!(rest, 0, "{kind}");
         }
+    }
+
+    #[derive(Default)]
+    struct Vms(std::sync::Mutex<Vec<crate::lume::LumeVm>>);
+
+    impl Vms {
+        fn add(&self, name: &str) {
+            self.0.lock().unwrap().push(crate::lume::LumeVm {
+                name: name.into(),
+                status: "stopped".into(),
+                allocated: 1,
+            });
+        }
+        fn has(&self, name: &str) -> bool {
+            self.0.lock().unwrap().iter().any(|v| v.name == name)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::lume::LumeApi for Vms {
+        async fn vms(&self) -> Result<Vec<crate::lume::LumeVm>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn delete(&self, name: &str) -> Result<(), String> {
+            self.0.lock().unwrap().retain(|v| v.name != name);
+            Ok(())
+        }
+    }
+
+    /// As [`an_image_used_after_the_scan_stays`], for a macOS base: a create
+    /// that found it there marks it used, then clones it.
+    #[tokio::test]
+    async fn a_lume_base_used_after_the_scan_stays() {
+        use super::{OwnedKind, OwnedVms, warm_vm_names};
+        let d = tempfile::tempdir().unwrap();
+        let layout = crate::Layout::new(d.path());
+        let owned = OwnedVms::new(layout.lume_owned());
+        let vms = std::sync::Arc::new(Vms::default());
+        let s = crate::scan::Scanner::new(layout, Default::default(), None, Some(vms.clone()));
+        let base = "cua-base-aaa";
+        let [warm, _] = warm_vm_names(base);
+        let age = |name: &str| {
+            let record = owned.dir().join(format!("{name}.json"));
+            cua_vmm::disk::mark_used_at(&record, long_ago());
+        };
+        for name in [base, &warm] {
+            vms.add(name);
+            owned.mark(name, OwnedKind::Base, Some("ghcr.io/trycua/macos:26"));
+            age(name);
+        }
+        let items = s.scan().await.items;
+        let item = |name: &str| items.iter().find(|i| i.name == name).unwrap();
+
+        // Being cloned: marked, and no clone to see yet.
+        owned.touch(base);
+        let used = super::remove(&s, item(base), &mut None).await;
+        assert!(used.is_err() && vms.has(base), "{used:?}");
+
+        // Cloned, though nothing marked it. The warm state is kept for it too.
+        age(base);
+        owned.mark("dev", OwnedKind::Instance, Some(base));
+        vms.add("dev");
+        for name in [base, &warm] {
+            let used = super::remove(&s, item(name), &mut None).await;
+            assert!(used.is_err() && vms.has(name), "{name}: {used:?}");
+            assert!(owned.owns(name));
+        }
+
+        // The clone is gone (its record may stay): nothing uses them.
+        vms.0.lock().unwrap().retain(|v| v.name != "dev");
+        for name in [base, &warm] {
+            super::remove(&s, item(name), &mut None).await.unwrap();
+            assert!(!vms.has(name) && !owned.owns(name));
+        }
+    }
+
+    struct Engine(std::sync::Mutex<Vec<crate::docker::DockerImage>>);
+
+    #[async_trait::async_trait]
+    impl crate::docker::DockerApi for Engine {
+        async fn images(&self) -> Result<Vec<crate::docker::DockerImage>, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn containers(&self) -> Result<Vec<crate::docker::DockerContainer>, String> {
+            Ok(vec![])
+        }
+        async fn managed_volumes(&self) -> Result<Vec<crate::docker::DockerVolume>, String> {
+            Ok(vec![])
+        }
+        async fn remove_image(&self, reference: &str) -> Result<(), String> {
+            let named = |i: &crate::docker::DockerImage| i.tags.iter().any(|t| t == reference);
+            self.0.lock().unwrap().retain(|i| !named(i));
+            Ok(())
+        }
+        async fn remove_volume(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// The same for an image in the container engine: a create that found it
+    /// there marks it used, and has no container of it until later.
+    #[tokio::test]
+    async fn a_pulled_image_used_after_the_scan_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = crate::Layout::new(d.path());
+        let ledger = super::PullLedger::new(layout.docker_pulls());
+        let reference = "alpine:3.20";
+        ledger.record(reference, "sha256:a");
+        cua_vmm::disk::mark_used_at(&ledger.file(reference), long_ago());
+        let engine = std::sync::Arc::new(Engine(std::sync::Mutex::new(vec![
+            crate::docker::DockerImage {
+                id: "sha256:a".into(),
+                tags: vec![reference.into()],
+                size: 1,
+                ..Default::default()
+            },
+        ])));
+        let s = crate::scan::Scanner::new(layout, Default::default(), Some(engine.clone()), None);
+        let item = scanned(&s, "pulled-image").await;
+        ledger.touch(reference);
+        let used = super::remove(&s, &item, &mut None).await;
+        assert!(used.is_err(), "{used:?}");
+        assert_eq!(engine.0.lock().unwrap().len(), 1);
+        assert_eq!(ledger.records().len(), 1);
+
+        let item = scanned(&s, "pulled-image").await;
+        super::remove(&s, &item, &mut None).await.unwrap();
+        assert!(engine.0.lock().unwrap().is_empty() && ledger.records().is_empty());
     }
 
     /// A removal that stopped halfway left a rootfs without some of its files

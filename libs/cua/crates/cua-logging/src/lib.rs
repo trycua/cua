@@ -240,6 +240,15 @@ fn open_private(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// `result`, where a file that is no longer there is fine: another process of
+/// the component, starting at the same time, removed or renamed it first.
+fn or_gone(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Takes other users' access away from the logs older versions wrote.
 fn restrict_existing_logs(directory: &Path, component: &str) -> io::Result<()> {
     #[cfg(unix)]
@@ -253,7 +262,8 @@ fn restrict_existing_logs(directory: &Path, component: &str) -> io::Result<()> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
             if is_file && prefixes.iter().any(|prefix| name.starts_with(prefix)) {
-                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600))?;
+                let private = fs::Permissions::from_mode(0o600);
+                or_gone(fs::set_permissions(entry.path(), private))?;
             }
         }
     }
@@ -302,10 +312,10 @@ fn archive_legacy_log(directory: &Path, component: &str) -> std::io::Result<()> 
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    fs::rename(
+    or_gone(fs::rename(
         legacy,
         directory.join(format!("{component}.log.legacy-{timestamp}")),
-    )
+    ))
 }
 
 /// Drops the component's logs past the retention window, then the oldest
@@ -444,6 +454,71 @@ mod tests {
             std::fs::metadata(&p).unwrap().len(),
             super::MAX_PANIC_LOG_BYTES / 2
         );
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+
+    /// Processes of one component start and prune at the same time: a file
+    /// one of them removes under another must not stop that one from starting.
+    #[test]
+    fn files_that_vanish_while_starting_are_not_an_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temporary =
+            std::env::temp_dir().join(format!("rcdp-log-vanish-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let done = AtomicBool::new(false);
+        let failed = std::thread::scope(|scope| {
+            for writer in 0..2 {
+                let (temporary, done) = (&temporary, &done);
+                scope.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let files = (0..16)
+                            .map(|n| temporary.join(format!("client.log.{writer}-{n}")))
+                            .collect::<Vec<_>>();
+                        for file in &files {
+                            std::fs::write(file, b"").unwrap();
+                        }
+                        for file in &files {
+                            std::fs::remove_file(file).unwrap();
+                        }
+                    }
+                });
+            }
+            let failed =
+                (0..3_000).find_map(|_| super::restrict_existing_logs(&temporary, "client").err());
+            done.store(true, Ordering::Relaxed);
+            failed
+        });
+        assert!(failed.is_none(), "{failed:?}");
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+
+    /// The same for the log an older version left: one of them moves it.
+    #[test]
+    fn processes_starting_together_archive_the_legacy_log_once() {
+        let temporary =
+            std::env::temp_dir().join(format!("rcdp-log-legacy-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let legacy = temporary.join("client.log");
+        for _ in 0..500 {
+            std::fs::write(&legacy, b"old").unwrap();
+            let start = std::sync::Barrier::new(4);
+            let results = std::thread::scope(|scope| {
+                let starts = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::archive_legacy_log(&temporary, "client")
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                starts
+                    .into_iter()
+                    .map(|start| start.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert!(!legacy.exists());
+        }
         let _ = std::fs::remove_dir_all(&temporary);
     }
 

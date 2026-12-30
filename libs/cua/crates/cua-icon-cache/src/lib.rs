@@ -61,7 +61,14 @@ impl IconKey {
     /// hash) and `version` its version, when known. Case and surrounding
     /// space do not matter.
     pub fn new(scope: &str, app: &str, version: &str) -> Self {
-        let norm = |s: &str| s.trim().to_lowercase();
+        // The separator inside a part is escaped: a guest names its apps, and
+        // two different ones must not make the same key.
+        let norm = |s: &str| {
+            s.trim()
+                .to_lowercase()
+                .replace('\u{1e}', "\u{1e}e")
+                .replace('\u{1f}', "\u{1e}f")
+        };
         IconKey(format!(
             "{}\u{1f}{}\u{1f}{}",
             norm(scope),
@@ -364,9 +371,11 @@ impl IconCache {
     }
 
     /// Stores a fetched source (`None`: the app has no icon, remembered for
-    /// the negative TTL). Returns the normalized icon.
+    /// the negative TTL), in place of whatever was known about `key`. Returns
+    /// the normalized icon.
     pub fn put(&self, key: &IconKey, source: Option<&[u8]>) -> Option<Arc<Icon>> {
         let Some(icon) = source.and_then(normalize) else {
+            self.forget(key);
             self.remember_negative(key);
             self.write_negative(key);
             return None;
@@ -374,6 +383,7 @@ impl IconCache {
         self.write_disk(key, &icon);
         let icon = Arc::new(icon);
         self.remember(key, icon.clone());
+        self.negatives.lock().expect("negatives").remove(key);
         Some(icon)
     }
 
@@ -480,6 +490,14 @@ impl IconCache {
         }
     }
 
+    /// Drops the icon kept in memory for `key`.
+    fn forget(&self, key: &IconKey) {
+        let mut m = self.memory.lock().expect("memory");
+        if let Some((old, _)) = m.entries.remove(key) {
+            m.bytes -= old.size();
+        }
+    }
+
     /// Remembers in memory that the app has no icon, dropping answers that
     /// expired (and, past [`MAX_NEGATIVES`], all of them: the disk still
     /// knows).
@@ -534,6 +552,12 @@ impl IconCache {
         };
         if cua_home::guard_write(dir).is_err() {
             return;
+        }
+        // The icon it had would be found again once the negative expires.
+        if let Some((png2, png1, svg)) = self.paths(key) {
+            for old in [png2, png1, svg] {
+                let _ = std::fs::remove_file(old);
+            }
         }
         match std::fs::create_dir_all(dir).and_then(|_| write_atomic(&path, b"")) {
             Ok(()) => self.trim_disk(),

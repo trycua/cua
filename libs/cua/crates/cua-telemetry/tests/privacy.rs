@@ -578,6 +578,83 @@ fn legacy_switches_disable() {
     sends_nothing(h.path(), &[("CUA_TELEMETRY_DISABLED", "1")]);
 }
 
+/// As with `CUA_TELEMETRY`: somebody set the switch, so a word it does not
+/// know is not a yes. Blank is not set, and neither turns telemetry on.
+#[test]
+fn legacy_switches_with_an_unknown_word_disable() {
+    for (name, v) in [
+        ("CUA_TELEMETRY_ENABLED", "never"),
+        ("CUA_TELEMETRY_ENABLED", "n"),
+        ("CUA_TELEMETRY_DISABLED", "y"),
+        ("CUA_TELEMETRY_DISABLED", "2"),
+    ] {
+        let h = tempfile::tempdir().unwrap();
+        sends_nothing(h.path(), &[(name, v)]);
+    }
+    for (name, v) in [
+        ("CUA_TELEMETRY_ENABLED", " "),
+        ("CUA_TELEMETRY_ENABLED", "true"),
+        ("CUA_TELEMETRY_DISABLED", ""),
+        ("CUA_TELEMETRY_DISABLED", "0"),
+    ] {
+        let h = tempfile::tempdir().unwrap();
+        let (t, _) = ready(h.path(), &[(name, v)]);
+        assert!(t.is_enabled(), "{name}={v:?}");
+        sends_nothing(h.path(), &[(name, v), ("CI", "true")]);
+    }
+}
+
+/// An empty `HOME` (a service, a container) does not hide the opt-out in the
+/// home folder `USERPROFILE` names.
+#[test]
+fn an_empty_home_falls_through_to_the_profile_folder() {
+    let h = tempfile::tempdir().unwrap();
+    let profile = h.path().to_str().unwrap();
+    let env = env_of(&[("HOME", ""), ("USERPROFILE", profile)]);
+    let home = cua_telemetry::config::cua_home(&env);
+    assert_eq!(home, Some(h.path().join(".cua")));
+}
+
+/// An environment value that is not UTF-8 is set, not missing.
+#[cfg(unix)]
+#[test]
+fn switches_that_are_not_utf8_count_as_set() {
+    use std::os::unix::ffi::OsStrExt as _;
+    const CHILD: &str = "CUA_TELEMETRY_TEST_NOT_UTF8";
+    let bad = std::ffi::OsStr::from_bytes(b"\xffyes");
+    if std::env::var_os(CHILD).is_some() {
+        use cua_telemetry::config::{cua_home, decide, process_env};
+        let home = cua_home(&process_env);
+        let decision = decide(&process_env, home.as_deref());
+        assert!(!decision.enabled, "{decision:?}");
+        return;
+    }
+    let h = tempfile::tempdir().unwrap();
+    for name in [
+        "DO_NOT_TRACK",
+        "CUA_TELEMETRY",
+        "CUA_TELEMETRY_ENABLED",
+        "CUA_TELEMETRY_DISABLED",
+        // The opt-out may be in a folder this process cannot name.
+        "CUA_HOME",
+        "HOME",
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "switches_that_are_not_utf8_count_as_set"])
+            .env_clear()
+            .env("HOME", h.path())
+            .env(CHILD, "1")
+            .env(name, bad);
+        let out = child.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
 #[test]
 fn config_file_switch_disables_and_is_what_the_cli_and_app_write() {
     let h = tempfile::tempdir().unwrap();

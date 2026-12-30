@@ -411,3 +411,57 @@ fn a_truncated_entry_is_a_miss() {
     c.clear_memory();
     assert_eq!(c.lookup(&key("cut")), Lookup::Miss);
 }
+
+/// What was stored last is what a lookup finds, also once memory forgot it.
+#[test]
+fn an_icon_stored_after_no_icon_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        memory_entries: 1,
+        ..Config::default()
+    };
+    let c = cache(dir.path(), config);
+    c.put(&key("a"), None);
+    assert_eq!(c.lookup(&key("a")), Lookup::Negative);
+    c.put(&key("a"), Some(&png(8, 8)));
+    c.put(&key("b"), Some(&png(8, 8)));
+    assert!(matches!(c.lookup(&key("a")), Lookup::Hit(_)));
+}
+
+/// An app that lost its icon does not keep showing the old one, now or after
+/// the "no icon" answer expired.
+#[test]
+fn no_icon_stored_after_an_icon_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path(), Config::default());
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    for source in [png(8, 8), svg.to_vec()] {
+        c.put(&key("a"), Some(&source));
+        c.put(&key("a"), None);
+        assert_eq!(c.lookup(&key("a")), Lookup::Negative);
+        assert_eq!(c.memory.lock().unwrap().bytes, 0);
+        std::fs::remove_file(c.negative_path(&key("a")).unwrap()).unwrap();
+        c.clear_memory();
+        assert_eq!(c.lookup(&key("a")), Lookup::Miss);
+    }
+}
+
+/// A guest names its apps: no name reads as another app's name and version.
+#[test]
+fn keys_with_a_separator_in_a_part_do_not_collide() {
+    let sep = "a\u{1f}b";
+    let keys = [
+        IconKey::new("s", sep, ""),
+        IconKey::new("s", "a", "b\u{1f}"),
+        IconKey::new(sep, "", ""),
+        IconKey::new("s", "a\u{1e}fb", ""),
+        IconKey::new("s", "a\u{1e}b", ""),
+    ];
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a.stem(), b.stem(), "{a:?} {b:?}");
+        }
+    }
+    // Every other key is what it was: caches on disk stay valid.
+    assert_eq!(IconKey::new("s", "a", "1").as_str(), "s\u{1f}a\u{1f}1");
+}

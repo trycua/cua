@@ -465,12 +465,9 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
         && actions.iter().any(Action::uses_pixels)
     {
         // Check every planned point, even if the plan starts with a scroll.
-        // A plan that also types or uses rows needs the full frame.
-        let points = actions
-            .iter()
-            .map(Action::check_points)
-            .collect::<Option<Vec<_>>>();
-        Some(points.map_or(FrameCheck::Anchor, |p| FrameCheck::Points(p.concat())))
+        // Rows and keys in the same plan do not depend on the pixels.
+        let points = actions.iter().filter_map(Action::check_points);
+        Some(FrameCheck::Points(points.flatten().collect()))
     } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
@@ -1024,7 +1021,7 @@ impl Live {
                     Some(FrameCheck::Points(points)) if points.is_empty() => {
                         FrameCheck::Points(points)
                     }
-                    Some(FrameCheck::Anchor | FrameCheck::Points(_)) => FrameCheck::WaitForAnchor,
+                    Some(FrameCheck::Points(_)) => FrameCheck::WaitForAnchor,
                     _ => FrameCheck::Surface,
                 })
             } else {
@@ -1486,7 +1483,7 @@ mod tests {
 
     #[test]
     fn pixel_plans_check_drift_before_input_then_only_require_safe_frames() {
-        use FrameCheck::{Anchor, Surface};
+        use FrameCheck::{Points, Surface};
         let turn: Turn = serde_json::from_value(json!({"actions":[
             {"expect":"Ready"}, {"key":"tab"}, {"click":[8,9]},
             {"type":{"point":[10,20],"value":"hello"}}, {"insert":"a\nb"}
@@ -1498,7 +1495,7 @@ mod tests {
             checks(&turn.actions),
             [
                 None,
-                Some(Anchor),
+                Some(Points(vec![[8, 9], [10, 20]])),
                 Some(Surface),
                 Some(Surface),
                 Some(Surface)
@@ -1506,10 +1503,7 @@ mod tests {
         );
         assert_eq!(
             checks(&turn.actions[2..4]),
-            [
-                Some(FrameCheck::Points(vec![[8, 9], [10, 20]])),
-                Some(Surface)
-            ]
+            [Some(Points(vec![[8, 9], [10, 20]])), Some(Surface)]
         );
         assert_eq!(checks(&turn.actions[..2]), [None, None]);
     }
@@ -1543,7 +1537,10 @@ mod tests {
             frame_check(&turn.actions[4..6], 0),
             Some(FrameCheck::Points(vec![[7, 8], [1, 2], [3, 4]]))
         );
-        assert_eq!(frame_check(&turn.actions[5..], 0), Some(FrameCheck::Anchor));
+        assert_eq!(
+            frame_check(&turn.actions[5..], 0),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4]]))
+        );
     }
 
     #[test]

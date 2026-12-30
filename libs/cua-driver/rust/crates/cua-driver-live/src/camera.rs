@@ -274,7 +274,6 @@ fn compare_targets(before: &RgbaFrame, after: &RgbaFrame, points: &[[u32; 2]]) -
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameCheck {
-    Anchor,
     /// Match the image dimensions and each static target. A scroll-only
     /// plan has no static targets and still needs matching dimensions.
     Points(Vec<[u32; 2]>),
@@ -873,7 +872,7 @@ mod tests {
             verify_frame(
                 &mut camera,
                 &sender,
-                &FrameCheck::Anchor,
+                &FrameCheck::Points(vec![[0, 0]]),
                 make(format, pixel),
             )
             .await
@@ -938,16 +937,9 @@ mod tests {
             });
         }
         let animated = scene(200, Some([150, 50]));
-        verify_frame(&mut camera, &sender, &click, animated.clone())
+        verify_frame(&mut camera, &sender, &click, animated)
             .await
             .unwrap();
-        assert_eq!(
-            verify_frame(&mut camera, &sender, &FrameCheck::Anchor, animated)
-                .await
-                .unwrap_err()
-                .to_string(),
-            "pixels changed"
-        );
     }
 
     #[tokio::test]
@@ -1366,7 +1358,8 @@ mod tests {
             f.push(Instant::now(), same.clone());
         });
         assert_eq!(camera.fault(), None);
-        let check = camera.verify_pixels(&FrameCheck::Anchor);
+        let target = FrameCheck::Points(vec![[0, 0]]);
+        let check = camera.verify_pixels(&target);
         tokio::pin!(check);
         tokio::select! {
             biased;
@@ -1410,7 +1403,7 @@ mod tests {
     #[tokio::test]
     async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
         let (sender, mut camera) = camera(&pixel_frame(12));
-        for check in [FrameCheck::Anchor, FrameCheck::Surface] {
+        for check in [FrameCheck::Points(vec![[0, 0]]), FrameCheck::Surface] {
             let sample = camera.verify_pixels(&check);
             tokio::pin!(sample);
             tokio::select! {
@@ -1421,7 +1414,7 @@ mod tests {
             sender.send_modify(|f| {
                 f.push(Instant::now(), pixel_frame(18));
             });
-            if check == FrameCheck::Anchor {
+            if check.is_anchor() {
                 assert_eq!(sample.await.unwrap_err().to_string(), "pixels changed");
             } else {
                 sample.await.unwrap();

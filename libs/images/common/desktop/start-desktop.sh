@@ -52,8 +52,9 @@ fi
 unset VNC_PASSWORD
 
 PIDS=()
+A11Y_PID=""
 cleanup() {
-    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+    for p in "${PIDS[@]}" ${A11Y_PID:+"$A11Y_PID"}; do kill "$p" 2>/dev/null || true; done
     wait 2>/dev/null || true
 }
 trap cleanup EXIT TERM INT
@@ -150,6 +151,9 @@ PIDS+=($!)
         sleep 1
     done
 ) &
+# Not one of PIDS: the desktop does not end with it. The cleanup must stop it,
+# or a session that failed early waits a minute for it before it restarts.
+A11Y_PID=$!
 
 log "desktop up on ${DISPLAY}"
 # Exit as soon as any core process dies.

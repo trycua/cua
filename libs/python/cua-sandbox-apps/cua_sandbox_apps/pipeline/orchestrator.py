@@ -165,7 +165,10 @@ async def run_orchestrator(
             if os_type not in entry_os:
                 skipped_os += 1
                 continue
+            # Once per app: the catalog can hold two entries of one app, and
+            # their agents would write the same files at the same time.
             if f"{app_id}/{os_type}" not in already_done:
+                already_done.add(f"{app_id}/{os_type}")
                 work.append((entry, os_type))
 
     logger.info(

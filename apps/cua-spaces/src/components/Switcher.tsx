@@ -111,6 +111,15 @@ export function Switcher({
   // Filter the visible Spaces by name, OS, status, location or detail: the
   // core's rule (`notch.filter`), the same the SwiftUI notch uses.
   const filtered = useMemo(() => filterSpaces(spaces, query), [spaces, query]);
+  const searching = query.trim() !== "";
+  // The tiles, in the order shown. While teleporting, drop "This Mac": you cannot teleport to the local machine.
+  // Spaces borrowing this Mac's network sort first.
+  const shown = (dropMode ? filtered.filter((s) => s.status !== "local") : filtered)
+    .slice()
+    .sort((a, b) => Number(b.id === hotspotSpaceId) - Number(a.id === hotspotSpaceId));
+  // A tile switches to its Space (opens its desktop); "This machine" opens its page in the main window. While a
+  // window-drag is in flight the tile is the teleport target.
+  const choose = (space: Space) => (!dropMode && space.status === "local" ? openList(space.id) : onSelect(space.id));
   useEffect(() => {
     if (focusIndex === NEW_TILE_INDEX && newRef.current && document.activeElement !== newRef.current) {
       newRef.current.focus({ preventScroll: true });
@@ -145,6 +154,8 @@ export function Switcher({
               // keys reach the portal's global handler (arrow tile nav, ⌘N,
               // Enter to switch, Escape to collapse) while plain typing stays
               // local. Escape clears the query first when there is one.
+              // With a query the tiles are another list than the portal's, so
+              // Enter opens the first one shown and the arrows move in the text.
               onKeyDown={(event) => {
                 if (event.key === "Escape" && query) {
                   event.stopPropagation();
@@ -152,6 +163,11 @@ export function Switcher({
                   return;
                 }
                 const isShortcut = event.metaKey || event.ctrlKey;
+                if (searching && !isShortcut && event.key !== "Escape") {
+                  event.stopPropagation();
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && shown[0]) choose(shown[0]);
+                  return;
+                }
                 const isNav =
                   event.key.startsWith("Arrow") ||
                   event.key === "Enter" ||
@@ -172,7 +188,7 @@ export function Switcher({
       </header>
 
       <div className="tile-row" role="listbox" aria-label={t("spaces.switcher.list_label")}>
-        {query.trim() && filtered.length === 0 ? (
+        {searching && filtered.length === 0 ? (
           // No matches: fold the "New" action into the empty message as a link.
           <p className="switcher-empty" role="status">
             {t("spaces.switcher.no_match", { query: query.trim() })}{" "}
@@ -211,31 +227,23 @@ export function Switcher({
                 <span className="tile-name">{t("spaces.switcher.new_tile")}</span>
               </span>
             </button>
-            {/* While teleporting, drop "This Mac": you cannot teleport to the local machine.
-                Spaces borrowing this Mac's network sort first. */}
-            {(dropMode ? filtered.filter((s) => s.status !== "local") : filtered)
-              .slice()
-              .sort((a, b) => Number(b.id === hotspotSpaceId) - Number(a.id === hotspotSpaceId))
-              .map((space) => (
-                <SpaceTile
-                  key={space.id}
-                  space={space}
-                  hotspot={space.id === hotspotSpaceId}
-                  focused={query.trim() ? false : focusIndex === spaces.indexOf(space)}
-                  onFocus={() => onFocus(spaces.indexOf(space))}
-                  // A tile switches to its Space (opens its desktop); "This
-                  // machine" opens its page in the main window. While a
-                  // window-drag is in flight the tile is the teleport target.
-                  onSelect={() => (!dropMode && space.status === "local" ? openList(space.id) : onSelect(space.id))}
-                  onPin={onPin ? () => onPin(space) : undefined}
-                  onShareApp={onShareApp && space.status !== "local" ? () => onShareApp(space) : undefined}
-                  onDelete={onDelete ? () => onDelete(space) : undefined}
-                  onPower={onPower ? (on) => onPower(space, on) : undefined}
-                  dropMode={dropMode}
-                  dropTarget={dropMode && dropTargetId === space.id}
-                  dropGhost={dropMode && dropTargetId === space.id ? (dragGhost ?? null) : null}
-                />
-              ))}
+            {shown.map((space) => (
+              <SpaceTile
+                key={space.id}
+                space={space}
+                hotspot={space.id === hotspotSpaceId}
+                focused={searching ? false : focusIndex === spaces.indexOf(space)}
+                onFocus={() => onFocus(spaces.indexOf(space))}
+                onSelect={() => choose(space)}
+                onPin={onPin ? () => onPin(space) : undefined}
+                onShareApp={onShareApp && space.status !== "local" ? () => onShareApp(space) : undefined}
+                onDelete={onDelete ? () => onDelete(space) : undefined}
+                onPower={onPower ? (on) => onPower(space, on) : undefined}
+                dropMode={dropMode}
+                dropTarget={dropMode && dropTargetId === space.id}
+                dropGhost={dropMode && dropTargetId === space.id ? (dragGhost ?? null) : null}
+              />
+            ))}
           </>
         )}
       </div>

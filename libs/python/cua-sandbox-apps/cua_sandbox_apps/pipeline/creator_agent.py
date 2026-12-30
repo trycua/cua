@@ -610,9 +610,11 @@ def _make_submit_tool(
                         "android": _Image.android,
                     }
                     img = img_map[target_os]()
-                    verify_sb = await _Sandbox.create(
-                        img, local=True, name=f"verify-{sandbox_name}"
-                    )
+                    verify_name = f"verify-{sandbox_name}"
+                    verify_sb = await _Sandbox.create(img, local=True, name=verify_name)
+                    # In the registry until it is gone: when this check is
+                    # cancelled, create_app_installer deletes what is in there.
+                    sandbox_registry[verify_name] = verify_sb
                     try:
                         await verify_sb.files.write_text("/tmp/install.sh", install_script)
                         await verify_sb.shell.run("chmod +x /tmp/install.sh")
@@ -649,7 +651,8 @@ def _make_submit_tool(
                             await verify_sb.destroy()
                         except Exception as _e:
                             logger.warning("verify sandbox cleanup error: %s", _e)
-                            sandbox_registry[f"verify-{sandbox_name}"] = verify_sb
+                        else:
+                            sandbox_registry.pop(verify_name, None)
 
         # ── Check 4: extract_metadata_script was provided and actually inspects artifacts ──
         extract_script = result.get("extract_metadata_script", "")

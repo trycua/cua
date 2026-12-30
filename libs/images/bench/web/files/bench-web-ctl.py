@@ -68,7 +68,12 @@ def active_page() -> dict:
 
 def call(ws_url: str, method: str, params: dict | None = None, timeout: float = 30.0,
          wait_event: str | None = None) -> dict:
-    """One CDP command on a fresh connection (optionally waiting for an event)."""
+    """One CDP command on a fresh connection (optionally waiting for an event).
+
+    Page.navigate answers with an errorText when it failed, and without a
+    loaderId when it stayed in the document (a #fragment): then no load event
+    follows.
+    """
     ws = websocket.create_connection(ws_url, timeout=timeout, suppress_origin=True)
     try:
         if wait_event:
@@ -89,6 +94,10 @@ def call(ws_url: str, method: str, params: dict | None = None, timeout: float = 
                 if "error" in msg:
                     raise CdpError(f"{method}: {msg['error'].get('message')}")
                 result = msg.get("result", {})
+                if result.get("errorText"):
+                    raise CdpError(f"{method}: {result['errorText']}")
+                if method == "Page.navigate" and not result.get("loaderId"):
+                    seen_event = True
             elif wait_event and msg.get("method") == wait_event:
                 seen_event = True
         raise CdpError(f"{method}: too many messages")

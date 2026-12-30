@@ -602,7 +602,13 @@ export function useAgentNotifications(
         const plan = notificationsPlan(rows, seen);
         // Marked before posting: a post may wait on the permission prompt, and the next tick would post it again.
         if (plan.seenMs !== seen) writeSetting(NOTIFICATIONS_SEEN_KEY, String(plan.seenMs));
-        for (const n of plan.post) await post(n.title, n.body);
+        for (const n of plan.post) {
+          try {
+            await post(n.title, n.body);
+          } catch {
+            // Marked as seen above: one that fails must not take the others with it.
+          }
+        }
       } catch {
         // The daemon may be starting; try again next tick.
       }

@@ -353,11 +353,19 @@ pub fn subprotocol_ticket(protocol: &str) -> Option<&str> {
         .filter(|t| !t.is_empty() && !t.bytes().any(|b| b <= 0x20 || b == 0x7f))
 }
 
-/// Every ticket a request carries: the `ticket` query parameter,
-/// `cua.ticket.` / legacy `rcdp.v2.ticket.` WebSocket subprotocols and the
-/// viewer's `x-cua-env-authorization` bearer.
+/// Every ticket a request carries: [`side_channel_tickets`] and the viewer's
+/// `x-cua-env-authorization` bearer.
 pub fn tickets_in(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec<String> {
     let mut found: Vec<String> = bearer_tickets(headers).map(str::to_owned).collect();
+    found.extend(side_channel_tickets(uri, headers));
+    found
+}
+
+/// The tickets a request carries outside its credential headers, which the
+/// machine gets whoever is signed in: the `ticket` query parameter and
+/// `cua.ticket.` / legacy `rcdp.v2.ticket.` WebSocket subprotocols.
+pub fn side_channel_tickets(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec<String> {
+    let mut found = Vec::new();
     for pair in uri.query().unwrap_or("").split('&') {
         if let Some(v) = pair.strip_prefix("ticket=") {
             found.push(percent_decode(v));

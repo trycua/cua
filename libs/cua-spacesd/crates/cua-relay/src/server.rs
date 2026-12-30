@@ -1391,6 +1391,9 @@ impl Relay {
                 .begin_register(who, id, name, allow, confirmed)?
         };
         let registered = self.directory.finish_register(pending).await?;
+        // Whoever the registration left out (of the allowlist, or as the id
+        // was removed and added again) loses their tickets with their access.
+        self.reauthorize(Some(&[id.to_owned()]));
         self.drop_machine(id);
         self.mesh.forget_static(self, id);
         Ok(registered)
@@ -3162,6 +3165,26 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
+/// What ends a client stream: a cut of the account that opened it, or of the
+/// other one whose ticket it was opened with.
+#[derive(Clone)]
+struct StreamCut {
+    account: CancellationToken,
+    ticket: Option<CancellationToken>,
+}
+
+impl StreamCut {
+    async fn cancelled(self) {
+        match self.ticket {
+            Some(ticket) => tokio::select! {
+                _ = self.account.cancelled() => {}
+                _ = ticket.cancelled() => {}
+            },
+            None => self.account.cancelled().await,
+        }
+    }
+}
+
 struct ActiveGuard(
     Arc<Machine>,
     Option<String>,
@@ -3202,8 +3225,9 @@ pub(crate) struct Authorized {
     pub(crate) phone: bool,
     /// The signed-in account (an account token).
     pub(crate) client: Option<AccountClient>,
-    /// The account a machine-minted ticket was issued to, when the request
-    /// carries one instead: its streams are cut with that account's.
+    /// The account the machine-minted ticket or signed link of the request
+    /// was issued to, if it carries one: its streams are cut with that
+    /// account's too.
     pub(crate) ticket_user: Option<String>,
     /// When the request was authorized.
     pub(crate) at: crate::grants::Stamp,
@@ -3391,6 +3415,43 @@ async fn authorize_account_client(
             ));
         }
     }
+    // Refuses tickets that were revoked, and notes whose the others are.
+    let mut check_tickets = |tickets: Vec<crate::grants::TicketInfo>| {
+        for ticket in tickets {
+            if !relay.ticket_allowed(id, &record, &ticket) {
+                auth_log::rejected(headers, Route::Proxy, Reason::TicketRevoked, None);
+                return Err(refuse(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    crate::grants::TICKET_REVOKED,
+                ));
+            }
+            if ticket
+                .device
+                .as_deref()
+                .is_some_and(|d| relay.devices.is_phone(d))
+            {
+                ticket_phone = true;
+            }
+            if !ticket.user.is_empty() {
+                ticket_user = Some(ticket.user);
+            }
+        }
+        // A transfer over a link is its account's: a revoke cuts it.
+        if let Some(link) = link.as_ref().filter(|l| !l.user.is_empty()) {
+            ticket_user = Some(link.user.clone());
+        }
+        Ok(())
+    };
+    let too_many_tickets = || {
+        refuse(
+            headers,
+            StatusCode::BAD_REQUEST,
+            GrpcCode::InvalidArgument,
+            "request must carry at most one ticket",
+        )
+    };
     let assertion = match &identity {
         Some(who) => {
             use crate::org_access::{OrgDecision, TeamsSource};
@@ -3497,6 +3558,19 @@ async fn authorize_account_client(
                     ThreadGrant::Granted { space, role, teams } => (role, teams, Some(space)),
                 },
             };
+            // The assertion takes the place of the credential headers only. The
+            // machine lets a ticket in for what it says, so a sign-in does not
+            // carry one past its revoke. Checked before this request is
+            // recorded, which would hide a change not acted on yet. A shared
+            // app may have a `ticket` parameter of its own: that is no ticket.
+            let tickets: Vec<_> = crate::grants::side_channel_tickets(request.uri(), headers)
+                .iter()
+                .filter_map(|t| crate::grants::parse_ticket(t))
+                .collect();
+            if tickets.len() + usize::from(link.is_some()) > 1 {
+                return Err(too_many_tickets());
+            }
+            check_tickets(tickets)?;
             match device_gate {
                 Ok(g) => {
                     // Through a team, the device also needs the team's
@@ -3653,41 +3727,14 @@ async fn authorize_account_client(
         {
             let tickets = crate::grants::tickets_in(request.uri(), headers);
             if tickets.len() + usize::from(link.is_some()) > 1 {
-                return Err(refuse(
-                    headers,
-                    StatusCode::BAD_REQUEST,
-                    GrpcCode::InvalidArgument,
-                    "request must carry at most one ticket",
-                ));
+                return Err(too_many_tickets());
             }
-            for ticket in tickets
-                .iter()
-                .filter_map(|t| crate::grants::parse_ticket(t))
-            {
-                if !relay.ticket_allowed(id, &record, &ticket) {
-                    auth_log::rejected(headers, Route::Proxy, Reason::TicketRevoked, None);
-                    return Err(refuse(
-                        headers,
-                        StatusCode::FORBIDDEN,
-                        GrpcCode::PermissionDenied,
-                        crate::grants::TICKET_REVOKED,
-                    ));
-                }
-                if ticket
-                    .device
-                    .as_deref()
-                    .is_some_and(|d| relay.devices.is_phone(d))
-                {
-                    ticket_phone = true;
-                }
-                if !ticket.user.is_empty() {
-                    ticket_user = Some(ticket.user);
-                }
-            }
-            // A transfer over a link is its account's: a revoke cuts it.
-            if let Some(link) = link.filter(|l| !l.user.is_empty()) {
-                ticket_user = Some(link.user);
-            }
+            check_tickets(
+                tickets
+                    .iter()
+                    .filter_map(|t| crate::grants::parse_ticket(t))
+                    .collect(),
+            )?;
             None
         }
         None => {
@@ -4393,8 +4440,17 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         crate::meter::allowance_header(*over, &relay.meter.config().upgrade_url)
     });
     let metered_user = metered_as.filter(|_| metered.is_some()).map(|w| w.user);
-    let stream_user = identity.as_ref().map(|w| w.user.clone()).or(ticket_user);
-    let cut = machine.cut_token(stream_user.as_deref(), phone_call);
+    let stream_user = identity
+        .as_ref()
+        .map(|w| w.user.clone())
+        .or_else(|| ticket_user.clone());
+    let ticket_user = ticket_user.filter(|t| Some(t) != stream_user.as_ref());
+    let cut = StreamCut {
+        account: machine.cut_token(stream_user.as_deref(), phone_call),
+        ticket: ticket_user
+            .as_deref()
+            .map(|user| machine.cut_token(Some(user), phone_call)),
+    };
     let guard = ActiveGuard(
         machine.clone(),
         identity.map(|w| w.user),
@@ -4404,7 +4460,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     // A revoke that landed between authorizing this request and taking
     // its cut token: its cut missed this stream, so refuse it here (the
     // guard undoes the counts).
-    if let Some(user) = &stream_user {
+    for user in stream_user.iter().chain(&ticket_user) {
         if relay.grants.revoked_since(&id, user, authorized_at) {
             return refuse(
                 request.headers(),
@@ -4828,15 +4884,16 @@ fn harden_machine_response(headers: &mut HeaderMap, forwarded_path: &str, phone:
 struct GuardedBody {
     inner: hyper::body::Incoming,
     _guard: Arc<ActiveGuard>,
-    cut: std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
+    cut: futures_util::future::BoxFuture<'static, ()>,
 }
 
 impl GuardedBody {
-    fn new(inner: hyper::body::Incoming, guard: Arc<ActiveGuard>, cut: CancellationToken) -> Self {
+    fn new(inner: hyper::body::Incoming, guard: Arc<ActiveGuard>, cut: StreamCut) -> Self {
         Self {
             inner,
             _guard: guard,
-            cut: Box::pin(cut.cancelled_owned()),
+            // Stays ready: a body may be polled again after its error.
+            cut: Box::pin(futures_util::future::maybe_done(cut.cancelled())),
         }
     }
 }

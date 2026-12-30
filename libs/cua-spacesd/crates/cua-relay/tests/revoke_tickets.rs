@@ -14,6 +14,7 @@ use cua_relay::server::{Relay, RelayConfig};
 use futures_util::{SinkExt as _, StreamExt as _};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -89,20 +90,43 @@ impl Env {
             .token(user, Some(&format!("{user}@example.com")), "cua-relay", 600)
     }
 
-    /// Registers and joins a machine owned by `owner` whose `/media` is an
-    /// echo WebSocket (standing in for spacesd's media socket).
+    /// Registers and joins a new machine owned by `owner` ([`Self::join`]).
     async fn machine(&self, owner: &str) -> String {
+        let id = format!("space-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let token = self.register(&id, owner, json!({})).await;
+        self.join(&id, token).await;
+        id
+    }
+
+    /// Registers machine `id` (again) with the fields of `more`; returns its
+    /// new machine token.
+    async fn register(&self, id: &str, owner: &str, more: Value) -> String {
+        let mut body = json!({"id": id, "name": "shared space"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let (s, reg) = self
+            .send(reqwest::Method::POST, "/v1/machines", owner, body)
+            .await;
+        assert!(s.is_success(), "{s} {reg}");
+        reg["machine_token"].as_str().unwrap().to_owned()
+    }
+
+    /// Joins machine `id`, whose `/media` is an echo WebSocket (standing in
+    /// for spacesd's media socket).
+    async fn join(&self, id: &str, token: String) {
         let app = axum::Router::new()
             .route(
                 "/media",
                 axum::routing::get(|ws: axum::extract::ws::WebSocketUpgrade| async move {
-                    ws.on_upgrade(|mut socket| async move {
-                        while let Some(Ok(m)) = socket.recv().await {
-                            if socket.send(m).await.is_err() {
-                                break;
+                    ws.protocols(["rcdp.v2"])
+                        .on_upgrade(|mut socket| async move {
+                            while let Some(Ok(m)) = socket.recv().await {
+                                if socket.send(m).await.is_err() {
+                                    break;
+                                }
                             }
-                        }
-                    })
+                        })
                 }),
             )
             .fallback(|| async { "ok" });
@@ -111,34 +135,21 @@ impl Env {
         tokio::spawn(async move {
             let _ = axum::serve(local, app).await;
         });
-        let id = format!("space-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-        let reg: Value = self
-            .http
-            .post(format!("{}/v1/machines", self.base))
-            .bearer_auth(self.token(owner))
-            .json(&json!({"id": id, "name": "shared space"}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
         let mut join = cua_relay::client::JoinConfig::new(
             self.base.replace("http://", "ws://"),
-            reg["machine_token"].as_str().unwrap().to_owned(),
-            id.clone(),
+            token,
+            id.to_owned(),
             local_addr,
         );
         join.heartbeat = Duration::from_secs(2);
         tokio::spawn(cua_relay::client::run(join, self.stop.clone()));
         for _ in 0..200 {
-            if self.relay.machine_ids().contains(&id) {
-                break;
+            if self.relay.machine_ids().iter().any(|m| m == id) {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(self.relay.machine_ids().contains(&id), "machine joined");
-        id
+        panic!("{id} did not join");
     }
 
     async fn send(
@@ -177,11 +188,34 @@ impl Env {
 
     /// Opens the media WebSocket with a ticket; `Err(status)` if refused.
     async fn media(&self, id: &str, ticket: &str) -> Result<Ws, u16> {
-        let url = format!(
-            "{}/m/{id}/media?ticket={ticket}",
+        self.attach(id, &format!("?ticket={ticket}"), None, None)
+            .await
+    }
+
+    /// Opens the media WebSocket with this query, subprotocol and, signed in
+    /// as `user`, account token; `Err(status)` if refused.
+    async fn attach(
+        &self,
+        id: &str,
+        query: &str,
+        protocol: Option<String>,
+        user: Option<&str>,
+    ) -> Result<Ws, u16> {
+        let mut request = format!(
+            "{}/m/{id}/media{query}",
             self.base.replace("http://", "ws://")
-        );
-        match tokio_tungstenite::connect_async(url).await {
+        )
+        .into_client_request()
+        .unwrap();
+        let headers = request.headers_mut();
+        if let Some(protocol) = protocol {
+            headers.insert("sec-websocket-protocol", protocol.parse().unwrap());
+        }
+        if let Some(user) = user {
+            let bearer = format!("Bearer {}", self.token(user));
+            headers.insert("authorization", bearer.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
             Ok((ws, _)) => Ok(ws),
             Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
             Err(e) => panic!("media connect: {e}"),
@@ -415,6 +449,120 @@ async fn an_editor_turned_viewer_loses_its_editor_sessions_only() {
     assert!(alive(&mut ada_ws).await);
     assert_eq!(env.call(&id, "bob").await, StatusCode::OK, "still a viewer");
     assert_eq!(env.media(&id, &editor_ticket).await.err(), Some(403));
+    env.stop.cancel();
+}
+
+/// The machine lets a ticket in for what it says, whoever is signed in next
+/// to it: an account token must not carry a ticket past its revoke.
+#[tokio::test]
+async fn a_sign_in_does_not_carry_a_revoked_ticket() {
+    let env = Env::start().await;
+    let id = env.machine("ada").await;
+    let url = format!("/v1/machines/{id}");
+    let share = |body: Value| env.send(reqwest::Method::PATCH, &url, "ada", body);
+    share(json!({"allow": ["bob@example.com", "carol@example.com"]})).await;
+    for user in ["ada", "bob", "carol"] {
+        assert_eq!(env.call(&id, user).await, StatusCode::OK, "{user}");
+    }
+    let old = Some(now_secs() - 1);
+    let (bobs, carols) = (ticket("bob", old), ticket("carol", old));
+    let query = |t: &str| format!("?ticket={t}");
+    // While both stand, a sign-in next to a ticket changes nothing.
+    for (t, user) in [(&bobs, "bob"), (&bobs, "ada"), (&carols, "carol")] {
+        let opened = env.attach(&id, &query(t), None, Some(user)).await;
+        assert!(opened.is_ok(), "{user}");
+    }
+
+    // Bob may only watch from now on: his editor's ticket is over, with his
+    // own sign-in, somebody else's or none, wherever it is carried.
+    share(json!({"allow": ["carol@example.com"], "viewers": ["bob@example.com"]})).await;
+    assert_eq!(env.call(&id, "bob").await, StatusCode::OK, "still a viewer");
+    for user in [None, Some("bob"), Some("ada")] {
+        let refused = env.attach(&id, &query(&bobs), None, user).await;
+        assert_eq!(refused.err(), Some(403), "query, {user:?}");
+        let protocol = Some(format!("rcdp.v2, cua.ticket.{bobs}"));
+        let refused = env.attach(&id, "", protocol, user).await;
+        assert_eq!(refused.err(), Some(403), "subprotocol, {user:?}");
+    }
+    assert!(env
+        .attach(&id, &query(&carols), None, Some("carol"))
+        .await
+        .is_ok());
+    // A parameter of that name that is no ticket is none of the relay's.
+    let other = env
+        .attach(&id, "?ticket=st-1&ticket=st-2", None, Some("carol"))
+        .await;
+    assert!(other.is_ok());
+    env.stop.cancel();
+}
+
+/// A session opened with one account's ticket under another's sign-in ends
+/// with either account's access.
+#[tokio::test]
+async fn a_session_is_cut_with_the_account_of_its_ticket() {
+    let env = Env::start().await;
+    let id = env.machine("ada").await;
+    let url = format!("/v1/machines/{id}");
+    let share = |body: Value| env.send(reqwest::Method::PATCH, &url, "ada", body);
+    share(json!({"allow": ["bob@example.com", "carol@example.com"]})).await;
+    for user in ["ada", "bob", "carol"] {
+        assert_eq!(env.call(&id, user).await, StatusCode::OK, "{user}");
+    }
+    let open = |of: &'static str, user: &'static str| {
+        let (env, id) = (&env, &id);
+        async move {
+            let query = format!("?ticket={}", ticket(of, None));
+            env.attach(id, &query, None, Some(user)).await.unwrap()
+        }
+    };
+    let mut bobs_ticket = open("bob", "ada").await;
+    let mut bobs_sign_in = open("ada", "bob").await;
+    let mut carols = open("carol", "carol").await;
+    let mut both = open("carol", "ada").await;
+    share(json!({"allow": ["carol@example.com"]})).await;
+    assert!(closed(&mut bobs_sign_in, Duration::from_secs(3)).await);
+    assert!(closed(&mut bobs_ticket, Duration::from_secs(3)).await);
+    assert!(alive(&mut carols).await && alive(&mut both).await);
+    env.stop.cancel();
+}
+
+/// Registering a computer again can take people off its allowlist, like a
+/// `PATCH`: their tickets stay refused when it is shared with them again.
+#[tokio::test]
+async fn registering_again_without_a_guest_revokes_its_tickets() {
+    let env = Env::start().await;
+    let id = env.machine("ada").await;
+    let url = format!("/v1/machines/{id}");
+    let share = json!({"allow": ["bob@example.com", "carol@example.com"]});
+    env.send(reqwest::Method::PATCH, &url, "ada", share.clone())
+        .await;
+    for user in ["bob", "carol"] {
+        assert_eq!(env.call(&id, user).await, StatusCode::OK, "{user}");
+    }
+    let old = Some(now_secs() - 1);
+    let (bobs, carols) = (ticket("bob", old), ticket("carol", old));
+    assert!(env.media(&id, &bobs).await.is_ok());
+
+    let token = env
+        .register(&id, "ada", json!({"allow": ["carol@example.com"]}))
+        .await;
+    env.join(&id, token).await;
+    env.send(reqwest::Method::PATCH, &url, "ada", share.clone())
+        .await;
+    assert_eq!(env.call(&id, "bob").await, StatusCode::OK, "shared again");
+    assert_eq!(env.media(&id, &bobs).await.err(), Some(403));
+    assert!(env.media(&id, &carols).await.is_ok(), "carol never left");
+
+    // Removed from the account and added again: nobody kept access.
+    let (s, _) = env
+        .send(reqwest::Method::DELETE, &url, "ada", json!({}))
+        .await;
+    assert!(s.is_success(), "{s}");
+    let token = env.register(&id, "ada", json!({})).await;
+    env.join(&id, token).await;
+    env.send(reqwest::Method::PATCH, &url, "ada", share).await;
+    assert_eq!(env.call(&id, "carol").await, StatusCode::OK);
+    assert_eq!(env.media(&id, &carols).await.err(), Some(403));
     env.stop.cancel();
 }
 

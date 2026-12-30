@@ -2,7 +2,8 @@
 //! cannot be reached (asleep, off the LAN): in your S3 bucket, or in a
 //! folder every host mounts (your Cua Volume, a NAS share). The bake host
 //! publishes it once; every other host fetches the files it lacks from
-//! there, resuming and verifying them like a LAN copy.
+//! there, resuming and verifying them like a LAN copy. Others may write to that
+//! folder (a Space that mounts it, another host): a link in it is never followed.
 //!
 //! Layout under the prefix:
 //!
@@ -18,8 +19,8 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 
 use crate::pull::BlobSource;
-use crate::store::{Store, TempFile};
-use crate::{Error, Manifest, Progress, ProgressFn, Result, valid_sha};
+use crate::store::Store;
+use crate::{Error, Manifest, Progress, ProgressFn, Result, folder, valid_sha};
 
 /// Bytes read per range request.
 const CHUNK: u64 = 8 << 20;
@@ -68,35 +69,52 @@ impl DirStore {
         DirStore { root }
     }
 
-    fn path(&self, key: &str) -> Result<PathBuf> {
+    /// Runs `f` on the folder and the steps of `key` in it, off the async
+    /// threads (a share may be slow to answer).
+    async fn at<T: Send + 'static>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&Path, &[&str]) -> std::io::Result<T> + Send + 'static,
+    ) -> Result<T> {
         if key
             .split('/')
             .any(|c| c.is_empty() || c == "." || c == "..")
         {
             return Err(Error::Invalid(format!("bad key {key:?}")));
         }
-        Ok(self.root.join(key))
+        let (root, steps) = (self.root.clone(), key.to_string());
+        let done = tokio::task::spawn_blocking(move || {
+            let steps: Vec<&str> = steps.split('/').collect();
+            f(&root, &steps)
+        });
+        done.await
+            .map_err(std::io::Error::other)?
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    Error::NotFound(format!("{key} in {}", self.root.display()))
+                }
+                std::io::ErrorKind::InvalidInput => {
+                    Error::Denied(format!("{key} in {}: {e}", self.root.display()))
+                }
+                _ => Error::Unavailable(format!("{}: {e}", self.root.display())),
+            })
+    }
+
+    async fn open(&self, key: &str) -> Result<tokio::fs::File> {
+        self.at(key, folder::open).await.map(Into::into)
     }
 
     /// Writes `from` to `key`: whole or not at all, also after a power cut.
     /// Owner-only, as a manifest holds the guest token and a file the memory
     /// of a guest.
     async fn write(&self, key: &str, mut from: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
-        let p = self.path(key)?;
-        if let Some(d) = p.parent() {
-            tokio::fs::create_dir_all(d).await?;
-        }
-        let tmp = TempFile::beside(&p, "part");
-        let mut o = tokio::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        o.mode(0o600);
-        let mut f = o.open(tmp.path()).await?;
+        let (f, pending) = self.at(key, folder::create).await?;
+        let mut f = tokio::fs::File::from_std(f);
         tokio::io::copy(&mut from, &mut f).await?;
         f.flush().await?;
         f.sync_all().await?;
         drop(f);
-        tmp.keep(&p)?;
+        pending.keep()?;
         Ok(())
     }
 }
@@ -104,34 +122,25 @@ impl DirStore {
 #[async_trait::async_trait]
 impl ObjectStore for DirStore {
     async fn head(&self, key: &str) -> Result<Option<u64>> {
-        match tokio::fs::metadata(self.path(key)?).await {
-            Ok(m) => Ok(Some(m.len())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Error::Unavailable(format!("{}: {e}", self.root.display()))),
+        match self.open(key).await {
+            Ok(f) => Ok(Some(f.metadata().await?.len())),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
     async fn get(&self, key: &str) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        let read = async {
-            let f = tokio::fs::File::open(self.path(key)?).await?;
-            Ok(f.take(MAX_SMALL + 1).read_to_end(&mut out).await?)
-        };
-        match read.await {
+        let f = self.open(key).await?;
+        match f.take(MAX_SMALL + 1).read_to_end(&mut out).await {
             Ok(n) if n as u64 > MAX_SMALL => Err(too_big(key, MAX_SMALL)),
             Ok(_) => Ok(out),
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                Err(Error::NotFound(format!("{key} in {}", self.root.display())))
-            }
-            Err(Error::Io(e)) => Err(Error::Unavailable(format!("{}: {e}", self.root.display()))),
-            Err(e) => Err(e),
+            Err(e) => Err(Error::Unavailable(format!("{}: {e}", self.root.display()))),
         }
     }
 
     async fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let mut f = tokio::fs::File::open(self.path(key)?)
-            .await
-            .map_err(|e| Error::Unavailable(format!("{}: {e}", self.root.display())))?;
+        let mut f = self.open(key).await?;
         f.seek(std::io::SeekFrom::Start(offset)).await?;
         let mut out = Vec::with_capacity(len as usize);
         f.take(len).read_to_end(&mut out).await?;
@@ -147,9 +156,9 @@ impl ObjectStore for DirStore {
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        match tokio::fs::remove_file(self.path(key)?).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-            _ => Ok(()),
+        match self.at(key, folder::remove).await {
+            Err(Error::NotFound(_)) => Ok(()),
+            r => r,
         }
     }
 }
@@ -958,5 +967,93 @@ mod tests {
             S3Store::new(&S3Location::default()).await,
             Err(Error::Invalid(_))
         ));
+    }
+
+    /// Whoever can write to the shared folder (a Space that mounts it) cannot
+    /// have this host read its own files through a link there, nor say what
+    /// is in them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_in_the_shared_folder_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let (root, host) = (d.path().join("vol"), d.path().join("host"));
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        vol.publish(&a, &m, None).await.unwrap();
+        // The host's own file, as long as the blob it stands in for.
+        std::fs::create_dir(&host).unwrap();
+        std::fs::write(host.join("key"), b"s3cr!").unwrap();
+        let sha = &m.files[0].sha256;
+        let blob = root.join("blobs").join(sha);
+        std::fs::remove_file(&blob).unwrap();
+        symlink(host.join("key"), &blob).unwrap();
+        let partial = d.path().join("partial");
+        let e = vol.fetch(sha, 5, &partial, &|_| ()).await.unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
+        assert!(!partial.exists(), "the host's file was copied");
+        // Nor through a link in a directory's place.
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::remove_dir(root.join("blobs")).unwrap();
+        std::fs::write(host.join(sha), b"s3cr!").unwrap();
+        symlink(&host, root.join("blobs")).unwrap();
+        let e = vol.fetch(sha, 5, &partial, &|_| ()).await.unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
+        assert!(!partial.exists(), "the host's file was copied");
+        // The folder itself may be one.
+        symlink(&root, d.path().join("mounted")).unwrap();
+        let vol = FallbackStore::dir(d.path().join("mounted").to_str().unwrap());
+        assert_eq!(vol.manifest_by_name("w0").await.unwrap(), m);
+    }
+
+    /// Publishing never writes outside the shared folder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn publishing_does_not_follow_a_link_out_of_the_shared_folder() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let (root, host) = (d.path().join("vol"), d.path().join("host"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&host).unwrap();
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        for dir in ["blobs", "manifests", "names"] {
+            symlink(&host, root.join(dir)).unwrap();
+            let e = vol.publish(&a, &m, None).await.unwrap_err();
+            assert!(matches!(e, Error::Denied(_)), "{dir}: {e}");
+            let wrote = std::fs::read_dir(&host).unwrap().count();
+            assert_eq!(wrote, 0, "{dir}: written outside the folder");
+            std::fs::remove_file(root.join(dir)).unwrap();
+        }
+        // A link in a file's place is replaced, not written through.
+        std::fs::write(host.join("key"), b"private").unwrap();
+        std::fs::create_dir_all(root.join("names")).unwrap();
+        symlink(host.join("key"), root.join("names/w0")).unwrap();
+        vol.publish(&a, &m, None).await.unwrap();
+        assert_eq!(std::fs::read(host.join("key")).unwrap(), b"private");
+        assert_eq!(vol.manifest_by_name("w0").await.unwrap(), m);
+    }
+
+    /// A pipe left in a file's place has no writer: a pull does not wait for
+    /// one for ever.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pipe_in_the_shared_folder_does_not_hold_a_pull() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("names")).unwrap();
+        let pipe = d.path().join("names/w0");
+        let c = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a C string, for the length of the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let vol = FallbackStore::dir(d.path().to_str().unwrap());
+        let second = std::time::Duration::from_secs(1);
+        let r = tokio::time::timeout(second, vol.manifest_by_name("w0")).await;
+        // A writer that comes and goes lets a reader still waiting end.
+        let _ = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe);
+        let e = r.expect("it waits for a writer").unwrap_err();
+        assert!(matches!(e, Error::Denied(_)), "{e}");
     }
 }

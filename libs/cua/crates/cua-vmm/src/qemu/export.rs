@@ -249,6 +249,19 @@ impl QemuRuntime {
         st.paused = false;
         st.restore_from = None;
         st.last_start = None;
+        // The run and the create it was taken from are the other host's: here
+        // the same numbers, paths and ids are another VM's.
+        st.netns = false;
+        st.pasta_pid = None;
+        st.gateway_control = None;
+        st.ram_file = None;
+        st.create_id = None;
+        if let Some(m) = &mut st.memory {
+            // Every fork of it reads this memory, and it is no golden
+            // snapshot of this host's.
+            m.golden = false;
+            m.one_shot = false;
+        }
         self.save(&st)
     }
 
@@ -774,6 +787,54 @@ mod tests {
                 assert!(bytes() == before, "{rebase:?} changed a layer");
             }
         }
+    }
+
+    /// A copied checkpoint says nothing about this host: not which process
+    /// serves its network, not whose create it is, and not that its memory
+    /// may be thrown away after one fork. (No `qemu-img`: one disk layer.)
+    #[tokio::test]
+    async fn an_import_brings_no_run_of_the_other_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = std::fs::canonicalize(tmp.path()).unwrap();
+        let r = QemuRuntime::new(super::super::QemuConfig {
+            root: tmp.join("qemu"),
+            identity: Some(std::sync::Arc::new(Ident)),
+            ..Default::default()
+        });
+        let Some(abi) = r.restorable_abis().into_iter().next() else {
+            eprintln!("this host restores no QEMU checkpoints; skipping");
+            return;
+        };
+        let own = r.imported_dir("one");
+        std::fs::create_dir_all(&own).unwrap();
+        let disk = own.join("disk.qcow2");
+        Qcow2::default().write(&disk);
+        std::fs::write(own.join("state.mig"), b"some bytes").unwrap();
+        let theirs = state(
+            "x",
+            &disk,
+            serde_json::json!({
+                "accel": abi.split('/').nth(1).unwrap(),
+                "netns": true, "pasta_pid": 4242, "create_id": "a-create-here",
+                "gateway_control": "unix:///tmp/theirs.sock", "ram_file": "/etc/hosts",
+                "memory": {"dir": own, "golden": true, "one_shot": true},
+            }),
+        );
+        let theirs = serde_json::to_value(&theirs).unwrap();
+        r.import("ck", theirs, vec![]).await.unwrap();
+        let st = r.load("ck").unwrap();
+        let m = st.memory.as_ref().unwrap();
+        assert!(!m.golden && !m.one_shot, "{m:?}");
+        assert!(!st.netns, "{st:?}");
+        assert_eq!(
+            (
+                st.pasta_pid,
+                &st.gateway_control,
+                &st.ram_file,
+                &st.create_id
+            ),
+            (None, &None, &None, &None)
+        );
     }
 
     /// Real qemu-img, nothing booted: a checkpoint's disk chain is

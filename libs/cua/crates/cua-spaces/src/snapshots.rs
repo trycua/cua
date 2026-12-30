@@ -22,7 +22,9 @@ use std::sync::{Arc, LazyLock};
 
 use cua_proto::env::v1 as pb;
 use cua_snapshot_sync as sync;
+use cua_snapshot_sync::pull::NamedBy;
 use cua_snapshot_sync::store::Store;
+use cua_vmm::network::NetworkSettings;
 
 use crate::spaces::Spaces;
 use crate::{Error, Result};
@@ -73,6 +75,31 @@ pub async fn fallback_store(
         return Ok(Some(sync::fallback::FallbackStore::dir(fb.dir.trim())));
     }
     Ok(None)
+}
+
+/// The network settings forks of checkpoint `m` may start with: those in its
+/// record and those in its engine's state (the state's win when it has some),
+/// with what an earlier Cua kept there instead.
+pub(crate) fn networks_of(m: &sync::Manifest) -> Result<Vec<NetworkSettings>> {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        #[serde(default)]
+        network: Option<NetworkSettings>,
+        #[serde(default)]
+        egress: Option<cua_vmm::egress::EgressPolicy>,
+        #[serde(default)]
+        restrict_network: bool,
+    }
+    let rec: cua_sandbox_core::CheckpointRecord = serde_json::from_value(m.record.clone())?;
+    let kept: Kept = serde_json::from_value(m.vmm.clone())?;
+    let lists = kept.egress.unwrap_or_default();
+    Ok(rec
+        .template
+        .network_settings()?
+        .into_iter()
+        .chain(kept.network)
+        .chain([NetworkSettings::from_legacy(&lists, kept.restrict_network)])
+        .collect())
 }
 
 /// A local checkpoint as a host reports it (`HostSnapshot`), without its
@@ -252,11 +279,13 @@ impl Spaces {
     /// of the snapshot `name` published to the fallback) this machine does
     /// not have, from `sources` in order and then the fallback, each
     /// verified; then it becomes local checkpoint `name`. A checkpoint of
-    /// that name that is the same snapshot is kept as it is.
+    /// that name that is the same snapshot is kept as it is. `by` is who
+    /// named the sources.
     pub async fn pull_snapshot(
         &self,
         manifest: Option<sync::Manifest>,
         name: &str,
+        by: NamedBy,
         sources: &[pb::SnapshotSource],
         fallback: Option<&pb::SnapshotFallback>,
         progress: Option<sync::ProgressFn>,
@@ -324,7 +353,8 @@ impl Spaces {
         let mut srcs: Vec<Arc<dyn sync::pull::BlobSource>> = Vec::new();
         for s in sources {
             srcs.push(Arc::new(
-                sync::pull::HttpSource::new(
+                sync::pull::HttpSource::named_by(
+                    by,
                     &s.url,
                     &s.grant,
                     if s.name.is_empty() { &s.url } else { &s.name },

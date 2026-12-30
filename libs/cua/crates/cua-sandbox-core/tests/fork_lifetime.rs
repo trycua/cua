@@ -301,6 +301,22 @@ async fn an_imported_checkpoint_with_a_lifetime_loses_it() {
     w.assert_own("f1");
 }
 
+/// The forks that hold a checkpoint on the host it is copied from are not
+/// here: nothing here would ever release it for them.
+#[tokio::test]
+async fn an_imported_checkpoint_is_not_held_by_the_other_hosts_forks() {
+    let w = world(LocalExpiry::Delete);
+    let mut theirs = w.legacy_checkpoint("theirs");
+    theirs.release_with_forks = true;
+    theirs.holders = ["fork-over-there".to_string()].into();
+    let imported = w.sbx.import_checkpoint("ours", theirs, Value::Null, vec![]);
+    let rec = imported.await.unwrap();
+    assert!(rec.release_with_forks);
+    assert!(rec.holders.is_empty(), "{:?}", rec.holders);
+    let kept = w.sbx.checkpoint_record("ours").unwrap();
+    assert!(kept.holders.is_empty(), "{:?}", kept.holders);
+}
+
 #[tokio::test]
 async fn a_fork_can_be_given_a_lifetime_of_its_own() {
     let w = world(LocalExpiry::Suspend);

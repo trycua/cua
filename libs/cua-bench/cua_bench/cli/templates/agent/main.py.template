@@ -18,7 +18,7 @@ async def main():
     - CUA_MODEL: Model to use (optional)
     - CUA_MAX_STEPS: Maximum steps (optional)
     """
-    from cua_bench.sessions import RemoteDesktopSession
+    from cua_bench.computers import RemoteDesktopSession
 
     # Get config from environment
     api_url = os.environ.get("CUA_ENV_API_URL")
@@ -62,7 +62,7 @@ async def main():
     session = RemoteDesktopSession(api_url=api_url)
 
     try:
-        await session.connect()
+        await session.start()
         print("Connected to environment")
 
         # Import and run agent

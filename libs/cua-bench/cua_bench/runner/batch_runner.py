@@ -14,7 +14,7 @@ import asyncio
 import json
 import time
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
@@ -241,7 +241,7 @@ class BatchRunner:
                 return result
             retries += 1
             delay = min(60.0, self.retry_backoff_s * 2 ** (retries - 1))
-            with task_log(job.output_dir / "run.log"):
+            with suppress(OSError), task_log(job.output_dir / "run.log"):
                 print(f"\n↻ Retrying {job.name} ({retries}/{self.retries}) in {delay:.0f}s")
             await asyncio.sleep(delay)
 
@@ -269,8 +269,24 @@ class BatchRunner:
         result._setup_started = None  # type: ignore[attr-defined]
         result._timing = {}  # type: ignore[attr-defined]
         result._error_obj = None  # type: ignore[attr-defined]
-        agent_started = False
         started = time.monotonic()
+        try:
+            await self._run_logged(job, result, started)
+        except OSError as error:
+            # Its directory or log cannot be written (a full disk, a file in the
+            # way): this variant has failed, the others go on.
+            result.status = "failed"
+            result.error = explain_error(error, spec, target)
+            result._error_obj = error  # type: ignore[attr-defined]
+        self._finish(job, result, started)
+        return result
+
+    async def _run_logged(self, job: Job, result: JobResult, started: float) -> None:
+        """Run the variant with its output in ``run.log`` and record the outcome."""
+        from ..results import _now_utc
+
+        target, spec = self.target, job.spec
+        agent_started = False
         job.output_dir.mkdir(parents=True, exist_ok=True)
         # An earlier run in the same --output-dir (or the attempt being retried)
         # left its result here. If this one is killed, that must not pass for its own.
@@ -329,15 +345,20 @@ class BatchRunner:
                 else:
                     result.error = f"agent failure: {episode.failure_mode}"
                     print(f"\n✗ Task failed: {result.error}")
-            except asyncio.CancelledError:
-                result.status = "cancelled"
-                result.error = "cancelled"
-                print("\n✗ Task cancelled (sandbox released)")
-                self._finish(job, result, started)
-                raise
             # One variant never stops the batch. Task code runs in this process,
             # so its sys.exit() arrives here too.
-            except (Exception, SystemExit) as error:  # noqa: BLE001
+            except (Exception, SystemExit, asyncio.CancelledError) as error:  # noqa: BLE001
+                # Task code may also raise CancelledError itself (it awaited
+                # something it had cancelled); nobody cancelled the variant then.
+                if (
+                    isinstance(error, asyncio.CancelledError)
+                    and asyncio.current_task().cancelling()
+                ):
+                    result.status = "cancelled"
+                    result.error = "cancelled"
+                    print("\n✗ Task cancelled (sandbox released)")
+                    self._finish(job, result, started)
+                    raise
                 result.error = explain_error(error, spec, target)
                 result._error_obj = error  # type: ignore[attr-defined]
                 result._retryable = not (  # type: ignore[attr-defined]
@@ -345,8 +366,6 @@ class BatchRunner:
                 )
                 traceback.print_exc()
                 print(f"\n✗ Task failed: {result.error}")
-        self._finish(job, result, started)
-        return result
 
     def _finish(self, job: Job, result: JobResult, started: float) -> None:
         from ..results import _now_utc, harbor_trial_fields

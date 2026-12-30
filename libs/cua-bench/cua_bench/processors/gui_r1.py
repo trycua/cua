@@ -111,17 +111,12 @@ class GuiR1Processor(BaseProcessor):
                 continue
 
             # Extract bbox
-            try:
-                x = float(tag.get("data-bbox-x"))
-                y = float(tag.get("data-bbox-y"))
-                w = float(tag.get("data-bbox-width"))
-                h = float(tag.get("data-bbox-height"))
-                bbox = {"x": x, "y": y, "width": w, "height": h}
-            except (TypeError, ValueError):
+            bbox = self._bbox_of(tag)
+            if bbox is None:
                 continue
 
             # Deduplicate by aria_label + bbox
-            key = (aria_label, x, y, w, h)
+            key = (aria_label, *bbox.values())
             if key in seen:
                 continue
             seen.add(key)
@@ -140,16 +135,11 @@ class GuiR1Processor(BaseProcessor):
                 if tag.get("data-bbox-center-hit") != "true":
                     continue
 
-                try:
-                    x = float(tag.get("data-bbox-x"))
-                    y = float(tag.get("data-bbox-y"))
-                    w = float(tag.get("data-bbox-width"))
-                    h = float(tag.get("data-bbox-height"))
-                    bbox = {"x": x, "y": y, "width": w, "height": h}
-                except (TypeError, ValueError):
+                bbox = self._bbox_of(tag)
+                if bbox is None:
                     continue
 
-                key = (instruction, x, y, w, h)
+                key = (instruction, *bbox.values())
                 if key in seen:
                     continue
                 seen.add(key)

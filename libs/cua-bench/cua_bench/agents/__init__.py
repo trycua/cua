@@ -66,7 +66,7 @@ def get_agent(name: str, config_loader: "ConfigLoader | None" = None) -> type[Ba
     # Check local registry first (from .cua/agents.yaml)
     if config_loader:
         agent_entry = config_loader.get_agent_by_name(name)
-        if agent_entry:
+        if agent_entry and agent_entry.import_path:
             try:
                 return load_agent_from_path(agent_entry.import_path)
             except (ValueError, ImportError, AttributeError) as e:

@@ -390,11 +390,16 @@ def cmd_run_dataset(args) -> int:
 
 
 def _cmd_execute(args, kind: str) -> int:
+    from cua_bench.config import ConfigError
     from cua_bench.sessions import manager, process
     from cua_bench.targets import TargetError
 
     _load_dotenv()
-    args = _apply_config_defaults_for_task(args)
+    try:
+        args = _apply_config_defaults_for_task(args)
+    except ConfigError as error:
+        print(f"{RED}Error: {error}{RESET}")
+        return 1
 
     if getattr(args, "dev_paths", None):
         print(

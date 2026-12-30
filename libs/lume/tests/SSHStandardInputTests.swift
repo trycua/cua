@@ -122,6 +122,20 @@ struct SSHStandardInputTests {
         #expect(result.output == "[own] one\n")
     }
 
+    @Test("words that only end in sudo are left alone", arguments: [
+        "visudo -cf /tmp/rules", "cat /etc/pam.d/sudo | head -1", "/usr/sbin/visudo -c",
+    ])
+    func otherWords(text: String) throws {
+        let (plain, noInput) = HealthCheckRunner.remoteCommand(text, password: "x")
+        #expect(plain == text)
+        #expect(noInput == nil)
+
+        let (_, input) = HealthCheckRunner.remoteCommand(
+            "sudo one; /usr/bin/sudo two; \(text)", password: "x")
+        let script = String(decoding: try #require(input), as: UTF8.self)
+        #expect(script.contains("\nsudo -A one; /usr/bin/sudo -A two; \(text)\n"))
+    }
+
     @Test("a command without sudo runs unchanged")
     func plainCommand() {
         let (command, input) = HealthCheckRunner.remoteCommand("touch /tmp/a", password: "x")

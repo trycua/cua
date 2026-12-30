@@ -151,13 +151,13 @@ final class HTTPChannelHandler: ChannelInboundHandler {
             setDeadline(limits.requestTimeout, context)
             let declared = head.headers.first(name: "Content-Length").flatMap { Int($0) } ?? 0
             if declared > limits.maxBodyBytes {
-                refuseBody(context)
+                refuseBody(of: head, context)
             } else {
                 state = .receiving(head)
             }
-        case (.body(var part), .receiving):
+        case (.body(var part), .receiving(let head)):
             if part.readableBytes > limits.maxBodyBytes - body.readableBytes {
-                refuseBody(context)
+                refuseBody(of: head, context)
             } else {
                 body.writeBuffer(&part)
             }
@@ -178,7 +178,7 @@ final class HTTPChannelHandler: ChannelInboundHandler {
         context.close(promise: nil)
     }
 
-    private func refuseBody(_ context: ChannelHandlerContext) {
+    private func refuseBody(of head: HTTPRequestHead, _ context: ChannelHandlerContext) {
         state = .refused
         body = ByteBuffer()
         // The deadline set at the head still ends the connection.
@@ -189,7 +189,7 @@ final class HTTPChannelHandler: ChannelInboundHandler {
                 body: try? JSONEncoder().encode(
                     APIError(
                         message: "The request body exceeds \(limits.maxBodyBytes) bytes"))),
-            keepAlive: false, context)
+            to: head, keepAlive: false, context)
     }
 
     private func answer(_ head: HTTPRequestHead, _ context: ChannelHandlerContext) {
@@ -212,7 +212,7 @@ final class HTTPChannelHandler: ChannelInboundHandler {
         promise.futureResult.assumeIsolated().whenSuccess { response in
             guard context.channel.isActive else { return }
             self.setDeadline(self.limits.responseTimeout, context)
-            self.write(response, keepAlive: head.isKeepAlive, context).assumeIsolated()
+            self.write(response, to: head, keepAlive: head.isKeepAlive, context).assumeIsolated()
                 .whenComplete { _ in
                     guard context.channel.isActive else { return }
                     guard head.isKeepAlive else {
@@ -226,11 +226,12 @@ final class HTTPChannelHandler: ChannelInboundHandler {
         }
     }
 
-    /// Writes `response`, after which the next request may arrive when
-    /// `keepAlive`.
+    /// Writes `response` to the request `head`, after which the next request
+    /// may arrive when `keepAlive`.
     @discardableResult
     private func write(
-        _ response: HTTPResponse, keepAlive: Bool, _ context: ChannelHandlerContext
+        _ response: HTTPResponse, to head: HTTPRequestHead, keepAlive: Bool,
+        _ context: ChannelHandlerContext
     ) -> EventLoopFuture<Void> {
         var headers = HTTPHeaders(response.headers.map { ($0.key, $0.value) })
         headers.replaceOrAdd(name: "Content-Length", value: "\(response.body?.count ?? 0)")
@@ -239,7 +240,9 @@ final class HTTPChannelHandler: ChannelInboundHandler {
         context.write(
             wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: status, headers: headers))),
             promise: nil)
-        if let body = response.body {
+        // The client of a HEAD request reads no body, whatever Content-Length
+        // says: it would take one for the start of the next response.
+        if let body = response.body, head.method != .HEAD {
             context.write(
                 wrapOutboundOut(.body(.byteBuffer(context.channel.allocator.buffer(bytes: body)))),
                 promise: nil)

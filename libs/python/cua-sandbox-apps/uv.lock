@@ -375,7 +375,7 @@ wheels = [
 
 [[package]]
 name = "cua"
-version = "0.36.19"
+version = "0.36.20"
 source = { editable = "../../cua/python" }
 
 [package.metadata]

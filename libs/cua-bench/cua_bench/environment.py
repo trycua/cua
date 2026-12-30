@@ -26,7 +26,7 @@ except ImportError:
     _telemetry_available = False
 
 
-async def _call_function(func, *args, **kwargs):
+async def call_function(func, *args, **kwargs):
     """Calls a function, awaiting it if it is awaitable."""
     result = func(*args, **kwargs)
     if inspect.isawaitable(result):
@@ -247,7 +247,7 @@ class Environment:
         # Setup current task
         if self.current_task is not None and self.setup_task_fn is not None:
             try:
-                await _call_function(self.setup_task_fn, self.current_task, self.session)
+                await call_function(self.setup_task_fn, self.current_task, self.session)
             except Exception as e:
                 # Track setup failure
                 if _telemetry_available:
@@ -396,7 +396,7 @@ class Environment:
 
         # solve task
         try:
-            await _call_function(self.solve_task_fn, self.current_task, self.session)
+            await call_function(self.solve_task_fn, self.current_task, self.session)
         except MaxStepsExceeded:
             # Gracefully stop solving when the step budget is exhausted
             pass
@@ -430,7 +430,7 @@ class Environment:
 
         # evaluate task, return score
         try:
-            result = await _call_function(self.evaluate_task_fn, self.current_task, self.session)
+            result = await call_function(self.evaluate_task_fn, self.current_task, self.session)
         except Exception as e:
             # Track evaluate failure
             if _telemetry_available:

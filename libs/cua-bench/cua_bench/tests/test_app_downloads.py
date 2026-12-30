@@ -103,6 +103,43 @@ async def test_godot_install_refuses_a_tampered_zip(machine):
     assert len(session.commands) == 1  # no shortcut either
 
 
+# Programs as the release archives hold them.
+MONO = {
+    "linux": "Godot_v9.9-stable_mono_linux_x86_64/Godot_v9.9-stable_mono_linux.x86_64",
+    "macos": "Godot_mono.app/Contents/MacOS/Godot",
+}
+
+
+@pytest.mark.skipif(not shutil.which("unzip"), reason="needs unzip")
+@pytest.mark.parametrize("os_type", sorted(MONO))
+async def test_godot_mono_installs_a_program_that_runs(machine, os_type):
+    with zipfile.ZipFile(machine.served, "w") as archive:
+        info = zipfile.ZipInfo(MONO[os_type])
+        info.external_attr = (0o755 if os_type == "macos" else 0o644) << 16
+        archive.writestr(info, "#!/bin/sh\necho mono\n")
+    digest = hashlib.sha256(machine.served.read_bytes()).hexdigest()
+    session = Session(os_type, machine)
+    await AppRegistry.install_app(session, "godot", version="9.9", mono=True, sha256=digest)
+    assert "_mono_" in re.search(r"/(Godot_v[\w.-]+\.zip)", script(session.commands[0]))[1]
+    program = "Godot" if os_type == "linux" else "Godot.app/Contents/MacOS/Godot"
+    assert machine(f"~/Desktop/{program}")["stdout"] == "mono\n"
+
+    await AppRegistry.uninstall_app(session, "godot")
+    assert list((machine.home / "Desktop").iterdir()) == []
+
+
+async def test_godot_mono_on_windows_is_started_from_its_directory():
+    session = Session("windows")
+    await AppRegistry.install_app(session, "godot", mono=True)
+    name = "Godot_v4.2.1-stable_mono_win64"
+    desktop = "%USERPROFILE%\\Desktop"
+    assert session.commands[-1] == (
+        f'ren "{desktop}\\{name}\\{name}.exe" "Godot.exe" && ren "{desktop}\\{name}" "Godot"'
+    )
+    await AppRegistry.launch_app(session, "godot")
+    assert f'if exist "{desktop}\\Godot\\Godot.exe"' in session.commands[-1]
+
+
 async def test_godot_refuses_an_unpinned_version():
     session = Session("linux")
     with pytest.raises(ValueError, match="no pinned SHA-256"):

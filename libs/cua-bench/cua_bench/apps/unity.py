@@ -199,7 +199,8 @@ class Unity(App):
             if execute_method:
                 cmd += f" -executeMethod {windows_arg(execute_method)}"
 
-            await self.session.run_command(f"start /B {cmd}", check=False)
+            # `start` takes its first quoted argument as the window title.
+            await self.session.run_command(f'start "" /B {cmd}', check=False)
         else:
             # Launch Unity Hub
             await self.session.run_command(

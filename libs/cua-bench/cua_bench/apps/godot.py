@@ -31,6 +31,9 @@ _SHA256 = {
     "Godot_v4.2.1-stable_macos.universal.zip": (
         "7426f9ea843643ad51776a456d918604123104cfc2b4ba71c9ac6ac55a4b7d75"
     ),
+    "Godot_v4.2.1-stable_mono_macos.universal.zip": (
+        "b0b4924f715cdf6b1cdabd97f3509cf4252a5f5226c537740d6e109e92c141ce"
+    ),
 }
 
 
@@ -84,6 +87,8 @@ class Godot(App):
         """Install Godot on Linux."""
         variant = "mono_linux_x86_64" if mono else "linux.x86_64"
         filename = f"Godot_v{version}-stable_{variant}"
+        if mono:  # a directory: the program needs the GodotSharp next to it
+            filename += f"/Godot_v{version}-stable_mono_linux.x86_64"
         url, digest = _release(version, variant, sha256)
         await run_install(
             self.session,
@@ -132,7 +137,7 @@ class Godot(App):
     async def uninstall_linux(self: "BoundApp", **kwargs) -> None:
         """Uninstall Godot from Linux."""
         await self.session.run_command(
-            "rm -f ~/Desktop/Godot ~/Desktop/Godot_v*",
+            "rm -rf ~/Desktop/Godot ~/Desktop/Godot_v*",
             check=False,
         )
 
@@ -164,10 +169,16 @@ class Godot(App):
         )
 
         if with_shortcut:
-            # Rename to simpler name
-            exe_name = f"Godot_v{version}-stable_win64.exe"
+            # Rename to simpler names. The mono program stays in its directory,
+            # next to the GodotSharp it needs.
+            name = f"Godot_v{version}-stable_mono_win64"
             await self.session.run_command(
-                f'ren "%USERPROFILE%\\Desktop\\{exe_name}" "Godot.exe"',
+                (
+                    f'ren "%USERPROFILE%\\Desktop\\{name}\\{name}.exe" "Godot.exe" && '
+                    f'ren "%USERPROFILE%\\Desktop\\{name}" "Godot"'
+                    if mono
+                    else f'ren "%USERPROFILE%\\Desktop\\Godot_v{version}-stable_win64.exe" "Godot.exe"'
+                ),
                 check=False,
             )
 
@@ -181,25 +192,34 @@ class Godot(App):
         headless: bool = False,
     ) -> None:
         """Launch Godot on Windows."""
-        cmd = '"%USERPROFILE%\\Desktop\\Godot.exe"'
+        args = ""
 
         if headless:
-            cmd += " --headless"
+            args += " --headless"
         if editor:
-            cmd += " --editor"
+            args += " --editor"
         if project_path:
-            cmd += f" --path {windows_arg(project_path)}"
+            args += f" --path {windows_arg(project_path)}"
         if scene:
-            cmd += f" {windows_arg(scene)}"
+            args += f" {windows_arg(scene)}"
 
-        await self.session.run_command(f"start /B {cmd}", check=False)
+        # `start` takes its first quoted argument as the window title.
+        mono, standard = (
+            f'"%USERPROFILE%\\Desktop\\{program}"' for program in ("Godot\\Godot.exe", "Godot.exe")
+        )
+        await self.session.run_command(
+            f'if exist {mono} (start "" /B {mono}{args}) else (start "" /B {standard}{args})',
+            check=False,
+        )
         await asyncio.sleep(3)
 
     @uninstall("windows")
     async def uninstall_windows(self: "BoundApp", **kwargs) -> None:
         """Uninstall Godot from Windows."""
         await self.session.run_command(
-            'del "%USERPROFILE%\\Desktop\\Godot*.exe"',
+            'del "%USERPROFILE%\\Desktop\\Godot*.exe" & '
+            'if exist "%USERPROFILE%\\Desktop\\Godot\\Godot.exe" '
+            'rmdir /S /Q "%USERPROFILE%\\Desktop\\Godot"',
             check=False,
         )
 
@@ -217,10 +237,17 @@ class Godot(App):
         sha256: Optional[str] = None,
     ) -> None:
         """Install Godot on macOS."""
-        url, digest = _release(version, "macos.universal", sha256)
+        variant = "mono_macos.universal" if mono else "macos.universal"
+        url, digest = _release(version, variant, sha256)
+        unpack = 'unzip -oq "$file" -d "$HOME/Desktop"'
+        if mono:
+            unpack += (
+                '\nrm -rf "$HOME/Desktop/Godot.app"\n'
+                'mv "$HOME/Desktop/Godot_mono.app" "$HOME/Desktop/Godot.app"'
+            )
         await run_install(
             self.session,
-            posix_install(url, digest, 'unzip -oq "$file" -d "$HOME/Desktop"'),
+            posix_install(url, digest, unpack),
             "Godot",
         )
 

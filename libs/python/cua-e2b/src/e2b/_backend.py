@@ -490,6 +490,14 @@ class CuaDownload:
                 pass
 
 
+# Moves $1 to the path $2. `mv` moves into a $2 that is a directory; only GNU's
+# has an option (`-T`) against it, and the guest can be a Mac.
+_MOVE = (
+    'if [ -d "$2" ]; then echo "$2 is a directory" >&2; exit 1; fi; '
+    'mkdir -p -- "$(dirname -- "$2")" && mv -f -- "$1" "$2"'
+)
+
+
 def _denied(e: BaseException) -> bool:
     return type(e).__name__ == "PermissionDenied"
 
@@ -743,10 +751,10 @@ class CuaMachine:
                     [
                         "sh",
                         "-c",
-                        'mkdir -p -- "$(dirname -- "$1")" && mv -f -- "$2" "$1"',
+                        _MOVE,
                         "_",
-                        path,
                         stage,
+                        path,
                     ],
                 )
             except BaseException:
@@ -1004,7 +1012,7 @@ class CuaMachine:
                 [
                     "sh",
                     "-c",
-                    'mkdir -p -- "$(dirname -- "$2")" && mv -f -- "$1" "$2"',
+                    _MOVE,
                     "_",
                     old,
                     new,

@@ -122,21 +122,6 @@ def _parse_int(value: Any) -> Optional[int]:
         return None
 
 
-def _parse_memory_mb(value: Any) -> Optional[int]:
-    """Parse '8GB' / '512MB' / '8192' into MiB."""
-    if value in (None, ""):
-        return None
-    text = str(value).strip().upper()
-    try:
-        if text.endswith("GB") or text.endswith("G"):
-            return int(float(text.rstrip("GB")) * 1024)
-        if text.endswith("MB") or text.endswith("M"):
-            return int(float(text.rstrip("MB")))
-        return int(text)
-    except ValueError:
-        return None
-
-
 def _warn_deprecated(message: str) -> None:
     import warnings
 
@@ -568,7 +553,7 @@ class RemoteDesktopSession:
 
     def _lifecycle_target(self):
         """The Target and EnvSpec this session's constructor arguments ask for."""
-        from ..targets import resolve_env_spec, resolve_target
+        from ..targets import parse_memory_mb, resolve_env_spec, resolve_target
 
         if self._provider_type not in ("docker", "cloud", "local", "native", ""):
             _warn_deprecated(
@@ -583,7 +568,7 @@ class RemoteDesktopSession:
         target = resolve_target(
             "cloud" if self._provider_type == "cloud" else None,
             cpu=_parse_int(self._cpu),
-            memory=_parse_memory_mb(self._memory),
+            memory=parse_memory_mb(self._memory),
         )
         setup = {"os_type": self._os_type, "width": self._width, "height": self._height}
         if self._image:

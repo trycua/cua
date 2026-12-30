@@ -8,17 +8,18 @@
 //! thrown away and asked of the next source (of the same one again when the
 //! bytes it added to came from another). A source that sends more than the
 //! file's size is cut off there. A few files download at once, for as long as
-//! somebody waits for the pull.
+//! somebody waits for the pull, and as long as they leave the disk some free
+//! space: a pull that cannot fit is refused before it starts.
 //!
 //! A host is asked with a read grant, so [`HttpSource`] sends it only where
 //! it was meant to go: over `https`, or over plain `http` to an address of
 //! your own network (which a cloud's metadata service is not, wherever it
-//! answers), and never on to where a redirect points.
+//! answers), only for a snapshot file, and never on to where a redirect
+//! points.
 //!
 //! This host makes the request, so whoever names a source reaches what this
 //! host reaches. One that somebody other than its owner names
-//! ([`NamedBy::Another`]) must be another machine, and is asked for nothing
-//! but snapshot files.
+//! ([`NamedBy::Another`]) must also be another machine.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -34,6 +35,11 @@ use crate::{Error, HTTP_BASE, Manifest, Progress, ProgressFn, Result};
 
 /// Files downloading at once.
 pub const PARALLEL_FILES: usize = 4;
+
+/// Free disk a pull leaves alone: the sandboxes of this host write to it too.
+const KEEP_FREE_BYTES: u64 = 1 << 30;
+/// How often a running pull looks at the free disk.
+const DISK_CHECK: Duration = Duration::from_millis(250);
 
 /// Somewhere a file can come from.
 #[async_trait::async_trait]
@@ -193,21 +199,32 @@ fn refusal(by: NamedBy, url: &str) -> Option<String> {
         "http" => false,
         scheme => return Some(format!("{scheme} is not https or http")),
     };
-    // The file's path goes after it: a query or a fragment would swallow that
-    // and leave a request for anything else.
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Some("its address has a query or a fragment".into());
-    }
-    if by == NamedBy::Another && !parsed.path().trim_end_matches('/').ends_with(HTTP_BASE) {
-        return Some(format!("its address does not end in {HTTP_BASE}"));
-    }
     let Some(host) = parsed.host_str() else {
         return Some("its address names no host".into());
     };
     let literal = host.trim_start_matches('[').trim_end_matches(']');
     // A name is checked when it is looked up ([`Checked`]).
-    let ip = literal.parse::<IpAddr>().ok()?;
-    address_refusal(by, https, ip)
+    if let Ok(ip) = literal.parse::<IpAddr>()
+        && let Some(why) = address_refusal(by, https, ip)
+    {
+        return Some(why);
+    }
+    // The file's path goes after it: a query or a fragment would swallow that
+    // and leave a request for anything else.
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Some("its address has a query or a fragment".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Some("its address carries a user or password".into());
+    }
+    // Whoever may copy a checkpoint here names the URL, and is told what it
+    // answered. Without this, that is any page of any server this host reaches.
+    if !parsed.path().trim_end_matches('/').ends_with(HTTP_BASE) {
+        return Some(format!(
+            "its address does not end in {HTTP_BASE}, where hosts serve snapshot files"
+        ));
+    }
+    None
 }
 
 impl HttpSource {
@@ -392,12 +409,28 @@ pub struct PullReport {
 
 /// Fetches every file of `m` this host does not have, from `sources` in
 /// order, verifying each. Reports progress at most every 250 ms (and at
-/// the end, `done` and `verified`).
+/// the end, `done` and `verified`). Fails when the disk has no room for them,
+/// before anything is fetched or as soon as it runs low.
 pub async fn pull(
     store: &Store,
     m: &Manifest,
     sources: Vec<Arc<dyn BlobSource>>,
     progress: Option<ProgressFn>,
+) -> Result<PullReport> {
+    pull_while(store, m, sources, progress, crate::store::free_bytes).await
+}
+
+fn disk_full(why: String) -> Error {
+    Error::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, why))
+}
+
+/// [`pull`], with `free` telling the free bytes of the disk a path is on.
+async fn pull_while(
+    store: &Store,
+    m: &Manifest,
+    sources: Vec<Arc<dyn BlobSource>>,
+    progress: Option<ProgressFn>,
+    free: impl Fn(&Path) -> Option<u64>,
 ) -> Result<PullReport> {
     m.validate()?;
     let digest = m.digest();
@@ -411,6 +444,23 @@ pub async fn pull(
         }
     }
     let total: u64 = missing.iter().map(|(_, s)| *s).sum();
+    if !missing.is_empty() {
+        // The sizes are the manifest's word: one that is wrong, or a snapshot
+        // that is simply too big, must not fill the disk.
+        let mut to_write = 0u64;
+        for (sha, size) in &missing {
+            let have = std::fs::metadata(store.partial_path(sha)?).map_or(0, |m| m.len());
+            to_write += size - have.min(*size);
+        }
+        if let Some(free) = free(store.root())
+            && free < to_write.saturating_add(KEEP_FREE_BYTES)
+        {
+            return Err(disk_full(format!(
+                "{} needs {to_write} more bytes here and {KEEP_FREE_BYTES} must stay free, but the disk has {free} left",
+                m.name
+            )));
+        }
+    }
     let done = Arc::new(AtomicU64::new(0));
     let last = Arc::new(std::sync::Mutex::new((Instant::now(), String::new())));
     let report = {
@@ -544,7 +594,25 @@ pub async fn pull(
     }
     let mut out = PullReport::default();
     let mut first_err = None;
-    while let Some(t) = tasks.join_next().await {
+    let mut look = tokio::time::interval(DISK_CHECK);
+    loop {
+        let t = tokio::select! {
+            // First: a pull that has everything needs no room.
+            biased;
+            t = tasks.join_next() => t,
+            // Something else may be filling the disk, other pulls included.
+            // Leaving stops the downloads; what they have is resumed later.
+            _ = look.tick() => {
+                if free(store.root()).is_some_and(|free| free < KEEP_FREE_BYTES) {
+                    return Err(disk_full(format!(
+                        "stopped copying {}: the disk is almost full",
+                        m.name
+                    )));
+                }
+                continue;
+            }
+        };
+        let Some(t) = t else { break };
         match t {
             // Another pull here fetched it meanwhile.
             Ok(Ok((sha, from))) if from.is_empty() => {
@@ -771,18 +839,18 @@ mod tests {
             .iter()
             .map(|f| {
                 let bytes = std::fs::read(&idx.files[&f.sha256].path).unwrap();
-                (format!("/blobs/{}", f.sha256), bytes)
+                (format!("{HTTP_BASE}/blobs/{}", f.sha256), bytes)
             })
             .collect();
         let b = Store::at(dir.path().join("b"));
-        let start = &files[&format!("/blobs/{}", big.sha256)][..1 << 20];
+        let start = &files[&format!("{HTTP_BASE}/blobs/{}", big.sha256)][..1 << 20];
         std::fs::write(b.partial_path(&big.sha256).unwrap(), start).unwrap();
         let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
             let body = files[uri.path()].clone();
             async move { body }
         });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", l.local_addr().unwrap());
+        let url = format!("http://{}{HTTP_BASE}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "old").unwrap());
         let most = Arc::new(AtomicU64::new(0));
@@ -952,7 +1020,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        format!("http://{addr}")
+        format!("http://{addr}{HTTP_BASE}")
     }
 
     /// A host that sends more than the file has (or never stops) used to
@@ -1157,7 +1225,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (format!("http://{addr}"), sent)
+        (format!("http://{addr}{HTTP_BASE}"), sent)
     }
 
     /// A host that never stops sending does not fill this disk.
@@ -1350,7 +1418,7 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (format!("http://{addr}"), seen)
+        (format!("http://{addr}{HTTP_BASE}"), seen)
     }
 
     #[tokio::test]
@@ -1358,7 +1426,7 @@ mod tests {
         let (dir, _served, m, url, grant) = setup().await;
         for status in [301, 302, 303, 307, 308] {
             let (target, reached) = redirecting(404, String::new()).await;
-            let (from, asked) = redirecting(status, format!("{target}/v1/snapshots")).await;
+            let (from, asked) = redirecting(status, target).await;
             let b = Store::at(dir.path().join(format!("b{status}")));
             let src: Arc<dyn BlobSource> =
                 Arc::new(HttpSource::new(&from, &grant, "mac-a").unwrap());
@@ -1581,5 +1649,99 @@ mod tests {
             assert!(matches!(e, Error::Denied(_)), "{url}: {e}");
         }
         assert!(asked.lock().unwrap().is_empty(), "it was asked");
+    }
+
+    /// Whoever may copy a checkpoint to this host names the sources and reads
+    /// what they answered: that is never another page of a server only this
+    /// host reaches.
+    #[tokio::test]
+    async fn only_a_snapshot_file_is_asked_of_a_source() {
+        let (dir, _served, m, _url, grant) = setup().await;
+        let asked: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log = asked.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            log.lock().unwrap().push(uri.to_string());
+            async { (axum::http::StatusCode::BAD_REQUEST, "SECRET") }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let b = Store::at(dir.path().join("b"));
+        for url in [
+            format!("http://{at}/admin/keys?x="),
+            format!("http://{at}/admin/keys?x={HTTP_BASE}"),
+            format!("http://{at}/admin/keys#{HTTP_BASE}"),
+            format!("http://{at}{HTTP_BASE}?x="),
+            format!("http://{at}{HTTP_BASE}/../../admin"),
+            format!("http://user:pw@{at}{HTTP_BASE}"),
+            format!("http://{at}"),
+        ] {
+            let src: Arc<dyn BlobSource> = Arc::new(HttpSource::new(&url, &grant, "peer").unwrap());
+            let e = pull(&b, &m, vec![src], None).await.unwrap_err().to_string();
+            assert!(!e.contains("SECRET"), "{url}: {e}");
+            assert!(asked.lock().unwrap().is_empty(), "{url} was asked");
+        }
+        // Behind a path of its own, a host still serves them.
+        assert_eq!(
+            refusal(NamedBy::Owner, "https://example.com/mac-a/v1/snapshots/"),
+            None
+        );
+    }
+
+    /// A manifest says how much is copied: one that does not fit is refused
+    /// before a byte is written, and what is here already is not counted.
+    #[tokio::test]
+    async fn a_pull_that_does_not_fit_is_refused_before_it_starts() {
+        let (dir, _served, m, url, grant) = setup().await;
+        let b = Store::at(dir.path().join("b"));
+        let src = || -> Vec<Arc<dyn BlobSource>> {
+            vec![Arc::new(HttpSource::new(&url, &grant, "mac-a").unwrap())]
+        };
+        let room = |n: u64| move |_: &Path| Some(KEEP_FREE_BYTES + n);
+        let e = pull_while(&b, &m, src(), None, room((4 << 20) - 1)).await;
+        let e = e.unwrap_err();
+        assert!(
+            matches!(&e, Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull),
+            "{e:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(b.root().join("partial")).unwrap().count(),
+            0
+        );
+        // A download cut off before needs only its rest.
+        let big = m.files.iter().find(|f| f.size == 3 << 20).unwrap();
+        let start = std::fs::read(dir.path().join("x/src/file0")).unwrap();
+        std::fs::write(b.partial_path(&big.sha256).unwrap(), &start[..1 << 20]).unwrap();
+        pull_while(&b, &m, src(), None, room(3 << 20))
+            .await
+            .unwrap();
+        // With every file here, a full disk is no reason to fail.
+        pull_while(&b, &m, src(), None, |_| Some(0)).await.unwrap();
+    }
+
+    /// The disk runs low while files are downloading: they stop.
+    #[tokio::test]
+    async fn a_pull_stops_when_the_disk_runs_low() {
+        let (dir, _served, m, _url, _grant) = setup().await;
+        let b = Store::at(dir.path().join("b"));
+        let (began, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let src: Arc<dyn BlobSource> = Arc::new(Stuck(began.clone(), ended.clone()));
+        let filling = began.clone();
+        let free = move |_: &Path| {
+            let low = filling.load(Ordering::SeqCst) > 0;
+            Some(if low { KEEP_FREE_BYTES - 1 } else { u64::MAX })
+        };
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            pull_while(&b, &m, vec![src], None, free),
+        );
+        let e = r.await.expect("the pull went on").unwrap_err();
+        assert!(e.to_string().contains("almost full"), "{e}");
+        let all_ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while ended.load(Ordering::SeqCst) < began.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert!(all_ended.await.is_ok(), "the downloads went on");
     }
 }

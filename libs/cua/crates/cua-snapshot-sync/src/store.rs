@@ -141,6 +141,24 @@ pub(crate) fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Free bytes on the disk `path` (which exists) is on; `None` where that
+/// cannot be told.
+#[cfg(feature = "pull")]
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c` is a valid C string and `s` is written by statvfs.
+        let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0 {
+            return Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64));
+        }
+    }
+    let _ = path;
+    None
+}
+
 impl Store {
     /// The snapshot directory of cua home `home`.
     pub fn of_home(home: &Path) -> Store {

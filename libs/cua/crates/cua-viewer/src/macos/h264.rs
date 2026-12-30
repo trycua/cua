@@ -81,6 +81,9 @@ extern "C" {
     ) -> *const c_void;
     fn CFRelease(value: *const c_void);
     fn CFRetain(value: *const c_void) -> *const c_void;
+    // Structs CoreFoundation only wants the address of.
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     static kCFBooleanTrue: *const c_void;
 }
 
@@ -460,19 +463,15 @@ fn sample_buffer(
         .ok_or_else(|| format!("CMSampleBufferCreateReady returned {status}"))
 }
 
+/// The dictionary owns what is in it: the decoder session keeps it for longer
+/// than this.
 struct BgraAttributes {
     dictionary: NonNull<c_void>,
-    pixel_format_number: NonNull<c_void>,
-    io_surface_properties: NonNull<c_void>,
 }
 
 impl Drop for BgraAttributes {
     fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.dictionary.as_ptr());
-            CFRelease(self.pixel_format_number.as_ptr());
-            CFRelease(self.io_surface_properties.as_ptr());
-        }
+        unsafe { CFRelease(self.dictionary.as_ptr()) };
     }
 }
 
@@ -518,22 +517,17 @@ fn bgra_attributes() -> Result<BgraAttributes, String> {
             keys.as_ptr(),
             values.as_ptr(),
             keys.len() as isize,
-            std::ptr::null(),
-            std::ptr::null(),
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
         )
     };
-    let Some(dictionary) = NonNull::new(dictionary.cast_mut()) else {
-        unsafe {
-            CFRelease(io_surface_properties.as_ptr());
-            CFRelease(number.as_ptr());
-        }
-        return Err("CFDictionaryCreate returned null".into());
-    };
-    Ok(BgraAttributes {
-        dictionary,
-        pixel_format_number: number,
-        io_surface_properties,
-    })
+    unsafe {
+        CFRelease(io_surface_properties.as_ptr());
+        CFRelease(number.as_ptr());
+    }
+    let dictionary =
+        NonNull::new(dictionary.cast_mut()).ok_or("CFDictionaryCreate returned null")?;
+    Ok(BgraAttributes { dictionary })
 }
 
 fn avcc_sample(nals: &[&[u8]]) -> Result<Vec<u8>, String> {
@@ -640,5 +634,30 @@ mod tests {
         assert!(decoded_dimension_matches(751, 751));
         assert!(decoded_dimension_matches(752, 751));
         assert!(!decoded_dimension_matches(749, 751));
+    }
+
+    /// The decoder session holds on to the attributes it was given, so what
+    /// they name must live as long as they do.
+    #[test]
+    fn decoder_attributes_keep_what_is_in_them() {
+        extern "C" {
+            fn CFDictionaryGetValue(dictionary: *const c_void, key: *const c_void)
+                -> *const c_void;
+            fn CFGetRetainCount(value: *const c_void) -> isize;
+        }
+        let attributes = bgra_attributes().unwrap();
+        let dictionary = attributes.dictionary.as_ptr();
+        unsafe {
+            let properties = CFDictionaryGetValue(dictionary, kCVPixelBufferIOSurfacePropertiesKey);
+            assert!(!properties.is_null());
+            CFRetain(properties);
+            // As the session does.
+            CFRetain(dictionary);
+            drop(attributes);
+            assert_eq!(CFGetRetainCount(properties), 2, "freed under the session");
+            CFRelease(dictionary);
+            assert_eq!(CFGetRetainCount(properties), 1);
+            CFRelease(properties);
+        }
     }
 }

@@ -1207,6 +1207,14 @@ pub fn reduce(s: &PickerState, e: &PickerEvent) -> PickerState {
                 let keep = n.choice.clone();
                 n.choice = review::with_inventory(keep, inventory, remembered.as_deref());
                 n.choice.loaded = true;
+                // The site list replaces the cookie line: a line turned off
+                // before it came is now "no site", which the list can undo.
+                if !n.choice.domains.is_empty()
+                    && n.choice.excluded.iter().any(|k| is_cookie_key(k))
+                {
+                    n.choice.excluded.retain(|k| !is_cookie_key(k));
+                    n.choice.selected_domains.clear();
+                }
             }
         }
         PickerEvent::DomainsFailed => {
@@ -2201,6 +2209,41 @@ mod tests {
         assert_eq!(
             reduce(&s, &PickerEvent::Back).choice,
             ReviewChoice::default()
+        );
+    }
+
+    /// Cookies turned off before the sites are listed stay off, and the list
+    /// that takes the line's place says so and can turn them on again.
+    #[test]
+    fn cookies_turned_off_before_the_sites_come_are_no_site_chosen() {
+        let off = reduce(
+            &review_state(),
+            &PickerEvent::ToggleItem {
+                key: ".config/google-chrome/Default/Cookies".into(),
+            },
+        );
+        let listed = reduce(
+            &off,
+            &PickerEvent::DomainsLoaded {
+                inventory: inventory(),
+                remembered: Some(vec!["github.com".into()]),
+            },
+        );
+        assert!(review(&listed).unwrap().selected_domains.is_empty());
+        assert_eq!(consent(&listed).cookie_domains, Some(vec![]));
+
+        let on = reduce(
+            &listed,
+            &PickerEvent::ToggleDomain {
+                domain: "github.com".into(),
+            },
+        );
+        let c = consent(&on);
+        assert_eq!(c.cookie_domains, Some(vec!["github.com".to_string()]));
+        assert!(
+            c.exclude.is_empty(),
+            "a chosen site is sent: {:?}",
+            c.exclude
         );
     }
 

@@ -357,6 +357,15 @@ pub enum Action {
     },
 }
 
+/// Whether the sheet still shows the step a connect answer is for.
+fn awaits_answer(c: &Connect) -> bool {
+    match c.phase {
+        Phase::Choose => c.busy,
+        Phase::Waiting => true,
+        Phase::Closed | Phase::Token => false,
+    }
+}
+
 /// Moves the state.
 pub fn reduce(state: &State, action: &Action) -> State {
     let mut s = state.clone();
@@ -403,6 +412,10 @@ pub fn reduce(state: &State, action: &Action) -> State {
             s.connect.busy = true;
             s.connect.error = None;
         }
+        // An answer to a step the person has left (they closed the sheet or
+        // chose the token form) changes nothing, unless GitHub is connected.
+        Action::ConnectAnswer { answer }
+            if answer.state != "connected" && !awaits_answer(&s.connect) => {}
         Action::ConnectAnswer { answer } => match answer.state.as_str() {
             "waiting" => {
                 s.connect.phase = Phase::Waiting;
@@ -446,7 +459,7 @@ pub fn reduce(state: &State, action: &Action) -> State {
         Action::TokenDone { ok, message } => {
             if *ok {
                 s.connect = Connect::default();
-            } else {
+            } else if s.connect.phase == Phase::Token && s.connect.busy {
                 s.connect.busy = false;
                 s.connect.error = Some(
                     message
@@ -1820,7 +1833,10 @@ mod tests {
             Some("The GitHub link expired. Connect again.")
         );
         let signed_out = reduce(
-            &reduce(&State::default(), &Action::ConnectOpen),
+            &reduce(
+                &reduce(&State::default(), &Action::ConnectOpen),
+                &Action::ConnectStart,
+            ),
             &Action::ConnectAnswer {
                 answer: ConnectAnswer {
                     state: "sign_in".into(),
@@ -1835,6 +1851,55 @@ mod tests {
                 .unwrap()
                 .starts_with("Sign in to Cua")
         );
+    }
+
+    /// The host's answers take a while: one that lands after the person
+    /// closed the sheet or chose the token form must not undo that.
+    #[test]
+    fn a_late_answer_never_brings_back_a_step_the_person_left() {
+        let answer = |state: &str| Action::ConnectAnswer {
+            answer: ConnectAnswer {
+                state: state.into(),
+                url: Some("https://github.com/apps/cua-ci/installations/new".into()),
+                message: None,
+            },
+        };
+        let run = |actions: &[Action]| {
+            actions
+                .iter()
+                .fold(State::default(), |s, action| reduce(&s, action))
+        };
+        let asked = run(&[Action::ConnectOpen, Action::ConnectStart]);
+        let waiting = reduce(&asked, &answer("waiting"));
+        assert_eq!(waiting.connect.phase, Phase::Waiting);
+        for from in [&asked, &waiting] {
+            for leave in [Action::ConnectClose, Action::UseToken] {
+                let left = reduce(from, &leave);
+                for late in ["waiting", "sign_in", "failed"] {
+                    assert_eq!(reduce(&left, &answer(late)), left, "{leave:?}, {late}");
+                }
+                // GitHub connected all the same: there is nothing left to ask.
+                let done = reduce(&left, &answer("connected"));
+                assert_eq!(done.connect, Connect::default());
+            }
+        }
+
+        let submitted = run(&[
+            Action::ConnectOpen,
+            Action::UseToken,
+            Action::TokenOrg {
+                value: "acme".into(),
+            },
+            Action::TokenSubmit,
+        ]);
+        let refused = Action::TokenDone {
+            ok: false,
+            message: None,
+        };
+        for leave in [Action::ConnectClose, Action::TokenBack] {
+            let left = reduce(&submitted, &leave);
+            assert_eq!(reduce(&left, &refused), left, "{leave:?}");
+        }
     }
 
     #[test]

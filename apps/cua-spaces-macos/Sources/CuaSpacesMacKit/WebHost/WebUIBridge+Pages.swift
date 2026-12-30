@@ -1088,6 +1088,8 @@ extension WebUIBridge {
                 return NSNull()
             }
         case "teleport.plan":
+            let files = args["files"] as? [String] ?? []
+            try checkOffered(files)
             let planKey = try spaceId(args)
             let asked = UUID()
             teleportPlanning[planKey] = asked
@@ -1109,7 +1111,7 @@ extension WebUIBridge {
                 }
             }
             let plan = try await teleport.plan(app: sdk, space: space, options: TeleportPlanOptions(
-                moves: move, files: args["files"] as? [String] ?? [], stateItems: nil,
+                moves: move, files: files, stateItems: nil,
                 sensitiveGroups: groups, scope: nil, launch: true))
             let view = appTeleportPlan(plan: plan)
             // One a later ask overtook is dropped: the page shows that one.

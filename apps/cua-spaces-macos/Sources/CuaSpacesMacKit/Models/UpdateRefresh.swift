@@ -62,7 +62,8 @@ public struct UpdateRefresh: Sendable {
         var settings = appSettingsLoad(path: settingsPath)
         let plan = appAboutAfterLaunch(input: AppLaunchInput(
             lastSeen: settings.lastSeenVersion, version: version, build: build, onboarded: onboarded))
-        if let save = plan.save {
+        // A file that cannot be read keeps what it holds (`SettingsFile`).
+        if let save = plan.save, !SettingsFile.unreadable(settingsPath) {
             // An install's first launch: a prerelease's starts on Nightly.
             if settings.lastSeenVersion == nil {
                 settings.updateChannel = appSettingsFirstLaunchChannel(channel: settings.updateChannel, version: version)

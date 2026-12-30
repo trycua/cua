@@ -605,6 +605,38 @@ pub(crate) fn root_of(hwnd: HWND) -> HWND {
     }
 }
 
+fn root_at_point(x: i32, y: i32) -> HWND {
+    let top = unsafe { WindowFromPoint(POINT { x, y }) };
+    if top.0.is_null() {
+        HWND::default()
+    } else {
+        root_of(top)
+    }
+}
+
+const WINUI_POPUP_CLASS: &str = "Microsoft.UI.Content.PopupWindowSiteBridge";
+
+#[cfg(test)]
+fn is_winui_popup_class(class: &str) -> bool {
+    class == WINUI_POPUP_CLASS
+}
+
+fn is_winui_popup_class_utf16(class: &[u16]) -> bool {
+    class.len() == WINUI_POPUP_CLASS.len()
+        && class.iter().copied().eq(WINUI_POPUP_CLASS.encode_utf16())
+}
+
+fn is_winui_popup_hwnd(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    len > 0 && is_winui_popup_class_utf16(&buf[..len as usize])
+}
+
 fn whole((x, y): (f64, f64)) -> (i32, i32) {
     (x.round() as i32, y.round() as i32)
 }
@@ -780,6 +812,98 @@ fn at_point((x, y): (i32, i32), flags: MOUSE_EVENT_FLAGS) -> INPUT {
     )
 }
 
+const POINTER_MOVE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(50);
+const POINTER_MOVE_YIELD_WINDOW: Duration = Duration::from_millis(2);
+const POINTER_MOVE_POLL_STEP: Duration = Duration::from_millis(1);
+
+fn confirm_pointer_position<E>(
+    target: (i32, i32),
+    mut check_dispatch: impl FnMut() -> Result<(), E>,
+    mut read_pos: impl FnMut() -> Option<(i32, i32)>,
+    mut wait_step: impl FnMut() -> bool,
+) -> Result<bool, E> {
+    check_dispatch()?;
+    if read_pos() == Some(target) {
+        return Ok(true);
+    }
+    while wait_step() {
+        check_dispatch()?;
+        if read_pos() == Some(target) {
+            return Ok(true);
+        }
+    }
+    check_dispatch()?;
+    Ok(read_pos() == Some(target))
+}
+
+fn nudge_point(
+    (x, y): (i32, i32),
+    virt_x: i32,
+    virt_y: i32,
+    virt_w: i32,
+    virt_h: i32,
+) -> Option<(i32, i32)> {
+    if x > virt_x {
+        Some((x - 1, y))
+    } else if virt_w > 1 {
+        Some((x + 1, y))
+    } else if y > virt_y {
+        Some((x, y - 1))
+    } else if virt_h > 1 {
+        Some((x, y + 1))
+    } else {
+        None
+    }
+}
+
+/// Reopened WinUI menus need motion in the pointer input stream (#11230).
+/// SetCursorPos bypasses that stream, and Windows can drop zero-delta moves.
+fn move_pointer_for_winui_popup(at: (i32, i32)) -> Result<bool> {
+    Dispatch::current().admit()?;
+    let nudge = if pointer_position() == Some(at) {
+        let metric = |index| unsafe { GetSystemMetrics(index) };
+        nudge_point(
+            at,
+            metric(SM_XVIRTUALSCREEN),
+            metric(SM_YVIRTUALSCREEN),
+            metric(SM_CXVIRTUALSCREEN),
+            metric(SM_CYVIRTUALSCREEN),
+        )
+    } else {
+        None
+    };
+    let target = at_point(at, MOUSEEVENTF_MOVE);
+    let inserted = match nudge {
+        Some(point) => insert(&[at_point(point, MOUSEEVENTF_MOVE), target]),
+        None => insert(&[target]),
+    };
+    if !inserted {
+        return Ok(false);
+    }
+
+    // GetCursorPos can lag SendInput. Yield first to avoid paying a full
+    // Windows timer tick for a move that is already in the input queue.
+    let start = Instant::now();
+    let deadline = Dispatch::current().limit(start + POINTER_MOVE_CONFIRM_TIMEOUT);
+    confirm_pointer_position(
+        at,
+        || Dispatch::current().check(),
+        pointer_position,
+        || {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if now.saturating_duration_since(start) < POINTER_MOVE_YIELD_WINDOW {
+                std::thread::yield_now();
+            } else {
+                sleep(POINTER_MOVE_POLL_STEP.min(deadline - now));
+            }
+            true
+        },
+    )
+}
+
 fn button_flags(button: &str) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
     match button {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
@@ -836,7 +960,7 @@ fn press_at(at: (i32, i32), press: Press<'_>) -> Result<()> {
 fn probe_click_point(
     front: &Fronted,
     (x, y): (i32, i32),
-) -> crate::foreground_hit::ClickHitDecision {
+) -> (crate::foreground_hit::ClickHitDecision, HWND) {
     use crate::foreground_hit::{
         decide_click_hit, is_desktop_worker_class, ClickTarget, MenuOwner, PointHit,
         WIN32_MENU_CLASS,
@@ -852,12 +976,7 @@ fn probe_click_point(
     } else {
         crate::win32::window_owner_pid(target_root)
     };
-    let top = unsafe { WindowFromPoint(POINT { x, y }) };
-    let hit_root_hwnd = if top.0.is_null() {
-        HWND::default()
-    } else {
-        root_of(top)
-    };
+    let hit_root_hwnd = root_at_point(x, y);
     let hit_root = hit_root_hwnd.0 as u64;
     let (hit_pid, hit_visible) = if hit_root == 0 {
         (None, false)
@@ -899,7 +1018,7 @@ fn probe_click_point(
         None
     };
 
-    decide_click_hit(
+    let decision = decide_click_hit(
         ClickTarget {
             root: target_root,
             pid: front.target.pid,
@@ -920,7 +1039,8 @@ fn probe_click_point(
             let pid = crate::win32::window_owner_pid(owner)?;
             Some((owner, pid))
         },
-    )
+    );
+    (decision, hit_root_hwnd)
 }
 
 fn click_hit_result(
@@ -947,15 +1067,21 @@ fn click_hit_result(
     }
 }
 
-fn await_click_point_owned(front: &Fronted, at: (i32, i32)) -> Result<()> {
+fn await_click_point_owned(front: &Fronted, at: (i32, i32)) -> Result<HWND> {
     let deadline = Dispatch::current().limit(Instant::now() + DRAG_START_HIT_TEST_TIMEOUT);
     let step = Duration::from_millis(15);
+    let mut hit_root = HWND::default();
     let decision = crate::foreground_hit::wait_for_click_hit(
         || Dispatch::current().check(),
-        || probe_click_point(front, at),
+        || {
+            let (decision, root) = probe_click_point(front, at);
+            hit_root = root;
+            decision
+        },
         |read| desktop().await_fact(deadline, step, step, read),
     )?;
-    click_hit_result(front, at, decision)
+    click_hit_result(front, at, decision)?;
+    Ok(hit_root)
 }
 
 /// A click in the window that is in front, through the system input queue,
@@ -972,22 +1098,33 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
     // while staying behind ordinary windows, and an ordinary window stays
     // behind an always-on-top window. Verify point ownership before moving the
     // cursor or sending any mouse input (#10704).
-    await_click_point_owned(front, at)?;
+    let hit_root = await_click_point_owned(front, at)?;
     // What the click opens, as opposed to what was there before it.
     let visible = crate::win32::visible_windows(front.target.pid);
     let pointer = BorrowedPointer::take();
-    // Windows can clamp a successful move if the clip changes. Check before
-    // pressing any modifiers. A displaced pointer may now belong to the user,
-    // so it stays when the check fails.
-    // The move is a SendInput event for the reason given in `drag_along`:
-    // after SetCursorPos, a WinUI 3 menu that was opened before ignores the
-    // press (#11230).
-    Dispatch::current().admit()?;
-    let moved = insert(&[at_point(at, MOUSEEVENTF_MOVE)]);
-    if !moved || pointer_position() != Some(at) {
-        return Err(refused(format!("Windows did not place the pointer at {at:?}")).into());
+    let misplaced = || refused(format!("Windows did not place the pointer at {at:?}"));
+    if is_winui_popup_hwnd(hit_root) {
+        match move_pointer_for_winui_popup(at) {
+            Ok(true) => {}
+            Ok(false) => {
+                pointer.give_back(at, Duration::ZERO);
+                return Err(misplaced().into());
+            }
+            Err(err) => {
+                pointer.give_back(at, Duration::ZERO);
+                return Err(err);
+            }
+        }
+    } else {
+        // Windows can clamp a successful move if the clip changes. A displaced
+        // pointer may now belong to the user, so leave it where it is.
+        let _ = unsafe { SetCursorPos(at.0, at.1) };
+        if pointer_position() != Some(at) {
+            return Err(misplaced().into());
+        }
     }
-    if let Err(err) = click_hit_result(front, at, probe_click_point(front, at)) {
+    let (decision, _) = probe_click_point(front, at);
+    if let Err(err) = click_hit_result(front, at, decision) {
         pointer.give_back(at, Duration::ZERO);
         return Err(err);
     }
@@ -1010,10 +1147,17 @@ pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result
 /// for a physical click, and the pointer stays where it clicked.
 pub(crate) fn click_desktop(hwnd: u64, at: (i32, i32), press: Press<'_>) -> Result<()> {
     refuse_uipi(hwnd)?;
-    // The press lands wherever the pointer is, so `press_at` cannot rely on its
-    // own move: a hook that swallows only injected moves would leave the
-    // pointer on another target.
-    move_cursor_desktop(at.0, at.1)?;
+    if is_winui_popup_hwnd(HWND(hwnd as *mut _)) {
+        if !move_pointer_for_winui_popup(at)? {
+            return Err(Refusal::new(
+                RefusalCode::ForegroundUnavailable,
+                format!("Windows did not place the pointer at {at:?}"),
+            )
+            .into());
+        }
+    } else {
+        let _ = unsafe { SetCursorPos(at.0, at.1) };
+    }
     press_at(at, press)
 }
 
@@ -1165,13 +1309,11 @@ pub fn foreground_window() -> Result<u64> {
 /// the foreground window, so a foreground-based target would always be a
 /// different window and the drag would move the wrong thing.
 pub fn window_root_at_point(x: i32, y: i32) -> Result<u64> {
-    unsafe {
-        let target = WindowFromPoint(POINT { x, y });
-        if target.0.is_null() {
-            bail!("no window under screen point ({x},{y})");
-        }
-        Ok(root_of(target).0 as u64)
+    let root = root_at_point(x, y);
+    if root.0.is_null() {
+        bail!("no window under screen point ({x},{y})");
     }
+    Ok(root.0 as u64)
 }
 
 /// The user's TrackMouseEvent hover interval. Fall back to the Windows
@@ -1191,17 +1333,25 @@ pub fn hover_dwell() -> Duration {
     Duration::from_millis(if result.is_ok() { u64::from(ms) } else { 400 })
 }
 
-/// Move the real OS pointer to a desktop coordinate, through the pointer input
-/// stack so that a click there later reaches a WinUI 3 menu (see `click`).
-/// SetCursorPos remains for a move that Windows did not place, such as one
-/// that UIPI or a hook blocked.
-pub fn move_cursor_desktop(x: i32, y: i32) -> Result<()> {
-    Dispatch::current().admit()?;
-    if insert(&[at_point((x, y), MOUSEEVENTF_MOVE)]) && pointer_position() == Some((x, y)) {
-        return Ok(());
-    }
+pub(crate) enum DesktopPointerMove {
+    SetCursorPos,
+    SendInput,
+    SetCursorPosFallback,
+}
+
+/// A desktop hover can fall back to moving the cursor without pressing.
+pub(crate) fn move_cursor_desktop(x: i32, y: i32) -> Result<DesktopPointerMove> {
+    let moved = if is_winui_popup_hwnd(root_at_point(x, y)) {
+        if move_pointer_for_winui_popup((x, y))? {
+            return Ok(DesktopPointerMove::SendInput);
+        }
+        DesktopPointerMove::SetCursorPosFallback
+    } else {
+        DesktopPointerMove::SetCursorPos
+    };
     unsafe { SetCursorPos(x, y) }
-        .map_err(|error| anyhow::anyhow!("SetCursorPos({x}, {y}) failed: {error}"))
+        .map_err(|error| anyhow::anyhow!("SetCursorPos({x}, {y}) failed: {error}"))?;
+    Ok(moved)
 }
 
 /// Classify a `WM_NCHITTEST` result into the non-client regions where a
@@ -1259,6 +1409,115 @@ pub fn non_client_move_resize_hit(root: u64, sx: i32, sy: i32) -> Option<&'stati
         return None; // timed out / hung target: fail open, post as before
     }
     classify_nc_move_resize_hit(result as isize)
+}
+
+#[cfg(test)]
+mod pointer_move_tests {
+    use super::{
+        confirm_pointer_position, is_winui_popup_class, is_winui_popup_class_utf16, nudge_point,
+    };
+
+    const TARGET: (i32, i32) = (-80, 300);
+
+    #[test]
+    fn only_the_winui_popup_class_needs_pointer_input() {
+        for (class, expected) in [
+            ("Microsoft.UI.Content.PopupWindowSiteBridge", true),
+            ("Microsoft.UI.Content.PopupWindowSiteBridgE", false),
+            ("WinUIDesktopWin32WindowClass", false),
+            ("CabinetWClass", false),
+            ("Chrome_WidgetWin_1", false),
+            ("STATIC", false),
+            ("", false),
+        ] {
+            let wide: Vec<_> = class.encode_utf16().collect();
+            assert_eq!(is_winui_popup_class(class), expected, "{class}");
+            assert_eq!(is_winui_popup_class_utf16(&wide), expected, "{class}");
+        }
+    }
+
+    #[test]
+    fn nudge_stays_inside_the_virtual_desktop() {
+        assert_eq!(nudge_point((-8, 9), -10, 0, 20, 10), Some((-9, 9)));
+        assert_eq!(nudge_point((-10, 0), -10, 0, 20, 10), Some((-9, 0)));
+        assert_eq!(nudge_point((4, 3), 4, -2, 1, 6), Some((4, 2)));
+        assert_eq!(nudge_point((4, -2), 4, -2, 1, 6), Some((4, -1)));
+        assert_eq!(nudge_point((4, -2), 4, -2, 1, 1), None);
+    }
+
+    #[test]
+    fn confirmed_pointer_does_not_wait() {
+        let result = confirm_pointer_position::<()>(
+            TARGET,
+            || Ok(()),
+            || Some(TARGET),
+            || panic!("already at target"),
+        );
+        assert_eq!(result, Ok(true));
+    }
+
+    #[test]
+    fn confirmation_retries_stale_reads_until_the_pointer_arrives() {
+        let mut positions = [Some((0, 0)), None, Some(TARGET)].into_iter();
+        let mut waits = 0;
+        let result = confirm_pointer_position::<()>(
+            TARGET,
+            || Ok(()),
+            || positions.next().unwrap(),
+            || {
+                waits += 1;
+                true
+            },
+        );
+        assert_eq!(result, Ok(true));
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn confirmation_checks_the_last_position_at_timeout() {
+        for (last, expected) in [(Some((0, 0)), false), (None, false), (Some(TARGET), true)] {
+            let mut positions = [None, Some((0, 0)), last].into_iter();
+            let mut steps = [true, false].into_iter();
+            let result = confirm_pointer_position::<()>(
+                TARGET,
+                || Ok(()),
+                || positions.next().unwrap(),
+                || steps.next().unwrap(),
+            );
+            assert_eq!(result, Ok(expected));
+            assert!(positions.next().is_none());
+        }
+    }
+
+    #[test]
+    fn cancellation_precedes_even_an_immediate_match() {
+        let result = confirm_pointer_position(
+            TARGET,
+            || Err("cancelled"),
+            || Some(TARGET),
+            || panic!("cancelled before waiting"),
+        );
+        assert_eq!(result, Err("cancelled"));
+    }
+
+    #[test]
+    fn cancellation_stops_confirmation_before_another_read() {
+        for keep_waiting in [true, false] {
+            let mut checks = [Ok(()), Err("cancelled")].into_iter();
+            let mut reads = 0;
+            let result = confirm_pointer_position(
+                TARGET,
+                || checks.next().unwrap(),
+                || {
+                    reads += 1;
+                    (reads > 1).then_some(TARGET)
+                },
+                || keep_waiting,
+            );
+            assert_eq!(result, Err("cancelled"));
+            assert_eq!(reads, 1);
+        }
+    }
 }
 
 #[cfg(test)]

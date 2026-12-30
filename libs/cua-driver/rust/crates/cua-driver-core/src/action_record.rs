@@ -51,6 +51,7 @@ pub enum ActionTransport {
     WindowsPostMessage,
     WindowsTargetedInjection,
     WindowsSendInput,
+    WindowsSetCursorPos,
     WindowsSetWindowPos,
     LinuxAtSpiAction,
     LinuxAtSpiValue,
@@ -95,6 +96,7 @@ impl ActionTransport {
             Self::MacosCgEventHid
             | Self::WindowsTargetedInjection
             | Self::WindowsSendInput
+            | Self::WindowsSetCursorPos
             | Self::LinuxXTest
             | Self::LinuxX11MpxUinput
             | Self::LinuxLibei
@@ -891,7 +893,7 @@ mod tests {
         };
         let cases = [
             (ActionTransport::MacosCgEventHid, "global_input"),
-            (ActionTransport::WindowsSendInput, "global_input"),
+            (ActionTransport::WindowsSetCursorPos, "global_input"),
             (ActionTransport::LinuxWaylandVirtualPointer, "global_input"),
             (ActionTransport::LinuxXTest, "global_input"),
             (ActionTransport::AgentCursorOverlay, "synthetic_events"),

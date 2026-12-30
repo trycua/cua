@@ -97,3 +97,35 @@ it('drops events that shutdown() is still sending on disable(), even if enable()
   await closing;
   expect(send).not.toHaveBeenCalled();
 });
+
+it('says that flush() did not send when the user turned telemetry off for the machine', async () => {
+  const telemetry = await start();
+  fs.mkdirSync(path.join(home, '.cua'));
+  fs.writeFileSync(path.join(home, '.cua', 'config.toml'), '[telemetry]\nenabled = "off"\n');
+  expect(await telemetry.flush()).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('stops an upload in progress on disable(), and sends later events after enable()', async () => {
+  const telemetry = await start();
+  let upload: AbortSignal | null | undefined;
+  send.mockImplementationOnce(
+    (_url, init) =>
+      new Promise((_, reject) => {
+        upload = init.signal;
+        upload?.addEventListener('abort', () => reject(new Error('aborted')));
+      })
+  );
+  void telemetry.flush();
+  await vi.waitFor(() => expect(upload).toBeDefined());
+
+  const disabled = vi.fn();
+  void telemetry.disable().then(disabled);
+  expect(upload?.aborted).toBe(true);
+  await vi.waitFor(() => expect(disabled).toHaveBeenCalled(), { timeout: 500 });
+
+  telemetry.enable();
+  telemetry.recordEvent('after');
+  await telemetry.shutdown();
+  expect(send).toHaveBeenCalledTimes(2);
+});

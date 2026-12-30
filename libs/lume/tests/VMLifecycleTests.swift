@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import enum MCP.CallTool
 import Testing
+import os
 
 @testable import lume
 
@@ -42,6 +43,7 @@ private final class LifecycleFixture: Sendable {
 private final class LifecycleVMFactory: VMFactory {
     private(set) var services: [String: MockVMVirtualizationService] = [:]
     private(set) var sharedDirectories: [String: [SharedDirectory]] = [:]
+    var vsockConnect: VsockForwarder.Connect?
 
     func createVM(vmDirContext: VMDirContext, imageLoader: ImageLoader?) throws -> VM {
         let path = vmDirContext.dir.canonicalPath
@@ -49,6 +51,7 @@ private final class LifecycleVMFactory: VMFactory {
             vmDirContext: vmDirContext,
             virtualizationServiceFactory: { [unowned self] context in
                 let service = MockVMVirtualizationService()
+                service.vsockConnect = self.vsockConnect
                 self.services[path] = service
                 self.sharedDirectories[path] = context.sharedDirectories
                 return service
@@ -112,12 +115,12 @@ struct VMLifecycleTests {
 
     private func start(
         _ vm: VMDirectory, in storage: String, vncPolicy: VNCPolicy = .disabled,
-        diskPath: Path? = nil, nvramPath: Path? = nil
+        diskPath: Path? = nil, nvramPath: Path? = nil, forwards: [UInt16] = []
     ) async throws -> Task<Void, Error> {
         let run = Task { @MainActor in
             try await controller.runVM(
                 name: vm.name, noDisplay: true, storage: storage, diskPath: diskPath,
-                nvramPath: nvramPath, vncPolicy: vncPolicy)
+                nvramPath: nvramPath, vncPolicy: vncPolicy, forwards: forwards)
         }
         let deadline = Date().addingTimeInterval(5)
         while factory.service(of: vm)?.state != .running, Date() < deadline {
@@ -528,6 +531,45 @@ struct VMLifecycleTests {
         try await controller.stopVM(name: newName, storage: fixture.first)
         try await finish(run)
         try controller.updateSettings(name: newName, cpu: 2, storage: fixture.first)
+    }
+
+    @Test("a VM renamed before its guest agent answers still reports its forwards")
+    func renameBeforeAgentAnswers() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        let agentUp = OSAllocatedUnfairLock(initialState: false)
+        factory.vsockConnect = { _ in
+            guard agentUp.withLock({ $0 }) else { return nil }
+            var fds: [Int32] = [0, 0]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return nil }
+            let (host, guest) = (fds[0], fds[1])
+            VsockForwarder.writeAll(guest, Data("{\"ok\":true}\n".utf8))
+            return VsockForwarder.Stream(
+                fd: host,
+                close: {
+                    Darwin.close(host)
+                    Darwin.close(guest)
+                })
+        }
+        let run = try await start(vm, in: fixture.first, forwards: [3211])
+        while vm.loadVsockSession() == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let before = try #require(vm.loadVsockSession())
+        #expect(!before.agent)
+
+        let newName = "\(name)-renamed"
+        try controller.renameVM(name: name, newName: newName, storage: fixture.first)
+        agentUp.withLock { $0 = true }
+        let renamed = VMDirectory(Path(fixture.first).directory(newName))
+        let deadline = Date().addingTimeInterval(30)
+        while renamed.loadVsockSession()?.agent != true, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let after = try #require(renamed.loadVsockSession())
+        #expect(after.agent)
+        #expect(after.forwards == before.forwards)
+
+        try await controller.stopVM(name: newName, storage: fixture.first)
+        try await finish(run)
+        #expect(renamed.loadVsockSession() == nil)
     }
 
     // MARK: - Pulls

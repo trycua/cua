@@ -119,6 +119,39 @@ struct GatewayNetworkTests {
         }
     }
 
+    @Test("A gateway that hangs up on a lease query is no address, not a SIGPIPE")
+    func leaseQueryHangUp() throws {
+        try withDirectory { directory in
+            let path = directory + "/ctl.sock"
+            let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+            try #require(listener >= 0)
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(path.utf8)) }
+            let bound = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            try #require(bound == 0 && listen(listener, 16) == 0)
+            let queries = 500
+            let done = DispatchSemaphore(value: 0)
+            Thread {
+                for _ in 0..<queries {
+                    let connection = accept(listener, nil, nil)
+                    if connection < 0 { break }
+                    close(connection)
+                }
+                done.signal()
+            }.start()
+            for _ in 0..<queries {
+                #expect(GatewayNetwork.leasedAddress(control: path, mac: "02:00:00:00:00:01") == nil)
+            }
+            done.wait()
+            close(listener)
+        }
+    }
+
     @Test("A path beyond the Unix socket limit is an error, not a truncated name")
     func longPath() throws {
         let fd = try datagramSocket()

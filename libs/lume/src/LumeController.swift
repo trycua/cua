@@ -475,23 +475,26 @@ final class LumeController {
                             "Could not verify VNC-disabled session marker; preserving it",
                             metadata: ["name": vmName])
                     }
-                } else if let url = session.url,
-                          let port = parseVNCPort(from: url),
-                          NetworkUtils.isLocalPortInUse(port: port) {
-                    // Parse VNC port from URL like "vnc://:password@127.0.0.1:62295"
-                    isRunning = true
-                    vncUrl = url
                 } else if hasActiveRunLock(vmDir: vmDir) {
-                    // The exclusive run lock is still held (for example, while
-                    // restoring saved state or if the VNC port probe timed out).
-                    // Preserve the marker without surfacing its unverified URL.
+                    // Only the run lock proves the run: anything may listen on
+                    // the port of a run that was killed.
                     isRunning = true
-                    sessionSuppressesVNCUrl = true
-                    Logger.info(
-                        "VM run lock is held despite unverified VNC session marker; preserving it",
-                        metadata: ["name": vmName])
+                    // Parse VNC port from URL like "vnc://:password@127.0.0.1:62295"
+                    if let url = session.url,
+                       let port = parseVNCPort(from: url),
+                       NetworkUtils.isLocalPortInUse(port: port) {
+                        vncUrl = url
+                    } else {
+                        // Nothing listens there (for example, while restoring saved
+                        // state) or the port probe timed out. Preserve the marker
+                        // without surfacing its unverified URL.
+                        sessionSuppressesVNCUrl = true
+                        Logger.info(
+                            "VM run lock is held despite unverified VNC session marker; preserving it",
+                            metadata: ["name": vmName])
+                    }
                 } else {
-                    // Stale session file - VNC port not in use, clean it up
+                    // Stale session file - nothing runs the VM, clean it up
                     vmDir.clearSession()
                     Logger.info("Cleaned up stale session file", metadata: ["name": vmName])
                 }

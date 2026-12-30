@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.46.59](https://github.com/trycua/cua/compare/cua-spaces-v0.46.58...cua-spaces-v0.46.59) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-spaces,cua-snapshot-sync:** bound what an editor's checkpoint copy can reach ([#11500](https://github.com/trycua/cua/issues/11500)) ([7d22f54](https://github.com/trycua/cua/commit/7d22f547dcb52c4f7714adc596711d61aa0d1a1e))
+* **cua-volume:** keep conflict copies of long names and answer large conditional writes ([#11502](https://github.com/trycua/cua/issues/11502)) ([1cdffa4](https://github.com/trycua/cua/commit/1cdffa4289dd435862fb2695bbe97c9370610810))
+* **host,daemon:** keep account tokens to their own relay, fit any error in a status ([#11505](https://github.com/trycua/cua/issues/11505)) ([8236758](https://github.com/trycua/cua/commit/8236758d1fee8b751accc135b8bf1c5439fcdd23))
+* **keyvault:** keep sign-in requests to signing in ([#11499](https://github.com/trycua/cua/issues/11499)) ([db7af78](https://github.com/trycua/cua/commit/db7af783da163aa91c4e06e209c63d80bbd3ec0a))
+
 ## [0.46.58](https://github.com/trycua/cua/compare/cua-spaces-v0.46.57...cua-spaces-v0.46.58) (2026-12-30)
 
 

@@ -195,6 +195,13 @@ def build_parser() -> argparse.ArgumentParser:
             help=argparse.SUPPRESS,
         )  # obsolete: agents run in this Python environment
         parser.add_argument("--run-id", dest="run_id", help=argparse.SUPPRESS)  # used by --detach
+        # The background process that --detach starts: it runs the batch itself.
+        parser.add_argument(
+            "--already-detached",
+            dest="already_detached",
+            action="store_true",
+            help=argparse.SUPPRESS,
+        )
         parser.add_argument(
             "--keep-runs",
             dest="keep_runs",

@@ -1700,6 +1700,21 @@
               "type": null
             },
             {
+              "action": "_StoreTrueAction",
+              "choices": null,
+              "const": true,
+              "default": false,
+              "dest": "already_detached",
+              "hidden": true,
+              "metavar": null,
+              "nargs": 0,
+              "options": [
+                "--already-detached"
+              ],
+              "required": false,
+              "type": null
+            },
+            {
               "action": "_StoreAction",
               "choices": null,
               "const": null,
@@ -2242,6 +2257,21 @@
               "nargs": null,
               "options": [
                 "--run-id"
+              ],
+              "required": false,
+              "type": null
+            },
+            {
+              "action": "_StoreTrueAction",
+              "choices": null,
+              "const": true,
+              "default": false,
+              "dest": "already_detached",
+              "hidden": true,
+              "metavar": null,
+              "nargs": 0,
+              "options": [
+                "--already-detached"
               ],
               "required": false,
               "type": null

@@ -445,7 +445,7 @@ def _cmd_execute(args, kind: str) -> int:
     print(f"\n  {BOLD}Run ID:{RESET}  {run_id}")
     print(f"  {BOLD}Output:{RESET}  {output_dir}")
 
-    if getattr(args, "detach", False):
+    if getattr(args, "detach", False) and not getattr(args, "already_detached", False):
         return _spawn_detached(args, run_id, output_dir, jobs)
 
     reporter = ConsoleReporter(log_file=output_dir / "run.log")
@@ -683,10 +683,13 @@ def _print_dry_run(target, jobs) -> int:
 def _spawn_detached(args, run_id: str, output_dir: Path, jobs) -> int:
     from cua_bench.sessions import process
 
-    argv = [a for a in getattr(args, "_argv", sys.argv[1:]) if a not in ("--detach", "-d")]
-    cmd = [sys.executable, "-m", "cua_bench.cli.main", *argv, "--run-id", run_id]
-    if not any(a == "--output-dir" or a.startswith("--output-dir=") for a in argv):
-        cmd += ["--output-dir", str(output_dir)]
+    # The arguments go on as they are: argparse reads --detach in more ways ("--det",
+    # "-dw") than a filter here would find, and a child that detached again would
+    # start the next one without end. Without --output-dir the child derives the same
+    # directory from the run id, and retention still sees a run in the default place.
+    argv = getattr(args, "_argv", sys.argv[1:])  # "run", "task" or "dataset", ...
+    cmd = [sys.executable, "-m", "cua_bench.cli.main", *argv[:2]]
+    cmd += ["--already-detached", "--run-id", run_id, *argv[2:]]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "CUA_BENCH_NO_BANNER": "1"}
     with open(output_dir / "console.log", "w", encoding="utf-8") as log:
         proc = subprocess.Popen(

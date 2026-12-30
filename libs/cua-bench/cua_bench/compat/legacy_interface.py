@@ -40,6 +40,11 @@ CHUNK_SIZE = 1024 * 1024
 LARGE_FILE = 5 * 1024 * 1024
 #: Retries when a proxy cuts the SSE reply off (bounded).
 EMPTY_REPLY_RETRIES = 3
+#: What ``ComputerServerInterface`` reports when the server gave no usable answer
+#: (cua-computer's texts: harnesses match them to retry).
+REQUEST_FAILED = "Request failed"
+MALFORMED_RESPONSE = "Server returned malformed response"
+NO_ANSWER_ERRORS = (REQUEST_FAILED, MALFORMED_RESPONSE)
 
 
 @dataclass
@@ -257,12 +262,24 @@ class LegacyInterface:
 
     # files -------------------------------------------------------------------
 
+    async def _exists(self, command: str, path: str) -> bool:
+        """The server's answer; an error it reports itself reads as "no".
+
+        A server that did not answer raises: a task scoring "missing" from that
+        would record a reward of 0 for an episode nobody graded.
+        """
+        result = await self._send_command(command, {"path": path})
+        if not result.get("success", True) and result.get("error") in NO_ANSWER_ERRORS:
+            raise RuntimeError(f"{command} {path}: {result['error']}: {result.get('message')}")
+        return bool(result.get("exists", False))
+
     async def file_exists(self, path: str) -> bool:
-        return bool((await self._send_command("file_exists", {"path": path})).get("exists", False))
+        """Whether ``path`` is an existing file; raises if the server does not answer."""
+        return await self._exists("file_exists", path)
 
     async def directory_exists(self, path: str) -> bool:
-        result = await self._send_command("directory_exists", {"path": path})
-        return bool(result.get("exists", False))
+        """Whether ``path`` is an existing directory; raises like :meth:`file_exists`."""
+        return await self._exists("directory_exists", path)
 
     async def list_dir(self, path: str) -> list[str]:
         return list((await self._ok("list_dir", {"path": path}, "list directory")).get("files", []))
@@ -411,7 +428,7 @@ class ComputerServerInterface(LegacyInterface):
                 status, text = await self._post(payload, timeout)
             except Exception as error:  # noqa: BLE001 - reported like cua-computer
                 logger.debug("computer-server %s failed: %r", command, error)
-                return {"success": False, "error": "Request failed", "message": str(error)}
+                return {"success": False, "error": REQUEST_FAILED, "message": str(error)}
             if not text and attempt < EMPTY_REPLY_RETRIES - 1:
                 await asyncio.sleep(2**attempt)
                 continue
@@ -422,11 +439,11 @@ class ComputerServerInterface(LegacyInterface):
                     pass
             return {
                 "success": False,
-                "error": "Server returned malformed response",
+                "error": MALFORMED_RESPONSE,
                 "message": text[:500],
                 "status": status,
             }
-        return {"success": False, "error": "Server returned malformed response", "message": ""}
+        return {"success": False, "error": MALFORMED_RESPONSE, "message": ""}
 
 
 class SandboxInterface(LegacyInterface):

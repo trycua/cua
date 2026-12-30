@@ -372,3 +372,10 @@ def test_several_metrics_are_combined(waa, conj, score):
     waa.metrics.most = lambda result, rules: 0.75
     config = {"func": ["quarter", "most"], "result": SETTINGS, "expected": RULE, "conj": conj}
     assert evaluate(waa, Session({SETTINGS["path"]: b"{}"}), config) == score
+
+
+def test_an_unknown_difficulty_is_an_error_not_the_normal_tasks(waa):
+    load = waa.load("task_loader").load_waa_tasks
+    assert len(load(difficulty="hard")) == len(load(difficulty="normal")) > 0
+    with pytest.raises(ValueError, match="'Hard'.*normal, hard"):
+        load(difficulty="Hard")

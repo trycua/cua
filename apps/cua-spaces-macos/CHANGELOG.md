@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.46.60](https://github.com/trycua/cua/compare/cua-spaces-v0.46.59...cua-spaces-v0.46.60) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cluster:** refuse jobs no host runs, and bound pool snapshots ([#11536](https://github.com/trycua/cua/issues/11536)) ([b0c7b53](https://github.com/trycua/cua/commit/b0c7b53e8bfaf08cf042149e01dd5a5292aae194))
+* **compat,daemon:** bound what guests make the gateway hold, retry the last volume save, check a home's pinned runs ([#11531](https://github.com/trycua/cua/issues/11531)) ([295bb24](https://github.com/trycua/cua/commit/295bb24c1127b3c722b18c9349e510b84929ff72))
+* **cua-agents:** keep waiting through a lost connection and skip an endless event line ([#11513](https://github.com/trycua/cua/issues/11513)) ([f44b801](https://github.com/trycua/cua/commit/f44b8018bf44b5181db05f505ed18b5b31ef5022))
+* **cua-byoc:** keep sandboxes out of the share edge's open firewall and stop sweeping live edges ([#11512](https://github.com/trycua/cua/issues/11512)) ([b80605e](https://github.com/trycua/cua/commit/b80605e19146a9ef0540ef124e0354a138a4e7c2))
+* **cua-disk:** keep build outputs that VMs are backed by ([#11518](https://github.com/trycua/cua/issues/11518)) ([6f967f3](https://github.com/trycua/cua/commit/6f967f3c305a58f23cd92d27ed85cbd8aaae07b1))
+* **cua-host:** keep a stopped direct host stopped after a login or update ([#11542](https://github.com/trycua/cua/issues/11542)) ([9cde840](https://github.com/trycua/cua/commit/9cde840c579a489cfa9eb1702b6681d8518cff0c))
+* **cua-icon-cache,cua-media-client:** keep names a Space chooses out of long-lived memory ([#11525](https://github.com/trycua/cua/issues/11525)) ([3edd3a6](https://github.com/trycua/cua/commit/3edd3a612ab62789ee517095c1439186a89649fd))
+* **cua-spaces-ext:** keep the work of an agent run that died before its save ([#11526](https://github.com/trycua/cua/issues/11526)) ([6022def](https://github.com/trycua/cua/commit/6022defd516e709bc35903a6855d84aafaa1cf7a))
+* **cua-spaces:** keep an existing Space when a create reuses its name, and fail unshare when shares can't be read ([#11533](https://github.com/trycua/cua/issues/11533)) ([0b57d15](https://github.com/trycua/cua/commit/0b57d150dfbdffdafe0d900352f411771264dfaf))
+* **cua-spaces:** send only picked files with Teleport and keep damaged settings ([#11543](https://github.com/trycua/cua/issues/11543)) ([385b6bb](https://github.com/trycua/cua/commit/385b6bb25a28e8e77c50e680a332ae0aa1a4452c))
+* **cua-vmm:** fail closed on guest secrets, keep VM state private, bound hostile images ([#11511](https://github.com/trycua/cua/issues/11511)) ([b9cd4f2](https://github.com/trycua/cua/commit/b9cd4f2cfb0c685539069b2240e7c31b5df3b48c))
+* **cua:** bound what remotes make snapshot copies, the repo cache and the viewer do ([#11519](https://github.com/trycua/cua/issues/11519)) ([b31ec5f](https://github.com/trycua/cua/commit/b31ec5f4ad2a80578c7ef162ee186f3213d1f4c4))
+* **cua:** keep sandbox tokens, exec words and guest output within bounds ([#11524](https://github.com/trycua/cua/issues/11524)) ([e59ecd7](https://github.com/trycua/cua/commit/e59ecd793f102a7f6ef805eab6cb2340ef542f31))
+* **spaces-macos:** bundle cua 0.36.28 in Cua Spaces ([#11514](https://github.com/trycua/cua/issues/11514)) ([1e7c381](https://github.com/trycua/cua/commit/1e7c38159abf664c509e32a689b718cbbc4fc3e9))
+* **spacesd-html5:** stop endless conflict copies and bound browser audio ([#11506](https://github.com/trycua/cua/issues/11506)) ([dcb9319](https://github.com/trycua/cua/commit/dcb931950cd49719300d866f56757e08feff43f7))
+* **teleport:** erase wiped localStorage from disk and keep private data home ([#11507](https://github.com/trycua/cua/issues/11507)) ([12a0d2e](https://github.com/trycua/cua/commit/12a0d2e6ec8b2e0c4eb4d722f35ec01aa2ed1251))
+
 ## [0.46.59](https://github.com/trycua/cua/compare/cua-spaces-v0.46.58...cua-spaces-v0.46.59) (2026-12-30)
 
 

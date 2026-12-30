@@ -83,10 +83,12 @@ install_previous() {
   chmod +x "$WRAPPER"
 }
 
-run_installer() {
+run_installer() { run_installer_with_service --no-background-service "$@"; }
+
+run_installer_with_service() {
   env -u SUDO_USER -u LUME_HOME -u INSTALL_DIR HOME="$ROOT/home" TMPDIR="$ROOT/tmp" SHELL=/bin/zsh \
     PATH="$ROOT/stubs:/usr/bin:/bin:/usr/sbin:/sbin" LUME_VERSION="$VERSION" \
-    /bin/bash "$INSTALLER" --no-background-service "$@" > "$ROOT/output" 2>&1
+    /bin/bash "$INSTALLER" "$@" > "$ROOT/output" 2>&1
 }
 
 expect_refused() {
@@ -122,6 +124,26 @@ for form in "--install-dir=" "--install-dir "; do
   run_installer ${form}$ROOT/custom || fail "'$form' was refused"
   [ "$("$ROOT/custom/lume")" = "new" ] || fail "'$form' was not used"
   [ ! -e "$WRAPPER" ] || fail "'$form' also installed to the default directory"
+done
+
+# The LaunchAgent names the command by an absolute path, whatever is in it.
+service_value() { plutil -extract "$1" raw -o - "$ROOT/home/Library/LaunchAgents/com.trycua.lume_daemon.plist"; }
+start_case service_install_dir_with_markup
+run_installer_with_service --install-dir "$ROOT/R&D <lume>" --port 7788 || fail "the install failed"
+[ "$(service_value ProgramArguments.0)" = "$ROOT/R&D <lume>/lume" ] || fail "the LaunchAgent does not run the installed command"
+[ "$(service_value ProgramArguments.3)" = 7788 ] || fail "the LaunchAgent has another port"
+
+start_case service_relative_install_dir
+mkdir "$ROOT/cwd"
+(cd "$ROOT/cwd" && run_installer_with_service --install-dir tools) || fail "the install failed"
+[ "$(service_value ProgramArguments.0)" = "$ROOT/cwd/tools/lume" ] || fail "the LaunchAgent does not run the installed command"
+
+for port in 80a 0 65536 123456 ""; do
+  start_case "port_$port"
+  install_previous
+  if run_installer_with_service --port "$port"; then fail "the port was accepted"; fi
+  grep -qF -- "--port must be between" "$ROOT/output" || fail "no message about the port"
+  [ "$("$WRAPPER")" = "previous" ] || fail "the previous install was replaced"
 done
 
 start_case replaces_previous

@@ -21,6 +21,15 @@ final class Home {
 
     // MARK: - VM Directory Management
 
+    /// The storage name of VMs kept in the macOS temporary directory.
+    static let ephemeralStorage = "ephemeral"
+
+    static var ephemeralDirectory: Path {
+        let tmpDir = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
+        // Remove trailing slash if present
+        return Path(tmpDir.hasSuffix("/") ? String(tmpDir.dropLast()) : tmpDir)
+    }
+
     /// Creates a temporary VM directory with a unique identifier
     /// - Returns: A VMDirectory instance representing the created directory
     /// - Throws: HomeError if directory creation fails
@@ -46,19 +55,12 @@ final class Home {
     /// - Returns: A VMDirectory instance
     /// - Throws: HomeError if location not found
     func getVMDirectory(_ name: String, storage: String? = nil) throws -> VMDirectory {
-        // Special case for ephemeral storage using macOS temporary directory
-        if let storage = storage, storage == "ephemeral" {
-            // Get the current temporary directory
-            let tmpDir = ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp"
-            // Remove trailing slash if present
-            let cleanPath = tmpDir.hasSuffix("/") ? String(tmpDir.dropLast()) : tmpDir
-            
+        if storage == Self.ephemeralStorage {
             // Create the directory if it doesn't exist
-            if !fileExists(at: cleanPath) {
-                try createVMLocation(at: cleanPath)
+            let baseDir = Self.ephemeralDirectory
+            if !fileExists(at: baseDir.path) {
+                try createVMLocation(at: baseDir.path)
             }
-            
-            let baseDir = Path(cleanPath)
             return try VMStorage.directory(named: name, in: baseDir)
         }
 

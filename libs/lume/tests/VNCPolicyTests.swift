@@ -142,6 +142,16 @@ func detachedChildArgumentsPreserveVNCPolicy() {
   #expect(joined == ["run", "test-vm", "--vnc=disabled", "--display", "native"])
 }
 
+@Test("Detached child arguments keep a VM name after `--` positional")
+func detachedChildArgumentsKeepTerminator() throws {
+  let arguments = DetachedVMRunner.childArguments(from: [
+    "/path/to/lume", "run", "--detach", "--log-file", "run.log", "--", "test-vm",
+  ])
+  #expect(arguments == ["run", "--display", "none", "--", "test-vm"])
+  let child = try #require(try Lume.parseAsRoot(arguments) as? Run)
+  #expect(child.name == "test-vm")
+}
+
 // MARK: - Session marker compatibility
 
 @Test("Legacy session markers still decode as VNC-enabled")

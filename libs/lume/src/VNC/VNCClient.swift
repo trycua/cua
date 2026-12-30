@@ -375,16 +375,11 @@ actor VNCClient {
 
         try await send(data: request)
 
-        // Read FramebufferUpdate response
-        let header = try await receive(length: 4)
-        let messageType = header[0]
+        try await skipToFramebufferUpdate()
 
-        guard messageType == 0 else {
-            throw VNCClientError.receiveFailed("Unexpected message type: \(messageType)")
-        }
-
-        // header[1] is padding
-        let numRectangles = UInt16(bigEndian: header.withUnsafeBytes { $0.load(fromByteOffset: 2, as: UInt16.self) })
+        // The rest of the FramebufferUpdate header: padding (1) + rectangles (2)
+        let header = try await receive(length: 3)
+        let numRectangles = UInt16(header[1]) << 8 | UInt16(header[2])
 
         // Allocate pixel buffer (BGRA format, 4 bytes per pixel)
         let bytesPerPixel = Self.bytesPerPixel
@@ -510,6 +505,34 @@ actor VNCClient {
         }
 
         return cgImage
+    }
+
+    /// Reads up to and including the type of the next FramebufferUpdate. The
+    /// server may send its other messages (RFC 6143, section 7.6) at any time,
+    /// also between a request and its update.
+    private func skipToFramebufferUpdate() async throws {
+        while true {
+            let messageType = try await receive(length: 1)[0]
+            switch messageType {
+            case 0:  // FramebufferUpdate
+                return
+            case 1:  // SetColorMapEntries: padding (1) + first (2) + count (2), 6 bytes each
+                let header = try await receive(length: 5)
+                let entries = Int(header[3]) << 8 | Int(header[4])
+                if entries > 0 { _ = try await receive(length: entries * 6, limit: Self.maxFramebufferBytes) }
+            case 2:  // Bell
+                break
+            case 3:  // ServerCutText: padding (3) + length (4) + text
+                let header = try await receive(length: 7)
+                let length = header[3...].reduce(0) { $0 << 8 | Int($1) }
+                if length > 0 {
+                    _ = try await receive(length: length, limit: Self.maxFramebufferBytes)
+                }
+            default:
+                throw VNCClientError.receiveFailed("Unexpected message type: \(messageType)")
+            }
+            Logger.debug("Skipped VNC server message", metadata: ["type": "\(messageType)"])
+        }
     }
 
     /// Disconnect from the server

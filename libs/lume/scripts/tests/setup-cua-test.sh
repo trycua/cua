@@ -33,7 +33,11 @@ stub curl 'out=/dev/stdout file=archive; while [ $# -gt 0 ]; do case "$1" in -o)
 cat "$WORK/$file" > "$out"'
 
 # run NAME STEPS: runs shell code STEPS after everything setup-cua.sh defines.
+# With ANSWERS it asks, and gets those lines; without, it runs with --yes.
+ANSWERS=""
 run() {
+  local yes=--yes
+  [ -z "$ANSWERS" ] || yes=""
   CASE="$1"
   rm -rf "$WORK/home" "$WORK/tmp" "$WORK/novnc"
   rm -f "$WORK/passwords" "$WORK/calls" "$WORK/etc/kcpassword"
@@ -51,7 +55,8 @@ run() {
   } > "$WORK/script.sh"
   # umask 022: what the script creates is readable by others unless it says so.
   (umask 022; env -i WORK="$WORK" HOME="$WORK/home" TMPDIR="$WORK/tmp" PATH="$WORK/bin:$PATH" \
-    VM_PASSWORD="$PASSWORD" /bin/bash "$WORK/script.sh" --yes > "$WORK/output" 2>&1)
+    VM_PASSWORD="$PASSWORD" /bin/bash "$WORK/script.sh" ${yes:+"$yes"} \
+    > "$WORK/output" 2>&1 <<< "$ANSWERS")
 }
 
 decode() {
@@ -77,6 +82,7 @@ run "noVNC" setup_novnc || fail "the script failed"
 grep -Eq '^git .* fetch .* [0-9a-f]{40}$' "$WORK/calls" || fail "noVNC is not fetched at a fixed commit"
 [ "$(cat "$WORK/novnc/vnc.html")" = page ] || fail "noVNC is not installed"
 [ ! -e "$WORK/novnc/.git" ] || fail "the git directory is served"
+grep -Eq '^pip .*websockify==[0-9.]+$' "$WORK/calls" || fail "websockify is not pinned"
 
 mkdir "$WORK/daemon"
 echo daemon > "$WORK/daemon/cua-spacesd"
@@ -84,7 +90,6 @@ tar -czf "$WORK/archive" -C "$WORK/daemon" cua-spacesd
 (cd "$WORK" && shasum -a 256 archive > archive.sha256)
 run "published checksum" setup_spacesd || fail "the script failed"
 [ "$(cat "$WORK/home/.cua-env/bin/cua-spacesd")" = daemon ] || fail "cua-spacesd is not installed"
-grep -Eq '^pip .*websockify==[0-9.]+$' "$WORK/calls" || fail "websockify is not pinned"
 
 echo "$(printf '0%.0s' {1..64})  archive" > "$WORK/archive.sha256"
 if run "other checksum" setup_spacesd; then fail "the script went on"; fi
@@ -92,5 +97,18 @@ if run "other checksum" setup_spacesd; then fail "the script went on"; fi
 : > "$WORK/archive.sha256"
 if run "no checksum" setup_spacesd; then fail "the script went on"; fi
 [ ! -e "$WORK/home/.cua-env/bin/cua-spacesd" ] || fail "an unverified cua-spacesd was installed"
+
+# Python, packages, cua-spacesd and the LaunchAgent declined; noVNC and the
+# system configuration accepted. A declined step ends only itself.
+stub brew '[ "$1" != list ]'
+stub sleep ''
+ANSWERS=$'n\nn\nn\ny\nn\ny'
+run "declined steps" "$(sed '1,/^# Main$/d' "$SCRIPTS/setup-cua.sh")" || fail "the script ended early"
+[ ! -e "$WORK/home/.cua-env/bin/cua-spacesd" ] || fail "cua-spacesd was installed anyway"
+[ ! -e "$WORK/home/Library/LaunchAgents/com.trycua.spacesd.plist" ] || fail "the LaunchAgent was created anyway"
+[ -x "$WORK/home/.cua-env/start_websockify.sh" ] || fail "noVNC is not installed"
+grep -Eq '^pip .*websockify==[0-9.]+$' "$WORK/calls" || fail "noVNC has no websockify"
+[ "$(decode "$WORK/etc/kcpassword")" = lume ] || fail "the system is not configured"
+grep -q 'Setup Complete' "$WORK/output" || fail "the script did not reach its end"
 
 echo "setup-cua.sh tests passed"

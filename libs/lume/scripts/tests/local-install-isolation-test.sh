@@ -344,6 +344,11 @@ check "install without a service cleans legacy /tmp stdout log" grep -qx 'rm -f 
 check "install without a service cleans legacy /tmp error log" grep -qx 'rm -f /tmp/lume_daemon.local.error.log' "$STUB_LOG_DIR/rm.log"
 same "install without a service left the released Lume alone" \
   "$S2_BEFORE" "$(fingerprint $(stable_paths "$H2"))"
+# The plist stays valid XML whatever the install directory is called.
+run install-local.sh --install-dir "$H2/R&D <local>" >/dev/null 2>&1
+check "install into a directory with markup characters succeeds" test $? -eq 0
+check "the plist names that directory" test \
+  "$(plutil -extract ProgramArguments.0 raw -o - "$H2/Library/LaunchAgents/com.trycua.lume_daemon.local.plist")" = "$H2/R&D <local>/lume-local"
 H="$H_SAVE"
 
 # ---- 3b. aliases of the released Lume's paths are refused ---------------------

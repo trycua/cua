@@ -132,6 +132,32 @@ impl SdkAdapter {
         Ok(apps)
     }
 
+    pub async fn browser_window_tabs(
+        &self,
+        pid: u32,
+        window_id: u64,
+    ) -> anyhow::Result<crate::BrowserWindowTabs> {
+        self.check_active()?;
+        let result = self.driver.browser_window_tabs(pid, window_id).await?;
+        self.check_active()?;
+        Ok(result)
+    }
+
+    pub async fn select_browser_tab(
+        &self,
+        pid: u32,
+        window_id: u64,
+        tab_ref: String,
+    ) -> anyhow::Result<crate::BrowserTabSelection> {
+        self.check_active()?;
+        let result = self
+            .driver
+            .select_browser_tab(pid, window_id, tab_ref)
+            .await?;
+        self.check_active()?;
+        Ok(result)
+    }
+
     pub async fn active_context(&self) -> anyhow::Result<crate::ActiveContext> {
         self.check_active()?;
         let context = self.driver.active_context().await?;

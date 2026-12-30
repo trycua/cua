@@ -82,7 +82,7 @@ pub(crate) fn decode<B: Os>(
         }
         ListApps => N::DiscoverApps(parse_typed_projection("list_apps", &args)?),
         ListWindows => N::Windows(WindowFilter::parse(&args)?),
-        Launch => N::Launch(launch::Launch::parse(&args)?),
+        Launch => N::Launch(launch::Launch::parse(&args)?, None),
         Kill => N::Kill(
             args["pid"]
                 .as_u64()

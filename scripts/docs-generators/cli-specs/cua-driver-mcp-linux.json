@@ -244,7 +244,7 @@
    "read_only": true
   },
   {
-   "description": "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of URLs to open). Resolution precedence: urls > launch_path > name. bundle_id is accepted but ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to nothing launchable.",
+   "description": "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value from list_apps), name (tried as a direct command, then matched against installed .desktop applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of URLs to open). For HTTP(S) URLs alone the driver resolves the OS default browser, checks exclusions, and opens its desktop entry. Resolution precedence: urls > launch_path > name. bundle_id is accepted but ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to nothing launchable.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -274,7 +274,7 @@
       "type": "string"
      },
      "urls": {
-      "description": "URLs to open via xdg-open.",
+      "description": "HTTP(S) URLs alone open in the OS default browser. Other targets use xdg-open.",
       "items": {
        "type": "string"
       },
@@ -1556,6 +1556,77 @@
    },
    "name": "active_context",
    "read_only": true
+  },
+  {
+   "description": "Inspect one native browser window through accessibility only. Private or unverified windows expose no tabs or page. URLs are HTTP(S) origins. No browser debugging session is needed.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "pid": {
+      "description": "Process ID of the application that owns this window.",
+      "maximum": 4294967295,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "window_id": {
+      "description": "Native window ID from list_windows for this process.",
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "pid",
+     "window_id"
+    ],
+    "type": "object"
+   },
+   "name": "browser_window_tabs",
+   "read_only": true
+  },
+  {
+   "description": "Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. Uses native accessibility and verifies selection. May activate the window.",
+   "destructive": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "pid": {
+      "description": "Process ID of the application that owns this window.",
+      "maximum": 4294967295,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
+      "type": "string"
+     },
+     "tab_ref": {
+      "description": "Opaque native tab reference from browser_window_tabs in this session and window.",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+     },
+     "window_id": {
+      "description": "Native window ID from list_windows for this process.",
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "pid",
+     "window_id",
+     "tab_ref"
+    ],
+    "type": "object"
+   },
+   "name": "select_browser_tab",
+   "read_only": false
   },
   {
    "description": "Read the session lock state, or wait for a change with after and timeout_ms.",

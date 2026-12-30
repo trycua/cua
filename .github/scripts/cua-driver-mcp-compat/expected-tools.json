@@ -6,15 +6,16 @@
     "computer"
   ],
   "outputSchemaCountByPlatform": {
-    "darwin": 24,
-    "linux": 25,
-    "win32": 24
+    "darwin": 26,
+    "linux": 27,
+    "win32": 26
   },
   "baseTools": [
     "active_context",
     "bring_to_front",
     "browser_cdp",
     "browser_prepare",
+    "browser_window_tabs",
     "check_for_update",
     "check_permissions",
     "click",
@@ -42,6 +43,7 @@
     "run_steps",
     "screen_lock",
     "scroll",
+    "select_browser_tab",
     "set_agent_cursor",
     "set_config",
     "set_value",

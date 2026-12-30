@@ -179,6 +179,12 @@ impl Os for Native {
     ) -> Result<RawDesktop, Refusal> {
         screen::capture_display(display_id, (!filter.is_empty()).then_some(filter))
     }
+    fn browser_tabs(
+        &self,
+        query: &cua_driver_core::browser::tabs::BrowserQuery<'_>,
+    ) -> Result<cua_driver_core::browser::tabs::BrowserReport, Refusal> {
+        crate::atspi::native::browser_tabs::inspect(query)
+    }
     fn frontmost(&self) -> cua_driver_core::active_context::Frontmost {
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
             return Default::default();
@@ -300,11 +306,21 @@ impl Os for Native {
     fn applications(&self) -> AppList {
         apps::applications()
     }
+    fn launch_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
+        crate::installed_apps::defaults::fresh_candidates().into()
+    }
     fn preferred_app_candidates(&self) -> Arc<[cua_driver_core::default_apps::Candidate]> {
         crate::installed_apps::defaults::candidates()
     }
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
-        launch::launch(launch).await
+        launch::launch(launch, None).await
+    }
+    async fn launch_default_browser(
+        &self,
+        launch: Launch,
+        browser: cua_driver_core::PreferredApp,
+    ) -> Result<Launched, Refusal> {
+        launch::launch(launch, Some(browser)).await
     }
     fn terminate(&self, pid: u32) -> Result<Terminated, Refusal> {
         process::terminate(pid)

@@ -19,6 +19,8 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`parallel_mouse_drag`](#parallel_mouse_drag) | Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. | Linux |
 | [`set_agent_cursor`](#set_agent_cursor) | Update the visibility or badge of one session's cursor. | macOS, Linux, Windows |
 | [`get_agent_cursor_state`](#get_agent_cursor_state) | Return the session cursor's position, visibility and badge settings. | macOS, Linux, Windows |
+| [`browser_window_tabs`](#browser_window_tabs) | Inspect one native browser window through accessibility only. | macOS, Linux, Windows |
+| [`select_browser_tab`](#select_browser_tab) | Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. | macOS, Linux, Windows |
 | [`get_browser_state`](#get_browser_state) | Bind a native browser window by pid and window_id. | macOS, Linux, Windows |
 | [`browser_prepare`](#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
 | [`browser_cdp`](#browser_cdp) | Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. | macOS, Linux, Windows |
@@ -359,7 +361,44 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 ## Browser tools
 
-Prepare a browser, bind a window and send CDP commands to a tab.
+Inspect and select native tabs, prepare a browser and send CDP commands.
+
+### `browser_window_tabs`
+
+Inspect one native browser window through accessibility only. Private or unverified windows expose no tabs or page. URLs are HTTP(S) origins. No browser debugging session is needed.
+
+Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="browser_window_tabs--pid"></span>`pid` | `integer` | required | Process ID of the application that owns this window. Range: 1 to 4294967295. |
+| <span id="browser_window_tabs--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
+| <span id="browser_window_tabs--window_id"></span>`window_id` | `integer` | required | Native window ID from list_windows for this process. Minimum: 1. |
+
+**Example arguments**
+
+```json
+{"pid":1,"window_id":1}
+```
+
+### `select_browser_tab`
+
+Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. Uses native accessibility and verifies selection. May activate the window.
+
+Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="select_browser_tab--pid"></span>`pid` | `integer` | required | Process ID of the application that owns this window. Range: 1 to 4294967295. |
+| <span id="select_browser_tab--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
+| <span id="select_browser_tab--tab_ref"></span>`tab_ref` | `string` | required | Opaque native tab reference from browser_window_tabs in this session and window. |
+| <span id="select_browser_tab--window_id"></span>`window_id` | `integer` | required | Native window ID from list_windows for this process. Minimum: 1. |
+
+**Example arguments**
+
+```json
+{"pid":1,"window_id":1,"tab_ref":"<tab_ref>"}
+```
 
 ### `get_browser_state`
 

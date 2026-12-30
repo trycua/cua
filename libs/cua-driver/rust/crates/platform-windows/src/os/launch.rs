@@ -15,6 +15,7 @@ use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, DesktopMode, UndoWatch},
     os::{windows_target, Launch, Launched, Refusal, RefusalCode, WindowRecord},
     window_target::z_index_from_front_to_back,
+    PreferredApp,
 };
 use std::{
     collections::HashSet,
@@ -55,7 +56,15 @@ const MIN_REPOLL: Duration = Duration::from_millis(15);
 
 type Found = (u32, Vec<WindowInfo>);
 
-pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
+pub(crate) async fn launch(
+    mut launch: Launch,
+    browser: Option<PreferredApp>,
+) -> Result<Launched, Refusal> {
+    // Keep ShellExecute's protocol activation and standard-user token. An
+    // association ID is neither an executable nor an extra activation.
+    if browser.is_some() {
+        launch.bundle_id = None;
+    }
     let foreground = DesktopMode::foreground();
     let minimized = launch.start_minimized;
     // Every process from before the launch is not part of it.
@@ -102,6 +111,7 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
                 file,
                 arguments,
                 urls: launch.urls.clone(),
+                browser: browser.as_ref().map(|app| app.identifier.clone()),
                 show,
                 minimized,
             };
@@ -144,8 +154,8 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
     let running =
         !windows.is_empty() || app_pid.into_iter().chain([pid]).any(win32::process_exists);
     Ok(Launched {
-        bundle_id: aumid,
-        name: app,
+        bundle_id: aumid.or_else(|| browser.as_ref().map(|app| app.identifier.clone())),
+        name: browser.map_or(app, |app| app.name),
         pid: Some(pid),
         running: Some(running),
         windows: records(windows),
@@ -324,6 +334,7 @@ struct Command {
     file: Option<String>,
     arguments: String,
     urls: Vec<String>,
+    browser: Option<String>,
     show: SHOW_WINDOW_CMD,
     minimized: bool,
 }
@@ -343,6 +354,12 @@ impl Command {
     /// Blocking. The pid is 0 when the shell started no process of its own.
     fn run(&self) -> anyhow::Result<u32> {
         let token = standard_user_launch::app_launch_token().map_err(anyhow::Error::msg)?;
+        if let Some(id) = &self.browser {
+            anyhow::ensure!(
+                super::defaults::handles_urls(id, &self.urls),
+                "The URL association changed or points to a different application."
+            );
+        }
         let file = self.opened();
         let path = Path::new(file);
         let is_exe = path

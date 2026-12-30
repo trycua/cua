@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTORADIOBUTTON, BS_CHECKBOX, BS_GROUPBOX, BS_RADIOBUTTON, BS_TYPEMASK, GWL_STYLE,
 };
 
+pub(crate) mod browser_tabs;
 pub(crate) mod click;
 pub mod fg_bypass;
 pub(crate) mod focused_document;

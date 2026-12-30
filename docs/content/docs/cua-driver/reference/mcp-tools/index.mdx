@@ -136,10 +136,12 @@ Run several action tools in one call. [Reference](/cua-driver/reference/mcp-tool
 
 ## Browser tools
 
-Prepare a browser, bind a window and send CDP commands to a tab. [Reference](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser-tools).
+Inspect and select native tabs, prepare a browser and send CDP commands. [Reference](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser-tools).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
+| <span id="browser_window_tabs"></span>[`browser_window_tabs`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_window_tabs) | Inspect one native browser window through accessibility only. | macOS, Linux, Windows |
+| <span id="select_browser_tab"></span>[`select_browser_tab`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#select_browser_tab) | Select a tab in one exact window by the opaque tab_ref from browser_window_tabs. | macOS, Linux, Windows |
 | <span id="get_browser_state"></span>[`get_browser_state`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#get_browser_state) | Bind a native browser window by pid and window_id. | macOS, Linux, Windows |
 | <span id="browser_prepare"></span>[`browser_prepare`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
 | <span id="browser_cdp"></span>[`browser_cdp`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_cdp) | Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. | macOS, Linux, Windows |

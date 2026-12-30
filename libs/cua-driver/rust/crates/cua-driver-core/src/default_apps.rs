@@ -5,7 +5,10 @@
 //! sharing that cache may have three different exclusion policies.
 
 use crate::{
-    single_flight::SharedCall, CaptureFilter, DefaultApps, PreferredApp, PreferredAppSource,
+    os::{Launch, LaunchBy, Os, Refusal, RefusalCode},
+    restrictions::{excluded_target, Exclusions},
+    single_flight::SharedCall,
+    CaptureFilter, DefaultApps, PreferredApp, PreferredAppSource,
 };
 use std::{
     collections::HashSet,
@@ -181,31 +184,110 @@ pub(crate) fn select_checked(
     }
 }
 
+/// Resolve under the same policy as default_apps. A running or installed
+/// alternative is a useful suggestion, never the authority to open a URL.
+pub(crate) fn permitted<B: Os>(
+    os: &B,
+    candidates: &[Candidate],
+    policy: Option<&Exclusions>,
+) -> Result<DefaultApps, Refusal> {
+    if let Some(policy) = policy {
+        let apps = select_checked(candidates, &policy.filter, |pid| {
+            policy.filter.excludes_target(os, pid, None)
+        });
+        policy.verify()?;
+        Ok(apps)
+    } else {
+        Ok(select(candidates, &Default::default()))
+    }
+}
+
+pub(crate) async fn browser_for_launch<B: Os>(
+    os: &B,
+    launch: &Launch,
+    policy: Option<&Arc<Exclusions>>,
+) -> Result<Option<PreferredApp>, Refusal> {
+    let by = os.capabilities().launch_by;
+    let named = launch.names_app();
+    if launch.urls.is_empty() || named && (by == LaunchBy::Bundle || policy.is_none()) {
+        return Ok(None);
+    }
+    // File paths and non-web protocols keep their platform-specific handlers.
+    // Never forward a mixed or malformed batch to an unchecked web handler.
+    let web = |s: &str| s != "about:blank" && crate::browser::is_valid_navigation_url(s);
+    if !launch.urls.iter().all(|u| web(u)) {
+        if policy.is_some()
+            && launch.urls.iter().any(|s| {
+                s.trim().split_once(':').is_some_and(|(scheme, _)| {
+                    scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+                })
+            })
+        {
+            return Err(excluded_target());
+        }
+        return Ok(None);
+    }
+    let os = os.clone();
+    let policy = policy.cloned();
+    let pending = crate::desktop_state::spawn_blocking(move || {
+        if let Some(policy) = &policy {
+            policy.verify()?;
+        }
+        let candidates = os.launch_app_candidates();
+        let apps = permitted(&os, &candidates, policy.as_deref())?;
+        let selected = apps
+            .browser
+            .filter(|app| app.source == PreferredAppSource::OsDefault);
+        // Filtering may reveal a lower-ranked candidate. Do not treat it
+        // as the handler for a request destined for a hidden application.
+        if policy.is_some()
+            && (selected.is_none() || select(&candidates, &Default::default()).browser != selected)
+        {
+            return Err(excluded_target());
+        }
+        // Linux and Windows hand URLs to a handler even for a named
+        // launch. Check it under exclusions without changing that command.
+        if named {
+            return Ok(None);
+        }
+        if selected.is_none() && by == LaunchBy::Bundle {
+            return Err(browser_unavailable());
+        }
+        // Platforms with a system URL opener can still delegate when the
+        // association isn't discoverable and no exclusions were requested.
+        Ok(selected)
+    });
+    tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .map_err(|_| browser_unavailable())?
+        .map_err(Refusal::task)?
+}
+
+fn browser_unavailable() -> Refusal {
+    Refusal::new(
+        RefusalCode::FacilityUnavailable,
+        "The OS default browser could not be verified.",
+    )
+    .reason("default_browser_unavailable")
+}
+
 /// Exact names and native identifiers for apps without reliable category
 /// metadata. Avoid substring matches on an arbitrary process or shortcut.
 fn classify(identity: &str) -> Option<(Category, bool)> {
     use Category::*;
     let lower = identity.to_ascii_lowercase();
     let key = lower.strip_suffix(".exe").unwrap_or(&lower);
+    use crate::browser::BrowserProduct;
+    if let Some(browser) = BrowserProduct::identify(key) {
+        return Some((
+            Browser,
+            matches!(
+                browser.kind,
+                BrowserProduct::Safari | BrowserProduct::MicrosoftEdge
+            ),
+        ));
+    }
     let kind = match key {
-        "helium"
-        | "arc"
-        | "company.thebrowser.browser"
-        | "chrome"
-        | "google chrome"
-        | "google-chrome"
-        | "com.google.chrome"
-        | "chromium"
-        | "brave"
-        | "brave browser"
-        | "brave-browser"
-        | "com.brave.browser"
-        | "firefox"
-        | "org.mozilla.firefox"
-        | "vivaldi"
-        | "opera"
-        | "zen"
-        | "zen browser" => Browser,
         "superhuman"
         | "mimestream"
         | "thunderbird"
@@ -270,9 +352,6 @@ fn classify(identity: &str) -> Option<(Category, bool)> {
         | "element" => Chat,
         "obsidian" | "md.obsidian" | "notion" | "craft" | "bear" | "onenote"
         | "microsoft onenote" | "joplin" | "evernote" | "logseq" => Notes,
-        "com.apple.safari" | "safari" | "microsoft edge" | "msedge" => {
-            return Some((Browser, true))
-        }
         "com.apple.mail" | "mail" | "olk" => return Some((Mail, true)),
         "com.apple.textedit"
         | "textedit"

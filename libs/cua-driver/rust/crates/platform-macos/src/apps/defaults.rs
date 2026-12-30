@@ -26,7 +26,11 @@ extern "C" {}
 
 pub(crate) fn candidates() -> Arc<[Candidate]> {
     static CACHE: DiscoveryCache = DiscoveryCache::new();
-    CACHE.get((), || autoreleasepool(|_| discover()))
+    CACHE.get((), fresh_candidates)
+}
+
+pub(crate) fn fresh_candidates() -> Vec<Candidate> {
+    autoreleasepool(|_| discover())
 }
 
 fn handler(workspace: &NSWorkspace, association: &str) -> Option<PathBuf> {

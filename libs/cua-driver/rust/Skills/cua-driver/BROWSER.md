@@ -32,6 +32,28 @@ Each turn returns tabs, URL, title, scroll position, focus, controls, and page t
 
 ### CLI and legacy MCP
 
+#### Native tabs
+
+Open a web URL in the OS default browser with
+`launch_app({"urls":["https://example.org/"]})`. Respect `app_excluded` and
+any background activation refusal. Use the native window ID and owning
+PID from `list_windows`. For CLI calls, keep the same named `session` on
+both requests so the reference stays valid.
+
+1. Call `browser_window_tabs({"session":"tabs","pid":42,"window_id":123})`. Only an
+   `available` result can include tab labels and a sanitized page origin.
+   Leave private windows alone. An `unknown` result means the accessibility
+   provider could not verify the strip.
+2. To switch tabs, pass an exact returned reference to
+   `select_browser_tab({"session":"tabs","pid":42,"window_id":123,"tab_ref":"TAB_REF"})`
+   in the same session. The window may activate. Re-read after a stale
+   reference or unconfirmed selection.
+
+These calls use native accessibility and never attach a debugger. CDP
+target IDs and native tab references belong to separate interfaces.
+
+#### Browser debugging
+
 The CLI, SDK, and full MCP registry expose `browser_prepare`, `get_browser_state`, and `browser_cdp`. Replace sample IDs in the examples below with returned values, and pass a non-empty, non-`default` `session` on every call (`start_session` is optional except to revive an ended name):
 
 - **CLI named session:** pass the same `session` label on every call against the running daemon. Calls share the daemon's CLI lifecycle (bindings and isolated browsers) until `end_session` or idle expiry (5 minutes by default). See [SKILL.md](SKILL.md) and [RUNTIME.md](RUNTIME.md#session-lifecycle).

@@ -86,11 +86,7 @@ fn check_background_urls(
     let (Some(id), Some(front)) = (bundle_id, prior) else {
         return Ok(());
     };
-    if request.urls.is_empty()
-        || request.new_instance
-        || !(super::text::is_chromium_identity(id)
-            || id.eq_ignore_ascii_case("company.thebrowser.Browser"))
-    {
+    if request.urls.is_empty() || request.new_instance || !super::text::is_chromium_identity(id) {
         return Ok(());
     }
     let running = running_pids(id);

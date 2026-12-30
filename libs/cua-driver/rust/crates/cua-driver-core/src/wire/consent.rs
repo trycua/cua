@@ -71,7 +71,14 @@ impl ConsentRequest {
         process: Option<&crate::browser::ProcessFingerprint>,
     ) -> Self {
         let name = cmd.name.as_str();
-        let args = cmd.arguments().json();
+        let mut args = cmd.arguments().json();
+        if let crate::driver::Body::Native(crate::engine::NativeCommand::Launch(_, Some(app))) =
+            &cmd.body
+        {
+            // The host reviews exactly the URLs and native recipient this
+            // generation can dispatch. A changed default requires a new grant.
+            args.to_mut()["resolved_browser"] = json!(app);
+        }
         let operation = if cmd.existing_profile() {
             "browser_prepare.existing_profile"
         } else {

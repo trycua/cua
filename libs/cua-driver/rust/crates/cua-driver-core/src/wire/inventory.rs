@@ -33,6 +33,7 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
         | "invoke_menu"
         | "launch_app"
         | "bring_to_front"
+        | "select_browser_tab"
         | "set_window_frame"
         | "start_session"
         | "end_session"
@@ -40,6 +41,7 @@ pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
         | "clipboard_write" => "r1",
         "clipboard_read"
         | "active_context"
+        | "browser_window_tabs"
         | "list_apps"
         | "list_windows"
         | "debug_window_info"

@@ -41,6 +41,13 @@ const server = net.createServer((connection) => {
     if (request.name === "list_apps") structuredContent = { apps: [{ pid: 42, name: "Editor", running: true, active: false }] }
     if (request.name === "list_windows") structuredContent = { windows: [{ pid: 42, window_id: 123, app_name: "Editor", title: "Document", bounds: { x: 0, y: 0, width: 800, height: 600 }, is_on_screen: true, z_index: null }] }
     if (request.name === "get_window_state") structuredContent = { pid: 42, window_id: 123, snapshot_id: "snapshot-1", screenshot_width: 800, screenshot_height: 600, elements: [{ element_index: 0, role: "button", depth: 0, element_token: "fresh-token", label: "Save" }] }
+    if (request.name === "browser_window_tabs") structuredContent = {
+      pid: 42, window_id: 123, is_browser: true, product: "helium", family: "chromium",
+      status: "available", is_private: false, active_tab_ref: "native-tab",
+      tabs: [{ tab_ref: "native-tab", title: "Tab", active: true }],
+      page: { title: "Tab", host: "example.org", url: "https://example.org" },
+    }
+    if (request.name === "select_browser_tab") structuredContent = request.args
     if (request.name === "parse_visual_regions") structuredContent = {
       schema: "cua.visual_regions_v1",
       capture: {
@@ -71,7 +78,7 @@ const server = net.createServer((connection) => {
       })}\n`,
     )
     completedCalls += 1
-    if (completedCalls === 10) server.close()
+    if (completedCalls === 12) server.close()
   })
 })
 

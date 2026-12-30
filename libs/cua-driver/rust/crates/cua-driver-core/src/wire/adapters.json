@@ -111,6 +111,7 @@
     "idle_ttl_seconds": 1800,
     "operations": [
       "active_context",
+      "browser_window_tabs",
       "get_desktop_state",
       "get_window_state",
       "parse_visual_regions",
@@ -171,6 +172,7 @@
       "press_key",
       "set_value",
       "bring_to_front",
+      "select_browser_tab",
       "set_window_frame"
     ],
     "profile_behavior_class": "routine",

@@ -59,6 +59,29 @@ just this summary with empty `apps` and `processes` arrays. The existing typed
 `list_apps` method still returns the inventory. Use the SDK's `default_apps`
 method for the typed summary.
 
+The canonical `browser_window_tabs` tool takes `{"pid":42,"window_id":123}`.
+`BrowserWindowTabs` includes `is_browser`, optional `product`, `family`
+(`chromium`, `gecko`, `webkit` or `unknown`), `status`, nullable `is_private`,
+`tabs`, optional `active_tab_ref` and optional `page`. Only `available` with
+`is_private:false` permits tab or page data. Private windows return
+`private` and `is_private:true`. Unverified providers return `unknown`, and
+other apps return `not_browser`. These last two statuses leave privacy
+unknown. A tab contains `tab_ref`, nullable `active` and optional `title`.
+The active page may have a sanitized `title`, `host` and HTTP(S) origin
+in `url`. A bare address without a scheme can identify a host only.
+
+`select_browser_tab` adds the returned `tab_ref` to the same window target
+and returns `BrowserTabSelection` with those three fields on confirmed
+selection. References are scoped to a session, process lifetime and
+window. Both operations enforce exclusions and the caller's desktop
+permissions independently of browser debugging grants.
+
+The native `launch_app` tool accepts `{"urls":["https://example.org/"]}`
+without an app. It resolves the OS handler using the same evidence as
+`default_apps`. A preference inferred from running or installed apps does
+not authorize opening a URL. Excluding the OS browser refuses this launch.
+The original launch arguments still pass through policy and confirmation.
+
 On macOS, an element's application-defined actions are published in the optional
 `custom_actions` output field as `{name, raw}` records. `name` is the readable
 action label; `raw` is the exact action envelope supplied by the application.

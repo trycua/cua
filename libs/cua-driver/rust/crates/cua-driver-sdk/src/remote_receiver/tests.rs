@@ -162,7 +162,10 @@ async fn preserves_native_results_and_arguments_for_each_operation() {
 
 #[tokio::test]
 async fn window_observation_is_advertised_and_dispatches_without_changing_results() {
-    use cua_driver_contract::{GetWindowStateInput, ListWindowsInput, ToolInput};
+    use cua_driver_contract::{
+        BrowserWindowTabsInput, GetWindowStateInput, ListWindowsInput, SelectBrowserTabInput,
+        ToolInput,
+    };
 
     let native = json!({
         "content": [{"type": "image", "data": "synthetic", "mimeType": "image/png"}],
@@ -175,6 +178,14 @@ async fn window_observation_is_advertised_and_dispatches_without_changing_result
         (
             ListWindowsInput::TOOL_NAME,
             json!({"pid": 42, "on_screen_only": true}),
+        ),
+        (
+            BrowserWindowTabsInput::TOOL_NAME,
+            json!({"pid": 42, "window_id": 7}),
+        ),
+        (
+            SelectBrowserTabInput::TOOL_NAME,
+            json!({"pid": 42, "window_id": 7, "tab_ref": "native-tab"}),
         ),
         (
             GetWindowStateInput::TOOL_NAME,
@@ -251,7 +262,13 @@ async fn invalid_envelopes_never_reach_executor() {
         invalid.push(request(id));
     }
     // Argument checks are tool-independent; window observation shares them.
-    for name in ["click", "list_windows", "get_window_state"] {
+    for name in [
+        "click",
+        "list_windows",
+        "get_window_state",
+        "browser_window_tabs",
+        "select_browser_tab",
+    ] {
         for arguments in [
             json!({"_session_id": "untrusted"}),
             json!({"_permission_mode": "unrestricted"}),

@@ -95,7 +95,7 @@ async fn exclude_every_discovered_identity_in_a_new_host_and_session() {
 #[tokio::test]
 async fn xdg_defaults_through_the_embedded_sdk() {
     use cua_driver_sdk::PreferredAppSource::*;
-    use std::{env, fs, process::Command};
+    use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
 
     if env::var_os("CUA_TEST_XDG_SLEEPER").is_some() {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -126,6 +126,16 @@ async fn xdg_defaults_through_the_embedded_sdk() {
         fs::write(root.join("mimeapps.list"),
             "[Default Applications]\nx-scheme-handler/https=custom-browser.desktop;\nx-scheme-handler/mailto=custom-mail.desktop;\n"
         ).unwrap();
+        // Only the child sees these launchers. No host browser can be
+        // started even if URL resolution regresses to xdg-open.
+        for (name, body) in [
+            ("gio", r#"printf '%s\n' "$@" >> "$XDG_CONFIG_HOME/opened""#),
+            ("xdg-open", "exit 4"),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         // /proc/<pid>/exe resolves symlinks, and multicall utilities can
         // dispatch on argv[0]. A copy of this test runs under either name.
         let executable = env::current_exe().unwrap();
@@ -145,6 +155,7 @@ async fn xdg_defaults_through_the_embedded_sdk() {
             .args(test)
             .arg("--nocapture")
             .env("CUA_TEST_XDG_DEFAULTS", child.id().to_string())
+            .env("PATH", root)
             .env("CUA_DRIVER_RS_HOME", root.join("state"))
             .env("XDG_CONFIG_HOME", root)
             .env("XDG_CONFIG_DIRS", root)
@@ -183,6 +194,25 @@ async fn xdg_defaults_through_the_embedded_sdk() {
         serde_json::to_value(&defaults).unwrap()
     );
     assert!(list.text.contains("default_apps"));
+    let root = std::path::PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap());
+    let urls = [
+        "https://example.org/a?query=kept#fragment",
+        "http://example.net/test",
+    ];
+    let args = serde_json::json!({"urls":urls}).to_string();
+    let result = driver
+        .call_tool("launch_app".into(), args.clone())
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{result:?}");
+    let opened = root.join("opened");
+    let expected = format!(
+        "launch\n{}\n{}\n{}\n",
+        root.join("applications/custom-browser.desktop").display(),
+        urls[0],
+        urls[1],
+    );
+    assert_eq!(fs::read_to_string(&opened).unwrap(), expected);
     driver.shutdown().await.unwrap();
     drop(driver);
 
@@ -202,6 +232,16 @@ async fn xdg_defaults_through_the_embedded_sdk() {
     assert!(safe.browser.is_none());
     assert_eq!(safe.terminal.unwrap().identifier, "gnome-terminal");
     assert_eq!(safe.music.unwrap().identifier, "music");
+    let refused = protected
+        .call_tool("launch_app".into(), args)
+        .await
+        .unwrap();
+    assert!(
+        refused.is_error && refused.raw_json.contains("app_excluded"),
+        "{refused:?}"
+    );
+    assert!(!refused.raw_json.contains(urls[0]));
+    assert_eq!(fs::read_to_string(&opened).unwrap(), expected);
     protected.shutdown().await.unwrap();
     drop(protected);
 

@@ -773,7 +773,8 @@ pub(crate) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> 
 /// typing rung must activate fully (see the browser branch of the rung).
 pub(crate) fn is_browser_pid(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    bundle_id == "com.apple.Safari" || is_chromium_identity(&bundle_id)
+    cua_driver_core::browser::BrowserProduct::identify(&bundle_id).is_some()
+        || is_chromium_identity(&bundle_id)
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
@@ -827,15 +828,11 @@ pub(crate) fn post_unicode_keys(
 }
 
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
-    bundle_id
-        .to_ascii_lowercase()
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| {
-            matches!(
-                token,
-                "chrome" | "chromium" | "brave" | "edgemac" | "vivaldi" | "opera" | "thorium"
-            )
-        })
+    use cua_driver_core::browser::{BrowserClassification, BrowserProduct};
+    // Keep the broader renderer guard for vendor-specific Chromium bundles
+    // even when they aren't a recognized product for native tab inspection.
+    let browser = BrowserClassification::of(bundle_id, false, &[]);
+    browser.supports_cdp() && browser.product_kind != BrowserProduct::Electron
 }
 
 pub(super) const SELECTED_RANGE: &str = "AXSelectedTextRange";

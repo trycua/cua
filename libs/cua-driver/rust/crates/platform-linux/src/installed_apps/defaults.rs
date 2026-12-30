@@ -62,33 +62,38 @@ impl Xdg {
 pub(crate) fn candidates() -> Arc<[Candidate]> {
     static CACHE: DiscoveryCache<Xdg> = DiscoveryCache::new();
     let xdg = Xdg::current();
-    CACHE.get(xdg.clone(), move || {
-        let mut apps = installed(&xdg);
-        if !apps.is_empty() {
-            let images: HashSet<_> = apps
-                .iter()
-                .flat_map(|app| std::iter::once(&app.identifier).chain(&app.aliases))
-                .map(|alias| alias.to_ascii_lowercase())
-                .collect();
-            let processes = crate::proc_fs::matching_process_candidates(
-                crate::proc_fs::effective_uid(),
-                std::process::id(),
-                |pid| {
-                    fs::read_link(format!("/proc/{pid}/exe"))
-                        .ok()
-                        .as_deref()
-                        .and_then(Path::file_name)
-                        .and_then(|exe| exe.to_str())
-                        .is_some_and(|exe| {
-                            images
-                                .contains(&exe.trim_end_matches(" (deleted)").to_ascii_lowercase())
-                        })
-                },
-            );
-            match_running(&mut apps, &processes);
-        }
-        apps
-    })
+    CACHE.get(xdg.clone(), move || discover(&xdg))
+}
+
+pub(crate) fn fresh_candidates() -> Vec<Candidate> {
+    discover(&Xdg::current())
+}
+
+fn discover(xdg: &Xdg) -> Vec<Candidate> {
+    let mut apps = installed(xdg);
+    if !apps.is_empty() {
+        let images: HashSet<_> = apps
+            .iter()
+            .flat_map(|app| std::iter::once(&app.identifier).chain(&app.aliases))
+            .map(|alias| alias.to_ascii_lowercase())
+            .collect();
+        let processes = crate::proc_fs::matching_process_candidates(
+            crate::proc_fs::effective_uid(),
+            std::process::id(),
+            |pid| {
+                fs::read_link(format!("/proc/{pid}/exe"))
+                    .ok()
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .and_then(|exe| exe.to_str())
+                    .is_some_and(|exe| {
+                        images.contains(&exe.trim_end_matches(" (deleted)").to_ascii_lowercase())
+                    })
+            },
+        );
+        match_running(&mut apps, &processes);
+    }
+    apps
 }
 
 // A launcher can be a symlink (e.g. a Flatpak export). Refuse devices, pipes
@@ -181,8 +186,7 @@ fn desktop_entry(path: &Path, id: &str) -> Option<Entry> {
     })
 }
 
-fn installed(xdg: &Xdg) -> Vec<Candidate> {
-    let mut entries = HashMap::new();
+fn desktop_files(xdg: &Xdg, mut visit: impl FnMut(&Path, String)) {
     let mut seen = HashSet::new();
     let mut remaining = 4096;
     for root in &xdg.applications {
@@ -201,13 +205,32 @@ fn installed(xdg: &Xdg) -> Vec<Candidate> {
                 let id = desktop_file_id(root, &path);
                 // A higher-priority Hidden=true file masks the same system ID.
                 if !id.is_empty() && seen.insert(id.clone()) {
-                    if let Some(entry) = desktop_entry(&path, &id) {
-                        entries.insert(id, entry);
-                    }
+                    visit(&path, id);
                 }
             }
         }
     }
+}
+
+/// Use the exact file behind the admitted desktop ID. GIO interprets the
+/// desktop entry's Exec field codes without involving a shell.
+pub(crate) fn launcher(identifier: &str) -> Option<PathBuf> {
+    let mut launcher = None;
+    desktop_files(&Xdg::current(), |path, id| {
+        if id == identifier && desktop_entry(path, &id).is_some() {
+            launcher = Some(path.to_owned());
+        }
+    });
+    launcher
+}
+
+fn installed(xdg: &Xdg) -> Vec<Candidate> {
+    let mut entries = HashMap::new();
+    desktop_files(xdg, |path, id| {
+        if let Some(entry) = desktop_entry(path, &id) {
+            entries.insert(id, entry);
+        }
+    });
     let mut chosen = HashSet::new();
     let mut removed = HashSet::new();
     // XDG desktop-specific defaults precede the generic file in each root.

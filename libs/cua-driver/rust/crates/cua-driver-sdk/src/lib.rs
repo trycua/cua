@@ -17,7 +17,11 @@ use cua_driver_contract::{
     SetAgentCursorInput, SetWindowFrameInput, SnapshotImage, StartSessionInput, StartSessionOutput,
     ToolInput, ToolOutput, TypeTextInput, WindowStateOutput,
 };
-pub use cua_driver_contract::{ActiveContext, ScreenLockState, ScreenLockStatus};
+pub use cua_driver_contract::{
+    ActiveContext, BrowserEngineFamily, BrowserPage, BrowserTab, BrowserTabSelection,
+    BrowserTabsStatus, BrowserWindowTabs, BrowserWindowTabsInput, ScreenLockState,
+    ScreenLockStatus, SelectBrowserTabInput,
+};
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
     DaemonRequest, ToolObservationOrigin,
@@ -790,6 +794,8 @@ macro_rules! define_exported_tool_names {
             <GetWindowStateInput as ToolInput>::TOOL_NAME,
             <ClickInput as ToolInput>::TOOL_NAME,
             ActiveContextInput::TOOL_NAME,
+            BrowserWindowTabsInput::TOOL_NAME,
+            SelectBrowserTabInput::TOOL_NAME,
             ScreenLockInput::TOOL_NAME,
             $(<$input as ToolInput>::TOOL_NAME,)*
         ];
@@ -817,6 +823,51 @@ macro_rules! define_native_window_methods {
                 result.default_apps.ok_or_else(|| DriverError::Protocol {
                     reason: "list_apps response omitted default_apps".into(),
                 })
+            }
+
+            /// Read the tab strip and sanitized active page using native accessibility only.
+            pub async fn browser_window_tabs(
+                &self,
+                pid: u32,
+                window_id: u64,
+            ) -> Result<BrowserWindowTabs, DriverError> {
+                let input = BrowserWindowTabsInput { pid, window_id };
+                let report: BrowserWindowTabs = self
+                    .invoke_typed(BrowserWindowTabsInput::TOOL_NAME, input)
+                    .await?
+                    .typed_success(BrowserWindowTabsInput::TOOL_NAME)?;
+                if (report.pid, report.window_id) != (pid, window_id) {
+                    return Err(DriverError::Protocol {
+                        reason: "browser_window_tabs returned a different window".into(),
+                    });
+                }
+                Ok(report)
+            }
+
+            /// Select and verify a tab from this session's native window inspection.
+            pub async fn select_browser_tab(
+                &self,
+                pid: u32,
+                window_id: u64,
+                tab_ref: String,
+            ) -> Result<BrowserTabSelection, DriverError> {
+                let input = SelectBrowserTabInput {
+                    pid,
+                    window_id,
+                    tab_ref,
+                };
+                let selected: BrowserTabSelection = self
+                    .invoke_typed(SelectBrowserTabInput::TOOL_NAME, input.clone())
+                    .await?
+                    .typed_success(SelectBrowserTabInput::TOOL_NAME)?;
+                if (selected.pid, selected.window_id) != (pid, window_id)
+                    || selected.tab_ref != input.tab_ref
+                {
+                    return Err(DriverError::Protocol {
+                        reason: "select_browser_tab confirmed a different tab or window".into(),
+                    });
+                }
+                Ok(selected)
             }
 
             /// Read a single foreground window without walking an accessibility tree.

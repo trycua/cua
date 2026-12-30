@@ -43,7 +43,7 @@ pub(crate) enum NativeCommand<B: Os> {
     Apps,
     DiscoverApps(cua_driver_contract::AppDiscoveryInput),
     Windows(WindowFilter),
-    Launch(Launch),
+    Launch(Launch, Option<crate::PreferredApp>),
     Kill(u32),
     Activate(ActivateWindow),
     Frame(cua_driver_contract::SetWindowFrameInput),
@@ -127,7 +127,9 @@ pub(crate) async fn execute<B: Os>(
         N::Apps => Outcome::Apps(apps::list(os).await?),
         N::DiscoverApps(input) => Outcome::Reply(apps::discover(os, session, input).await?),
         N::Windows(filter) => Outcome::Windows(windows::list(os, filter).await?),
-        N::Launch(l) => Outcome::Launched(launch::launch(os, l.validate()?).await?),
+        N::Launch(l, browser) => {
+            Outcome::Launched(launch::launch(os, session, l.validate()?, browser).await?)
+        }
         N::Kill(pid) => Outcome::Terminated(pid, apps::kill(os, pid, expected).await?),
         N::Frame(f) => {
             let (message, record) = frame::set_frame(os, f).await?;

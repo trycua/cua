@@ -131,19 +131,10 @@ pub(crate) async fn discover<B: Os>(
     crate::desktop_state::spawn_blocking(move || {
         let mut apps = (input.defaults_only != Some(true)).then(|| os.applications());
         let candidates = os.preferred_app_candidates();
-        let defaults = if let Some(policy) = policy {
-            if let Some(apps) = apps.as_mut() {
-                policy.filter_apps(&os, apps);
-            }
-            let defaults =
-                crate::default_apps::select_checked(&candidates, &policy.filter, |pid| {
-                    policy.filter.excludes_target(&os, pid, None)
-                });
-            policy.verify()?;
-            defaults
-        } else {
-            crate::default_apps::select(&candidates, &Default::default())
-        };
+        if let (Some(policy), Some(apps)) = (&policy, apps.as_mut()) {
+            policy.filter_apps(&os, apps);
+        }
+        let defaults = crate::default_apps::permitted(&os, &candidates, policy.as_deref())?;
         Ok(crate::wire::app_discovery(apps, defaults))
     })
     .await

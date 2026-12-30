@@ -300,30 +300,10 @@ fn renderer(pid: i32) -> Renderer {
 }
 
 fn is_chromium(pid: i32) -> bool {
-    let identity = format!(
-        "{} {}",
-        apps::get_app_name_for_pid(pid).unwrap_or_default(),
-        apps::bundle_id_for_pid(pid).unwrap_or_default()
+    crate::browser::platform::is_chromium(
+        &apps::get_app_name_for_pid(pid).unwrap_or_default(),
+        &apps::bundle_id_for_pid(pid).unwrap_or_default(),
     )
-    .to_ascii_lowercase();
-    let browser = |token: &str| {
-        matches!(
-            token,
-            "chrome"
-                | "chromium"
-                | "brave"
-                | "edge"
-                | "vivaldi"
-                | "opera"
-                | "arc"
-                | "thorium"
-                | "iridium"
-                | "yandex"
-                | "helium"
-        )
-    };
-    let mut tokens = identity.split(|ch: char| !ch.is_ascii_alphanumeric());
-    tokens.any(browser)
 }
 
 /// Frameworks of apps that draw themselves, which can stop painting while the window is hidden.

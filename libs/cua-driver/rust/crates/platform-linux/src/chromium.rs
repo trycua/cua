@@ -14,18 +14,17 @@
 use std::path::Path;
 
 pub(crate) fn is_chromium_identity(name: &str) -> bool {
-    // "helium" is also an ordinary word, so match only the executable itself.
-    let file = Path::new(name).file_name();
-    if file.is_some_and(|file| file.eq_ignore_ascii_case("helium")) {
-        return true;
+    let file = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let file = file.trim_end_matches(" (deleted)");
+    if let Some(browser) = cua_driver_core::browser::BrowserProduct::identify(file) {
+        return browser.is_chromium() && browser.product != "browserclaw";
     }
-    let name = name.to_ascii_lowercase();
-    let products = [
-        "chrome", "chromium", "electron", "brave", "edge", "msedge", "vivaldi", "opera", "arc",
-        "thorium", "iridium", "yandex",
-    ];
-    name.split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| products.contains(&token))
+    // Preserve packaged Electron names and avoid treating helpers as browsers.
+    file.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case("electron"))
 }
 
 pub(crate) fn is_chromium(name: &str) -> bool {

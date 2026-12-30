@@ -24,7 +24,7 @@ use windows::{
 
 pub(super) fn candidates() -> Arc<[Candidate]> {
     static CACHE: DiscoveryCache = DiscoveryCache::new();
-    CACHE.get((), discover)
+    CACHE.get((), fresh_candidates)
 }
 
 fn association(key: &str, field: ASSOCSTR) -> Option<String> {
@@ -119,14 +119,26 @@ fn merge(apps: &mut Vec<Candidate>, mut app: Candidate) {
     }
 }
 
-fn discover() -> Vec<Candidate> {
+fn handler(protocol: &str) -> Option<Candidate> {
+    candidate(
+        association(protocol, ASSOCSTR_APPID),
+        association(protocol, ASSOCSTR_EXECUTABLE),
+        association(protocol, ASSOCSTR_FRIENDLYAPPNAME),
+    )
+}
+
+pub(super) fn handles_urls(identifier: &str, urls: &[String]) -> bool {
+    urls.iter().all(|url| {
+        url.split_once(':').is_some_and(|(scheme, _)| {
+            handler(scheme).is_some_and(|app| app.identifier.eq_ignore_ascii_case(identifier))
+        })
+    })
+}
+
+pub(super) fn fresh_candidates() -> Vec<Candidate> {
     let mut apps = Vec::new();
     for &(key, _, kind) in HANDLERS {
-        if let Some(mut app) = candidate(
-            association(key, ASSOCSTR_APPID),
-            association(key, ASSOCSTR_EXECUTABLE),
-            association(key, ASSOCSTR_FRIENDLYAPPNAME),
-        ) {
+        if let Some(mut app) = handler(key) {
             app.handlers.push(kind);
             merge(&mut apps, app);
         }

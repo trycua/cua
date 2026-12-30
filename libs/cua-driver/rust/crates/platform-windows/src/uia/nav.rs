@@ -118,10 +118,27 @@ impl Client {
             children.iter().all(|child| visit(child, true));
             return Ok(());
         }
+        self.visit_level(element, &self.one, |child| visit(child, false))
+    }
+
+    /// One child per provider request. A narrow cache can omit values and
+    /// text patterns entirely when all the reader needs is browser chrome.
+    pub(super) unsafe fn visit_level(
+        &self,
+        element: &IUIAutomationElement,
+        cache: &IUIAutomationCacheRequest,
+        visit: impl FnMut(&IUIAutomationElement) -> bool,
+    ) -> Result<()> {
         visit_siblings(
-            self.navigate(element, |walker| walker.GetFirstChildElementBuildCache),
-            |child| self.navigate(child, |walker| walker.GetNextSiblingElementBuildCache),
-            |child| visit(child, false),
+            self.navigate(element, cache, |walker| {
+                walker.GetFirstChildElementBuildCache
+            }),
+            |child| {
+                self.navigate(child, cache, |walker| {
+                    walker.GetNextSiblingElementBuildCache
+                })
+            },
+            visit,
         )
     }
 
@@ -130,13 +147,14 @@ impl Client {
     unsafe fn navigate(
         &self,
         element: &IUIAutomationElement,
+        cache: &IUIAutomationCacheRequest,
         step: impl FnOnce(&IUIAutomationTreeWalker_Vtbl) -> Step,
     ) -> Result<Option<IUIAutomationElement>> {
         let mut raw = std::ptr::null_mut();
         step(Interface::vtable(&self.walker))(
             Interface::as_raw(&self.walker),
             Interface::as_raw(element),
-            Interface::as_raw(&self.one),
+            Interface::as_raw(cache),
             &mut raw,
         )
         .ok()?;

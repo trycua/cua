@@ -1167,28 +1167,51 @@ impl Store {
         ) && cfg!(target_os = "macos")
     }
 
-    fn read_secret_text(&self, name: &str) -> Result<Option<String>> {
+    /// The store's own copy of the named secret. As in
+    /// [`Store::load_stored`], a read that also writes the vault, or that
+    /// could see half of a write, happens only under the lock, taken here
+    /// unless `held`.
+    fn read_secret_text(&self, name: &str, held: Option<&StoreLock>) -> Result<Option<String>> {
         let path = self.secret_path(name)?;
         match self {
             #[cfg(target_os = "macos")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
-                match macos_keychain::read_recovering(
-                    macos_keychain::Keychain::Default,
-                    keyring_service(),
-                    &account,
-                    || vault_get(VaultEntry::new(keyring_service(), &account)?),
-                ) {
+                let read = || vault_get(VaultEntry::new(keyring_service(), &account)?);
+                let found = if held.is_some() {
+                    macos_keychain::read_recovering(
+                        macos_keychain::Keychain::Default,
+                        keyring_service(),
+                        &account,
+                        read,
+                    )
+                } else {
+                    read()
+                };
+                match found {
                     Ok(s) => {
-                        adopt_read(&account, &s);
+                        if held.is_some() {
+                            adopt_read(&account, &s);
+                        } else if adoption_due(&account) {
+                            return self.read_secret_text(name, Some(&self.lock()?));
+                        }
                         Ok(Some(s))
                     }
-                    Err(keyring::Error::NoEntry) => move_legacy_item(&account),
+                    Err(keyring::Error::NoEntry) => {
+                        if held.is_none() {
+                            return self.read_secret_text(name, Some(&self.lock()?));
+                        }
+                        move_legacy_item(&account)
+                    }
                     Err(e) => Err(vault_err(e)),
                 }
             }
             #[cfg(target_os = "windows")]
             Store::Keyring => {
+                // Several entries there, like the session.
+                if held.is_none() {
+                    return self.read_secret_text(name, Some(&self.lock()?));
+                }
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
                 match windows_vault().read(keyring_service(), &account)? {
                     Some(s) => Ok(Some(s)),
@@ -1201,7 +1224,11 @@ impl Store {
                     .read(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}"))
                     .map_err(Error::Store)
             }
-            _ => read_optional(&path),
+            _ => {
+                // Only a vault read writes.
+                let _ = held;
+                read_optional(&path)
+            }
         }
     }
 
@@ -1247,7 +1274,7 @@ impl Store {
 
     /// [`Store::load_secret`] with the cua home given.
     fn load_secret_in(&self, name: &str, home: &Path) -> Result<Option<Vec<u8>>> {
-        let mut text = self.read_secret_text(name)?;
+        let mut text = self.read_secret_text(name, None)?;
         if text.is_none() {
             text = match self.file_secret_to_migrate(name, home) {
                 Some(legacy) => self.migrate_secret(name, &legacy)?,
@@ -1265,10 +1292,10 @@ impl Store {
     /// a new one over it.
     fn migrate_secret(&self, name: &str, legacy: &Path) -> Result<Option<String>> {
         if read_optional(legacy)?.is_none() {
-            return self.read_secret_text(name);
+            return self.read_secret_text(name, None);
         }
         let held = self.lock()?;
-        match self.read_secret_text(name)? {
+        match self.read_secret_text(name, Some(&held))? {
             Some(text) => Ok(Some(text)),
             None => self.move_into_vault(&held, name, legacy),
         }
@@ -1277,7 +1304,7 @@ impl Store {
     /// Moves the secret at `legacy` into this vault store, returning it.
     fn move_into_vault(
         &self,
-        _held: &StoreLock,
+        held: &StoreLock,
         name: &str,
         legacy: &Path,
     ) -> Result<Option<String>> {
@@ -1286,7 +1313,7 @@ impl Store {
         };
         // Only a readable secret moves; a broken file stays for inspection.
         decode_secret(name, &text)?;
-        self.write_secret_text(name, text.trim())?;
+        self.write_secret_text(held, name, text.trim())?;
         std::fs::remove_file(legacy).map_err(store_err)?;
         Ok(Some(text))
     }
@@ -1303,7 +1330,7 @@ impl Store {
     fn load_alternate_secret_in(&self, name: &str, home: &Path) -> Result<Option<Vec<u8>>> {
         let text = if let Some(legacy) = self.file_secret_to_migrate(name, home) {
             read_optional(&legacy)?
-        } else if self.read_secret_text(name)?.is_some() {
+        } else if self.read_secret_text(name, None)?.is_some() {
             self.read_vault_fallback(name)
         } else {
             None
@@ -1349,7 +1376,7 @@ impl Store {
         Ok(())
     }
 
-    fn write_secret_text(&self, name: &str, text: &str) -> Result<()> {
+    fn write_secret_text(&self, _held: &StoreLock, name: &str, text: &str) -> Result<()> {
         let path = self.secret_path(name)?;
         match self {
             #[cfg(target_os = "macos")]
@@ -1378,16 +1405,28 @@ impl Store {
     pub fn save_secret(&self, name: &str, data: &[u8]) -> Result<()> {
         use base64::Engine as _;
         self.write_secret_text(
+            &self.lock()?,
             name,
             &base64::engine::general_purpose::STANDARD.encode(data),
         )
     }
 
-    /// Removes the named secret; returns whether it existed. (An unsigned
-    /// build's file store removes only its file, never the vault's copy.)
+    /// Removes the named secret; returns whether it existed. A vault store
+    /// also removes the file a file-backed build left, which the next
+    /// [`Store::load_secret`] would move back in. (An unsigned build's file
+    /// store removes only its file, never the vault's copy.)
     pub fn clear_secret(&self, name: &str) -> Result<bool> {
+        self.clear_secret_in(name, &cua_home())
+    }
+
+    fn clear_secret_in(&self, name: &str, home: &Path) -> Result<bool> {
         let path = self.secret_path(name)?;
-        match self {
+        let _held = self.lock()?;
+        let left = match self.file_secret_to_migrate(name, home) {
+            Some(file) => remove_optional(&file)?,
+            None => false,
+        };
+        let existed = match self {
             #[cfg(target_os = "macos")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
@@ -1398,26 +1437,23 @@ impl Store {
                     Err(keyring::Error::NoEntry) => false,
                     Err(e) => return Err(store_err(e)),
                 };
-                Ok(drop_legacy_item(&account)? || existed || staged)
+                drop_legacy_item(&account)? || existed || staged
             }
             #[cfg(target_os = "windows")]
             Store::Keyring => {
                 let account = format!("{KEYRING_ACCOUNT}.{name}");
                 let existed = windows_vault().delete(keyring_service(), &account)?;
-                Ok(drop_legacy_item(&account)? || existed)
+                drop_legacy_item(&account)? || existed
             }
             #[cfg(target_os = "windows")]
             Store::Dpapi(d) => {
                 windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
                     .delete(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}"))
-                    .map_err(Error::Store)
+                    .map_err(Error::Store)?
             }
-            _ => match std::fs::remove_file(&path) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(store_err(e)),
-            },
-        }
+            _ => remove_optional(&path)?,
+        };
+        Ok(existed || left)
     }
 
     /// Moves the Spaces app's former `<cua_home>/spaces-session.json` into
@@ -2347,18 +2383,18 @@ impl Oidc {
 
     /// The shared client, asked for per request: most sessions only read the
     /// stored credentials, and a client reads the OS roots (F53).
-    async fn http(&self) -> Result<reqwest::Client> {
-        http::shared_async(http::Shape {
+    async fn http(&self, url: &str) -> Result<reqwest::Client> {
+        let shape = http::Shape {
             connect_timeout: Duration::from_secs(15),
             timeout: Duration::from_secs(60),
             user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
-        })
-        .await
+        };
+        http::shared_for(shape, url).await
     }
 
     async fn form(&self, url: &str, form: &[(&str, &str)]) -> Result<(u16, serde_json::Value)> {
         let r = self
-            .http()
+            .http(url)
             .await?
             .post(url)
             .header("accept", "application/json")
@@ -2389,7 +2425,13 @@ impl Oidc {
             ));
         }
         let url = format!("{}/.well-known/openid-configuration", self.issuer);
-        let r = self.http().await?.get(&url).send().await.map_err(net_err)?;
+        let r = self
+            .http(&url)
+            .await?
+            .get(&url)
+            .send()
+            .await
+            .map_err(net_err)?;
         if !r.status().is_success() {
             return Err(Error::Http(format!(
                 "OIDC discovery failed (HTTP {})",
@@ -2417,10 +2459,11 @@ impl Oidc {
             )
             .await?;
         if status != 200 {
-            // Only a refusal of the grant itself (`invalid_grant`, or a 401)
-            // means the session is dead. Throttling, timeouts and other 4xx
-            // or 5xx answers are transient and must never sign the user out.
-            let dead = status == 401 || (status == 400 && v["error"] == "invalid_grant");
+            // Only a refusal of the grant itself (`invalid_grant`) means the
+            // session is dead. A 401 is about the client (RFC 6749, 5.2) or
+            // from a proxy. That, throttling, timeouts and other 4xx or 5xx
+            // answers say nothing about it and must never sign the user out.
+            let dead = matches!(status, 400 | 401) && v["error"] == "invalid_grant";
             return Err(if dead {
                 Error::Unauthenticated(describe(
                     &v,
@@ -2468,16 +2511,19 @@ fn incomplete() -> Error {
 /// Whether tokens, or the person's browser, may be sent to `url`: HTTPS, or
 /// HTTP that never leaves this computer.
 fn is_secure_url(url: &str) -> bool {
-    let Ok(u) = url::Url::parse(url) else {
-        return false;
-    };
-    let local = match u.host() {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.has_host() && (u.scheme() == "https" || (u.scheme() == "http" && is_local(&u)))
+    })
+}
+
+/// Whether `url` is on this computer.
+fn is_local(url: &url::Url) -> bool {
+    match url.host() {
         Some(url::Host::Domain(d)) => d == "localhost",
         Some(url::Host::Ipv4(a)) => a.is_loopback(),
         Some(url::Host::Ipv6(a)) => a.is_loopback(),
-        None => return false,
-    };
-    u.scheme() == "https" || (u.scheme() == "http" && local)
+        None => false,
+    }
 }
 
 /// The body of an identity provider's answer, up to [`MAX_ANSWER_BYTES`].
@@ -2699,11 +2745,13 @@ async fn begin_pkce(oidc: &Oidc, d: &Discovery) -> Result<PendingLogin, String> 
     // Preflight: an unregistered redirect URI gets an error page (Keycloak:
     // 400 "Invalid parameter: redirect_uri"); a valid request gets the login
     // page or a redirect.
-    let r = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .build()
+    let shape = http::Shape {
+        connect_timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(15),
+        user_agent: None,
+    };
+    let r = http::shared_for(shape, &url)
+        .await
         .map_err(|e| e.to_string())?
         .get(&url)
         .send()
@@ -4183,6 +4231,56 @@ mod tests {
                 }
             });
             assert!(!home.path().join("device-key").exists());
+        }
+    }
+
+    /// Removing a saved key removes the copy a file-backed build left too:
+    /// the next read would move it back in, and the deleted key be in use
+    /// again.
+    #[test]
+    fn a_cleared_secret_does_not_come_back_from_the_file_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = Store::TestKeychain(home.path().join("vault"));
+        let file = Store::File(home.path().join("credentials.json"));
+        vault.save_secret("agent-keys", b"new").unwrap();
+        file.save_secret("agent-keys", b"old").unwrap();
+        assert!(vault.clear_secret_in("agent-keys", home.path()).unwrap());
+        assert_eq!(
+            vault.load_secret_in("agent-keys", home.path()).unwrap(),
+            None
+        );
+        assert!(!home.path().join("agent-keys").exists());
+        // Only the file's copy is left: there was one, and it goes.
+        file.save_secret("agent-keys", b"old").unwrap();
+        assert!(vault.clear_secret_in("agent-keys", home.path()).unwrap());
+        assert!(!vault.clear_secret_in("agent-keys", home.path()).unwrap());
+    }
+
+    /// Moving a file's secret into the vault, or giving a vault item the Cua
+    /// access list, reads it and writes it again under the store lock. A save
+    /// or a removal in between would be undone.
+    #[test]
+    fn changing_a_named_secret_waits_for_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = Store::TestKeychain(home.path().join("vault"));
+        vault.save_secret("agent-keys", b"old").unwrap();
+        let changes: [fn(&Store); 2] = [
+            |s| s.save_secret("agent-keys", b"new").unwrap(),
+            |s| assert!(s.clear_secret("agent-keys").unwrap()),
+        ];
+        for (change, then) in changes.into_iter().zip([Some(&b"new"[..]), None]) {
+            let held = vault.lock().unwrap();
+            let before = vault.load_secret("agent-keys").unwrap();
+            let waiting = {
+                let store = vault.clone();
+                std::thread::spawn(move || change(&store))
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiting.is_finished(), "it waits for the store");
+            assert_eq!(vault.load_secret("agent-keys").unwrap(), before);
+            drop(held);
+            waiting.join().unwrap();
+            assert_eq!(vault.load_secret("agent-keys").unwrap().as_deref(), then);
         }
     }
 

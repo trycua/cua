@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.0...cua-spacesd-v0.28.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **spacesd:** end relay access with its tenant, and repair service, transfer and app import state ([#11350](https://github.com/trycua/cua/issues/11350)) ([65dd6a8](https://github.com/trycua/cua/commit/65dd6a8d2cc2bd6853362ac2e071e81294e2307f))
+
 ## [0.28.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.15...cua-spacesd-v0.28.0) (2026-12-30)
 
 

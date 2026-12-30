@@ -654,10 +654,20 @@ impl RecordCodec for GenericCodec {
                     let rows: Vec<LoginRow> = serde_json::from_slice(&bytes)
                         .map_err(|_| Error::Corrupt("logins.json is not valid".into()))?;
                     for r in &rows {
+                        // A record holds text. A changed password signs in
+                        // nowhere, so it is left out and named instead.
+                        let Ok(password) = std::str::from_utf8(&r.password) else {
+                            out.unavailable.push(Unavailable {
+                                what: format!("the saved password for {}", r.origin),
+                                reason: "it is not text this version can keep".into(),
+                                needs_opt_in: false,
+                            });
+                            continue;
+                        };
                         out.records.push(password_record(&LoginRecord {
                             origin: r.origin.clone(),
                             username: r.username.clone(),
-                            password: String::from_utf8_lossy(&r.password).into_owned(),
+                            password: password.to_owned(),
                         })?);
                     }
                 }
@@ -1196,6 +1206,30 @@ mod tests {
         let back: serde_json::Value =
             serde_json::from_slice(&b64().decode(&entries[0].data).unwrap()).unwrap();
         assert_eq!(back, rows);
+    }
+
+    /// A password that is not UTF-8 is named as left out, never saved as
+    /// something else; the others are kept.
+    #[test]
+    fn a_password_that_is_not_text_is_reported_not_changed() {
+        let row = |origin: &str, password: &[u8]| {
+            serde_json::json!({"origin": origin, "username": "octo",
+                "password": b64().encode(password), "signon_realm": format!("{origin}/")})
+        };
+        let rows = serde_json::json!([
+            row("https://old.test", b"caf\xe9"),
+            row("https://github.com", b"gh-pw")
+        ]);
+        let out = GenericCodec
+            .export(
+                vec![entry(LOGINS_ENTRY, rows.to_string().as_bytes())],
+                &ExportOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].domain.as_deref(), Some("https://github.com"));
+        assert_eq!(out.unavailable.len(), 1);
+        assert!(out.unavailable[0].what.contains("https://old.test"));
     }
 
     #[test]

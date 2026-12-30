@@ -179,11 +179,6 @@ fn net_err(e: reqwest::Error) -> Error {
     }
 }
 
-/// Whether `e` is [`UNREACHABLE`] (worth another poll).
-fn is_unreachable(e: &Error) -> bool {
-    matches!(e, Error::Http(m) if m.starts_with(UNREACHABLE))
-}
-
 /// A non-200 answer from the token or device endpoint: the provider's own
 /// trouble (5xx) is [`Error::Http`], a refusal [`Error::Unauthenticated`].
 fn token_refusal(status: u16, v: &serde_json::Value, fallback: &str) -> Error {
@@ -1065,6 +1060,9 @@ impl Store {
             let file = FileImport::read(home).map(|(_, id)| id);
             KnownSessions::add(home, known.and_then(session_id).into_iter().chain(file))?;
         }
+        // Also before: a former session file still waiting to be moved here
+        // would sign the user in again at the next start.
+        remove_optional(&self.marker_path().with_file_name(LEGACY_SPACES_SESSION))?;
         let existed = self.remove_stored()?;
         self.unmark();
         Ok(existed)
@@ -2442,6 +2440,10 @@ impl Oidc {
         if n.id_token.is_none() {
             n.id_token = c.id_token.clone();
         }
+        if n.scope.is_none() {
+            // RFC 6749, 5.1: left out when it did not change.
+            n.scope = c.scope.clone();
+        }
         Ok(n)
     }
 
@@ -2927,7 +2929,7 @@ impl PendingLogin {
                         )
                         .await;
                     match polled {
-                        Ok((200, v)) => {
+                        Ok((200, v)) if v["access_token"].is_string() => {
                             let c = Credentials::from_token_response(&v)?;
                             if cancel.is_cancelled() {
                                 let _ = oidc.revoke(&c).await;
@@ -2959,7 +2961,9 @@ impl PendingLogin {
                             }
                             // Says nothing about the code: often a proxy's
                             // page in front of the provider.
-                            _ if matches!(status, 408 | 429) => {
+                            _ if matches!(status, 408 | 429)
+                                || (status == 200 && v["error"].is_null()) =>
+                            {
                                 if status == 429 {
                                     interval += 5;
                                 }
@@ -2976,7 +2980,9 @@ impl PendingLogin {
                                 ));
                             }
                         },
-                        Err(e) if is_unreachable(&e) => last = Some(e),
+                        // No answer from the provider, or a redirect to
+                        // somebody else's page.
+                        Err(e @ Error::Http(_)) => last = Some(e),
                         Err(e) => return Err(e),
                     }
                     let now = tokio::time::Instant::now();
@@ -3308,14 +3314,13 @@ impl Shared {
             .store
             .sign_out_held(&held, self.store.import_home().as_deref())?;
         let mut g = self.cached();
-        // Refreshed but never saved: that token is the live one.
-        let unsaved = if g.superseded.is_some() && g.superseded == stored {
-            g.creds.take()
-        } else {
-            None
-        };
+        // The live token is the one in memory when it was refreshed but never
+        // saved, or when the session removed here could not be read.
+        let unsaved = g.superseded.is_some() && g.superseded == stored;
+        let unread = existed && stored.is_none();
+        let live = (unsaved || unread).then(|| g.creds.take()).flatten();
         g.set(None);
-        Ok((existed, unsaved.or(stored)))
+        Ok((existed, live.or(stored)))
     }
 
     /// Replaces `from` with `new`, what refreshing it gave, only if the store

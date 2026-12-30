@@ -467,7 +467,10 @@ impl Vault {
                     self.commit_generation(meta.generation)?;
                     self.keys = Some(keys);
                     self.meta = Some(meta);
-                    if let Err(error) = self.settle_staged_records() {
+                    if let Err(error) = self
+                        .note_audit_loss()
+                        .and_then(|()| self.settle_staged_records())
+                    {
                         self.lock();
                         return Err(error);
                     }
@@ -1321,6 +1324,22 @@ impl Vault {
         Ok(entry)
     }
 
+    /// Notes entries missing from the log before anything is written: the
+    /// next write seals the log as it is, and with it this note, so cutting
+    /// the log cannot become the state the vault vouches for.
+    fn note_audit_loss(&mut self) -> Result<()> {
+        let key = &self.keys.as_ref().ok_or(Error::Locked)?.audit;
+        let meta = self.meta.as_mut().ok_or(Error::Locked)?;
+        if meta.audit_loss.is_none()
+            && let Some(intact) = self.audit.lost_before(key, &meta.audit_head)?
+        {
+            let anchored = meta.audit_head.seq;
+            tracing::warn!(intact, anchored, "keyvault audit log lost entries");
+            meta.audit_loss = Some(crate::model::AuditLoss { anchored, intact });
+        }
+        Ok(())
+    }
+
     // Only an exact prefix of the sealed plan may be resumed. A damaged
     // log must stay visible to verify_audit, just as on an ordinary unlock.
     fn resume_delivery(&mut self, pending: Vec<AuditEntry>) -> Result<()> {
@@ -1487,8 +1506,21 @@ impl Vault {
     /// Verifies the audit chain against the key and the anchored head.
     pub fn verify_audit(&self) -> Result<Verification> {
         let keys = self.keys()?;
-        let anchor = self.meta()?.audit_head.clone();
-        let mut result = self.audit.verify(Some(&keys.audit), Some(&anchor))?;
+        let meta = self.meta()?;
+        let mut result = self
+            .audit
+            .verify(Some(&keys.audit), Some(&meta.audit_head))?;
+        if result.ok()
+            && let Some(loss) = &meta.audit_loss
+        {
+            result.tamper = Some(crate::audit::Tamper {
+                line: loss.intact + 1,
+                reason: format!(
+                    "the log once ended at {} but the vault had anchored {} (truncated)",
+                    loss.intact, loss.anchored
+                ),
+            });
+        }
         if result.ok() && !self.deferred_delivery.is_empty() {
             result.tamper = Some(crate::audit::Tamper {
                 line: result.entries + 1,
@@ -1992,6 +2024,43 @@ mod tests {
         v.unlock(&pp()).unwrap();
         let ver = v.verify_audit().unwrap();
         assert!(!ver.ok());
+    }
+
+    /// An unlock writes to the log and the index. Neither may make a log that
+    /// was cut short the one the vault vouches for.
+    #[test]
+    fn a_truncated_audit_log_stays_reported_after_later_writes() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let log = dir.join("audit.log");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        for i in 0..3 {
+            v.audit(delivery(&format!("i{i}"))).unwrap();
+        }
+        // What a locked vault logs is past the anchor, and no loss.
+        v.lock();
+        v.audit(delivery("locked")).unwrap();
+        v.unlock(&pp()).unwrap();
+        v.update_meta(|_| Ok(())).unwrap();
+        assert!(v.verify_audit().unwrap().ok());
+        drop(v);
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let first: String = text.lines().take(1).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&log, first).unwrap();
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        v.update_meta(|_| Ok(())).unwrap();
+        v.audit(delivery("after")).unwrap();
+        let reported = |v: &Vault| v.verify_audit().unwrap().tamper.expect("reported");
+        assert_eq!(reported(&v).line, 2);
+        drop(v);
+
+        // Nor is it forgotten, and the vault stays usable.
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        v.audit(delivery("later")).unwrap();
+        assert_eq!(reported(&v).line, 2);
     }
 
     #[test]

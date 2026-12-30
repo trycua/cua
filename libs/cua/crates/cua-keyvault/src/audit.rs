@@ -328,6 +328,24 @@ impl AuditLog {
         verify_file(&self.path, key, anchor)
     }
 
+    /// `None` when the log still holds everything up to `anchor`; otherwise
+    /// its last intact entry. Later entries are not looked at.
+    pub(crate) fn lost_before(&self, key: &SecretKey, anchor: &Head) -> Result<Option<u64>> {
+        let mut held = anchor.seq == 0;
+        let verified = verify_entries(&self.path, Some(key), None, |entry| {
+            held |= entry.head() == *anchor;
+        });
+        match verified {
+            Ok(_) if held => Ok(None),
+            Ok(v) => Ok(Some(v.head.seq.min(anchor.seq.saturating_sub(1)))),
+            // Deleted since it was opened.
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok((!held).then_some(0))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     // The only records allowed after the exact sealed prefix are locked
     // events. They remain unauthenticated and cannot count as deliveries.
     pub(crate) fn delivery_prefix(

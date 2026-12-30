@@ -12,7 +12,7 @@ use cua_driver_core::{
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::watch;
 
 pub(super) const URI: &str = "cua://live/preview";
 
@@ -28,12 +28,19 @@ pub struct Frame {
     pub check: cua_driver_core::desktop_state::CaptureCheck,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Actor {
+    Once,
+    Follow,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Demand {
     pub subscribed: bool,
     pub desktop: bool,
     pub polls: u64,
-    pub actor: Option<Instant>,
+    pub requests: u64,
+    pub actor: Option<Actor>,
 }
 
 /// The watch carries ids from the authorized display-only observation,
@@ -355,7 +362,7 @@ mod tests {
             window: 7,
             sequence: 4,
             repaints: 6,
-            at: Instant::now().into_std(),
+            at: std::time::Instant::now(),
             payload: pixel(7),
             check: Default::default(),
         }));
@@ -398,7 +405,7 @@ mod tests {
                 window: 13,
                 sequence: n,
                 repaints: n * 2,
-                at: Instant::now().into_std(),
+                at: std::time::Instant::now(),
                 payload: pixel(n as u8),
                 check: Default::default(),
             }));

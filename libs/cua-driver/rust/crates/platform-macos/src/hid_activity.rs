@@ -11,6 +11,19 @@ const USER_SWITCH_WINDOW_S: f64 = 1.0;
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    fn CGEventSourceCounterForEventType(state: i32, event_type: u32) -> u32;
+}
+
+// Use the combined session for our own posted HID releases. The physical
+// input counters below deliberately have a different scope.
+pub(crate) fn session_event_count(event_type: u32) -> u32 {
+    use core_graphics::event_source::CGEventSourceStateID::CombinedSessionState;
+    unsafe { CGEventSourceCounterForEventType(CombinedSessionState as i32, event_type) }
+}
+
+pub(crate) fn session_button_down(button: u32) -> bool {
+    use core_graphics::event_source::CGEventSourceStateID::CombinedSessionState;
+    unsafe { CGEventSourceButtonState(CombinedSessionState as i32, button) }
 }
 
 /// The event types that mean the user is working the mouse or keyboard:

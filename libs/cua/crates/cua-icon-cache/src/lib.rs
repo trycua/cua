@@ -330,6 +330,14 @@ impl IconCache {
 
     /// Memory, then a remembered negative, then disk.
     pub fn lookup(&self, key: &IconKey) -> Lookup {
+        match self.lookup_memory(key) {
+            Lookup::Miss => self.lookup_disk(key),
+            known => known,
+        }
+    }
+
+    /// The part of [`IconCache::lookup`] that reads no file.
+    fn lookup_memory(&self, key: &IconKey) -> Lookup {
         {
             let mut m = self.memory.lock().expect("memory");
             m.tick += 1;
@@ -356,8 +364,12 @@ impl IconCache {
                 None => {}
             }
         }
-        if self.disk_negative(key) {
-            self.remember_negative(key);
+        Lookup::Miss
+    }
+
+    fn lookup_disk(&self, key: &IconKey) -> Lookup {
+        if let Some(age) = self.disk_negative(key) {
+            self.remember_negative(key, age);
             self.stats.lock().expect("stats").negative_hits += 1;
             return Lookup::Negative;
         }
@@ -376,7 +388,7 @@ impl IconCache {
     pub fn put(&self, key: &IconKey, source: Option<&[u8]>) -> Option<Arc<Icon>> {
         let Some(icon) = source.and_then(normalize) else {
             self.forget(key);
-            self.remember_negative(key);
+            self.remember_negative(key, Duration::ZERO);
             self.write_negative(key);
             return None;
         };
@@ -434,11 +446,19 @@ impl IconCache {
                     let mut inflight = locked(&self.inflight);
                     if let Some(rx) = inflight.get(key) {
                         waits.push((i, rx.clone()));
-                    } else {
-                        let (tx, rx) = watch::channel(None);
-                        inflight.insert(key.clone(), rx);
-                        owned.pending.insert(key.clone(), tx);
-                        indices.push(i);
+                        continue;
+                    }
+                    // Another caller's fetch may have landed since the lookup:
+                    // it is remembered before it stops being in flight.
+                    match self.lookup_memory(key) {
+                        Lookup::Hit(icon) => results[i] = Some(icon),
+                        Lookup::Negative => {}
+                        Lookup::Miss => {
+                            let (tx, rx) = watch::channel(None);
+                            inflight.insert(key.clone(), rx);
+                            owned.pending.insert(key.clone(), tx);
+                            indices.push(i);
+                        }
                     }
                 }
             }
@@ -498,10 +518,10 @@ impl IconCache {
         }
     }
 
-    /// Remembers in memory that the app has no icon, dropping answers that
-    /// expired (and, past [`MAX_NEGATIVES`], all of them: the disk still
-    /// knows).
-    fn remember_negative(&self, key: &IconKey) {
+    /// Remembers in memory that the app has no icon, as was found `age` ago,
+    /// dropping answers that expired (and, past [`MAX_NEGATIVES`], all of
+    /// them: the disk still knows).
+    fn remember_negative(&self, key: &IconKey, age: Duration) {
         let mut n = self.negatives.lock().expect("negatives");
         if n.len() >= MAX_NEGATIVES {
             n.retain(|_, at| at.elapsed() < self.config.negative_ttl);
@@ -509,7 +529,8 @@ impl IconCache {
                 n.clear();
             }
         }
-        n.insert(key.clone(), Instant::now());
+        let now = Instant::now();
+        n.insert(key.clone(), now.checked_sub(age).unwrap_or(now));
     }
 
     fn paths(&self, key: &IconKey) -> Option<(PathBuf, PathBuf, PathBuf)> {
@@ -526,24 +547,19 @@ impl IconCache {
         Some(self.dir.as_ref()?.join(format!("{}.none", key.stem())))
     }
 
-    /// A `<key>.none` file younger than the negative TTL.
-    fn disk_negative(&self, key: &IconKey) -> bool {
-        let Some(path) = self.negative_path(key) else {
-            return false;
-        };
-        let Some(age) = std::fs::symlink_metadata(&path)
+    /// The age of a `<key>.none` file younger than the negative TTL.
+    fn disk_negative(&self, key: &IconKey) -> Option<Duration> {
+        let path = self.negative_path(key)?;
+        let age = std::fs::symlink_metadata(&path)
             .ok()
             .filter(std::fs::Metadata::is_file)
             .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-        else {
-            return false;
-        };
+            .and_then(|t| t.elapsed().ok())?;
         if age < self.config.negative_ttl {
-            return true;
+            return Some(age);
         }
         let _ = std::fs::remove_file(&path);
-        false
+        None
     }
 
     fn write_negative(&self, key: &IconKey) {

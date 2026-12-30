@@ -5,6 +5,7 @@ import { CheckIcon, ChevronRightIcon, CopyIcon, Loader2Icon, PlugIcon, RotateCcw
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 
+import { useCopy } from "@/hooks/use-copy";
 import { computerSignInAgentOf, connectPlan, useAgentKeys, useBridge, type ThreadFailure } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { useConnectors } from "@/hooks/use-connectors";
@@ -194,7 +195,7 @@ function RetryButton({ taskText, onRetry, enabled }: { taskText: string | null; 
 /** "Show details": the complete error, selectable, with Copy. */
 export function FailureDetails({ message }: { message: string }) {
   const [open, setOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   if (!message) return null;
   return (
     <>
@@ -213,17 +214,7 @@ export function FailureDetails({ message }: { message: string }) {
           <pre data-failure-message="" className="font-mono text-[11.5px] leading-[1.5] break-words whitespace-pre-wrap text-foreground select-text">
             {message}
           </pre>
-          <Button
-            size="sm"
-            variant="ghost"
-            data-failure-copy=""
-            className="mt-1 -ml-2"
-            onClick={() => {
-              void navigator.clipboard?.writeText(message).catch(() => undefined);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1200);
-            }}
-          >
+          <Button size="sm" variant="ghost" data-failure-copy="" className="mt-1 -ml-2" onClick={() => void copy(message)}>
             {copied ? <CheckIcon /> : <CopyIcon />} {copied ? "Copied" : "Copy"}
           </Button>
         </div>

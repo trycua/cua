@@ -78,6 +78,18 @@ describe("thread view's mini-player", () => {
     expect(player(mount().container).style.width).toBe(`${DEFAULT_WIDTH + 100}px`);
   });
 
+  it("stops resizing when the system takes the pointer away, and keeps its size", () => {
+    const { container } = mount();
+    const grip = container.querySelector<HTMLElement>("[data-mini-player-grip]")!;
+    fireEvent.pointerDown(grip, { button: 0, pointerId: 2, clientX: 600, clientY: 590 });
+    fireEvent.pointerMove(grip, { pointerId: 2, clientX: 520, clientY: 590 });
+    fireEvent.pointerCancel(grip, { pointerId: 2 });
+    expect(player(container).style.width).toBe(`${DEFAULT_WIDTH}px`);
+    // The pointer only passes over the grip now.
+    fireEvent.pointerMove(grip, { pointerId: 2, clientX: 500, clientY: 590 });
+    expect(player(container).style.width).toBe(`${DEFAULT_WIDTH}px`);
+  });
+
   it("goes back to the call view on a click (or its expand arrows), not on a drag", () => {
     const onExpand = vi.fn();
     const { container } = mount({ onExpand });

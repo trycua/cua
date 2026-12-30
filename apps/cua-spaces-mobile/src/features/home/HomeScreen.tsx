@@ -71,10 +71,12 @@ export function HomeScreen({ onOpen, onSettings, onNewTask }: HomeProps) {
   const outbox = useOutbox();
   const waiting = outbox?.view(null);
   const [query, setQuery] = useState("");
-  const [machine, setMachine] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
   const [sharing, setSharing] = useState<SpaceSummary | null>(null);
   const now = clockNow();
 
+  // A computer that left the list takes its chip with it, so it filters nothing: there would be no way to clear it.
+  const machine = list && list.machines.length > 1 && list.machines.some((m) => m.id === picked) ? picked : null;
   const spaces = useMemo(() => (list?.spaces ?? []).filter((s) => (machine ? s.machineId === machine : true) && matches(s, query)), [list, machine, query]);
   const items = useMemo<Item[]>(() => {
     const byId = new Map(spaces.map((s) => [s.id, s]));
@@ -167,7 +169,7 @@ export function HomeScreen({ onOpen, onSettings, onNewTask }: HomeProps) {
       </View>
       {list && list.machines.length > 1 ? (
         <View style={{ marginBottom: 10 }}>
-          <MachineChips machines={list.machines} value={machine} onChange={setMachine} />
+          <MachineChips machines={list.machines} value={machine} onChange={setPicked} />
         </View>
       ) : null}
       {error && list ? (

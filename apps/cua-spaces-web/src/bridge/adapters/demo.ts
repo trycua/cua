@@ -576,6 +576,8 @@ export function createDemoAdapter(options: DemoOptions = {}): DataAdapter & { re
     network: Boolean(options.network),
     agentHome: Boolean(options.agentHome),
   });
+  // Each Space's clipboard and Volume settings as they were set here.
+  const accessOf = new Map<string, { clipboard: string; volume: string }>();
   const replaceRow = (id: string, patch: Partial<SpaceRow>) => {
     state.rows = state.rows.map((r) => (r.id === id ? { ...r, ...patch } : r));
   };
@@ -811,8 +813,7 @@ export function createDemoAdapter(options: DemoOptions = {}): DataAdapter & { re
         enforcement: "enforced",
         point: "the container engine's own network namespace",
         noticePending: false,
-        clipboard: "viewing",
-        volume: "own",
+        ...(accessOf.get(spaceId) ?? { clipboard: "viewing", volume: "own" }),
       };
     },
     "network.set": async ({ spaceId }) => {
@@ -824,8 +825,10 @@ export function createDemoAdapter(options: DemoOptions = {}): DataAdapter & { re
       return [];
     },
     "network.ackNotice": async () => null,
-    "spaces.setAccess": async ({ spaceId }) => {
+    "spaces.setAccess": async ({ spaceId, clipboard, volume }) => {
       findRow(spaceId);
+      const was = accessOf.get(spaceId) ?? { clipboard: "viewing", volume: "own" };
+      accessOf.set(spaceId, { clipboard: clipboard ?? was.clipboard, volume: volume ?? was.volume });
       return null;
     },
     ...children,

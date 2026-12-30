@@ -537,6 +537,43 @@ describe("a Space's thread", () => {
   });
 });
 
+describe("a message in an agent's chat", () => {
+  const post = async (handle: string, text: string) => {
+    const posted: string[] = [];
+    const adapter = host({
+      "thread.read": (a: { followMs?: number }) =>
+        a.followMs
+          ? new Promise(() => {})
+          : Promise.resolve({
+              entries: [],
+              cursor: 1,
+              caughtUp: true,
+              unread: 0,
+              readSeq: 1,
+              me: "ada",
+              hasMoreBefore: false,
+              role: null,
+              live: { key: "", agents: [] },
+            }),
+      "thread.post": async (a: { text: string }) => (posted.push(a.text), null),
+    } as unknown as Override);
+    const chat = { spaces: [{ spaceId: "a", handle, member: { handle } }] } as unknown as AgentChat;
+    const { result } = renderHook(() => useAgentDm(chat, null), { wrapper: wrap(adapter) });
+    await act(flush);
+    await act(() => result.current.send("a", text));
+    return posted;
+  };
+
+  it("names this agent when the text only names one whose name starts the same", async () => {
+    expect(await post("claude", "compare with @claude-2 please")).toEqual(["@claude compare with @claude-2 please"]);
+    expect(await post("gpt.5", "ask @gpt-5 too")).toEqual(["@gpt.5 ask @gpt-5 too"]);
+  });
+
+  it("does not name it twice", async () => {
+    expect(await post("claude", "hey @Claude, go")).toEqual(["hey @Claude, go"]);
+  });
+});
+
 describe("a Space's detail left and opened again", () => {
   it("reads its windows in one loop, not one more each time", async () => {
     vi.useFakeTimers();

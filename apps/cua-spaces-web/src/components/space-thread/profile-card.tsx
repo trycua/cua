@@ -14,6 +14,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowLeftIcon, CheckIcon, ChevronRightIcon, CopyIcon, Loader2Icon, PlugIcon } from "lucide-react";
 import { createContext, useContext, useState, type ReactNode } from "react";
 
+import { useCopy } from "@/hooks/use-copy";
 import { agentCard, personCard, useBridge, type AgentMember, type AgentRights, type MemberIdentity, type ShareEntry, type ThreadRole } from "@/bridge";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
@@ -419,17 +420,13 @@ const RIGHT_WORDS: Record<string, string> = {
 const RIGHT_LABELS = new Set(Object.values(RIGHT_WORDS));
 
 function IdCopy({ value }: { value: string }) {
-  const [done, setDone] = useState(false);
+  const { copied: done, copy } = useCopy();
   return (
     <button
       type="button"
       aria-label={done ? "Copied" : `Copy ${value}`}
       data-card-id-copy=""
-      onClick={() => {
-        void navigator.clipboard?.writeText(value.replace(/^@/, "")).catch(() => undefined);
-        setDone(true);
-        setTimeout(() => setDone(false), 1200);
-      }}
+      onClick={() => void copy(value.replace(/^@/, ""))}
       className="inline-flex size-5 shrink-0 cursor-default items-center justify-center rounded-lg text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60"
     >
       {done ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}

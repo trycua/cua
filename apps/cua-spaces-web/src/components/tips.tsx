@@ -16,7 +16,7 @@
  */
 
 import { CheckIcon, CopyIcon, LightbulbIcon, XIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { create } from "zustand";
 
 import {
@@ -35,6 +35,7 @@ import {
   type TipFacts,
   type TipPlace,
 } from "@/bridge";
+import { useCopy } from "@/hooks/use-copy";
 import { Button } from "@/components/ui/button";
 import { useChildren } from "@/components/children/use-children";
 import { useHiddenSpaceIds } from "@/lib/prepare/store";
@@ -143,9 +144,7 @@ export function useTip(place: TipPlace, space?: Space): Tip | null {
 
 /** Copy, which says "Copied" in place for a moment. */
 function CopyButton({ text, label, doneLabel, iconOnly = false }: { text: string; label: string; doneLabel: string; iconOnly?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const { copied, copy } = useCopy(1600);
   return (
     <Button
       size={iconOnly ? "icon-sm" : "sm"}
@@ -153,12 +152,7 @@ function CopyButton({ text, label, doneLabel, iconOnly = false }: { text: string
       aria-label={iconOnly ? (copied ? doneLabel : label) : undefined}
       data-tip-copy={copied ? "copied" : ""}
       className="text-muted-foreground hover:text-foreground"
-      onClick={() => {
-        void navigator.clipboard?.writeText(text).catch(() => undefined);
-        setCopied(true);
-        clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), 1600);
-      }}
+      onClick={() => void copy(text)}
     >
       {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
       {iconOnly ? null : copied ? doneLabel : label}

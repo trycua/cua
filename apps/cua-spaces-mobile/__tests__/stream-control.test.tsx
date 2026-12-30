@@ -166,4 +166,19 @@ describe("typing on a desktop", () => {
       { type: "key", key: "return", modifiers: ["ctrl"] },
     ]);
   });
+
+  it("Backspace deletes on the desktop, although the typing box is always empty", async () => {
+    const got: InputAction[] = [];
+    await render(view(liveBackend({ sendInput: async (_s, a) => void got.push(a) }), { controlled: true }));
+    await waitFor(() => expect(input()).toBeTruthy());
+    const press = (key: string) => act(async () => void (input()!.props.onKeyPress as ((e: unknown) => unknown) | undefined)?.({ nativeEvent: { key } }));
+    // A letter's key press says nothing by itself: its text comes with the change.
+    await press("l");
+    await type("l");
+    await press("Backspace");
+    expect(got).toEqual([
+      { type: "type", text: "l" },
+      { type: "key", key: "backspace", modifiers: [] },
+    ]);
+  });
 });

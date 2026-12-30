@@ -30,6 +30,18 @@ describe("the composer's mentions", () => {
     expect(activeMention("no at sign", 4)).toBeNull();
   });
 
+  // The daemon's rule: whatever is not a word before the @ lets a mention start.
+  it.each(["**@codex** please", "hey,@codex", "ada/@codex", "_ @codex_x", "\u2014@codex"])("finds the mention in %j, as the daemon does", (text) => {
+    expect(mentionedHandles(text)[0]).toMatch(/^codex/);
+    const caret = text.indexOf("@") + 4;
+    expect(activeMention(text, caret)).toEqual({ start: caret - 4, query: "cod" });
+  });
+
+  it.each(["ada@codex", "ada_@codex", "7@codex", "é@codex", "\u{20000}@codex"])("finds none in %j", (text) => {
+    expect(mentionedHandles(text)).toEqual([]);
+    expect(activeMention(text, text.length)).toBeNull();
+  });
+
   it("matches handles and words of labels, agents first", () => {
     expect(matchMentions("", PEOPLE).map((c) => c.handle)).toEqual(["claude", "hermes", "grace"]);
     expect(matchMentions("co", PEOPLE).map((c) => c.handle)).toEqual(["claude"]);

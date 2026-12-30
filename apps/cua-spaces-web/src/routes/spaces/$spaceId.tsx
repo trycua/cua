@@ -89,7 +89,7 @@ import {
 import { VolumeGrantDialog } from "@/components/network/volume-grant-dialog";
 
 export const Route = createFileRoute("/spaces/$spaceId")({
-  component: SpaceDetailPage,
+  component: SpaceDetailRoute,
   // Apps and files dropped on this Space's tile in the notch, by name (the host holds their paths).
   validateSearch: (s: Record<string, unknown>): { dropped?: string[] } => {
     const dropped = parseDropped(s.dropped);
@@ -100,6 +100,13 @@ export const Route = createFileRoute("/spaces/$spaceId")({
 type Confirm = "stop" | "delete" | null;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** One page per Space: going from one to another starts afresh, so a draft, a
+ * reply or an open confirm never carries over into a Space it was not for. */
+function SpaceDetailRoute() {
+  const { spaceId } = Route.useParams();
+  return <SpaceDetailPage key={spaceId} />;
+}
 
 function SpaceDetailPage() {
   const t = useT();

@@ -1226,8 +1226,8 @@ pub(crate) fn hostname() -> String {
 /// Sharing "Computer Name" ("cua's Mac Studio"), else the host name with a
 /// trailing `.local` / `.localdomain` dropped ("Mac.localdomain" -> "Mac").
 /// A name that is really a network address (a hosted Mac's Computer Name is
-/// often its full host name, "j17-2.example-host.com") keeps only its first
-/// part ("j17-2"): see [`person_name`].
+/// often its full host name, "mac-mini-01.example.com") keeps only its first
+/// part ("mac-mini-01"): see [`person_name`].
 pub(crate) fn friendly_name() -> String {
     if let Ok(v) = std::env::var("CUA_HOST_NAME")
         && !v.trim().is_empty()
@@ -1250,8 +1250,8 @@ pub(crate) fn friendly_name() -> String {
 
 /// A computer name as a person reads it: a name with spaces or no dots
 /// ("Ada's MacBook Pro", "studio") is kept as it is; a network host name
-/// ("j17-2.example-host.com", "Mac.localdomain") becomes its first part
-/// ("j17-2", "Mac"). An IP address is kept whole. The person can still
+/// ("mac-mini-01.example.com", "Mac.localdomain") becomes its first part
+/// ("mac-mini-01", "Mac"). An IP address is kept whole. The person can still
 /// rename the computer afterwards.
 pub(crate) fn person_name(raw: &str) -> String {
     let name = strip_local_suffix(raw);
@@ -4176,7 +4176,7 @@ mod tests {
     fn person_name_keeps_real_names_and_shortens_host_names() {
         use super::person_name;
         // Device test, 10 Nov: a hosted Mac's Computer Name is its full host name.
-        assert_eq!(person_name("j17-2.macminivault.com"), "j17-2");
+        assert_eq!(person_name("mac-mini-01.example.com"), "mac-mini-01");
         assert_eq!(
             person_name("Dillons-MacBook-Pro-2.local"),
             "Dillons-MacBook-Pro-2"

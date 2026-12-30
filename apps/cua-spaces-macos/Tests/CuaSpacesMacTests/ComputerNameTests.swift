@@ -9,7 +9,7 @@ import Testing
 @Suite("Computer name")
 struct ComputerNameTests {
     @Test func keepsRealNamesAndShortensHostNames() {
-        #expect(ComputerName.personName("j17-2.macminivault.com") == "j17-2")
+        #expect(ComputerName.personName("mac-mini-01.example.com") == "mac-mini-01")
         #expect(ComputerName.personName("Dillons-MacBook-Pro-2.local") == "Dillons-MacBook-Pro-2")
         #expect(ComputerName.personName("Mac.localdomain") == "Mac")
         #expect(ComputerName.personName("Ada's MacBook Pro") == "Ada's MacBook Pro")

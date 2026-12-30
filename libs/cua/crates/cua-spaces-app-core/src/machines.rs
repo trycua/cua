@@ -1168,16 +1168,16 @@ mod tests {
     fn a_computer_the_list_found_offline_is_offline_whatever_an_older_presence_says() {
         let relay_row = |error: &str| {
             space(serde_json::json!({
-                "id": "relay:j172", "name": "j17-2", "os": "macos",
+                "id": "relay:mini01", "name": "mac-mini-01", "os": "macos",
                 "status": "suspended", "provider": "relay",
                 "sdk": {"features": [], "spacesdVersion": "", "reachable": false, "error": error}
             }))
         };
         let offline = format!(
-            "relay:j172: {} and did not answer (relay: HTTP 502)",
+            "relay:mini01: {} and did not answer (relay: HTTP 502)",
             cua_spaces_contract::presence::LISTED_OFFLINE
         );
-        let stale_presence: HashMap<String, bool> = [("j172".to_string(), true)].into();
+        let stale_presence: HashMap<String, bool> = [("mini01".to_string(), true)].into();
         let rows = page_rows(&MachinesPageInput {
             spaces: vec![relay_row(&offline)],
             presence: stale_presence.clone(),
@@ -1186,7 +1186,7 @@ mod tests {
         });
         assert_eq!(
             (rows[1].id.as_str(), rows[1].online, rows[1].status.as_str()),
-            ("j172", false, OFFLINE)
+            ("mini01", false, OFFLINE)
         );
         // Only a probe that timed out: the relay's word stands.
         let rows = page_rows(&MachinesPageInput {

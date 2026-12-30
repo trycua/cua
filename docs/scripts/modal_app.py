@@ -53,7 +53,7 @@ image = (
         # the same change, so reader and writer move together.
         "lancedb==0.37.1",
         "sentence-transformers==5.7.0",
-        "pyarrow==25.0.1",
+        "pyarrow==27.0.0",
         "fastapi>=0.100.0",
         # The served app is docs-mcp-server/main.py, so this is its FastMCP range.
         "fastmcp>=3.2.0,<4",

@@ -21,7 +21,7 @@ dependencies = [
     # when you relock, update the pins in modal_app.py to match.
     "lancedb==0.37.1",
     "sentence-transformers==5.7.0",
-    "pyarrow==25.0.1",
+    "pyarrow==27.0.0",
     "pydantic>=2.0.0",
     "pandas>=2.0.0",
     "markdown-it-py>=3.0.0",

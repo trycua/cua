@@ -536,8 +536,10 @@ impl FallbackStore {
         Ok(done)
     }
 
-    /// The latest manifest published under `name`.
+    /// The latest manifest published under `name`, which is the name it
+    /// carries too.
     pub async fn manifest_by_name(&self, name: &str) -> Result<Manifest> {
+        crate::store::valid_name(name)?;
         let d = self
             .store
             .get(&format!("{}names/{name}", self.prefix))
@@ -554,6 +556,12 @@ impl FallbackStore {
         if m.digest() != digest {
             return Err(Error::Corrupt(format!(
                 "manifest {digest} does not match its digest"
+            )));
+        }
+        if m.name != name {
+            return Err(Error::Corrupt(format!(
+                "names/{name} is the manifest of another snapshot, {}",
+                m.name
             )));
         }
         Ok(m)
@@ -895,6 +903,37 @@ mod tests {
             .filter(|n| n.to_string_lossy().contains("part-"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// The store is shared: a name in it that leads to another snapshot does
+    /// not have that one restored in its place.
+    #[tokio::test]
+    async fn a_name_that_leads_to_another_snapshot_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let root = d.path().join("vol");
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        vol.publish(&a, &m, None).await.unwrap();
+        std::fs::copy(root.join("names/w0"), root.join("names/w1")).unwrap();
+        let e = vol.manifest_by_name("w1").await.unwrap_err();
+        assert!(matches!(e, Error::Corrupt(_)), "{e}");
+        assert_eq!(vol.manifest_by_name("w0").await.unwrap(), m);
+    }
+
+    /// A name is one part of a key, never a path to another object.
+    #[tokio::test]
+    async fn a_name_that_is_a_path_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, m) = small_export(d.path()).await;
+        let root = d.path().join("vol");
+        let vol = FallbackStore::dir(root.to_str().unwrap());
+        vol.publish(&a, &m, None).await.unwrap();
+        std::fs::create_dir(root.join("names/sub")).unwrap();
+        std::fs::copy(root.join("names/w0"), root.join("names/sub/w0")).unwrap();
+        for name in ["sub/w0", "sub\\w0", "", ".w0"] {
+            let e = vol.manifest_by_name(name).await.unwrap_err();
+            assert!(matches!(e, Error::Invalid(_)), "{name:?}: {e}");
+        }
     }
 
     #[tokio::test]

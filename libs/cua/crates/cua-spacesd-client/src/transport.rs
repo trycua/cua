@@ -339,8 +339,12 @@ fn grpc_web_channel(cfg: &ChannelConfig) -> Result<RawChannel> {
 /// each frame as its own chunk), but a buffering proxy does: nginx
 /// coalesces a unary response into one chunk.
 ///
-/// Frames larger than [`GrpcWebFrames::MAX_FRAME`] (never produced by the
-/// driver: messages are capped at 8 MiB) are passed through unbuffered.
+/// tonic-web also keeps an incomplete frame in memory whatever length it
+/// claims (tonic checks a message's size only once it is whole), polls a body
+/// that ended inside a frame again and again without ever yielding, and panics
+/// on more trailers than a `HeaderMap` holds. So it only ever gets whole
+/// frames of a bounded size: the first other one ends the call with a status
+/// of this client's ([`GrpcWebFrames::fail`]).
 pub struct GrpcWebFrames<B> {
     inner: B,
     buf: bytes::BytesMut,
@@ -350,7 +354,10 @@ pub struct GrpcWebFrames<B> {
 
 impl<B> GrpcWebFrames<B> {
     const HEADER: usize = 5;
-    const MAX_FRAME: usize = 64 << 20;
+    /// Largest trailers frame. The names in one this long cannot outnumber
+    /// what a `HeaderMap` holds.
+    const MAX_TRAILERS: usize = 64 << 10;
+    const TRAILERS_BIT: u8 = 0x80;
 
     fn new(inner: B) -> Self {
         Self {
@@ -361,24 +368,49 @@ impl<B> GrpcWebFrames<B> {
         }
     }
 
-    /// The next complete frame in `buf`, or (at end of stream / for an
-    /// oversized frame) whatever is buffered.
+    /// The next complete frame in `buf`, or the status that ends the call
+    /// when there can be none.
     fn next_chunk(&mut self) -> Option<bytes::Bytes> {
         if self.buf.len() >= Self::HEADER {
             let len =
                 u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+            let max = if self.buf[0] & Self::TRAILERS_BIT != 0 {
+                Self::MAX_TRAILERS
+            } else {
+                crate::MAX_MESSAGE_BYTES
+            };
+            if len > max {
+                // The code tonic gives a native gRPC message over the limit.
+                return Some(self.fail(
+                    tonic::Code::OutOfRange,
+                    &format!("gRPC-Web frame too large: {len} bytes, the limit is {max}"),
+                ));
+            }
             let total = Self::HEADER + len;
             if self.buf.len() >= total {
                 return Some(self.buf.split_to(total).freeze());
             }
-            if total > Self::MAX_FRAME {
-                return Some(self.buf.split().freeze());
-            }
         }
         if self.done && !self.buf.is_empty() {
-            return Some(self.buf.split().freeze());
+            return Some(self.fail(
+                tonic::Code::Unavailable,
+                "the gRPC-Web response ended inside a frame",
+            ));
         }
         None
+    }
+
+    /// Ends the body here: a trailers frame carrying `code` and `message`
+    /// (ASCII, without `%`), after which nothing more is read.
+    fn fail(&mut self, code: tonic::Code, message: &str) -> bytes::Bytes {
+        self.buf.clear();
+        self.trailers = None;
+        self.done = true;
+        let trailers = format!("grpc-status:{}\r\ngrpc-message:{message}\r\n", code as i32);
+        let mut frame = vec![Self::TRAILERS_BIT];
+        frame.extend((trailers.len() as u32).to_be_bytes());
+        frame.extend(trailers.into_bytes());
+        frame.into()
     }
 }
 
@@ -505,9 +537,6 @@ impl HeaderInjector {
         }
         if let Some(p) = self.principal.clone().or_else(process_principal) {
             headers.insert(metadata::PRINCIPAL_BIN, p);
-        }
-        for (name, value) in &self.extra {
-            headers.insert(name.clone(), value.clone());
         }
         for (name, value) in &self.extra {
             headers.insert(name.clone(), value.clone());

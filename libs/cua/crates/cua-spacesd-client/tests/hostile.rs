@@ -377,6 +377,77 @@ async fn a_guest_does_not_size_the_buffers_here() {
 }
 
 #[tokio::test]
+async fn what_a_guest_says_about_itself_cannot_drive_the_terminal() {
+    const EVIL: &str = "no\u{1b}]52;c;cm0=\u{7}";
+    fn shows_no_controls(e: &Error) {
+        let shown = e.to_string();
+        assert!(shown.contains("no\u{fffd}]52"), "{shown:?}");
+        assert!(!shown.contains(char::is_control), "{shown:?}");
+    }
+    let as_user = || DownloadOptions {
+        run_as: Some("ada".into()),
+        ..Default::default()
+    };
+    for (limitation, version) in [(Some(EVIL), ""), (None, EVIL)] {
+        let env = guest(
+            move |method, _| match method {
+                "Health" => answer(&pb::HealthResponse {
+                    components: vec![pb::ComponentHealth {
+                        name: cua_spacesd_client::DESKTOP_COMPONENT.into(),
+                        detail: EVIL.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                _ => answer(&pb::GetCapabilitiesResponse {
+                    version: version.into(),
+                    features: limitation
+                        .map(|l| pb::Feature {
+                            name: cua_spacesd_client::RUN_AS_FEATURE.into(),
+                            limitation: l.into(),
+                            ..Default::default()
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                }),
+            },
+            same,
+        )
+        .await;
+        let mut sink = Vec::new();
+        shows_no_controls(&error(env.download_with("/x", as_user(), &mut sink)).await);
+        shows_no_controls(&error(env.wait_desktop_ready(Duration::ZERO)).await);
+        if limitation.is_none() {
+            shows_no_controls(&error(env.forward_tcp(ForwardOptions::new(80))).await);
+        }
+    }
+}
+
+/// The token never leaves in the clear for an address that asks for TLS.
+#[tokio::test]
+async fn a_tls_scheme_in_capitals_is_still_tls() {
+    use tokio::io::AsyncReadExt as _;
+    for transport in [TransportPreference::Native, TransportPreference::GrpcWeb] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("GRPCS://{}", listener.local_addr().unwrap());
+        let options = ConnectOptions::parse(&url)
+            .unwrap()
+            .transport(transport)
+            .probe(false)
+            .token("s3cret");
+        let env = SpacesdClient::connect(options).await.unwrap();
+        let call = tokio::spawn(async move { env.system().health(pb::HealthRequest {}).await });
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut first = [0u8; 1];
+        tcp.read_exact(&mut first).await.unwrap();
+        // A TLS handshake record, not `P` of a preface or a `POST`.
+        assert_eq!(first, [0x16], "{transport:?}");
+        call.abort();
+    }
+}
+
+#[tokio::test]
 async fn a_forward_that_expires_past_the_clock_is_no_panic() {
     let env = guest(
         |method, _| match method {

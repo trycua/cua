@@ -236,7 +236,7 @@ impl SpacesdClient {
             let version = self
                 .capabilities()
                 .await
-                .map(|c| c.version)
+                .map(|c| crate::error::printable(&c.version))
                 .unwrap_or_default();
             return Err(unsupported(format!(
                 "cua-spacesd {version} does not advertise {TUNNEL_FORWARD_FEATURE:?}; \

@@ -195,7 +195,7 @@ impl SpacesdClient {
         } else {
             Err(Error::Protocol(format!(
                 "egress policy: {}",
-                out.stderr_str().trim()
+                crate::error::printable(out.stderr_str().trim())
             )))
         }
     }

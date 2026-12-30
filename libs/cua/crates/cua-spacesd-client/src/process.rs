@@ -44,7 +44,7 @@ const MAX_RUN_PAGES: usize = 100;
 const MAX_RUN_RECORDS: usize = 50_000;
 
 /// A command to run. No shell is involved unless [`Command::shell`] is used.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Command {
     /// Executable.
     pub program: String,
@@ -76,6 +76,28 @@ pub struct Command {
     pub request_id: Option<String>,
     /// Fencing epoch (`StartProcessRequest.epoch`, 0 = unfenced).
     pub epoch: u64,
+}
+
+/// Without the values of `env`, where commands get their API keys.
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Command")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &self.env.keys())
+            .field("cwd", &self.cwd)
+            .field("user", &self.user)
+            .field("timeout", &self.timeout)
+            .field("tag", &self.tag)
+            .field("stdin", &self.stdin)
+            .field("pty", &self.pty)
+            .field("scrollback_bytes", &self.scrollback_bytes)
+            .field("kill_on_disconnect", &self.kill_on_disconnect)
+            .field("keepalive", &self.keepalive)
+            .field("request_id", &self.request_id)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
 }
 
 impl Command {
@@ -1243,6 +1265,13 @@ mod tests {
     use crate::ConnectOptions;
     use prost::Message as _;
     use tonic::codec::BufferSettings;
+
+    #[test]
+    fn a_command_never_shows_its_environment() {
+        let shown = format!("{:?}", Command::new("agent").env("API_KEY", "s3cret"));
+        assert!(shown.contains("API_KEY"), "{shown}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
 
     /// Messages without output count towards the read-ahead bound: a guest
     /// that sends only those cannot fill this machine's memory.

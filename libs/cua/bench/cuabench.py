@@ -481,6 +481,7 @@ def pool_sessions(b: Bench, n: int, env: dict, raw: str, log: str) -> int:
         print("no run id from `cua sb run`", file=sys.stderr)
         return 1
     jobs: List[dict] = []
+    unfinished = []
     for run in runs:
         deadline = time.time() + int(session_s) * 4 + 1800
         while True:
@@ -489,13 +490,18 @@ def pool_sessions(b: Bench, n: int, env: dict, raw: str, log: str) -> int:
                 js = json.loads(r.stdout)["jobs"]
             except (ValueError, KeyError):
                 js = []
-            done = js and all(j.get("state") in ("succeeded", "failed", "error", "cancelled") for j in js)
+            done = js and all(j.get("state") in ("succeeded", "failed", "error", "canceled") for j in js)
             if done or time.time() > deadline:
                 jobs.extend(js)
+                if not done:
+                    unfinished.append(run)
                 break
             time.sleep(10)
     with open(os.path.join(raw, "jobs.json"), "w") as f:
         json.dump(jobs, f, indent=2)
+    if unfinished:
+        print(f"not finished in time: {', '.join(unfinished)}", file=sys.stderr)
+        return 1
     return 0
 
 

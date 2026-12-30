@@ -51,3 +51,17 @@ func TestBadConfigsAreRefused(t *testing.T) {
 		}
 	}
 }
+
+// The DHCP server looks a client up by its MAC in lower case with colons: a
+// lease written any other way must still be that client's.
+func TestStaticLeasesMatchHoweverTheMACIsWritten(t *testing.T) {
+	for _, mac := range []string{"06:00:ac:10:00:0a", "06:00:AC:10:00:0A", "06-00-ac-10-00-0a", "0600.ac10.000a"} {
+		c, err := load(t, strings.Replace(good, `"listen"`, `"static_leases":{"172.16.0.2":"`+mac+`"},"listen"`, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.StaticLeases["172.16.0.2"]; got != "06:00:ac:10:00:0a" {
+			t.Errorf("%s: lease for %s", mac, got)
+		}
+	}
+}

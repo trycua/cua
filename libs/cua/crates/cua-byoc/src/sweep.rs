@@ -126,11 +126,7 @@ pub fn verdict(
     if !model::is_ours(tags, owner) {
         return keep("not Cua's (tags): never touched");
     }
-    let recorded = records.iter().find(|x| {
-        x.provider == r.provider
-            && x.resource_type == r.resource_type
-            && ((!x.id.is_empty() && x.id == r.id) || (!x.name.is_empty() && x.name == r.name))
-    });
+    let recorded = records.iter().find(|x| x.same(r));
     let expires = recorded
         .map(|x| x.expires)
         .filter(|e| *e > 0)
@@ -260,7 +256,7 @@ pub async fn sweep_provider(
                     if r.region.is_empty() {
                         r.region = c.region.clone();
                     }
-                    if !listed.iter().any(|(x, _)| same(x, &r)) {
+                    if !listed.iter().any(|(x, _)| x.same(&r)) {
                         listed.push((r, c));
                     }
                 }
@@ -304,7 +300,7 @@ pub async fn sweep_provider(
         // made, so the machine can be listed and removed by name again.
         if v.untracked
             && !dry_run
-            && let Some(rec) = records.iter().find(|x| x.pending() && same(x, r))
+            && let Some(rec) = records.iter().find(|x| x.pending() && x.same(r))
             && let Err(e) = store.modify(rec, |x| {
                 x.id = r.id.clone();
                 if x.region.is_empty() {
@@ -346,7 +342,7 @@ pub async fn sweep_provider(
                     // with the other relay machines left behind).
                     let machine = fresh
                         .iter()
-                        .find(|x| same(x, r))
+                        .find(|x| x.same(r))
                         .map(|x| x.machine.clone())
                         .filter(|m| !m.is_empty())
                         .or_else(|| r.tags.get(model::tag::MACHINE).cloned())
@@ -390,7 +386,7 @@ pub async fn sweep_provider(
         if rec.id.is_empty() && t.saturating_sub(rec.created) < GRACE_SECS {
             continue;
         }
-        if listed.iter().any(|(r, _)| same(rec, r)) {
+        if listed.iter().any(|(r, _)| rec.same(r)) {
             continue;
         }
         // Not in the listing. Gone only if the cloud, asked where the
@@ -465,15 +461,6 @@ pub async fn sweep_provider(
         }
     }
     Ok(out)
-}
-
-/// The same resource: by id, or by the name Cua chose, in the same project
-/// (each has its own shared network, all of one name).
-pub(crate) fn same(a: &Resource, b: &Resource) -> bool {
-    a.provider == b.provider
-        && a.resource_type == b.resource_type
-        && (a.project.is_empty() || b.project.is_empty() || a.project == b.project)
-        && ((!a.id.is_empty() && a.id == b.id) || (!a.name.is_empty() && a.name == b.name))
 }
 
 /// A report from the rows of every provider.

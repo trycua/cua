@@ -308,6 +308,26 @@ async fn an_interrupted_vpc_create_is_finished_not_duplicated() {
     assert!(a.subnets.values().all(|s| s.0 == "vpc-half"));
 }
 
+/// A create cut short between making the gateway and attaching it: the next
+/// one attaches that gateway instead of leaving it behind and making another.
+#[tokio::test]
+async fn a_gateway_that_was_never_attached_is_used_not_left_behind() {
+    let (url, s) = fake().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    aws.provision(&conn(), &spec("owner1")).await.unwrap();
+    let vpc = {
+        let mut a = s.lock().unwrap();
+        a.calls.clear();
+        a.igws.values_mut().next().unwrap().0.take()
+    };
+    assert!(vpc.is_some());
+    aws.provision(&conn(), &spec("owner1")).await.unwrap();
+    assert_eq!(calls_to(&s, "CreateInternetGateway").len(), 0);
+    let a = s.lock().unwrap();
+    let at: Vec<_> = a.igws.values().map(|g| g.0.clone()).collect();
+    assert_eq!(at, [vpc]);
+}
+
 /// Our VPC parts go in the order AWS needs (the group, subnets, route
 /// table, gateway, then the VPC), the guard refuses what is not ours, and
 /// the default VPC is never deleted.

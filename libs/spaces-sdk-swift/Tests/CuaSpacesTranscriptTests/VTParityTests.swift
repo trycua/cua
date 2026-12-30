@@ -155,6 +155,15 @@ import Testing
         #expect(emulator.unsupportedSequences == 1)
     }
 
+    @Test func testAnEndlessControlSequenceIsNotKept() {
+        for byte in ["1", " "] {
+            let emulator = render(10, 2, "\u{1b}[" + String(repeating: byte, count: 4 << 16) + "Cok")
+            // Read to its end, dropped, and the text after it renders.
+            #expect(emulator.unsupportedSequences == 1)
+            #expect(emulator.screen.line(0) == "ok")
+        }
+    }
+
     // MARK: - Numbers
 
     @Test func testANumberTooLargeToHoldIsALargeNumber() {

@@ -64,7 +64,8 @@ public struct TerminalEmulator: Sendable {
     /// Largest value a control sequence parameter takes; anything bigger
     /// means this. It is past every screen edge and safe to add to a position.
     private static let maxParameter = 65535
-    /// Longest OSC string kept. A longer one is read to its end and dropped.
+    /// Longest OSC string or control sequence kept. A longer one is read to
+    /// its end and dropped.
     private static let maxString = 1 << 16
 
     private var state: State = .ground
@@ -225,12 +226,17 @@ public struct TerminalEmulator: Sendable {
 
     private mutating func csi(_ byte: UInt8) {
         switch byte {
+        // One byte over the limit marks the sequence as too long.
         case 0x30...0x3f: // parameter bytes, including ? < > and ;
-            parameterBytes.append(byte)
+            if parameterBytes.count <= Self.maxString { parameterBytes.append(byte) }
         case 0x20...0x2f: // intermediate
-            intermediateBytes.append(byte)
+            if intermediateBytes.count <= Self.maxString { intermediateBytes.append(byte) }
         case 0x40...0x7e: // final
-            dispatchCSI(final: byte)
+            if max(parameterBytes.count, intermediateBytes.count) > Self.maxString {
+                unsupportedSequences += 1
+            } else {
+                dispatchCSI(final: byte)
+            }
             state = .ground
         default:
             unsupportedSequences += 1

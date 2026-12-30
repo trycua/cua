@@ -213,19 +213,22 @@ public final class StreamPiPSet: ObservableObject {
                        interactive: Bool = true) {
         let key = source.pipKey
         let controller = controllers[key] ?? StreamPiPController()
+        // A controller given another session closes its panel before it opens
+        // the next one. That close is not the source's: watch from after it.
+        watches[key] = nil
+        if let session {
+            controller.popOut(session: session, interactive: interactive)
+        } else {
+            controller.popOut(provider: provider, source: source, interactive: interactive)
+        }
         controllers[key] = controller
+        openKeys.insert(key)
         watches[key] = controller.$isOpen.dropFirst().sink { [weak self] open in
             guard let self, !open else { return }
             self.openKeys.remove(key)
             self.controllers[key] = nil
             self.watches[key] = nil
         }
-        if let session {
-            controller.popOut(session: session, interactive: interactive)
-        } else {
-            controller.popOut(provider: provider, source: source, interactive: interactive)
-        }
-        openKeys.insert(key)
     }
 
     public func popIn(_ source: StreamSource) {

@@ -99,6 +99,12 @@ export class McpHttpTransport implements Transport {
     }
   }
 
+  /** `text` without the bearer or a URL's password: `fetch` quotes what it refuses. */
+  #redact(text: string): string {
+    const token = this.#token?.trim()
+    return (token ? text.replaceAll(token, "***") : text).replace(/\/\/[^/\s]*@/g, "//***@")
+  }
+
   /** The session id the daemon minted, once initialized. */
   get sessionId(): string | undefined {
     return this.#session
@@ -131,7 +137,9 @@ export class McpHttpTransport implements Transport {
           signal: controller.signal,
         })
       } catch (cause) {
-        throw new TransportError(`${message.method}: the daemon at ${this.#endpoint} did not answer (${String(cause)})`)
+        throw new TransportError(
+          this.#redact(`${message.method}: the daemon at ${this.#endpoint} did not answer (${String(cause)})`),
+        )
       }
       // Receiving headers does not complete the reply: keep cancellation live
       // until the body is consumed, and retain the body reader's error semantics.
@@ -142,7 +150,7 @@ export class McpHttpTransport implements Transport {
     }
     if (isRedirect(response)) {
       throw new TransportError(
-        `${message.method}: the daemon at ${this.#endpoint} answered with a redirect, which is not followed`,
+        this.#redact(`${message.method}: the daemon at ${this.#endpoint} answered with a redirect, which is not followed`),
         response.status || undefined,
       )
     }

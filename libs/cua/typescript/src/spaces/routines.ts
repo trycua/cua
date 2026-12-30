@@ -422,8 +422,15 @@ export class RoutineStore {
     return () => this.listeners.delete(fn)
   }
 
+  /** The change is made and saved: a subscriber that throws must not look like it failed. */
   private changed(): void {
-    for (const l of this.listeners) l()
+    for (const l of this.listeners) {
+      try {
+        l()
+      } catch (e) {
+        this.note(`a subscriber failed: ${messageOf(e)}`)
+      }
+    }
   }
 
   /**

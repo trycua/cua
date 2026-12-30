@@ -108,6 +108,14 @@ test("drag payloads parse the same as the Rust core", () => {
   }
 })
 
+test("a dropped path of slashes is read in linear time", () => {
+  // Any page can put this on a drag; it must not freeze the app it lands on.
+  const start = performance.now()
+  const parsed = parseDrop([`/${"/".repeat(200_000)}x`, "/a//", "//", "C:\\dir\\"])
+  assert.ok(performance.now() - start < 2_000, `took ${performance.now() - start} ms`)
+  assert.deepEqual(parsed.files.slice(1), ["/a", "//", "C:\\dir"])
+})
+
 test("browser drops find the app by URI, then by file name", () => {
   const byUri = classifyBrowserDrop({ uriList: "file:///fixture/Visual%20Studio%20Code.app/" }, catalog)
   assert.equal(byUri.kind, "app")

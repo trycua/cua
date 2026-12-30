@@ -316,6 +316,8 @@ export class Thread {
   private readonly spaces: SpacesLike
   private readonly deleteOnClose: boolean
   private readonly adapter = new TranscriptAdapter()
+  /** Events derived but not read yet: a poll's output is only derived once. */
+  private readonly unread: ThreadEvent[] = []
   private turns = 0
 
   constructor(init: {
@@ -388,7 +390,8 @@ export class Thread {
   /**
    * Polls the run and yields derived events: text, files, links, approval
    * prompts, and a `state` event on every status change. Stops once the run
-   * settles or after `maxPolls` (bounded).
+   * settles or after `maxPolls` (bounded). Events left unread by a loop that
+   * ended early come first in the next one.
    */
   async *events(options: EventOptions = {}): AsyncGenerator<ThreadEvent> {
     const maxPolls = options.maxPolls ?? 600
@@ -397,7 +400,8 @@ export class Thread {
     for (let poll = 0; poll < maxPolls; poll++) {
       if (options.signal?.aborted) return
       const s = await this.status(options.tail ?? 200)
-      for (const event of this.adapter.ingest(s.transcript)) yield event
+      for (const event of this.adapter.ingest(s.transcript)) this.unread.push(event)
+      for (let event = this.unread.shift(); event; event = this.unread.shift()) yield event
       if (s.status !== last) {
         last = s.status
         yield this.adapter.state(s.status, s.reason)

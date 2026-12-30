@@ -15,7 +15,7 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { link, open, readdir, readFile, rename, rm, stat } from "node:fs/promises"
-import { dirname, join, resolve } from "node:path"
+import { dirname, join, posix, resolve } from "node:path"
 import { isMissing, PRIVATE_FILE, privateDir, privateFileIfPresent, syncDirectory } from "./private-files.js"
 import { fileState, fencingEpoch, type SpacesdLike, probe, quote, sh, StagedUploads } from "./spacesd.js"
 
@@ -247,7 +247,7 @@ export interface WorkspaceSnapshotsOptions {
   spaces: SpaceProvider
   /** The directory tree that is the Space's state, e.g. the agent's working directory. */
   root: string
-  /** Where checkpoints are kept in the Space. Default `/var/tmp/cua-checkpoints`. */
+  /** Where checkpoints are kept in the Space, outside `root`. Default `/var/tmp/cua-checkpoints`. */
   guestDir?: string
   /**
    * A copy of every checkpoint outside the Space. With it, a lost Space can be
@@ -277,6 +277,10 @@ export class WorkspaceSnapshots implements SnapshotProvider {
     this.#spaces = options.spaces
     this.#root = options.root.replace(/\/+$/, "") || "/"
     this.#guestDir = options.guestDir ?? "/var/tmp/cua-checkpoints"
+    // A restore empties `root` and then unpacks the archive: one kept in there would be gone.
+    if (!/^\.\.(\/|$)/.test(posix.relative(this.#root, this.#guestDir))) {
+      throw new TypeError(`checkpoints cannot be kept in ${this.#guestDir}, inside the workspace ${this.#root}: a restore would delete them`)
+    }
     this.#store = options.store
   }
 

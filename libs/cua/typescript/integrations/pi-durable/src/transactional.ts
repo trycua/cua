@@ -18,9 +18,10 @@
  * read and written with its file transfer. What it tracks: regular files
  * (content and mode) and symbolic links (target). What it does not: empty
  * directories, ownership, timestamps, extended attributes, special files,
- * and file names containing a backslash or a newline. A workspace with such a
- * name, or with a file or directory that cannot be read, is refused: leaving
- * the file out of the image would make the next `reconcile` delete it.
+ * and file names containing a backslash or a newline or that are not UTF-8 (nor
+ * such link targets). A workspace with such a name, or with a file or directory
+ * that cannot be read, is refused: leaving the file out of the image would make
+ * the next `reconcile` delete it.
  */
 
 import { createHash } from "node:crypto"
@@ -196,6 +197,18 @@ async function replaced(spacesd: SpacesdLike, root: string, paths: readonly stri
   return found
 }
 
+/** `probe` for output that names files: decoding a name that is not UTF-8 would make it another name. */
+async function probeNames(spacesd: SpacesdLike, script: string): ReturnType<typeof probe> {
+  const out: Buffer[] = []
+  const done = await probe(spacesd, script, { onStdout: (data) => void out.push(data) })
+  const raw = Buffer.concat(out)
+  const stdout = raw.toString("utf8")
+  if (done.code === 0 && !Buffer.from(stdout).equals(raw)) {
+    throw new TransactionalUnsupported("the workspace has a file name or link target that is not UTF-8")
+  }
+  return { ...done, stdout }
+}
+
 /**
  * A bounded stat pass first (so a huge tree is refused before anything is
  * hashed), then one hashing pass. `unhashed` are the paths the second pass did
@@ -220,7 +233,7 @@ async function scanOnce(
       "LC_ALL=C sed -e '/No such file or directory$/d' -e '/^find: warning:/d' | head -n 1)",
     `case "$bad" in "") ;; ./*) exit 11 ;; *) printf '%s\\n' "$bad" >&2; exit 13 ;; esac`,
   ]
-  const stat = await probe(
+  const stat = await probeNames(
     spacesd,
     [...header, `${list} | head -n ${maxFiles + 1} | tr '\\n' '\\0' | xargs -0 -r $STAT`].join("\n"),
   )
@@ -235,7 +248,7 @@ async function scanOnce(
     throw new TransactionalLimitExceeded("bytes", `workspace holds ${bytes} bytes, over the limit of ${maxBytes}`)
   }
   if (entries.size === 0) return { entries, unhashed: [] }
-  const hashing = await probe(
+  const hashing = await probeNames(
     spacesd,
     [
       `cd ${quote(root)} || exit 3`,

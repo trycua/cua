@@ -9,7 +9,7 @@ import { personName } from "../src/model/devices";
 
 describe("computer name", () => {
   it("keeps real names and shortens host names", () => {
-    expect(personName("j17-2.macminivault.com")).toBe("j17-2");
+    expect(personName("mac-mini-01.example.com")).toBe("mac-mini-01");
     expect(personName("Dillons-MacBook-Pro-2.local")).toBe("Dillons-MacBook-Pro-2");
     expect(personName("Mac.localdomain")).toBe("Mac");
     expect(personName("Ada's MacBook Pro\n")).toBe("Ada's MacBook Pro");

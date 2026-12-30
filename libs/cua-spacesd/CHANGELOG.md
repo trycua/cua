@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.7...cua-spacesd-v0.28.8) (2026-12-30)
+
+
+### Bug Fixes
+
+* **relay:** bound idle connections, pool reads and team machine metadata ([#11508](https://github.com/trycua/cua/issues/11508)) ([7a78d58](https://github.com/trycua/cua/commit/7a78d58ccbb74d025cca17c41434cdb598eb5104))
+
 ## [0.28.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.28.6...cua-spacesd-v0.28.7) (2026-12-30)
 
 

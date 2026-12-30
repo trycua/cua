@@ -72,7 +72,18 @@ tokio::task_local! {
 
 /// The SDK executor and native blocking workers carry this in memory. The
 /// outer request alone owns cancellation. Cloning the watch cannot extend it.
-type DisplayFrameSlot = Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>;
+type DisplayFrameSlot = Arc<std::sync::Mutex<Option<DisplayFrameHandoff>>>;
+
+/// A caller-staged display frame for one `get_window_state` request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayFrameHandoff {
+    /// The socket directory the frame must sit beneath.
+    pub root: std::path::PathBuf,
+    /// The staged frame file.
+    pub path: std::path::PathBuf,
+    /// Validated metadata captured with the frame, if the caller sent any.
+    pub info: Option<crate::display_frame_info::DisplayFrameInfo>,
+}
 
 /// One receiver per call. A late native worker cannot reach another call's
 /// receiver, and never waits for a cancelled reader.
@@ -206,22 +217,21 @@ impl Dispatch {
         CURRENT.try_with(|d| d.frame_sink.clone()).ok().flatten()
     }
 
-    /// Attach a single-use `(socket_dir, frame_path)` display-frame handoff to
-    /// the current request scope so a blocking window capture worker spawned
-    /// via [`spawn_blocking`] can consume it at most once.
+    /// Attach a single-use display-frame handoff to the current request scope
+    /// so a blocking window capture worker spawned via [`spawn_blocking`] can
+    /// consume it at most once.
     pub fn with_display_frame<F: Future>(
-        root: std::path::PathBuf,
-        path: std::path::PathBuf,
+        handoff: DisplayFrameHandoff,
         future: F,
     ) -> impl Future<Output = F::Output> {
         let mut context = Self::current();
-        context.display_frame = Some(Arc::new(std::sync::Mutex::new(Some((root, path)))));
+        context.display_frame = Some(Arc::new(std::sync::Mutex::new(Some(handoff))));
         context.scope(future)
     }
 
-    /// Take the single-use `(socket_dir, frame_path)` attached to the current
+    /// Take the single-use display-frame handoff attached to the current
     /// request scope, returning `None` if absent or already consumed.
-    pub fn take_display_frame() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    pub fn take_display_frame() -> Option<DisplayFrameHandoff> {
         CURRENT
             .try_with(|d| d.display_frame.clone())
             .ok()
@@ -248,7 +258,7 @@ pub fn spawn_blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod frame_tests {
-    use super::{spawn_blocking, Dispatch};
+    use super::{spawn_blocking, Dispatch, DisplayFrameHandoff};
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -296,13 +306,18 @@ mod frame_tests {
         assert_eq!(Dispatch::take_display_frame(), None);
         let root = PathBuf::from("/var/tmp/sockdir");
         let path = PathBuf::from("/var/tmp/sockdir/stage/frame.png");
-        let (first, second) = Dispatch::with_display_frame(root.clone(), path.clone(), async {
+        let handoff = DisplayFrameHandoff {
+            root,
+            path,
+            info: None,
+        };
+        let (first, second) = Dispatch::with_display_frame(handoff.clone(), async {
             let first = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
             let second = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
             (first, second)
         })
         .await;
-        assert_eq!(first, Some((root, path)));
+        assert_eq!(first, Some(handoff));
         assert_eq!(second, None);
         assert_eq!(Dispatch::take_display_frame(), None);
     }

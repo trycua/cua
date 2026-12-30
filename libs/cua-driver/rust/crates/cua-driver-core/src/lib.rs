@@ -101,6 +101,7 @@ pub mod cursor_shape;
 pub mod daemon;
 pub mod desktop_pointer;
 pub mod desktop_state;
+pub mod display_frame_info;
 pub mod drag_path;
 pub mod element_frame;
 pub mod element_query;

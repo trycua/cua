@@ -206,10 +206,9 @@ impl Connection {
                         self.service.display_frame_root.clone(),
                         request.display_frame_path.as_deref(),
                     ) {
-                        let path = std::path::PathBuf::from(path);
+                        let handoff = display_frame_handoff(root, path, &request);
                         return cua_driver_core::desktop_state::Dispatch::with_display_frame(
-                            root,
-                            path,
+                            handoff,
                             cua_driver_live::invoke_daemon_tool(sdk, request),
                         )
                         .await;
@@ -357,6 +356,25 @@ fn check_shutdown(request: &DaemonRequest) -> Result<(), DaemonResponse> {
     Ok(())
 }
 
+/// The per-request display-frame handoff for an accepted `display_frame_path`.
+/// `display_frame_info` is reused only when it validates as a supported
+/// version; otherwise it is dropped and the capture asks WindowServer itself.
+#[cfg(target_os = "macos")]
+fn display_frame_handoff(
+    root: std::path::PathBuf,
+    path: &str,
+    request: &DaemonRequest,
+) -> cua_driver_core::desktop_state::DisplayFrameHandoff {
+    cua_driver_core::desktop_state::DisplayFrameHandoff {
+        root,
+        path: std::path::PathBuf::from(path),
+        info: request
+            .display_frame_info
+            .as_ref()
+            .and_then(cua_driver_core::display_frame_info::DisplayFrameInfo::from_value),
+    }
+}
+
 fn daemon_metadata_response(
     sdk: &SdkAdapter,
     #[cfg(target_os = "macos")] display_frame_handoff: bool,
@@ -371,6 +389,8 @@ fn daemon_metadata_response(
         metadata.capture_warmup_ms = readiness.warmup_ms;
         if display_frame_handoff {
             metadata.display_frame_handoff = Some(true);
+            metadata.display_frame_info_version =
+                Some(cua_driver_core::display_frame_info::DISPLAY_FRAME_INFO_VERSION);
         }
     }
     DaemonResponse::ok(serde_json::to_value(metadata).expect("daemon metadata is serializable"))
@@ -939,11 +959,9 @@ mod display_frame_metadata_tests {
         assert!(default_service.display_frame_root.is_none());
         let without = daemon_metadata_response(&sdk, false);
         assert!(without.ok);
-        assert!(without
-            .result
-            .unwrap()
-            .get("display_frame_handoff")
-            .is_none());
+        let without = without.result.unwrap();
+        assert!(without.get("display_frame_handoff").is_none());
+        assert!(without.get("display_frame_info_version").is_none());
 
         let (custom_service, _) = Service::new(Arc::clone(&sdk));
         let custom_service =
@@ -951,7 +969,48 @@ mod display_frame_metadata_tests {
         assert!(custom_service.display_frame_root.is_some());
         let with = daemon_metadata_response(&sdk, true);
         assert!(with.ok);
-        assert_eq!(with.result.unwrap()["display_frame_handoff"], true);
+        let with = with.result.unwrap();
+        assert_eq!(with["display_frame_handoff"], true);
+        assert_eq!(with["display_frame_info_version"], 1);
+    }
+
+    #[test]
+    fn handoff_keeps_only_valid_display_frame_info() {
+        use cua_driver_core::daemon::DaemonRequest;
+        let valid = serde_json::json!({
+            "version": 1,
+            "display": {
+                "id": 1, "x": 0.0, "y": 0.0, "width": 1280.0, "height": 800.0,
+                "pixel_width": 2560, "pixel_height": 1600, "scale": 2.0
+            }
+        });
+        let request = |info: Option<serde_json::Value>| DaemonRequest {
+            display_frame_path: Some("/var/tmp/sockdir/stage/frame.png".into()),
+            display_frame_info: info,
+            ..DaemonRequest::new("call")
+        };
+        let root = PathBuf::from("/var/tmp/sockdir");
+        let path = "/var/tmp/sockdir/stage/frame.png";
+
+        let with = super::display_frame_handoff(root.clone(), path, &request(Some(valid.clone())));
+        assert_eq!(with.root, root);
+        assert_eq!(with.path, PathBuf::from(path));
+        assert_eq!(
+            with.info.expect("valid info kept").display.pixel_width,
+            2560
+        );
+
+        let mut unsupported = valid;
+        unsupported["version"] = serde_json::json!(2);
+        for info in [None, Some(unsupported), Some(serde_json::json!("x"))] {
+            let handoff = super::display_frame_handoff(root.clone(), path, &request(info));
+            assert_eq!(handoff.info, None);
+            assert_eq!(
+                handoff.path,
+                PathBuf::from(path),
+                "the frame itself is still used"
+            );
+        }
     }
 }
 

@@ -438,12 +438,19 @@ fn capture_window(
         }
     }
     let mut shared_display_skip = None;
-    if let Some((root, path)) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
+    if let Some(handoff) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
         let attempt_started = Instant::now();
         let _stage = recorder.begin(shared_display::BACKEND_NAME);
         let elapsed_ms =
             || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match shared_display::try_crop_window(seen, off_space, &root, &path, deadline) {
+        match shared_display::try_crop_window(
+            seen,
+            off_space,
+            &handoff.root,
+            &handoff.path,
+            handoff.info.as_ref(),
+            deadline,
+        ) {
             Ok((pixels, now, timings)) => {
                 // `try_crop_window` already resolved and cached `seen`'s parent
                 // via `parent::query_window_parent_cached_within` and confirmed

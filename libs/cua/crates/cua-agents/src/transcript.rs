@@ -156,6 +156,16 @@ impl Transcript {
                     .as_ref()
                     .and_then(|id| self.tools.get(id))
                     .cloned();
+                // A call can be renamed as it goes, also by an update that
+                // has no line of its own.
+                if e.kind == "tool_update"
+                    && let Some(id) = &e.tool_id
+                    && let Some((_, _, title)) = self.tools.get_mut(id)
+                    && let Some(new) = &e.tool_title
+                    && !new.trim().is_empty()
+                {
+                    *title = Some(new.clone());
+                }
                 // An update names its tool by the call's title when it has
                 // none of its own.
                 let titled;
@@ -329,6 +339,25 @@ mod tests {
         assert_eq!(items[4].text, "Done.");
         assert_eq!(items[5].text, "2 steps, 1 error");
         assert_eq!(items[5].steps, ["Turn 1 ended (end_turn)", "Error: boom"]);
+    }
+
+    /// Claude Code opens a call as `Terminal` and names the command in an
+    /// update without a status; the end of the call has no title.
+    #[test]
+    fn a_finished_tool_row_has_the_calls_latest_title() {
+        let recorded =
+            include_str!("../tests/fixtures/recorded/claude-agent-acp-0.81.1.events.jsonl");
+        let items = Transcript::fold(&page(recorded.as_bytes(), 0, 10_000).events);
+        let rows: Vec<&String> = items
+            .iter()
+            .flat_map(|i| &i.steps)
+            .filter(|s| s.starts_with("Tool "))
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].starts_with("Tool echo hello-from-mock > proof.txt && cat proof.txt completed"),
+            "{rows:?}"
+        );
     }
 
     #[test]

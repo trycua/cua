@@ -3,7 +3,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { AudioPlayer, pcmS16leToPlanes } from "./audio";
+import { AudioPlayer, MAX_AUDIO_TRACKS, pcmS16leToPlanes } from "./audio";
 
 describe("pcmS16leToPlanes", () => {
   it("de-interleaves s16le into planar floats", () => {
@@ -239,6 +239,52 @@ describe("AudioPlayer Opus decoder", () => {
       packets(1);
     }
     expect(decoders.length).toBeLessThanOrEqual(4);
+    player.close();
+  });
+});
+
+describe("AudioPlayer limits", () => {
+  const config = (track_id: number, config_epoch = 1) => ({
+    track_id,
+    config_epoch,
+    direction: "down",
+    codec: "opus",
+    sample_rate_hz: 48_000,
+    channels: 2,
+    frame_ms: 20,
+  });
+
+  it("holds a bounded number of tracks", () => {
+    const player = new AudioPlayer();
+    for (let id = 0; id < 1000; id++) player.configure(config(id));
+    const ids = () => player.stats().map((t) => t.trackId);
+    expect(ids()).toHaveLength(MAX_AUDIO_TRACKS);
+    // A track that exists can still change, and one that ends makes room.
+    player.configure(config(7, 2));
+    expect(ids()).toContain(7);
+    player.configure(config(999));
+    expect(ids()).not.toContain(999);
+    player.trackState(7, "ended");
+    player.configure(config(999));
+    expect(ids()).toContain(999);
+    expect(ids()).toHaveLength(MAX_AUDIO_TRACKS);
+    player.close();
+  });
+
+  it.each([
+    [5760, 9],
+    [5761, 0],
+    [65_535, 0],
+  ])("after a loss, frames of %s samples conceal %s packets", (frameSamples, concealed) => {
+    const player = new AudioPlayer();
+    player.configure(config(3));
+    for (const sequence of [1, 11]) {
+      player.packet(
+        { flags: 0, discontinuity: false, dtx: false, trackId: 3, sequence, ptsUs: sequence * 120_000, frameSamples, configEpoch: 1 },
+        new Uint8Array(8),
+      );
+    }
+    expect(player.stats()[0]).toMatchObject({ packets: 2, lost: 9, concealed });
     player.close();
   });
 });

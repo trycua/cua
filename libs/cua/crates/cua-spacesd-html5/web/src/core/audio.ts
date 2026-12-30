@@ -85,6 +85,14 @@ interface Track {
 /** Most channels the playout worklet mixes. */
 const MAX_CHANNELS = 8;
 
+/** Most tracks at once, as in the native clients: each has a decoder and a
+ * playout node, and the server picks the ids. */
+export const MAX_AUDIO_TRACKS = 256;
+
+/** Longest frame concealed (the longest Opus packet), at up to 192 kHz. */
+const MAX_FRAME_SECONDS = 0.12;
+const MAX_SAMPLE_RATE = 192_000;
+
 /** Minimum gap between two decoders of one track. */
 const DECODER_RETRY_MS = 1000;
 
@@ -118,6 +126,8 @@ export class AudioPlayer {
     this.dropTrack(config.track_id);
     // Every buffer is sized by this number, which comes from the wire.
     if (!Number.isInteger(config.channels) || config.channels < 1 || config.channels > MAX_CHANNELS) return;
+    // A track that was there has just made room for itself.
+    if (this.tracks.size >= MAX_AUDIO_TRACKS) return;
     const track: Track = {
       config,
       decoder: null,
@@ -204,9 +214,12 @@ export class AudioPlayer {
     track.jitter.onPacket(header.ptsUs, performance.now());
     if (verdict.kind === "gap") {
       track.stats.lost += verdict.lost;
-      // Conceal each lost packet with silence of its duration (no WebCodecs PLC).
+      // Conceal each lost packet with silence of its duration (no WebCodecs
+      // PLC). The duration is a number in the header: an impossible one is not
+      // worth the memory it asks for.
       const lostFrames = Math.min(verdict.lost, 10) * header.frameSamples;
-      if (lostFrames > 0) {
+      const longest = Math.min(track.config.sample_rate_hz, MAX_SAMPLE_RATE) * MAX_FRAME_SECONDS;
+      if (lostFrames > 0 && header.frameSamples <= longest) {
         track.stats.concealed += Math.min(verdict.lost, 10);
         this.play(
           track,

@@ -341,13 +341,17 @@ export class RemoteSide {
   }
 
   /** Uploads `blob` over what the scan saw at `rel` (`expected`; null:
-   * nothing), or gives up with [`ChangedSinceScan`]. */
-  async push(rel: string, blob: Blob, expected: FileMeta | null): Promise<FileMeta> {
+   * nothing), or gives up with [`ChangedSinceScan`]. A failure before
+   * `onCommit` is called left the guest's file alone. */
+  async push(rel: string, blob: Blob, expected: FileMeta | null, onCommit?: () => void): Promise<FileMeta> {
     const check = async () => {
       if (!sameMeta(await this.stat(rel), expected)) throw new ChangedSinceScan(rel);
     };
     await check();
-    const entry = await uploadBlob(this.api, this.path(rel), blob, undefined, undefined, check);
+    const entry = await uploadBlob(this.api, this.path(rel), blob, undefined, undefined, async () => {
+      await check();
+      onCommit?.();
+    });
     if (entry) return { size: Number(entry.size), mtime: tsMillis(entry.modifiedAt) };
     const stat = await this.api.files.stat({ path: this.path(rel) });
     return { size: Number(stat.entry?.size ?? 0), mtime: tsMillis(stat.entry?.modifiedAt) };
@@ -615,10 +619,10 @@ export class FolderShare {
 
   /** `remote` is what the scan saw there. The entry records the content that
    * was uploaded, so an edit made meanwhile is seen as one by the next pass. */
-  private async pushFile(path: string, remote: FileMeta | null): Promise<BaseEntry> {
+  private async pushFile(path: string, remote: FileMeta | null, onCommit?: () => void): Promise<BaseEntry> {
     if (!(await this.local.stat(path))) throw new ChangedSinceScan(path);
     const file = await this.local.file(path);
-    return { local: metaOf(file), remote: await this.remote.push(path, file, remote) };
+    return { local: metaOf(file), remote: await this.remote.push(path, file, remote, onCommit) };
   }
 
   /** `local` is what the scan saw at `target`. The entry records the guest's
@@ -709,13 +713,29 @@ export class FolderShare {
   }
 
   /** Keeps both: the guest's version is saved as a sibling copy locally
-   * (the next pass uploads it), the local version wins at the path. */
+   * (the next pass uploads it), the local version wins at the path. The
+   * conflict stays open when that upload fails, and the next pass saves
+   * another copy, so this one goes unless the guest's file may be replaced. */
   private async conflict(path: string): Promise<void> {
     const copy = conflictName(path, this.now());
     const saved = await this.pullFile(path, null, copy);
-    // Only the version just saved may be replaced.
-    this.base.files.set(path, await this.pushFile(path, saved.remote));
+    let committing = false;
+    try {
+      // Only the version just saved may be replaced.
+      this.base.files.set(path, await this.pushFile(path, saved.remote, () => (committing = true)));
+    } catch (error) {
+      await this.dropCopy(path, copy, saved, committing).catch(() => {});
+      throw error;
+    }
     this.conflicts += 1;
+  }
+
+  /** Removes a conflict copy nobody touched. After a failed commit the upload
+   * may have landed all the same: the copy is then the guest's only version,
+   * unless the guest still has the file that was saved. */
+  private async dropCopy(path: string, copy: string, saved: BaseEntry, committing: boolean): Promise<void> {
+    if (committing && !sameMeta(await this.remote.stat(path), saved.remote)) return;
+    if (sameMeta(await this.local.stat(copy), saved.local)) await this.local.remove(copy, false);
   }
 }
 

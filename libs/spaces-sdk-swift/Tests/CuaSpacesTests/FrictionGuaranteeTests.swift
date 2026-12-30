@@ -438,6 +438,38 @@ import Testing
         XCTAssertEqual(seen.last, .finished, "the sequence must end on its own, with no invented timeout")
     }
 
+    /// A Space that stays away is one change, not one per failed read.
+    @Test func testAProbeThatKeepsFailingIsReportedOnce() async throws {
+        let space = try await localSpace()
+        let run = try await space.startAgent(prompt: "x")
+        let away = AwayTransport(backend: backend)
+        let updates = AgentRun(id: run.id,
+                               space: try await SpacesConnection(transport: away).attach(to: space.id),
+                               agent: "claude-code", turnModel: nil, metadata: [:], notes: [])
+            .stateUpdates(every: .milliseconds(2))
+        var seen: [AgentState] = []
+        for await snapshot in updates { seen.append(snapshot.state) }
+        XCTAssertEqual(seen, [.unknown, .finished])
+    }
+
+    /// Fails the first five `agent_status` calls, then finds the run finished.
+    private actor AwayTransport: SpacesTransport {
+        let backend: FakeSpacesBackend
+        private var failures = 5
+        init(backend: FakeSpacesBackend) { self.backend = backend }
+
+        func callTool(_ name: String, _ arguments: [String: JSONValue]) async throws -> JSONValue {
+            if name == "agent_status" {
+                if failures > 0 {
+                    failures -= 1
+                    throw SpacesError.toolFailed(tool: name, message: "error: not answering")
+                }
+                await backend.finish(RunID(arguments["run_id"]?.stringValue ?? ""))
+            }
+            return try await backend.callTool(name, arguments)
+        }
+    }
+
     /// §25's whole point: the base cost of a roster tick does not grow with the
     /// roster.
     @Test func testARosterTickIsOnePollRegardlessOfRosterSize() async throws {
@@ -475,6 +507,33 @@ import Testing
             }
         }
         XCTAssertEqual(before.count, 12)
+    }
+
+    /// Rotation reads one run's output per tick, so every row goes from having
+    /// output to not having it. Nothing about the runs changed.
+    @Test func testRotationAloneChangesNoRow() async throws {
+        let space = try await localSpace()
+        for _ in 0..<3 {
+            let run = try await space.startAgent(prompt: "x")
+            await backend.finish(run.id)
+        }
+        let policy = RosterPolicy(interval: .milliseconds(5), rotateUnwatched: 1)
+        var ticks = 0
+        var changed: Set<RunID> = []
+        for await tick in RosterStream(space: space, policy: policy).stream() {
+            ticks += 1
+            // Three ticks read every run once; what they learn is news.
+            if ticks > 3 { changed.formUnion(tick.changed) }
+            if ticks == 5 {
+                XCTAssertTrue(changed.isEmpty, "nothing happened, yet \(changed) changed")
+                changed = []
+                await backend.setOutput(of: tick.runs[0].id, to: "something new")
+            }
+            if ticks == 9 {
+                XCTAssertEqual(changed, [tick.runs[0].id], "new output is still a change")
+                break
+            }
+        }
     }
 
     /// Output is only fetched for the runs a caller actually watches.

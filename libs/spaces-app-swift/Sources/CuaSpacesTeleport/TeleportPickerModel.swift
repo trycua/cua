@@ -199,7 +199,10 @@ public final class TeleportPickerModel: ObservableObject {
         planTurn += 1
         let turn = planTurn
         do {
-            let p = try await host.plan(entry, TeleportPlanOptions(moves: move, files: files,
+            // Dropped files stay listed while another move is chosen, and the
+            // core refuses a plan that names files it would not send.
+            let sent = move == .appWithFiles ? files : []
+            let p = try await host.plan(entry, TeleportPlanOptions(moves: move, files: sent,
                                                                      stateItems: nil, scope: nil, launch: nil))
             guard turn == planTurn, step == .planning else { return }
             plan = p

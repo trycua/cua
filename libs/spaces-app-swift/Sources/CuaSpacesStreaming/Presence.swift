@@ -309,25 +309,29 @@ public struct PresenceRoster: Sendable {
     public mutating func apply(roster: [PresenceUser]) -> [PresenceEvent] {
         let incoming = Dictionary(roster.map { ($0.user_id, $0) }, uniquingKeysWith: { a, _ in a })
         var events: [PresenceEvent] = []
+        var updated = false
 
         for (id, participant) in participants where incoming[id] == nil {
             participants.removeValue(forKey: id)
             events.append(.participantLeft(participant))
         }
         for user in roster {
-            if var existing = participants[user.user_id] {
+            if let known = participants[user.user_id] {
+                var existing = known
                 existing.name = user.name
                 existing.color = user.color
                 if user.kind != nil { existing.kind = user.kind }
                 if user.principal_id != nil { existing.principalID = user.principal_id }
                 participants[user.user_id] = existing
+                if existing != known { updated = true }
             } else {
                 let fresh = Participant(user)
                 participants[user.user_id] = fresh
                 events.append(.participantJoined(fresh))
             }
         }
-        if !events.isEmpty { events.append(.rosterChanged(ordered)) }
+        if let id = me?.id, let mine = participants[id] { me = mine }
+        if updated || !events.isEmpty { events.append(.rosterChanged(ordered)) }
         return events
     }
 

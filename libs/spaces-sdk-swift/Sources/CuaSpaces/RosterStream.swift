@@ -194,12 +194,17 @@ public final class RosterStream: AsyncSequence, Sendable {
                         }
                         var changed: Set<RunID> = []
                         for snapshot in snapshots {
-                            if let old = previous[snapshot.id] {
-                                if snapshot.differsVisibly(from: old) { changed.insert(snapshot.id) }
-                            } else {
+                            guard let old = previous[snapshot.id] else {
                                 changed.insert(snapshot.id)
+                                previous[snapshot.id] = snapshot
+                                continue
                             }
-                            previous[snapshot.id] = snapshot
+                            // A row from `agent_list` carries no output. That
+                            // is not a change of the output last seen, which
+                            // the next refresh is compared with.
+                            let known = snapshot.keepingOutput(of: old)
+                            if known.differsVisibly(from: old) { changed.insert(snapshot.id) }
+                            previous[snapshot.id] = known
                         }
                         for gone in Set(previous.keys).subtracting(snapshots.map(\.id)) {
                             previous[gone] = nil

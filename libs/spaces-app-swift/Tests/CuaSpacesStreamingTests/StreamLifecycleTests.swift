@@ -78,6 +78,10 @@ private final class GatedProvider: SpaceStreamSourceProviding, @unchecked Sendab
     /// The next `n` opens connect, and drop again before they are over.
     func dropNextOpens(_ n: Int) { lock.withLock { dropsLeft = n } }
 
+    private var closesLeft = 0
+    /// The window of the next `n` opens closes before they are over.
+    func closeTargetDuringNextOpens(_ n: Int) { lock.withLock { closesLeft = n } }
+
     var opened: [FakeMedia] { lock.lock(); defer { lock.unlock() }; return medias }
     /// Opens refused so far (while `isDown`).
     var refusedCount: Int { lock.lock(); defer { lock.unlock() }; return refused }
@@ -105,7 +109,13 @@ private final class GatedProvider: SpaceStreamSourceProviding, @unchecked Sendab
         sinks.append(frames)
         let drops = dropsLeft > 0
         if drops { dropsLeft -= 1 }
+        let closes = closesLeft > 0
+        if closes { closesLeft -= 1 }
         lock.unlock()
+        if closes {
+            frames.onEvent(event: MediaEvent(kind: "lifecycle", json: #"{"kind":"closed"}"#))
+            try await Task.sleep(for: .milliseconds(50))
+        }
         if drops {
             frames.onEvent(event: MediaEvent(kind: "closed", json: #"{"code":1012,"reason":"restarting"}"#))
             // The session has the event before this open returns.
@@ -374,6 +384,57 @@ private func eventually(_ what: String, _ cond: @MainActor () async -> Bool) asy
                        descriptor: StreamFrameBacklogTests.descriptor(width: 64, height: 64, sequence: 1))
         #expect(session.decodedFrameCount == 1)
         await session.stop()
+    }
+
+    /// A window that closes before its stream is open is not a live stream,
+    /// and trying again opens it.
+    @Test func aWindowThatClosesWhileItOpensIsNotLive() async throws {
+        let provider = GatedProvider(gated: false)
+        provider.closeTargetDuringNextOpens(1)
+        let window = StreamWindow(id: "w-1", app: "Terminal", title: "t", epoch: 1)
+        let session = LiveStreamSession(provider: provider, source: .window(window))
+        await session.start()
+        #expect(session.status == .failed("the streamed target closed"))
+        await session.start()
+        #expect(session.status == .streaming)
+        #expect(provider.opened.map(\.closeCount) == [1, 0])
+        await session.stop()
+    }
+
+    /// The same during a reconnect: the window is gone, so no try follows.
+    @Test func aWindowThatClosesWhileItReopensEndsTheReconnect() async throws {
+        let provider = GatedProvider(gated: false)
+        let window = StreamWindow(id: "w-1", app: "Terminal", title: "t", epoch: 1)
+        let session = LiveStreamSession(provider: provider, source: .window(window))
+        session.reconnectDelays = [.milliseconds(1), .milliseconds(1), .milliseconds(1)]
+        await session.start()
+        provider.closeTargetDuringNextOpens(1)
+        try #require(provider.frameSinks.first).onEvent(
+            event: MediaEvent(kind: "closed", json: #"{"code":1006,"reason":"reset"}"#))
+        await eventually("the end of the reconnect") { provider.opened.count == 2 && !session.isReconnecting }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(session.status == .failed("the streamed target closed"))
+        #expect(provider.opened.count == 2)
+        await session.stop()
+    }
+
+    /// What a `Viewer` says while a dropped stream opens again: reconnecting,
+    /// and not a clean state, unlike a first connection.
+    @Test func aViewerSaysADroppedStreamIsReconnecting() async throws {
+        let provider = GatedProvider(gated: false)
+        let session = LiveStreamSession(provider: provider)
+        session.reconnectDelays = [.seconds(30)]
+        let viewer = Viewer(session: session)
+        await session.start()
+        #expect(viewer.snapshot.status.isLive)
+        try #require(provider.frameSinks.first).onEvent(
+            event: MediaEvent(kind: "closed", json: #"{"code":1006,"reason":"reset"}"#))
+        await eventually("reconnecting") { session.isReconnecting }
+        #expect(viewer.snapshot.status.phase == .reconnecting && !viewer.snapshot.status.isClean)
+        var updates = viewer.statusUpdates.makeAsyncIterator()
+        #expect(await updates.next()?.phase == .reconnecting)
+        await session.stop()
+        #expect(viewer.snapshot.status.phase == .idle)
     }
 
     /// A Space still being created is not dialled: the stream fails with

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.36.20](https://github.com/trycua/cua/compare/cua-sdk-v0.36.19...cua-sdk-v0.36.20) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-viewer,cua-spacesd-html5:** keep long text, key releases and sound intact in the viewers ([#11352](https://github.com/trycua/cua/issues/11352)) ([6460e16](https://github.com/trycua/cua/commit/6460e164306ca424dce8e696641ebdec5d7ba82f))
+* **cua:** keep deleted sign-ins out of Spaces and device sign-in alive ([#11349](https://github.com/trycua/cua/issues/11349)) ([843b5a8](https://github.com/trycua/cua/commit/843b5a846bb307d641104f9528b20893e89619a7))
+* **volume, sandbox, cli:** keep secrets out of journals and job snapshots, uploads and machines intact ([#11345](https://github.com/trycua/cua/issues/11345)) ([2a22974](https://github.com/trycua/cua/commit/2a229740b53199e3d0fed5ec68204660557f4c37))
+
 ## [0.36.19](https://github.com/trycua/cua/compare/cua-sdk-v0.36.18...cua-sdk-v0.36.19) (2026-12-30)
 
 

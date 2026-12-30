@@ -96,6 +96,8 @@ struct State_ {
     refuse_shares: Option<String>,
     /// Machine registrations received (including refused ones).
     register_calls: usize,
+    /// The machine token each registration showed, if any.
+    register_proofs: Vec<Option<String>>,
     /// machine id → `(path prefix, base URL)` its `/m/<id>/…` gRPC-Web
     /// requests go to (the longest matching prefix wins).
     tunnels: BTreeMap<String, Vec<(String, String)>>,
@@ -338,6 +340,11 @@ async fn register(
 ) -> Response {
     let mut st = s.lock().unwrap();
     st.register_calls += 1;
+    let proof = headers
+        .get(crate::relay::MACHINE_AUTHORIZATION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    st.register_proofs.push(proof);
     if let Some(code) = st.fail_register.pop_front() {
         let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         if code == 429 {
@@ -504,7 +511,10 @@ async fn pairing_mint(
 }
 
 async fn pairing_list(State(s): State<S>, headers: HeaderMap) -> Response {
-    let st = s.lock().unwrap();
+    let mut st = s.lock().unwrap();
+    if let Some(r) = failed_read(&mut st) {
+        return r;
+    }
     if let Err(r) = st.gate(&headers) {
         return r;
     }
@@ -1660,6 +1670,11 @@ impl FakeRelay {
     /// Machine registrations received so far (refused ones too).
     pub fn register_calls(&self) -> usize {
         self.state.lock().unwrap().register_calls
+    }
+
+    /// The machine token header of each registration received, in order.
+    pub fn register_proofs(&self) -> Vec<Option<String>> {
+        self.state.lock().unwrap().register_proofs.clone()
     }
 
     /// Refuses account calls to the machine API without an enrolled

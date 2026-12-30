@@ -125,6 +125,16 @@ fn refused_saved_registration(id: &str, e: Error) -> Error {
 /// removal keeps) that remembers relay registrations of this computer whose
 /// delete did not reach the relay.
 const PENDING_REMOVALS_FILE: &str = "pending-removals.json";
+
+/// The lock files (beside the machine id, so a removal of `<home>/host`
+/// keeps them) of what several processes change: the app, its daemon and
+/// the CLI.
+const SETTINGS_LOCK: &str = "host-settings.lock";
+const PENDING_REMOVALS_LOCK: &str = "pending-removals.lock";
+
+/// The longest setup and a status wait for removals at a relay.
+const REMOVALS_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A removal the relay refuses or misses for this long is dropped.
 const PENDING_REMOVAL_GIVE_UP_MS: u64 = 365 * 24 * 3600 * 1000;
 
@@ -1186,13 +1196,26 @@ fn host_usd_per_hour() -> Option<String> {
         .map(|_| v.to_string())
 }
 
+/// The trimmed text of `path`; `None` when there is no such file, or what is
+/// in it is not text. One that is there and can't be read (another user's,
+/// a disk error) is an error, so that it is never replaced.
+fn read_if_there(path: &Path) -> Result<Option<String>> {
+    use std::io::ErrorKind;
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s.trim().to_string())),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => Ok(None),
+        Err(e) => {
+            Err(std::io::Error::new(e.kind(), format!("can't read {}: {e}", path.display())).into())
+        }
+    }
+}
+
 /// Loads `path` or creates a random id there (same format as the driver).
 fn load_or_create_machine_id(path: &Path) -> Result<String> {
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        let id = existing.trim().to_string();
-        if valid_machine_id(&id) {
-            return Ok(id);
-        }
+    if let Some(id) = read_if_there(path)?
+        && valid_machine_id(&id)
+    {
+        return Ok(id);
     }
     let id = random_hex(16);
     write_secret(path, &format!("{id}\n"))?;
@@ -1478,6 +1501,49 @@ impl Host {
     /// hosting).
     pub fn policy(&self) -> Result<Option<HostPolicy>> {
         read_json(&self.paths.policy())
+    }
+
+    /// Holds the lock file `name` until the result is dropped (or this
+    /// process dies). Never kept across an `.await`, nor taken twice.
+    fn lock(&self, name: &str) -> Result<std::fs::File> {
+        std::fs::create_dir_all(&self.paths.driver_data)?;
+        let lock = cua_home::open_private(
+            &self.paths.driver_data.join(name),
+            std::fs::File::options().create(true).append(true),
+        )?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    /// Reads, changes with `f` and saves the policy as one step, so that the
+    /// app, its daemon and the CLI never undo each other's change. Returns
+    /// whether it changed; `None` when there is no policy.
+    fn update_policy(&self, f: impl FnOnce(&mut HostPolicy)) -> Result<Option<bool>> {
+        if !self.paths.policy().exists() {
+            return Ok(None);
+        }
+        let _one = self.lock(SETTINGS_LOCK)?;
+        let Some(before) = self.policy()? else {
+            return Ok(None);
+        };
+        let mut policy = before.clone();
+        f(&mut policy);
+        let changed = policy != before;
+        if changed {
+            write_json(&self.paths.policy(), &policy)?;
+        }
+        Ok(Some(changed))
+    }
+
+    /// [`Self::update_policy`] for the configuration, which must be there.
+    /// Returns it as saved.
+    fn update_config(&self, f: impl FnOnce(&mut HostConfig)) -> Result<HostConfig> {
+        self.require_config()?;
+        let _one = self.lock(SETTINGS_LOCK)?;
+        let mut config = self.require_config()?;
+        f(&mut config);
+        write_json(&self.paths.config(), &config)?;
+        Ok(config)
     }
 
     fn manager(&self, runner: RunnerKind) -> Arc<dyn ServiceManager> {
@@ -1831,7 +1897,7 @@ impl Host {
         }
         std::fs::create_dir_all(&self.paths.dir)?;
         // Every mode keeps a local env token (never sent to the relay).
-        if read_secret(&self.paths.env_token()).map_or(true, |t| t.is_empty()) {
+        if read_if_there(&self.paths.env_token())?.is_none_or(|t| t.is_empty()) {
             write_secret(&self.paths.env_token(), &random_hex(24))?;
         }
         let mut config = HostConfig {
@@ -1866,9 +1932,6 @@ impl Host {
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
             check_libraries(&config.driver_bin)?;
         }
-        // What `cua host config` and the daemon set on this machine before (a
-        // policy that cannot be read is replaced by a new one).
-        let earlier = self.policy().ok().flatten();
         match &opts.mode {
             HostMode::Relay { url } => {
                 let relay = RelayClient::new(url)?;
@@ -1882,7 +1945,13 @@ impl Host {
                 // Re-running setup proves it is this machine with its current
                 // machine token; the account session is used only for this
                 // call and never stored under the host directory.
-                let current = read_secret(&self.paths.machine_token()).ok();
+                // Another relay never sees it: with it, that relay could
+                // act as this computer on the one it was made for.
+                let left = self.registrations_left(existing.as_ref(), Some(relay.base()))?;
+                let current = match &left {
+                    Some(_) => None,
+                    None => read_secret(&self.paths.machine_token()).ok(),
+                };
                 let reg = relay_with_device
                     .register_as_machine(
                         &token,
@@ -1901,15 +1970,20 @@ impl Host {
                     &reg.machine.id,
                     reg.machine_token.clone(),
                 ));
+                if let Some(left) = left {
+                    self.leave_relay(&left, |c| {
+                        c.relay_url = Some(relay.base().to_string());
+                        c.machine_id = Some(reg.machine.id.clone());
+                    })?;
+                }
                 write_secret(&self.paths.machine_token(), &reg.machine_token)?;
                 if reg.jwks.is_null() {
                     let _ = std::fs::remove_file(self.paths.relay_jwks());
                 } else {
                     write_json(&self.paths.relay_jwks(), &reg.jwks)?;
                 }
-                write_json(
-                    &self.paths.policy(),
-                    &HostPolicy {
+                self.replace_policy(
+                    HostPolicy {
                         owner: reg.machine.owner.id.clone(),
                         owner_email: reg.machine.owner.email.clone(),
                         allow: opts.allow.clone(),
@@ -1930,20 +2004,21 @@ impl Host {
                         shares: true,
                         shares_gateway: Some(self.shares_gateway()),
                         edges: Vec::new(),
-                    }
-                    .keeping(earlier.as_ref(), &opts),
+                    },
+                    |p, earlier| p.keeping(earlier, &opts),
                 )?;
                 // Leftovers of earlier removals the relay missed go now (this
                 // one is live and is never touched), so re-enabling cannot
-                // leave a ghost behind.
-                self.run_removals(
-                    Some(&RemovalAccount {
-                        tokens,
-                        device_session: opts.device_session.clone(),
-                    }),
-                    Some((relay.base().to_string(), reg.machine.id.clone())),
-                )
-                .await;
+                // leave a ghost behind. One that takes too long is retried
+                // later ([`Self::status`]).
+                let account = RemovalAccount {
+                    tokens,
+                    device_session: opts.device_session.clone(),
+                };
+                let live = Some((relay.base().to_string(), reg.machine.id.clone()));
+                let _ =
+                    tokio::time::timeout(REMOVALS_WAIT, self.run_removals(Some(&account), live))
+                        .await;
                 config.mode = "relay".into();
                 config.relay_url = Some(relay.base().to_string());
                 config.machine_id = Some(reg.machine.id);
@@ -1951,7 +2026,18 @@ impl Host {
             HostMode::Direct { listen } => {
                 config.mode = "direct".into();
                 config.listen = Some(listen.to_string());
-                let _ = std::fs::remove_file(self.paths.machine_token());
+                if let Some(left) = self.registrations_left(existing.as_ref(), None)? {
+                    self.leave_relay(&left, |c| {
+                        c.mode = "direct".into();
+                        c.listen = Some(listen.to_string());
+                        c.relay_url = None;
+                        c.machine_id = None;
+                    })?;
+                    let _ =
+                        tokio::time::timeout(REMOVALS_WAIT, self.run_removals(None, None)).await;
+                } else {
+                    let _ = std::fs::remove_file(self.paths.machine_token());
+                }
                 // The env token holder is the owner: the policy the driver
                 // serves HostSpacesService from, with the same limits as a
                 // relay host (four Spaces, two macOS VMs per Mac).
@@ -1962,16 +2048,19 @@ impl Host {
                 policy.share_desktop = opts.share_desktop;
                 policy.provide_spaces = provide_spaces;
                 policy.dedicated = opts.dedicated;
-                policy = policy.keeping(earlier.as_ref(), &opts);
-                if opts.tailnet {
-                    // The tailnet's identity: this machine's tailnet user
-                    // owns it, `--allow` names other tailnet users.
-                    policy.tailnet_identity = true;
-                    policy.owner_email = crate::direct::tailnet_login();
-                    policy.allow = opts.allow.clone();
-                    config.tailnet = true;
-                }
-                write_json(&self.paths.policy(), &policy)?;
+                config.tailnet = opts.tailnet;
+                let tailnet_login = opts.tailnet.then(crate::direct::tailnet_login);
+                self.replace_policy(policy, |p, earlier| {
+                    let mut p = p.keeping(earlier, &opts);
+                    if let Some(login) = tailnet_login {
+                        // The tailnet's identity: this machine's tailnet user
+                        // owns it, `--allow` names other tailnet users.
+                        p.tailnet_identity = true;
+                        p.owner_email = login;
+                        p.allow = opts.allow.clone();
+                    }
+                    p
+                })?;
                 match &opts.static_relay {
                     Some(r) => {
                         write_secret(&self.paths.relay_token(), &r.token)?;
@@ -2003,7 +2092,10 @@ impl Host {
         let previous = self.config().ok().flatten();
         self.choose_ports(&mut config, previous.as_ref(), manager.as_ref())
             .await?;
-        write_json(&self.paths.config(), &config)?;
+        {
+            let _one = self.lock(SETTINGS_LOCK)?;
+            write_json(&self.paths.config(), &config)?;
+        }
         manager.install(&self.service_spec(&config))?;
         progress.service = Some(runner);
         start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
@@ -2029,6 +2121,70 @@ impl Host {
             },
         );
         self.status().await
+    }
+
+    /// Saves `policy` in place of the one there, as `keep` makes it from what
+    /// `cua host config` and the daemon set on this machine before (one that
+    /// cannot be read is replaced by a new one).
+    fn replace_policy(
+        &self,
+        policy: HostPolicy,
+        keep: impl FnOnce(HostPolicy, Option<&HostPolicy>) -> HostPolicy,
+    ) -> Result<()> {
+        let _one = self.lock(SETTINGS_LOCK)?;
+        let earlier = self.policy().ok().flatten();
+        write_json(&self.paths.policy(), &keep(policy, earlier.as_ref()))
+    }
+
+    /// Everything of this computer listed on the relay of `existing` (its
+    /// registration, and those under other accounts), when a setup moves it
+    /// off that relay: to the relay `next`, or to direct mode (`None`).
+    /// `None` when it stays, or was on no relay.
+    fn registrations_left(
+        &self,
+        existing: Option<&HostConfig>,
+        next: Option<&str>,
+    ) -> Result<Option<Vec<PendingRemoval>>> {
+        let Some((config, url)) = existing.and_then(|c| Some((c, c.relay_url.as_deref()?))) else {
+            return Ok(None);
+        };
+        // The same relay may be written in another way (a trailing `/`).
+        let same = |next: &str| RelayClient::new(url).is_ok_and(|r| r.base() == next);
+        if next.is_some_and(same) {
+            return Ok(None);
+        }
+        let own = config.machine_id.as_deref().map(|id| {
+            let token = read_secret(&self.paths.machine_token()).unwrap_or_default();
+            PendingRemoval::new(url, id, token)
+        });
+        let kept = self.registrations()?;
+        let others = kept
+            .values()
+            .map(|r| PendingRemoval::new(url, &r.machine_id, r.machine_token.clone()));
+        Ok(Some(own.into_iter().chain(others).collect()))
+    }
+
+    /// Moves this computer off the relay the registrations `left` are on:
+    /// they wait to be deleted there with their own tokens, and nothing here
+    /// uses those tokens any more. `to` puts what comes instead in the
+    /// configuration, so a setup that fails later (and is run again) finds
+    /// this done. In this order, a step that fails loses no token and lets
+    /// none reach another relay.
+    fn leave_relay(&self, left: &[PendingRemoval], to: impl FnOnce(&mut HostConfig)) -> Result<()> {
+        self.add_pending_removals(left)?;
+        for file in [
+            self.paths.dir.join(REGISTRATIONS_FILE),
+            self.paths.machine_token(),
+        ] {
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        self.update_config(to)?;
+        // Again: until the line above they were this computer's live
+        // registration, which a status in another process takes off the list.
+        self.add_pending_removals(left)
     }
 
     /// Sets `config`'s ports ([`HostConfig::port`], [`HostConfig::quic_port`]):
@@ -2254,20 +2410,16 @@ impl Host {
                 crate::cli()
             )));
         }
-        let mut policy = self.policy()?.ok_or_else(|| {
+        self.update_policy(|p| {
+            p.shares = true;
+            p.shares_gateway = Some(self.shares_gateway());
+        })?
+        .ok_or_else(|| {
             Error::NotFound(format!(
                 "this machine has no host policy; run `{} host setup`",
                 crate::cli()
             ))
-        })?;
-        let gateway = self.shares_gateway();
-        if policy.shares && policy.shares_gateway.as_deref() == Some(gateway.as_str()) {
-            return Ok(false);
-        }
-        policy.shares = true;
-        policy.shares_gateway = Some(gateway);
-        write_json(&self.paths.policy(), &policy)?;
-        Ok(true)
+        })
     }
 
     /// Sets the share edges this computer joins (the cua daemon, for public
@@ -2276,9 +2428,9 @@ impl Host {
     /// whether the policy changed. A machine without a host policy has no
     /// cua-spacesd to join with, so this is a no-op there.
     pub fn set_share_edges(&self, edges: &[(String, String)]) -> Result<bool> {
-        let Some(mut policy) = self.policy()? else {
+        if self.policy()?.is_none() {
             return Ok(false);
-        };
+        }
         let machine_id = load_or_create_machine_id(&self.paths.machine_id)?;
         let dir = self.paths.machine_id.with_file_name("edges");
         let mut want = Vec::new();
@@ -2302,25 +2454,20 @@ impl Host {
                 machine_id: machine_id.clone(),
             });
         }
-        // An edge reaches Spaces only through the share gateway.
-        let gateway = self.shares_gateway();
-        let gateway_ok = want.is_empty()
-            || (policy.shares && policy.shares_gateway.as_deref() == Some(gateway.as_str()));
-        if policy.edges == want && gateway_ok {
-            return Ok(false);
-        }
-        if !want.is_empty() {
-            policy.shares = true;
-            policy.shares_gateway = Some(gateway);
-        }
-        for old in &policy.edges {
-            if !want.iter().any(|w| w.token_file == old.token_file) {
-                let _ = std::fs::remove_file(&old.token_file);
+        let mut gone = Vec::new();
+        let changed = self.update_policy(|p| {
+            // An edge reaches Spaces only through the share gateway.
+            if !want.is_empty() {
+                p.shares = true;
+                p.shares_gateway = Some(self.shares_gateway());
             }
+            gone = std::mem::replace(&mut p.edges, want);
+            gone.retain(|old| !p.edges.iter().any(|w| w.token_file == old.token_file));
+        })?;
+        for old in gone {
+            let _ = std::fs::remove_file(&old.token_file);
         }
-        policy.edges = want;
-        write_json(&self.paths.policy(), &policy)?;
-        Ok(true)
+        Ok(changed.unwrap_or(false))
     }
 
     /// Changes this machine's Spaces settings (`cua host config`, the app's
@@ -2329,6 +2476,9 @@ impl Host {
     /// service, so a machine that does not share its desktop never runs its
     /// desktop services. Every change is a line in the Spaces audit.
     pub async fn configure(&self, change: HostSettingsChange) -> Result<HostStatus> {
+        // One change at a time, from what is read here to what is saved.
+        self.require_config()?;
+        let one = self.lock(SETTINGS_LOCK)?;
         let mut config = self.require_config()?;
         let desktop = change.share_desktop.unwrap_or(config.share_desktop);
         let provide = change.provide_spaces.unwrap_or(config.provide_spaces);
@@ -2371,17 +2521,8 @@ impl Host {
         }
         // The driver's flags change with the desktop, and in direct mode
         // with Spaces (it serves HostSpacesService only then).
-        // A service that should run but is down (a start that failed
-        // before) starts again too, so trying the change again repairs it.
-        let down = config.sharing && !self.manager_for_config(&config).state().running;
-        // Paused while signed out: the service stays uninstalled (a new
-        // plist would start it again at login); resuming installs it with
-        // these settings.
-        let restart = !config.paused_signed_out
-            && !nothing
-            && (down
-                || desktop != config.share_desktop
-                || (!relay && provide != config.provide_spaces));
+        let new_flags =
+            desktop != config.share_desktop || (!relay && provide != config.provide_spaces);
         config.share_desktop = desktop;
         config.provide_spaces = provide;
         if let Some(mut p) = policy {
@@ -2408,6 +2549,7 @@ impl Host {
             write_json(&self.paths.policy(), &p)?;
         }
         write_json(&self.paths.config(), &config)?;
+        drop(one);
         crate::provided::audit(
             &self.paths.dir,
             "config",
@@ -2415,8 +2557,14 @@ impl Host {
             &config.name,
             &settings_detail(desktop, provide),
         )?;
-        if restart {
-            let manager = self.manager_for_config(&config);
+        // Paused while signed out: the service stays uninstalled (a new
+        // plist would start it again at login); resuming installs it with
+        // these settings.
+        let manager = self.manager_for_config(&config);
+        // A service that should run but is down (a start that failed
+        // before) starts again too, so trying the change again repairs it.
+        let down = || config.sharing && !manager.state().running;
+        if !config.paused_signed_out && !nothing && (new_flags || down()) {
             manager.install(&self.service_spec(&config))?;
             if config.sharing {
                 start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
@@ -2425,15 +2573,13 @@ impl Host {
         if nothing && config.sharing {
             // Stop advertising: the relay lists it as not sharing (other
             // devices say it shares neither its desktop nor Spaces).
-            config.stopped_for_nothing = true;
-            write_json(&self.paths.config(), &config)?;
+            self.update_config(|c| c.stopped_for_nothing = true)?;
             return self.stop_sharing().await;
         }
         if !nothing && !config.sharing && config.stopped_for_nothing {
             // It stopped only because there was nothing to share: there is
             // again, so it shares again (a stop the owner asked for stays).
-            config.stopped_for_nothing = false;
-            write_json(&self.paths.config(), &config)?;
+            self.update_config(|c| c.stopped_for_nothing = false)?;
             return self.start_sharing().await;
         }
         self.status().await
@@ -2595,14 +2741,13 @@ impl Host {
     /// the relay from an enrolled device). Returns whether it did: another
     /// machine, or a machine not set up, is left alone.
     pub fn adopt_name(&self, machine_id: &str, name: &str) -> Result<bool> {
-        let Some(mut config) = self.config()? else {
+        let Some(config) = self.config()? else {
             return Ok(false);
         };
         if config.machine_id.as_deref() != Some(machine_id) || name.trim().is_empty() {
             return Ok(false);
         }
-        config.name = name.trim().to_string();
-        write_json(&self.paths.config(), &config)?;
+        self.update_config(|c| c.name = name.trim().to_string())?;
         Ok(true)
     }
 
@@ -2616,10 +2761,7 @@ impl Host {
     }
 
     fn set_policy_sharing(&self, sharing: bool) -> Result<()> {
-        if let Some(mut p) = self.policy()? {
-            p.sharing = sharing;
-            write_json(&self.paths.policy(), &p)?;
-        }
+        self.update_policy(|p| p.sharing = sharing)?;
         Ok(())
     }
 
@@ -2627,7 +2769,7 @@ impl Host {
     /// new ones (and the driver's policy refuses them too); direct mode
     /// stops the service.
     pub async fn stop_sharing(&self) -> Result<HostStatus> {
-        let mut config = self.require_config()?;
+        let config = self.require_config()?;
         match (config.relay_url.clone(), config.machine_id.clone()) {
             (Some(url), Some(id)) => {
                 // The local policy first: even if the relay is unreachable the
@@ -2635,15 +2777,13 @@ impl Host {
                 self.set_policy_sharing(false)?;
                 // And the owner's choice, which a later sign-in brings
                 // sharing back from: a stop the relay missed is still a stop.
-                config.sharing = false;
-                write_json(&self.paths.config(), &config)?;
+                self.update_config(|c| c.sharing = false)?;
                 let token = read_secret(&self.paths.machine_token())?;
                 RelayClient::new(&url)?.stop_sharing(&token, &id).await?;
             }
             _ => {
                 self.manager_for_config(&config).stop()?;
-                config.sharing = false;
-                write_json(&self.paths.config(), &config)?;
+                self.update_config(|c| c.sharing = false)?;
             }
         }
         self.status().await
@@ -2701,8 +2841,11 @@ impl Host {
                 start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
             }
         }
-        config.sharing = true;
-        write_json(&self.paths.config(), &config)?;
+        self.update_config(|c| {
+            c.sharing = true;
+            c.paused_signed_out = false;
+            c.stopped_for_nothing = false;
+        })?;
         self.status().await
     }
 
@@ -2715,7 +2858,7 @@ impl Host {
     /// [`Host::resume_signed_in`]. Direct mode, and a machine that is not
     /// set up, are left alone: they do not use the account.
     pub async fn pause_signed_out(&self) -> Result<HostStatus> {
-        let Some(mut config) = self.config()? else {
+        let Some(config) = self.config()? else {
             return self.status().await;
         };
         if config.mode != "relay" {
@@ -2723,8 +2866,7 @@ impl Host {
         }
         // The flag first: a settings change racing this one never installs
         // the service again.
-        config.paused_signed_out = true;
-        write_json(&self.paths.config(), &config)?;
+        self.update_config(|c| c.paused_signed_out = true)?;
         // Even if something starts the driver anyway, it refuses relayed
         // clients. `config.sharing` keeps the owner's own choice.
         self.set_policy_sharing(false)?;
@@ -2747,13 +2889,12 @@ impl Host {
     /// account instead). Sharing comes back as the owner
     /// left it (stopped stays stopped, but online).
     pub async fn resume_signed_in(&self, account: &str) -> Result<HostStatus> {
-        let mut config = self.require_config()?;
+        let config = self.require_config()?;
         if !config.paused_signed_out {
             return self.status().await;
         }
-        let policy = self.policy()?;
-        if let Some(p) = &policy
-            && !owned_by(p, account)
+        if let Some(p) = self.policy()?
+            && !owned_by(&p, account)
         {
             return Err(Error::InvalidArgument(
                 "this computer was set up for another Cua account; sign in to that \
@@ -2761,10 +2902,7 @@ impl Host {
                     .into(),
             ));
         }
-        if let Some(mut p) = policy {
-            p.sharing = config.sharing;
-            write_json(&self.paths.policy(), &p)?;
-        }
+        self.set_policy_sharing(config.sharing)?;
         // Stopped stays stopped, but online: a registration made while the
         // owner had stopped sharing starts as sharing on the relay, so the
         // stop is sent again (it changes nothing when the relay has it).
@@ -2788,8 +2926,7 @@ impl Host {
             self.set_policy_sharing(false)?;
             return Err(e);
         }
-        config.paused_signed_out = false;
-        write_json(&self.paths.config(), &config)?;
+        self.update_config(|c| c.paused_signed_out = false)?;
         let _ = crate::provided::audit(
             &self.paths.dir,
             "config",
@@ -2867,7 +3004,7 @@ impl Host {
             self.pause_signed_out().await?;
             config = self.require_config()?;
         }
-        let (Some(url), Some(mut policy)) = (config.relay_url.clone(), self.policy()?) else {
+        let (Some(url), Some(policy)) = (config.relay_url.clone(), self.policy()?) else {
             return Err(Error::InvalidArgument(
                 "this computer is not set up on a relay".into(),
             ));
@@ -2989,21 +3126,22 @@ impl Host {
         // The old machine's mesh key is bound to its machine id: a new
         // machine takes a new one, which the service makes on its start.
         let _ = std::fs::remove_file(self.paths.driver_data.join("mesh").join("identity.json"));
-        policy.owner = reg.machine.owner.id.clone();
-        policy.owner_email = reg.machine.owner.email.clone();
-        policy.allow = vec![];
-        policy.viewers = vec![];
-        // The share edges are in the previous owner's cloud, joined with
-        // their tokens.
-        let edges = std::mem::take(&mut policy.edges);
-        // Still paused (not sharing) until the service is up.
-        policy.sharing = false;
-        write_json(&self.paths.policy(), &policy)?;
+        let mut edges = Vec::new();
+        self.update_policy(|p| {
+            p.owner = reg.machine.owner.id.clone();
+            p.owner_email = reg.machine.owner.email.clone();
+            p.allow = vec![];
+            p.viewers = vec![];
+            // The share edges are in the previous owner's cloud, joined with
+            // their tokens.
+            edges = std::mem::take(&mut p.edges);
+            // Still paused (not sharing) until the service is up.
+            p.sharing = false;
+        })?;
         for old in &edges {
             let _ = std::fs::remove_file(&old.token_file);
         }
-        config.machine_id = Some(reg.machine.id.clone());
-        write_json(&self.paths.config(), &config)?;
+        self.update_config(|c| c.machine_id = Some(reg.machine.id.clone()))?;
         // Committed: the active registration is not kept; the others are
         // (until here it stays kept, so a crash or a failed write retries
         // with it instead of making another machine).
@@ -3039,8 +3177,8 @@ impl Host {
         allow: Option<Vec<String>>,
         tokens: &dyn AccountTokens,
     ) -> Result<HostStatus> {
-        let mut config = self.require_config()?;
-        let (Some(url), Some(id)) = (config.relay_url.clone(), config.machine_id.clone()) else {
+        let config = self.require_config()?;
+        let (Some(url), Some(id)) = (config.relay_url, config.machine_id) else {
             return Err(Error::InvalidArgument(
                 "name and allowlist live on the relay; this computer is in direct mode".into(),
             ));
@@ -3060,12 +3198,10 @@ impl Host {
             )
             .await?;
         if let Some(n) = name {
-            config.name = n;
-            write_json(&self.paths.config(), &config)?;
+            self.update_config(|c| c.name = n)?;
         }
-        if let (Some(a), Some(mut p)) = (allow, self.policy()?) {
-            p.allow = a;
-            write_json(&self.paths.policy(), &p)?;
+        if let Some(a) = allow {
+            self.sync_policy_allow(&a)?;
         }
         self.status().await
     }
@@ -3073,10 +3209,7 @@ impl Host {
     /// Mirrors an allowlist changed on the relay into the driver policy
     /// (when this machine is set up in relay mode).
     pub fn sync_policy_allow(&self, allow: &[String]) -> Result<()> {
-        if let Some(mut p) = self.policy()? {
-            p.allow = allow.to_vec();
-            write_json(&self.paths.policy(), &p)?;
-        }
+        self.update_policy(|p| p.allow = allow.to_vec())?;
         Ok(())
     }
 
@@ -3084,11 +3217,10 @@ impl Host {
     /// policy, so the driver enforces a view-only share even before the
     /// relay's next assertion (when this machine is set up in relay mode).
     pub fn sync_policy_shares(&self, allow: &[String], viewers: &[String]) -> Result<()> {
-        if let Some(mut p) = self.policy()? {
+        self.update_policy(|p| {
             p.allow = allow.to_vec();
             p.viewers = viewers.to_vec();
-            write_json(&self.paths.policy(), &p)?;
-        }
+        })?;
         Ok(())
     }
 
@@ -3159,7 +3291,7 @@ impl Host {
             force,
         };
         let plan = helper_migration::plan(&facts);
-        let (Some(app), Some(mut config)) = (app, config) else {
+        let (Some(app), Some(config)) = (app, config) else {
             if let MigrationPlan::Nothing(why) = plan {
                 return Ok(ServiceMigration::new("not-needed", why, false));
             }
@@ -3190,9 +3322,10 @@ impl Host {
                 ))
             }
             MigrationPlan::SwitchPaused => {
-                config.runner = RunnerKind::AppHelper.as_str().into();
-                config.driver_bin = launcher;
-                write_json(&self.paths.config(), &config)?;
+                self.update_config(|c| {
+                    c.runner = RunnerKind::AppHelper.as_str().into();
+                    c.driver_bin = launcher;
+                })?;
                 self.retire_legacy()?;
                 self.record_migration("done", app_version, None);
                 Ok(ServiceMigration::new(
@@ -3244,7 +3377,10 @@ impl Host {
 
         match result {
             Ok(()) => {
-                write_json(&self.paths.config(), &next)?;
+                self.update_config(|c| {
+                    c.runner = next.runner.clone();
+                    c.driver_bin = next.driver_bin.clone();
+                })?;
                 let _ = std::fs::remove_file(&backup);
                 self.remove_legacy_binary();
                 self.record_migration("done", app_version, None);
@@ -3638,12 +3774,11 @@ impl Host {
         write_json(&path, &pending)
     }
 
-    /// Reads, changes with `f` and saves the pending removals as one step in
-    /// this process, so a removal queued while others are being finished is
-    /// never written over. Neither is a file that can't be read.
+    /// Reads, changes with `f` and saves the pending removals as one step, so
+    /// a removal queued while others are being finished (here or in another
+    /// process) is never written over. Neither is a file that can't be read.
     fn update_pending_removals(&self, f: impl FnOnce(&mut Vec<PendingRemoval>)) -> Result<()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.lock(PENDING_REMOVALS_LOCK)?;
         let mut pending = self.try_pending_removals()?;
         f(&mut pending);
         self.save_pending_removals(&pending)
@@ -3701,6 +3836,8 @@ impl Host {
         self.run_removals(account, live).await
     }
 
+    /// `live` is this computer's registration now: it is never deleted, and
+    /// `account` (which is on that relay) is not shown to another one.
     async fn run_removals(
         &self,
         account: Option<&RemovalAccount<'_>>,
@@ -3710,6 +3847,10 @@ impl Host {
             // Registered again since (setup reuses the id): it is live, not
             // a leftover.
             let is_live = live.as_ref().is_some_and(|(url, id)| p.same(url, id));
+            let account = account.filter(|_| {
+                live.as_ref()
+                    .is_none_or(|(url, _)| p.same(url, &p.machine_id))
+            });
             let failed = if is_live {
                 None
             } else {
@@ -3764,11 +3905,7 @@ impl Host {
             }
             last.insert(path, std::time::Instant::now());
         }
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            self.finish_removals(None),
-        )
-        .await;
+        let _ = tokio::time::timeout(REMOVALS_WAIT, self.finish_removals(None)).await;
     }
 }
 
